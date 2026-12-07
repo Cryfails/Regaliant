@@ -65,6 +65,7 @@ use crate::gpu::desc::Resolved;
 use crate::gpu::shaders::Translated;
 use crate::hle::libs::agc_cmd::op;
 use ash::vk;
+use rdna::translate::fmtplan::Form;
 use rdna::translate::{self as tr, BindingKind};
 
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
@@ -1314,6 +1315,9 @@ pub enum Item {
     StorageImage { binding: u32, res: usize },
     /// An image table (`ResKind::ImageTable`): a bindless program's table block holds the bindless index of each entry.
     ImageTable { binding: u32, res: usize },
+    /// A formatted buffer (`rdna::translate::fmtplan`): a vertex attribute (the card's vertex input unit reads the V#'s range as a
+    /// vertex buffer, `vtxin`) or a texel buffer view in the bindless table (its index in the bind block).
+    Formatted { res: usize },
 }
 
 impl StageIo {
@@ -1344,8 +1348,15 @@ impl StageIo {
                 #[cfg(not(feature = "loop-watchdog"))]
                 BindingKind::Watchdog => return Err(cs_refusal::LOOP_WATCHDOG_NOT_BUILT),
                 BindingKind::StorageImage(res) => Item::StorageImage { binding: b.binding, res },
+                BindingKind::TexelBuffer(res) => Item::Formatted { res },
                 other => return Err(refusal::binding_kind(other)),
             });
+        }
+        // The vertex attributes have no binding: the vertex input unit reads them.
+        for &(res, form) in &self.fmt.forms {
+            if form == Form::Attribute {
+                out.push(Item::Formatted { res });
+            }
         }
         Ok(out)
     }
@@ -1523,6 +1534,46 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
     Ok(slot.index)
 }
 
+/// The table index of a formatted buffer resource read or written through a texel buffer view (`Form::Texel`): the view of the V#'s
+/// range in the V#'s format (`fmtbuf::map`), in the array of the stored translation's own binding for the resource. Checked by name
+/// before any view is made: the format and swizzle map to a Vulkan format the device can use as a (storage) texel buffer, the
+/// V#'s layout is linear, the class of the V#'s format is the class the code uses the value as, and the stride, offsets, alignment
+/// and range are what a view can show (`fmtbuf::texel_binding`). Cost: a hash lookup per draw and resource once the view exists.
+#[allow(clippy::too_many_arguments)]
+fn texel_index(
+    program: &GraphicsProgram, stage: GfxStage, io: &StageIo, res: usize, len: u64, stride: u32, placed: BufRef, limits: &super::fmtbuf::Limits,
+    supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool,
+) -> Result<u32, &'static str> {
+    use super::fmtbuf as fb;
+    let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+    if fb::swizzled(v) {
+        return Err(fb::refusal::SWIZZLED_ADDRESSING);
+    }
+    let binding = bindless_binding_of(&program.bindless_slots, stage, res, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    let storage = super::bindless::array_kind(binding) == Some(super::bindless::ArrayKind::Storage);
+    let (class, _) = io.fmt.texel_of(res).ok_or(refusal::BINDING_MISMATCH)?;
+    let mine: Vec<_> = io.fmt.texels.iter().filter(|t| t.res == res).collect();
+    let own = mine.iter().find_map(|t| t.own_format);
+    let m = fb::map(own.unwrap_or(u16::from(v.format)), v.dst_sel)?;
+    if m.class != class {
+        return Err(fb::refusal::TEXEL_CLASS_MISMATCH);
+    }
+    let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
+    if !supports(m.format, want) {
+        return Err(fb::refusal::FORMAT_UNSUPPORTED);
+    }
+    let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
+    let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
+    fb::texel_binding(limits, storage, &m, stride, placed.offset, len, &offsets, stored)?;
+    let range = len / u64::from(m.bytes) * u64::from(m.bytes);
+    if range == 0 {
+        return Err(refusal::BUFFER_EMPTY);
+    }
+    let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
+    let slot = table.texel(placed.buffer, placed.offset, range, m.format, binding)?;
+    Ok(slot.index)
+}
+
 /// The push set binding of a buffer resource in a bindless program's stored translation.
 fn stored_buffer_slot(program: &GraphicsProgram, stage: GfxStage, res: usize) -> Result<u32, &'static str> {
     program.buffer_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)
@@ -1536,6 +1587,9 @@ fn check_program(program: &GraphicsProgram, stage: GfxStage, items: &[Item]) -> 
             Item::Sgpr { .. } => true,
             Item::Buffer { res, .. } => named(res, BindKind::Buffer),
             Item::Address { res } => program.addressed.contains(&(stage, res as u32)),
+            // An attribute is the code's own (its form is a function of the code); a texel buffer's stored row is looked up where its
+            // index is made (`texel_index`: `store_bindings_differ` when the store has none).
+            Item::Formatted { .. } => true,
             Item::Image { res, .. } => named(res, BindKind::Image),
             Item::Sampler { res, .. } => named(res, BindKind::Sampler),
             Item::CompareSampler { binding, res } => program.compare_samplers.contains(&(stage, res as u32, binding)),
@@ -1929,7 +1983,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         }
         for item in items {
             match *item {
-                Item::Buffer { res, .. } | Item::Address { res } if io.is_read(res) => {
+                Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } if io.is_read(res) => {
                     let r = match io.buffer(res) {
                         Ok((r, ..)) => r,
                         Err(e) => return (out, Some(e)),
@@ -2759,7 +2813,7 @@ impl DrawLane {
             let Some(io) = io else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } | Item::Address { res } => {
+                    Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
                         let (r, ..) = io.buffer(res)?;
                         needs.push(UseKey::Buffer { base: r.base, len: r.len, write: io.is_written(res) });
                     }
@@ -2808,7 +2862,7 @@ impl DrawLane {
             for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
                 let Some(io) = io else { continue };
                 for item in items {
-                    if let Item::Buffer { res, .. } | Item::Address { res } = *item {
+                    if let Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } = *item {
                         if !io.is_written(res) {
                             ranges.push(io.buffer(res)?.0);
                         }
@@ -2932,6 +2986,20 @@ impl DrawLane {
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
                         data.get_mut(ai..ai + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX]);
+                    }
+                    Item::Formatted { res } => {
+                        // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`); a texel buffer is a view
+                        // in the bindless table whose index the bind block holds.
+                        if io.fmt.form_of(res) == Some(Form::Texel) {
+                            let (r, stride, limit) = io.buffer(res)?;
+                            let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                            let limits = self.dev.fmt_limits();
+                            let index = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
+                            let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                            let len = r.len.min(u64::from(u32::MAX)) as u32;
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
+                        }
                     }
                     Item::Buffer { binding, res } => {
                         // A bindless translation numbers its push set bindings without the table's images: the stored row's slot.
@@ -3407,7 +3475,7 @@ impl DrawLane {
             let Some(io) = io else { continue };
             for item in items {
                 match *item {
-                    Item::Buffer { res, .. } | Item::Address { res } => {
+                    Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => {
                         let (r, ..) = io.buffer(res)?;
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;

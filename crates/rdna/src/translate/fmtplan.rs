@@ -134,13 +134,18 @@ fn attribute_like(a: &Access) -> bool {
 ///
 /// Cost: compile time (one data flow over the program, `export_class::fetch_accesses`), once per program.
 pub fn format_plan(code: &[Inst], plan: &Plan, vertex: bool) -> Result<FormatPlan, &'static str> {
-    let mut out = FormatPlan::default();
     if !plan.resources.iter().any(|r| r.kind == ResKind::Buffer && r.formatted) {
-        return Ok(out);
+        return Ok(FormatPlan::default());
     }
     let accesses = export_class::fetch_accesses(code, vertex);
-    let res_of = |a: &Access| plan.inst_res.get(&a.pc).map(|&(r, _)| r);
-    for a in &accesses {
+    let formatted: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Buffer && r.formatted).map(|(i, _)| i).collect();
+    decide(&accesses, &formatted, &|pc| plan.inst_res.get(&pc).map(|&(r, _)| r), vertex)
+}
+
+/// The form of each formatted resource from its accesses (`res_of`: the resource an instruction at a pc reads).
+fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Option<usize>, vertex: bool) -> Result<FormatPlan, &'static str> {
+    let mut out = FormatPlan::default();
+    for a in accesses {
         if a.lds || a.tfe {
             return Err(refusal::LDS_TFE);
         }
@@ -148,11 +153,8 @@ pub fn format_plan(code: &[Inst], plan: &Plan, vertex: bool) -> Result<FormatPla
             return Err(refusal::D16);
         }
     }
-    for (i, r) in plan.resources.iter().enumerate() {
-        if r.kind != ResKind::Buffer || !r.formatted {
-            continue;
-        }
-        let mine: Vec<&Access> = accesses.iter().filter(|a| res_of(a) == Some(i)).collect();
+    for &i in formatted {
+        let mine: Vec<&Access> = accesses.iter().filter(|a| res_of(a.pc) == Some(i)).collect();
         if mine.is_empty() {
             continue;
         }
@@ -191,5 +193,80 @@ pub fn unknown_why(a: &Access) -> &'static str {
         ALL => "no_typed_use",
         c if c == S | U => "signed_and_unsigned",
         _ => "float_and_integer",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use export_class::{IX_OTHER, I};
+
+    fn access(pc: u32, class: u8, index: u8) -> Access {
+        Access { pc, store: false, own_format: None, d16: false, comps: 4, idxen: true, offen: false, offset: 0, soffset: 128, lds: false, tfe: false, srsrc: 0, index, class }
+    }
+
+    fn plan_of(accesses: &[Access], vertex: bool) -> Result<FormatPlan, &'static str> {
+        // Every access reads resource `srsrc / 4`.
+        decide(accesses, &[0, 1, 2], &|pc| accesses.iter().find(|a| a.pc == pc).map(|a| usize::from(a.srsrc / 4)), vertex)
+    }
+
+    #[test]
+    fn a_vertex_load_by_the_hardware_id_is_an_attribute_in_program_order() {
+        let mut b = access(8, U, IX_INSTANCE);
+        b.srsrc = 4;
+        let a = access(2, F, IX_VERTEX);
+        let p = plan_of(&[b, a], true).unwrap();
+        assert_eq!(p.forms, vec![(0, Form::Attribute), (1, Form::Attribute)]);
+        assert_eq!(p.attrs.iter().map(|x| (x.pc, x.location, x.class, x.instance)).collect::<Vec<_>>(), vec![(2, 0, NumClass::Float, false), (8, 1, NumClass::Uint, true)]);
+        assert!(p.texels.is_empty());
+    }
+
+    #[test]
+    fn any_other_formatted_access_is_a_texel_buffer_element() {
+        // Not the vertex stage; a computed index; a store; a byte offset in a register.
+        let a = access(2, F, IX_VERTEX);
+        assert_eq!(plan_of(&[a.clone()], false).unwrap().forms, vec![(0, Form::Texel)]);
+        let b = access(2, F, IX_OTHER);
+        assert_eq!(plan_of(&[b], true).unwrap().forms, vec![(0, Form::Texel)]);
+        let mut c = access(2, U, IX_VERTEX);
+        c.store = true;
+        let p = plan_of(&[c], true).unwrap();
+        assert_eq!((p.forms.clone(), p.texel_of(0)), (vec![(0, Form::Texel)], Some((NumClass::Uint, true))));
+        let mut d = access(2, F, IX_VERTEX);
+        d.offen = true;
+        assert_eq!(plan_of(&[d], true), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
+        // One resource with an attribute load and a computed one is a texel buffer: one form per resource.
+        assert_eq!(plan_of(&[a, access(4, F, IX_OTHER)], true).unwrap().forms, vec![(0, Form::Texel)]);
+    }
+
+    #[test]
+    fn a_class_the_code_does_not_name_is_refused_by_name_and_an_mtbuf_format_names_its_own() {
+        assert_eq!(plan_of(&[access(2, ALL, IX_VERTEX)], true), Err(refusal::ATTR_CLASS_UNKNOWN));
+        assert_eq!(plan_of(&[access(2, I, IX_VERTEX)], true), Err(refusal::ATTR_CLASS_UNKNOWN));
+        assert_eq!(plan_of(&[access(2, ALL, IX_OTHER)], true), Err(refusal::TEXEL_CLASS_UNKNOWN));
+        let mut m = access(2, ALL, IX_VERTEX);
+        // An MTBUF instruction's own format says the class (a format whose number type is unsigned integer).
+        let uint = (0..128u16).find(|&id| crate::format::gfx10(id).is_some_and(|f| f.num == crate::format::Num::Uint)).unwrap();
+        m.own_format = Some(uint);
+        assert_eq!(plan_of(&[m], true).unwrap().attrs[0].class, NumClass::Uint);
+        // Two classes on one texel resource.
+        let mut x = access(2, F, IX_OTHER);
+        x.srsrc = 8;
+        let mut y = access(4, U, IX_OTHER);
+        y.srsrc = 8;
+        assert_eq!(plan_of(&[x, y], true), Err(refusal::TEXEL_CLASS_MIXED));
+    }
+
+    #[test]
+    fn lds_tfe_and_d16_accesses_are_refused_by_name() {
+        let mut a = access(2, F, IX_VERTEX);
+        a.lds = true;
+        assert_eq!(plan_of(&[a], true), Err(refusal::LDS_TFE));
+        let mut a = access(2, F, IX_VERTEX);
+        a.tfe = true;
+        assert_eq!(plan_of(&[a], true), Err(refusal::LDS_TFE));
+        let mut a = access(2, F, IX_VERTEX);
+        a.d16 = true;
+        assert_eq!(plan_of(&[a], true), Err(refusal::D16));
     }
 }

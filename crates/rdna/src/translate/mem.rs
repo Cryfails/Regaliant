@@ -1725,6 +1725,9 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let z = tr.u(0);
     let coord = e(tr.b.select(u, None, inr, at, z))?;
     let p = tr.bindless_element(ir.var, ir.img_ty, ir.bind.ok_or("a texel buffer without its index")?)?;
+    if tr.spec.batched {
+        tr.b.capability(if ir.storage { Capability::StorageTexelBufferArrayNonUniformIndexing } else { Capability::UniformTexelBufferArrayNonUniformIndexing });
+    }
     let image = e(tr.b.load(ir.img_ty, None, p, None, []))?;
     let vd = ins.vdst() as u32;
     if !acc.store {

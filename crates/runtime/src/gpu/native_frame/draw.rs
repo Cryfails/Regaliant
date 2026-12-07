@@ -2045,7 +2045,14 @@ impl DrawLane {
                     match guest.prov(p, &s.user, s.code_base) {
                         Ok(v) => w[k] = v,
                         Err(e) => {
-                            unread.get_or_insert(if e.verdict == super::compute::refusal::DESC_NOT_PROVEN { save_kind_name(&e.hole) } else { e.verdict });
+                            // A store's descriptor word a shader of the frame wrote: the write goes where the device resolves, which the CPU cannot bound.
+                            unread.get_or_insert(if e.verdict == super::compute::refusal::DESC_NOT_PROVEN {
+                                save_kind_name(&e.hole)
+                            } else if e.verdict == super::compute::refusal::DESC_GPU_WRITTEN_LOAD {
+                                super::compute::refusal::DESC_GPU_WRITTEN_STORE
+                            } else {
+                                e.verdict
+                            });
                         }
                     }
                 }

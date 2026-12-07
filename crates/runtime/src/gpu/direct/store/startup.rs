@@ -25,6 +25,8 @@ static PATHS: OnceLock<Paths> = OnceLock::new();
 pub(in crate::gpu::native_pass) const P7_STORE_MAGIC: &[u8; 8] = b"DSA7B005";
 
 const MAX_PROGRAMS: usize = 512; // Existing startup admission bound.
+/// The pairs a shared store loaded by the saved-frame replay admits (handles are u16).
+const SHARED_MAX_PROGRAMS: usize = 16384;
 const MAX_ARENA_ROWS: usize = 2 * MAX_PROGRAMS * recipe::MAX_ROWS;
 const _: () = assert!(MAX_ARENA_ROWS <= u32::MAX as usize);
 
@@ -355,6 +357,10 @@ pub(in crate::gpu) struct NativeStore {
     /// The loaded pairs by the code hashes of their stages and the form of the vertex stage (`Spec::base_instance_sgpr`), made at the
     /// first `graphics_variants` and never changed after (the pairs are loaded before the first lookup).
     by_code: OnceLock<BTreeMap<(u64, Option<u64>, Option<u16>), Vec<u64>>>,
+    /// How many pairs this store admits: None the game's startup bound (`MAX_PROGRAMS`), Some a shared store the replay loads (a save's
+    /// list holds a pair in each vertex form and in the dyn_buffers form, and every pair costs its shader objects, at most
+    /// `SHARED_MAX_PROGRAMS` for the u16 handles).
+    cap: Option<usize>,
 }
 
 /// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
@@ -550,7 +556,7 @@ impl NativeStore {
         &mut self, c: &runtime_vk::Ctx, d: &Device, folder: &Folder, captured: u64, id: u64,
         program: &super::Program, modules: Modules, incompatible: &mut u64, missing: &mut u64,
     ) -> Result<Result<u64, Poison>, String> {
-        if self.programs.len() >= MAX_PROGRAMS {
+        if self.programs.len() >= self.cap.unwrap_or(MAX_PROGRAMS) {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
@@ -742,6 +748,7 @@ impl NativeStore {
             return Err(format!("the shared store has no key list for {name}"));
         }
         let mut store = Self::default();
+        store.cap = Some(SHARED_MAX_PROGRAMS);
         store.note_conflicts(root.conflict_keys()?);
         let (mut incompatible, mut missing) = (0, 0);
         for &key in &keys.graphics {

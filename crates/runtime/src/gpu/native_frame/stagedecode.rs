@@ -10,10 +10,11 @@
 
 use super::compute::{self, AgcRegistry, GuestRange, Lookup, ProgramRegistry, content_hash, program_extent, refusal as cs_refusal};
 use super::draw::{CodeStore, Instance, StageIo, StageMem, StagePair, Stages, code_changed, instance_of_header, refusal};
-use super::guest::{Guest, Why};
+use super::guest::{Addr, Guest, Val, Why};
 use super::issue::seam::{Arena, BufRef, Unrun};
 use super::issue::taint::{StandIn, stand_in_of_lax};
 use super::regs::Regs;
+use super::resolve::{Chain, GpuRes, Job, Kind, Src};
 use super::targets;
 use crate::gpu::desc::{Resolved, Tsharp, Vsharp};
 use crate::gpu::native_pass::direct::store::fromsave::{self, PushFits, Stage, StageView};
@@ -122,6 +123,11 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
         let lands = i.branch_target().is_none_or(|t| t < end && insts.iter().any(|j| j.pc == t));
         !indirect && lands
     })
+}
+
+/// Whether a stage has a buffer or a global base: the resources the dyn_buffers form reads by device address.
+fn addressable(plan: &Plan) -> bool {
+    plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global))
 }
 
 /// The binding number the pixel stage's bindings start at (the translator's contract: the stages share one set).
@@ -286,6 +292,14 @@ fn refused(w: Why) -> Refuse {
     }
 }
 
+/// A stage prepared as far as its spec: everything but the translation.
+struct Pre {
+    code: Arc<Code>,
+    planned: Arc<Planned>,
+    spec: Spec,
+    facts: Arc<Facts>,
+}
+
 /// One prepared stage.
 pub struct NativeStage {
     pub code: Arc<Code>,
@@ -293,6 +307,9 @@ pub struct NativeStage {
     pub resources: Vec<Resolved>,
     pub reads: Vec<(u64, u64)>,
     pub sgpr_data: Vec<u32>,
+    loads: Vec<Job>,
+    /// The resources whose descriptor words a shader of the frame wrote (the device resolves them before the draw).
+    gpu: Vec<GpuRes>,
 }
 
 impl StageView for NativeStage {
@@ -318,14 +335,17 @@ impl StageView for NativeStage {
 
 impl NativeStage {
     pub fn io(&self) -> StageIo {
-        StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone())
+        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
+        io.gpu_loads.clone_from(&self.loads);
+        io.gpu_res.clone_from(&self.gpu);
+        io
     }
 }
 
 /// Whether the descriptors of these stages fit a push layout: the engine's switch and the device's limit
 /// (`maxPushDescriptors`, VkPhysicalDevicePushDescriptorPropertiesKHR).
 pub fn push_fits(outs: &[&Output]) -> bool {
-    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o)).sum::<u32>() <= DeviceFacts::of_device().max_push
+    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>() <= DeviceFacts::of_device().max_push
 }
 
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the
@@ -370,15 +390,11 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
 struct Tried<'a> {
     inner: &'a dyn Arena,
     ranges: RefCell<Vec<(u64, u64)>>,
-    /// `--run-all` (stand-in `desc_words_saved_bytes`): a range device work wrote reads as the CPU view holds it.
-    saved: bool,
-    /// The reads that took it (address, length).
-    stood: RefCell<Vec<(u64, u64)>>,
 }
 
 impl<'a> Tried<'a> {
-    fn new(inner: &'a dyn Arena, saved: bool) -> Tried<'a> {
-        Tried { inner, ranges: RefCell::new(Vec::new()), saved, stood: RefCell::new(Vec::new()) }
+    fn new(inner: &'a dyn Arena) -> Tried<'a> {
+        Tried { inner, ranges: RefCell::new(Vec::new()) }
     }
 
     fn note(&self, r: GuestRange) {
@@ -397,16 +413,14 @@ impl Arena for Tried<'_> {
     }
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.note(r);
-        if self.saved {
-            if self.inner.gpu_written(r) && self.inner.locate(r).is_ok() {
-                self.stood.borrow_mut().push((r.base, r.len));
-            }
-            return self.inner.read_stand_in(r, out);
-        }
         self.inner.read(r, out)
     }
     fn gpu_written(&self, r: GuestRange) -> bool {
-        self.inner.gpu_written(r)
+        let written = self.inner.gpu_written(r);
+        if written {
+            self.note(r);
+        }
+        written
     }
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.inner.gpu_written_pieces(r)
@@ -450,10 +464,19 @@ struct ProgramRead {
 struct Facts {
     spec_resources: Vec<ResSpec>,
     resources: Vec<Resolved>,
-    sgpr: Result<Vec<u32>, Refuse>,
+    /// The resources a shader of the frame wrote the descriptors of: their entries of `spec_resources` and `resources` are
+    /// placeholders (a sampler's spec is known, an image's comes from the stored pair, `stages`).
+    gpu: Vec<GpuRes>,
+    sgpr: Result<SgprBlock, Refuse>,
     reads: Vec<(u64, u64)>,
     /// `--run-all`: the stand-ins the reads took (none otherwise).
     stood: Vec<StandIn>,
+}
+
+#[derive(Clone)]
+struct SgprBlock {
+    words: Vec<u32>,
+    loads: Vec<Job>,
 }
 
 /// Everything the arena-reading part of a stage's decode is a function of: the program (by content hash, with the plan's
@@ -468,8 +491,6 @@ struct MemoKey {
     user: [u32; 32],
     /// The submission the draw is in: a page the CPU rewrote reads as that submission's version (a replay; None live).
     sub: Option<u32>,
-    /// `--run-all`: the decode is the one made with the stand-in that reads device-written ranges as the CPU view holds them.
-    saved: bool,
 }
 
 /// The answer for a key, with the arena stamp it was made at and every range it tried. It stands while no page of
@@ -606,9 +627,6 @@ pub struct NativeStages {
     /// `reads` lists, `Guest::lax`); the scratch is where the guest notes them.
     run_all: bool,
     lax_scratch: RefCell<Vec<(u64, &'static str)>>,
-    /// `--run-all`: the asks to read device results back are used up: a stage's words in device-written ranges read as the CPU
-    /// view holds them (stand-in `desc_words_saved_bytes`), set by the draw lane for one retry.
-    saved_bytes: bool,
     /// The guest address of the word the last refusal is about, when it is a range device work wrote (`Refuse::addr`).
     last_addr: Option<u64>,
     /// The stand-ins the stages of the last `prepare` took (`--run-all`).
@@ -647,7 +665,6 @@ impl NativeStages {
             none: Unrun::default(),
             run_all: false,
             lax_scratch: RefCell::new(Vec::new()),
-            saved_bytes: false,
             last_addr: None,
             stand_now: Vec::new(),
             last_error: None,
@@ -668,7 +685,7 @@ impl NativeStages {
         }
         let stamp = mem.arena.content_stamp();
         let lookup = self.registry.lookup(addr);
-        let tried = Tried::new(mem.arena, false);
+        let tried = Tried::new(mem.arena);
         let made = self.read_program(&tried, addr, lookup);
         let seen = stamp.map(|s| (s, tried.ranges.take()));
         self.code.insert(addr, ProgramRead { result: made.clone(), lookup, seen });
@@ -843,6 +860,7 @@ impl NativeStages {
             marks_untouched: self.device.marks_untouched,
             touch_test: self.device.touch_test,
             pkrtz_rtz: o.pkrtz_rtz,
+            bindless: false,
             mark_twice: false,
             touch_twice: false,
             part_twice: false,
@@ -857,8 +875,8 @@ impl NativeStages {
         }
     }
 
-    /// One stage: its program, plan, resources, translation and SGPR data block.
-    fn stage(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<NativeStage, Refuse> {
+    /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
+    fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
         let (mut spec, user_data) = match kind {
             StageKind::Vertex => (self.vertex_spec(regs, base_instance), GS_USER_DATA),
             _ => (self.pixel_spec(regs)?, PS_USER_DATA),
@@ -866,23 +884,89 @@ impl NativeStages {
         let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
         let code = self.program(mem, addr)?;
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
-        let plan = &planned.plan;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
-        let resources = facts.resources.clone();
-        Self::depth_views(mem, &planned, &resources, &mut spec);
-        let tr = self.translation(&code, plan, spec)?;
-        let sgpr_data = facts.sgpr.clone()?;
-        Ok(NativeStage { code, tr, resources, reads: facts.reads.clone(), sgpr_data })
+        Self::depth_views(mem, &planned, &facts.resources, &mut spec);
+        Ok(Pre { code, planned, spec, facts })
+    }
+
+    /// The stage's translation and SGPR data block, with the specs (`gpu_specs`, by plan resource) of the images a shader of
+    /// the frame wrote the descriptors of.
+    fn stage_post(&mut self, pre: Pre, gpu_specs: &[(usize, ResSpec)], addressed: bool) -> Result<NativeStage, Refuse> {
+        let Pre { code, planned, mut spec, facts } = pre;
+        for &(res, s) in gpu_specs {
+            spec.resources[res] = s;
+        }
+        // The dyn_buffers form: a stage with a buffer or a global base reads them by device address (the draw whose V# a
+        // shader of the frame wrote has no descriptor to give the program), a stage with none is the same in both forms.
+        spec.addresses = addressed && addressable(&planned.plan);
+        let tr = self.translation(&code, &planned.plan, spec)?;
+        let SgprBlock { words: sgpr_data, loads } = facts.sgpr.clone()?;
+        Ok(NativeStage { code, tr, resources: facts.resources.clone(), reads: facts.reads.clone(), sgpr_data, loads, gpu: facts.gpu.clone() })
+    }
+
+    /// The draw's two stages in one vertex form (`slot`: an indirect draw's start-instance slot). The specs of the images and buffers a
+    /// shader of the frame wrote the descriptors of are the stored pair's: of the pairs of these two programs and this form, the one
+    /// whose specs of every other resource are the draw's (`seam::GfxVariant`). A draw with a buffer a shader wrote the V# of takes
+    /// a pair in the dyn_buffers form (`Spec::addresses`: the stages read their buffers by device address), any other draw one in
+    /// the plain form. None: `desc_gpu_variant_missing`; two that differ in what they give those resources:
+    /// `desc_gpu_variant_ambiguous`. A pair that differs in anything else is no pair of the key.
+    /// `forms`: the vertex forms the stored pair may be in (the plain draw's stage is also the indirect one's: a pair of the
+    /// base-instance form gives the same specs).
+    fn stages(&mut self, regs: &Regs, mem: &StageMem<'_>, vs_addr: u64, ps_addr: u64, slot: Option<u8>, forms: &[Option<u8>]) -> Result<(NativeStage, Option<NativeStage>), Refuse> {
+        let vs = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, slot.map(u16::from))?;
+        let ps = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None)?) } else { None };
+        let wild = |p: &Pre, kind: Kind| -> Vec<usize> { p.facts.gpu.iter().filter(|g| g.kind == kind).map(|g| g.res).collect() };
+        let (vwi, pwi) = (wild(&vs, Kind::Image), ps.as_ref().map(|p| wild(p, Kind::Image)).unwrap_or_default());
+        let (vwb, pwb) = (wild(&vs, Kind::Buffer), ps.as_ref().map(|p| wild(p, Kind::Buffer)).unwrap_or_default());
+        let addressed = !vwb.is_empty() || !pwb.is_empty();
+        let (mut vgpu, mut pgpu): (Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>) = (Vec::new(), Vec::new());
+        if !vwi.is_empty() || !pwi.is_empty() || addressed {
+            let store = mem.shaders.ok_or(failed(super::resolve::refusal::VARIANT_MISSING))?;
+            let (vw, pw): (Vec<usize>, Vec<usize>) = ([&vwi[..], &vwb[..]].concat(), [&pwi[..], &pwb[..]].concat());
+            let same = |spec: &[ResSpec], cand: &[ResSpec], wild: &[usize]| cand.len() == spec.len() && (0..spec.len()).all(|i| wild.contains(&i) || cand[i] == spec[i]);
+            // A resource the device resolves has the kind of spec its plan resource has in the stored pair.
+            let kinds = |cand: &[ResSpec], images: &[usize], buffers: &[usize]| images.iter().all(|&i| matches!(cand[i], ResSpec::Image { .. })) && buffers.iter().all(|&i| matches!(cand[i], ResSpec::Buffer { .. }));
+            let mut found: Vec<(Vec<(usize, ResSpec)>, Vec<(usize, ResSpec)>)> = Vec::new();
+            let cands: Vec<_> = forms.iter().flat_map(|&f| store.graphics_variants(vs.code.hash, ps.as_ref().map(|p| p.code.hash), f)).filter(|v| v.addresses == addressed).collect();
+            for v in cands {
+                let ok_v = same(&vs.spec.resources, &v.vertex, &vw) && kinds(&v.vertex, &vwi, &vwb);
+                let ok_p = match (&ps, &v.pixel) {
+                    (Some(p), Some(c)) => same(&p.spec.resources, c, &pw) && kinds(c, &pwi, &pwb),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if ok_v && ok_p {
+                    let a = (vw.iter().map(|&i| (i, v.vertex[i])).collect(), pw.iter().map(|&i| (i, v.pixel.as_ref().map(|c| c[i]).unwrap_or(ResSpec::Sampler))).collect());
+                    if !found.contains(&a) {
+                        found.push(a);
+                    }
+                }
+            }
+            match found.len() {
+                0 => {
+                    // The store builder's row: this pair, in this form (`resolve::want_rows`).
+                    super::resolve::note_gfx_want(vs.code.hash, ps.as_ref().map(|p| p.code.hash), slot, addressed);
+                    return Err(failed(super::resolve::refusal::VARIANT_MISSING));
+                }
+                1 => (vgpu, pgpu) = found.remove(0),
+                _ => return Err(failed(super::resolve::refusal::VARIANT_AMBIGUOUS)),
+            }
+        }
+        let vs = self.stage_post(vs, &vgpu, addressed)?;
+        let ps = match ps {
+            Some(p) => Some(self.stage_post(p, &pgpu, addressed)?),
+            None => None,
+        };
+        Ok((vs, ps))
     }
 
     /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
     /// everything they are a function of ([`MemoKey`]) while no page of the ranges the earlier decode tried changed since
     /// (the arena's own stamps; an arena with none is read every time). The reads go through [`Guest`] as before, logged.
     fn facts(&mut self, mem: &StageMem<'_>, code: &Code, planned: &Planned, user: &[u32; 32], addr: u64, counts: (u16, u16)) -> Result<Arc<Facts>, Refuse> {
-        let saved = self.run_all && self.saved_bytes;
-        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub, saved };
+        let key = MemoKey { code: code.hash, user_sgprs: counts.0, user_base: counts.1, addr, user: *user, sub: mem.sub };
         if let Some(m) = self.memo.get(&key) {
             if mem.arena.unchanged_since(&m.tried, m.stamp) {
                 return m.out.clone();
@@ -890,21 +974,21 @@ impl NativeStages {
         }
         // The stamp is taken before the first read: a change after it makes the answer stale, never fresh.
         let stamp = mem.arena.content_stamp();
-        let tried = Tried::new(mem.arena, saved);
+        let tried = Tried::new(mem.arena);
         self.log.borrow_mut().clear();
         self.lax_scratch.borrow_mut().clear();
         let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, written: &[], stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch), saved: false };
-            let (spec_resources, resources) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
+            let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());
-            // `--run-all`: what the reads took in place of a refusal (device-written words read as the CPU view holds them,
-            // words in an arena gap read as zero, an unbounded pointer given an extent).
-            let mut stood: Vec<StandIn> = tried.stood.borrow().iter().map(|&(a, _)| StandIn { addr: a, ..stand_in_of_lax("desc_block_gpu_written").unwrap() }).collect();
+            // `--run-all`: what the reads took in place of a refusal (words in an arena gap read as zero, an unbounded pointer
+            // given an extent).
+            let mut stood: Vec<StandIn> = Vec::new();
             stood.extend(self.lax_scratch.borrow().iter().filter(|(_, k)| *k == "arena_gap").map(|&(a, k)| StandIn { addr: a, ..stand_in_of_lax(k).unwrap() }));
             stood.extend(stood_extent.borrow().iter().copied());
-            Ok(Arc::new(Facts { spec_resources, resources, sgpr, reads, stood }))
+            Ok(Arc::new(Facts { spec_resources, resources, gpu, sgpr, reads, stood }))
         })();
         if let Some(stamp) = stamp {
             self.memo.insert(key, Memo { stamp, tried: tried.ranges.take(), out: out.clone() });
@@ -930,14 +1014,53 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
+        let mut gpu: Vec<GpuRes> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             let mut w = [0u32; 8];
+            let mut words: Vec<Src> = Vec::with_capacity(res.dwords.len().min(8));
+            let mut any_gpu = false;
             for (k, p) in res.dwords.iter().take(8).enumerate() {
-                w[k] = guest.prov(p, user, addr).map_err(refused)?;
+                let v = guest.chain_prov(p, user, addr).map_err(refused)?;
+                match &v {
+                    Val::Known(word) => w[k] = *word,
+                    Val::Gpu(_) => any_gpu = true,
+                }
+                words.push(v.src());
+            }
+            if any_gpu {
+                // A descriptor a shader of the frame wrote is never decoded here: the device resolves it before the draw
+                // (`resolve.rs`), and what the CPU needs of it (its spec) comes from the stored pair (`stages`). A write through
+                // it, or a Global pointer, must be known to the CPU (barriers, ledgers).
+                if res.written || res.kind == ResKind::Global {
+                    return Err(failed(cs_refusal::DESC_GPU_WRITTEN_STORE));
+                }
+                match res.kind {
+                    ResKind::Image => {
+                        specs.push(ResSpec::Sampler);
+                        resources.push(Resolved::Image(Tsharp::decode(&[0; 8])));
+                        gpu.push(GpuRes { res: i, kind: Kind::Image, words });
+                    }
+                    ResKind::Sampler => {
+                        specs.push(ResSpec::Sampler);
+                        resources.push(Resolved::Sampler([0; 4]));
+                        gpu.push(GpuRes { res: i, kind: Kind::Sampler, words });
+                    }
+                    // A buffer a shader wrote the V# of is read by its device address (the dyn_buffers form of the pair): the
+                    // device resolves it before the draw, and its spec is the stored pair's (`stages`).
+                    ResKind::Buffer => {
+                        specs.push(ResSpec::Buffer { format: 0, dst_sel: 0 });
+                        resources.push(Resolved::Buffer(Vsharp::decode(&[0; 4])));
+                        gpu.push(GpuRes { res: i, kind: Kind::Buffer, words });
+                    }
+                    // The entries of an image table are found by the CPU reading the table: not through words it cannot read.
+                    ResKind::ImageTable => return Err(failed(super::resolve::refusal::REFUSED)),
+                    ResKind::Global => unreachable!("refused above"),
+                }
+                continue;
             }
             match res.kind {
                 ResKind::Buffer => {
@@ -1006,7 +1129,7 @@ impl NativeStages {
                 }
             }
         }
-        Ok((specs, resources))
+        Ok((specs, resources, gpu))
     }
 
     /// The translation of `code` under `spec`, made once per (program, spec): found by the spec's hash, then by full
@@ -1029,21 +1152,52 @@ impl NativeStages {
 
     /// The stage's SGPR data block: the user data, the scalar loads as read, the resource info blocks (their index
     /// range unchecked until the draw places them), the program's address.
-    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<Vec<u32>, Refuse> {
+    fn sgpr_block(guest: &Guest<'_>, plan: &Plan, user: &[u32; 32], addr: u64) -> Result<SgprBlock, Refuse> {
         let mut data = Vec::with_capacity((translate::sgpr_data_dwords(plan) as usize).max(translate::SGPR_DATA_USER as usize));
+        let mut loads = Vec::new();
         data.extend_from_slice(user);
         data.resize(translate::SGPR_DATA_USER as usize, 0);
-        for l in &plan.loads {
-            let start = data.len();
-            data.resize(start + l.dwords as usize, 0);
-            // A load whose pointer chain does not resolve, or a word the arena does not give (not proven, a gap, written
-            // by the GPU), is a named refusal: data the game never wrote is never used as if it did.
-            let base = guest.ptr(&l.ptr, user, addr).map_err(refused)?;
-            for k in 0..l.dwords as usize {
-                data[start + k] = guest.word(base + u64::from(l.offset) + 4 * k as u64).map_err(refused)?;
+        data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
+        for (load, out) in plan.loads.iter().zip(translate::load_offsets(plan)) {
+            let base = match guest.chain_ptr(&load.ptr, user, addr).map_err(refused)? {
+                Addr::Known(base) => base,
+                // The pointer itself is a word a shader wrote: the device follows the chain and copies the data (as a dispatch's
+                // load does). An address it cannot map is the kernel's `desc_gpu_unmapped`, a hole after the fence, with the
+                // data words zero.
+                Addr::Gpu(chain) => {
+                    loads.push(Job::load(Src::Chain(chain), load.offset, out, load.dwords));
+                    continue;
+                }
+            };
+            let base = base.checked_add(u64::from(load.offset)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+            let limit = base.checked_add(4 * u64::from(load.dwords)).ok_or(failed(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN))?;
+            let mut at = base;
+            while at < limit {
+                let start = at;
+                let dword = out + ((start - base) / 4) as u32;
+                match guest.word(at) {
+                    Ok(word) => {
+                        data[dword as usize] = word;
+                        at += 4;
+                    }
+                    Err(why) if why.verdict == cs_refusal::DESC_GPU_WRITTEN_LOAD && guest.gpu_written(at, 4) => {
+                        at += 4;
+                        while at < limit && guest.gpu_written(at, 4) {
+                            at += 4;
+                        }
+                        let range = GuestRange { base: start, len: at - start };
+                        // The draw checks this range's device address and skipped writers before issuing the copy.
+                        guest.arena.locate(range).map_err(failed)?;
+                        if let Some(kind) = guest.arena.save_hole(range) {
+                            return Err(failed(not_proven_detail(kind)));
+                        }
+                        guest.note_read(range);
+                        loads.push(Job::load(Src::Chain(Chain { base: start, ops: Vec::new() }), 0, dword, (range.len / 4) as u32));
+                    }
+                    Err(why) => return Err(refused(why)),
+                }
             }
         }
-        data.resize(translate::sgpr_data_dwords(plan) as usize, 0);
         let cb = translate::code_base_offset(plan) as usize;
         data[cb] = addr as u32;
         data[cb + 1] = (addr >> 32) as u32;
@@ -1051,13 +1205,14 @@ impl NativeStages {
         for k in 0..plan.resources.len() {
             data[ri + translate::RES_INFO_DWORDS as usize * k + 3] = u32::MAX;
         }
-        Ok(data)
+        Ok(SgprBlock { words: data, loads })
     }
 
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking
     /// the start instance.
     fn indirect_vertex(&mut self, regs: &Regs, mem: &StageMem<'_>, addr: u64, slot: u8) -> Result<NativeStage, Refuse> {
-        self.stage(StageKind::Vertex, regs, mem, addr, Some(u16::from(slot)))
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        self.stages(regs, mem, addr, ps_addr, Some(slot), &[Some(slot)]).map(|(vs, _)| vs)
     }
 
     /// Prepares the draw's stages (`Stages::prepare`), with the cause of a refusal in `last_error`.
@@ -1074,8 +1229,28 @@ impl NativeStages {
             this.last_addr = r.addr;
             r.name
         };
-        let vs = self.stage(StageKind::Vertex, regs, mem, vs_addr, None).map_err(|r| fail(self, r))?;
-        let ps = if ps_addr != 0 { Some(self.stage(StageKind::Fragment, regs, mem, ps_addr, None).map_err(|r| fail(self, r))?) } else { None };
+        let forms: &[Option<u8>] = match instance {
+            Instance::Slot(slot) => &[None, Some(slot)],
+            Instance::NoSlot | Instance::Unread => &[None],
+        };
+        let (vs, ps) = match self.stages(regs, mem, vs_addr, ps_addr, None, forms) {
+            Ok(stages) => stages,
+            // The store has no translation for the resources a shader of the frame wrote the descriptors of: what the draw writes
+            // still decides whether it needs one (`StagePair::deferred`).
+            Err(r) if r.detail == super::resolve::refusal::VARIANT_MISSING || r.detail == super::resolve::refusal::VARIANT_AMBIGUOUS => {
+                let marks = self.device.marks;
+                let vs_pre = self.stage_pre(StageKind::Vertex, regs, mem, vs_addr, None).map_err(|r| fail(self, r))?;
+                let ps_pre = if ps_addr != 0 { Some(self.stage_pre(StageKind::Fragment, regs, mem, ps_addr, None).map_err(|r| fail(self, r))?) } else { None };
+                self.last_error = Some(r.detail);
+                let pair = StagePair {
+                    vertex: StageIo::of_plan(vs_pre.code.hash, &vs_pre.planned.plan, marks),
+                    pixel: ps_pre.as_ref().map(|p| StageIo::of_plan(p.code.hash, &p.planned.plan, marks)),
+                    instance, header: vs_header.map(|h| h.0), key: None, key_indirect: None, deferred: Some(r.detail),
+                };
+                return Ok((pair, None, None));
+            }
+            Err(r) => return Err(fail(self, r)),
+        };
         self.book.note_code(vs_addr, vs.code.hash)?;
         if let Some(p) = &ps {
             self.book.note_code(ps_addr, p.code.hash)?;
@@ -1098,7 +1273,7 @@ impl NativeStages {
         } else {
             (None, None)
         };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, deferred: None };
         Ok((pair, Some(vs), ps))
     }
 }
@@ -1114,14 +1289,6 @@ impl Stages for NativeStages {
 
     fn set_run_all(&mut self, on: bool) {
         self.run_all = on;
-    }
-
-    fn last_gpu_written(&self) -> Option<u64> {
-        self.last_addr.filter(|_| self.last_error == Some(cs_refusal::DESC_BLOCK_GPU_WRITTEN))
-    }
-
-    fn set_saved_bytes(&mut self, on: bool) {
-        self.saved_bytes = on;
     }
 
     fn stand_ins(&self) -> Vec<StandIn> {
@@ -1330,7 +1497,7 @@ mod tests {
                 return Err("arena_gap");
             }
             if self.refused.get().is_some_and(|(a, l)| a < r.base + r.len && r.base < a + l) {
-                return Err("desc_block_gpu_written");
+                return Err("desc_gpu_written_load");
             }
             out.copy_from_slice(&self.bytes.borrow()[off..off + r.len as usize]);
             Ok(())
@@ -1389,7 +1556,7 @@ mod tests {
     }
 
     fn decode(lane: &mut NativeStages, mem: &Mem, regs: &Regs) -> Result<NativeStage, &'static str> {
-        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub: None }) {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub: None, shaders: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         }
@@ -1417,7 +1584,7 @@ mod tests {
         assert_eq!(facts_of(&first), facts_of(&fresh));
         // (The start-instance form of the same stage shares the memo.)
         let reads = mem.reads.get();
-        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None }, PROGRAM, 3).unwrap();
+        warm.indirect_vertex(&regs, &StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None }, PROGRAM, 3).unwrap();
         assert_eq!(mem.reads.get(), reads);
     }
 
@@ -1471,7 +1638,7 @@ mod tests {
         let rewrote = "cpu_rewrote_between_reads".to_string();
         let mut arena = Rewrote { mem: &mem, holes: vec![(rewrote.clone(), TABLE)], vers: vec![table_version(2, 4, BUFFER + 0x400, 0xAAAA), table_version(5, 6, BUFFER + 0x800, 0xBBBB)] };
         let regs = draw_regs(TABLE);
-        let at = |arena: &Rewrote, lane: &mut NativeStages, sub: Option<u32>| match lane.prepare_stages(&regs, &StageMem { arena, images: &NoImages, sub }) {
+        let at = |arena: &Rewrote, lane: &mut NativeStages, sub: Option<u32>| match lane.prepare_stages(&regs, &StageMem { arena, images: &NoImages, sub, shaders: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         };
@@ -1524,7 +1691,7 @@ mod tests {
     }
 
     fn decode_sub(lane: &mut NativeStages, mem: &Mem, regs: &Regs, sub: Option<u32>) -> Result<NativeStage, &'static str> {
-        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub }) {
+        match lane.prepare_stages(regs, &StageMem { arena: mem, images: &NoImages, sub, shaders: None }) {
             Ok((_, vs, _)) => Ok(vs.expect("a vertex stage")),
             Err(n) => Err(lane.last_error.unwrap_or(n)),
         }
@@ -1590,22 +1757,49 @@ mod tests {
         (at[four] as usize, at[one] as usize)
     }
 
-    /// Where the change matters: a scalar load word the arena gives as a gap or as written by the GPU is a named
-    /// refusal of the stage (and the draw), never a zero in the block; every refusal leaves nothing recorded.
+    /// A gap still refuses the scalar load; a readable word uses the ordinary SGPR data block.
     #[test]
-    fn a_scalar_load_word_that_is_a_gap_or_gpu_written_is_refused_by_name() {
+    fn a_scalar_load_word_that_is_a_gap_is_refused_by_name() {
         let registry = Arc::new(registered());
-        for (name, set) in [("arena_gap", 0), ("desc_block_gpu_written", 1)] {
-            let mem = Mem::new(true);
-            // (The descriptor words, TABLE..TABLE+0x10, stay readable: only the loaded word is the hole.)
-            if set == 0 { mem.gap.set(Some((TABLE + 0x10, 4))); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(Some((TABLE + 0x10, 4))) }
-            let mut lane = lane(&registry);
-            assert_eq!(decode(&mut lane, &mem, &draw_regs(TABLE)).err(), Some(name), "{name}");
-            assert_eq!(lane.last_error, Some(name), "{name}");
-            // The same draw with the word readable again prepares.
-            if set == 0 { mem.gap.set(None); mem.vers.changed(TABLE + 0x10, TABLE + 0x14) } else { mem.refuse(None) }
-            assert!(decode(&mut lane, &mem, &draw_regs(TABLE)).is_ok(), "{name} readable");
+        let mem = Mem::new(true);
+        mem.gap.set(Some((TABLE + 0x10, 4)));
+        mem.vers.changed(TABLE + 0x10, TABLE + 0x14);
+        let mut lane = lane(&registry);
+        assert_eq!(decode(&mut lane, &mem, &draw_regs(TABLE)).err(), Some("arena_gap"));
+        assert_eq!(lane.last_error, Some("arena_gap"));
+        mem.gap.set(None);
+        mem.vers.changed(TABLE + 0x10, TABLE + 0x14);
+        assert!(decode(&mut lane, &mem, &draw_regs(TABLE)).unwrap().loads.is_empty());
+    }
+
+    /// The draw's scalar load is patched from the device. Its other scalar words keep their ordinary CPU data.
+    #[test]
+    fn a_scalar_load_word_a_shader_wrote_is_resolved_on_the_device() {
+        struct Written<'a>(&'a Mem);
+        impl Arena for Written<'_> {
+            fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+                // (The arena holds the words the shader wrote, at a device address of its own.)
+                Ok(crate::gpu::native_frame::issue::seam::BufRef { buffer: ash::vk::Buffer::null(), offset: 0, len: r.len })
+            }
+            fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+                assert!(!self.gpu_written(r), "GPU-written word was read by the CPU");
+                self.0.read(r, out)
+            }
+            fn save_hole(&self, r: GuestRange) -> Option<&str> {
+                self.0.save_hole(r)
+            }
+            fn gpu_written(&self, r: GuestRange) -> bool {
+                r.base < TABLE + 0x14 && TABLE + 0x10 < r.base + r.len
+            }
         }
+        let (mem, registry) = (Mem::new(true), Arc::new(registered()));
+        let arena = Written(&mem);
+        let mut lane = lane(&registry);
+        let made = lane.prepare_stages(&draw_regs(TABLE), &StageMem { arena: &arena, images: &NoImages, sub: None, shaders: None });
+        let (pair, vertex, _) = made.unwrap_or_else(|e| panic!("{e}: {:?}", lane.last_error));
+        let (four, one) = load_at(&vertex.unwrap());
+        assert_eq!(pair.vertex.gpu_loads, [Job::load(Src::Chain(Chain { base: TABLE + 0x10, ops: Vec::new() }), 0, one as u32, 1)]);
+        assert_eq!(pair.vertex.sgpr_data[four..four + 4], vsharp(BUFFER, 64));
     }
 
     /// Where it must change nothing: a block made of proven words only holds the user data, the loaded word and the

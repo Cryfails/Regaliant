@@ -102,6 +102,8 @@ pub(crate) mod refusal {
     pub const TRANSLATE_REFUSED: &str = "translate_refused";
     pub const TRANSLATOR_WARNING: &str = "translator_warning";
     pub const BINDING_UNSUPPORTED: &str = "compute_binding_unsupported";
+    /// An image table in a program that is not in the bindless form (its entries are elements of the bindless table's array).
+    pub const IMAGE_TABLE: &str = "compute_image_table";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
@@ -329,6 +331,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         marks_untouched: false,
         touch_test: false,
         pkrtz_rtz: true,
+        bindless: false,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -366,17 +369,22 @@ pub(crate) struct Lowered {
     pub warnings: Vec<String>,
 }
 
-fn binding_refusal(kind: BindingKind) -> Option<&'static str> {
+fn binding_refusal(kind: BindingKind, bindless: bool, addresses: bool) -> Option<&'static str> {
     Some(match kind {
         // The loop watchdog (`Output::bindings`, a scratch buffer the translation writes when an invocation
         // leaves a loop that ran too long) is a PC safety binding, not the game's: the layout carries it, the
         // recipe does not (`ComputeProgram::watchdog`), and whoever records the dispatch binds a buffer there.
         BindingKind::SgprData | BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Image(_)
             | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_)
-            | BindingKind::ImageArray(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
+            | BindingKind::Sampler(_) | BindingKind::CompareSampler(_) | BindingKind::Watchdog => return None,
+        // An image table of a bindless program: its entries are elements of the bindless set's array (`Spec::bindless`).
+        BindingKind::ImageArray(_) if bindless => return None,
+        BindingKind::ImageArray(_) => "image_array",
         BindingKind::Gds => "gds",
         BindingKind::Debug => "debug",
         BindingKind::LodStats => "lod_stats",
+        // A buffer read by its device address: the dyn_buffers variant (`Spec::addresses`, bindless only).
+        BindingKind::Address(_) if bindless && addresses => return None,
         BindingKind::Address(_) => "address",
         BindingKind::Marks => "marks",
     })
@@ -462,6 +470,22 @@ pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) ->
 /// None where no dispatch has been seen: plain buffers and global bases take their defaults and any
 /// other resource refuses `resource_spec_unknown`.
 pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_in(capture, wave64, resources, super::tool::bindless_records())
+}
+
+/// `lower`, in the bindless form (`Spec::bindless`: images and samplers are elements of the bindless set, the program's own
+/// set holds the rest, and an image table has a table block) or the plain one (which refuses an image table by name).
+pub(crate) fn lower_in(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, bindless, false)
+}
+
+/// `lower_in`, optionally the dyn_buffers form (`Spec::addresses`, the bindless form only): the program's buffers are read
+/// through device addresses the dispatch writes into its SGPR block (or a resolver kernel does, for a V# a shader wrote), so
+/// no descriptor of the program's own set is a buffer.
+pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool) -> Result<Lowered, Refusal> {
+    if addresses && !bindless {
+        return Err(Refusal::new(refusal::BINDING_UNSUPPORTED));
+    }
     let regs = ComputeRegs::read(&capture.header)?;
     if regs.num_thread.iter().any(|&w| w >> 16 != 0) {
         return Err(Refusal::new(refusal::PARTIAL_GROUP));
@@ -487,6 +511,9 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }
+    if !bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
+        return Err(Refusal::new(refusal::IMAGE_TABLE));
+    }
     let specs: Vec<ResSpec> = match resources {
         Some(given) => {
             if given.len() != plan.resources.len() {
@@ -498,7 +525,9 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
             default_resource(res).ok_or_else(|| Refusal::with(refusal::RESOURCE_SPEC_UNKNOWN, i.to_string()))
         }).collect::<Result<_, _>>()?,
     };
-    let spec = native_spec(&regs, wave64, specs);
+    let mut spec = native_spec(&regs, wave64, specs);
+    spec.bindless = bindless;
+    spec.addresses = addresses;
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
@@ -506,7 +535,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }
     for binding in &translated.out.bindings {
-        if let Some(name) = binding_refusal(binding.kind) {
+        if let Some(name) = binding_refusal(binding.kind, spec.bindless, spec.addresses) {
             return Err(Refusal::with(refusal::BINDING_UNSUPPORTED, name));
         }
     }
@@ -518,7 +547,7 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     // device may report (VK_KHR_push_descriptor: the limit's minimum is 32), so one stored program serves every device;
     // a program with more (an image table is 64 sampled images, a per-mip storage image 16 views) takes an ordinary
     // descriptor set, which the dispatch allocates and writes (`VkGpu::dispatch`).
-    let push = super::layout::descriptor_total(&translated.out) <= PUSH_DESCRIPTORS_GUARANTEED;
+    let push = super::layout::descriptor_total(&translated.out, spec.bindless) <= PUSH_DESCRIPTORS_GUARANTEED;
     let (flags, sgpr_pc, bindings) = super::layout::compute_layout(&translated, push);
     let watchdog = translated.out.bindings.iter().find(|b| b.kind == BindingKind::Watchdog).map(|b| b.binding);
     // The recipe describes the game's inputs: the watchdog's slot is left out of the layout it is checked against.
@@ -549,7 +578,8 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
             ResKind::Buffer | ResKind::Global => contract::BindKind::Buffer,
             ResKind::Image => contract::BindKind::Image,
             ResKind::Sampler => contract::BindKind::Sampler,
-            ResKind::ImageTable => contract::BindKind::ImageTable,
+            ResKind::ImageTable if spec.bindless => contract::BindKind::ImageTable,
+            ResKind::ImageTable => return Err(Refusal::new(refusal::IMAGE_TABLE)),
         };
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
@@ -620,7 +650,7 @@ impl ComputeProgram {
             return Err("stored code does not match its hash".into());
         }
         let spec = self.cs.key_spec()?;
-        if spec.stage != Stage::Compute || spec.sgpr_pc.is_some() || spec.batched || spec.addresses {
+        if spec.stage != Stage::Compute || spec.sgpr_pc.is_some() || spec.batched || (spec.addresses && !spec.bindless) {
             return Err("not a native compute spec".into());
         }
         if self.flags != if self.push { push } else { 0 } {
@@ -823,6 +853,8 @@ pub(crate) struct Facts {
     /// Two programs equal in these and in every field above but `program_id` are one program (`same_program`).
     pub spec: String,
     pub spirv_hash: u64,
+    /// The dyn_buffers form (`Spec::addresses`): the program reads its buffers by device address.
+    pub addresses: bool,
 }
 
 impl Facts {
@@ -835,7 +867,7 @@ impl Facts {
             && self.bindings == other.bindings && self.modifier == other.modifier
             && self.from_registers == other.from_registers && self.push == other.push && self.sgpr_pc == other.sgpr_pc
             && self.layout == other.layout && self.watchdog == other.watchdog
-            && self.resources == other.resources && self.spec == other.spec && self.spirv_hash == other.spirv_hash
+            && self.resources == other.resources && self.spec == other.spec && self.spirv_hash == other.spirv_hash && self.addresses == other.addresses
     }
 }
 
@@ -865,7 +897,7 @@ pub(crate) struct ComputeIndex {
 }
 
 /// The SGPR block's descriptor slot, and (slot, resource index, why a dispatch cannot fill it) of each binding.
-type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>, bool)>);
+type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>, bool, bool)>);
 
 impl ComputeIndex {
     pub(crate) fn new() -> Self {
@@ -891,6 +923,7 @@ impl ComputeIndex {
             resources: spec.resources.clone(),
             spec: program.cs.spec.clone(),
             spirv_hash: program.cs.spirv_hash,
+            addresses: spec.addresses,
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -900,31 +933,43 @@ impl ComputeIndex {
         Ok(())
     }
 
-    /// The stored program of `id` and its facts.
+    /// The stored program of `id` and its facts: the program that reads its buffers through descriptors (a dyn_buffers variant
+    /// is only asked for by `facts_for`, with `addresses`).
     pub(crate) fn facts(&self, id: &ComputeId) -> Result<&Facts, &'static str> {
-        match self.by_id.get(id).map(Vec::as_slice) {
-            None | Some([]) => Err(lookup::STORE_MISS),
-            Some([one]) => Ok(one),
-            Some(many) if many.iter().any(|f| (f.rsrc2, f.local_size) != (many[0].rsrc2, many[0].local_size)) => Err(lookup::STORE_HEADER_AMBIGUOUS),
+        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().filter(|f| !f.addresses).collect();
+        Self::one_of(&many)
+    }
+
+    fn one_of<'a>(many: &[&'a Facts]) -> Result<&'a Facts, &'static str> {
+        match many {
+            [] => Err(lookup::STORE_MISS),
+            [one] => Ok(one),
+            many if many.iter().any(|f| (f.rsrc2, f.local_size) != (many[0].rsrc2, many[0].local_size)) => Err(lookup::STORE_HEADER_AMBIGUOUS),
             // One program under several record ids (only the raw header words differ): any of them, the first.
-            Some(many) if many[1..].iter().all(|f| many[0].same_program(f)) => Ok(&many[0]),
+            many if many[1..].iter().all(|f| many[0].same_program(f)) => Ok(many[0]),
             // The same header, other programs: the resource facts (formats, image shapes) differ, and the
             // contract's `ComputeId` carries none. Never the first of them by chance.
-            Some(_) => Err(lookup::STORE_SPEC_AMBIGUOUS),
+            _ => Err(lookup::STORE_SPEC_AMBIGUOUS),
         }
     }
 
     /// `facts`, and when the id is ambiguous in resource specs (`STORE_SPEC_AMBIGUOUS`), the one stored program whose
     /// resource facts equal the dispatch's own `specs` (the equality the dispatch checks after the lookup, by the rule
     /// the store builds them by). `specs` is indexed by the plan's resource index: `Some` is compared, `None` is not
-    /// (a global and a sampler). Programs that are one program under several record ids count once. No survivor is
-    /// `STORE_SPEC_UNMATCHED`, several stay `STORE_SPEC_AMBIGUOUS`: never the first of them by chance.
-    pub(crate) fn facts_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<&Facts, &'static str> {
-        match self.facts(id) {
+    /// (a global and a sampler, or a resource whose descriptor a shader of the frame wrote: the CPU has no spec of it, and the
+    /// device checks it against the stored one). Programs that are one program under several record ids count once. No
+    /// survivor is `STORE_SPEC_UNMATCHED`, several stay `STORE_SPEC_AMBIGUOUS`: never the first of them by chance.
+    /// `addresses`: only the dyn_buffers variants (a V# a shader wrote cannot be read by the CPU, so the program reads every
+    /// buffer by address); otherwise only the descriptor forms.
+    pub(crate) fn facts_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<&Facts, &'static str> {
+        let forms: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().filter(|f| f.addresses == addresses).collect();
+        match Self::one_of(&forms) {
             Err(lookup::STORE_SPEC_AMBIGUOUS) => {}
+            // One program that has no spec matching the dispatch's own (formats the stored program was not made for) is not
+            // the dispatch's program: the check that follows the lookup names it.
             other => return other,
         }
-        let mut hits = self.by_id.get(id).into_iter().flatten().filter(|f| {
+        let mut hits = forms.iter().copied().filter(|f| {
             f.resources.len() == specs.len() && specs.iter().zip(&f.resources).all(|(want, have)| want.as_ref().is_none_or(|w| w == have))
         });
         let Some(first) = hits.next() else { return Err(lookup::STORE_SPEC_UNMATCHED) };
@@ -964,9 +1009,9 @@ impl ComputeIndex {
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
         let (sgpr, rows) = self.slots.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        let res = rows.iter().map(|&(binding, res, unsupported, mips)| {
+        let res = rows.iter().map(|&(binding, res, unsupported, mips, address)| {
             let spec = facts.resources.get(res as usize).copied().ok_or("compute_slot_without_spec")?;
-            Ok(ResSlot { res, binding, spec, unsupported, mips })
+            Ok(ResSlot { res, binding, spec, unsupported, mips, address })
         }).collect::<Result<Vec<_>, &'static str>>()?;
         Ok(ComputeSlots { sgpr: *sgpr, res, watchdog: facts.watchdog, bindings: facts.layout.len() as u32 })
     }
@@ -977,7 +1022,7 @@ impl ComputeIndex {
     /// slots and its id: what the lax store answers a dispatch the strict store has no program for.
     pub(crate) fn lax_lookup(&self, id: &ComputeId, specs: Option<&DispatchSpecs>) -> Result<(CsProgram, ComputeSlots, u64), &'static str> {
         let facts = match specs {
-            Some(s) => self.facts_for(id, s)?,
+            Some(s) => self.facts_for(id, s, false)?,
             None => self.facts(id)?,
         };
         Ok((self.program_of(facts)?, self.slots_of(facts)?, facts.program_id))
@@ -989,8 +1034,12 @@ impl ComputeStore for ComputeIndex {
         self.program_of(self.facts(id)?)
     }
 
-    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<CsProgram, &'static str> {
-        self.program_of(self.facts_for(id, specs)?)
+    fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
+        self.program_of(self.facts_for(id, specs, addresses)?)
+    }
+
+    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
+        self.by_id.get(id).is_some_and(|v| v.iter().any(|f| f.addresses))
     }
 }
 
@@ -999,8 +1048,8 @@ impl ComputeSlotSource for ComputeIndex {
         self.slots_of(self.facts(id)?)
     }
 
-    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs) -> Result<ComputeSlots, &'static str> {
-        self.slots_of(self.facts_for(id, specs)?)
+    fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
+        self.slots_of(self.facts_for(id, specs, addresses)?)
     }
 }
 
@@ -1036,7 +1085,7 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
                 modifier: program.modifier, from_registers: program.from_registers,
             };
             let spec = program.cs.key_spec().map_err(Refusal::new)?;
-            let again = lower(&capture, spec.wave64, Some(&spec.resources))?;
+            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses)?;
             if again.program != program {
                 return Err(Refusal::new("compute_record_differs"));
             }
@@ -1082,13 +1131,17 @@ pub(crate) struct ComputeShape {
     pub capture: ComputeCapture,
     pub wave64: bool,
     pub resources: Vec<ResSpec>,
+    /// The dyn_buffers form (`Spec::addresses`, bindless only): the program reads its buffers by device address.
+    pub addresses: bool,
 }
 
 impl ComputeShape {
     /// The native spec text of the shape: the frozen set with these resources (`native_spec`).
     fn spec_text(&self) -> Result<String, Refusal> {
         let regs = ComputeRegs::read(&self.capture.header)?;
-        Ok(native_spec(&regs, self.wave64, self.resources.clone()).to_words())
+        let mut spec = native_spec(&regs, self.wave64, self.resources.clone());
+        spec.addresses = self.addresses;
+        Ok(spec.to_words())
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -1112,7 +1165,7 @@ impl ComputeShape {
         let text = std::str::from_utf8(input.bytes(256 * 1024)?).map_err(|_| "invalid spec text")?;
         input.end()?;
         let spec = Spec::from_words(text).ok_or("the shape's spec does not parse")?;
-        let shape = Self { capture, wave64: spec.wave64, resources: spec.resources };
+        let shape = Self { capture, wave64: spec.wave64, resources: spec.resources, addresses: spec.addresses };
         if shape.spec_text().map_err(|e| e.to_string())? != text {
             return Err("the shape's spec is not the native one".into());
         }
@@ -1132,7 +1185,7 @@ impl ComputeShape {
 
     /// The lowering of the shape.
     pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
-        lower(&self.capture, self.wave64, Some(&self.resources))
+        lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses)
     }
 }
 
@@ -1480,17 +1533,17 @@ mod tests {
         assert_eq!(lookup::STORE_SPEC_UNMATCHED, consumer::STORE_SPEC_UNMATCHED);
         let (sa, sb) = (spec(&a, 0), spec(&b, 0));
         assert_ne!(sa, sb);
-        assert_eq!(index.facts_for(&id, &[Some(sa), Some(spec(&a, 1))]).unwrap().program_id, a.program.id());
-        assert_eq!(index.facts_for(&id, &[Some(sb), None]).unwrap().program_id, b.program.id());
+        assert_eq!(index.facts_for(&id, &[Some(sa), Some(spec(&a, 1))], false).unwrap().program_id, a.program.id());
+        assert_eq!(index.facts_for(&id, &[Some(sb), None], false).unwrap().program_id, b.program.id());
         // A spec that is no candidate's: unmatched. No spec given for the differing resource: still ambiguous.
-        assert_eq!(index.facts_for(&id, &[Some(buffer(11, 4)), None]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
-        assert_eq!(index.facts_for(&id, &[None, None]).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+        assert_eq!(index.facts_for(&id, &[Some(buffer(11, 4)), None], false).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        assert_eq!(index.facts_for(&id, &[None, None], false).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
         // A dispatch of another resource count matches none.
-        assert_eq!(index.facts_for(&id, &[Some(sa)]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        assert_eq!(index.facts_for(&id, &[Some(sa)], false).err(), Some(lookup::STORE_SPEC_UNMATCHED));
         // Without an object the program is not ready; the choice is the same through both traits.
-        assert_eq!(index.compute_for(&id, &[Some(sa), None]).err(), Some(lookup::STORE_NOT_READY));
-        assert_eq!(index.compute_for(&id, &[Some(buffer(11, 4)), None]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
-        assert_eq!(index.slots_for(&id, &[Some(buffer(11, 4)), None]).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        assert_eq!(index.compute_for(&id, &[Some(sa), None], false).err(), Some(lookup::STORE_NOT_READY));
+        assert_eq!(index.compute_for(&id, &[Some(buffer(11, 4)), None], false).err(), Some(lookup::STORE_SPEC_UNMATCHED));
+        assert_eq!(index.slots_for(&id, &[Some(buffer(11, 4)), None], false).err(), Some(lookup::STORE_SPEC_UNMATCHED));
     }
 
     #[test]
@@ -1570,7 +1623,7 @@ mod tests {
 
     #[test]
     fn a_shape_round_trips_through_its_file_and_names_its_resources() {
-        let shape = ComputeShape { capture: loop_capture(), wave64: true, resources: vec![buffer(20, 4), buffer(20, 4)] };
+        let shape = ComputeShape { capture: loop_capture(), wave64: true, resources: vec![buffer(20, 4), buffer(20, 4)], addresses: false };
         assert_eq!(ComputeShape::decode(&shape.encode().unwrap()).unwrap(), shape);
         let other = ComputeShape { resources: vec![buffer(20, 4), buffer(21, 4)], ..shape.clone() };
         let wave32 = ComputeShape { wave64: false, ..shape.clone() };
@@ -1612,7 +1665,7 @@ mod tests {
         assert_eq!(store.compute(&id).err(), Some(lookup::STORE_NOT_READY));
         let object = ComputeObject {
             shader: ash::vk::ShaderEXT::null(), set_layout: ash::vk::DescriptorSetLayout::null(),
-            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, local_size: [1, 1, 1],
+            pipeline_layout: ash::vk::PipelineLayout::null(), push: true, sgpr_pc: false, bindless: false, addresses: false, local_size: [1, 1, 1],
         };
         index.set_object(lowered.program.id(), object);
         let store: &dyn Seam = &index;
@@ -1907,5 +1960,55 @@ mod tests {
         assert_eq!(new.program.watchdog.is_some(), cfg!(feature = "loop-watchdog"));
         assert_eq!(new.program.recipe_bindings().len(), 4);
         assert_ne!(old.program.id(), new.program.id());
+    }
+
+    /// s_load_dwordx8 s[8:15], s[0:1], s2 (an entry of a table at a run-time offset); s_waitcnt; image_load v[4:7], v[0:2],
+    /// s[8:15] (2D, dmask 0xf); buffer_store_dwordx4 v[4:7], v0, s[4:7]; s_endpgm. Eight user SGPRs.
+    pub(crate) fn table_code() -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            0xf40c_0200, 0x0400_0000, 0xbf8c_c07f,
+            (0x3C << 26) | (op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 16,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 1 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    /// An image table lowers in the bindless form only: its entries are elements of the bindless set's array (one binding
+    /// row names it), its index block is in the SGPR block, the shader appends a HOLE to the refusal ring (an atomic add on the
+    /// ring's device address), and the plain form refuses the program by the name it always had.
+    #[test]
+    fn a_bindless_program_with_an_image_table_lowers_and_the_plain_form_refuses_it_by_name() {
+        let cap = ComputeCapture::new(header(&regs(rsrc2(8, 0), [64, 1, 1])), &table_code(), 0x12).unwrap();
+        let specs = [ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, buffer(0, 0)];
+        assert_eq!(name(lower_in(&cap, true, Some(&specs), false)), refusal::IMAGE_TABLE);
+        let l = lower_in(&cap, true, Some(&specs), true).ok().expect("the bindless form lowers");
+        assert_eq!(l.resources.iter().map(|r| (r.kind, r.writes)).collect::<Vec<_>>(),
+            vec![(contract::BindKind::Buffer, false), (contract::BindKind::ImageTable, false), (contract::BindKind::Buffer, true)]);
+        // One row names the table's array of the bindless set; the program's own set has the SGPR block and the two buffers.
+        let rows = recipe::binding_rows(&l.recipe);
+        let array = tr::bindless_sampled_binding(0, tr::NumClass::Float);
+        assert!(rows.contains(&(array, 1, recipe::BindingClass::ImageTable)), "{rows:?}");
+        assert_eq!(l.program.bindings.len(), 3);
+        let spec = l.program.cs.key_spec().unwrap();
+        assert!(spec.bindless);
+        recipe::validate(&l.recipe, &spec, &l.program.cs, &l.program.recipe_bindings()).unwrap();
+        // The module appends to the ring (OpAtomicIAdd) and holds the push constants of the ring (OpTypePointer PushConstant).
+        let (mut atomic, mut push) = (0, 0);
+        let mut at = 5;
+        while at < l.spirv.len() {
+            let (op, len) = (l.spirv[at] & 0xFFFF, (l.spirv[at] >> 16) as usize);
+            atomic += usize::from(op == 234);
+            push += usize::from(op == 32 && l.spirv[at + 2] == 9);
+            at += len.max(1);
+        }
+        assert!(atomic >= 2, "the table's two refusals each append once");
+        assert!(push >= 1);
+        // Lowered again from its record, it is the same program.
+        let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
+        assert_eq!(again.program, l.program);
     }
 }

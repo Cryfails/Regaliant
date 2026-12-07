@@ -1,0 +1,1353 @@
+//! The GPU descriptor resolver (GPU-data plan, step 7). A descriptor a shader of the frame wrote is never read by the CPU: the
+//! command records a [`Job`] that names the descriptor words by the chain of pointers the program followed to reach them
+//! (`Guest::chain`), and one engine kernel (`rdna::kernels::desc_resolve`, never in the store) follows the chain on the device,
+//! before the command:
+//! * through a copy of the arena's run table (`GpuArena::device_runs`, sent here with `vkCmdUpdateBuffer` when it changed),
+//!   the twin of `RunTable::find`: a gap or a range that straddles two runs is `desc_gpu_unmapped`;
+//! * a V# is decoded as `desc.rs` `Vsharp::decode` does, the range by ISA Table 35 per OOB_SELECT ([`buffer_record`] is the same
+//!   rule on the CPU), and written to the command's resource info block and address entry;
+//! * a T# or S# is looked up in the key table (C4, `bindless.rs`) by its exact words and purpose; the slot is taken only if the
+//!   entry's binding is the stored program's (`desc_gpu_spec_differs` otherwise), a miss is `desc_gpu_key_miss`, and an entry
+//!   whose image is out of its descriptor's layout is `desc_gpu_layout`;
+//! * a scalar load's data words are copied on the device into the command's SGPR block.
+//! One dispatch resolves a batch: the jobs of every command whose descriptors no command recorded since the batch began can have
+//! changed (see [`Resolver::joins`]). The job records are written by the CPU into a host-visible area, the dispatch is
+//! indirect and reads its job count from the batch header, so a command recorded later joins the open batch by appending its
+//! jobs: no dispatch, no barrier and no upload for it. A command's block is in host-visible memory too (the CPU wrote its
+//! own words before the submit, the kernel writes the resolved ones at the batch's dispatch, so neither overwrites the other).
+//! Every failure writes the null outcome (bindless slot 0, size 0) and appends one HOLE entry to the refusal ring. In a
+//! replay a success appends a USE entry, which the walk checks after the frame's fence (`World::holes_after_fence`).
+//!
+//! Vulkan rules this relies on, from the Vulkan specification: a dispatch is recorded outside a rendering instance (the draw
+//! lane ends its group first, as `close` does for dispatches); `vkCmdUpdateBuffer` needs `TRANSFER_DST` usage, a 4-byte aligned
+//! offset and size, and at most 65536 bytes; a write is visible to a later read only through a memory dependency (the global
+//! barriers below, `src` the writer's stage and access, `dst` the reader's); a buffer address is used only while the buffer
+//! lives, so a run table buffer replaced by a larger one is kept until the frame is complete; "Host Write Ordering Guarantees":
+//! a host write to coherent memory before `vkQueueSubmit` is visible to the device operations of that submit, so jobs and blocks
+//! written while the command buffer is still being recorded are seen by a dispatch recorded earlier in it; `vkCmdDispatchIndirect`
+//! reads its group counts from the buffer when the dispatch executes (the buffer needs `INDIRECT_BUFFER` usage).
+
+use super::issue::arena::{DevRun, DeviceRuns};
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+use crate::gpu::vk::ctx;
+use ash::vk;
+use rdna::translate::ring as rc;
+use std::sync::OnceLock;
+
+pub mod refusal {
+    /// The resolver kernel's pipeline could not be made, or the device has no buffer addresses.
+    pub const RESOLVER_UNAVAILABLE: &str = "desc_gpu_resolver_unavailable";
+    /// The frame's jobs outgrew the lane's buffer.
+    pub const RESOLVER_FULL: &str = "desc_gpu_resolver_full";
+    /// The command has no refusal ring or no run table to resolve through.
+    pub const NO_RING: &str = "desc_gpu_resolver_no_ring";
+    /// A chain the job record cannot hold (too many ops, an offset past 30 bits), or a resource the resolver does not take
+    /// (an image table through GPU-written words, a write or a Global pointer is `desc_gpu_written_store` before this).
+    pub const REFUSED: &str = "desc_gpu_refused";
+    /// More jobs in one command than the lane records.
+    pub const TOO_MANY: &str = "desc_gpu_written_too_many_words";
+    /// An SGPR load cannot be proved to read a mapped and aligned device address before the draw executes.
+    pub const LOAD_ADDRESS_UNPROVEN: &str = "desc_gpu_load_address_unproven";
+    /// A descriptor a shader wrote, for a stored program that is not in the bindless form (its images and samplers are
+    /// descriptors of its own set, which the CPU would have to write).
+    pub const NOT_BINDLESS: &str = "desc_gpu_not_bindless";
+    /// A buffer a shader wrote the V# of, for a stored program that reads its buffers through descriptors (the dyn_buffers
+    /// variant reads them by address: `store_miss_dyn` names the lookup that found none).
+    pub const NOT_ADDRESSED: &str = "desc_gpu_not_addressed";
+    /// An image a shader wrote the T# of, and the store holds no pair of the stage's programs whose specs of every other
+    /// resource are the draw's (or the stage has none): nothing says what the image's translation is.
+    pub const VARIANT_MISSING: &str = "desc_gpu_variant_missing";
+    /// Two pairs of the store agree on every resource the CPU knows and differ in an image a shader wrote the T# of.
+    pub const VARIANT_AMBIGUOUS: &str = "desc_gpu_variant_ambiguous";
+    /// The frame's indirect arguments outgrew the lane's ring of them (`Resolver::args_alloc`).
+    pub const ARGS_RING_FULL: &str = "indirect_args_ring_full";
+}
+
+/// Bytes of a lane's job area (host-visible): a frame's batches are written into it in order.
+const BUFFER_BYTES: u64 = 128 << 20;
+/// The most jobs of one command (every resource, and the scalar loads). The record format limits nothing here (a job is one work item
+/// of the kernel, the count a 32-bit push constant); what bounds a command is the job buffer: its records go to the buffer with
+/// `vkCmdUpdateBuffer` (65536 bytes a call, chunked) and must fit it with the rest of the frame's (`desc_gpu_resolver_full`), so the
+/// cap keeps one command from using up a frame's share of the buffer: 4096 jobs of 320 bytes are 1.25 MiB of the 128 MiB. A frame whose
+/// indirect draws all run (one args job each beside their descriptor jobs) sends about 55 MiB; the area is host-visible and its pages
+/// are touched only as the frame's batches fill it.
+/// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
+pub const MAX_JOBS: usize = 4096;
+/// A key of the pipeline cache file of the engine's own kernels ('i').
+const PIPELINE_KEY: u64 = 0x47_44_37_02;
+
+/// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
+/// recorded a resolve, their jobs, the bytes of job records sent with `vkCmdUpdateBuffer`, kernel dispatches and global barriers
+/// (the pair around each dispatch, and the write-after-read barrier before an update of the run table or the key table).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub commands: u64,
+    pub jobs: u64,
+    pub bytes: u64,
+    pub dispatches: u64,
+    pub barriers: u64,
+}
+
+static STATS: Mutex<Stats> = Mutex::new(Stats { commands: 0, jobs: 0, bytes: 0, dispatches: 0, barriers: 0 });
+
+/// The cost so far; counting starts over.
+pub fn take_stats() -> Stats {
+    std::mem::take(&mut *STATS.lock())
+}
+
+/// One step of a chain, from the first GPU-written word on. The accumulator starts as the chain's known base address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    /// The accumulator becomes the 64-bit value at guest address `acc + off` (a pointer loaded from memory).
+    Deref64(u32),
+    /// The accumulator becomes the 32-bit word at guest address `acc + off`.
+    Deref32(u32),
+    /// The accumulator becomes the low dword of `acc + bias` (`Prov::PtrLo`).
+    Lo(u32),
+    /// The accumulator becomes the high dword of `acc + bias` (`Prov::PtrHi`).
+    Hi(u32),
+}
+
+/// A value the CPU knows only up to the first word a shader of the frame wrote: the known address, then the ops that follow it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Chain {
+    pub base: u64,
+    pub ops: Vec<Op>,
+}
+
+/// One dword (or, for a scalar load, one 64-bit pointer) of a job: known, or a chain the device follows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Src {
+    Known(u32),
+    Chain(Chain),
+}
+
+/// What a job is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Buffer,
+    Image,
+    Sampler,
+    /// A scalar load: the device copies the data words into the command's SGPR block.
+    Load,
+    /// The argument records of an indirect draw or dispatch: copied into the engine's indirect ring and checked on the device
+    /// ([`ArgsJob`]).
+    Args,
+}
+
+impl Kind {
+    fn code(self) -> u32 {
+        match self {
+            Kind::Buffer => rdna::kernels::JOB_BUFFER,
+            Kind::Image => rdna::kernels::JOB_IMAGE,
+            Kind::Sampler => rdna::kernels::JOB_SAMPLER,
+            Kind::Load => rdna::kernels::JOB_LOAD,
+            Kind::Args => rdna::kernels::JOB_ARGS,
+        }
+    }
+}
+
+/// The key purposes a T# lookup tries, in order (`bindless::Purpose` values; 0 ends the list): a read-only sampled view in
+/// `SHADER_READ_ONLY_OPTIMAL`, then one in `GENERAL`, then a depth read.
+pub const IMAGE_PURPOSES: [u8; 3] = [super::bindless::Purpose::SampledReadOnly as u8, super::bindless::Purpose::Sampled as u8, super::bindless::Purpose::DepthRead as u8];
+/// An S# lookup: a plain sampler or a compare sampler.
+pub const SAMPLER_PURPOSES: [u8; 3] = [super::bindless::Purpose::Sampler as u8, super::bindless::Purpose::CompareSampler as u8, 0];
+
+/// A resource of a draw's stage whose descriptor words a shader of the frame wrote: the words as chains, resolved on the device
+/// into the stage's bind block (the draw knows where it is, and the stored program's binding of the resource).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuRes {
+    /// The plan's resource index.
+    pub res: usize,
+    /// Image or Sampler (a buffer through GPU-written words needs the by-address form: `desc_gpu_not_addressed`).
+    pub kind: Kind,
+    /// The words: 8 for a T#, 4 for an S#.
+    pub words: Vec<Src>,
+}
+
+/// One resource (or scalar load) of a command whose words a shader of the frame wrote, and where its outcome goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub kind: Kind,
+    /// The words: 4 (V# or S#), 8 (T#), or one 64-bit pointer (a load).
+    pub words: Vec<Src>,
+    /// Buffer: the dword of the command's SGPR block where the resource info block starts ({bias, stride, bytes, limit}).
+    /// Image or sampler: the dword of the bind block. Load: the first dword the data goes to.
+    pub out: u32,
+    /// Buffer: the dword where the address entry starts ({address low, high, size, marks}). Load: the dword count.
+    pub out2: u32,
+    /// Image or sampler: the bindless binding of the stored program's resource. Buffer: the stored spec, `format | dst_sel << 8`.
+    pub expect: u32,
+    pub purposes: [u8; 3],
+    /// Buffer: bit 0 the program reads the V#'s format (`Resource::formatted`).
+    pub flags: u32,
+    /// Load: the byte offset added to the pointer.
+    pub load_off: u32,
+    /// The command's SGPR block (buffer, byte offset), once it has a place. An args job: where its records go (the engine's
+    /// indirect ring).
+    pub block: (vk::Buffer, u64),
+    /// An args job's parameters.
+    pub args: Option<ArgsJob>,
+}
+
+/// What an args job copies and checks (the kernel is `rdna::kernels::desc_resolve`, `JOB_ARGS`): `count` records of `form` from
+/// the device address `src`, `src_stride` bytes apart, into the job's block (the ring) `dst_stride` apart. The Vulkan structs
+/// they are (VkDrawIndirectCommand 16 bytes, VkDrawIndexedIndirectCommand 20, VkDispatchIndirectCommand 12) are the layouts of
+/// the game's argument records (PAL `DrawIndirectArgs`, `DrawIndexedIndirectArgs`, `DispatchIndirectArgs`, `palCmdBuffer.h`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArgsJob {
+    pub src: u64,
+    /// The guest address of the arguments (the ring entry's address).
+    pub guest: u64,
+    pub form: u32,
+    pub count: u32,
+    pub flags: u32,
+    pub src_stride: u32,
+    pub dst_stride: u32,
+    /// Elements of the index buffer the draw binds (indexed form).
+    pub index_elems: u32,
+    /// The device address of the count word (flag `ARGS_COUNT_WORD`), and where the job writes the count it uses.
+    pub count_src: u64,
+    pub count_dst: u64,
+    /// `maxComputeWorkGroupCount` and the program's local size (dispatch).
+    pub limits: [u32; 3],
+    pub local: [u32; 3],
+}
+
+impl Job {
+    fn with(kind: Kind, words: Vec<Src>) -> Job {
+        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, block: (vk::Buffer::null(), 0), args: None }
+    }
+
+    /// The arguments of an indirect command, copied to `dst` (a place in the engine's indirect ring).
+    pub fn args(a: ArgsJob, dst: (vk::Buffer, u64)) -> Job {
+        Job { block: dst, args: Some(a), ..Job::with(Kind::Args, Vec::new()) }
+    }
+
+    /// A V# (4 words) of a resource: its resource info block starts at dword `out` of the command's SGPR block, its address
+    /// entry at `out2`; `expect` is the stored program's `ResSpec::Buffer` (format, destination select) and `formatted` whether
+    /// the program reads the V#'s format.
+    pub fn buffer(words: Vec<Src>, out: u32, out2: u32, expect: (u8, u16), formatted: bool) -> Job {
+        Job { out, out2, expect: u32::from(expect.0) | u32::from(expect.1) << 8, flags: u32::from(formatted), ..Job::with(Kind::Buffer, words) }
+    }
+
+    /// A T# (8 words); the slot goes to dword `out` of the block; `binding` is the bindless array of the stored program's view.
+    pub fn image(words: Vec<Src>, out: u32, binding: u32) -> Job {
+        Job { out, expect: binding, purposes: IMAGE_PURPOSES, ..Job::with(Kind::Image, words) }
+    }
+
+    /// An S# (4 words).
+    pub fn sampler(words: Vec<Src>, out: u32, binding: u32) -> Job {
+        Job { out, expect: binding, purposes: SAMPLER_PURPOSES, ..Job::with(Kind::Sampler, words) }
+    }
+
+    /// A scalar load of `dwords` words from `ptr` + `offset`, copied to dword `out` of the block.
+    pub fn load(ptr: Src, offset: u32, out: u32, dwords: u32) -> Job {
+        Job { out, out2: dwords, load_off: offset, ..Job::with(Kind::Load, vec![ptr]) }
+    }
+
+    /// The guest address the job's first chain starts at (the ring entry's address), 0 for none.
+    pub fn first_addr(&self) -> u64 {
+        if let Some(a) = &self.args {
+            return a.guest;
+        }
+        match self.words.first() {
+            Some(Src::Chain(c)) => c.base,
+            _ => 0,
+        }
+    }
+}
+
+/// The words of `job` as the kernel reads them, for the command `seq` of `queue` (the ring entries name it). Err: a chain the
+/// record cannot hold.
+pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u32>, &'static str> {
+    let mut r = vec![0u32; rdna::kernels::RESOLVE_JOB_DWORDS as usize];
+    if job.words.len() > 8 {
+        return Err(refusal::REFUSED);
+    }
+    let p = job.purposes;
+    r[0] = job.kind.code();
+    r[1] = job.words.len() as u32;
+    r[2] = block_addr as u32;
+    r[3] = (block_addr >> 32) as u32;
+    r[4] = job.out;
+    r[5] = job.out2;
+    r[6] = job.expect;
+    r[7] = u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16;
+    r[8] = job.flags;
+    r[9] = job.load_off;
+    r[10] = seq;
+    r[11] = queue;
+    if let Some(a) = &job.args {
+        let k = |name: u32| name as usize;
+        r[k(rdna::kernels::ARGS_SRC)] = a.src as u32;
+        r[k(rdna::kernels::ARGS_SRC) + 1] = (a.src >> 32) as u32;
+        r[k(rdna::kernels::ARGS_FORM)] = a.form;
+        r[k(rdna::kernels::ARGS_COUNT)] = a.count;
+        r[k(rdna::kernels::ARGS_FLAGS)] = a.flags;
+        r[k(rdna::kernels::ARGS_SRC_STRIDE)] = a.src_stride;
+        r[k(rdna::kernels::ARGS_DST_STRIDE)] = a.dst_stride;
+        r[k(rdna::kernels::ARGS_INDEX_ELEMS)] = a.index_elems;
+        r[k(rdna::kernels::ARGS_COUNT_SRC)] = a.count_src as u32;
+        r[k(rdna::kernels::ARGS_COUNT_SRC) + 1] = (a.count_src >> 32) as u32;
+        r[k(rdna::kernels::ARGS_GUEST)] = a.guest as u32;
+        r[k(rdna::kernels::ARGS_GUEST) + 1] = (a.guest >> 32) as u32;
+        for j in 0..3 {
+            r[k(rdna::kernels::ARGS_LIMITS) + j] = a.limits[j];
+            r[k(rdna::kernels::ARGS_LOCAL) + j] = a.local[j].max(1);
+        }
+        r[k(rdna::kernels::ARGS_COUNT_DST)] = a.count_dst as u32;
+        r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
+        return Ok(r);
+    }
+    for (k, w) in job.words.iter().enumerate() {
+        let at = rdna::kernels::RESOLVE_WORDS_AT as usize + k * rdna::kernels::RESOLVE_WORD_DWORDS as usize;
+        match w {
+            Src::Known(v) => {
+                r[at] = 0;
+                r[at + 1] = *v;
+            }
+            Src::Chain(c) => {
+                if c.ops.len() > rdna::kernels::RESOLVE_MAX_OPS {
+                    return Err(refusal::REFUSED);
+                }
+                r[at] = 1 | (c.ops.len() as u32) << 8;
+                r[at + 1] = c.base as u32;
+                r[at + 2] = (c.base >> 32) as u32;
+                for (i, op) in c.ops.iter().enumerate() {
+                    let (code, v) = match *op {
+                        Op::Deref64(v) => (rdna::kernels::OP_DEREF64, v),
+                        Op::Deref32(v) => (rdna::kernels::OP_DEREF32, v),
+                        Op::Lo(v) => (rdna::kernels::OP_LO, v),
+                        Op::Hi(v) => (rdna::kernels::OP_HI, v),
+                    };
+                    if v >= 1 << 30 {
+                        return Err(refusal::REFUSED);
+                    }
+                    r[at + 3 + i] = code << 30 | v;
+                }
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// The kernel's run table records: `{start, end, device address}` of each run, 8 dwords each.
+pub fn run_records(runs: &[DevRun]) -> Vec<u32> {
+    let mut v = Vec::with_capacity(runs.len() * rdna::kernels::RESOLVE_RUN_DWORDS as usize);
+    for r in runs {
+        v.extend_from_slice(&[r.start as u32, (r.start >> 32) as u32, r.end as u32, (r.end >> 32) as u32, r.dev as u32, (r.dev >> 32) as u32, 0, 0]);
+    }
+    v
+}
+
+/// The run of a sorted table that holds `[g, g + len)`: its device address for `g` and the run's guest end (the twin of
+/// the kernel's search, and of `RunTable::find`).
+pub fn find_run(runs: &[DevRun], g: u64, len: u64) -> Option<(u64, u64)> {
+    let after = runs.partition_point(|r| r.start <= g);
+    let r = runs.get(after.checked_sub(1)?)?;
+    let end = g.checked_add(len)?;
+    (end <= r.end).then(|| (r.dev + (g - r.start), r.end))
+}
+
+/// What the kernel writes for a V#: the resource info block's dwords 1 to 3 (dword 0, the bias, is 0: a range is addressed
+/// from its own base) and the address entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufRec {
+    pub addr: u64,
+    pub size: u32,
+    pub stride: u32,
+    /// Records an index may address (`u32::MAX`: not checked).
+    pub limit: u32,
+}
+
+/// The V# rule of the resolver kernel on the CPU, over the words and the device run table: the CPU's own arm for a program
+/// that takes its buffers by address uses it for a V# it knows, and the device test checks the kernel against it. Err: the
+/// ring code the kernel names the failure by.
+///
+/// Fields as `desc.rs` `Vsharp::decode` (Mesa gfx10-rsrc.json). Refused (`desc_gpu_refused`): ADD_TID_ENABLE, either bit above the
+/// stride in word 1, a raw buffer (OOB_SELECT 3) with a stride (ISA Table 35: whether it is swizzled decides its check), a range
+/// of more than 32 bits. The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
+/// `num_records * stride` (`num_records` when the stride is 0); 1 and 2 do not bound the byte offset, so the range is the rest of
+/// the run (cut to a 32-bit field), but a V# with no records (`num_records` 0) is out of range for every access (index 0 >= 0
+/// for 1, the check itself for 2): an empty range; 3 (stride 0) is `num_records`. `Vsharp::byte_size` is the same rule. A
+/// destination select of SEL_1 reads 1 out of range (note 1) where the translator reads 0: refused (`desc_gpu_dst_sel_one`), but
+/// only for a program that reads the V#'s format (`formatted`): every other buffer instruction takes the identity select (ISA
+/// 8.1.4, Table 31).
+pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[DevRun]) -> Result<BufRec, u32> {
+    let base = u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32;
+    let stride = (w[1] >> 16) & 0x3fff;
+    let dsel = (w[3] & 0xfff) as u16;
+    let fmt = ((w[3] >> 12) & 0x7f) as u8;
+    let oob = (w[3] >> 28) & 3;
+    if (w[3] >> 23) & 1 != 0 || w[1] >> 30 != 0 || (oob == 3 && stride != 0) {
+        return Err(rc::CODE_DESC_GPU_REFUSED);
+    }
+    let got = if formatted { (fmt, dsel) } else { (0, 0) };
+    if got != expect {
+        return Err(rc::CODE_DESC_GPU_SPEC_DIFFERS);
+    }
+    if formatted && (0..4).any(|j| (dsel >> (3 * j)) & 7 == 1) {
+        return Err(rc::CODE_DESC_GPU_DST_SEL_ONE);
+    }
+    let limit = if oob <= 1 && stride != 0 { w[2] } else { u32::MAX };
+    let extent = if stride == 0 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
+    if (oob == 1 || oob == 2) && w[2] != 0 {
+        let (dev, end) = find_run(runs, base, 1).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
+        let size = (end - base).min(u64::from(rdna::kernels::RESOLVE_UNBOUNDED_CAP)) as u32;
+        return Ok(BufRec { addr: dev, size, stride, limit });
+    }
+    if extent > u64::from(u32::MAX) {
+        return Err(rc::CODE_DESC_GPU_REFUSED);
+    }
+    if extent == 0 {
+        return Ok(BufRec { addr: 0, size: 0, stride, limit });
+    }
+    let (dev, _) = find_run(runs, base, extent).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
+    Ok(BufRec { addr: dev, size: extent as u32, stride, limit })
+}
+
+struct Pipe {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+}
+
+fn pipe() -> Result<&'static Pipe, &'static str> {
+    static PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    PIPE.get_or_init(|| {
+        let c = ctx();
+        if !c.device_addresses {
+            return Err("no buffer device addresses".to_string());
+        }
+        unsafe {
+            let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::RESOLVE_PC_DWORDS }];
+            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("desc resolve layout: {e}"))?;
+            let code = rdna::kernels::desc_resolve();
+            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("desc resolve module: {e}"))?;
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let pipeline = crate::gpu::pcache::with_cache('i', PIPELINE_KEY, |cache| c.device.work_compute_pipelines(cache, &[ci], None, Site::Exec)).map_err(|(_, e)| format!("desc resolve pipeline: {e}"));
+            c.device.destroy_shader_module(module, None);
+            Ok(Pipe { pipeline: pipeline?[0], layout })
+        }
+    })
+    .as_ref()
+    .map_err(|e| {
+        crate::warn!("native_frame: the descriptor resolver kernel is unavailable: {e}");
+        refusal::RESOLVER_UNAVAILABLE
+    })
+}
+
+/// Whether the resolver kernel can run on this device (buffer addresses and its pipeline).
+pub fn available() -> bool {
+    pipe().is_ok()
+}
+
+type Buf = (vk::Buffer, vk::DeviceMemory, u64);
+
+/// A pointer to mapped memory the resolver's lane owns (written by the one thread that records).
+struct Mapped(*mut u8);
+// SAFETY: the pointer is to a mapping this resolver made and frees; only the recording thread writes through it.
+unsafe impl Send for Mapped {}
+
+/// What the recorder says about the command being recorded, for batching: the command buffer's recording number (another one
+/// after each submit) and the recorder's write epoch (the number of writes to buffers it was asked to order so far: any
+/// command that writes memory, a CP write, fill or copy) when the command began (`start`, before it declared its uses) and
+/// now (`now`, after).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub recording: u64,
+    pub start: u64,
+    pub now: u64,
+}
+
+/// The batch the last dispatch of a lane resolves: while it is open (nothing it depends on changed), later commands add their
+/// jobs to it.
+struct Batch {
+    cb: vk::CommandBuffer,
+    recording: u64,
+    /// The write epoch after the last command of the batch was recorded.
+    epoch: u64,
+    /// No command of the batch wrote memory (a command that does may have written a word a later command's chain follows, after
+    /// the dispatch: nothing joins after it).
+    clean: bool,
+    ring: u64,
+    uses: bool,
+    runs_version: u64,
+    keys: (u64, u32),
+    keys_version: u64,
+    /// Byte offset of the batch header in the job area.
+    header: u64,
+    jobs: u32,
+}
+
+fn free(b: Buf) {
+    let c = ctx();
+    unsafe {
+        c.device.destroy_buffer(b.0, None);
+        c.device.free_memory(b.1, None);
+    }
+}
+
+/// One lane's recorder of descriptor resolves: its job area (made at the first use, a position that starts over with each
+/// frame), its copy of the run table and the batch that is open.
+#[derive(Default)]
+pub struct Resolver {
+    /// The job area: host-visible, device-addressable, indirect-argument usage; with its mapping.
+    area: Option<(Buf, Mapped)>,
+    at: u64,
+    batch: Option<Batch>,
+    /// The run table's device buffer (with its capacity in bytes) and the version of the arena's table it holds.
+    runs: Option<(Buf, u64)>,
+    runs_version: u64,
+    runs_len: u32,
+    /// Run table buffers replaced by larger ones, freed when the frame is complete.
+    retired: Vec<Buf>,
+    /// The ring of indirect arguments the args jobs write and the draws and dispatches read (`vkCmdDraw*Indirect*`,
+    /// `vkCmdDispatchIndirect`): device-local, made at the first use; `args_at` is the next free byte, starting over each frame.
+    args: Option<Buf>,
+    args_at: u64,
+}
+
+/// Bytes of a lane's ring of indirect arguments: 8 MiB hold 400,000 indexed records; a frame past it is refused by name
+/// (`indirect_args_ring_full`).
+const ARGS_RING_BYTES: u64 = 8 << 20;
+
+impl Resolver {
+    pub fn new() -> Resolver {
+        Resolver::default()
+    }
+
+    /// A new frame: the earlier one is complete, the job area starts over and replaced run tables are freed. The run table
+    /// the device holds is sent again for the next frame's first resolve (the arena's table changes at a frame load).
+    pub fn reset(&mut self) {
+        self.at = 0;
+        self.args_at = 0;
+        self.batch = None;
+        self.runs_version = 0;
+        for b in self.retired.drain(..) {
+            free(b);
+        }
+    }
+
+    /// A place for `bytes` of indirect arguments in the frame's ring: (buffer, byte offset, device address of the place). A place
+    /// is used once in a frame, so no earlier command reads what a later job writes. The offset is a multiple of 16 (Vulkan
+    /// needs 4 for an indirect offset and a count offset).
+    pub fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        if self.args.is_none() {
+            let c = ctx();
+            let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            let (b, m, a) = c.device_buffer_addressed(ARGS_RING_BYTES, usage).map_err(|_| refusal::ARGS_RING_FULL)?;
+            if a == 0 {
+                free((b, m, 0));
+                return Err(refusal::RESOLVER_UNAVAILABLE);
+            }
+            self.args = Some((b, m, a));
+        }
+        let (b, _, a) = self.args.expect("made above");
+        let at = self.args_at.next_multiple_of(16);
+        let end = at.checked_add(bytes).ok_or(refusal::ARGS_RING_FULL)?;
+        if end > ARGS_RING_BYTES {
+            return Err(refusal::ARGS_RING_FULL);
+        }
+        self.args_at = end;
+        Ok((b, at, a + at))
+    }
+
+    fn job_area(&mut self) -> Result<(vk::Buffer, u64, *mut u8), &'static str> {
+        if let Some(((b, _, a), p)) = &self.area {
+            return Ok((*b, *a, p.0));
+        }
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let (b, m, p) = c.host_buffer(BUFFER_BYTES, usage).map_err(|_| refusal::RESOLVER_FULL)?;
+        let a = c.buffer_address(b);
+        if a == 0 {
+            free((b, m, 0));
+            return Err(refusal::RESOLVER_UNAVAILABLE);
+        }
+        self.area = Some(((b, m, a), Mapped(p)));
+        Ok((b, a, p))
+    }
+
+    /// Sends the run table to the device if the arena's changed since the last send (inside `record`, in stream order).
+    /// Returns the table's address.
+    fn upload_runs(&mut self, cb: vk::CommandBuffer, table: &DeviceRuns) -> Result<u64, &'static str> {
+        let c = ctx();
+        let need = (table.runs.len() as u64 * 4 * u64::from(rdna::kernels::RESOLVE_RUN_DWORDS)).max(64).next_power_of_two();
+        if self.runs.as_ref().is_none_or(|r| r.1 < need) {
+            let (b, m, a) = c.device_buffer_addressed(need, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|_| refusal::RESOLVER_FULL)?;
+            if a == 0 {
+                free((b, m, 0));
+                return Err(refusal::RESOLVER_UNAVAILABLE);
+            }
+            if let Some((old, _)) = self.runs.replace(((b, m, a), need)) {
+                // Earlier commands of the frame may still read it.
+                self.retired.push(old);
+            }
+            self.runs_version = 0;
+        }
+        let ((buffer, _, addr), _) = self.runs.as_ref().expect("made above");
+        if self.runs_version != table.version {
+            // The earlier resolves of the stream read the old table: the update waits for them.
+            let war = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::empty())
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            let bytes: Vec<u8> = run_records(&table.runs).iter().flat_map(|w| w.to_le_bytes()).collect();
+            {
+                let mut s = STATS.lock();
+                s.barriers += 1;
+                s.bytes += bytes.len() as u64;
+            }
+            unsafe {
+                c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&war));
+                for (k, chunk) in bytes.chunks(65536).enumerate() {
+                    c.device.cmd_update_buffer(cb, *buffer, 65536 * k as u64, chunk);
+                }
+            }
+            self.runs_version = table.version;
+            self.runs_len = table.runs.len() as u32;
+        }
+        Ok(*addr)
+    }
+
+    /// Whether a command with `jobs` more jobs, recorded now, would join the open batch (no dispatch of its own, so it may be
+    /// recorded inside a rendering instance). The batch's dispatch resolves every job at the point of the stream where it was
+    /// recorded, so a job can join only if everything its chains read is what it would read at its own command:
+    /// * the same command buffer and recording (no submit between), the same refusal ring, USE flag, run table (its version, as
+    ///   uploaded) and key table (address, size and its CPU-side version: no entry or layout change since the batch's flush, and
+    ///   none queued);
+    /// * no memory was written since the batch's last command was recorded (the recorder's write epoch now is the epoch then:
+    ///   this command declared no write either, neither its own nor a CP write it needed first), and no command of the batch
+    ///   writes memory (its epoch moved while it was recorded, `Stamp::start` to `Stamp::now`): a chain follows pointers through
+    ///   guest memory, and any write may have made one;
+    /// * the job area has room.
+    pub fn joins(&self, cb: vk::CommandBuffer, stamp: Stamp, jobs: usize, ring: u64, runs: &DeviceRuns, uses: bool) -> bool {
+        let Some(b) = &self.batch else { return false };
+        let Ok(t) = super::bindless::table() else { return false };
+        let room = self.at + (jobs as u64) * 4 * u64::from(rdna::kernels::RESOLVE_JOB_DWORDS) <= BUFFER_BYTES;
+        b.cb == cb
+            && b.recording == stamp.recording
+            && b.clean
+            && b.epoch == stamp.now
+            && b.ring == ring
+            && b.uses == uses
+            && b.runs_version == runs.version
+            && self.runs_version == runs.version
+            && b.keys == t.key_table()
+            && b.keys_version == t.key_version()
+            && !t.keys_pending()
+            && room
+    }
+
+    /// Records the resolve of `jobs` before the command at `seq` on `queue`, as part of a batch: it joins the open batch if
+    /// [`Resolver::joins`] (Ok(false): nothing recorded, the batch's dispatch does it), else it begins a new one (Ok(true)): the
+    /// run table and the key table brought up to date in the stream, the header and job records written, the kernel dispatched
+    /// indirectly, the writes made visible to the commands that follow. A new batch is recorded outside a rendering instance.
+    /// `ring` is the refusal ring's device address; `uses`: the kernel appends USE entries (replay and test builds).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: Stamp, seq: u32, queue: u32, ring: u64, runs: &DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        if ring == 0 {
+            return Err(refusal::NO_RING);
+        }
+        let pipe = pipe()?;
+        let c = ctx();
+        let mut words: Vec<u32> = Vec::with_capacity(jobs.len() * rdna::kernels::RESOLVE_JOB_DWORDS as usize);
+        for j in jobs {
+            let block_addr = c.buffer_address(j.block.0) + j.block.1;
+            words.extend(encode(j, block_addr, seq, queue)?);
+        }
+        let bytes = words.len() as u64 * 4;
+        let (buffer, base, ptr) = self.job_area()?;
+        let joined = self.joins(cb, stamp, jobs.len(), ring, runs, uses);
+        let header_bytes = 4 * u64::from(rdna::kernels::RESOLVE_HEADER_DWORDS);
+        if joined {
+            let b = self.batch.as_mut().expect("joins says there is one");
+            let at = self.at;
+            if at + bytes > BUFFER_BYTES {
+                return Err(refusal::RESOLVER_FULL);
+            }
+            // SAFETY: `[at, at + bytes)` lies in the mapped area (checked above), after the records the open batch holds.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(at as usize), bytes as usize) };
+            b.jobs += jobs.len() as u32;
+            b.epoch = stamp.now;
+            b.clean &= stamp.now == stamp.start;
+            self.at = at + bytes;
+            let n = b.jobs;
+            let hp = unsafe { ptr.add(b.header as usize) }.cast::<u32>();
+            // SAFETY: the header is inside the area; the group count first, then the job count the kernel checks against.
+            unsafe {
+                hp.write(n.div_ceil(rdna::kernels::RESOLVE_LOCAL_SIZE));
+                hp.add(3).write(n);
+            }
+            let mut s = STATS.lock();
+            s.commands += 1;
+            s.jobs += jobs.len() as u64;
+            s.bytes += bytes;
+            return Ok(false);
+        }
+        let header = self.at.next_multiple_of(16);
+        if header + header_bytes + bytes > BUFFER_BYTES {
+            return Err(refusal::RESOLVER_FULL);
+        }
+        let runs_addr = self.upload_runs(cb, runs)?;
+        // The key table (C4): the entry writes the CPU queued, in stream order, before the lookup reads them.
+        let (keys, key_cap, keys_version) = {
+            let mut t = super::bindless::table().map_err(|_| refusal::RESOLVER_UNAVAILABLE)?;
+            if t.keys_pending() {
+                let war = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::empty())
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                unsafe { c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&war)) };
+                STATS.lock().barriers += 1;
+                t.flush_keys(cb);
+            }
+            let (k, cap) = t.key_table();
+            (k, cap, t.key_version())
+        };
+        if keys == 0 {
+            return Err(refusal::RESOLVER_UNAVAILABLE);
+        }
+        // The header `{groups, 1, 1, jobs}`, then the records: written before the submit, read when the dispatch executes.
+        // SAFETY: `[header, header + header_bytes + bytes)` lies in the mapped area (checked above) and in no other batch.
+        unsafe {
+            let hp = ptr.add(header as usize).cast::<u32>();
+            hp.write(jobs.len().div_ceil(rdna::kernels::RESOLVE_LOCAL_SIZE as usize) as u32);
+            hp.add(1).write(1);
+            hp.add(2).write(1);
+            hp.add(3).write(jobs.len() as u32);
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add((header + header_bytes) as usize), bytes as usize);
+        }
+        let header_addr = base + header;
+        let pc_words: [u32; rdna::kernels::RESOLVE_PC_DWORDS as usize] = [
+            header_addr as u32,
+            (header_addr >> 32) as u32,
+            0,
+            ring as u32,
+            (ring >> 32) as u32,
+            0,
+            0,
+            runs_addr as u32,
+            (runs_addr >> 32) as u32,
+            self.runs_len,
+            keys as u32,
+            (keys >> 32) as u32,
+            key_cap,
+            u32::from(uses),
+        ];
+        let pc: Vec<u8> = pc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Before: every earlier write (shader, copy, the table updates above) is visible to the kernel. After: the kernel's
+        // writes (the commands' blocks, the ring) and everything before it are visible to the commands that follow.
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+        let after = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe {
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+            c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+            c.device.cmd_dispatch_indirect(cb, buffer, header);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        }
+        self.at = header + header_bytes + bytes;
+        self.batch = Some(Batch {
+            cb,
+            recording: stamp.recording,
+            epoch: stamp.now,
+            clean: stamp.now == stamp.start,
+            ring,
+            uses,
+            runs_version: runs.version,
+            keys: (keys, key_cap),
+            keys_version,
+            header,
+            jobs: jobs.len() as u32,
+        });
+        let mut s = STATS.lock();
+        s.commands += 1;
+        s.jobs += jobs.len() as u64;
+        s.bytes += bytes + header_bytes + pc.len() as u64;
+        s.dispatches += 1;
+        s.barriers += 2;
+        Ok(true)
+    }
+}
+
+impl Drop for Resolver {
+    fn drop(&mut self) {
+        for b in self.retired.drain(..) {
+            free(b);
+        }
+        if let Some((b, _)) = self.area.take() {
+            free(b);
+        }
+        if let Some((b, _)) = self.runs.take() {
+            free(b);
+        }
+        if let Some(b) = self.args.take() {
+            free(b);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The replay's want rows and the strict check after the fence
+// ---------------------------------------------------------------------------------------------
+
+use super::compute::At;
+use super::issue::seam::{Ctx, Hole, Unrun};
+use super::ring::{RING_TAINTS_AFTER, UseEntry};
+use parking_lot::Mutex;
+use std::collections::{BTreeSet, HashMap};
+
+/// The programs a dispatch with a GPU-written V# needed a dyn_buffers variant of and the store did not hold: (content hash,
+/// wave64). The replay writes them to `gpu-wants.txt`; the store builder makes those programs' variants.
+static WANTS: Mutex<BTreeSet<(u64, bool)>> = Mutex::new(BTreeSet::new());
+
+/// A dispatch wanted the dyn_buffers variant of the program `code_hash` (the compute content hash), `wave64`.
+pub fn note_want(code_hash: u64, wave64: bool) {
+    WANTS.lock().insert((code_hash, wave64));
+}
+
+/// The pairs of stages a draw whose descriptors a shader wrote needed a stored pair of and the store held none: (vertex code hash,
+/// pixel code hash, the form of the vertex stage (its start-instance slot), whether the pair had to read its buffers by address).
+static GFX_WANTS: Mutex<BTreeSet<(u64, Option<u64>, Option<u8>, bool)>> = Mutex::new(BTreeSet::new());
+
+/// A draw wanted the stored pair of (`vertex`, `pixel`) in the vertex form `slot`, in the dyn_buffers form when `addressed`.
+pub fn note_gfx_want(vertex: u64, pixel: Option<u64>, slot: Option<u8>, addressed: bool) {
+    GFX_WANTS.lock().insert((vertex, pixel, slot, addressed));
+}
+
+/// The want rows of the process so far: one `<hash:016x> <wave64 0|1>` row for each compute program, then one
+/// `g <vertex:016x> <pixel:016x|-> <slot|-> <address 0|1>` row for each graphics pair, in order.
+pub fn want_rows() -> String {
+    let compute: String = WANTS.lock().iter().map(|(h, w)| format!("{h:016x} {}\n", u8::from(*w))).collect();
+    let graphics: String = GFX_WANTS.lock().iter().map(|(v, p, slot, a)| format!("g {v:016x} {} {} {}\n", p.map_or("-".to_string(), |p| format!("{p:016x}")), slot.map_or("-".to_string(), |s| s.to_string()), u8::from(*a))).collect();
+    compute + &graphics
+}
+
+/// What the CPU's own books held at one resolve (a command that records jobs in a replay): the strict check after the fence
+/// asks them about what the device resolved, as they were then, not as they are at the end of the frame.
+struct Mark {
+    /// How many notes the unrun log held (`Unrun::log`): a note made later is not before this command.
+    log_len: usize,
+    /// The skipped commands of unknown writes so far (`Unrun::unknown`).
+    unknown: u64,
+    /// The image slots (binding, index) whose surface's contents the image store did not prove, with the hole name, the
+    /// surface base and the first level that fails.
+    images: HashMap<(u32, u32), (&'static str, u64, u32)>,
+}
+
+static MARKS: Mutex<Option<HashMap<(u32, u64), Mark>>> = Mutex::new(None);
+
+/// A command with `jobs` was recorded in a replay: what the CPU's books say now, for the strict check after the fence. Only an
+/// image job needs the image store's proof of every live slot's surface (the device picks the slot); a buffer or a load needs the
+/// unrun log's length.
+pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
+    let Some(book) = cx.unrun.book() else { return };
+    let (log_len, unknown) = (book.log.len(), book.unknown);
+    let mut images = HashMap::new();
+    if jobs.iter().any(|j| j.kind == Kind::Image) {
+        if let Some(t) = super::bindless::existing() {
+            // One answer for each distinct view of a surface (many slots look at the same levels).
+            let mut seen: HashMap<(u64, (u32, u32), (u32, u32)), Option<(&'static str, u32)>> = HashMap::new();
+            for (slot, v) in t.slot_views() {
+                let p = *seen.entry((v.base, v.levels, v.layers)).or_insert_with(|| {
+                    let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
+                    cx.images.unproven_contents(v.base, v.levels.0, hi, v.layers)
+                });
+                if let Some((name, level)) = p {
+                    images.insert((slot.binding, slot.index), (name, v.base, level));
+                }
+            }
+        }
+    }
+    MARKS.lock().get_or_insert_with(Default::default).insert((at.queue, at.seq), Mark { log_len, unknown, images });
+}
+
+/// The strict check of a replay after the frame's fence: each USE entry (what a GPU-resolved read bound) against the CPU's own
+/// books as they were at its command. A read the CPU would have refused is named by the CPU's own hole (`unrun_writer_read`
+/// for a buffer or a load, the image store's name for a surface), and the first such command gives `ring_taints_after:<seq>`
+/// (every picture from it on rests on a read the books do not prove). The marks are consumed.
+pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
+    let marks = MARKS.lock().take().unwrap_or_default();
+    let mut out = Vec::new();
+    let mut first: Option<u32> = None;
+    for u in uses {
+        let hole = match marks.get(&(u.queue, u64::from(u.seq))) {
+            // A GPU-resolved read the walk made no note for: nothing proves it.
+            None => Some(Hole::new("ring_use_unmarked", u.addr)),
+            Some(m) => match u.code {
+                rc::USE_BUFFER | rc::USE_LOAD => {
+                    let end = u.addr.saturating_add(u.extra);
+                    let writer = unrun.log[..m.log_len.min(unrun.log.len())].iter().filter(|&&(s, e, _)| s < end && u.addr < e).map(|&(_, _, c)| c).min();
+                    match writer {
+                        Some(c) => {
+                            let mut h = Hole::new(super::compute::refusal::UNRUN_WRITER_READ, u.addr);
+                            h.detail = Some(c.min(u64::from(u32::MAX - 1)) as u32);
+                            Some(h)
+                        }
+                        None if m.unknown > 0 => {
+                            let mut h = Hole::new(super::compute::refusal::UNRUN_WRITER_READ, u.addr);
+                            h.detail = Some(m.unknown.min(u64::from(u32::MAX)) as u32);
+                            Some(h)
+                        }
+                        None => None,
+                    }
+                }
+                rc::USE_IMAGE => match m.images.get(&(u.addr as u32, u.extra as u32)) {
+                    Some(&(name, base, level)) => {
+                        let mut h = Hole::new(name, base);
+                        h.detail = Some(level);
+                        Some(h)
+                    }
+                    None => None,
+                },
+                _ => Some(Hole::new("ring_use_unknown", u.addr)),
+            },
+        };
+        if let Some(mut h) = hole {
+            h.at = Some(At { queue: u.queue, submit: 0, packet: u.addr, seq: u64::from(u.seq) });
+            first = Some(first.map_or(u.seq, |f| f.min(u.seq)));
+            out.push(h);
+        }
+    }
+    if let Some(seq) = first {
+        out.push(Hole::new(format!("{RING_TAINTS_AFTER}:{seq}"), 0));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runs() -> Vec<DevRun> {
+        vec![DevRun { start: 0x1000, end: 0x2000, dev: 0xA000 }, DevRun { start: 0x2000, end: 0x2800, dev: 0xC000 }, DevRun { start: 0x9000, end: 0xA000, dev: 0xE000 }]
+    }
+
+    #[test]
+    fn a_range_is_found_in_one_run_only() {
+        let r = runs();
+        assert_eq!(find_run(&r, 0x1010, 8), Some((0xA010, 0x2000)));
+        assert_eq!(find_run(&r, 0x2000, 4), Some((0xC000, 0x2800)));
+        assert_eq!(find_run(&r, 0x1ffc, 8), None, "straddles two runs");
+        assert_eq!(find_run(&r, 0x3000, 4), None, "a gap");
+        assert_eq!(find_run(&r, 0x0ff0, 4), None, "before the first run");
+        assert_eq!(find_run(&r, u64::MAX - 2, 8), None, "wraps");
+    }
+
+    #[test]
+    fn a_graphics_pair_without_a_stored_variant_is_a_want_row_naming_its_form() {
+        note_gfx_want(0xAB, Some(0xCD), None, true);
+        note_gfx_want(0xAB, None, Some(3), false);
+        let rows = want_rows();
+        assert!(rows.lines().any(|l| l == "g 00000000000000ab 00000000000000cd - 1"), "{rows}");
+        assert!(rows.lines().any(|l| l == "g 00000000000000ab - 3 0"), "{rows}");
+    }
+
+    #[test]
+    fn a_buffer_is_decoded_by_table_35() {
+        let r = runs();
+        let v = |w1_stride: u32, nrec: u32, oob: u32, extra3: u32| [0x1100, 0x0000 | w1_stride << 16, nrec, 0xFAC | oob << 28 | extra3];
+        // Structured (OOB_SELECT 0): num_records x stride.
+        let b = buffer_record(&v(16, 8, 0, 0), false, (0, 0), &r).unwrap();
+        assert_eq!(b, BufRec { addr: 0xA100, size: 128, stride: 16, limit: 8 });
+        // Raw with no stride (3): num_records bytes, no index limit.
+        assert_eq!(buffer_record(&v(0, 0x40, 3, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0x40, stride: 0, limit: u32::MAX });
+        // No bounds (2): the rest of the run.
+        assert_eq!(buffer_record(&v(4, 1, 2, 0), false, (0, 0), &r).unwrap().size, 0xF00);
+        // OOB_SELECT 1 does not bound the offset: the rest of the run, and the index limit stays.
+        assert_eq!(buffer_record(&v(4, 3, 1, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0xF00, stride: 4, limit: 3 });
+        // Zero records: nothing is read, whatever the select (1: index 0 >= 0 is out of range; 2: NumRecords == 0 is the check).
+        assert_eq!(buffer_record(&v(0, 0, 3, 0), false, (0, 0), &r).unwrap().size, 0);
+        for oob in 0..4 {
+            let b = buffer_record(&v(0, 0, oob, 0), false, (0, 0), &r).unwrap();
+            assert_eq!((b.addr, b.size), (0, 0), "OOB_SELECT {oob}");
+        }
+        // A range past its run, and a base in a gap.
+        assert_eq!(buffer_record(&v(0, 0x2000, 3, 0), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
+        let mut gap = v(0, 4, 3, 0);
+        gap[0] = 0x5000;
+        assert_eq!(buffer_record(&gap, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
+        // Fields the engine does not decode, and a raw buffer with a stride.
+        assert_eq!(buffer_record(&v(0, 4, 3, 1 << 23), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
+        assert_eq!(buffer_record(&v(16, 4, 3, 0), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
+        let mut sw = v(0, 4, 3, 0);
+        sw[1] |= 1 << 31;
+        assert_eq!(buffer_record(&sw, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
+        // The stored program's spec: a formatted program wants the V#'s own format and swizzle; a SEL_1 component is refused.
+        let f = v(0, 4, 3, 75 << 12);
+        assert_eq!(buffer_record(&f, true, (75, 0xFAC), &r).unwrap().size, 4);
+        assert_eq!(buffer_record(&f, true, (74, 0xFAC), &r), Err(rc::CODE_DESC_GPU_SPEC_DIFFERS));
+        let mut one = f;
+        one[3] = one[3] & !7 | 1;
+        assert_eq!(buffer_record(&one, true, (75, (one[3] & 0xFFF) as u16), &r), Err(rc::CODE_DESC_GPU_DST_SEL_ONE));
+        // A program that does not read the V#'s format never reads its destination select (ISA Table 31): SEL_1 is no refusal.
+        assert_eq!(buffer_record(&one, false, (0, 0), &r).unwrap().size, 4);
+    }
+
+    #[test]
+    fn a_job_record_holds_its_chains_and_refuses_one_it_cannot() {
+        let chain = |ops: Vec<Op>| Src::Chain(Chain { base: 0x1_2345_6780, ops });
+        let job = Job {
+            kind: Kind::Image,
+            words: vec![chain(vec![Op::Deref64(8), Op::Deref32(0x20)]), Src::Known(0xdead)],
+            out: 5,
+            out2: 0,
+            expect: 7,
+            purposes: IMAGE_PURPOSES,
+            flags: 0,
+            load_off: 0,
+            block: (vk::Buffer::null(), 0),
+            args: None,
+        };
+        let r = encode(&job, 0x3_0000_1000, 5, 6).unwrap();
+        assert_eq!(r.len(), 80);
+        assert_eq!(&r[10..12], &[5, 6], "the command the ring entries name");
+        assert_eq!(&r[0..10], &[1, 2, 0x1000, 3, 5, 0, 7, u32::from(IMAGE_PURPOSES[0]) | u32::from(IMAGE_PURPOSES[1]) << 8 | u32::from(IMAGE_PURPOSES[2]) << 16, 0, 0]);
+        assert_eq!(&r[16..24], &[1 | 2 << 8, 0x2345_6780, 1, 8, 1 << 30 | 0x20, 0, 0, 0]);
+        assert_eq!(&r[24..26], &[0, 0xdead]);
+        let mut long = job.clone();
+        long.words = vec![chain(vec![Op::Deref64(0); 6])];
+        assert_eq!(encode(&long, 0, 0, 0), Err(refusal::REFUSED));
+        let mut far = job.clone();
+        far.words = vec![chain(vec![Op::Deref32(1 << 30)])];
+        assert_eq!(encode(&far, 0, 0, 0), Err(refusal::REFUSED));
+    }
+
+    #[test]
+    fn the_strict_check_names_the_cpus_own_hole_and_taints_after_the_first() {
+        use super::super::compute::GuestRange;
+        let mut unrun = Unrun::default();
+        unrun.cmd = 5;
+        unrun.note(GuestRange { base: 0x1000, len: 0x100 });
+        let mut images = HashMap::new();
+        images.insert((1, 3), ("read_before_write", 0x9000u64, 2u32));
+        let marks: HashMap<(u32, u64), Mark> = [
+            // After the skipped command's note: the range is the unrun writer's.
+            ((777, 10), Mark { log_len: 1, unknown: 0, images }),
+            // Before the note (the book held nothing yet): the same range is fine.
+            ((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() }),
+            // A skipped command of unknown writes came first.
+            ((777, 12), Mark { log_len: 1, unknown: 2, images: HashMap::new() }),
+        ]
+        .into_iter()
+        .collect();
+        *MARKS.lock() = Some(marks);
+        let use_ = |seq, code, addr, extra| UseEntry { seq, queue: 777, code, addr, extra };
+        let uses = [
+            use_(4, rc::USE_BUFFER, 0x1080, 8),
+            use_(10, rc::USE_BUFFER, 0x1080, 8),
+            use_(10, rc::USE_BUFFER, 0x2000, 8),
+            use_(10, rc::USE_IMAGE, 1, 3),
+            use_(10, rc::USE_IMAGE, 1, 4),
+            use_(12, rc::USE_LOAD, 0x5000, 8),
+        ];
+        let h = strict_check(&uses, &unrun);
+        let names: Vec<(&str, Option<u32>)> = h.iter().map(|h| (h.name.as_str(), h.detail)).collect();
+        assert_eq!(names, [("unrun_writer_read", Some(5)), ("read_before_write", Some(2)), ("unrun_writer_read", Some(2)), ("ring_taints_after:10", None)]);
+        // Nothing wrong: no hole and no taint.
+        *MARKS.lock() = Some([((777, 4), Mark { log_len: 0, unknown: 0, images: HashMap::new() })].into_iter().collect());
+        assert!(strict_check(&[use_(4, rc::USE_BUFFER, 0x1080, 8)], &unrun).is_empty());
+    }
+
+    #[test]
+    fn run_records_are_start_end_device_in_eight_dwords() {
+        let v = run_records(&runs());
+        assert_eq!(v.len(), 24);
+        assert_eq!(&v[8..16], &[0x2000, 0, 0x2800, 0, 0xC000, 0, 0, 0]);
+    }
+
+    /// Needs a device: `cargo test ... the_resolve_on_the_device -- --ignored`. A two-run table, a V# reached through a chain equal
+    /// to the CPU arm, a T# hit, a miss, a spec that differs, an unmapped chain, an entry whose layout is not ok, an S#, and a
+    /// scalar load copied from a GPU-reached pointer.
+    #[test]
+    #[ignore]
+    fn the_resolve_on_the_device() {
+        use super::super::bindless::{Key, Purpose, Value};
+        use super::super::issue::seam::Recorder;
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let mem = |bytes: u64| {
+            let (b, _, p) = c.host_buffer(bytes, usage).unwrap();
+            unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+            (b, p.cast::<u32>(), c.buffer_address(b))
+        };
+        let (_ab, ap, aa) = mem(4096);
+        let (_bb, bp, ba) = mem(4096);
+        let (block, kp, _) = mem(4096);
+        let (ga, gb) = (0x1_0000_0000u64, 0x2_0000_0000u64);
+        let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(vec![DevRun { start: ga, end: ga + 4096, dev: aa }, DevRun { start: gb, end: gb + 4096, dev: ba }]) };
+        let put = |p: *mut u32, at: usize, w: &[u32]| unsafe { w.iter().enumerate().for_each(|(i, v)| p.add(at + i).write(*v)) };
+        // A: at +0x100 a pointer to B+0x40. B+0x40: a V# of 8 records of 16 bytes at B+0x200; B+0x80: a T#; B+0xC0: an S#;
+        // B+0x100: a T# no key knows; B+0x140: a T# whose entry is out of layout. B+0x300: the data of a load.
+        put(ap, 0x40, &[0x40, 2]);
+        put(bp, 0x10, &[0x200, 0x0002 | 16 << 16, 8, 0xFAC]);
+        let t = |n: u32| [n, n ^ 7, 3, 4, 5, 6, 7, 8];
+        put(bp, 0x20, &t(1));
+        put(bp, 0x30, &[9, 8, 7, 6]);
+        put(bp, 0x40, &t(2));
+        put(bp, 0x50, &t(3));
+        put(bp, 0xC0, &[0x11, 0x22, 0x33]);
+        {
+            let mut tb = super::super::bindless::table().unwrap();
+            tb.test_key(Key::tsharp(&t(1), Purpose::SampledReadOnly), Value { index: 7, dim: 0, class: 0, binding: 1, layout_ok: 1 });
+            tb.test_key(Key::tsharp(&t(3), Purpose::SampledReadOnly), Value { index: 9, dim: 0, class: 0, binding: 1, layout_ok: 0 });
+            tb.test_key(Key::ssharp(&[9, 8, 7, 6], false), Value { index: 4, dim: 0, class: 0, binding: 0, layout_ok: 1 });
+        }
+        let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
+        let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
+        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, block: (block, 0), args: None };
+        let jobs = vec![
+            job(Kind::Buffer, (0..4).map(|k| word(0, k)).collect(), 0, 8, 0, [0; 3]),
+            // A hit; a key no entry holds; a hit whose binding is not the program's; an unmapped chain; a key out of layout.
+            job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 20, 0, 1, IMAGE_PURPOSES),
+            job(Kind::Image, (0..8).map(|k| word(0xC0, k)).collect(), 21, 0, 1, IMAGE_PURPOSES),
+            job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 22, 0, 2, IMAGE_PURPOSES),
+            job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 23, 0, 1, IMAGE_PURPOSES),
+            job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
+            job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
+            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, block: (block, 0), args: None },
+        ];
+        let cb = rec.cmd();
+        let mut resolver = Resolver::new();
+        // Two commands, one batch: the second joins the first's dispatch (nothing recorded for it), and its jobs are resolved by it.
+        let stamp = Stamp { recording: 0, start: 0, now: 0 };
+        assert!(resolver.record(cb, &jobs[..4], stamp, 41, 3, rec.ring().address(), &table, true).unwrap(), "the first command dispatches");
+        assert!(resolver.joins(cb, stamp, jobs.len() - 4, rec.ring().address(), &table, true));
+        assert!(!resolver.joins(cb, Stamp { now: 1, ..stamp }, 1, rec.ring().address(), &table, true), "a write since the last command closes the batch");
+        assert!(!resolver.record(cb, &jobs[4..], stamp, 42, 3, rec.ring().address(), &table, true).unwrap(), "the second joins");
+        assert_eq!(resolver.batch.as_ref().map(|b| b.jobs), Some(jobs.len() as u32));
+        rec.submit_wait().unwrap();
+        let d: Vec<u32> = (0..40).map(|i| unsafe { kp.add(i).read() }).collect();
+        // The V#: the same record as the CPU arm's (bias 0, stride 16, 128 bytes, limit 8) and the address entry.
+        let cpu = buffer_record(&[0x200, 0x0002 | 16 << 16, 8, 0xFAC], false, (0, 0), &table.runs).unwrap();
+        assert_eq!(&d[0..4], &[0, cpu.stride, cpu.size, cpu.limit]);
+        assert_eq!(&d[8..12], &[cpu.addr as u32, (cpu.addr >> 32) as u32, cpu.size, u32::MAX]);
+        assert_eq!(cpu.addr, ba + 0x200, "the V# base 0x2_0000_0200 is B+0x200");
+        // A T# hit takes its slot; a miss, a differing binding, an unmapped chain and a key out of layout take the null slot; the
+        // S# hit takes its slot.
+        assert_eq!((d[20], d[21], d[22], d[23], d[24], d[25]), (7, 0, 0, 0, 0, 4));
+        assert_eq!(&d[30..33], &[0x11, 0x22, 0x33], "the load's words are copied from B+0x300");
+        let mut h: Vec<String> = rec.ring().holes_after_fence().iter().map(|h| h.name.clone()).collect();
+        h.sort();
+        assert_eq!(h, ["desc_gpu_key_miss", "desc_gpu_layout", "desc_gpu_spec_differs", "desc_gpu_unmapped"]);
+        assert!(!rec.ring().after_fence().1.is_empty(), "successes leave USE entries");
+        sweep_against_the_cpu_rule();
+    }
+
+    /// Needs a device: `cargo test ... the_args_job_on_the_device -- --ignored`. The args job (`rdna::kernels::JOB_ARGS`): indexed
+    /// records with a vertex word, a start instance and a range past the index buffer; a counted draw whose count word is below
+    /// its count; a dispatch of thread dimensions, and one past `maxComputeWorkGroupCount`.
+    #[test]
+    #[ignore]
+    fn the_args_job_on_the_device() {
+        use super::super::issue::seam::Recorder;
+        use rdna::kernels as k;
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let mem = |bytes: u64| {
+            let (b, _, p) = c.host_buffer(bytes, usage).unwrap();
+            unsafe { std::ptr::write_bytes(p, 0xEE, bytes as usize) };
+            (b, p.cast::<u32>(), c.buffer_address(b))
+        };
+        let (_sb, sp, sa) = mem(4096);
+        let (db, dp, da) = mem(4096);
+        let put = |p: *mut u32, at: usize, w: &[u32]| unsafe { w.iter().enumerate().for_each(|(i, v)| p.add(at + i).write(*v)) };
+        // Source: four indexed records 28 bytes apart (dwords 0, 7, 14, 21), a counted draw's two 16-byte records and the count word
+        // 2 (dwords 40..), a thread-dimension dispatch (dword 60) and one of 70000 groups (dword 64).
+        put(sp, 0, &[10, 2, 5, 0, 0]);
+        put(sp, 7, &[10, 1, 0, 3, 0]);
+        put(sp, 14, &[100, 1, 50, 0, 0]);
+        put(sp, 21, &[6, 1, 58, 0, 9]);
+        put(sp, 40, &[3, 4, 0, 0, 3, 4, 0, 7]);
+        put(sp, 50, &[2]);
+        put(sp, 60, &[1000, 3, 1]);
+        put(sp, 64, &[70000, 1, 1]);
+        let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, limits: [65535; 3], local: [1; 3] };
+        let jobs = vec![
+            Job::args(base.clone(), (db, 0)),
+            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, ..base.clone() }, (db, 272)),
+            Job::args(ArgsJob { src: sa + 240, guest: 0xC000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS, src_stride: 12, dst_stride: 12, local: [64, 1, 1], ..base.clone() }, (db, 512)),
+            Job::args(ArgsJob { src: sa + 256, guest: 0xD000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, ..base.clone() }, (db, 528)),
+        ];
+        let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(Vec::new()) };
+        drop(super::super::bindless::table().unwrap());
+        let cb = rec.cmd();
+        let mut resolver = Resolver::new();
+        assert!(resolver.record(cb, &jobs, Stamp::default(), 9, 0, rec.ring().address(), &table, false).unwrap());
+        rec.submit_wait().unwrap();
+        let d: Vec<u32> = (0..160).map(|i| unsafe { dp.add(i).read() }).collect();
+        // The four records: a record the packet or Vulkan does not allow keeps its words and draws no instance.
+        assert_eq!(&d[0..5], &[10, 2, 5, 0, 0]);
+        assert_eq!(&d[5..10], &[10, 0, 0, 3, 0], "a vertex word where the packet has no location");
+        assert_eq!(&d[10..15], &[100, 0, 50, 0, 0], "firstIndex + indexCount 150 past 64 elements");
+        assert_eq!(&d[15..20], &[6, 0, 58, 0, 9], "a start instance where the stage has no slot");
+        // The counted draw: min(2, 5) written to the ring and two records copied (the second refused); the rest untouched.
+        assert_eq!(d[64], 2);
+        assert_eq!(&d[68..72], &[3, 4, 0, 0]);
+        assert_eq!(&d[72..76], &[3, 0, 0, 7]);
+        assert_eq!(d[76], 0xEEEE_EEEE);
+        // The dispatches: ceil(1000 / 64) = 16 groups of 3 x 1; and 70000 over the limit launches none.
+        assert_eq!(&d[128..131], &[16, 3, 1]);
+        assert_eq!(&d[132..135], &[0, 0, 0]);
+        let mut h: Vec<(u64, String)> = rec.ring().holes_after_fence().iter().map(|h| (h.addr, h.name.clone())).collect();
+        h.sort();
+        assert_eq!(h, [(0xA000, "indirect_base_vertex".to_string()), (0xB000, "indirect_start_instance".to_string()), (0xD000, "indirect_groups_over_limit".to_string())]);
+    }
+
+    /// The kernel against the CPU's rule over descriptor words swept through their fields (every combination of base, record
+    /// count, stride, OOB_SELECT, ADD_TID, destination select and format expectation of a V#; T# and S# words that hit, miss, differ
+    /// in binding and are out of layout): the records, the slots and the holes the kernel gives equal the CPU's.
+    fn sweep_against_the_cpu_rule() {
+        use super::super::bindless::{Key, Purpose, Value};
+        use super::super::issue::seam::Recorder;
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let mem = |bytes: u64| {
+            let (b, _, p) = c.host_buffer(bytes, usage).unwrap();
+            unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+            (b, p.cast::<u32>(), c.buffer_address(b))
+        };
+        let (_b, bp, ba) = mem(65536);
+        let (block, kp, _) = mem(4096);
+        let gb = 0x2_0000_0000u64;
+        let runs = vec![DevRun { start: gb, end: gb + 65536, dev: ba }];
+        let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(runs.clone()) };
+        let put = |at: usize, w: &[u32]| unsafe { w.iter().enumerate().for_each(|(i, v)| bp.add(at + i).write(*v)) };
+        // The keys of the T# and S# words: n % 4 is 0 absent, 1 a hit, 2 a hit of another binding, 3 out of layout.
+        let t = |n: u32| [n, n ^ 7, 3, 4, 5, 6, 7, 8];
+        let s_ = |n: u32| [n, n ^ 5, 3, 4];
+        {
+            let mut tb = super::super::bindless::table().unwrap();
+            for n in 0..32u32 {
+                let (binding, ok) = match n % 4 {
+                    1 => (1, 1),
+                    2 => (2, 1),
+                    3 => (1, 0),
+                    _ => continue,
+                };
+                tb.test_key(Key::tsharp(&t(0x100 + n), Purpose::SampledReadOnly), Value { index: 100 + n, dim: 0, class: 0, binding, layout_ok: ok });
+                tb.test_key(Key::ssharp(&s_(0x200 + n), false), Value { index: 200 + n, dim: 0, class: 0, binding: if n % 4 == 2 { 3 } else { 0 }, layout_ok: if n % 4 == 3 { 0 } else { 1 } });
+            }
+        }
+        // The V# cases.
+        let mut cases: Vec<([u32; 4], bool, (u8, u16))> = Vec::new();
+        for base in [gb + 0x200, gb + 0x20000, gb + 0xFFF0] {
+            for stride in [0u32, 4, 16, 0x3fff] {
+                for n in [0u32, 8, 0x20000] {
+                    for oob in 0..4u32 {
+                        for tid in [0u32, 1] {
+                            for dsel in [0xFACu32, 0xFA9] {
+                                for mode in 0..3u32 {
+                                    let w = [base as u32, (base >> 32) as u32 | stride << 16, n, dsel | (0x2A << 12) | tid << 23 | oob << 28];
+                                    let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
+                                    let (formatted, expect) = match mode {
+                                        0 => (false, (0, 0)),
+                                        1 => (true, own),
+                                        _ => (true, (own.0 ^ 1, own.1)),
+                                    };
+                                    cases.push((w, formatted, expect));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut checked = 0usize;
+        let mut run = |jobs: Vec<Job>, expect: &dyn Fn(usize, &[u32], Option<&str>), first_addr: &dyn Fn(usize) -> u64| {
+            let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+            let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+            unsafe { std::ptr::write_bytes(kp, 0, 1024) };
+            let cb = rec.cmd();
+            let mut resolver = Resolver::new();
+            resolver.record(cb, &jobs, Stamp::default(), 7, 0, rec.ring().address(), &table, false).unwrap();
+            rec.submit_wait().unwrap();
+            let d: Vec<u32> = (0..1024).map(|i| unsafe { kp.add(i).read() }).collect();
+            let holes = rec.ring().holes_after_fence();
+            for k in 0..jobs.len() {
+                let name = holes.iter().find(|h| h.addr == first_addr(k)).map(|h| h.name.as_str());
+                expect(k, &d, name);
+                checked += 1;
+            }
+        };
+        for (b0, chunk) in cases.chunks(64).enumerate() {
+            let mut jobs = Vec::new();
+            for (k, (w, formatted, expect)) in chunk.iter().enumerate() {
+                put(0x800 + 4 * k, w);
+                let at = gb + 0x2000 + 16 * k as u64;
+                let words = (0..4).map(|j| Src::Chain(Chain { base: at, ops: vec![Op::Deref32(4 * j)] })).collect();
+                jobs.push(Job { block: (block, 0), ..Job::buffer(words, 16 * k as u32, 16 * k as u32 + 8, *expect, *formatted) });
+            }
+            let cases = chunk.to_vec();
+            run(jobs, &|k, d, name| {
+                let (w, formatted, expect) = &cases[k];
+                match buffer_record(w, *formatted, *expect, &runs) {
+                    Ok(r) => {
+                        assert_eq!(name, None, "batch {b0} case {k} {w:x?} must succeed");
+                        assert_eq!(&d[16 * k..16 * k + 4], &[0, r.stride, r.size, r.limit], "batch {b0} case {k} {w:x?}");
+                        assert_eq!(&d[16 * k + 8..16 * k + 12], &[r.addr as u32, (r.addr >> 32) as u32, r.size, u32::MAX], "batch {b0} case {k} {w:x?}");
+                    }
+                    Err(code) => {
+                        assert_eq!(name, super::super::ring::code_name(code), "batch {b0} case {k} {w:x?}");
+                        assert_eq!(d[16 * k + 2], 0, "the null outcome has no range");
+                        assert_eq!(d[16 * k + 10], 0, "the null outcome has no address entry size");
+                    }
+                }
+            }, &|k| gb + 0x2000 + 16 * k as u64);
+        }
+        // T# and S# words: slot of a hit, the null slot with the named hole otherwise.
+        let mut jobs = Vec::new();
+        for n in 0..32u32 {
+            put(0x1000 + 8 * n as usize, &t(0x100 + n));
+            let at = gb + 0x4000 + 32 * u64::from(n);
+            let words = (0..8).map(|j| Src::Chain(Chain { base: at, ops: vec![Op::Deref32(4 * j)] })).collect();
+            jobs.push(Job { block: (block, 0), ..Job::image(words, n, 1) });
+        }
+        for n in 0..16u32 {
+            let at = gb + 0x5400 + 16 * u64::from(n);
+            let words = (0..4).map(|j| Src::Chain(Chain { base: at, ops: vec![Op::Deref32(4 * j)] })).collect();
+            jobs.push(Job { block: (block, 0), ..Job::sampler(words, 32 + n, 0) });
+        }
+        // (The words' own places: T# n at gb + 0x4000 + 32 n = dword 0x1000 + 8 n; S# n at gb + 0x5400 + 16 n = dword 0x1500 + 4 n.)
+        for n in 0..16u32 {
+            put(0x1500 + 4 * n as usize, &s_(0x200 + n));
+        }
+        run(jobs, &|k, d, name| {
+            let (n, image) = if k < 32 { (k as u32, true) } else { (k as u32 - 32, false) };
+            let (want_slot, want) = match (n % 4, image) {
+                (1, true) => (100 + n, None),
+                (2, true) => (0, Some("desc_gpu_spec_differs")),
+                (3, true) => (0, Some("desc_gpu_layout")),
+                (0, true) => (0, Some("desc_gpu_key_miss")),
+                (1, false) => (200 + n, None),
+                (2, false) => (0, Some("desc_gpu_spec_differs")),
+                (3, false) => (0, Some("desc_gpu_layout")),
+                _ => (0, Some("desc_gpu_key_miss")),
+            };
+            assert_eq!((d[k], name), (want_slot, want), "descriptor {k}");
+        }, &|k| if k < 32 { gb + 0x4000 + 32 * k as u64 } else { gb + 0x5400 + 16 * (k as u64 - 32) });
+        assert!(checked >= 1700, "{checked}");
+    }
+}

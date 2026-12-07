@@ -9,6 +9,7 @@
 
 use super::arena::{RangeSet, Written};
 use super::seam::{BufRef, Recorder, Use};
+use crate::gpu::native_frame::ring::Ring;
 use crate::gpu::vk::ctx;
 use ash::vk;
 use ash::vk::Handle;
@@ -146,6 +147,14 @@ pub struct VkRecorder {
     staging: Option<(vk::Buffer, vk::DeviceMemory, *mut u8, u64)>,
     /// Submits made (a read back, the final copy).
     pub submits: u64,
+    /// The GPU refusal ring (`ring.rs`): reset in the frame's first command buffer, read after the final fence.
+    ring: Ring,
+    /// The ring has not been reset for the frame being recorded.
+    ring_reset: bool,
+    /// A command read memory no range names (a GPU-resolved read): the next write (a buffer's or an image's) waits for it.
+    unbounded_read: bool,
+    /// The writes to buffers this recorder was asked to order (`Recorder::write_epoch`).
+    epoch: u64,
 }
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
@@ -173,7 +182,15 @@ impl VkRecorder {
                     return Err(format!("recorder fence: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0 })
+            let ring = match Ring::create() {
+                Ok(r) => r,
+                Err(e) => {
+                    c.device.destroy_fence(fence, None);
+                    c.device.destroy_command_pool(pool, None);
+                    return Err(format!("recorder ring: {e}"));
+                }
+            };
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, epoch: 0 })
         }
     }
 
@@ -189,6 +206,12 @@ impl VkRecorder {
         assert!(!self.open, "a frame starts after the last one was submitted");
         self.hazards.reset();
         self.written = written;
+        self.ring_reset = true;
+    }
+
+    /// The refusal ring: its device address goes to the shaders (`Ctx::ring`), its holes are read after the final fence.
+    pub fn ring(&self) -> &Ring {
+        &self.ring
     }
 
     /// The guest ranges written since the last call (and forgets them).
@@ -210,6 +233,10 @@ impl VkRecorder {
             self.memory_barrier();
             self.hazards.reset();
         }
+        if self.ring_reset {
+            self.ring_reset = false;
+            self.ring.reset(self.cmd);
+        }
     }
 
     fn memory_barrier(&self) {
@@ -226,6 +253,8 @@ impl VkRecorder {
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
+        // The ring's shader writes are visible to the host once this submit's fence is waited for.
+        self.ring.to_host(self.cmd);
         unsafe {
             if let Err(e) = c.device.end_command_buffer(self.cmd) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");
@@ -380,8 +409,25 @@ impl Recorder for VkRecorder {
         self.cmd
     }
 
+    fn recording(&self) -> u64 {
+        self.submits
+    }
+
+    fn write_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         self.begin();
+        if writes(u) {
+            self.epoch += 1;
+        }
+        if self.unbounded_read && writes(u) {
+            // Something recorded earlier read memory by an address a resolver kernel found: this write waits for all of it.
+            self.unbounded_read = false;
+            self.memory_barrier();
+            self.hazards.reset();
+        }
         let handle = b.buffer.as_raw();
         if self.hazards.note(handle, b.offset, b.offset + b.len, u) {
             self.memory_barrier();
@@ -389,7 +435,14 @@ impl Recorder for VkRecorder {
         note_write(&self.runs, &b, u, &mut self.dirty, &self.written);
     }
 
+    fn read_unbounded(&mut self) {
+        self.unbounded_read = true;
+    }
+
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
+        if self.unbounded_read && writes(u) {
+            return true;
+        }
         // The first command of a new command buffer after a submit is a barrier (`begin`); the draw lane asks with
         // the command buffer open, so only the hazards decide.
         self.hazards.would(b.buffer.as_raw(), b.offset, b.offset + b.len, u)
@@ -397,8 +450,15 @@ impl Recorder for VkRecorder {
 
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
         self.begin();
+        if self.unbounded_read && writes(u) {
+            self.unbounded_read = false;
+            self.memory_barrier();
+            self.hazards.reset();
+        }
         let (step, after) = image_step(self.images.get(&image).copied(), u, aspect);
         self.images.insert(image, after);
+        // The bindless key table tracks each slot's image layout (`layout_ok`), from the order recorded.
+        super::super::bindless::note_layout(image, after.layout);
         let Some(s) = step else { return };
         let c = ctx();
         let (src_access, src_stage) = if s.after_write { (vk::AccessFlags2::MEMORY_WRITE, vk::PipelineStageFlags2::ALL_COMMANDS) } else { (vk::AccessFlags2::empty(), vk::PipelineStageFlags2::ALL_COMMANDS) };

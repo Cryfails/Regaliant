@@ -352,6 +352,9 @@ pub(in crate::gpu) struct NativeStore {
     key_refused: BTreeMap<u64, &'static str>,
     /// The keys two builds of the shared store disagreed on (`store_key_conflict`).
     conflicts: BTreeSet<u64>,
+    /// The loaded pairs by the code hashes of their stages and the form of the vertex stage (`Spec::base_instance_sgpr`), made at the
+    /// first `graphics_variants` and never changed after (the pairs are loaded before the first lookup).
+    by_code: OnceLock<BTreeMap<(u64, Option<u64>, Option<u16>), Vec<u64>>>,
 }
 
 /// What the saved-frame replay needs of a loaded pair: the objects, and the resources each stage binds.
@@ -670,6 +673,34 @@ impl NativeStore {
         }
     }
 
+    /// The resource specs of every loaded pair of these code hashes and vertex form (`slot`: the start-instance slot of an indirect
+    /// draw's base-instance form), each distinct set once: what a draw whose descriptors a shader wrote takes the specs of those
+    /// resources from (`seam::GfxVariant`), the pairs that read buffers by address (`Spec::addresses`) marked as such.
+    pub(in crate::gpu) fn graphics_variants(&self, vs: u64, ps: Option<u64>, slot: Option<u8>) -> Vec<crate::gpu::native_frame::issue::seam::GfxVariant> {
+        use crate::gpu::native_frame::issue::seam::GfxVariant;
+        let index = self.by_code.get_or_init(|| {
+            let mut m: BTreeMap<(u64, Option<u64>, Option<u16>), Vec<u64>> = BTreeMap::new();
+            for (&key, r) in &self.programs {
+                m.entry((r.vs_key.code_hash, r.ps_key.map(|k| k.code_hash), r.vs_spec.base_instance_sgpr)).or_default().push(key);
+            }
+            m
+        });
+        let form = slot.map(|s| 8 + u16::from(s));
+        let mut out: Vec<GfxVariant> = Vec::new();
+        for key in index.get(&(vs, ps, form)).into_iter().flatten() {
+            let r = &self.programs[key];
+            if self.conflicts.contains(key) {
+                continue;
+            }
+            let addresses = r.vs_spec.addresses || r.ps_spec.as_ref().is_some_and(|s| s.addresses);
+            let v = GfxVariant { vertex: r.vs_spec.resources.clone(), pixel: r.ps_spec.as_ref().map(|s| s.resources.clone()), addresses };
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
     pub(super) fn note_conflicts(&mut self, keys: BTreeSet<u64>) {
         self.conflicts = keys;
     }
@@ -697,7 +728,12 @@ impl NativeStore {
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let start = Instant::now();
         let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
-        let keys = KeyList::read(shared_root, name)?;
+        let mut keys = KeyList::read(shared_root, name)?;
+        // The store's dyn_buffers pairs of every save's capture (`shared::GPU_VARIANTS`): a draw whose V# a shader wrote may need one
+        // that only another save's frames made.
+        if name != super::shared::GPU_VARIANTS {
+            keys.graphics.extend(KeyList::read(shared_root, super::shared::GPU_VARIANTS)?.graphics);
+        }
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
@@ -1128,11 +1164,10 @@ mod tests {
                     vs_spec: spec.clone(), ps_spec: None, bindings: Vec::new(),
                     vs_write_bits: Some(Vec::new()), ps_write_bits: None,
                     vs_recipe, ps_recipe: None, ps_shader_control,
-                    prepared: PreparedObjects {
-                        shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-                        set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
-                        layout_generation: 0, push: false, sgpr_pc: false,
-                    },
+                    prepared: PreparedObjects::plain(
+                        GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                        vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), 0, false, false,
+                    ),
                 };
                 let binding = |value| match op {
                     RecipeOp::Binding => RecipeRow { op, flags: value as u16, a: 5, b: 1, c: 1 },
@@ -1185,11 +1220,10 @@ mod tests {
             vs_spec: spec, ps_spec: None, bindings: Vec::new(),
             vs_write_bits: Some(Vec::new()), ps_write_bits: None,
             vs_recipe: RecipeRange { start: 0, count: 0 }, ps_recipe: None, ps_shader_control: None,
-            prepared: PreparedObjects {
-                shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
-                set_layout: vk::DescriptorSetLayout::null(), pipeline_layout: vk::PipelineLayout::null(),
-                layout_generation: generation, push: false, sgpr_pc: false,
-            },
+            prepared: PreparedObjects::plain(
+                GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+                vk::DescriptorSetLayout::null(), vk::PipelineLayout::null(), generation, false, false,
+            ),
         });
     }
 

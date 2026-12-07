@@ -32,16 +32,16 @@ impl SeamCompute {
         let code_base = program_address(regs);
 
         // The store's answer.
-        let mut specs: Option<Vec<Option<ResSpec>>> = None;
+        let mut specs: Option<(Vec<Option<ResSpec>>, bool)> = None;
         // `--run-all`: the lax store's program stands in for a strict miss, as `run` takes it (its slots are used below).
         let mut lax_slots: Option<ComputeSlots> = None;
         let prog = match cx.shaders.compute(&id) {
             Ok(p) => Some(p),
             Err(refusal::STORE_SPEC_AMBIGUOUS) => match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
-                Ok(s) => {
-                    let r = cx.shaders.compute_for(&id, &s[..]);
+                Ok((s, addresses)) => {
+                    let r = cx.shaders.compute_for(&id, &s[..], addresses);
                     let lax = if r.is_err() && run_all { cx.shaders.lax_compute(&id, Some(&s[..])) } else { None };
-                    specs = Some(s);
+                    specs = Some((s, addresses));
                     match (r, lax) {
                         (Ok(p), _) => Some(p),
                         (Err(_), Some(l)) => {
@@ -150,7 +150,7 @@ impl SeamCompute {
         }
         let slots = match (&lax_slots, &specs) {
             (Some(l), _) => Ok(l.clone()),
-            (None, Some(s)) => self.slots.slots_for(&id, &s[..]),
+            (None, Some((s, addresses))) => self.slots.slots_for(&id, &s[..], *addresses),
             (None, None) => self.slots.slots(&id),
         };
         let slots = match slots {
@@ -186,7 +186,7 @@ impl SeamCompute {
         let replay = cx.unrun.is_replay();
         let run_all = cx.unrun.run_all();
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let guest = Guest { arena: cx.io.arena, written: &self.written, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, saved: false };
+        let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
         // Scalar loads: the words the SGPR block holds.
         for (l, _) in plan.loads.iter().zip(tr::load_offsets(plan)) {
             match guest.ptr(&l.ptr, &user, code_base) {
@@ -230,7 +230,7 @@ impl SeamCompute {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
-                        (v.base, v.byte_size())
+                        (v.base, v.isa_bytes())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from))
                     };
@@ -318,15 +318,11 @@ impl SeamCompute {
 }
 
 /// What a refused word read is, as a reason: a word a skipped command may have written is a cascade one; a word the save
-/// does not prove is named by the save's own kind; any other refusal by its own name.
+/// does not prove is named by the save's own kind; any other refusal (a word a shader of the frame wrote included) by its own name.
 fn word_reason(w: &Why, cx: &Ctx<'_>) -> Reason {
     if w.verdict == refusal::UNRUN_WRITER_READ {
         let roots = w.addr.map(|a| cx.unrun.roots_or_unknown(GuestRange { base: a, len: 4 })).unwrap_or_default();
         return Reason::with(refusal::UNRUN_WRITER_READ, true, roots);
-    }
-    if w.verdict == refusal::DESC_BLOCK_GPU_WRITTEN {
-        // A word a recorded command wrote that the CPU view has not been given: asked for, not a refusal of its own.
-        return Reason::unknown("descriptor_words");
     }
     Reason::own(w.hole.clone())
 }

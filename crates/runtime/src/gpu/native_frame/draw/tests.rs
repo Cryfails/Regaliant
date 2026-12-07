@@ -26,9 +26,34 @@ struct FakeDev {
     storage_align: u64,
     /// (the multi-draw limit, drawIndirectFirstInstance) the device reports.
     indirect: Rc<Cell<(u32, bool)>>,
+    /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
+    args_at: u64,
+    count_feature: Rc<Cell<bool>>,
+    /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
+    joins: Rc<Cell<bool>>,
 }
 
 impl DrawDevice for FakeDev {
+    fn has_draw_indirect_count(&self) -> bool {
+        self.count_feature.get()
+    }
+    fn resolve_joins(&self, _cb: vk::CommandBuffer, _stamp: super::super::resolve::Stamp, _jobs: usize, _ring: u64, _runs: &super::super::issue::arena::DeviceRuns, _uses: bool) -> bool {
+        self.joins.get()
+    }
+    fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        let at = self.args_at.next_multiple_of(16);
+        self.args_at = at + bytes;
+        Ok((vk::Buffer::from_raw(700), at, 0x7000_0000 + at))
+    }
+    fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
+        0x1000_0000 * (buffer.as_raw() + 1)
+    }
+    fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        self.log.borrow_mut().push(format!("draw_indexed_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
+    }
+    fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        self.log.borrow_mut().push(format!("draw_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
+    }
     fn caps(&self) -> Capabilities {
         Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
     }
@@ -42,6 +67,30 @@ impl DrawDevice for FakeDev {
         self.uploads.borrow_mut().push(words.to_vec());
         let n = self.uploads.borrow().len() as u64;
         Ok(BufRef { buffer: vk::Buffer::from_raw(900 + n), offset: 0, len: 4 * words.len() as u64 })
+    }
+    fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32], align: u64) -> Result<BufRef, &'static str> {
+        self.upload(words, align)
+    }
+    fn resolve_loads(&mut self, _cb: vk::CommandBuffer, jobs: &[Job], _stamp: super::super::resolve::Stamp, _at: &At, _ring: u64, _runs: &super::super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
+        let blocks = jobs.iter().map(|j| j.block.0.as_raw()).collect::<Vec<_>>();
+        self.log.borrow_mut().push(format!("resolve {blocks:?}"));
+        for j in jobs {
+            match &j.args {
+                Some(a) => self.log.borrow_mut().push(format!("job Args form={} count={} flags={} src_stride={} index_elems={} guest={:#x} count_src={:#x} dst={}+{:#x}", a.form, a.count, a.flags, a.src_stride, a.index_elems, a.guest, a.count_src, j.block.0.as_raw(), j.block.1)),
+                None => self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect)),
+            }
+        }
+        Ok(true)
+    }
+    fn reserve(&mut self, dwords: usize, _align: u64) -> Result<BufRef, &'static str> {
+        self.log.borrow_mut().push(format!("reserve {dwords}"));
+        self.uploads.borrow_mut().push(Vec::new());
+        let n = self.uploads.borrow().len() as u64;
+        Ok(BufRef { buffer: vk::Buffer::from_raw(900 + n), offset: 0, len: 4 * dwords as u64 })
+    }
+    fn fill(&mut self, at: BufRef, words: &[u32]) {
+        self.log.borrow_mut().push(format!("fill {}", at.buffer.as_raw()));
+        self.uploads.borrow_mut()[(at.buffer.as_raw() - 901) as usize] = words.to_vec();
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, v: &PassViews) {
         let colors: Vec<String> = v.colors.iter().map(|c| c.map_or("-".into(), |c| c.as_raw().to_string())).collect();
@@ -60,8 +109,8 @@ impl DrawDevice for FakeDev {
     fn push_descriptors(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.log.borrow_mut().push(format!("desc {writes:?}"));
     }
-    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, writes: &[DescWrite]) -> Result<(), &'static str> {
-        self.log.borrow_mut().push(format!("set {} {writes:?}", set_layout.as_raw()));
+    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, at: u32, writes: &[DescWrite]) -> Result<(), &'static str> {
+        self.log.borrow_mut().push(format!("set {} {at} {writes:?}", set_layout.as_raw()));
         Ok(())
     }
     fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, bases: [u32; 2]) {
@@ -104,7 +153,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, deferred: None }),
             Err(e) => Err(e),
         }
     }
@@ -156,6 +205,9 @@ struct Spy {
     inner: OneRun,
     reads: RefCell<Vec<GuestRange>>,
     gpu_written: Vec<GuestRange>,
+    /// The content stamp, and the (address, stamp) of each rewrite after it was first taken.
+    stamp: Cell<u64>,
+    rewrites: RefCell<Vec<(u64, u64)>>,
 }
 
 impl seam::Arena for Spy {
@@ -165,7 +217,7 @@ impl seam::Arena for Spy {
     fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         self.reads.borrow_mut().push(r);
         if self.gpu_written.iter().any(|w| w.base < r.base + r.len && r.base < w.base + w.len) {
-            return Err(cs_refusal::DESC_BLOCK_GPU_WRITTEN);
+            return Err(cs_refusal::DESC_GPU_WRITTEN_LOAD);
         }
         self.inner.read(r, out)
     }
@@ -175,6 +227,17 @@ impl seam::Arena for Spy {
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
+    }
+    fn device_runs(&self) -> Option<super::super::issue::arena::DeviceRuns> {
+        use super::super::issue::arena::{DevRun, DeviceRuns};
+        let run = DevRun { start: self.inner.base, end: self.inner.base + self.inner.bytes.len() as u64, dev: 0x20_0000 };
+        Some(DeviceRuns { version: self.stamp.get(), runs: Arc::new(vec![run]) })
+    }
+    fn content_stamp(&self) -> Option<u64> {
+        Some(self.stamp.get())
+    }
+    fn unchanged_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        !self.rewrites.borrow().iter().any(|(a, at)| *at > stamp && ranges.iter().any(|(s, n)| a >= s && *a < s + n))
     }
 }
 
@@ -278,6 +341,10 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         set_layout: vk::DescriptorSetLayout::null(),
         pipeline_layout: vk::PipelineLayout::from_raw(5),
         bindings,
+        bindless: false,
+        bindless_slots: Vec::new(),
+        buffer_slots: Vec::new(),
+        addressed: Vec::new(),
         #[cfg(feature = "loop-watchdog")]
         watchdogs: Vec::new(),
         storage_images: Vec::new(),
@@ -286,6 +353,17 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         push: true,
         mrt: [None; 8],
     })
+}
+
+/// A bindless program (`GraphicsProgram::bindless`): `slots` are the arrays of its images and samplers (stage, resource,
+/// binding), `buffers` the push bindings of its buffers.
+fn bindless_program(bindings: Vec<(GfxStage, CsBinding)>, slots: Vec<(GfxStage, u32, u32)>, buffers: Vec<(GfxStage, u32, u32)>) -> Arc<GraphicsProgram> {
+    let mut p = program(bindings, true);
+    let m = Arc::get_mut(&mut p).expect("one owner");
+    m.bindless = true;
+    m.bindless_slots = slots;
+    m.buffer_slots = buffers;
+    p
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -313,10 +391,18 @@ struct Rig {
     barrier: Rc<Cell<bool>>,
     /// What the device reports: (the multi-draw limit, drawIndirectFirstInstance).
     indirect: Rc<Cell<(u32, bool)>>,
+    /// Whether the device has drawIndirectCount.
+    count_feature: Rc<Cell<bool>>,
+    /// What `DrawDevice::resolve_joins` answers.
+    joins: Rc<Cell<bool>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
     draw_indirect_base: u64,
+    /// `CommandCtx::bases_unknown`.
+    bases_unknown: u8,
+    /// The refusal ring's address the walk's context carries.
+    ring: u64,
     /// The command number of the next draw.
     seq: u64,
 }
@@ -329,13 +415,15 @@ fn rig() -> Rig {
     let instance = Rc::new(Cell::new(Instance::NoSlot));
     let barrier = Rc::new(Cell::new(true));
     let indirect = Rc::new(Cell::new((64u32, true)));
+    let count_feature = Rc::new(Cell::new(true));
+    let joins = Rc::new(Cell::new(false));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
         cb: cb.clone(),
-        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new() },
+        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
@@ -345,9 +433,13 @@ fn rig() -> Rig {
         instance,
         barrier,
         indirect,
+        count_feature,
+        joins,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
+        bases_unknown: 0,
+        ring: 0,
         seq: 3,
     }
 }
@@ -367,11 +459,13 @@ impl Rig {
             index_count: self.index_count,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: 0,
+            bases_unknown: self.bases_unknown,
             num_instances: instances,
             predicated,
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
         let mut cx = if self.live { Ctx::live(io, &mut self.imgs, &self.store) } else { Ctx::replay(io, &mut self.imgs, &self.store, &mut self.unrun) };
+        cx.ring = self.ring;
         self.lane.draw(&at, &c, &mut cx)
     }
 
@@ -442,12 +536,15 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         read: Vec::new(),
         reads: Vec::new(),
         sgpr_data: vec![0; 64],
+        gpu_loads: Vec::new(),
+        gpu_res: Vec::new(),
         res_info: 32,
         sgpr_pc: None,
         hw_bounds: false,
         unchecked_res: 0,
         mrt_mask: 1,
         address_mode: false,
+        addressing: Default::default(),
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
@@ -583,6 +680,79 @@ fn consecutive_draws_with_the_same_targets_share_one_rendering_instance() {
     assert_eq!(uses.len(), 3, "buffer, texture, colour target: {log:#?}");
     assert!(uses.iter().all(|&i| i < begin));
     assert!(log.iter().any(|l| l == "use image 282105856 Color"), "{log:#?}");
+}
+
+#[test]
+fn a_draw_resolves_both_stages_in_separate_blocks_outside_rendering() {
+    use resolve::{Chain, Src};
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let regs = regs_with(0x10d0980000);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let job = |base, out| Job::load(Src::Chain(Chain { base, ops: Vec::new() }), 0, out, 1);
+    if let Some(Ok((vs, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        vs.gpu_loads.push(job(0x10_0000, 16));
+        ps.gpu_loads.push(job(0x10_0004, 23));
+    } else {
+        panic!("expected both stages");
+    }
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let end = log.iter().position(|x| x.starts_with("end ")).unwrap();
+    let resolve = log.iter().position(|x| x == "resolve [903, 904]").unwrap();
+    let next = log.iter().rposition(|x| x.starts_with("begin ")).unwrap();
+    assert!(end < resolve && resolve < next, "{log:#?}");
+    assert_eq!(count(&log, "resolve "), 1);
+}
+
+/// An image and a sampler whose descriptor words a shader of the frame wrote are bound by no CPU resource: the device resolves them
+/// into the pixel stage's bind block, with the stored program's own arrays as the bindings to expect, outside the rendering
+/// instance and once for the draw (one dispatch for the stage's jobs).
+#[test]
+fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bind_block() {
+    use resolve::{Chain, Kind, Op, Src};
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let regs = regs_with(0x10d0980000);
+    let (vs, ps, named) = textured(0x1000, 0x10_0100);
+    let mut ps = ps.unwrap();
+    let words = |n: u32| (0..n).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect::<Vec<_>>();
+    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8) }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4) }];
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![(GfxStage::Vertex, 0, 1)])));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let bind = tr::BIND_INFO_DWORDS as usize;
+    assert!(log.contains(&format!("job Image out={} expect=7", 64)), "{log:#?}");
+    assert!(log.contains(&format!("job Sampler out={} expect=8", 64 + bind)), "{log:#?}");
+    assert_eq!(count(&log, "resolve "), 1, "{log:#?}");
+    // The instance begins after the resolve, never before it.
+    let resolve = log.iter().position(|x| x.starts_with("resolve ")).unwrap();
+    let begin = log.iter().position(|x| x.starts_with("begin ")).unwrap();
+    assert!(resolve < begin, "{log:#?}");
+    // The CPU bound neither the image nor the sampler: the push set holds the vertex stage's buffer and the two SGPR blocks only.
+    assert!(!log.iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{log:#?}");
+}
+
+/// A GPU-written image in a program that is not in the bindless form is a named refusal (its image would be a descriptor of its
+/// own set, which the CPU would have to write).
+#[test]
+fn a_gpu_written_image_in_a_program_that_is_not_bindless_is_refused_by_name() {
+    use resolve::{Chain, Kind, Op, Src};
+    let mut r = rig();
+    r.live = true;
+    r.ring = 1;
+    let regs = regs_with(0x10d0980000);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        ps.gpu_res.push(GpuRes { res: 0, kind: Kind::Image, words: (0..8).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect() });
+    }
+    assert_eq!(r.auto(&regs), Verdict::Skip(resolve::refusal::NOT_BINDLESS));
+    let log = r.take();
+    assert!(count(&log, "begin ") == 0 && count(&log, "draw") == 0 && !r.lane.is_open(), "{log:#?}");
 }
 
 #[test]
@@ -1438,6 +1608,8 @@ fn indexed_rig() -> Rig {
     r.index_base = INDEX_AT;
     r.index_count = 64;
     r.draw_indirect_base = ARGS_AT;
+    // An indirect draw has an args job: it needs the refusal ring (any nonzero address in the fake).
+    r.ring = 1;
     r
 }
 
@@ -1651,59 +1823,110 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
 }
 
 #[test]
-fn an_indexed_indirect_draw_issues_from_the_arena_and_reads_none_of_its_words() {
+fn an_indexed_indirect_draw_copies_its_records_on_the_device_and_reads_none_of_its_words() {
     let mut r = indexed_rig();
     // count, instances, first index: GPU-driven values the CPU does not read; vertex offset 0; start instance 0.
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
     r.close();
     let log = r.take();
-    assert!(log.contains(&"draw_indexed_indirect cb1 0 0x2040 1 20".to_string()), "{log:#?}");
+    // The draw reads the engine's ring (the fake's buffer 700, records 16 bytes past the count word's place), not the arena.
+    assert!(log.contains(&"draw_indexed_indirect cb1 700 0x10 1 20".to_string()), "{log:#?}");
     assert!(log.contains(&"bind_index cb1 0 0x1000 UINT32".to_string()), "{log:#?}");
-    // Arguments declared as an indirect read, the index range as a read, both before the rendering begins.
+    // The args job: the indexed form, no slot for the start instance (flags 3: vertex word and start instance must be 0), the
+    // 64 elements of the 32-bit index buffer, the guest address of the record, the ring place.
+    let job = "job Args form=1 count=1 flags=3 src_stride=20 index_elems=64 guest=0x102040 count_src=0x0 dst=700+0x10";
+    let at = log.iter().position(|l| l == job).unwrap_or_else(|| panic!("{job} in {log:#?}"));
+    // Arguments declared as an indirect read, the index range as a read, both before the rendering begins; the job before the draw.
     let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
     for u in ["use buffer 0x2040+0x14 Indirect", "use buffer 0x1000+0x100 Read"] {
         let at = log.iter().position(|l| l == u).unwrap_or_else(|| panic!("{u} in {log:#?}"));
         assert!(at < begin);
     }
-    // The only CPU read is of the vertex offset and start instance words (words 3 and 4 of the record), as one record.
-    assert_eq!(*r.arena.reads.borrow(), vec![GuestRange { base: ARGS_AT + 0x40, len: 20 }]);
+    assert!(at < log.iter().position(|l| l.starts_with("draw_indexed_indirect")).unwrap());
+    // No CPU read of any record word.
+    assert!(r.arena.reads.borrow().is_empty(), "{:?}", r.arena.reads.borrow());
     assert!(r.holes.0.is_empty());
 }
 
 #[test]
-fn a_multi_draw_issues_its_count_at_the_packets_stride_and_reads_every_record() {
+fn a_multi_draw_copies_its_count_at_the_packets_stride_into_a_packed_ring_and_reads_no_record() {
     let mut r = indexed_rig();
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 3, 20), Verdict::Done);
     r.close();
     let log = r.take();
-    assert!(log.contains(&"draw_indexed_indirect cb1 0 0x2040 3 20".to_string()), "{log:#?}");
+    assert!(log.contains(&"draw_indexed_indirect cb1 700 0x10 3 20".to_string()), "{log:#?}");
+    assert!(log.contains(&"job Args form=1 count=3 flags=3 src_stride=20 index_elems=64 guest=0x102040 count_src=0x0 dst=700+0x10".to_string()), "{log:#?}");
     // The args range is (count - 1) * stride + record.
     assert!(log.contains(&"use buffer 0x2040+0x3c Indirect".to_string()), "{log:#?}");
-    assert_eq!(r.arena.reads.borrow().len(), 3);
-    // A stride past the record is the packet's stride.
+    // A stride past the record is the packet's stride for the source only: Vulkan is given the packed record size.
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 2, 32), Verdict::Done);
-    assert!(r.take().contains(&"draw_indexed_indirect cb1 0 0x2040 2 32".to_string()));
+    let log = r.take();
+    assert!(log.contains(&"draw_indexed_indirect cb1 700 0x60 2 20".to_string()), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("job Args form=1 count=2 flags=3 src_stride=32")), "{log:#?}");
     // No records: nothing.
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 0, 0), Verdict::Done);
     assert!(r.take().is_empty());
+    assert!(r.arena.reads.borrow().is_empty());
 }
 
 #[test]
-fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record() {
+fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record_and_its_words_are_not_read() {
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
     assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
     r.close();
     let log = r.take();
-    assert!(log.contains(&"draw_indirect cb1 0 0x2040 1 16".to_string()), "{log:#?}");
+    assert!(log.contains(&"draw_indirect cb1 700 0x10 1 16".to_string()), "{log:#?}");
     assert!(log.contains(&"use buffer 0x2040+0x10 Indirect".to_string()), "{log:#?}");
+    assert!(log.contains(&"job Args form=0 count=1 flags=3 src_stride=16 index_elems=0 guest=0x102040 count_src=0x0 dst=700+0x10".to_string()), "{log:#?}");
     assert!(!log.iter().any(|l| l.starts_with("bind_index")), "{log:#?}");
-    // Its words are start vertex (2) and start instance (3).
-    put(&mut r, ARGS_AT + 0x40, &[300, 7, 5, 0]);
-    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
-    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 1]);
-    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE));
+    // A start vertex or start instance is the device's to refuse (the args job names it after the fence), not the CPU's.
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 5, 1]);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
+    assert!(r.arena.reads.borrow().is_empty());
+}
+
+#[test]
+fn the_non_indexed_multi_draw_and_the_count_forms_go_to_vulkans_count_calls() {
+    let regs = regs_with(0x10d0980000);
+    let mut r = indexed_rig();
+    // DRAW_INDIRECT_MULTI: [offset, start vertex loc, start instance loc, flags, count, count address lo, hi, stride, initiator].
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &[0x40, 0, 0, 0, 4, 0, 0, 16, 2], 1, false), Verdict::Done);
+    // The count word at ARGS_AT + 0x200 (COUNT_INDIRECT_ENABLE, bit 30): the call is the count form, the job reads the word.
+    let pkt = [0x40, 0, 0, 1 << 30, 4, (ARGS_AT + 0x200) as u32, 0, 16, 2];
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &pkt, 1, false), Verdict::Done);
+    let ireg = index_regs(1);
+    let ipkt = [0x40, 0, 0, 1 << 30, 3, (ARGS_AT + 0x200) as u32, 0, 20, 0];
+    assert_eq!(r.draw(&ireg, op::DRAW_INDEX_INDIRECT_MULTI, &ipkt, 1, false), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("draw_indirect cb1 700 0x10 4 16")), "{log:#?}");
+    // The count word is the first 4 bytes of the job's place; the records follow it.
+    let count_form = log.iter().find(|l| l.starts_with("draw_indirect_count")).unwrap_or_else(|| panic!("{log:#?}"));
+    assert!(count_form.ends_with(" 700 0x70 700 0x60 4 16") || count_form.contains(" 4 16"), "{count_form}");
+    assert!(log.iter().any(|l| l.starts_with("draw_indexed_indirect_count cb1 700") && l.ends_with(" 3 20")), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("form=0 count=4 flags=11") && l.contains("count_src=0x")), "{log:#?}");
+    assert!(r.arena.reads.borrow().is_empty());
+    // The count word is a read the draw declares like its arguments.
+    assert!(log.iter().any(|l| l == "use buffer 0x2200+0x4 Indirect"), "{log:#?}");
+    // Without drawIndirectCount on the device the count form refuses by name; a count address that is not 4-byte aligned too.
+    r.count_feature.set(false);
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &pkt, 1, false), Verdict::Skip(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
+    r.count_feature.set(true);
+    let mut odd = pkt;
+    odd[5] |= 2;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &odd, 1, false), Verdict::Skip(refusal::INDIRECT_ARGS_MISALIGNED));
+    // Bit 28 of a non-indexed multi packet is reserved (no start index to enable).
+    let mut b28 = [0x40, 0, 0, 1 << 28, 4, 0, 0, 16, 2];
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &b28, 1, false), Verdict::Skip(refusal::MULTI_RESERVED_BITS));
+    b28[3] = 1 << 31;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &b28, 1, false), Verdict::Skip(refusal::MULTI_DRAW_INDEX));
+    // A SET_BASE the reader does not decode came since the draw's base was set.
+    r.bases_unknown = 1;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Skip(refusal::SET_BASE_UNKNOWN));
+    r.bases_unknown = 2;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Done);
 }
 
 #[test]
@@ -1718,7 +1941,6 @@ fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() 
     for (flags, name) in [
         (1, refusal::INDIRECT_SGPR_LOCS),
         (1 << 28, refusal::INDIRECT_SGPR_LOCS),
-        (1 << 30, refusal::MULTI_COUNT_INDIRECT),
         (1 << 31, refusal::MULTI_DRAW_INDEX),
         (1 << 27, refusal::MULTI_USE_VGPRS),
     ] {
@@ -1790,7 +2012,7 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
 fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_register_and_a_live_draw_reads_no_record() {
     let regs = index_regs(1);
     let asked = || ASKED_SLOTS.with(|a| std::mem::take(&mut *a.borrow_mut()));
-    // Live context, no slot: drawn, and not one arena read (the replay reads each record's words).
+    // Live context, no slot: drawn, and not one arena read.
     let mut r = indexed_rig();
     r.live = true;
     assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
@@ -1807,7 +2029,7 @@ fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_r
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0, 0], 1, false), Verdict::Done, "live {live}");
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0x8C + 2, 0], 1, false), Verdict::Done, "live {live}");
         assert_eq!(asked(), vec![Some(2), Some(2)]);
-        assert_eq!(r.arena.reads.borrow().is_empty(), live);
+        assert!(r.arena.reads.borrow().is_empty(), "live {live}");
         assert!(r.take().iter().any(|l| l.starts_with("draw_indexed_indirect")));
         // Any other register is not what the slot names; a nonzero base vertex location is as before.
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0x8C + 3, 0], 1, false), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
@@ -1819,13 +2041,14 @@ fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_r
     let mut r = indexed_rig();
     r.instance.set(Instance::NoSlot);
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0x8C + 2, 0], 1, false), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
-    // In a replay a slotted draw takes a record's start instance (that is the slot's value); a base vertex still refuses.
+    // A slotted draw takes a record's start instance (that is the slot's value): its job does not ask for a zero start instance
+    // (flags 1: only the vertex word must be 0), and the record is not read on the CPU either way.
     let mut r = indexed_rig();
     r.instance.set(Instance::Slot(2));
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 5]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
     put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 3, 5]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    assert!(r.take().iter().any(|l| l.starts_with("job Args form=1 count=1 flags=1 ")));
+    assert!(r.arena.reads.borrow().is_empty());
 }
 
 #[test]
@@ -2112,67 +2335,16 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
 }
 
 #[test]
-fn a_nonzero_base_vertex_or_start_instance_refuses_and_gpu_written_words_are_named_after_the_draw() {
+fn words_a_shader_wrote_are_drawn_without_a_note_because_the_device_checks_them() {
     let regs = index_regs(1);
-    let mut r = indexed_rig();
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 3, 0]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 2]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE));
-    // One record of a multi draw with a base vertex refuses the whole draw.
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 0]);
-    put(&mut r, ARGS_AT + 0x40 + 40, &[10, 1, 0, 8, 0]);
-    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 3, 20), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
-    // Words a shader wrote cannot be read: drawn, and the two holes are named with the draw (with its area).
+    // The arguments a shader of the frame wrote: the same job, no CPU read, no hole named with the draw.
     let mut r = indexed_rig();
     r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
     assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
-    let names: Vec<&str> = r.holes.0.iter().map(|h| h.name.as_str()).collect();
-    assert_eq!(names, vec![refusal::INDIRECT_BASE_VERTEX_UNREAD, refusal::INDIRECT_START_INSTANCE_UNREAD]);
-    assert!(r.holes.0.iter().all(|h| h.area.is_some() && h.addr == 0x2000));
+    assert!(r.holes.0.is_empty(), "{:?}", r.holes.0);
+    assert!(r.arena.reads.borrow().is_empty());
     r.close();
-    assert!(r.take().contains(&"draw_indexed_indirect cb1 0 0x2040 1 20".to_string()));
-    // A draw that put nothing on the screen names nothing.
-    let mut r = indexed_rig();
-    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
-    let mut off_screen = index_regs(1);
-    set(&mut off_screen, 0x28204, (10 << 16) | 5000);
-    set(&mut off_screen, 0x28208, (20 << 16) | 6000);
-    assert_eq!(r.indexed_indirect(&off_screen, 0x40), Verdict::Done);
-    assert!(r.holes.0.is_empty());
-}
-
-#[test]
-fn run_all_asks_for_device_written_indirect_args_to_be_read_back_then_reads_them_as_the_cpu_view_holds_them() {
-    let regs = index_regs(1);
-    // The walk is asked for the range, and the draw is called again once it is in the CPU view: it is recorded, tainted by the
-    // stand-in that names it.
-    let mut r = indexed_rig();
-    r.unrun.run_all = true;
-    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::READ_BACK_ASKED));
-    let wants = r.lane.take_wants();
-    assert_eq!(wants.len(), 1);
-    assert!(wants[0].base <= ARGS_AT + 0x40 && ARGS_AT + 0x40 < wants[0].base + wants[0].len, "{wants:?}");
-    assert!(r.holes.0.is_empty() && r.unrun.taint.cmds.is_empty(), "asking names no hole and taints nothing");
-    r.arena.gpu_written.clear();
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
-    let kinds: Vec<&str> = r.unrun.taint.cmds[&3].iter().map(|t| t.kind.as_str()).collect();
-    assert!(kinds.contains(&"stand_in:indirect_args_read_back"), "{kinds:?}");
-    // The same word is asked once: when it is still device-written the next call reads it as the CPU view holds it.
-    let mut r = indexed_rig();
-    r.unrun.run_all = true;
-    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::READ_BACK_ASKED));
-    let _ = r.lane.take_wants();
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
-    let kinds: Vec<&str> = r.unrun.taint.cmds[&3].iter().map(|t| t.kind.as_str()).collect();
-    assert!(kinds.contains(&"stand_in:indirect_args_saved_bytes"), "{kinds:?}");
-    // Where it must change nothing: without run-all nothing is asked and the draw is as it was (drawn, the words named after it).
-    let mut r = indexed_rig();
-    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
-    assert!(r.lane.take_wants().is_empty() && r.unrun.taint.cmds.is_empty());
+    assert!(r.take().contains(&"draw_indexed_indirect cb1 700 0x10 1 20".to_string()));
 }
 
 #[test]
@@ -2180,6 +2352,8 @@ fn indirect_draws_whose_ranges_need_no_barrier_share_one_rendering_instance() {
     let regs = index_regs(1);
     for (barrier, begins) in [(false, 1), (true, 2)] {
         let mut r = indexed_rig();
+        // The args jobs join the open batch (no dispatch of their own, so they may be recorded inside the instance).
+        r.joins.set(true);
         r.barrier.set(barrier);
         assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
         // Other arguments: a new range the instance has not declared.

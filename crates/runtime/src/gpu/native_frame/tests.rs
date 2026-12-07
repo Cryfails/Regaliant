@@ -91,6 +91,32 @@ impl Rig {
 }
 
 #[test]
+fn set_base_of_index_1_sets_the_graphics_or_the_compute_base_by_the_shader_type_bit_and_another_index_makes_both_unknown() {
+    let mut rig = Rig::new();
+    let (draw, dispatch) = (BASE + 0x1000, BASE + 0x2000);
+    // PAL: base_index 1 (patch_table_base) in bits 3:0, the address in bits 31:3 of the next word; header bit 1 is the shader type.
+    let compute = |mut v: Vec<u32>| {
+        v[0] |= 2;
+        v
+    };
+    rig.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), compute(pkt(op::SET_BASE, &[1, lo(dispatch), hi(dispatch)]))]));
+    let s = rig.reader.state();
+    assert_eq!((s.draw_indirect_base, s.dispatch_indirect_base), (draw, dispatch));
+    assert_eq!(rig.reader.bases_unknown, 0);
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    // Index 2 (the old core's reading), the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
+    for words in [[2, lo(draw + 0x100), hi(draw)], [5, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
+        let mut rig = Rig::new();
+        rig.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), pkt(op::SET_BASE, &words)]));
+        assert_eq!((rig.reader.state().draw_indirect_base, rig.reader.bases_unknown), (draw, 3), "{words:?}");
+        assert_eq!(rig.skip(name::SET_BASE_UNKNOWN), 1, "{words:?}");
+        // The next SET_BASE of index 1 sets one of them and clears its mark.
+        rig.run(&pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]));
+        assert_eq!(rig.reader.bases_unknown, 2);
+    }
+}
+
+#[test]
 fn native_frame_every_opcode_class_is_counted() {
     let mut rig = Rig::new();
     let label = BASE + 0x8_0000;
@@ -107,7 +133,7 @@ fn native_frame_every_opcode_class_is_counted() {
         pkt(op::INDEX_BUFFER_SIZE, &[64]),
         pkt(op::NUM_INSTANCES, &[3]),
         pkt(op::SET_BASE, &[1, lo(BASE), hi(BASE)]),
-        pkt(op::SET_BASE, &[2, lo(BASE), hi(BASE)]),
+        pkt(op::SET_BASE, &[1, lo(BASE), hi(BASE)]),
         // The eight draw forms and the private multi-instanced draw.
         pkt(op::DRAW_INDEX_2, &[0, 0, 0, 6, 0]),
         pkt(op::DRAW_INDEX_AUTO, &[3, 0]),

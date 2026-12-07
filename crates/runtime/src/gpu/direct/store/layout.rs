@@ -40,9 +40,12 @@ pub(super) fn compute_push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRa
 
 /// The descriptor type and count of a binding, or None for one that is no descriptor (an
 /// address-mode buffer). No wildcard arm: a new `BindingKind` does not build until it is placed.
-fn descriptor(kind: BindingKind) -> Option<(vk::DescriptorType, u32)> {
+fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, u32)> {
     use vk::DescriptorType as T;
     match kind {
+        // A bindless translation's images and samplers are elements of the bindless set, no descriptors of the program's own.
+        BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
+            | BindingKind::ImageArray(_) if bindless => None,
         BindingKind::Address(_) => None,
         BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug
             | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => Some((T::STORAGE_BUFFER, 1)),
@@ -60,28 +63,28 @@ fn descriptor(kind: BindingKind) -> Option<(vk::DescriptorType, u32)> {
 /// the push constants, and the descriptor bindings (the vertex stage's first, then the pixel
 /// stage's, each in the translation's order, with their stage flags).
 pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u32, bool, Vec<Binding>) {
-    layout_out(&vs.out, ps.map(|p| &p.out), push)
+    layout_out((&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
 }
 
-/// `layout` over the translations' outputs alone (what the layout is made of).
-pub(crate) fn layout_out(vs: &tr::Output, ps: Option<&tr::Output>, push: bool) -> (u32, bool, Vec<Binding>) {
+/// `layout` over the translations' outputs alone (what the layout is made of), each with its `Spec::bindless`.
+pub(crate) fn layout_out(vs: (&tr::Output, bool), ps: Option<(&tr::Output, bool)>, push: bool) -> (u32, bool, Vec<Binding>) {
     let mut bindings = Vec::new();
     for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
-        for b in stage.into_iter().flat_map(|t| &t.bindings) {
-            if let Some((kind, count)) = descriptor(b.kind) {
+        for b in stage.into_iter().flat_map(|(t, _)| &t.bindings) {
+            if let Some((kind, count)) = descriptor(b.kind, stage.is_some_and(|(_, bindless)| bindless)) {
                 bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: flags.as_raw() });
             }
         }
     }
     let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw() } else { 0 };
-    let sgpr_pc = vs.sgpr_pc.is_some() || ps.is_some_and(|p| p.sgpr_pc.is_some());
+    let sgpr_pc = vs.0.sgpr_pc.is_some() || ps.is_some_and(|(p, _)| p.sgpr_pc.is_some());
     (flags, sgpr_pc, bindings)
 }
 
 /// The number of descriptors a stage's bindings take in a descriptor set (address-mode buffers take none): what a
 /// push layout is limited by.
-pub(crate) fn descriptor_total(out: &tr::Output) -> u32 {
-    out.bindings.iter().filter_map(|b| descriptor(b.kind)).map(|(_, count)| count).sum()
+pub(crate) fn descriptor_total(out: &tr::Output, bindless: bool) -> u32 {
+    out.bindings.iter().filter_map(|b| descriptor(b.kind, bindless)).map(|(_, count)| count).sum()
 }
 
 /// The record's layout fields for a compute program: as `layout`, with the compute stage's flag
@@ -89,7 +92,7 @@ pub(crate) fn descriptor_total(out: &tr::Output) -> u32 {
 pub(super) fn compute_layout(cs: &Translated, push: bool) -> (u32, bool, Vec<Binding>) {
     let mut bindings = Vec::new();
     for b in &cs.out.bindings {
-        if let Some((kind, count)) = descriptor(b.kind) {
+        if let Some((kind, count)) = descriptor(b.kind, cs.spec.bindless) {
             bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: vk::ShaderStageFlags::COMPUTE.as_raw() });
         }
     }

@@ -302,6 +302,37 @@ static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The descriptor-indexing features the bindless table needs that the device lacks (`bindless_unavailable`): a bit
+/// per `BINDLESS_FEATURES` name, all zero when it can be made.
+static BINDLESS_MISSING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+const BINDLESS_FEATURES: [&str; 6] = [
+    "runtimeDescriptorArray",
+    "descriptorBindingSampledImageUpdateAfterBind",
+    "descriptorBindingStorageImageUpdateAfterBind",
+    "descriptorBindingPartiallyBound",
+    "descriptorBindingUpdateUnusedWhilePending",
+    "nullDescriptor",
+];
+
+/// None when the device has what the bindless table needs (enabled at device creation); else the stop's detail, the
+/// features missing (the engine stops with `bindless_unavailable`).
+pub fn bindless_missing() -> Option<String> {
+    let m = BINDLESS_MISSING.load(std::sync::atomic::Ordering::Relaxed);
+    if m == 0 {
+        return None;
+    }
+    let names: Vec<&str> = BINDLESS_FEATURES.iter().enumerate().filter(|(i, _)| m >> i & 1 == 1).map(|(_, n)| *n).collect();
+    Some(if names.is_empty() { "the device is not up".into() } else { names.join(", ") })
+}
+
+static SAMPLED_NONUNIFORM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the device was brought up with `shaderSampledImageArrayNonUniformIndexing` (an image table's entry is picked by
+/// an index that may differ between lanes).
+pub fn sampled_nonuniform() -> bool {
+    SAMPLED_NONUNIFORM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether samplers may use `MIRROR_CLAMP_TO_EDGE` (`Images::sampler`).
 pub fn mirror_clamp() -> bool {
     MIRROR_CLAMP.load(std::sync::atomic::Ordering::Relaxed)
@@ -994,6 +1025,7 @@ fn init_inner() -> Result<(), String> {
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
         let nonuniform = f12_supported.shader_sampled_image_array_non_uniform_indexing != 0;
+        SAMPLED_NONUNIFORM.store(nonuniform, std::sync::atomic::Ordering::Relaxed);
         if !nonuniform {
             crate::warn!("Vulkan: shaderSampledImageArrayNonUniformIndexing unsupported (image tables index uniformly)");
         }
@@ -1001,6 +1033,18 @@ fn init_inner() -> Result<(), String> {
         if !storage_nonuniform || !storage_dyn {
             crate::warn!("Vulkan: storage image arrays without non-uniform indexing (programs that select mip levels per lane may fail or write wrong levels)");
         }
+        // The bindless table (`native_frame::bindless`): Vulkan's descriptor indexing features, enabled where the device has
+        // all of them (else `bindless_missing` names what is lacking).
+        let bindless_have = [
+            f12_supported.runtime_descriptor_array != 0,
+            f12_supported.descriptor_binding_sampled_image_update_after_bind != 0,
+            f12_supported.descriptor_binding_storage_image_update_after_bind != 0,
+            f12_supported.descriptor_binding_partially_bound != 0,
+            f12_supported.descriptor_binding_update_unused_while_pending != 0,
+            r2_supported.null_descriptor != 0,
+        ];
+        let bindless_ok = bindless_have.iter().all(|h| *h);
+        BINDLESS_MISSING.store(bindless_have.iter().enumerate().fold(0u32, |m, (i, h)| m | (!*h as u32) << i), std::sync::atomic::Ordering::Relaxed);
         let device_addresses = f12_supported.buffer_device_address != 0;
         let draw_indirect_count = f12_supported.draw_indirect_count != 0;
         let host_query_reset = f12_supported.host_query_reset != 0;
@@ -1016,6 +1060,11 @@ fn init_inner() -> Result<(), String> {
             .draw_indirect_count(draw_indirect_count)
             .shader_sampled_image_array_non_uniform_indexing(nonuniform)
             .shader_storage_image_array_non_uniform_indexing(storage_nonuniform)
+            .runtime_descriptor_array(bindless_ok)
+            .descriptor_binding_sampled_image_update_after_bind(bindless_ok)
+            .descriptor_binding_storage_image_update_after_bind(bindless_ok)
+            .descriptor_binding_partially_bound(bindless_ok)
+            .descriptor_binding_update_unused_while_pending(bindless_ok)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
             .shader_float16(true)

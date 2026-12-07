@@ -40,7 +40,6 @@ pub struct StandIn {
 /// read as zero.
 pub fn stand_in_of_lax(kind: &str) -> Option<StandIn> {
     match kind {
-        "desc_block_gpu_written" => Some(StandIn { name: "desc_words_saved_bytes", hole: "desc_block_gpu_written", addr: 0 }),
         "arena_gap" => Some(StandIn { name: "arena_gap_zero_word", hole: "arena_gap", addr: 0 }),
         _ => None,
     }

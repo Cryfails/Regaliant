@@ -2730,3 +2730,1292 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
     Ok(b.module().assemble())
 }
+
+
+// ---------------------------------------------------------------------------------------------
+// desc_resolve: the GPU descriptor resolver (GPU-data plan, step 7)
+// ---------------------------------------------------------------------------------------------
+
+/// Invocations per workgroup of `desc_resolve`.
+pub const RESOLVE_LOCAL_SIZE: u32 = 64;
+/// Dwords of one job record: a header of [`RESOLVE_WORDS_AT`] dwords, then up to 8 word records of [`RESOLVE_WORD_DWORDS`].
+pub const RESOLVE_JOB_DWORDS: u32 = 80;
+pub const RESOLVE_WORDS_AT: u32 = 16;
+/// Dwords of a batch's header (see [`RESOLVE_PC_DWORDS`]).
+/// (A `static`: a constant line of this file would be part of the translator source hash, which the stored translations are keyed by;
+/// the resolver kernel is not a stored translation.)
+pub static RESOLVE_HEADER_DWORDS: u32 = 4;
+pub const RESOLVE_WORD_DWORDS: u32 = 8;
+/// The most chain ops a word record holds.
+pub const RESOLVE_MAX_OPS: usize = 5;
+/// Push constant dwords: `{batch header (low, high), unused, ring (low, high), unused, unused, runs (low, high), run count,
+/// keys (low, high), key entries, flags}`; bit 0 of the flags: write USE entries. The batch header is [`RESOLVE_HEADER_DWORDS`]
+/// dwords `{groups, 1, 1, job count}` (the dispatch's indirect arguments and the count), then the job records.
+pub const RESOLVE_PC_DWORDS: u32 = 14;
+/// Dwords of one run record `{guest start (low, high), guest end (low, high), device address (low, high), pad, pad}`.
+pub const RESOLVE_RUN_DWORDS: u32 = 8;
+/// Dwords of one key table entry (`bindless.rs`): `[0..8)` the key words, `[8]` tag, `[9]` index, `[10]` dim, `[11]` class,
+/// `[12]` binding, `[13]` layout_ok.
+pub const RESOLVE_KEY_DWORDS: u32 = 16;
+/// The tag's live bit (the low bits are the key's purpose).
+pub const RESOLVE_KEY_LIVE: u32 = 1 << 31;
+/// Job kinds (dword 0 of a job record).
+pub const JOB_BUFFER: u32 = 0;
+pub const JOB_IMAGE: u32 = 1;
+pub const JOB_SAMPLER: u32 = 2;
+pub const JOB_LOAD: u32 = 3;
+/// Job flag (dword 8 of an image job): the job fills one entry of an image table. (A `static`: see `RESOLVE_HEADER_DWORDS`.)
+pub static JOB_FLAG_TABLE_ENTRY: u32 = 2;
+/// Chain op codes (the top two bits of an op dword; the low 30 bits are the operand).
+pub const OP_DEREF64: u32 = 0;
+pub const OP_DEREF32: u32 = 1;
+pub const OP_LO: u32 = 2;
+pub const OP_HI: u32 = 3;
+/// Bytes a buffer's range is cut to when its V# does not bound it (a 32-bit field's last dword).
+pub const RESOLVE_UNBOUNDED_CAP: u32 = 0xFFFF_FFFC;
+
+// The indirect-arguments job (`JOB_ARGS`). All of these are `static`s, not `const`s: a constant line of this file is part of the
+// translator source hash (see `RESOLVE_HEADER_DWORDS`), and the engine's own kernels are not stored translations.
+/// A job that copies the argument records of an indirect draw or dispatch (written by the game or by a shader of the frame) into the
+/// engine's indirect ring, checking Vulkan's rules on the device.
+pub static JOB_ARGS: u32 = 4;
+/// Job dwords of an args job: source device address (low, high); form; record count (the packet's, the most the job copies);
+/// flags; source stride in bytes; (10 and 11 are the command's sequence number and queue, as for every job); destination stride
+/// in bytes; elements of the bound index buffer (indexed form); count word's device address (low, high; flag COUNT_WORD);
+/// the guest address of the arguments (17, 18: the ring entry's address); group limits (x, y, z); local size (x, y, z; flag
+/// THREAD_DIMS); the destination count word's device address (low, high). The destination records start at the job's block
+/// address (dwords 2 and 3).
+pub static ARGS_SRC: u32 = 4;
+pub static ARGS_FORM: u32 = 6;
+pub static ARGS_COUNT: u32 = 7;
+pub static ARGS_FLAGS: u32 = 8;
+pub static ARGS_SRC_STRIDE: u32 = 9;
+pub static ARGS_DST_STRIDE: u32 = 12;
+pub static ARGS_INDEX_ELEMS: u32 = 13;
+pub static ARGS_COUNT_SRC: u32 = 14;
+pub static ARGS_GUEST: u32 = 17;
+pub static ARGS_LIMITS: u32 = 19;
+pub static ARGS_LOCAL: u32 = 22;
+pub static ARGS_COUNT_DST: u32 = 25;
+/// Forms: `VkDrawIndirectCommand` (16 bytes), `VkDrawIndexedIndirectCommand` (20), `VkDispatchIndirectCommand` (12).
+pub static ARGS_FORM_DRAW: u32 = 0;
+pub static ARGS_FORM_INDEXED: u32 = 1;
+pub static ARGS_FORM_DISPATCH: u32 = 2;
+/// Flags: the record's vertex word (first vertex, or the vertex offset of an indexed record) and its first instance word reach no
+/// shader (the packet's location for it is 0), so a nonzero one is refused; the dispatch's sizes are threads; the count word.
+pub static ARGS_ZERO_VERTEX: u32 = 1;
+pub static ARGS_ZERO_INSTANCE: u32 = 2;
+pub static ARGS_THREAD_DIMS: u32 = 4;
+pub static ARGS_COUNT_WORD: u32 = 8;
+/// Ring codes of the args job's refusals (`native_frame::ring` names them): a nonzero vertex word, a nonzero first instance word with
+/// no slot for it, an indexed record that reaches past the bound index buffer, a dispatch beyond `maxComputeWorkGroupCount`.
+pub static CODE_ARGS_VERTEX_WORD: u32 = 22;
+pub static CODE_ARGS_INSTANCE_WORD: u32 = 23;
+pub static CODE_ARGS_PAST_INDEX: u32 = 24;
+pub static CODE_ARGS_GROUPS_OVER_LIMIT: u32 = 25;
+
+type Rr<T> = Result<T, rspirv::dr::Error>;
+
+struct K {
+    b: Builder,
+    void: Word,
+    bool_: Word,
+    u32t: Word,
+    u64t: Word,
+    p_dev: Word,
+    p_pcu: Word,
+    pcv: Word,
+    p_priv: Word,
+    g_fail: Word,
+    g_w: Word,
+    g_run_end: Word,
+    /// The command (sequence number, queue) of the job the invocation resolves: the ring entries carry them.
+    g_seq: Word,
+    g_queue: Word,
+    c32: std::collections::HashMap<u32, Word>,
+    c64: std::collections::HashMap<u64, Word>,
+    f_dev: Word,
+    f_rd32: Word,
+    f_rd64: Word,
+    f_eval: Word,
+    f_put: Word,
+    f_lookup: Word,
+}
+
+impl K {
+    fn c(&mut self, v: u32) -> Word {
+        if let Some(w) = self.c32.get(&v) {
+            return *w;
+        }
+        let w = self.b.constant_bit32(self.u32t, v);
+        self.c32.insert(v, w);
+        w
+    }
+
+    fn k64(&mut self, v: u64) -> Word {
+        if let Some(w) = self.c64.get(&v) {
+            return *w;
+        }
+        let w = self.b.constant_bit64(self.u64t, v);
+        self.c64.insert(v, w);
+        w
+    }
+
+    fn pc(&mut self, k: u32) -> Rr<Word> {
+        let kc = self.c(k);
+        let p = self.b.access_chain(self.p_pcu, None, self.pcv, [kc])?;
+        self.b.load(self.u32t, None, p, None, [])
+    }
+
+    fn join(&mut self, lo: Word, hi: Word) -> Rr<Word> {
+        let l = self.b.u_convert(self.u64t, None, lo)?;
+        let h = self.b.u_convert(self.u64t, None, hi)?;
+        let s = self.k64(32);
+        let h = self.b.shift_left_logical(self.u64t, None, h, s)?;
+        self.b.bitwise_or(self.u64t, None, l, h)
+    }
+
+    fn lo(&mut self, a: Word) -> Rr<Word> {
+        self.b.u_convert(self.u32t, None, a)
+    }
+
+    fn hi(&mut self, a: Word) -> Rr<Word> {
+        let s = self.k64(32);
+        let h = self.b.shift_right_logical(self.u64t, None, a, s)?;
+        self.b.u_convert(self.u32t, None, h)
+    }
+
+    fn at(&mut self, a: Word, off: u64) -> Rr<Word> {
+        let o = self.k64(off);
+        self.b.i_add(self.u64t, None, a, o)
+    }
+
+    fn ld(&mut self, a: Word) -> Rr<Word> {
+        let p = self.b.convert_u_to_ptr(self.p_dev, None, a)?;
+        self.b.load(self.u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)])
+    }
+
+    fn ld_at(&mut self, a: Word, off: u64) -> Rr<Word> {
+        let x = self.at(a, off)?;
+        self.ld(x)
+    }
+
+    fn ld64(&mut self, a: Word) -> Rr<Word> {
+        let lo = self.ld(a)?;
+        let a4 = self.at(a, 4)?;
+        let hi = self.ld(a4)?;
+        self.join(lo, hi)
+    }
+
+    fn st(&mut self, a: Word, v: Word) -> Rr<()> {
+        let p = self.b.convert_u_to_ptr(self.p_dev, None, a)?;
+        self.b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)])
+    }
+
+    /// `base + 4 * dword` as a device address.
+    fn dw(&mut self, base: Word, dword: Word) -> Rr<Word> {
+        let d = self.b.u_convert(self.u64t, None, dword)?;
+        let f = self.k64(4);
+        let o = self.b.i_mul(self.u64t, None, d, f)?;
+        self.b.i_add(self.u64t, None, base, o)
+    }
+
+    fn fail(&mut self) -> Rr<Word> {
+        self.b.load(self.u32t, None, self.g_fail, None, [])
+    }
+
+    /// Whether no failure is set.
+    fn clean(&mut self) -> Rr<Word> {
+        let f = self.fail()?;
+        let z = self.c(0);
+        self.b.i_equal(self.bool_, None, f, z)
+    }
+
+    /// Sets the failure only when none is set yet (the first cause stays).
+    fn set_fail_first(&mut self, code: u32) -> Rr<()> {
+        let ok = self.clean()?;
+        self.if_(ok, |k| {
+            let c = k.c(code);
+            k.b.store(k.g_fail, c, None, [])
+        })
+    }
+
+    fn if_(&mut self, cond: Word, then: impl FnOnce(&mut K) -> Rr<()>) -> Rr<()> {
+        let (t, m) = (self.b.id(), self.b.id());
+        self.b.selection_merge(m, SelectionControl::NONE)?;
+        self.b.branch_conditional(cond, t, m, [])?;
+        self.b.begin_block(Some(t))?;
+        then(self)?;
+        self.b.branch(m)?;
+        self.b.begin_block(Some(m))?;
+        Ok(())
+    }
+
+    fn if_else(&mut self, cond: Word, then: impl FnOnce(&mut K) -> Rr<()>, els: impl FnOnce(&mut K) -> Rr<()>) -> Rr<()> {
+        let (t, e, m) = (self.b.id(), self.b.id(), self.b.id());
+        self.b.selection_merge(m, SelectionControl::NONE)?;
+        self.b.branch_conditional(cond, t, e, [])?;
+        self.b.begin_block(Some(t))?;
+        then(self)?;
+        self.b.branch(m)?;
+        self.b.begin_block(Some(e))?;
+        els(self)?;
+        self.b.branch(m)?;
+        self.b.begin_block(Some(m))?;
+        Ok(())
+    }
+
+    fn while_(&mut self, cond: impl FnOnce(&mut K) -> Rr<Word>, body: impl FnOnce(&mut K) -> Rr<()>) -> Rr<()> {
+        let (h, bd, ct, m) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
+        self.b.branch(h)?;
+        self.b.begin_block(Some(h))?;
+        self.b.loop_merge(m, ct, spirv::LoopControl::NONE, [])?;
+        let c = cond(self)?;
+        self.b.branch_conditional(c, bd, m, [])?;
+        self.b.begin_block(Some(bd))?;
+        body(self)?;
+        self.b.branch(ct)?;
+        self.b.begin_block(Some(ct))?;
+        self.b.branch(h)?;
+        self.b.begin_block(Some(m))?;
+        Ok(())
+    }
+
+    /// A function-scope u32 variable (declared where the function's first block is open; set at once).
+    fn var32(&mut self, init: Word) -> Rr<Word> {
+        let pt = self.b.type_pointer(None, StorageClass::Function, self.u32t);
+        let v = self.b.variable(pt, None, StorageClass::Function, None);
+        self.b.store(v, init, None, [])?;
+        Ok(v)
+    }
+
+    fn var64(&mut self, init: Word) -> Rr<Word> {
+        let pt = self.b.type_pointer(None, StorageClass::Function, self.u64t);
+        let v = self.b.variable(pt, None, StorageClass::Function, None);
+        self.b.store(v, init, None, [])?;
+        Ok(v)
+    }
+
+    fn get32(&mut self, v: Word) -> Rr<Word> {
+        self.b.load(self.u32t, None, v, None, [])
+    }
+
+    fn get64(&mut self, v: Word) -> Rr<Word> {
+        self.b.load(self.u64t, None, v, None, [])
+    }
+
+    fn put32(&mut self, v: Word, x: Word) -> Rr<()> {
+        self.b.store(v, x, None, [])
+    }
+
+    fn w(&mut self, k: Word) -> Rr<Word> {
+        let p = self.b.access_chain(self.p_priv, None, self.g_w, [k])?;
+        self.b.load(self.u32t, None, p, None, [])
+    }
+
+    fn set_w(&mut self, k: Word, v: Word) -> Rr<()> {
+        let p = self.b.access_chain(self.p_priv, None, self.g_w, [k])?;
+        self.b.store(p, v, None, [])
+    }
+
+    fn eq(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.i_equal(self.bool_, None, a, b)
+    }
+
+    fn ne(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.i_not_equal(self.bool_, None, a, b)
+    }
+
+    fn and(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.logical_and(self.bool_, None, a, b)
+    }
+
+    fn or(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.logical_or(self.bool_, None, a, b)
+    }
+
+    fn shr(&mut self, a: Word, n: u32) -> Rr<Word> {
+        let s = self.c(n);
+        self.b.shift_right_logical(self.u32t, None, a, s)
+    }
+
+    fn mask(&mut self, a: Word, m: u32) -> Rr<Word> {
+        let c = self.c(m);
+        self.b.bitwise_and(self.u32t, None, a, c)
+    }
+
+    fn add(&mut self, a: Word, b: Word) -> Rr<Word> {
+        self.b.i_add(self.u32t, None, a, b)
+    }
+
+    fn bump(&mut self, v: Word) -> Rr<()> {
+        let x = self.get32(v)?;
+        let one = self.c(1);
+        let n = self.add(x, one)?;
+        self.put32(v, n)
+    }
+}
+
+/// The descriptor resolver of the GPU-data plan (step 7): one invocation per job, no descriptors. A job names one resource of
+/// a command (a V#, a T#, an S#) or one scalar load whose words a shader of the frame wrote, by the chain of pointers the
+/// program followed to reach them; the invocation follows the chain through the arena's run table (a guest address to a device
+/// address, as `RunTable::find` does for the CPU), and
+/// * a V#: decodes it exactly as `desc.rs` `Vsharp::decode` and `buffer_address` do (Mesa gfx10-rsrc.json bit positions), the
+///   range by ISA Table 35 per OOB_SELECT, and writes the command's resource info block and address entry;
+/// * a T# or S#: looks the exact words up in the key table (C4: FNV-1a over the words and the purpose, linear probing, the
+///   words matched exactly) and takes the slot only if the entry's binding is the stored program's and its layout is ok;
+/// * a scalar load: copies the words from the device into the command's SGPR block.
+/// A failure writes the null outcome (bindless slot 0, size 0) and appends one HOLE entry to the refusal ring; with the USE flag a
+/// success appends a USE entry (what the read bound), for the replay's strict check after the frame's fence.
+///
+/// Push constants: [`RESOLVE_PC_DWORDS`] dwords. The job records are at the jobs address, [`RESOLVE_JOB_DWORDS`] each:
+/// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
+/// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
+pub fn desc_resolve() -> Vec<u32> {
+    build_desc_resolve().expect("descriptor resolver kernel")
+}
+
+/// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
+/// by writing a record that draws or launches nothing, a record Vulkan would not accept or the game's packet says nothing for:
+/// * a draw: `instanceCount` 0 for a record whose vertex word or first instance word is nonzero where the packet's location for
+///   it is 0 (the word reaches no shader on the hardware: it is not a request the game made, so it is refused, never dropped),
+///   and for an indexed record with `firstIndex + indexCount` past the elements of the index buffer the draw binds (Vulkan's
+///   valid usage for vkCmdDrawIndexedIndirect);
+/// * a dispatch: groups (x, y, z) 0 for a count above `maxComputeWorkGroupCount` (Vulkan's valid usage for
+///   vkCmdDispatchIndirect); with thread dimensions the counts are the threads divided by the local size, rounded up.
+/// The first failing record's code is the invocation's failure (the caller appends one HOLE entry); every failing record is zeroed.
+/// With a count word the records copied are the first `min(count word, count)` and that number is written to the ring.
+fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word) -> Rr<()> {
+    let zero = k.c(0);
+    let one = k.c(1);
+    let form = k.ld_at(job, 4 * u64::from(ARGS_FORM))?;
+    let count = k.ld_at(job, 4 * u64::from(ARGS_COUNT))?;
+    let flags = k.ld_at(job, 4 * u64::from(ARGS_FLAGS))?;
+    let (sl, sh) = (k.ld_at(job, 4 * u64::from(ARGS_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_SRC) + 4)?);
+    let src = k.join(sl, sh)?;
+    let sstride = k.ld_at(job, 4 * u64::from(ARGS_SRC_STRIDE))?;
+    let dstride = k.ld_at(job, 4 * u64::from(ARGS_DST_STRIDE))?;
+    let index_elems = k.ld_at(job, 4 * u64::from(ARGS_INDEX_ELEMS))?;
+    let f_count = k.mask(flags, ARGS_COUNT_WORD)?;
+    let has_count = k.ne(f_count, zero)?;
+    k.put32(an_v, count)?;
+    k.if_(has_count, |k| {
+        let (cl, ch) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC) + 4)?);
+        let ca = k.join(cl, ch)?;
+        let word = k.ld(ca)?;
+        let less = k.b.u_less_than(k.bool_, None, word, count)?;
+        let n = k.b.select(k.u32t, None, less, word, count)?;
+        k.put32(an_v, n)?;
+        let (dl, dh) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST) + 4)?);
+        let da = k.join(dl, dh)?;
+        k.st(da, n)
+    })?;
+    let f_zv = k.mask(flags, ARGS_ZERO_VERTEX)?;
+    let zero_vertex = k.ne(f_zv, zero)?;
+    let f_zi = k.mask(flags, ARGS_ZERO_INSTANCE)?;
+    let zero_instance = k.ne(f_zi, zero)?;
+    let f_td = k.mask(flags, ARGS_THREAD_DIMS)?;
+    let thread_dims = k.ne(f_td, zero)?;
+    let is_dispatch = {
+        let c = k.c(ARGS_FORM_DISPATCH);
+        k.eq(form, c)?
+    };
+    let is_indexed = {
+        let c = k.c(ARGS_FORM_INDEXED);
+        k.eq(form, c)?
+    };
+    k.put32(ai_v, zero)?;
+    k.while_(
+        |k| {
+            let (i, n) = (k.get32(ai_v)?, k.get32(an_v)?);
+            k.b.u_less_than(k.bool_, None, i, n)
+        },
+        |k| {
+            let i = k.get32(ai_v)?;
+            let i64_ = k.b.u_convert(k.u64t, None, i)?;
+            let ss = k.b.u_convert(k.u64t, None, sstride)?;
+            let ds = k.b.u_convert(k.u64t, None, dstride)?;
+            let so = k.b.i_mul(k.u64t, None, i64_, ss)?;
+            let doff = k.b.i_mul(k.u64t, None, i64_, ds)?;
+            let s = k.b.i_add(k.u64t, None, src, so)?;
+            let d = k.b.i_add(k.u64t, None, blk, doff)?;
+            k.if_else(
+                is_dispatch,
+                |k| {
+                    let mut over = k.eq(zero, one)?;
+                    let mut outs = Vec::new();
+                    for j in 0..3u64 {
+                        let w = k.ld_at(s, 4 * j)?;
+                        let local = k.ld_at(job, 4 * (u64::from(ARGS_LOCAL) + j))?;
+                        let limit = k.ld_at(job, 4 * (u64::from(ARGS_LIMITS) + j))?;
+                        // Thread dimensions: (threads + local - 1) / local in 64 bits, as `ceil(threads / local)`.
+                        let w64 = k.b.u_convert(k.u64t, None, w)?;
+                        let l64 = k.b.u_convert(k.u64t, None, local)?;
+                        let one64 = k.k64(1);
+                        let lm1 = k.b.i_sub(k.u64t, None, l64, one64)?;
+                        let num = k.b.i_add(k.u64t, None, w64, lm1)?;
+                        let q = k.b.u_div(k.u64t, None, num, l64)?;
+                        let q = k.lo(q)?;
+                        let g = k.b.select(k.u32t, None, thread_dims, q, w)?;
+                        let o = k.b.u_greater_than(k.bool_, None, g, limit)?;
+                        over = k.or(over, o)?;
+                        outs.push(g);
+                    }
+                    k.if_(over, |k| k.set_fail_first(CODE_ARGS_GROUPS_OVER_LIMIT))?;
+                    for (j, g) in outs.into_iter().enumerate() {
+                        let v = k.b.select(k.u32t, None, over, zero, g)?;
+                        let a = k.at(d, 4 * j as u64)?;
+                        k.st(a, v)?;
+                    }
+                    Ok(())
+                },
+                |k| {
+                    // The words of the record: (count, instances, first, [vertex offset,] first instance).
+                    let w0 = k.ld_at(s, 0)?;
+                    let w1 = k.ld_at(s, 4)?;
+                    let w2 = k.ld_at(s, 8)?;
+                    let w3 = k.ld_at(s, 12)?;
+                    k.put32(w4v, zero)?;
+                    k.if_(is_indexed, |k| {
+                        let w4 = k.ld_at(s, 16)?;
+                        k.put32(w4v, w4)
+                    })?;
+                    let w4 = k.get32(w4v)?;
+                    let vertex_word = k.b.select(k.u32t, None, is_indexed, w3, w2)?;
+                    let inst_word = k.b.select(k.u32t, None, is_indexed, w4, w3)?;
+                    let nz_v = k.ne(vertex_word, zero)?;
+                    let bad_v = k.and(zero_vertex, nz_v)?;
+                    let nz_i = k.ne(inst_word, zero)?;
+                    let bad_i = k.and(zero_instance, nz_i)?;
+                    // firstIndex + indexCount against the bound index buffer (indexCount 0 draws nothing).
+                    let a64 = k.b.u_convert(k.u64t, None, w2)?;
+                    let b64 = k.b.u_convert(k.u64t, None, w0)?;
+                    let end = k.b.i_add(k.u64t, None, a64, b64)?;
+                    let have = k.b.u_convert(k.u64t, None, index_elems)?;
+                    let past = k.b.u_greater_than(k.bool_, None, end, have)?;
+                    let some = k.ne(w0, zero)?;
+                    let past = k.and(past, some)?;
+                    let past = k.and(past, is_indexed)?;
+                    let (c_v, c_i, c_p) = (k.c(CODE_ARGS_VERTEX_WORD), k.c(CODE_ARGS_INSTANCE_WORD), k.c(CODE_ARGS_PAST_INDEX));
+                    let code = k.b.select(k.u32t, None, past, c_p, zero)?;
+                    let code = k.b.select(k.u32t, None, bad_i, c_i, code)?;
+                    let code = k.b.select(k.u32t, None, bad_v, c_v, code)?;
+                    let bad = k.ne(code, zero)?;
+                    k.if_(bad, |k| {
+                        let ok = k.clean()?;
+                        k.if_(ok, |k| k.b.store(k.g_fail, code, None, []))
+                    })?;
+                    let inst = k.b.select(k.u32t, None, bad, zero, w1)?;
+                    for (j, v) in [w0, inst, w2, w3].into_iter().enumerate() {
+                        let a = k.at(d, 4 * j as u64)?;
+                        k.st(a, v)?;
+                    }
+                    k.if_(is_indexed, |k| {
+                        let a = k.at(d, 16)?;
+                        k.st(a, w4)
+                    })
+                },
+            )?;
+            k.bump(ai_v)
+        },
+    )
+}
+
+fn build_desc_resolve() -> Rr<Vec<u32>> {
+    use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_KEY_MISS, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let n = RESOLVE_PC_DWORDS;
+    let pc = b.type_struct(vec![u32t; n as usize]);
+    b.decorate(pc, Decoration::Block, []);
+    for k in 0..n {
+        b.member_decorate(pc, k, Decoration::Offset, [Operand::LiteralBit32(4 * k)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let p_priv = b.type_pointer(None, StorageClass::Private, u32t);
+    let p_priv_arr_elem = p_priv;
+    let p_priv64 = b.type_pointer(None, StorageClass::Private, u64t);
+    let eight = b.constant_bit32(u32t, 8);
+    let arr = b.type_array(u32t, eight);
+    let p_priv_arr = b.type_pointer(None, StorageClass::Private, arr);
+    let gid_v = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid_v, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let g_fail = global(&mut b, p_priv, StorageClass::Private);
+    let g_w = global(&mut b, p_priv_arr, StorageClass::Private);
+    let g_run_end = global(&mut b, p_priv64, StorageClass::Private);
+    let (g_seq, g_queue) = (global(&mut b, p_priv, StorageClass::Private), global(&mut b, p_priv, StorageClass::Private));
+    let (f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup) = (b.id(), b.id(), b.id(), b.id(), b.id(), b.id());
+    let mut k = K {
+        b, void, bool_, u32t, u64t, p_dev, p_pcu, pcv, p_priv: p_priv_arr_elem, g_fail, g_w, g_run_end, g_seq, g_queue,
+        c32: Default::default(), c64: Default::default(), f_dev, f_rd32, f_rd64, f_eval, f_put, f_lookup,
+    };
+
+    // ---- dev(g: u64, len: u64) -> u64: the device address of guest range [g, g + len), or 0 and the failure UNMAPPED.
+    {
+        let fty = k.b.type_function(u64t, [u64t, u64t]);
+        k.b.begin_function(u64t, Some(f_dev), FunctionControl::NONE, fty)?;
+        let g = k.b.function_parameter(u64t)?;
+        let len = k.b.function_parameter(u64t)?;
+        k.b.begin_block(None)?;
+        let z64 = k.k64(0);
+        let z = k.c(0);
+        let res = k.var64(z64)?;
+        let (lo_v, hi_v, ok) = (k.var32(z)?, k.var32(z)?, k.var32(z)?);
+        let nruns = k.pc(9)?;
+        k.put32(hi_v, nruns)?;
+        let (rlo, rhi) = (k.pc(7)?, k.pc(8)?);
+        let runs = k.join(rlo, rhi)?;
+        // lo = the number of runs that start at or before g (a binary search over the sorted table).
+        k.while_(
+            |k| {
+                let (l, h) = (k.get32(lo_v)?, k.get32(hi_v)?);
+                k.b.u_less_than(k.bool_, None, l, h)
+            },
+            |k| {
+                let (l, h) = (k.get32(lo_v)?, k.get32(hi_v)?);
+                let s = k.add(l, h)?;
+                let mid = k.shr(s, 1)?;
+                let m64 = k.b.u_convert(k.u64t, None, mid)?;
+                let rb = k.k64(u64::from(RESOLVE_RUN_DWORDS) * 4);
+                let off = k.b.i_mul(k.u64t, None, m64, rb)?;
+                let rec = k.b.i_add(k.u64t, None, runs, off)?;
+                let start = k.ld64(rec)?;
+                let le = k.b.u_less_than_equal(k.bool_, None, start, g)?;
+                let one = k.c(1);
+                let m1 = k.add(mid, one)?;
+                let nl = k.b.select(k.u32t, None, le, m1, l)?;
+                let nh = k.b.select(k.u32t, None, le, h, mid)?;
+                k.put32(lo_v, nl)?;
+                k.put32(hi_v, nh)
+            },
+        )?;
+        let l = k.get32(lo_v)?;
+        let zero = k.c(0);
+        let some = k.b.u_greater_than(k.bool_, None, l, zero)?;
+        k.if_(some, |k| {
+            let one = k.c(1);
+            let idx = k.b.i_sub(k.u32t, None, l, one)?;
+            let i64_ = k.b.u_convert(k.u64t, None, idx)?;
+            let rb = k.k64(u64::from(RESOLVE_RUN_DWORDS) * 4);
+            let off = k.b.i_mul(k.u64t, None, i64_, rb)?;
+            let rec = k.b.i_add(k.u64t, None, runs, off)?;
+            let start = k.ld64(rec)?;
+            let r8 = k.at(rec, 8)?;
+            let end = k.ld64(r8)?;
+            let r16 = k.at(rec, 16)?;
+            let dev = k.ld64(r16)?;
+            let want = k.b.i_add(k.u64t, None, g, len)?;
+            let no_wrap = k.b.u_greater_than_equal(k.bool_, None, want, g)?;
+            let fits = k.b.u_less_than_equal(k.bool_, None, want, end)?;
+            let good = k.and(no_wrap, fits)?;
+            k.if_(good, |k| {
+                let d = k.b.i_sub(k.u64t, None, g, start)?;
+                let a = k.b.i_add(k.u64t, None, dev, d)?;
+                k.b.store(res, a, None, [])?;
+                k.b.store(k.g_run_end, end, None, [])?;
+                let one = k.c(1);
+                k.put32(ok, one)
+            })
+        })?;
+        let okv = k.get32(ok)?;
+        let z = k.c(0);
+        let bad = k.eq(okv, z)?;
+        k.if_(bad, |k| k.set_fail_first(CODE_DESC_GPU_UNMAPPED))?;
+        let r = k.get64(res)?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- rd32(g: u64) -> u32 and rd64(g: u64) -> u64: a guest word (or two) read through the run table.
+    for (f, wide) in [(f_rd32, false), (f_rd64, true)] {
+        let rty = if wide { u64t } else { u32t };
+        let fty = k.b.type_function(rty, [u64t]);
+        k.b.begin_function(rty, Some(f), FunctionControl::NONE, fty)?;
+        let g = k.b.function_parameter(u64t)?;
+        k.b.begin_block(None)?;
+        let res = if wide {
+            let z = k.k64(0);
+            k.var64(z)?
+        } else {
+            let z = k.c(0);
+            k.var32(z)?
+        };
+        let three = k.k64(3);
+        let low = k.b.bitwise_and(k.u64t, None, g, three)?;
+        let z64 = k.k64(0);
+        let unaligned = k.b.i_not_equal(k.bool_, None, low, z64)?;
+        k.if_else(
+            unaligned,
+            |k| k.set_fail_first(CODE_DESC_GPU_REFUSED),
+            |k| {
+                let len = k.k64(if wide { 8 } else { 4 });
+                let d = k.b.function_call(k.u64t, None, k.f_dev, [g, len])?;
+                let ok = k.clean()?;
+                k.if_(ok, |k| {
+                    let v = if wide { k.ld64(d)? } else { k.ld(d)? };
+                    k.b.store(res, v, None, [])
+                })
+            },
+        )?;
+        let r = k.b.load(rty, None, res, None, [])?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- eval(rec: u64) -> u64: one word record's value.
+    {
+        let fty = k.b.type_function(u64t, [u64t]);
+        k.b.begin_function(u64t, Some(f_eval), FunctionControl::NONE, fty)?;
+        let rec = k.b.function_parameter(u64t)?;
+        k.b.begin_block(None)?;
+        let z64 = k.k64(0);
+        let zero = k.c(0);
+        let acc = k.var64(z64)?;
+        let i_v = k.var32(zero)?;
+        let tag = k.ld(rec)?;
+        let kind = k.mask(tag, 0xff)?;
+        let nops = k.shr(tag, 8)?;
+        let (blo, bhi) = (k.ld_at(rec, 4)?, k.ld_at(rec, 8)?);
+        let base = k.join(blo, bhi)?;
+        k.b.store(acc, base, None, [])?;
+        let known = k.eq(kind, zero)?;
+        k.if_else(
+            known,
+            |k| {
+                let v = k.b.u_convert(k.u64t, None, blo)?;
+                k.b.store(acc, v, None, [])
+            },
+            |k| {
+                k.while_(
+                    |k| {
+                        let i = k.get32(i_v)?;
+                        let more = k.b.u_less_than(k.bool_, None, i, nops)?;
+                        let ok = k.clean()?;
+                        k.and(more, ok)
+                    },
+                    |k| {
+                        let i = k.get32(i_v)?;
+                        let three = k.c(3);
+                        let at = k.add(i, three)?;
+                        let a = k.dw(rec, at)?;
+                        let op = k.ld(a)?;
+                        let code = k.shr(op, 30)?;
+                        let v = k.mask(op, 0x3fff_ffff)?;
+                        let v64 = k.b.u_convert(k.u64t, None, v)?;
+                        let cur = k.get64(acc)?;
+                        let sum = k.b.i_add(k.u64t, None, cur, v64)?;
+                        let (c0, c1, c2) = (k.c(OP_DEREF64), k.c(OP_DEREF32), k.c(OP_LO));
+                        let is0 = k.eq(code, c0)?;
+                        let is1 = k.eq(code, c1)?;
+                        let is2 = k.eq(code, c2)?;
+                        k.if_else(
+                            is0,
+                            |k| {
+                                let r = k.b.function_call(k.u64t, None, k.f_rd64, [sum])?;
+                                k.b.store(acc, r, None, [])
+                            },
+                            |k| {
+                                k.if_else(
+                                    is1,
+                                    |k| {
+                                        let r = k.b.function_call(k.u32t, None, k.f_rd32, [sum])?;
+                                        let r = k.b.u_convert(k.u64t, None, r)?;
+                                        k.b.store(acc, r, None, [])
+                                    },
+                                    |k| {
+                                        k.if_else(
+                                            is2,
+                                            |k| {
+                                                let m = k.k64(0xffff_ffff);
+                                                let r = k.b.bitwise_and(k.u64t, None, sum, m)?;
+                                                k.b.store(acc, r, None, [])
+                                            },
+                                            |k| {
+                                                let s = k.k64(32);
+                                                let r = k.b.shift_right_logical(k.u64t, None, sum, s)?;
+                                                k.b.store(acc, r, None, [])
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )?;
+                        k.bump(i_v)
+                    },
+                )
+            },
+        )?;
+        let r = k.get64(acc)?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- put(kind, code, addr (low, high), extra (low, high)): one entry in the refusal ring.
+    {
+        let fty = k.b.type_function(void, [u32t; 6]);
+        k.b.begin_function(void, Some(f_put), FunctionControl::NONE, fty)?;
+        let mut ps: Vec<Word> = Vec::new();
+        for _ in 0..6 {
+            ps.push(k.b.function_parameter(u32t)?);
+        }
+        k.b.begin_block(None)?;
+        let (rlo, rhi) = (k.pc(3)?, k.pc(4)?);
+        let ring = k.join(rlo, rhi)?;
+        let (seq, queue) = (k.get32(k.g_seq)?, k.get32(k.g_queue)?);
+        let cp = k.b.convert_u_to_ptr(k.p_dev, None, ring)?;
+        let (scope, none) = (k.c(1), k.c(0));
+        let one = k.c(1);
+        let slot = k.b.atomic_i_add(k.u32t, None, cp, scope, none, one)?;
+        let cap = k.ld_at(ring, 4)?;
+        let room = k.b.u_less_than(k.bool_, None, slot, cap)?;
+        let full = k.b.logical_not(k.bool_, None, room)?;
+        k.if_(full, |k| {
+            let a = k.at(ring, 8)?;
+            let one = k.c(1);
+            k.st(a, one)
+        })?;
+        k.if_(room, |k| {
+            let s64 = k.b.u_convert(k.u64t, None, slot)?;
+            let eb = k.k64(u64::from(crate::translate::ring::ENTRY_BYTES));
+            let off = k.b.i_mul(k.u64t, None, s64, eb)?;
+            let hb = k.k64(u64::from(crate::translate::ring::HEADER_BYTES));
+            let off = k.b.i_add(k.u64t, None, off, hb)?;
+            let entry = k.b.i_add(k.u64t, None, ring, off)?;
+            // {seq, code, addr (low, high), detail (queue), kind, extra (low, high)}.
+            for (i, v) in [seq, ps[1], ps[2], ps[3], queue, ps[0], ps[4], ps[5]].into_iter().enumerate() {
+                let a = k.at(entry, 4 * i as u64)?;
+                k.st(a, v)?;
+            }
+            Ok(())
+        })?;
+        k.b.ret()?;
+        k.b.end_function()?;
+    }
+
+    // ---- lookup(purpose) -> u64: the key table entry of the words in g_w and the purpose (0: none).
+    {
+        let fty = k.b.type_function(u64t, [u32t]);
+        k.b.begin_function(u64t, Some(f_lookup), FunctionControl::NONE, fty)?;
+        let purpose = k.b.function_parameter(u32t)?;
+        k.b.begin_block(None)?;
+        let init = k.c(0x811C_9DC5);
+        let zero = k.c(0);
+        let z64 = k.k64(0);
+        let h_v = k.var32(init)?;
+        let wi_v = k.var32(zero)?;
+        let res = k.var64(z64)?;
+        let n_v = k.var32(zero)?;
+        let done_v = k.var32(zero)?;
+        let pos_v = k.var32(zero)?;
+        k.while_(
+            |k| {
+                let wi = k.get32(wi_v)?;
+                let nine = k.c(9);
+                k.b.u_less_than(k.bool_, None, wi, nine)
+            },
+            |k| {
+                let wi = k.get32(wi_v)?;
+                let seven = k.c(7);
+                let lt8 = k.b.u_less_than_equal(k.bool_, None, wi, seven)?;
+                let idx = k.b.select(k.u32t, None, lt8, wi, seven)?;
+                let w = k.w(idx)?;
+                let w = k.b.select(k.u32t, None, lt8, w, purpose)?;
+                let mut h = k.get32(h_v)?;
+                for j in 0..4u32 {
+                    let byte = k.shr(w, 8 * j)?;
+                    let byte = k.mask(byte, 0xff)?;
+                    h = k.b.bitwise_xor(k.u32t, None, h, byte)?;
+                    let prime = k.c(0x0100_0193);
+                    h = k.b.i_mul(k.u32t, None, h, prime)?;
+                }
+                k.put32(h_v, h)?;
+                k.bump(wi_v)
+            },
+        )?;
+        let (klo, khi) = (k.pc(10)?, k.pc(11)?);
+        let keys = k.join(klo, khi)?;
+        let cap = k.pc(12)?;
+        let one = k.c(1);
+        let mask = k.b.i_sub(k.u32t, None, cap, one)?;
+        let h = k.get32(h_v)?;
+        let pos0 = k.b.bitwise_and(k.u32t, None, h, mask)?;
+        k.put32(pos_v, pos0)?;
+        let live = k.c(RESOLVE_KEY_LIVE);
+        let want_tag = k.b.bitwise_or(k.u32t, None, live, purpose)?;
+        k.while_(
+            |k| {
+                let n = k.get32(n_v)?;
+                let more = k.b.u_less_than(k.bool_, None, n, cap)?;
+                let d = k.get32(done_v)?;
+                let z = k.c(0);
+                let go = k.eq(d, z)?;
+                k.and(more, go)
+            },
+            |k| {
+                let pos = k.get32(pos_v)?;
+                let p64 = k.b.u_convert(k.u64t, None, pos)?;
+                let eb = k.k64(u64::from(RESOLVE_KEY_DWORDS) * 4);
+                let off = k.b.i_mul(k.u64t, None, p64, eb)?;
+                let e = k.b.i_add(k.u64t, None, keys, off)?;
+                let tag = k.ld_at(e, 32)?;
+                let mut all = k.eq(tag, want_tag)?;
+                for j in 0..8u32 {
+                    let kw = k.c(j);
+                    let have = k.ld_at(e, 4 * u64::from(j))?;
+                    let mine = k.w(kw)?;
+                    let same = k.eq(have, mine)?;
+                    all = k.and(all, same)?;
+                }
+                k.if_else(
+                    all,
+                    |k| {
+                        k.b.store(res, e, None, [])?;
+                        let one = k.c(1);
+                        k.put32(done_v, one)
+                    },
+                    |k| {
+                        let z = k.c(0);
+                        let empty = k.eq(tag, z)?;
+                        k.if_(empty, |k| {
+                            let one = k.c(1);
+                            k.put32(done_v, one)
+                        })
+                    },
+                )?;
+                let one = k.c(1);
+                let np = k.add(pos, one)?;
+                let np = k.b.bitwise_and(k.u32t, None, np, mask)?;
+                k.put32(pos_v, np)?;
+                k.bump(n_v)
+            },
+        )?;
+        let r = k.get64(res)?;
+        k.b.ret_value(r)?;
+        k.b.end_function()?;
+    }
+
+    // ---- main
+    let fty = k.b.type_function(void, []);
+    let f = k.b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    k.b.begin_block(None)?;
+    let zero = k.c(0);
+    let z64 = k.k64(0);
+    // Every function-scope variable of main is declared here, in the first block.
+    let (ptr_v, dev_v, base_v) = (k.var64(z64)?, k.var64(z64)?, k.var64(z64)?);
+    let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
+    let entry_v = k.var64(z64)?;
+    let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
+    let g = k.b.load(v3, None, gid_v, None, [])?;
+    let gx = k.b.composite_extract(u32t, None, g, [0])?;
+    // The batch header (written by the host before the submit, the count grows while the batch is open): `{groups, 1, 1, jobs}`;
+    // the job records follow it.
+    let (jlo, jhi) = (k.pc(0)?, k.pc(1)?);
+    let header = k.join(jlo, jhi)?;
+    let njobs = k.ld_at(header, 12)?;
+    let inside = k.b.u_less_than(k.bool_, None, gx, njobs)?;
+    k.if_(inside, |k| {
+        let jobs = k.at(header, u64::from(RESOLVE_HEADER_DWORDS) * 4)?;
+        let gx64 = k.b.u_convert(k.u64t, None, gx)?;
+        let jb = k.k64(u64::from(RESOLVE_JOB_DWORDS) * 4);
+        let off = k.b.i_mul(k.u64t, None, gx64, jb)?;
+        let job = k.b.i_add(k.u64t, None, jobs, off)?;
+        let kind = k.ld(job)?;
+        let nw = k.ld_at(job, 4)?;
+        let (blo, bhi) = (k.ld_at(job, 8)?, k.ld_at(job, 12)?);
+        let blk = k.join(blo, bhi)?;
+        let out = k.ld_at(job, 16)?;
+        let out2 = k.ld_at(job, 20)?;
+        let expect = k.ld_at(job, 24)?;
+        let purp = k.ld_at(job, 28)?;
+        let flags = k.ld_at(job, 32)?;
+        let ldoff = k.ld_at(job, 36)?;
+        let (jseq, jqueue) = (k.ld_at(job, 40)?, k.ld_at(job, 44)?);
+        k.put32(k.g_seq, jseq)?;
+        k.put32(k.g_queue, jqueue)?;
+        let zero = k.c(0);
+        let z64 = k.k64(0);
+        k.put32(k.g_fail, zero)?;
+        let wbytes = u64::from(RESOLVE_WORDS_AT) * 4;
+        let (fa_lo, fa_hi) = (k.ld_at(job, wbytes + 4)?, k.ld_at(job, wbytes + 8)?);
+        let (kc_buf, kc_img, kc_smp, kc_load) = (k.c(JOB_BUFFER), k.c(JOB_IMAGE), k.c(JOB_SAMPLER), k.c(JOB_LOAD));
+        let is_load = k.eq(kind, kc_load)?;
+        let is_buf = k.eq(kind, kc_buf)?;
+        let is_img = k.eq(kind, kc_img)?;
+        let is_smp = k.eq(kind, kc_smp)?;
+        let use_flag = {
+            let pcf = k.pc(13)?;
+            let b = k.mask(pcf, 1)?;
+            k.ne(b, zero)?
+        };
+        // The words (a load's pointer is a 64-bit value).
+        k.put32(kv, zero)?;
+        k.if_else(
+            is_load,
+            |k| {
+                let rec = k.at(job, wbytes)?;
+                let p = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
+                k.b.store(ptr_v, p, None, [])
+            },
+            |k| {
+                k.while_(
+                    |k| {
+                        let i = k.get32(kv)?;
+                        let more = k.b.u_less_than(k.bool_, None, i, nw)?;
+                        let ok = k.clean()?;
+                        k.and(more, ok)
+                    },
+                    |k| {
+                        let i = k.get32(kv)?;
+                        let i64_ = k.b.u_convert(k.u64t, None, i)?;
+                        let wb = k.k64(u64::from(RESOLVE_WORD_DWORDS) * 4);
+                        let o = k.b.i_mul(k.u64t, None, i64_, wb)?;
+                        let o = k.at(o, wbytes)?;
+                        let rec = k.b.i_add(k.u64t, None, job, o)?;
+                        let v = k.b.function_call(k.u64t, None, k.f_eval, [rec])?;
+                        let v = k.lo(v)?;
+                        k.set_w(i, v)?;
+                        k.bump(kv)
+                    },
+                )
+            },
+        )?;
+        // ---- the arguments of an indirect draw or dispatch: copied to the engine's ring, checked on the device
+        let args_kind = k.c(JOB_ARGS);
+        let is_args = k.eq(kind, args_kind)?;
+        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v))?;
+        // ---- a buffer
+        let ok = k.clean()?;
+        let do_buf = k.and(is_buf, ok)?;
+        k.if_(do_buf, |k| {
+            let (c0, c1, c2, c3) = (k.c(0), k.c(1), k.c(2), k.c(3));
+            let (w0, w1, w2, w3) = (k.w(c0)?, k.w(c1)?, k.w(c2)?, k.w(c3)?);
+            let hi16 = k.mask(w1, 0xffff)?;
+            let base = k.join(w0, hi16)?;
+            k.b.store(base_v, base, None, [])?;
+            let st = k.shr(w1, 16)?;
+            let stride = k.mask(st, 0x3fff)?;
+            k.put32(stride_v, stride)?;
+            let dsel = k.mask(w3, 0xfff)?;
+            let fm = k.shr(w3, 12)?;
+            let fmt = k.mask(fm, 0x7f)?;
+            let at_ = k.shr(w3, 23)?;
+            let add_tid = k.mask(at_, 1)?;
+            let ob = k.shr(w3, 28)?;
+            let oob = k.mask(ob, 3)?;
+            let sw = k.shr(w1, 30)?;
+            let z = k.c(0);
+            let one = k.c(1);
+            let r_tid = k.ne(add_tid, z)?;
+            let r_sw = k.ne(sw, z)?;
+            let raw = k.eq(oob, c3)?;
+            let strided = k.ne(stride, z)?;
+            let r_raw = k.and(raw, strided)?;
+            let refused = k.or(r_tid, r_sw)?;
+            let refused = k.or(refused, r_raw)?;
+            k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
+            // The spec the stored program was made for (the raw form is (0, 0)).
+            let formatted = k.mask(flags, 1)?;
+            let formatted = k.ne(formatted, z)?;
+            let got_fmt = k.b.select(k.u32t, None, formatted, fmt, z)?;
+            let got_sel = k.b.select(k.u32t, None, formatted, dsel, z)?;
+            let exp_fmt = k.mask(expect, 0xff)?;
+            let es = k.shr(expect, 8)?;
+            let exp_sel = k.mask(es, 0xfff)?;
+            let d1 = k.ne(got_fmt, exp_fmt)?;
+            let d2 = k.ne(got_sel, exp_sel)?;
+            let differs = k.or(d1, d2)?;
+            k.if_(differs, |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS))?;
+            // A SEL_1 component reads 1 out of range (ISA Table 35 note 1); the translator's out-of-range read is 0: refused. The
+            // resource's destination select is read only by BUFFER_LOAD_FORMAT_* and BUFFER_STORE_FORMAT_*; every other buffer
+            // instruction takes the identity select (ISA 8.1.4, Table 31: "Dst_sel comes from the resource, but is ignored for
+            // many operations"), so a program that does not read the V#'s format (`formatted` clear) is never refused for it.
+            let mut any_one = k.eq(z, one)?;
+            for j in 0..4u32 {
+                let c = k.shr(dsel, 3 * j)?;
+                let c = k.mask(c, 7)?;
+                let is1 = k.eq(c, one)?;
+                any_one = k.or(any_one, is1)?;
+            }
+            let any_one = k.and(any_one, formatted)?;
+            k.if_(any_one, |k| k.set_fail_first(CODE_DESC_GPU_DST_SEL_ONE))?;
+            // The range by ISA Table 35: OOB_SELECT 1 (index >= NumRecords) and 2 (NumRecords == 0) do not bound the byte offset
+            // (the rest of the run, cut to the field), unless NumRecords is 0: then every access is out of range (for 1, index 0
+            // >= 0; for 2, the check itself) and the range is empty (the extent below, 0).
+            let c1b = k.eq(oob, one)?;
+            let c2b = k.eq(oob, c2)?;
+            let u12 = k.or(c1b, c2b)?;
+            let nr_set = k.ne(w2, z)?;
+            let unbounded = k.and(u12, nr_set)?;
+            let st64 = k.b.u_convert(k.u64t, None, stride)?;
+            let nr64 = k.b.u_convert(k.u64t, None, w2)?;
+            let prod = k.b.i_mul(k.u64t, None, nr64, st64)?;
+            let zs = k.eq(stride, z)?;
+            let extent = k.b.select(k.u64t, None, zs, nr64, prod)?;
+            let le1 = k.b.u_less_than_equal(k.bool_, None, oob, one)?;
+            let lim_on = k.and(le1, strided)?;
+            let none = k.c(u32::MAX);
+            let limit = k.b.select(k.u32t, None, lim_on, w2, none)?;
+            k.put32(lim_v, limit)?;
+            let ok = k.clean()?;
+            k.if_(ok, |k| {
+                k.if_else(
+                    unbounded,
+                    |k| {
+                        let one64 = k.k64(1);
+                        let d = k.b.function_call(k.u64t, None, k.f_dev, [base, one64])?;
+                        let ok = k.clean()?;
+                        k.if_(ok, |k| {
+                            let end = k.get64(k.g_run_end)?;
+                            let avail = k.b.i_sub(k.u64t, None, end, base)?;
+                            let cap = k.k64(u64::from(RESOLVE_UNBOUNDED_CAP));
+                            let big = k.b.u_greater_than(k.bool_, None, avail, cap)?;
+                            let sz = k.b.select(k.u64t, None, big, cap, avail)?;
+                            let sz = k.lo(sz)?;
+                            k.put32(size_v, sz)?;
+                            k.b.store(dev_v, d, None, [])
+                        })
+                    },
+                    |k| {
+                        let z64 = k.k64(0);
+                        let bigc = k.k64(0xffff_ffff);
+                        let too_big = k.b.u_greater_than(k.bool_, None, extent, bigc)?;
+                        k.if_else(
+                            too_big,
+                            |k| k.set_fail_first(CODE_DESC_GPU_REFUSED),
+                            |k| {
+                                let empty = k.eq(extent, z64)?;
+                                k.if_else(
+                                    empty,
+                                    |_| Ok(()),
+                                    |k| {
+                                        let d = k.b.function_call(k.u64t, None, k.f_dev, [base, extent])?;
+                                        let ok = k.clean()?;
+                                        k.if_(ok, |k| {
+                                            let sz = k.lo(extent)?;
+                                            k.put32(size_v, sz)?;
+                                            k.b.store(dev_v, d, None, [])
+                                        })
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            })
+        })?;
+        // ---- a T# or an S#: the key table
+        let ok = k.clean()?;
+        let img_or_smp = k.or(is_img, is_smp)?;
+        let do_key = k.and(img_or_smp, ok)?;
+        k.if_(do_key, |k| {
+            // An S# is 4 words: the key's other words are zero.
+            k.if_(is_smp, |k| {
+                for j in 4..8u32 {
+                    let kj = k.c(j);
+                    let z = k.c(0);
+                    k.set_w(kj, z)?;
+                }
+                Ok(())
+            })?;
+            let z64 = k.k64(0);
+            k.b.store(entry_v, z64, None, [])?;
+            for j in 0..3u32 {
+                let p = k.shr(purp, 8 * j)?;
+                let p = k.mask(p, 0xff)?;
+                let z = k.c(0);
+                let have_p = k.ne(p, z)?;
+                let cur = k.get64(entry_v)?;
+                let none_yet = k.eq(cur, z64)?;
+                let go = k.and(have_p, none_yet)?;
+                k.if_(go, |k| {
+                    let e = k.b.function_call(k.u64t, None, k.f_lookup, [p])?;
+                    k.b.store(entry_v, e, None, [])
+                })?;
+            }
+            let e = k.get64(entry_v)?;
+            let miss = k.eq(e, z64)?;
+            k.if_else(
+                miss,
+                |k| k.set_fail_first(CODE_DESC_GPU_KEY_MISS),
+                |k| {
+                    let binding = k.ld_at(e, 48)?;
+                    let layout_ok = k.ld_at(e, 52)?;
+                    let index = k.ld_at(e, 36)?;
+                    k.put32(bind_v, binding)?;
+                    let wrong = k.ne(binding, expect)?;
+                    k.if_else(
+                        wrong,
+                        |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS),
+                        |k| {
+                            let z = k.c(0);
+                            let out_of_layout = k.eq(layout_ok, z)?;
+                            k.if_else(out_of_layout, |k| k.set_fail_first(CODE_DESC_GPU_LAYOUT), |k| k.put32(slot_v, index))
+                        },
+                    )
+                },
+            )
+        })?;
+        // ---- a scalar load: the words copied from the device into the block
+        let ok = k.clean()?;
+        let do_load = k.and(is_load, ok)?;
+        k.put32(kv2, zero)?;
+        k.if_(do_load, |k| {
+            let ptr = k.get64(ptr_v)?;
+            let lo64 = k.b.u_convert(k.u64t, None, ldoff)?;
+            let at = k.b.i_add(k.u64t, None, ptr, lo64)?;
+            k.while_(
+                |k| {
+                    let i = k.get32(kv2)?;
+                    let more = k.b.u_less_than(k.bool_, None, i, out2)?;
+                    let ok = k.clean()?;
+                    k.and(more, ok)
+                },
+                |k| {
+                    let i = k.get32(kv2)?;
+                    let i64_ = k.b.u_convert(k.u64t, None, i)?;
+                    let four = k.k64(4);
+                    let o = k.b.i_mul(k.u64t, None, i64_, four)?;
+                    let a = k.b.i_add(k.u64t, None, at, o)?;
+                    let v = k.b.function_call(k.u32t, None, k.f_rd32, [a])?;
+                    let ok = k.clean()?;
+                    k.if_(ok, |k| {
+                        let d = k.add(out, i)?;
+                        let da = k.dw(blk, d)?;
+                        k.st(da, v)
+                    })?;
+                    k.bump(kv2)
+                },
+            )
+        })?;
+        // ---- the outcome: success writes the command's block (and a USE entry), a failure the null outcome and a HOLE
+        let fcode = k.fail()?;
+        let failed = k.ne(fcode, zero)?;
+        k.if_else(
+            failed,
+            |k| {
+                k.if_(is_buf, |k| {
+                    let zero = k.c(0);
+                    let two = k.c(2);
+                    let d = k.add(out, two)?;
+                    let a = k.dw(blk, d)?;
+                    k.st(a, zero)?;
+                    let d2 = k.add(out2, two)?;
+                    let a2 = k.dw(blk, d2)?;
+                    k.st(a2, zero)
+                })?;
+                k.if_(img_or_smp, |k| {
+                    let zero = k.c(0);
+                    let a = k.dw(blk, out)?;
+                    k.st(a, zero)
+                })?;
+                k.if_(is_load, |k| {
+                    let z = k.c(0);
+                    k.put32(i_v, z)?;
+                    k.while_(
+                        |k| {
+                            let i = k.get32(i_v)?;
+                            k.b.u_less_than(k.bool_, None, i, out2)
+                        },
+                        |k| {
+                            let i = k.get32(i_v)?;
+                            let d = k.add(out, i)?;
+                            let a = k.dw(blk, d)?;
+                            let z = k.c(0);
+                            k.st(a, z)?;
+                            k.bump(i_v)
+                        },
+                    )
+                })?;
+                // An entry of an image table (`JOB_FLAG_TABLE_ENTRY`) that cannot be had is the null slot and no hole: the shader's own
+                // refusal names the entry when a lane selects it (a table has entries no lane picks).
+                let z = k.c(0);
+                let one = k.c(1);
+                let fshift = k.shr(flags, 1)?;
+                let tbl_bit = k.b.bitwise_and(k.u32t, None, fshift, one)?;
+                let not_table = k.eq(tbl_bit, z)?;
+                let loud = k.and(not_table, is_img)?;
+                let quiet_other = k.b.logical_not(k.bool_, None, is_img)?;
+                let put_it = k.or(loud, quiet_other)?;
+                k.if_(put_it, |k| {
+                    let z = k.c(0);
+                    k.b.function_call(k.void, None, k.f_put, [z, fcode, fa_lo, fa_hi, z, z])?;
+                    Ok(())
+                })
+            },
+            |k| {
+                let z = k.c(0);
+                k.if_(is_buf, |k| {
+                    let (size, stride, lim) = (k.get32(size_v)?, k.get32(stride_v)?, k.get32(lim_v)?);
+                    let dev = k.get64(dev_v)?;
+                    for (i, v) in [z, stride, size, lim].into_iter().enumerate() {
+                        let d = k.c(i as u32);
+                        let d = k.add(out, d)?;
+                        let a = k.dw(blk, d)?;
+                        k.st(a, v)?;
+                    }
+                    let (dl, dh) = (k.lo(dev)?, k.hi(dev)?);
+                    let none = k.c(u32::MAX);
+                    for (i, v) in [dl, dh, size, none].into_iter().enumerate() {
+                        let d = k.c(i as u32);
+                        let d = k.add(out2, d)?;
+                        let a = k.dw(blk, d)?;
+                        k.st(a, v)?;
+                    }
+                    k.if_(use_flag, |k| {
+                        let base = k.get64(base_v)?;
+                        let (bl, bh) = (k.lo(base)?, k.hi(base)?);
+                        let z = k.c(0);
+                        let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_BUFFER));
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, bl, bh, size, z])?;
+                        Ok(())
+                    })
+                })?;
+                k.if_(img_or_smp, |k| {
+                    let slot = k.get32(slot_v)?;
+                    let a = k.dw(blk, out)?;
+                    k.st(a, slot)?;
+                    k.if_(use_flag, |k| {
+                        let bind = k.get32(bind_v)?;
+                        let z = k.c(0);
+                        let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_IMAGE));
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, bind, z, slot, z])?;
+                        Ok(())
+                    })
+                })?;
+                k.if_(is_load, |k| {
+                    k.if_(use_flag, |k| {
+                        let ptr = k.get64(ptr_v)?;
+                        let lo64 = k.b.u_convert(k.u64t, None, ldoff)?;
+                        let at = k.b.i_add(k.u64t, None, ptr, lo64)?;
+                        let (al, ah) = (k.lo(at)?, k.hi(at)?);
+                        let z = k.c(0);
+                        let two = k.c(2);
+                        let bytes = k.b.shift_left_logical(k.u32t, None, out2, two)?;
+                        let (kd, cd) = (k.c(crate::translate::ring::KIND_USE), k.c(crate::translate::ring::USE_LOAD));
+                        k.b.function_call(k.void, None, k.f_put, [kd, cd, al, ah, bytes, z])?;
+                        Ok(())
+                    })
+                })
+            },
+        )
+    })?;
+    k.b.ret()?;
+    k.b.end_function()?;
+    k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
+    k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
+    Ok(k.b.module().assemble())
+}

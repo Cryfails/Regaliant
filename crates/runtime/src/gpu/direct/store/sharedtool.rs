@@ -54,12 +54,21 @@ fn deterministic(lines: &[String]) -> bool {
 
 pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &Path, root: &Path, name: &str) -> Result<(), String> {
     let root = shared::check_location(root)?;
+    tool::set_bindless_records(shared::is_bindless_root(&root));
     let start = Instant::now();
     let shared = SharedRoot::open(&root, identity, true)?;
     let mut list = KeyList::read(&root, name)?;
+    // The store's list of dyn_buffers pairs (`shared::GPU_VARIANTS`): the keys of this input's pairs that read their buffers by address.
+    let mut variants = KeyList::read(&root, shared::GPU_VARIANTS)?;
     let (graphics, keyed) = graphics_keys(&shared, input)?;
     let mut tally = graphics;
     list.graphics.extend(keyed.keys().copied());
+    for (&k, (_, canon)) in &keyed {
+        let addressed = |stage: &super::StageRecord| stage.key_spec().is_ok_and(|spec| spec.addresses);
+        if addressed(&canon.vs) || canon.ps.as_ref().is_some_and(addressed) {
+            variants.graphics.insert(k);
+        }
+    }
     let mut compiled = 0u32;
     let mut compile_us = 0u128;
     for (&k, (row, canon)) in &keyed {
@@ -80,9 +89,12 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
         let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
         let mut refusals = Vec::new();
         let built = (|| -> Result<(), String> {
+            // A bindless program's layout is the one its translation has (the key, made before, is of the canonical record).
+            let mut canon = canon.clone();
+            tool::bindless_layout(&mut canon)?;
             atomic_write(&stage.join("record.a7p"), &canon.encode()?).map_err(|e| e.to_string())?;
             let row = PairRow { id: k, ..row.clone() };
-            tool::compile_sink(c, d, &folder, &[(row, canon.clone())], false, &mut |_| {}, &mut |line| refusals.push(line.to_owned()), &|_| k)?;
+            tool::compile_sink(c, d, &folder, &[(row, canon)], false, &mut |_| {}, &mut |line| refusals.push(line.to_owned()), &|_| k)?;
             // The entry is the key's files only; the per-save tool's marker of the driver is not part of it.
             let _ = fs::remove_file(stage.join("identity.txt"));
             Ok(())
@@ -119,6 +131,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
                     eprintln!("A7 SHARED_ERROR key={k:016x} {why}");
                     tally.errors += 1;
                     list.graphics.remove(&k);
+                    variants.graphics.remove(&k);
                 }
             }
         }
@@ -132,6 +145,9 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     println!("{}", cs.row("SHARED_COMPUTE"));
 
     list.write(&root, name)?;
+    if !variants.graphics.is_empty() {
+        variants.write(&root, shared::GPU_VARIANTS)?;
+    }
     let (entries, refusals) = shared.counts();
     println!("A7 SHARED_STORE entries={entries} refused={refusals} conflict_keys={} tmp_left={} keys_graphics={} keys_compute={} seconds={:.3}",
         shared.conflict_keys()?.len(), shared.stage_leftovers(), list.graphics.len(), list.compute.len(), start.elapsed().as_secs_f64());
@@ -239,8 +255,12 @@ fn compute_entries(
             Ok(lowered) => lowered,
             Err(refusal) => {
                 tally.refuse(&refusal.name);
-                // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`).
-                list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
+                // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`). A dyn_buffers variant
+                // that cannot be made names nothing here: the plain program's own name stands, and a dispatch that needs the
+                // variant is `store_miss_dyn`.
+                if !shape.addresses {
+                    list.refuse(shape.capture.code_hash, shape.wave64, &refusal.name);
+                }
                 continue;
             }
         };

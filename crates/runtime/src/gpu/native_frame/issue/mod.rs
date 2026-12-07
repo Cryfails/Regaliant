@@ -247,6 +247,7 @@ impl Session {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
             consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone() });
+            arena.carry_frame(&self.prev, consumers.images.written_bases());
             consumers.draw.begin_frame();
             consumers.dispatch.begin_frame();
         }

@@ -548,11 +548,11 @@ fn a_view_outside_the_filled_levels_is_refused_by_name() {
 }
 
 fn facts(layers: &[Layer]) -> TouchFacts<'_> {
-    TouchFacts { same_spec: true, native_made: false, layers, created_holes: false, stale: false, incomplete: false }
+    TouchFacts { same_spec: true, native_made: false, saved_gpu: false, layers, created_holes: false, stale: false, incomplete: false }
 }
 
 #[test]
-fn first_touch_follows_the_five_cases() {
+fn first_touch_follows_the_cases() {
     use Layer::*;
     // 1. Another spec: replaced, whatever else is true.
     assert_eq!(first_touch(&TouchFacts { same_spec: false, native_made: true, ..facts(&[Gpu]) }), Touch::Replace);
@@ -574,6 +574,18 @@ fn first_touch_follows_the_five_cases() {
     assert_eq!(first_touch(&TouchFacts { created_holes: true, ..facts(&[Proven]) }), Touch::Replace);
     assert_eq!(first_touch(&facts(&[Proven, Gpu])), Touch::Replace);
     assert_eq!(first_touch(&facts(&[])), Touch::Replace);
+    // 6. Not native-written, made whole from the save's GPU texels, this frame's save names GPU contents on every layer and no block
+    //    of its range changed: the device still holds those texels (kept), named when a command that did not run may have written
+    //    it since. Made with holes, stale, a layer the save proves, another spec, or not made from the save's texels: replaced.
+    let saved = |layers: &'static [Layer], created_holes, stale, incomplete| first_touch(&TouchFacts { saved_gpu: true, created_holes, stale, incomplete, ..facts(layers) });
+    assert_eq!(saved(&[Gpu], false, false, false), Touch::Keep);
+    assert_eq!(saved(&[Gpu, Gpu], false, false, true), Touch::KeepNamed);
+    assert_eq!(saved(&[Gpu], true, false, false), Touch::Replace);
+    assert_eq!(saved(&[Gpu], false, true, false), Touch::Replace);
+    assert_eq!(saved(&[Gpu, Proven], false, false, false), Touch::Replace);
+    assert_eq!(saved(&[Other], false, false, false), Touch::Replace);
+    assert_eq!(first_touch(&TouchFacts { same_spec: false, saved_gpu: true, ..facts(&[Gpu]) }), Touch::Replace);
+    assert_eq!(first_touch(&facts(&[Gpu])), Touch::Replace);
 }
 
 #[test]

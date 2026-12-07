@@ -191,6 +191,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
     // The one-form axes: how many programs each rule covers, and the limits the draw side names a hole for.
     {
+        let lim = crate::gpu::vk::ctx().limits.max_fragment_output_attachments;
         let (mut split_stages, mut max_locations, mut over8, mut max_split) = (0u32, 0u32, 0u32, 0u32);
         for e in &ps {
             let px = e.stage.view.pixel().unwrap();
@@ -201,9 +202,9 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             split_stages += u32::from(split > 0);
             max_split = max_split.max(split);
             max_locations = max_locations.max(count);
-            over8 += u32::from(count > 8);
+            over8 += u32::from(count > lim);
         }
-        println!("A7 WHOLE_AXIS mrt_untyped_split: pixel_stages_with_split_slot={split_stages} max_split_slots={max_split} max_output_locations={max_locations} stages_over_8_locations={over8} (a device with fewer fragment output attachments names mrt_untyped_over_locations)");
+        println!("A7 WHOLE_AXIS mrt_untyped_split: pixel_stages_with_split_slot={split_stages} max_split_slots={max_split} max_output_locations={max_locations} stages_over_device_limit({lim})={over8} (named hole mrt_untyped_over_locations: the pair is not built and the draw names the same)");
         let (mut cube, mut compared, mut agnostic, mut tables, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32);
         for e in vs.iter().chain(ps.iter()) {
             for (&i, u) in &e.facts.images {
@@ -234,6 +235,10 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             continue;
         }
         let px = pe.stage.view.pixel().unwrap();
+        if wholeset::output_locations(px.export_formats, pe.facts.exports) > crate::gpu::vk::ctx().limits.max_fragment_output_attachments {
+            *pair_refused.entry("mrt_untyped_over_locations").or_default() += 1;
+            continue;
+        }
         let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
         let n = plan.count();
         if n > pair_cap() {
@@ -689,6 +694,10 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
             continue;
         }
         let px = pe.stage.view.pixel().ok_or("object_stage_kind")?;
+        if wholeset::output_locations(px.export_formats, pe.facts.exports) > c.limits.max_fragment_output_attachments {
+            *refused_pairs.entry("mrt_untyped_over_locations").or_default() += 1;
+            continue;
+        }
         let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
         if plan.count() > cap {
             let name = plan.over_cap_name();

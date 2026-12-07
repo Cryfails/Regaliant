@@ -594,6 +594,15 @@ pub(super) fn mrt_variants(export_formats: u32, exports: u8) -> Vec<MrtClasses> 
     vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8))]
 }
 
+/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`): one per typed
+/// exported slot, three (float, sint, uint) per untyped one. More than the device's fragment outputs is the named refusal
+/// `mrt_untyped_over_locations` (the pair is not built; the draw names the same).
+pub(super) fn output_locations(export_formats: u32, exports: u8) -> u32 {
+    let class = mrt_variants(export_formats, exports)[0];
+    let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    rdna::translate::mrt_location_count(&mrt, u32::from(exports))
+}
+
 /// The resource spec vectors of a stage: every combination of its images' choices; a typed buffer is read at run time
 /// (`FORMAT_RT`), any other buffer has no format in its spec. None past `VARIANT_CAP`.
 pub(super) fn resource_variants(f: &Facts) -> Option<Vec<Vec<ResSpec>>> {

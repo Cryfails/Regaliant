@@ -2708,6 +2708,121 @@ impl NativeImages {
         Ok(())
     }
 
+    /// A shader store through a float T# (R32 over D32, R16_UNORM over D16) into the depth plane of the single-plane depth
+    /// image held at the base: a native engine cannot store into a depth image (a depth format has no storage-image feature,
+    /// Vulkan spec, "Format Features": `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` is not required of the depth formats), and an
+    /// image of another format over the same memory reads it as undefined (Vulkan spec, "Memory Aliasing": the contents of
+    /// aliased images of different formats are undefined). So the depth image gives its plane to a colour image of the T#: the
+    /// bytes go over on the GPU, through a buffer, `vkCmdCopyImageToBuffer` of the depth aspect, a transfer barrier,
+    /// `vkCmdCopyBufferToImage` into the colour image (Vulkan spec, "Depth/Stencil Aspect Copies": the depth aspect of D32_SFLOAT is
+    /// packed 32-bit float, of D16_UNORM 16-bit unorm; the texel sizes of the two planes are the same, checked here). The
+    /// depth image goes to the graveyard, its flags and the ledger's rows of its writers carry to the colour image; a later depth
+    /// bind over this colour image takes the bytes back (`import_planes`, the same copy the other way). A depth image with a
+    /// stencil plane, with more levels or fewer layers than the T# names, or a T# with DCC stays `surface_alias_mismatch`.
+    /// Cost: once per swap, one device-local buffer of the plane's bytes (8 MiB for 1920x1080 D32) and two transfer commands;
+    /// a frame that does not store into a depth plane pays nothing.
+    fn depth_plane_to_colour(&mut self, io: &mut Io<'_>, s: &TextureSpec) -> Result<(), &'static str> {
+        let base = s.t.base;
+        let Some(e) = self.surfaces.get(&base) else { return Err(name::SURFACE_ALIAS) };
+        let texel = match e.format {
+            vk::Format::D32_SFLOAT => 4u32,
+            vk::Format::D16_UNORM => 2,
+            _ => return Err(name::SURFACE_ALIAS),
+        };
+        if e.made != Made::Depth
+            || e.stencil.is_some()
+            || e.volume
+            || e.levels != 1
+            || s.levels != 1
+            || s.base_level != 0
+            || e.layers < s.layers
+            || s.dcc
+            || !matches!(s.dim, Dim::D2 | Dim::D2Array)
+            || old::texel_bytes(s.format) != texel
+            || e.bound_writer == Some((self.frame_no, self.ledger.cmd))
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let layers = e.layers;
+        let Some(old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
+        let plan = Plan {
+            base,
+            format: s.format,
+            width: s.t.width,
+            height: s.t.height,
+            levels: 1,
+            layers,
+            sw_mode: s.t.sw_mode,
+            cube: false,
+            volume: false,
+            depth: s.depth,
+            made: Made::Texture,
+            layout: s.layout.clone(),
+            slice_extent: slice_extent(&s.layout, &s.desc),
+            start_hole: None,
+            stencil_hole: false,
+            view: view_fill(s),
+            dcc_saved: false,
+            dcc_clear: None,
+        };
+        let kept = self.keep_rows(base, layers);
+        if let Err(why) = self.create_reshaped(io, plan, None) {
+            self.surfaces.insert(base, old_entry);
+            return Err(why);
+        }
+        self.restore_rows(base, kept);
+        if let Err(why) = self.export_plane(io, &old_entry, base) {
+            self.retire(base);
+            self.surfaces.insert(base, old_entry);
+            return Err(why);
+        }
+        if let Some(new) = self.surfaces.get_mut(&base) {
+            new.created_holes |= old_entry.created_holes;
+            new.native_made |= old_entry.native_made;
+            new.prior_shape_wrote |= old_entry.prior_shape_wrote;
+            new.stale |= old_entry.stale;
+            new.incomplete |= old_entry.incomplete;
+            for n in &old_entry.pending {
+                if !new.pending.contains(n) {
+                    new.pending.push(n.clone());
+                }
+            }
+            new.touched = self.frame_no;
+        }
+        self.graveyard.push(old_entry);
+        self.grown += 1;
+        self.fill_line(format!("plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image", s.t.width, s.t.height, layers));
+        Ok(())
+    }
+
+    /// The copy of [`NativeImages::depth_plane_to_colour`]: the depth aspect of `old` into the colour image now held at `base`.
+    fn export_plane(&mut self, io: &mut Io<'_>, old: &Entry, base: u64) -> Result<(), &'static str> {
+        let Some(new) = self.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
+        let texel = u64::from(old::texel_bytes(new.format));
+        let (new_image, new_aspect) = (new.image, new.aspect);
+        let bytes = old.width as u64 * old.height as u64 * old.layers as u64 * texel;
+        let c = ctx();
+        let (buffer, memory) = c.device_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+            crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        self.staging.push(Staging { buffer, memory });
+        io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
+        io.rec.image_use(new_image, new_aspect, Use::TransferDst);
+        let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
+        let layers = |aspect_mask| vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: old.layers };
+        let out = vk::BufferImageCopy::default().image_subresource(layers(vk::ImageAspectFlags::DEPTH)).image_extent(extent);
+        let back = vk::BufferImageCopy::default().image_subresource(layers(vk::ImageAspectFlags::COLOR)).image_extent(extent);
+        let cmd = io.rec.cmd();
+        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[out]);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[back]);
+        }
+        Ok(())
+    }
+
     fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &Entry) -> Result<(), &'static str> {
         let (aspect, texel) = match plane {
             PlaneOf::Depth => (vk::ImageAspectFlags::DEPTH, if t.format == vk::Format::D16_UNORM { 2 } else { 4 }),
@@ -3117,6 +3232,14 @@ impl NativeImages {
                 }
             }
         }
+        // A store through a float T# into the depth plane of the depth image held at the base (a compute pass writing the depth
+        // buffer): the depth image becomes the colour image of the T#, which holds its bytes (`depth_plane_to_colour`).
+        let depth_read = if depth_read && write {
+            self.depth_plane_to_colour(io, &s)?;
+            false
+        } else {
+            depth_read
+        };
         if let Some(e) = self.surfaces.get(&t.base) {
             // A depth target sampled as a float texture (R32 over D32, R16 over D16): the view is of the depth plane.
             if depth_read {

@@ -2536,6 +2536,15 @@ fn memory_type_in(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk:
 }
 
 impl HostImporter {
+    /// An import freed (`Gpu::free_buffer`), on whichever thread holds this.
+    pub fn free(&self, b: Buffer) {
+        buf_note(b.memory, false, 0, false, None);
+        unsafe {
+            self.device.destroy_buffer(b.buffer, None);
+            self.device.free_memory(b.memory, None);
+        }
+    }
+
     /// `Gpu::import_host`.
     pub fn import(&self, ptr: u64, size: u64) -> Result<Buffer, String> {
         if ptr % self.align != 0 || size % self.align != 0 || size == 0 {

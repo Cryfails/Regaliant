@@ -94,6 +94,72 @@ static GRAVES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// for a lost device's faulting address).
 static FREED: Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
 
+/// Imports freed on the freer's thread (`freer`) and on the executor's (no freer): their count,
+/// time and the longest (ns); and the executor's time in `Imports::service` (count, ns, longest).
+/// (Freed on the executor's thread, the driver's destruction of the allocations was 92% of the
+/// service, 17.8% of the executor in the flips whose guest effects took 10 ms or more, profile walk
+/// pv1 -174714.)
+pub static FREED_AHEAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static FREED_HERE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static SERVICE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn stat(a: &[AtomicU64; 3], t: std::time::Instant) {
+    let ns = t.elapsed().as_nanos() as u64;
+    a[0].fetch_add(1, Ordering::Relaxed);
+    a[1].fetch_add(ns, Ordering::Relaxed);
+    a[2].fetch_max(ns, Ordering::Relaxed);
+}
+
+/// An import to free: the buffer, the guest range `GRAVES` holds for it until it is freed, and
+/// its entry in `FREED`'s log.
+struct FreeJob(Buffer, Option<(u64, u64)>, Option<(u64, u64, u64, u64, u64)>);
+
+// (The buffer's pointer is the guest's memory it imports: the freer never reads through it.)
+unsafe impl Send for FreeJob {}
+
+/// One import freed and its range out of `GRAVES` (one entry: two dropped imports of a range hold
+/// two), its log entry kept.
+fn free_one(imp: &HostImporter, FreeJob(b, r, log): FreeJob) {
+    if let Some(l) = log {
+        let mut f = FREED.lock();
+        if f.len() >= 4096 {
+            f.pop_front();
+        }
+        f.push_back(l);
+    }
+    imp.free(b);
+    if let Some(r) = r {
+        let mut g = GRAVES.lock();
+        if let Some(i) = g.iter().position(|&x| x == r) {
+            g.swap_remove(i);
+        }
+    }
+}
+
+/// `DS_NATIVE_IMPORT_FREER=0`: imports freed on the executor's thread, as before 2026-12-07 evening.
+fn freer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_FREER").ok().as_deref() != Some("0"))
+}
+
+/// The freer: imports given to it freed in order, then the decommits deferred under them done
+/// (`crate::mem::retry_deferred`) once a batch is through. Its ranges stay in `GRAVES` until
+/// each is freed, so a decommit of the title's over one still waits for it (`may_cover`).
+fn freer(imp: HostImporter, rx: std::sync::mpsc::Receiver<FreeJob>) {
+    crate::thread::pin_native();
+    while let Ok(j) = rx.recv() {
+        let t = std::time::Instant::now();
+        free_one(&imp, j);
+        stat(&FREED_AHEAD, t);
+        while let Ok(j) = rx.try_recv() {
+            let t = std::time::Instant::now();
+            free_one(&imp, j);
+            stat(&FREED_AHEAD, t);
+        }
+        crate::mem::retry_deferred();
+    }
+}
+
 /// Flips a dropped import is kept after the GPU has passed the work submitted when it was dropped:
 /// the device was lost in ~9 of ~35 gate runs, each as imports were dropped (a GPU write above the
 /// mirror's addresses), and in none of 4 with dropped imports never freed
@@ -275,6 +341,10 @@ pub struct Imports {
     /// The worker (`worker`) and its stop.
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// The freer (`freer`): its jobs and its thread.
+    freer: Option<(std::sync::mpsc::Sender<FreeJob>, std::thread::JoinHandle<()>)>,
+    /// The importer the executor frees with when there is no freer.
+    imp: HostImporter,
 }
 
 // (The table's pointer is the executor's own mapping, used on its thread only.)
@@ -289,6 +359,11 @@ impl Drop for Imports {
             let _ = w.join();
         }
         *WORKER.lock() = None;
+        // (The freer's jobs all done before the device goes: its channel closed, then joined.)
+        if let Some((tx, t)) = self.freer.take() {
+            drop(tx);
+            let _ = t.join();
+        }
     }
 }
 
@@ -299,6 +374,20 @@ impl Imports {
         ON.store(true, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
+        let freer = if freer_on() {
+            let (tx, rx) = std::sync::mpsc::channel::<FreeJob>();
+            let fi = imp.clone();
+            match std::thread::Builder::new().name("native-import-freer".into()).spawn(move || freer(fi, rx)) {
+                Ok(t) => Some((tx, t)),
+                Err(e) => {
+                    crate::warn!("native exec: alone mode: no import freer ({e}): imports freed on the executor's thread");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let own = imp.clone();
         let worker = match std::thread::Builder::new().name("native-imports".into()).spawn(move || worker(imp, base, span, st)) {
             Ok(w) => {
                 *WORKER.lock() = Some(w.thread().clone());
@@ -309,7 +398,7 @@ impl Imports {
                 None
             }
         };
-        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, idle_released: 0, idle_bytes: 0, early: 0, stop, worker }
+        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, idle_released: 0, idle_bytes: 0, early: 0, stop, worker, freer, imp: own }
     }
 
     pub fn live(&self) -> usize {
@@ -435,6 +524,8 @@ impl Imports {
     }
 
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
+        let t0 = std::time::Instant::now();
+        let _ = gpu;
         // (The worker's imports installed, unless a mapping change numbered from the reading of
         // their window's mapping on overlaps one (or the log no longer reaches back to it): that
         // one is freed at once, nothing having used it. The drops below reach the ones installed.)
@@ -447,10 +538,12 @@ impl Imports {
             };
             for (m, gone) in made.into_iter().zip(gone) {
                 if gone {
+                    // (Its range in `GRAVES` until it is freed: out of `LIVE`, a decommit over it
+                    // must still wait for its pages to be unpinned.)
+                    GRAVES.lock().push((m.g0, m.g1));
                     LIVE.lock().remove(&m.g0);
-                    gpu.free_buffer(m.b);
+                    freed |= self.free_later(FreeJob(m.b, Some((m.g0, m.g1)), None));
                     self.early += 1;
-                    freed = true;
                     continue;
                 }
                 if table_now() {
@@ -490,16 +583,8 @@ impl Imports {
             if self.graveyard[k].0 <= passed && flip >= self.grave_flips[k] + GRAVE_FLIPS {
                 let (_, b, r) = self.graveyard.swap_remove(k);
                 self.grave_flips.swap_remove(k);
-                {
-                    let mut f = FREED.lock();
-                    if f.len() >= 4096 {
-                        f.pop_front();
-                    }
-                    f.push_back((b.address, b.address + (r.1 - r.0), r.0, r.1, flip));
-                }
-                gpu.free_buffer(b);
-                GRAVES.lock().retain(|&x| x != r);
-                freed = true;
+                let log = (b.address, b.address + (r.1 - r.0), r.0, r.1, flip);
+                freed |= self.free_later(FreeJob(b, Some(r), Some(log)));
             } else {
                 k += 1;
             }
@@ -527,6 +612,23 @@ impl Imports {
                 }
             }
         }
+        stat(&SERVICE, t0);
+    }
+
+    /// An import freed on the freer's thread, or here when there is none: whether it was freed
+    /// here (the service then retries the decommits deferred under it).
+    fn free_later(&mut self, j: FreeJob) -> bool {
+        let j = match &self.freer {
+            Some((tx, _)) => match tx.send(j) {
+                Ok(()) => return false,
+                Err(e) => e.0,
+            },
+            None => j,
+        };
+        let t = std::time::Instant::now();
+        free_one(&self.imp, j);
+        stat(&FREED_HERE, t);
+        true
     }
 }
 

@@ -228,6 +228,9 @@ struct Planned {
     formats: u64,
     /// The image resources depth-comparison sampling instructions use.
     compared: u64,
+    /// The instruction-side facts of the plan's plain image resources (`rdna::translate::mimg_facts`), by resource index:
+    /// the dimensions the code names and whether it samples with a filter or a comparison. Empty when the plan has none.
+    images: Vec<(usize, rdna::translate::MimgFacts)>,
 }
 
 /// Why a stage did not prepare: the draw's refusal name and the detail (the old core's text is gone: the detail names
@@ -303,6 +306,34 @@ impl StageView for NativeStage {
     }
 }
 
+/// A stage as the whole-game set's key sees it: the program and a translation (the key reads no descriptor and no data).
+#[derive(Clone)]
+pub(crate) struct KeyStage {
+    code: Arc<Code>,
+    tr: Arc<Translated>,
+}
+
+impl StageView for KeyStage {
+    fn insts(&self) -> &[rdna::Inst] {
+        &self.code.insts
+    }
+    fn code_hash(&self) -> u64 {
+        self.code.hash
+    }
+    fn spec(&self) -> &Spec {
+        &self.tr.spec
+    }
+    fn output(&self) -> &Output {
+        &self.tr.out
+    }
+    fn plan(&self) -> &Plan {
+        &self.tr.plan
+    }
+    fn translation_key(&self) -> u64 {
+        self.tr.key
+    }
+}
+
 impl NativeStage {
     pub fn io(&self) -> StageIo {
         StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone())
@@ -344,7 +375,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new() }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -566,6 +597,8 @@ pub struct NativeStages {
     decoded: HashMap<u64, Arc<Code>>,
     plans: HashMap<(u64, u16, u16), Result<Arc<Planned>, &'static str>>,
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
+    /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
+    rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
     /// Words the decode reads, in order (address, bytes): one stage's.
@@ -731,6 +764,7 @@ impl NativeStages {
             decoded: HashMap::new(),
             plans: HashMap::new(),
             translations: HashMap::new(),
+            rt_forms: HashMap::new(),
             memo: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
@@ -826,7 +860,12 @@ impl NativeStages {
         let made = if plan.errors.is_empty() {
             let formats = if plan.resources.iter().any(|r| r.kind == ResKind::Buffer) { crate::gpu::desc::format_resources(&code.insts, &plan) } else { 0 };
             let compared = compared_images(&code.insts, &plan);
-            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, compared }))
+            let images = if plan.resources.iter().any(|r| r.kind == ResKind::Image) {
+                rdna::translate::mimg_facts(&code.insts, &plan).into_iter().filter(|(i, _)| plan.resources[*i].kind == ResKind::Image).collect()
+            } else {
+                Vec::new()
+            };
+            Ok(Arc::new(Planned { plan: Arc::new(plan), formats, compared, images }))
         } else {
             Err("plan_errors")
         };
@@ -1081,10 +1120,26 @@ impl NativeStages {
         Ok(data)
     }
 
-    /// The stage with each typed buffer read at run time (`FORMAT_RT`): the stage the whole-game set holds for it. None
-    /// when the stage has no typed buffer. Err: a buffer whose format has no run-time form (`translate::rt_format_entry`
-    /// is 0) stays keyed by its own format and is refused by that name.
-    fn rt_stage(&mut self, stage: &NativeStage) -> Result<Option<NativeStage>, &'static str> {
+    /// The stage as the whole-game set holds it: each typed buffer read at run time (`FORMAT_RT`) and each unfiltered image
+    /// of the class its bound T# names (`NumClass::Any`). None when the stage is already in that form. Err: a buffer whose
+    /// format has no run-time form (`translate::rt_format_entry` is 0) stays keyed by its own format and is refused by that
+    /// name, and an image whose T# TYPE is not the dimension the code names (the MIMG DIM, `translate::dims_of_mimg`) is
+    /// `image_type_not_dim`.
+    ///
+    /// Per draw: one lookup by the stage's translation key; the form is made, translated and kept once per distinct spec.
+    fn rt_stage(&mut self, stage: &NativeStage) -> Result<Option<KeyStage>, &'static str> {
+        let made = match self.rt_forms.get(&stage.tr.key) {
+            Some(found) => found.clone(),
+            None => {
+                let made = self.rt_form(stage);
+                self.rt_forms.insert(stage.tr.key, made.clone());
+                made
+            }
+        };
+        Ok(made?.map(|tr| KeyStage { code: stage.code.clone(), tr }))
+    }
+
+    fn rt_form(&mut self, stage: &NativeStage) -> Result<Option<Arc<Translated>>, &'static str> {
         let mut spec = stage.tr.spec.clone();
         let mut changed = false;
         for r in spec.resources.iter_mut() {
@@ -1098,12 +1153,28 @@ impl NativeStages {
                 }
             }
         }
+        if spec.resources.iter().any(|r| matches!(r, ResSpec::Image { .. })) {
+            let planned = self.plan(&stage.code, spec.user_sgprs, spec.user_base).map_err(|r| r.name)?;
+            for (i, facts) in &planned.images {
+                let Some(ResSpec::Image { dim, class, .. }) = spec.resources.get_mut(*i) else { continue };
+                if facts.dims.is_empty() {
+                    continue;
+                }
+                if !facts.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
+                    return Err("image_type_not_dim");
+                }
+                if facts.class_agnostic() && *class != NumClass::Any {
+                    *class = NumClass::Any;
+                    changed = true;
+                }
+            }
+        }
         if !changed {
             return Ok(None);
         }
         let planned = self.plan(&stage.code, spec.user_sgprs, spec.user_base).map_err(|r| r.name)?;
         let tr = self.translation(&stage.code, &planned.plan, spec).map_err(|r| r.name)?;
-        Ok(Some(NativeStage { code: stage.code.clone(), tr, resources: stage.resources.clone(), reads: stage.reads.clone(), sgpr_data: stage.sgpr_data.clone() }))
+        Ok(Some(tr))
     }
 
     /// The pixel stage as the whole-game set holds it: every untyped exported colour slot (export format 1, 2, 3 or 9) in
@@ -1120,7 +1191,7 @@ impl NativeStages {
     ///
     /// Per draw: one pass over 8 slots on fields already decoded; the translation of a changed form is memoized
     /// (`translation`), at most three per stage.
-    fn uniform_class_stage(&mut self, regs: &Regs, stage: &NativeStage) -> Result<Option<NativeStage>, &'static str> {
+    fn uniform_class_stage(&mut self, regs: &Regs, stage: &KeyStage) -> Result<Option<KeyStage>, &'static str> {
         let spec = &stage.tr.spec;
         let select = targets::ColorSelect::of(regs, stage.tr.out.mrt_mask);
         let mrt = uniform_mrt(&spec.mrt, &select)?;
@@ -1131,31 +1202,22 @@ impl NativeStages {
         next.mrt = mrt;
         let planned = self.plan(&stage.code, next.user_sgprs, next.user_base).map_err(|r| r.name)?;
         let tr = self.translation(&stage.code, &planned.plan, next).map_err(|r| r.name)?;
-        Ok(Some(NativeStage { code: stage.code.clone(), tr, resources: stage.resources.clone(), reads: stage.reads.clone(), sgpr_data: stage.sgpr_data.clone() }))
+        Ok(Some(KeyStage { code: stage.code.clone(), tr }))
     }
 
-    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`)
-    /// and the pixel stage's untyped colour slots in one class (`uniform_class_stage`), the form the set holds; a stage
-    /// with neither is keyed as it is.
+    /// The whole-game set's key of the pair (`Origin::GameFile`): each typed buffer of its stages read at run time (`FORMAT_RT`),
+    /// each unfiltered image of the class its T# names (`rt_stage`) and the pixel stage's untyped colour slots in one class
+    /// (`uniform_class_stage`), the form the set holds; a stage with none of these is keyed as it is.
     #[allow(clippy::too_many_arguments)]
     fn rt_key(
         &mut self, push_fits: PushFits, regs: &Regs, vs: &NativeStage, ps: Option<&NativeStage>, vs_header: Option<(u64, u8)>,
         ps_header: Option<(u64, u8)>, slot: Option<u8>,
     ) -> Option<Result<u64, &'static str>> {
-        let vs_rt = match self.rt_stage(vs) { Ok(s) => s, Err(name) => return Some(Err(name)) };
-        let ps_rt = match ps.map(|p| self.rt_stage(p)).transpose() { Ok(s) => s.flatten(), Err(name) => return Some(Err(name)) };
-        let ps_uniform = match ps_rt.as_ref().or(ps).map(|p| self.uniform_class_stage(regs, p)).transpose() {
-            Ok(s) => s.flatten(),
-            Err(name) => return Some(Err(name)),
-        };
-        let v: &dyn StageView = vs_rt.as_ref().map_or(vs as &dyn StageView, |s| s as &dyn StageView);
-        let p: Option<&dyn StageView> = match (&ps_uniform, &ps_rt, ps) {
-            (Some(s), _, _) => Some(s as &dyn StageView),
-            (None, Some(s), _) => Some(s as &dyn StageView),
-            (None, None, Some(s)) => Some(s as &dyn StageView),
-            (None, None, None) => None,
-        };
-        Some(self.book.shared_key(push_fits, regs, v, p, vs_header, ps_header, slot, true))
+        let whole = |stage: &NativeStage| KeyStage { code: stage.code.clone(), tr: stage.tr.clone() };
+        let vs_key = match self.rt_stage(vs) { Ok(s) => s.unwrap_or_else(|| whole(vs)), Err(name) => return Some(Err(name)) };
+        let ps_key = match ps.map(|p| self.rt_stage(p).map(|s| s.unwrap_or_else(|| whole(p)))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
+        let ps_key = match ps_key.map(|p| self.uniform_class_stage(regs, &p).map(|u| u.unwrap_or(p))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
+        Some(self.book.shared_key(push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
     }
 
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking

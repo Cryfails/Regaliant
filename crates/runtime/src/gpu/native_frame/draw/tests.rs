@@ -435,6 +435,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
         unbounded_store: None,
+        class_agnostic: std::sync::Arc::from([]),
     }
 }
 
@@ -2475,4 +2476,25 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
     r.auto(&regs);
     assert_eq!((r.unrun.unknown, r.unrun.why.get("store_global_vaddr")), (1, Some(&1)));
+}
+
+#[test]
+fn a_class_agnostic_image_gets_the_class_of_its_t_sharp_in_its_info_block_and_nothing_else_does() {
+    // FORMAT (word 1, bits 28:20): 20 is 32_UINT, 21 is 32_SINT, 22 is 32_FLOAT.
+    let raw = |format: u32| [0x1000, format << 20, 0, 9 << 28, 0, 0, 0, 0];
+    let mut s = io(0xcc, vec![], vec![Resolved::Image(Tsharp::decode(&raw(20))), Resolved::Image(Tsharp::decode(&raw(21))), Resolved::Image(Tsharp::decode(&raw(22)))]);
+    s.class_agnostic = std::sync::Arc::from([0usize, 1, 2]);
+    let mut data = vec![7u32; 64];
+    for res in 0..3 {
+        put_image_class(&s, res, &s.texture(res).unwrap(), &mut data).unwrap();
+    }
+    let at = |res: usize| 32 + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
+    assert_eq!((data[at(0)], data[at(1)], data[at(2)]), (2, 1, 0));
+    // Only the class word is written: the rest of each block is as it was.
+    assert_eq!(data.iter().filter(|&&w| w != 7).count(), 3);
+    // An image the stage's code samples with a filter is not class-agnostic: nothing is written.
+    s.class_agnostic = std::sync::Arc::from([]);
+    let mut other = vec![7u32; 64];
+    put_image_class(&s, 0, &s.texture(0).unwrap(), &mut other).unwrap();
+    assert!(other.iter().all(|&w| w == 7));
 }

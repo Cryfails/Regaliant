@@ -422,6 +422,13 @@ pub(super) struct ImageUse {
     pub written: bool,
 }
 
+impl ImageUse {
+    /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
+    pub(super) fn class_agnostic(&self) -> bool {
+        !self.filtered && !self.compared
+    }
+}
+
 /// What the enumerator needs of a stage's code.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Facts {
@@ -454,21 +461,12 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
             f.images.insert(i, ImageUse { written: r.written, ..ImageUse::default() });
         }
     }
-    for inst in &insts {
-        if inst.enc == rdna::Enc::Mimg {
-            let Some(&(r, _)) = plan.inst_res.get(&inst.pc) else { continue };
-            let Some(use_) = f.images.get_mut(&r) else { continue };
-            use_.dims.insert(inst.mimg_dim() as u8);
-            let name = inst.name().unwrap_or("");
-            let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
-            if name.starts_with("image_sample") || name.starts_with("image_gather4") {
-                if compare {
-                    use_.compared = true;
-                } else if name.starts_with("image_sample") && name != "image_get_lod" {
-                    use_.filtered = true;
-                }
-            }
+    for (i, m) in rdna::translate::mimg_facts(&insts, &plan) {
+        if let Some(use_) = f.images.get_mut(&i) {
+            (use_.dims, use_.filtered, use_.compared) = (m.dims, m.filtered, m.compared);
         }
+    }
+    for inst in &insts {
         // The export target field of EXP (RDNA 2 ISA, section 13.8 "Export"): 0 to 7 are the colour targets.
         if inst.enc == rdna::Enc::Exp {
             let target = inst.exp_target();
@@ -506,26 +504,19 @@ pub(super) fn image_classes(u: &ImageUse) -> &'static [NumClass] {
 /// bits [3:1] of the resource type field"); a cube descriptor with more than 6 faces is a cube array
 /// (`ImageDim::from_type`), which the same CUBE dimension reads.
 pub(super) fn image_dims(u: &ImageUse) -> Vec<ImageDim> {
-    let mut out = Vec::new();
-    for &d in &u.dims {
-        match d {
-            0 => out.push(ImageDim::D1),
-            1 => out.push(ImageDim::D2),
-            2 => out.push(ImageDim::D3),
-            3 => { out.push(ImageDim::Cube); out.push(ImageDim::CubeArray); }
-            4 => out.push(ImageDim::D1Array),
-            5 => out.push(ImageDim::D2Array),
-            6 => out.push(ImageDim::D2Msaa),
-            _ => out.push(ImageDim::D2MsaaArray),
-        }
-    }
-    out
+    u.dims.iter().flat_map(|&d| rdna::translate::dims_of_mimg(d)).collect()
 }
 
 /// The `ResSpec` choices of one image resource, in a fixed order.
 pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
     let mut out = Vec::new();
     for dim in image_dims(u) {
+        // A plain image is one class-agnostic form (`NumClass::Any`): the number class is the bound T#'s and the shader
+        // picks its variable of that class at run time. A table keeps its three classes (it is the resource tables' part).
+        if !table && u.class_agnostic() {
+            out.push(ResSpec::Image { dim, class: NumClass::Any, depth: false });
+            continue;
+        }
         for &class in image_classes(u) {
             // `depth` is true only for a compared image (stagedecode::depth_views): a view of a depth surface.
             out.push(ResSpec::Image { dim, class, depth: false });
@@ -833,6 +824,20 @@ mod tests {
         let cube = ImageUse { dims: [3u8].into(), filtered: true, ..ImageUse::default() };
         assert_eq!(image_dims(&cube), vec![ImageDim::Cube, ImageDim::CubeArray]);
         assert_eq!(image_dims(&ImageUse { dims: [2u8].into(), ..ImageUse::default() }), vec![ImageDim::D3]);
+    }
+
+    #[test]
+    fn a_plain_image_is_one_class_agnostic_form_per_dimension_and_a_table_keeps_its_classes() {
+        // A load names no number type: one form whatever the T#'s format, and a cube is the two dimension forms.
+        let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
+        assert_eq!(image_choices(&load, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
+        let cube_store = ImageUse { dims: [3u8].into(), written: true, ..ImageUse::default() };
+        assert_eq!(image_choices(&cube_store, false).len(), 2);
+        assert!(image_choices(&cube_store, false).iter().all(|c| matches!(c, ResSpec::Image { class: NumClass::Any, .. })));
+        // A filtered or compared image stays float; a table of plain images keeps three classes.
+        let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
+        assert_eq!(image_choices(&filtered, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
+        assert_eq!(image_choices(&load, true).len(), 3);
     }
 
     #[test]

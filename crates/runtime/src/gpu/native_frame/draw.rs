@@ -247,6 +247,10 @@ pub struct StageIo {
     pub image_uses: Vec<ImageUses>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
+    /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
+    /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
+    /// image, whatever form the program is in (a form with a concrete class never reads it).
+    pub class_agnostic: std::sync::Arc<[usize]>,
 }
 
 impl StageIo {
@@ -286,6 +290,7 @@ impl StageIo {
             },
             image_uses: super::images::image_uses(insts, &tr.plan),
             unbounded_store: rdna::analysis::unbounded_store(insts),
+            class_agnostic: tr.class_agnostic(insts),
         }
     }
 }
@@ -2055,6 +2060,7 @@ impl DrawLane {
                     }
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
+                        put_image_class(io, res, &t, &mut data)?;
                         let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
                         // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
@@ -2068,6 +2074,7 @@ impl DrawLane {
                     }
                     Item::StorageImage { binding, res } => {
                         let t = io.storage_texture(res)?;
+                        put_image_class(io, res, &t, &mut data)?;
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
                         stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                     }
@@ -2396,6 +2403,16 @@ impl DrawLane {
         self.group = Some(g);
         Ok(())
     }
+}
+
+/// The class of a bound T# for a class-agnostic image: its format's number class (`compute::num_class`), as the info block
+/// word the shader's switch reads (0 float, 1 sint, 2 uint). Per draw: one dword written per class-agnostic image.
+fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -> Result<(), &'static str> {
+    if io.class_agnostic.binary_search(&res).is_ok() {
+        let at = io.res_info + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
+        *data.get_mut(at).ok_or(refusal::BINDING_MISMATCH)? = super::compute::num_class(Tsharp::decode(raw).format).code();
+    }
+    Ok(())
 }
 
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,

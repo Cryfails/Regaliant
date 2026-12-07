@@ -54,11 +54,13 @@ impl PairPlan<'_> {
     }
 }
 
-/// The records one pair may make in a build (the owner's decision of 12-06: build the 11,046 pairs of 16 records or fewer,
-/// 17.6 GB; the pairs over it stay a named refusal until the image lane cuts their mixes by rule). A pair over it whose largest
-/// factor is the pixel stage's image-class and dimension product is `image_product_unbuilt`, any other is
-/// `variant_product_over_cap`; each is listed with its product. `DS_WHOLE_PAIR_CAP` can set another; the set id holds it.
-pub(super) const PAIR_CAP: u64 = 16;
+/// The records one pair may make in a build. The earlier cap of 16 (the owner's decision of 12-06: build the 11,046 pairs of
+/// 16 records or fewer, 17.6 GB) left 101 pairs out because their unfiltered images each took three classes. Those images are
+/// one class-agnostic form now (`wholeset::image_choices`, `NumClass::Any`), and the largest pair of the game's files is 64
+/// records, so this cap lists every pair; it stays as the stop for a set of files that has a larger one. A pair over it whose
+/// largest factor is the pixel stage's image product is `image_product_unbuilt`, any other is `variant_product_over_cap`; each
+/// is listed with its product. `DS_WHOLE_PAIR_CAP` can set another; the set id holds it.
+pub(super) const PAIR_CAP: u64 = 64;
 
 /// What a record took in the earlier whole-game build (190 GB over 603,617 records), and the size past which a build is not
 /// started (the owner's limit for the store).
@@ -66,7 +68,7 @@ const BYTES_PER_RECORD: u64 = 315_000;
 const STOP_BYTES: u64 = 60_000_000_000;
 
 /// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
-const ENUMERATOR_VERSION: u32 = 3;
+const ENUMERATOR_VERSION: u32 = 4;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
 fn pair_cap() -> u64 {

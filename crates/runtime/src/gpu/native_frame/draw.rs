@@ -47,6 +47,7 @@
 use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
 #[cfg(feature = "loop-watchdog")]
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
+use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
@@ -54,6 +55,7 @@ use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
 use super::targets::{self, ColorSelect, PassViews, Targets};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
     DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of,
@@ -312,6 +314,8 @@ pub struct StageIo {
     pub mrt_classes: [u8; 8],
     pub mrt_at: [u32; 8],
     pub mrt_count: u32,
+    /// A pixel stage: what a second form of it is made from (`forms`).
+    pub form: Option<super::forms::FormSource>,
     /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
     /// and texel buffer accesses.
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
@@ -366,6 +370,7 @@ impl StageIo {
             mrt_classes: [0; 8],
             mrt_at: [0; 8],
             mrt_count: 0,
+            form: None,
             fmt: Default::default(),
         }
     }
@@ -426,6 +431,7 @@ impl StageIo {
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
             mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
             mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
+            form: None,
             fmt: tr.format_plan(insts),
         }
     }
@@ -557,23 +563,79 @@ fn first_instance_of(issue: &Issue, pair: &StagePair) -> u32 {
 /// whose type does not match its attachment's format poison, so it is never drawn. A fragment output Location with no attachment
 /// mapped to it is discarded. Per draw (when the stage or the targets change): one pass over at most 8 slots.
 fn attachment_locations(p: &StageIo, tgt: &Targets) -> Result<Vec<u32>, &'static str> {
+    attachment_locations_of(p.mrt_mask, p.mrt_split, &p.mrt_classes, &p.mrt_at, false, tgt)
+}
+
+/// `attachment_locations` for any map of colour outputs: a stage's (`StageIo::mrt_*`) or a second form's (`forms::MrtMap`). In the
+/// dual-source form (`dual`) only attachment 0 is read, at Location 0 (Index 0, and its second source is the Index 1 output); every
+/// other attachment is unwritten (`u32::MAX`), as the console's blender leaves the target of the second source alone.
+fn attachment_locations_of(mask: u32, split: u8, classes: &[u8; 8], at: &[u32; 8], dual: bool, tgt: &Targets) -> Result<Vec<u32>, &'static str> {
     (0..tgt.color_count())
         .map(|slot| {
             let Some(target) = tgt.colors[slot] else { return Ok(u32::MAX) };
-            if p.mrt_mask >> slot & 1 == 0 {
+            if mask >> slot & 1 == 0 || (dual && slot != 0) {
                 return Ok(u32::MAX);
             }
-            if p.mrt_split >> slot & 1 == 0 {
-                return Ok(p.mrt_at[slot]);
+            if split >> slot & 1 == 0 {
+                return Ok(at[slot]);
             }
             let class = crate::gpu::native_pass::direct::store_client::split_class(target.format).map_err(|r| r.name())?;
-            let classes = u32::from(p.mrt_classes[slot]);
+            let classes = u32::from(classes[slot]);
             if classes >> class & 1 == 0 {
                 return Err(refusal::MRT_CLASS_MISMATCH);
             }
-            Ok(p.mrt_at[slot] + (classes & ((1 << class) - 1)).count_ones())
+            Ok(at[slot] + (classes & ((1 << class) - 1)).count_ones())
         })
         .collect()
+}
+
+/// Whether a draw needs a second form of its pixel program (`forms`), and which: the classes the draw's targets give the slots whose
+/// stored class set lacks them (`FormKey::classes`), and whether the blend of attachment 0 reads the second source (`SRC1_*`).
+/// None: the stored form serves the draw. Refusals: the second source on an attachment after the first
+/// (`blend_dual_source_not_target0`), a program that exports no slot 1 (`blend_dual_source_no_second_export`), a later target the draw
+/// writes (`blend_dual_source_other_target_written`). Per draw: one pass over at most 8 slots, no allocation.
+fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<(u16, bool)>, &'static str> {
+    let reads_second = |i: usize| {
+        let b = &state.colors[i];
+        tgt.colors[i].is_some() && b.enable && [b.color.0, b.color.1, b.alpha.0, b.alpha.1].into_iter().any(super::drawstate::dual_source)
+    };
+    let class_of = |slot: usize| -> Result<u32, &'static str> {
+        let target = tgt.colors[slot].ok_or(refusal::MRT_CLASS_MISMATCH)?;
+        crate::gpu::native_pass::direct::store_client::split_class(target.format).map_err(|r| r.name())
+    };
+    let count = tgt.color_count();
+    let mut dual = false;
+    for i in 0..count {
+        if reads_second(i) {
+            if i != 0 {
+                return Err(super::drawstate::refusal::BLEND_DUAL_NOT_TARGET0);
+            }
+            dual = true;
+        }
+    }
+    if dual {
+        if p.mrt_mask & 3 != 3 {
+            return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+        }
+        for slot in 2..count {
+            if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
+                return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
+            }
+        }
+        let typed = if p.mrt_split & 1 != 0 { FormKey::pack([(0, class_of(0)? as u8)]) } else { 0 };
+        return Ok(Some((typed, true)));
+    }
+    let mut classes = 0u16;
+    for slot in 0..count {
+        if tgt.colors[slot].is_none() || p.mrt_mask >> slot & 1 == 0 || p.mrt_split >> slot & 1 == 0 {
+            continue;
+        }
+        let class = class_of(slot)?;
+        if u32::from(p.mrt_classes[slot]) >> class & 1 == 0 {
+            classes |= FormKey::pack([(slot, class as u8)]);
+        }
+    }
+    Ok((classes != 0).then_some((classes, false)))
 }
 
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
@@ -762,6 +824,11 @@ pub trait DrawDevice {
     /// Whether the device can map `count` Locations (`mrt_untyped_over_locations` when its fragment outputs are fewer,
     /// `attachment_locations_unavailable` without the extension).
     fn locations_ok(&self, _count: u32) -> Result<(), &'static str> {
+        Ok(())
+    }
+    /// Whether the device can take a dual-source blend: `maxFragmentDualSrcAttachments` of at least 1 (`dualSrcBlend` is a required
+    /// device feature, `vk/mod.rs`).
+    fn dual_source_ok(&self) -> Result<(), &'static str> {
         Ok(())
     }
     /// `count` records of 20 bytes `stride` apart from `buffer` at `offset`.
@@ -1140,6 +1207,13 @@ impl DrawDevice for VkDraw {
         }
     }
 
+    fn dual_source_ok(&self) -> Result<(), &'static str> {
+        if crate::gpu::vk::ctx().limits.max_fragment_dual_src_attachments < 1 {
+            return Err(super::drawstate::refusal::BLEND_DUAL_SOURCE);
+        }
+        Ok(())
+    }
+
     fn locations_ok(&self, count: u32) -> Result<(), &'static str> {
         if crate::gpu::vk::local_read().is_none() {
             return Err(refusal::ATTACHMENT_LOCATIONS_UNAVAILABLE);
@@ -1320,9 +1394,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
             if ds::is_integer(slot.format) {
                 return Err(ds::refusal::BLEND_INTEGER);
             }
-            if [e.src_color, e.dst_color, e.src_alpha, e.dst_alpha].into_iter().any(ds::dual_source) {
-                return Err(ds::refusal::BLEND_DUAL_SOURCE);
-            }
+            // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
             blend.enable = true;
             blend.color = (e.src_color, e.dst_color, e.color_op);
             blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
@@ -2810,7 +2882,7 @@ impl DrawLane {
         let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
-        match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {
+        match self.draw_checked(at, c, cx, pair, &program, &key, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -2836,11 +2908,32 @@ impl DrawLane {
         }
     }
 
+    /// The second form of the program a draw needs, if it needs one (`form_need`): ready (a replay waits for it), refused by name, or
+    /// still being built (live play: `form_pending`, the draw is held back). A store with no forms refuses it by the name the draw had
+    /// before forms existed.
+    #[allow(clippy::too_many_arguments)]
+    fn second_form(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
+        let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
+        let Some((classes, dual)) = form_need(p, tgt, state, sel)? else { return Ok(None) };
+        if dual {
+            self.dev.dual_source_ok()?;
+        }
+        let Some(src) = p.form.as_ref() else {
+            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
+        };
+        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
+        match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
+            forms::Form::Ready(f) => Ok(Some(f)),
+            forms::Form::Pending => Err(forms::refusal::PENDING),
+            forms::Form::Refused(name) => Err(name),
+        }
+    }
+
     /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
-        &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
+        &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
@@ -2868,12 +2961,27 @@ impl DrawLane {
             // Nothing of the draw is inside the scissor: it draws no pixel.
             return Ok(Recorded::Nothing);
         }
+        // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
+        // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
+        let formed: Arc<GraphicsProgram>;
+        let program: &GraphicsProgram = match self.second_form(cx, pair, program, key, tgt, &state, sel)? {
+            Some(f) => {
+                formed = f;
+                &formed
+            }
+            None => program,
+        };
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
         // Untyped colour outputs (`MRT_SPLIT`): the attachment of each is mapped to the Location of its target's class.
-        let locations = match pair.pixel.as_ref() {
-            Some(p) if p.mrt_split != 0 => {
+        let locations = match (pair.pixel.as_ref(), program.form.as_ref()) {
+            // A second form maps the attachments by its own outputs.
+            (Some(p), Some(m)) => {
+                self.dev.locations_ok(m.count)?;
+                Some(attachment_locations_of(p.mrt_mask, m.split, &m.classes, &m.at, m.dual, tgt)?)
+            }
+            (Some(p), None) if p.mrt_split != 0 => {
                 self.dev.locations_ok(p.mrt_count)?;
                 Some(attachment_locations(p, tgt)?)
             }

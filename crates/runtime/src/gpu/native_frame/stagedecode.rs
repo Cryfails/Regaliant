@@ -416,6 +416,9 @@ impl NativeStage {
         let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
+        if self.tr.spec.stage == StageKind::Fragment {
+            io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
+        }
         io
     }
 }
@@ -447,7 +450,7 @@ pub(crate) fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 }
 
 /// The translation's record (output, plan, key, the resources its atomics use, the spec it was made for).
-fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: Spec) -> Translated {
+pub(super) fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: Spec) -> Translated {
     let mut atomic_res: Vec<usize> = insts
         .iter()
         .filter(|i| i.name().is_some_and(|n| n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")))
@@ -877,6 +880,39 @@ pub(crate) fn output_location_limit() -> u32 {
 pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
     one_form_mrt_unfit(mrt, code);
     translate::mrt_fit(mrt, translate::mrt_exports(code), output_location_limit());
+}
+
+/// The spec of a second form of a pixel stage (`forms`): the stored translation's spec with the colour slots the key names. Each
+/// slot the key types (an untyped export format, exported, whose own code allows the class: `mrt_slot_classes` of the unfitted form)
+/// is written as that one class and takes one Location, so a form never needs more Locations than the stored one; a class the code
+/// rules out is `mrt_class_mismatch`, as it is for the stored form. The dual-source form (`key.dual`) writes slot 0 as the key's class and
+/// slot 1 as the second blend source (`translate::MRT_SRC1`) and no other slot; it needs both slots exported and slot 1 able to be a
+/// float (the second source of a blend is never an integer). Translation time only; nothing per draw.
+pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::forms::FormKey) -> Result<Spec, &'static str> {
+    let exported = translate::mrt_exports(code);
+    let mut unfit = stored.mrt;
+    one_form_mrt_unfit(&mut unfit, code);
+    let mut spec = stored.clone();
+    for n in 0..8 {
+        let Some(class) = key.class_of(n) else { continue };
+        if exported >> n & 1 == 0 || !translate::mrt_untyped(unfit[n].export_format) || !translate::mrt_slot_classes(&unfit[n]).contains(&class) {
+            return Err(refusal::MRT_CLASS_MISMATCH);
+        }
+        spec.mrt[n].class = class;
+    }
+    if key.dual {
+        if exported & 3 != 3 || !translate::mrt_slot_classes(&unfit[1]).contains(&0) {
+            return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+        }
+        if translate::mrt_untyped(unfit[0].export_format) && key.class_of(0).is_none() {
+            return Err(refusal::MRT_CLASS_MISMATCH);
+        }
+        spec.mrt[1].class = translate::MRT_SRC1;
+    }
+    if translate::mrt_location_count(&spec.mrt, exported) > output_location_limit() {
+        return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);
+    }
+    Ok(spec)
 }
 
 /// `one_form_mrt` before the fit to the device's Locations: the classes the program's code gives (the dry run's "after typing").

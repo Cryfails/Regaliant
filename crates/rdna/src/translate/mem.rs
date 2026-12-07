@@ -4256,9 +4256,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             // colour once per output class it may be bound to (`mrt_slot_classes`: float, sint, uint) at consecutive Locations; the
             // draw's attachment-location remap picks the one of the bound target's class and the writes to the others are
             // discarded (Vulkan, interfaces.adoc, Fragment Output Interface: "must be discarded").
-            let classes: &[u8] = super::mrt_slot_classes(&mrt);
+            // The dual-source form (`mrt_dual`) declares outputs for slots 0 and 1 only: a later slot's export has no output (the draw
+            // names a bound, written target of one as a refusal before it asks for the form).
+            let dual = super::mrt_dual(&tr.spec.mrt);
+            let classes: &[u8] = if dual && tgt >= 2 { &[] } else { super::mrt_slot_classes(&mrt) };
             let multi = super::mrt_multi(&mrt);
-            let base = tr.mrt_at[tgt as usize];
+            let base = if classes.is_empty() { 0 } else { tr.mrt_at[tgt as usize] };
             tr.mrt_mask |= 1 << tgt;
             for (k, &class) in classes.iter().enumerate() {
                 let found = if multi { tr.out_mrt_split.get(&tgt).map(|a| a[class as usize]) } else { tr.out_mrt.get(&tgt).copied() };
@@ -4272,6 +4275,9 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                             _ => tr.t.v4f,
                         };
                         let v = tr.output(ty, None, Some(base + k as u32));
+                        if dual && tgt == 1 {
+                            tr.b.decorate(v, spirv::Decoration::Index, [Operand::LiteralBit32(1)]);
+                        }
                         if multi {
                             let mut three = tr.out_mrt_split.get(&tgt).copied().unwrap_or([(ty, 0); 3]);
                             three[class as usize] = (ty, v);

@@ -47,6 +47,7 @@ pub(crate) mod saved_mem;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
+pub mod forms;
 pub mod stagedecode;
 pub mod savedstore;
 pub mod setpool;

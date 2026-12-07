@@ -261,6 +261,10 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             println!("A7 OUTPUT_LIMITS maxColorAttachments={} maxFragmentOutputAttachments={} maxFragmentDualSrcAttachments={} dualSrcBlend_supported_and_enabled={dual}",
                 l.max_color_attachments, l.max_fragment_output_attachments, l.max_fragment_dual_src_attachments);
         }
+        // The second forms a session can need at most (`native_frame::forms`): per stage, the keys that type the slots the fit dropped a
+        // class from (each such slot: none, or one of the dropped classes; the all-none key is the stored form), and the dual-source
+        // form (a program that exports slots 0 and 1 with slot 1 able to be a float: one per class slot 0 can be typed as).
+        let (mut class_forms, mut class_stages, mut dual_candidates, mut dual_forms) = (0u64, 0u32, 0u32, 0u64);
         let mut slots = [0u32; 6];
         let mut dumped = 0u32;
         let mut causes: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -275,6 +279,19 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             let untyped_all: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: rdna::translate::MRT_SPLIT });
             let (before, after) = (rdna::translate::mrt_location_count(&untyped_all, u32::from(e.facts.exports)), rdna::translate::mrt_location_count(&typed, u32::from(e.facts.exports)));
             let fit = rdna::translate::mrt_location_count(&fitted, u32::from(e.facts.exports));
+            {
+                let keys: u64 = (0..8)
+                    .filter(|&n| e.facts.exports >> n & 1 != 0)
+                    .map(|n| 1 + rdna::translate::mrt_slot_classes(&typed[n]).iter().filter(|c| !rdna::translate::mrt_slot_classes(&fitted[n]).contains(c)).count() as u64)
+                    .product::<u64>()
+                    - 1;
+                class_forms += keys;
+                class_stages += u32::from(keys > 0);
+                if e.facts.exports & 3 == 3 && rdna::translate::mrt_slot_classes(&typed[1]).contains(&0) {
+                    dual_candidates += 1;
+                    dual_forms += if rdna::translate::mrt_untyped(fmt(0)) { rdna::translate::mrt_slot_classes(&typed[0]).len() as u64 } else { 1 };
+                }
+            }
             before_over += u32::from(before > lim);
             after_over += u32::from(after > lim);
             fit_over += u32::from(fit > lim);
@@ -351,6 +368,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         println!("A7 WHOLE_AXIS mrt_unknown_causes (the opcode behind the first component of an untyped exported slot that says nothing): {}",
             by.iter().take(40).map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
         println!("A7 WHOLE_AXIS mrt_fit: stages_cut={cut_stages} classes_dropped float={} sint={} uint={} locations_after_fit: max={max_fit} over_device_limit({lim})={fit_over}", cut_slots[0], cut_slots[1], cut_slots[2]);
+        println!("A7 WHOLE_AXIS second_forms: class_forms_ceiling={class_forms} (stages={class_stages}) pixel_dual_source_candidates={dual_candidates} dual_forms_ceiling={dual_forms} total_ceiling={} budget={} (a ceiling: a form exists only for a (program, key) a draw uses; no census frame blends with a second source)", class_forms + dual_forms, crate::gpu::native_frame::forms::BUDGET);
         println!("A7 WHOLE_AXIS mrt_untyped_over_locations: pixel_stages_over_the_device_limit_after_typing={after_over} after_fit={fit_over} (named hole where it stays: the pair is not built and the draw names the same)");
         let (mut cube, mut compared, mut agnostic, mut tables, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32);
         for e in vs.iter().chain(ps.iter()) {

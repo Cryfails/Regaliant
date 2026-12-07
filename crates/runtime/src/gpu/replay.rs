@@ -167,6 +167,10 @@ const CPU_RUN_PAGES: usize = 1024;
 /// The most raw bytes of candidate blocks copied at a hold (blocks past it are named `block_not_snapshotted`).
 const SNAPSHOT_MAX_BYTES: u64 = 4 << 30;
 
+/// The most raw bytes of the hold's copy in all, the earlier frames' blocks and the rest of the watched memory
+/// (`save::fill_blocks`): the guest has 12.8 GiB of direct memory, so the whole of it fits.
+const SNAPSHOT_FILL_MAX_BYTES: u64 = 20 << 30;
+
 /// A queue's register state, reported when it reaches a `Ctl::Seed` entry (one flag test when no save asks).
 pub fn note_seed(queue: u32, state: super::native_frame::savefmt::RegSeed) {
     if !SEEDING.load(Ordering::Relaxed) {
@@ -291,16 +295,104 @@ pub fn note_gpu_before(a: u64, n: u64, how: Before) {
                     let len = e - s;
                     // (Results of earlier GPU work a home holds and guest memory does not: guest memory is not the frame's
                     // start there.)
-                    if g.bytes + len > GPU_BEFORE_MAX_BYTES || !super::cp::guest_readable(s, len) || !super::homes::stale_parts(s, len, false).is_empty() {
+                    if g.bytes + len > GPU_BEFORE_MAX_BYTES || !super::cp::valid(s, len) || !super::homes::stale_parts(s, len, false).is_empty() {
                         continue;
                     }
-                    let bytes = read(s, len as usize);
-                    g.bytes += len;
-                    g.kept.push((s, bytes));
+                    // (Never a plain read: a held page is no-access, and the host suspends a reader of it until front end 4's
+                    // release thread serves it, which waits for this lock to note the pages it released. `read_unheld`.)
+                    let mut runs = Vec::new();
+                    g.bytes += read_unheld(s, len, &mut runs);
+                    g.kept.extend(runs);
                 }
             }
         }
     }
+}
+
+/// Whether the host holds guest page `page` now: no-access while the GPU's newer words are elsewhere, so its guest bytes
+/// are not the frame's start and a thread that reads it is suspended until front end 4's release thread serves it
+/// (`hosted::page_held`, one lock-free bit test).
+fn page_held_now(page: u64) -> bool {
+    #[cfg(test)]
+    if HELD_FOR_TEST.lock().contains(&page) {
+        return true;
+    }
+    crate::hosted::page_held(page)
+}
+
+/// Copies the guest bytes of [a, a + len) the save may keep, as runs appended to `out`, and returns how many: the bytes of
+/// every page the host does not hold, read so that the thread can never fault. A held page is passed over (its guest
+/// bytes are not the frame's start: the block stays named), and a page that is not readable (a hold that began since
+/// the check, a decommit) keeps nothing, the pages around it are kept. `ReadProcessMemory` on the process itself copies in
+/// the kernel and answers a no-access page with a failure where a plain read would stop the thread (the read
+/// `engine::read_tex_chunk_field` makes); nothing here waits for another thread or takes a lock of the mapping table, so
+/// the capture lock is never held across a wait.
+fn read_unheld(a: u64, len: u64, out: &mut Vec<(u64, Vec<u8>)>) -> u64 {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    const PAGE: u64 = 4096;
+    let end = a.saturating_add(len);
+    let (mut at, mut kept) = (a, 0u64);
+    while at < end {
+        let page = at & !(PAGE - 1);
+        if page_held_now(page) {
+            at = (page + PAGE).min(end);
+            continue;
+        }
+        // The run of pages from here that are not held.
+        let mut stop = (page + PAGE).min(end);
+        while stop < end && !page_held_now(stop) {
+            stop = (stop + PAGE).min(end);
+        }
+        // (The whole run first; a page of it that cannot be read fails the copy as a whole, so then page by page.)
+        let mut piece = |from: u64, to: u64, out: &mut Vec<(u64, Vec<u8>)>| -> bool {
+            let n = (to - from) as usize;
+            let mut bytes = vec![0u8; n];
+            let mut got = 0usize;
+            let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), from as _, bytes.as_mut_ptr().cast(), n, &mut got) } != 0 && got == n;
+            if ok {
+                kept += n as u64;
+                out.push((from, bytes));
+            }
+            ok
+        };
+        if !piece(at, stop, out) {
+            let mut x = at;
+            while x < stop {
+                let next = ((x & !(PAGE - 1)) + PAGE).min(stop);
+                piece(x, next, out);
+                x = next;
+            }
+        }
+        at = stop;
+    }
+    kept
+}
+
+/// Reads all of `out.len()` bytes of guest memory at `a`, or none: false when a page of the range is held by the host or
+/// cannot be read, so the thread never faults or waits on the release thread (see `read_unheld`: one `ReadProcessMemory` of
+/// the whole range, which a no-access page fails). One bit test per page, one kernel copy.
+pub(crate) fn read_whole_unheld(a: u64, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    const PAGE: u64 = 4096;
+    let end = a.saturating_add(out.len() as u64);
+    let mut page = a & !(PAGE - 1);
+    while page < end {
+        if page_held_now(page) {
+            return false;
+        }
+        page += PAGE;
+    }
+    let mut got = 0usize;
+    let n = out.len();
+    unsafe { ReadProcessMemory(GetCurrentProcess(), a as _, out.as_mut_ptr().cast(), n, &mut got) != 0 && got == n }
+}
+
+/// (Tests.) What `read_unheld` keeps of guest [a, a + len): runs of (address, bytes).
+#[cfg(test)]
+pub(super) fn read_unheld_for_test(a: u64, len: u64) -> Vec<(u64, Vec<u8>)> {
+    let mut v = Vec::new();
+    read_unheld(a, len, &mut v);
+    v
 }
 
 /// The parts of [lo, hi) outside the hold's copy, as merged ranges: a block the copy holds covers [block, block + its length).
@@ -322,6 +414,16 @@ fn outside_copy(copy: Option<&super::native_frame::save::StartCopy>, lo: u64, hi
         x = next;
     }
     outside
+}
+
+/// (Tests.) Guest pages the test says are held (`page_held_now`).
+#[cfg(test)]
+static HELD_FOR_TEST: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// (Tests.) The pages `page_held_now` answers true for, besides the host's.
+#[cfg(test)]
+pub(super) fn set_held_for_test(pages: &[u64]) {
+    *HELD_FOR_TEST.lock() = pages.to_vec();
 }
 
 /// (Tests.) Whether the frame's GPU writes are noted; turning it off drops the writes noted.
@@ -520,6 +622,12 @@ pub fn note_cp_write(a: u64, len: u64) {
             BIG_WRITES.lock().push((a, len));
         }
         return;
+    }
+    if saving {
+        // (The save notes this write before the exec records it, which comes before the release of held pages `gpu_cp_write`
+        // makes for its target: a CP target is never held and released first when it is, as that call does next. The
+        // read below is then made on pages the host does not hold, as it was when the note came after the exec's.)
+        super::fe2::c4_cp_target(a, len);
     }
     let mut g = BEFORE.lock();
     let (list, seen) = &mut *g;
@@ -1177,7 +1285,26 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         // The frame's start, exact here: the queues are idle and the title is held.
         let start = take_seed().map(|regs| {
             let live = save::LiveMem;
-            let copy = Arc::new(save::copy_blocks(cand, &live, SNAPSHOT_MAX_BYTES, &|a, n| !super::homes::stale_parts(a, n, false).is_empty()));
+            let stale = |a: u64, n: u64| !super::homes::stale_parts(a, n, false).is_empty();
+            let t_copy = Instant::now();
+            let mut copy = save::copy_blocks(cand, &live, SNAPSHOT_MAX_BYTES, &stale);
+            let earlier = copy.blocks.len();
+            // A saved frame reads blocks no earlier frame touched, and the CPU may write one of their pages after the read: the
+            // hold's bytes are then the only source of what the read saw (`cpu_start_not_saved`). So every block of the memory
+            // the CPU's writes are watched in is copied (the lead frame's analysis is not written: it needs no more).
+            if !first {
+                let fill = save::fill_blocks(&mut copy, &crate::mem::save_copy_runs(), &live, SNAPSHOT_FILL_MAX_BYTES, &stale);
+                crate::info!(
+                    "save: hold copy: {} blocks of earlier frames, {} more ({:.1} MiB) of the watched memory, {} left out (held or unreadable){}; {:.1} s",
+                    earlier,
+                    fill.added,
+                    fill.bytes as f64 / (1 << 20) as f64,
+                    fill.skipped,
+                    if fill.capped { ", CAP REACHED: the blocks after it are not copied" } else { "" },
+                    t_copy.elapsed().as_secs_f64()
+                );
+            }
+            let copy = Arc::new(copy);
             // (Beside the blocks: the queues are idle and the title is held, so the images hold the frame's start.)
             let gimg = gpu_tex.map(read_gpu_images).unwrap_or_default();
             let resources = if gpu_tex.is_some() { crate::hle::libs::agcdriver::resources_snapshot() } else { Vec::new() };

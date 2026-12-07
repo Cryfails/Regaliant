@@ -22,6 +22,9 @@ pub mod refusal {
     /// A face whose test reference and replace reference (DB_STENCILREFMASK TESTVAL and OPVAL) both matter and differ:
     /// Vulkan has one reference per face.
     pub const STENCIL_REFERENCE_DIFFERS: &str = "stencil_reference_differs";
+    /// A face whose stencil operations that change the buffer need different write masks (a logic operation changes only the
+    /// bits its operand selects, `logic_stencil_op`): Vulkan has one write mask per face.
+    pub const STENCIL_LOGIC_MASKS: &str = "stencil_op_write_masks_differ";
     /// Depth bias on one rasterized face and not the other, or with other scale and offset words, in a draw whose result
     /// does depend on the order its two faces' fragments arrive in (`faces_commute` does not hold): Vulkan has one depth bias
     /// state for both faces, and the one-draw-for-each-face form (`faces_differ`) is exact only when the order cannot matter
@@ -147,6 +150,41 @@ fn stencil_op_name(sel: u32) -> &'static str {
     }
 }
 
+/// A bitwise logic stencil operation (`StencilOp` selectors 10..15: AND, OR, XOR, NAND, NOR, XNOR) as the Vulkan operation and
+/// write mask that leave the same buffer: `(operation, the write mask it needs, whether it writes the reference 0xFF)`, or `None`
+/// for a NAND or NOR whose operand has some bits of the write mask set and some clear (the bits then need two different
+/// operations).
+///
+/// Meaning (AMD's `AMD_stencil_operation_extended` OpenGL extension, which exposes these operations of the hardware: each takes
+/// the operation source value, the register's STENCILOPVAL, whose initial value 1 is what `radeonsi` writes, `si_state.c`; not
+/// the test reference, and the write mask applies to the result): the new stencil value is `old OP v`. Under the write mask `w`,
+/// a bit changes only when `w` has it, so for the bits of `w`:
+/// * AND: a bit changes (to 0) where `v` is 0, the rest keep: ZERO with the write mask `w & !v`;
+/// * OR: a bit changes (to 1) where `v` is 1: REPLACE of 0xFF with `w & v`;
+/// * XOR: a bit flips where `v` is 1: INVERT with `w & v`; XNOR flips where `v` is 0: INVERT with `w & !v`;
+/// * NAND (`!(old & v)`): where `v` is 1 the bit flips, where `v` is 0 it becomes 1; one operation when `v` is all set or all
+///   clear on the write mask: INVERT with `w`, or REPLACE of 0xFF with `w`;
+/// * NOR (`!(old | v)`): where `v` is 1 the bit becomes 0, where `v` is 0 it flips: ZERO with `w` or INVERT with `w`.
+/// Vulkan's write mask (fragops, Stencil Test) restricts which bits of the stored value change; INVERT, ZERO and REPLACE are
+/// bitwise. Pure: a few bit operations.
+fn logic_stencil_op(sel: u32, w: u32, v: u32) -> Option<(vk::StencilOp, u32, bool)> {
+    use vk::StencilOp as S;
+    let v = v & 0xFF;
+    let w = w & 0xFF;
+    let vw = v & w;
+    Some(match sel {
+        10 => (S::ZERO, w & !v & 0xFF, false),
+        11 => (S::REPLACE, vw, true),
+        12 => (S::INVERT, vw, false),
+        13 if vw == w => (S::INVERT, w, false),
+        13 if vw == 0 => (S::REPLACE, w, true),
+        14 if vw == w => (S::ZERO, w, false),
+        14 if vw == 0 => (S::INVERT, w, false),
+        15 => (S::INVERT, w & !v & 0xFF, false),
+        _ => return None,
+    })
+}
+
 /// One face of the stencil state from DB_STENCIL_CONTROL's operation nibbles (`ops`: STENCILFAIL, STENCILZPASS,
 /// STENCILZFAIL), the face's compare function (DB_DEPTH_CONTROL STENCILFUNC, enum `CompareFrag`) and DB_STENCILREFMASK
 /// (TESTVAL 0..7, MASK 8..15, WRITEMASK 16..23, OPVAL 24..31).
@@ -165,6 +203,10 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
     let mut mapped = [vk::StencilOp::KEEP; 3];
     let mut uses: [ReplaceRef; 4] = [ReplaceRef::None; 4];
     let mut ones = false;
+    let write_mask = (refmask >> 16) & 0xFF;
+    // The write mask each operation that changes the buffer needs (Vulkan has one write mask for the face): the face's own for
+    // an ordinary operation, the bits a logic operation changes (`logic_stencil_op`) for that one.
+    let mut need: [Option<u32>; 3] = [None; 3];
     for k in 0..3 {
         let sel = (ops >> (4 * k)) & 0xF;
         if !reach[k] {
@@ -179,12 +221,34 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
         if sel == 2 {
             mapped[k] = vk::StencilOp::REPLACE;
             ones = true;
+            need[k] = Some(write_mask);
+            continue;
+        }
+        if (10..=15).contains(&sel) {
+            let (op, mask, sets) = logic_stencil_op(sel, write_mask, refmask >> 24).ok_or_else(|| stencil_op_name(sel))?;
+            mapped[k] = op;
+            if mask == 0 {
+                // No bit of the write mask changes: the operation leaves the buffer as it is.
+                mapped[k] = vk::StencilOp::KEEP;
+            } else {
+                need[k] = Some(mask);
+                ones |= sets;
+            }
             continue;
         }
         let m = tables::stencil_op(sel).map_err(|_| stencil_op_name(sel))?;
         mapped[k] = m.op;
         uses[k] = m.reference;
+        if m.op != vk::StencilOp::KEEP {
+            need[k] = Some(write_mask);
+        }
     }
+    let mut masks = need.iter().flatten().copied();
+    let write_mask = match masks.next() {
+        Some(first) if masks.all(|m| m == first) => first,
+        Some(_) => return Err(refusal::STENCIL_LOGIC_MASKS),
+        None => write_mask,
+    };
     // (A compare that reads the reference: neither ALWAYS nor NEVER.)
     if !matches!(func & 7, 0 | 7) {
         uses[3] = ReplaceRef::Test;
@@ -201,7 +265,7 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
     Ok(StencilWords {
         ops: (mapped[0], mapped[1], mapped[2], cmp),
         compare_mask: (refmask >> 8) & 0xFF,
-        write_mask: (refmask >> 16) & 0xFF,
+        write_mask,
         reference: u32::from(reference),
     })
 }
@@ -843,12 +907,14 @@ mod tests {
             (7, Ok(S::INVERT)),
             (8, Ok(S::INCREMENT_AND_WRAP)),
             (9, Ok(S::DECREMENT_AND_WRAP)),
-            (10, Err("stencil_op_unsupported:and")),
-            (11, Err("stencil_op_unsupported:or")),
-            (12, Err("stencil_op_unsupported:xor")),
+            // The logic operations (operand 5 on write mask 0xFF): AND, XOR and XNOR map with a narrower write mask; OR writes the
+            // reference 0xFF, which the LESS compare's test value 5 contradicts; NAND and NOR with a mixed operand are named.
+            (10, Ok(S::ZERO)),
+            (11, Err(refusal::STENCIL_REFERENCE_DIFFERS)),
+            (12, Ok(S::INVERT)),
             (13, Err("stencil_op_unsupported:nand")),
             (14, Err("stencil_op_unsupported:nor")),
-            (15, Err("stencil_op_unsupported:xnor")),
+            (15, Ok(S::INVERT)),
         ];
         for (sel, w) in want {
             // TESTVAL = OPVAL so a replace of either kind has one reference.
@@ -859,21 +925,55 @@ mod tests {
 
     #[test]
     fn an_operation_that_cannot_run_is_not_read() {
-        // A logic operation (AND, selector 10) on the fail slot of a face that always passes the compare (ALWAYS 7): the fail
-        // operation cannot run.
-        let f = stencil(1 | (7 << 8), sctl(10, 0, 0), 0xFF, 0, true, false).unwrap();
-        assert_eq!(f[0].ops, (S::KEEP, S::KEEP, S::KEEP, C::ALWAYS), "AND has no Vulkan operation: KEEP");
+        // A NAND with a mixed operand (selector 13, operand 5 on write mask 0xFF) on the fail slot of a face that always passes the
+        // compare (ALWAYS 7): the fail operation cannot run.
+        let mixed = (5 << 24) | (0xFF << 16) | 0xFF;
+        let f = stencil(1 | (7 << 8), sctl(13, 0, 0), mixed, 0, true, false).unwrap();
+        assert_eq!(f[0].ops, (S::KEEP, S::KEEP, S::KEEP, C::ALWAYS), "NAND of a mixed operand has no Vulkan operation: KEEP");
         // A mappable operation that cannot run is carried as the register has it.
         let f = stencil(1 | (7 << 8), sctl(3, 0, 0), 0x0505, 0, true, false).unwrap();
         assert_eq!(f[0].ops.0, S::REPLACE);
         // The same word on a compare that can fail is refused.
-        assert_eq!(stencil(1 | (1 << 8), sctl(10, 0, 0), 0xFF, 0, true, false), Err("stencil_op_unsupported:and"));
-        // XNOR on the depth-fail slot: it runs only when the depth test can fail.
-        assert!(stencil(1 | (1 << 8), sctl(0, 0, 15), 0xFF, 0, true, false).is_ok(), "no depth test: no depth fail");
-        assert_eq!(stencil(1 | (1 << 8), sctl(0, 0, 15), 0xFF, 0, true, true), Err("stencil_op_unsupported:xnor"), "a depth test can fail");
-        assert!(stencil(1 | (1 << 8) | (7 << 4), sctl(0, 0, 15), 0xFF, 0, true, true).is_ok(), "ZFUNC ALWAYS cannot fail");
+        assert_eq!(stencil(1 | (1 << 8), sctl(13, 0, 0), mixed, 0, true, false), Err("stencil_op_unsupported:nand"));
+        // NOR on the depth-fail slot: it runs only when the depth test can fail.
+        assert!(stencil(1 | (1 << 8), sctl(0, 0, 14), mixed, 0, true, false).is_ok(), "no depth test: no depth fail");
+        assert_eq!(stencil(1 | (1 << 8), sctl(0, 0, 14), mixed, 0, true, true), Err("stencil_op_unsupported:nor"), "a depth test can fail");
+        assert!(stencil(1 | (1 << 8) | (7 << 4), sctl(0, 0, 14), mixed, 0, true, true).is_ok(), "ZFUNC ALWAYS cannot fail");
         // A compare of NEVER never passes: the pass and depth-fail operations cannot run.
         assert!(stencil(1, sctl(0, 15, 15), 0xFF, 0, true, true).is_ok());
+    }
+
+    #[test]
+    fn a_logic_stencil_operation_is_the_vulkan_operation_on_the_bits_it_changes() {
+        // Compare ALWAYS (7), so the pass slot runs and the test reads no reference. Operand v, write mask w.
+        let run = |sel: u32, v: u32, w: u32| {
+            let refm = (v << 24) | (w << 16) | 0xFF00;
+            stencil(1 | (7 << 8), sctl(0, sel, 0), refm, 0, true, false).map(|f| (f[0].ops.1, f[0].write_mask, f[0].reference))
+        };
+        // AND clears the bits the operand has clear: ZERO on w & !v. OR sets the bits it has set: REPLACE 0xFF on w & v.
+        assert_eq!(run(10, 0x0F, 0xFF), Ok((S::ZERO, 0xF0, 0)));
+        assert_eq!(run(11, 0x0F, 0xFF), Ok((S::REPLACE, 0x0F, 0xFF)));
+        // XOR flips where the operand is set, XNOR where it is clear, within the write mask.
+        assert_eq!(run(12, 0x0F, 0x3C), Ok((S::INVERT, 0x0C, 0)));
+        assert_eq!(run(15, 0x0F, 0x3C), Ok((S::INVERT, 0x30, 0)));
+        // NAND and NOR: one operation when the operand is all set or all clear on the write mask.
+        assert_eq!(run(13, 0xFF, 0x3C), Ok((S::INVERT, 0x3C, 0)));
+        assert_eq!(run(13, 0xC3, 0x3C), Ok((S::REPLACE, 0x3C, 0xFF)), "the operand has none of the write mask's bits");
+        assert_eq!(run(14, 0x3C, 0x3C), Ok((S::ZERO, 0x3C, 0)));
+        assert_eq!(run(14, 0x00, 0x3C), Ok((S::INVERT, 0x3C, 0)));
+        assert_eq!(run(13, 0x04, 0x3C), Err("stencil_op_unsupported:nand"));
+        assert_eq!(run(14, 0x04, 0x3C), Err("stencil_op_unsupported:nor"));
+        // An operation that changes no bit of the write mask is KEEP.
+        assert_eq!(run(10, 0xFF, 0xFF).map(|r| r.0), Ok(S::KEEP));
+        assert_eq!(run(12, 0x00, 0xFF).map(|r| r.0), Ok(S::KEEP));
+        // Operations that need different write masks on one face are named (Vulkan has one write mask for the face); the same
+        // mask or an ordinary operation on the same mask is one face.
+        let refm = (0x0F << 24) | (0xFF << 16) | 0xFF00;
+        assert_eq!(stencil(1 | (7 << 8), sctl(0, 10, 7), refm, 0, true, false).map(|f| f[0].ops.1), Ok(S::ZERO));
+        let both = stencil(1 | (7 << 8), sctl(0, 10, 12), refm, 0, true, true);
+        assert_eq!(both, Err(refusal::STENCIL_LOGIC_MASKS), "AND needs 0xF0, XOR needs 0x0F");
+        let same = stencil(1 | (7 << 8), sctl(0, 10, 15), refm, 0, true, true).unwrap();
+        assert_eq!((same[0].ops.1, same[0].ops.2, same[0].write_mask), (S::ZERO, S::INVERT, 0xF0), "AND and XNOR both need 0xF0");
     }
 
     #[test]

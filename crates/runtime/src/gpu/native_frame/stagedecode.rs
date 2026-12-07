@@ -1364,7 +1364,9 @@ impl NativeStages {
                 ResKind::Global => {
                     specs.push(ResSpec::Global);
                     let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                    let mut extent = res.extent.map(u64::from);
+                    // The span the analysis proves for every access of the pointer (`Resource::proven_extent`, as a dispatch binds it,
+                    // `compute::global_extent`); `Resource::extent` is the old core's, which only the scalar constant-offset loads give.
+                    let mut extent = compute::global_extent(res);
                     // `--run-all` (stand-in `global_extent_arena_run`): a pointer the analysis found no extent for is bound from its
                     // base as far as the arena holds bytes behind it (as a dispatch's unbounded pointer is, `SeamCompute::place`).
                     if extent.is_none() && self.run_all {

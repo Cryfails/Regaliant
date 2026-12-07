@@ -1210,6 +1210,14 @@ pub(super) enum TableRead {
     Device(Vec<[Src; 8]>),
 }
 
+/// The bytes an image table through V# `v` holds. A V# that checks its range says them (`Vsharp::byte_size`); one that does not
+/// (OOB_SELECT 1 and 2, RDNA2 ISA 8.1, Table 35) states `NumRecords`, and the table is read over the bytes it states: an entry past them
+/// is the null slot, and a lane that selects it names itself to the refusal ring (`image_table_entry`), so no entry past the stated
+/// bytes is guessed.
+pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
+    if v.unchecked() { Some(v.extent()) } else { v.byte_size() }
+}
+
 /// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
 /// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_MAX`, the most a command's block holds; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
 /// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
@@ -1230,7 +1238,7 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
             }
         }
         let v = Vsharp::decode(&w);
-        (Addr::Known(v.base), 0, v.byte_size())
+        (Addr::Known(v.base), 0, table_vsharp_bytes(&v))
     };
     let first_addr = match &addr {
         Addr::Known(a) => *a + bias,

@@ -1871,6 +1871,18 @@ mod seam_consumer {
         assert_eq!(table_entries(false, false, None), Err(refusal::IMAGE_TABLE_UNCHECKED));
     }
 
+    /// An image table through a V# that does not check its range (OOB_SELECT 1 and 2) is read over the bytes the V# states; a checked
+    /// one over its checked bytes; one with no records holds no entry.
+    #[test]
+    fn a_table_through_an_unchecked_v_sharp_is_read_over_the_bytes_it_states() {
+        let v = |oob: u32, stride: u32, records: u32| crate::gpu::desc::Vsharp::decode(&[0, stride << 16, records, oob << 28]);
+        assert_eq!(table_vsharp_bytes(&v(2, 0, 320)), Some(320));
+        assert_eq!(table_vsharp_bytes(&v(1, 32, 4)), Some(128));
+        assert_eq!(table_vsharp_bytes(&v(3, 0, 320)), Some(320));
+        assert_eq!(table_vsharp_bytes(&v(2, 0, 0)), Some(0));
+        assert_eq!(table_entries(false, false, table_vsharp_bytes(&v(2, 0, 320))), Ok(10));
+    }
+
     /// A buffer whose V# leaves the byte offset unchecked (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound by the bytes it
     /// states and its address entry carries the range kind word `ADDR_RANGE_UNCHECKED`, which the translation reads to name a lane
     /// outside them; a checked V# has kind 0. Without the ring no lane can be named and the V# keeps its refusal.

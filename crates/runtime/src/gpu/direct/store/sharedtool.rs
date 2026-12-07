@@ -267,11 +267,16 @@ fn compute_entries(
 ) -> Result<(), String> {
     use super::computevk;
     let mut seen = std::collections::BTreeSet::new();
+    let mut shown = std::collections::BTreeSet::new();
     for shape in super::compute::read_shapes(input)? {
         let lowered = match shape.lower() {
             Ok(lowered) => lowered,
             Err(refusal) => {
                 tally.refuse(&refusal.name);
+                // (The reason a name carries, once for each: the count's own name stays the tally's.)
+                if !refusal.detail.is_empty() && shown.insert((refusal.name.clone(), refusal.detail.clone())) {
+                    eprintln!("A7 COMPUTE_REFUSED name={} prog={:016x} detail=[{}]", refusal.name, shape.capture.code_hash, refusal.detail);
+                }
                 // The lookup finds no program for this id: it gives back this name (`SavedStore::compute`). A dyn_buffers variant
                 // that cannot be made names nothing here: the plain program's own name stands, and a dispatch that needs the
                 // variant is `store_miss_dyn`.

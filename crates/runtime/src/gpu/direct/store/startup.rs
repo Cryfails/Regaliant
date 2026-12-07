@@ -736,10 +736,9 @@ impl NativeStore {
         let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
         let mut keys = KeyList::read(shared_root, name)?;
         // The store's pairs of every save's capture: a draw whose descriptors a shader wrote takes its resources' specs from a stored pair
-        // of the same programs (a dyn_buffers one when a V# is such a descriptor), which only another save's frames may have made. Only the pairs of programs this save's own pairs hold are admitted (the pair's two
-        // code hashes name a program of the save): the startup admits at most `MAX_PROGRAMS` pairs, and a variant of a program the
-        // save never draws is no pair a draw of it can need.
-        let extra: Vec<u64> = super::shared::all_graphics_keys(shared_root)?.into_iter().filter(|k| !keys.graphics.contains(k)).collect();
+        // of the same programs (a dyn_buffers one when a V# is such a descriptor), which only another save's frames may have made, and
+        // the frame's draws are not known before it is replayed. The replay's store admits as many pairs as the lists hold (`cap`).
+        keys.graphics.extend(super::shared::all_graphics_keys(shared_root)?);
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }
@@ -748,20 +747,8 @@ impl NativeStore {
         store.note_conflicts(root.conflict_keys()?);
         let (mut incompatible, mut missing) = (0, 0);
         for &key in &keys.graphics {
-            if let Err(why) = store.load_shared_key(c, d, &root, key, None, &mut incompatible, &mut missing)? {
+            if let Err(why) = store.load_shared_key(c, d, &root, key, &mut incompatible, &mut missing)? {
                 store.key_refused.insert(key, why);
-            }
-        }
-        if !extra.is_empty() {
-            let own: BTreeSet<(u64, Option<u64>)> = store.programs.values().map(|r| (r.vs_key.code_hash, r.ps_key.map(|k| k.code_hash))).collect();
-            for key in extra {
-                let before = store.programs.len();
-                if let Err(why) = store.load_shared_key(c, d, &root, key, Some(&own), &mut incompatible, &mut missing)? {
-                    store.key_refused.insert(key, why);
-                }
-                if store.programs.len() > before || store.key_refused.contains_key(&key) {
-                    keys.graphics.insert(key);
-                }
             }
         }
         store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered);
@@ -775,7 +762,7 @@ impl NativeStore {
     /// One key of a save's list: Ok(Ok) loaded (or left to the lookup: a conflict, an absent key), Ok(Err(name)) refused.
     fn load_shared_key(
         &mut self, c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, key: u64,
-        only: Option<&BTreeSet<(u64, Option<u64>)>>, incompatible: &mut u64, missing: &mut u64,
+        incompatible: &mut u64, missing: &mut u64,
     ) -> Result<Result<(), &'static str>, String> {
         if self.conflicts.contains(&key) {
             return Ok(Ok(()));
@@ -793,17 +780,6 @@ impl NativeStore {
             Ok(program) => program,
             Err(_) => return Ok(Err(Poison::Unavailable.label())),
         };
-        // A pair of another save's list (`only`): admitted when its two stages' code hashes are those of a pair the save holds; a pair
-        // that is not, or that has no key spec, is left alone (no refusal is named for a pair the save never asked for).
-        if let Some(own) = only {
-            let (Ok(vs_spec), ps_spec) = (program.vs.key_spec(), program.ps.as_ref().map(StageRecord::key_spec).transpose()) else { return Ok(Ok(())) };
-            let Ok(ps_spec) = ps_spec else { return Ok(Ok(())) };
-            let vs = StageKey::record(&program.vs, &vs_spec).code_hash;
-            let ps = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(stage, spec)| StageKey::record(stage, spec).code_hash);
-            if !own.contains(&(vs, ps)) {
-                return Ok(Ok(()));
-            }
-        }
         let index = match folder.modules(key, &[], program.ps.is_some()) {
             Ok(index) => index,
             Err(error) => return Ok(Err(refusal_name(load_refusal(error, key, incompatible, missing), &program))),

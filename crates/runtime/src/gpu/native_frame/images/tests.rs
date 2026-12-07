@@ -1695,3 +1695,16 @@ fn the_ledger_rows_of_a_base_leave_and_come_back_whole() {
     l.put_rows(0x1000, rows);
     assert!(l.level_recorded(0x1000, 1, (0, 2)) && l.refused.contains(&(0x1000, 1, 1)) && l.named.contains(&0x1000) && l.is_recorded(0x2000));
 }
+
+#[test]
+fn the_depth_aspect_a_colour_image_can_take_is_a_packed_float_or_unorm_of_the_t_size() {
+    // Vulkan spec, "Depth/Stencil Aspect Copies": D32_SFLOAT and D32_SFLOAT_S8_UINT hold the depth aspect as 32-bit float,
+    // D16_UNORM and D16_UNORM_S8_UINT as 16-bit unorm. The 24-bit packings are not taken.
+    assert_eq!(depth_aspect_texel(vk::Format::D32_SFLOAT), Some(4));
+    assert_eq!(depth_aspect_texel(vk::Format::D32_SFLOAT_S8_UINT), Some(4));
+    assert_eq!(depth_aspect_texel(vk::Format::D16_UNORM), Some(2));
+    assert_eq!(depth_aspect_texel(vk::Format::D16_UNORM_S8_UINT), Some(2));
+    assert_eq!(depth_aspect_texel(vk::Format::D24_UNORM_S8_UINT), None);
+    assert_eq!(depth_aspect_texel(vk::Format::X8_D24_UNORM_PACK32), None);
+    assert_eq!(depth_aspect_texel(vk::Format::R32_SFLOAT), None);
+}

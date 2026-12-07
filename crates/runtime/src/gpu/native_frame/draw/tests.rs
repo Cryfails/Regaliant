@@ -1422,12 +1422,34 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     // A raster op the register database does not name.
     expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
-    expect(&|r| set(r, 0x28810, 0), ds::refusal::CLIP_SPACE);
+    expect(&|r| set(r, 0x28810, 1 << 26), ds::refusal::CLIP_SPACE);
     expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
     // Stream output.
     expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
     // A render target index output.
     expect(&|r| set(r, 0x2881C, 1 << 18), ds::refusal::VS_OUT_LAYER);
+}
+
+#[test]
+fn the_clip_space_and_the_provoking_vertex_are_states_of_the_draw() {
+    let base = regs_with(0x10d0980000);
+    // The rig's viewport: z scale 1.0, offset 0.0, clip word with DX_CLIP_SPACE_DEF set.
+    let plain = state(&base, 1).unwrap();
+    assert!(!plain.clip_negative_one && !plain.provoking_last);
+    assert_eq!(plain.viewport.0.map(f32::from_bits)[4..], [0.0, 1.0]);
+    // DX_CLIP_SPACE_DEF clear: the clip volume is -w <= z <= w, and the transform is z = scale * z + offset with scale and
+    // offset the halves of the depth range: scale 0.5, offset 0.5 is the range [0, 1].
+    let mut neg = base.clone();
+    set(&mut neg, 0x28810, 0);
+    set(&mut neg, 0x2844C, 0.5f32.to_bits());
+    set(&mut neg, 0x28450, 0.5f32.to_bits());
+    let s = state(&neg, 1).unwrap();
+    assert!(s.clip_negative_one);
+    assert_eq!(s.viewport.0.map(f32::from_bits)[4..], [0.0, 1.0]);
+    // The provoking vertex.
+    let mut last = base.clone();
+    set(&mut last, 0x28814, targets::ctx(&base, 0x28814) | (1 << 19));
+    assert!(state(&last, 1).unwrap().provoking_last);
 }
 
 #[test]

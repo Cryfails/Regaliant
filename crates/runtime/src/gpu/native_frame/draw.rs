@@ -1240,7 +1240,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
     // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
-    let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free)?;
+    let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
+    let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free, negative_one)?;
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
     let s = scissor_of(
@@ -1302,6 +1303,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         samples: vk::SampleCountFlags::TYPE_1,
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
+    state.clip_negative_one = negative_one;
+    state.provoking_last = ds::provoking_last(mode);
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:

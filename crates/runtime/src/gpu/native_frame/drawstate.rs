@@ -444,7 +444,7 @@ pub fn stencil_ops_commute(state: &crate::gpu::native_pass::direct::part::EmitSt
 /// specification's Depth Clamping and Range Adjustment makes a fragment depth outside it poison there (the floating-point format
 /// takes the range as it is). `range_free` says the depth attachment is not fixed-point (a float format, or none): only then is
 /// a range outside [0, 1] taken, and then it must be finite.
-pub fn viewport(vte: u32, console: [u32; 6], range_free: bool) -> Result<[u32; 6], &'static str> {
+pub fn viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> Result<[u32; 6], &'static str> {
     if vte & 0x3F != 0x3F {
         return Err(refusal::VIEWPORT_TRANSFORM);
     }
@@ -455,7 +455,10 @@ pub fn viewport(vte: u32, console: [u32; 6], range_free: bool) -> Result<[u32; 6
     if xs == 0.0 || ys == 0.0 || !xs.is_finite() || !ys.is_finite() || !xo.is_finite() || !yo.is_finite() {
         return Err(refusal::VIEWPORT_SCALE);
     }
-    let (zmin, zmax) = (zo, zo + zs);
+    // The viewport transform of a Vulkan viewport (Vulkan, Controlling the Viewport): oz = minDepth and pz = maxDepth - minDepth,
+    // or with negativeOneToOne (VK_EXT_depth_clip_control) oz = (maxDepth + minDepth) / 2 and pz = (maxDepth - minDepth) / 2
+    // (RADV, `radv_get_viewport_zscale_ztranslate`, writes the same halves).
+    let (zmin, zmax) = if negative_one { (zo - zs, zo + zs) } else { (zo, zo + zs) };
     let unit = (0.0..=1.0).contains(&zmin) && (0.0..=1.0).contains(&zmax);
     if !unit && !(range_free && zmin.is_finite() && zmax.is_finite()) {
         return Err(refusal::VIEWPORT_DEPTH_RANGE);
@@ -469,8 +472,8 @@ pub fn viewport(vte: u32, console: [u32; 6], range_free: bool) -> Result<[u32; 6
 /// RADV writes `PA_CL_CLIP_CNTL` from Vulkan state as DX_RASTERIZATION_KILL = rasterizerDiscardEnable (bit 22),
 /// ZCLIP_NEAR_DISABLE = ZCLIP_FAR_DISABLE = !depthClipEnable (bits 26, 27), DX_CLIP_SPACE_DEF = !depthClipNegativeOneToOne
 /// (bit 19) and DX_LINEAR_ATTR_CLIP_ENA = 1 (`radv_emit_clipping`). So:
-/// * DX_CLIP_SPACE_DEF clear is the -1..1 clip space: Vulkan's depth range is 0..1 (VK_EXT_depth_clip_control is not
-///   enabled): refused;
+/// * DX_CLIP_SPACE_DEF clear is the -1..1 clip space: `clip_negative_one` (VK_EXT_depth_clip_control, the viewport depth
+///   transform of `viewport`); refused only with a one-sided z clip disable (below);
 /// * CLIP_DISABLE (bit 16), a user clip plane (UCP_ENA bits 0..5) and the boundary edge flag (bit 18) have no Vulkan state
 ///   here: refused;
 /// * both Z clip disables clear: the clip volume is clipped in z: depth clip on, no clamp (`depthClampEnable` off);
@@ -487,7 +490,10 @@ pub fn viewport(vte: u32, console: [u32; 6], range_free: bool) -> Result<[u32; 6
 ///   state and the draw is recorded with that named hole (`depth_clip_near_far_differ`); the exact form needs a clip distance
 ///   in the translated vertex stage (the translator lane).
 pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> Result<(bool, bool, bool), &'static str> {
-    if clip & (1 << 19) == 0 {
+    // DX_CLIP_SPACE_DEF clear is the clip volume -w <= z <= w, which VK_EXT_depth_clip_control's `negativeOneToOne` is (RADV writes
+    // DX_CLIP_SPACE_DEF = !negativeOneToOne). Its near plane is z = -w, where the vertex stage's clip distance for a one-sided z
+    // clip disable (`clip_plane_bits`) is z: that combination is refused; both planes clipped or both unclipped need none.
+    if clip & (1 << 19) == 0 && clip_approximated(clip) {
         return Err(refusal::CLIP_SPACE);
     }
     if clip & (1 << 16) != 0 {
@@ -512,6 +518,11 @@ pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth:
         return Err(refusal::CLAMP_RANGE);
     }
     Ok((true, false, discard))
+}
+
+/// Whether the clip volume is -w <= z <= w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF, bit 19, clear): Vulkan's `negativeOneToOne`.
+pub fn clip_negative_one(clip: u32) -> bool {
+    clip & (1 << 19) == 0
 }
 
 /// Whether the clip volume maps to Vulkan only approximately: exactly one of the two Z clip disables is set (see `clip_volume`).
@@ -666,8 +677,7 @@ pub fn line_width(word: u32, lines: bool) -> Result<u32, &'static str> {
 
 /// The primitive-assembly state the translated stages and the Vulkan fixed function do not model, each a named refusal when
 /// set (the field names are the register database's):
-/// * PA_SU_SC_MODE_CNTL PROVOKING_VTX_LAST (bit 19, Vulkan's last-vertex provoking mode, which the device does not enable),
-///   PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
+/// * PA_SU_SC_MODE_CNTL PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
 ///   window offset moves the vertices and the window scissor);
 /// * PA_CL_VS_OUT_CNTL: a clip or cull distance (bits 0..15), the render target index, viewport index and kill flag outputs
 ///   (bits 18..20), the shading rate (bit 28), the vertex point size for a point and the vertex line width for a line
@@ -684,9 +694,6 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
     }
     if cliprect_rule & 0xFFFF != 0xFFFF {
         return Err(r::CLIPRECT_RULE);
-    }
-    if mode & (1 << 19) != 0 {
-        return Err(r::PROVOKING_LAST);
     }
     if mode & (1 << 20) != 0 {
         return Err(r::PERSP_CORR_OFF);
@@ -706,6 +713,13 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
         Some((_, name)) => Err(name),
         None => Ok(()),
     }
+}
+
+/// Whether the provoking vertex of a primitive is its last: PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST (bit 19). RADV writes it from
+/// Vulkan's provoking vertex mode (`radv_emit_raster_state`: `PROVOKING_VTX_LAST = provoking_vtx_mode == LAST_VERTEX`), which
+/// VK_EXT_provoking_vertex's `provokingVertexLast` is.
+pub fn provoking_last(mode: u32) -> bool {
+    mode & (1 << 19) != 0
 }
 
 /// A point has a size Vulkan takes from the vertex shader's PointSize output (the Vulkan specification: a point's size is
@@ -976,27 +990,27 @@ mod tests {
 
     #[test]
     fn the_viewport_is_the_inverse_of_radvs_transform_or_a_named_refusal() {
-        let v = viewport(0x43F, console(960.0, 540.0, 1.0, 0.0), false).unwrap().map(f32::from_bits);
+        let v = viewport(0x43F, console(960.0, 540.0, 1.0, 0.0), false, false).unwrap().map(f32::from_bits);
         assert_eq!(v, [0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0]);
         // A flipped y (negative scale) is a negative height; the depth range is offset to offset + scale.
-        let v = viewport(0x3F, console(960.0, -540.0, 0.5, 0.5), false).unwrap().map(f32::from_bits);
+        let v = viewport(0x3F, console(960.0, -540.0, 0.5, 0.5), false, false).unwrap().map(f32::from_bits);
         assert_eq!(v, [0.0, 0.0, 1920.0, -1080.0, 0.5, 1.0]);
         // A reversed range (scale below zero) stays inside [0, 1].
-        assert!(viewport(0x3F, console(1.0, 1.0, -1.0, 1.0), false).is_ok());
+        assert!(viewport(0x3F, console(1.0, 1.0, -1.0, 1.0), false, false).is_ok());
         // An enable clear, a vertex format bit, a zero scale and a depth range outside the unit range.
         for bit in 0..6 {
-            assert_eq!(viewport(0x3F & !(1 << bit), console(1.0, 1.0, 1.0, 0.0), true), Err(refusal::VIEWPORT_TRANSFORM), "bit {bit}");
+            assert_eq!(viewport(0x3F & !(1 << bit), console(1.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_TRANSFORM), "bit {bit}");
         }
-        assert_eq!(viewport(0x13F, console(1.0, 1.0, 1.0, 0.0), true), Err(refusal::VIEWPORT_VERTEX_FORMAT));
-        assert_eq!(viewport(0x23F, console(1.0, 1.0, 1.0, 0.0), true), Err(refusal::VIEWPORT_VERTEX_FORMAT));
-        assert_eq!(viewport(0x3F, console(0.0, 1.0, 1.0, 0.0), true), Err(refusal::VIEWPORT_SCALE));
+        assert_eq!(viewport(0x13F, console(1.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_VERTEX_FORMAT));
+        assert_eq!(viewport(0x23F, console(1.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_VERTEX_FORMAT));
+        assert_eq!(viewport(0x3F, console(0.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_SCALE));
         // A depth range outside [0, 1]: a fixed-point depth attachment makes it poison (refused); a float one or none takes it.
-        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, 0.5), false), Err(refusal::VIEWPORT_DEPTH_RANGE));
-        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, -0.5), false), Err(refusal::VIEWPORT_DEPTH_RANGE));
-        let v = viewport(0x3F, console(1.0, 1.0, 1.0, -0.5), true).unwrap().map(f32::from_bits);
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, 0.5), false, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, -0.5), false, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        let v = viewport(0x3F, console(1.0, 1.0, 1.0, -0.5), true, false).unwrap().map(f32::from_bits);
         assert_eq!((v[4], v[5]), (-0.5, 0.5));
-        assert_eq!(viewport(0x3F, console(1.0, 1.0, f32::INFINITY, 0.0), true), Err(refusal::VIEWPORT_DEPTH_RANGE));
-        assert_eq!(viewport(0x3F, console(1.0, 1.0, f32::NAN, 0.0), true), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, f32::INFINITY, 0.0), true, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, f32::NAN, 0.0), true, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
     }
 
     #[test]
@@ -1023,7 +1037,10 @@ mod tests {
             assert_eq!(clip_plane_bits(word), planes, "disables {disables}");
         }
         // The -1..1 clip space, the clip disable, a user plane and the edge flag.
-        assert_eq!(clip_volume(0, 0, zmin, zmax, range), Err(refusal::CLIP_SPACE));
+        assert_eq!(clip_volume(0, 0, zmin, zmax, range), Ok((false, true, false)), "-w <= z <= w with both planes clipped");
+        assert_eq!(clip_volume(3 << 26, 0, zmin, zmax, range), Ok((true, false, false)), "both unclipped");
+        assert_eq!(clip_volume(1 << 26, 0, zmin, zmax, range), Err(refusal::CLIP_SPACE), "one plane unclipped: the clip distance is for 0 <= z");
+        assert!(clip_negative_one(0) && !clip_negative_one(dx));
         assert_eq!(clip_volume(dx | (1 << 16), 0, zmin, zmax, range), Err(refusal::CLIP_DISABLED));
         for plane in 0..6 {
             assert_eq!(clip_volume(dx | (1 << plane), 0, zmin, zmax, range), Err(refusal::CLIP_PLANES), "plane {plane}");
@@ -1092,7 +1109,8 @@ mod tests {
         assert_eq!(ok(0x1000248, 0, 0, 0, 0xFFFF, false), Ok(()), "the title frame's mode word");
         assert_eq!(ok(0, 0, 0, 1, 0xFFFF, false), Err(refusal::STREAMOUT));
         assert_eq!(ok(0, 0, 0, 0, 0xFFFE, false), Err(refusal::CLIPRECT_RULE));
-        assert_eq!(ok(1 << 19, 0, 0, 0, 0xFFFF, false), Err(refusal::PROVOKING_LAST));
+        assert_eq!(ok(1 << 19, 0, 0, 0, 0xFFFF, false), Ok(()), "the last provoking vertex is a state (`provoking_last`)");
+        assert!(provoking_last(1 << 19) && !provoking_last(0x1000248));
         assert_eq!(ok(1 << 20, 0, 0, 0, 0xFFFF, false), Err(refusal::PERSP_CORR_OFF));
         assert_eq!(ok(1 << 16, 5, 0, 0, 0xFFFF, false), Err(refusal::WINDOW_OFFSET));
         assert_eq!(ok(0, 5, 0, 0, 0xFFFF, false), Ok(()), "the offset moves nothing while the vertices ignore it");

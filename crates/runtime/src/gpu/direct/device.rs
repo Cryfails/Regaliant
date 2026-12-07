@@ -30,6 +30,10 @@ pub(crate) struct Capabilities {
     pub wide_lines: bool,
     /// VK_EXT_depth_range_unrestricted is enabled: a viewport depth range and a depth bounds range outside [0, 1] are valid.
     pub depth_range_unrestricted: bool,
+    /// VK_EXT_depth_clip_control with its dynamic state: the clip volume -w <= z <= w (`negativeOneToOne`).
+    pub depth_clip_control: bool,
+    /// VK_EXT_provoking_vertex with `provokingVertexLast` and its dynamic state.
+    pub provoking_last: bool,
 }
 
 pub(crate) struct Device {
@@ -47,6 +51,8 @@ pub(in crate::gpu) struct Enable {
     eds3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
     vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+    clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>,
+    provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
@@ -71,6 +77,8 @@ impl Enable {
         let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
         let mut vertex = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+        let mut clip_control = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
+        let mut provoking = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         {
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut object);
@@ -89,6 +97,12 @@ impl Enable {
             if has(ext::depth_clip_enable::NAME) {
                 features = features.push_next(&mut clip);
             }
+            if has(c"VK_EXT_depth_clip_control") {
+                features = features.push_next(&mut clip_control);
+            }
+            if has(c"VK_EXT_provoking_vertex") {
+                features = features.push_next(&mut provoking);
+            }
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
         }
         if object.shader_object == vk::FALSE {
@@ -106,6 +120,8 @@ impl Enable {
             fill_mode_non_solid: core.fill_mode_non_solid != vk::FALSE,
             wide_lines: core.wide_lines != vk::FALSE,
             depth_range_unrestricted: has(c"VK_EXT_depth_range_unrestricted"),
+            depth_clip_control: has_eds3 && clip_control.depth_clip_control != vk::FALSE && eds3.extended_dynamic_state3_depth_clip_negative_one_to_one != vk::FALSE,
+            provoking_last: has_eds3 && provoking.provoking_vertex_last != vk::FALSE && eds3.extended_dynamic_state3_provoking_vertex_mode != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -126,9 +142,13 @@ impl Enable {
                 .extended_dynamic_state3_logic_op_enable(capabilities.logic_op && eds3.extended_dynamic_state3_logic_op_enable != vk::FALSE)
                 .extended_dynamic_state3_color_blend_enable(eds3.extended_dynamic_state3_color_blend_enable != vk::FALSE)
                 .extended_dynamic_state3_color_blend_equation(eds3.extended_dynamic_state3_color_blend_equation != vk::FALSE)
-                .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE),
+                .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE)
+                .extended_dynamic_state3_depth_clip_negative_one_to_one(capabilities.depth_clip_control)
+                .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
+            clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(capabilities.depth_clip_control),
+            provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(capabilities.provoking_last),
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
@@ -145,6 +165,8 @@ impl Enable {
             (self.capabilities.depth_clip, ext::depth_clip_enable::NAME),
             (self.stencil_export, c"VK_EXT_shader_stencil_export"),
             (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
+            (self.capabilities.depth_clip_control, c"VK_EXT_depth_clip_control"),
+            (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -174,6 +196,12 @@ impl Enable {
         }
         if self.capabilities.depth_clip {
             info = info.push_next(&mut self.clip);
+        }
+        if self.capabilities.depth_clip_control {
+            info = info.push_next(&mut self.clip_control);
+        }
+        if self.capabilities.provoking_last {
+            info = info.push_next(&mut self.provoking);
         }
         info
     }

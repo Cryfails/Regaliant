@@ -2885,6 +2885,34 @@ static LOOK_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The look thread's host thread id (`guestprof`, `DS_PROFILE_EXEC=1`).
 pub static LOOK_TID: AtomicU32 = AtomicU32::new(0);
 
+/// `DS_NATIVE_LOOK_CENSUS=1` (diagnosis): the look thread's windows by the engine's owner of
+/// their first page (`engine::owner`): windows looked at and pages found written, logged beside
+/// the looks' line with what changed since the line before.
+fn look_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LOOK_CENSUS").ok().as_deref() == Some("1"))
+}
+static LOOK_BY_OWNER: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
+static LOOK_BY_OWNER_PREV: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
+
+/// `look_census_on`'s line: the owners whose windows the look thread looked at most since the
+/// line before, a flip over `fl` flips.
+fn look_census_line(fl: f64) -> String {
+    let names = crate::engine::names();
+    let mut v: Vec<(usize, u64, u64)> = (0..256)
+        .map(|o| {
+            let (w, p) = (LOOK_BY_OWNER[o][0].load(Ordering::Relaxed), LOOK_BY_OWNER[o][1].load(Ordering::Relaxed));
+            let (w0, p0) = (LOOK_BY_OWNER_PREV[o][0].swap(w, Ordering::Relaxed), LOOK_BY_OWNER_PREV[o][1].swap(p, Ordering::Relaxed));
+            (o, w.saturating_sub(w0), p.saturating_sub(p0))
+        })
+        .filter(|x| x.1 > 0)
+        .collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    let all: u64 = v.iter().map(|x| x.1).sum();
+    let parts: Vec<String> = v.iter().take(10).map(|&(o, w, p)| format!("{} {:.0} ({:.0} pages found)", names.get(&(o as u8)).cloned().unwrap_or_else(|| format!("owner {o}")), w as f64 / fl, p as f64 / fl)).collect();
+    format!("{:.0} windows a flip: {}", all as f64 / fl, parts.join(", "))
+}
+
 /// How long the executor waits for a window's look under way on the look thread before it takes
 /// the window over.
 const LOOK_WAIT_MAX: Duration = Duration::from_millis(500);
@@ -2977,6 +3005,15 @@ fn look_run_ahead(l: &Looks, run: &[(u64, u64)], found: &mut Vec<u64>) {
     if super::ww::dirty(w0, w1, found) {
         wdirty_mark(l, found, w0, w1);
         LOOK_STATS[7].fetch_add(found.len() as u64, Ordering::Relaxed);
+        if look_census_on() {
+            for &(win, _) in run {
+                let (q0, q1) = (win << sh, (win + 1) << sh);
+                let o = crate::engine::owner(q0 << 12) as usize;
+                let n = found.partition_point(|&p| p < q1) - found.partition_point(|&p| p < q0);
+                LOOK_BY_OWNER[o][0].fetch_add(1, Ordering::Relaxed);
+                LOOK_BY_OWNER[o][1].fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
         if ARM_IS_ON.load(Ordering::Relaxed) {
             let now = EXEC_FLIPS.load(Ordering::Relaxed) as u32 + 1;
             for &(win, _) in run {
@@ -11946,6 +11983,9 @@ impl Run {
             }
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}; the records' ring copied to video memory {:.2} MiB", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21), per(22) / 1048576.0);
+            if look_census_on() {
+                crate::info!("native exec: the look thread's windows by the engine's owner, a flip in the last {} flips: {}", fl as u64, look_census_line(fl));
+            }
             crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(25), per(23), per(24) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(26), per(27), per(28), per(30), per(33), per(31), per(32), per(29) / 1e6);
             {
                 let w = self.ex.stats.barrier_why;

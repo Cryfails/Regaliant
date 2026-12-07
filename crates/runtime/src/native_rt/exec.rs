@@ -4837,6 +4837,11 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
 static EXEC_SLABS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// What is in system memory as video memory was at its limit (`::native::gpu::vram_fits`): the
+/// image slabs there and their bytes given out, the images of memory of their own there and their
+/// bytes, the mirror's blocks there and their pages' bytes, the textures given back to be made
+/// again in video memory so far and their bytes.
+static EXEC_SYS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The image slabs' free bytes (made and not given out): room for the next images, which take
 /// them first, so the room's check (`room_vram_pct`) does not count them as used. Counted, the
 /// holes textures given back left kept a walk past 75% of the budget, and textures kept going
@@ -4893,6 +4898,20 @@ static MIRROR_KEPT_OWN: AtomicU64 = AtomicU64::new(0);
 fn mirror_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_MIRROR_TRIM").ok().as_deref() != Some("0"))
+}
+
+/// Imports the walk has not used for long given back (`Imports::idle`; `DS_NATIVE_IMPORT_IDLE=0`:
+/// kept).
+fn import_idle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_IDLE").ok().as_deref() != Some("0"))
+}
+
+/// Under video memory's pressure the mirror's emptiest blocks emptied for their memory
+/// (`Run::mirror_compact`; `DS_NATIVE_MIRROR_COMPACT=0`: not).
+fn mirror_compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MIRROR_COMPACT").ok().as_deref() != Some("0"))
 }
 
 /// `DS_NATIVE_WS_CENSUS=1` (diagnosis): with each memory line, this process's working set by
@@ -5321,7 +5340,11 @@ fn sim_vram_budget() -> u64 {
 fn memory_line(phys: u64, commit: u64) -> String {
     let win = crate::hostload::ours_vram().map_or("?".to_string(), |b| (b >> 20).to_string());
     if super::own() {
-        return format!("{}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit));
+        let rep = ::native::gpu::mem_report_line().map_or(String::new(), |r| format!("; the driver's report: {r}"));
+        let g = |i: usize| ::native::gpu::VRAM_PAST[i].load(Ordering::Relaxed);
+        let x = |i: usize| EXEC_SYS[i].load(Ordering::Relaxed);
+        let gate = format!("; video memory's limit {} MiB (the gate {}): put in system memory {} ({} MiB), made past it all the same {} ({} MiB); in system memory now: image slabs {} ({} MiB given out), images of their own {} ({} MiB), the mirror's blocks {} ({} MiB of pages); textures given back to be made again in video memory {} ({} MiB)", ::native::gpu::vram_limit() >> 20, if ::native::gpu::vram_gate_on() { "on" } else { "off" }, g(0), g(1) >> 20, g(2), g(3) >> 20, x(0), x(1) >> 20, x(2), x(3) >> 20, x(4), x(5) >> 20, x(6), x(7) >> 20);
+        return format!("{}; the process's dedicated video memory as Windows counts it {win} MiB{rep}{gate}", memory_line_own(phys, commit));
     }
     let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
     format!("{}; {main}; main's device allocations so far (frees not counted): {}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit), crate::gpu::vk::alloc_census())
@@ -10308,9 +10331,16 @@ struct XStats {
     /// and the flip of the last proposal.
     mirror_proposed: u64,
     mirror_unbound: u64,
+    /// The mirror's compaction's rounds (`Exec::mirror_compact`).
+    mirror_compact_rounds: u64,
+    /// Video memory's peak last named (`mem_report_vram`).
+    vram_peak_said: u64,
     /// The mirror's pages kept at their release for GPU results guest memory does not hold yet.
     mirror_kept_gpu: u64,
     last_mirror_trim: u64,
+    /// The imports given back unused (`Imports::idle`): the last flip it looked, its rounds.
+    last_import_idle: u64,
+    import_idle_rounds: u64,
     last_image_census: u64,
     /// Sitting out frames for memory: what it holds given back once (images, snapshots).
     released_for_pause: bool,
@@ -11840,7 +11870,23 @@ impl Run {
                 crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}; pages this frame's work wrote applied but for its bytes {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed), SNAP_MERGE_PAGES.load(Ordering::Relaxed));
             }
             if mirror_trim_on() {
-                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks; pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
+                // (The pages by the walk's last touch, `TOUCH`: the last 2, 8, 30 and 120 of its
+                // flips, older, never; MiB.)
+                let ages = {
+                    let t = touch_map();
+                    let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
+                    let mut n = [0u64; 6];
+                    if self.ex.mirror.base == SPAN_BASE && self.ex.mirror.page == 1 << TOUCH_SHIFT {
+                        for g in self.ex.mirror.bound_pages() {
+                            let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
+                            let i = if last == 0 { 5 } else if last + 2 >= now { 0 } else if last + 8 >= now { 1 } else if last + 30 >= now { 2 } else if last + 120 >= now { 3 } else { 4 };
+                            n[i] += 1;
+                        }
+                    }
+                    let m = |k: u64| (k << TOUCH_SHIFT) >> 20;
+                    format!("{}, {}, {}, {}, {}, {}", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
+                };
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.ex.stats.mirror_moved_pages, self.ex.stats.mirror_blocks_freed, self.ex.stats.binds_after_work, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
             }
         }
         self.last_rep = Some(cur);
@@ -12086,6 +12132,36 @@ impl Run {
                 }
             }
         }
+        // (Every 120 flips: the imports the walk has not used for 1,800 of its flips given back,
+        // 300 under memory pressure, made 1,800 or more of the executor's flips before, so
+        // their pages are not pinned (`Imports::idle`; `DS_NATIVE_IMPORT_IDLE=0` kept). Used
+        // by the walk's touches, `mark_touch`, kept with the mirror's trim.)
+        if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + 120 {
+            self.stats.last_import_idle = self.flips;
+            let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
+            let keep = if MEM_PRESSURE.load(Ordering::Relaxed) { 300 } else { 1800 };
+            if now > keep && self.flips > 1800 {
+                let t = touch_map();
+                let cut = (now - keep) as u32;
+                let idle = |s: u64, e: u64| {
+                    let (a, b) = (s.max(SPAN_BASE), e.min(SPAN_END));
+                    b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| t.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut))
+                };
+                let starts = self.imports.as_ref().map(|im| im.idle(self.flips - 1800, idle)).unwrap_or_default();
+                if !starts.is_empty() {
+                    let _ = self.ex.flush();
+                    let (_, _, v) = self.ex.timeline_info();
+                    let flips = self.flips;
+                    if let Some(im) = self.imports.as_mut() {
+                        let b = im.release(&starts, v, flips);
+                        self.stats.import_idle_rounds += 1;
+                        if self.stats.import_idle_rounds <= 3 || self.stats.import_idle_rounds % 20 == 0 {
+                            crate::info!("native exec: alone mode: {} imports the walk had not used for {keep} of its flips given back at flip {flips} ({} MiB; {} so far, {} MiB; {} live now)", starts.len(), b >> 20, im.idle_released, im.idle_bytes >> 20, im.live());
+                        }
+                    }
+                }
+            }
+        }
         // (Imports asked for or dropped since: made or dropped before the gather reads the table.)
         if let Some(im) = self.imports.as_mut() {
             if super::imports::pending() || im.has_graves() || im.has_entries() {
@@ -12200,7 +12276,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live, {} made ({} MiB), {} dropped, {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), im.made(), im.made_bytes() >> 20, im.dropped, im.fails(), im.settles(), im.early, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                 }
             }
         }
@@ -14782,6 +14858,16 @@ impl Run {
                             self.stats.last_mirror_trim = self.flips;
                             let tm = Instant::now();
                             self.mirror_trim(keep_m);
+                            // (Under video memory's pressure the emptiest blocks emptied too, their
+                            // pages moved on the GPU, `DS_NATIVE_MIRROR_COMPACT=0` not: while more
+                            // than two blocks' worth of slots is free.)
+                            if mirror_compact_on() && VRAM_PRESSURE.load(Ordering::Relaxed) && self.ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK {
+                                match self.ex.mirror_compact(2) {
+                                    Ok((n, _)) if n > 0 => self.stats.mirror_compact_rounds += 1,
+                                    Ok(_) => {}
+                                    Err(e) => crate::warn!("native exec: the mirror's compaction: {e}"),
+                                }
+                            }
                             tp[2] += tm.elapsed();
                         }
                     }
@@ -14802,6 +14888,31 @@ impl Run {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
+                    {
+                        let (sn, su, on, ob) = self.ex.images.sys_census();
+                        let (mn, mp) = self.ex.mirror.sys_census();
+                        for (i, v) in [sn, su, on, ob, mn, mp * self.ex.mirror.page].into_iter().enumerate() {
+                            EXEC_SYS[i].store(v, Ordering::Relaxed);
+                        }
+                        // (Textures put in system memory as video memory was at its limit given back
+                        // once it has room again, 128 MiB every 4 flips at most, the least recently
+                        // used first: made again at their next use, in video memory.)
+                        if (sn > 0 || on > 0) && self.flips % 4 == 0 && ::native::gpu::vram_fits(512 << 20) {
+                            let te = Instant::now();
+                            let (n, b) = self.img.evict_spilled(&mut self.ex, 128 << 20);
+                            tp[1] += te.elapsed();
+                            EXEC_SYS[6].fetch_add(n, Ordering::Relaxed);
+                            EXEC_SYS[7].fetch_add(b, Ordering::Relaxed);
+                        }
+                    }
+                    // (Video memory's peak named as it rises, 128 MiB at a time: what holds it then.)
+                    if let Some((now, peak)) = ::native::gpu::mem_report_vram() {
+                        if peak >= self.stats.vram_peak_said + (128 << 20) {
+                            self.stats.vram_peak_said = peak;
+                            let (bl, ..) = ::native::gpu::buffer_census();
+                            crate::info!("native exec: video memory's peak {} MiB at flip {} (now {} MiB): the images {} MiB (their slabs {} MiB, {} MiB of it free), the mirror's blocks {} MiB ({} MiB of pages), buffers {} MiB; {}", peak >> 20, self.flips, now >> 20, self.ex.images.bytes >> 20, self.ex.images.slab_bytes >> 20, self.ex.images.slab_bytes.saturating_sub(self.ex.images.slab_used()) >> 20, self.ex.mirror.held_bytes() >> 20, (self.ex.mirror.pages * self.ex.mirror.page) >> 20, bl >> 20, ::native::gpu::mem_report_line().unwrap_or_default());
+                        }
+                    }
                     if self.flips % 300 == 0 {
                         let mut by = [0u64; 256];
                         let (mb, mp) = (self.ex.mirror.base, self.ex.mirror.page);
@@ -17622,6 +17733,11 @@ fn run(rx: Receiver<Msg>) {
                     g.tick(phys);
                 }
                 let budget = device_budget();
+                // (Video memory's limit for the gate, `::native::gpu::vram_fits`: the budget less a
+                // 32nd of it, at least 128 MiB, for the driver's own allocations between looks.)
+                if let Some((u, b)) = budget.filter(|b| b.1 > 0) {
+                    ::native::gpu::set_vram_limit(b.saturating_sub((b / 32).max(128 << 20)), u);
+                }
                 // (Alone mode: short of commit, the executor's video memory given back sooner
                 // instead of sitting out frames: it is the title's only GPU, and the submissions
                 // dropped while it sat out never wrote the labels the title waits on, which froze

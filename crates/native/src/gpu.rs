@@ -212,6 +212,10 @@ pub struct Mirror {
     /// The sparse page (the memory requirements' alignment).
     pub page: u64,
     mem_type: u32,
+    /// The memory type in system memory its blocks go to when video memory is at its limit
+    /// (`vram_fits`), and which blocks are there.
+    sys_type: Option<u32>,
+    sys: Vec<bool>,
     blocks: Vec<vk::DeviceMemory>,
     /// The next free offset in the last block.
     next: u64,
@@ -227,12 +231,36 @@ pub struct Mirror {
     live: Vec<u32>,
     free_by: Vec<Vec<u64>>,
     fill: Option<u32>,
+    /// A plain buffer over each block's memory, for the GPU's copies of pages moved from block to
+    /// block (`plan_moves`); null where it could not be made.
+    block_bufs: Vec<vk::Buffer>,
     /// The written-bit map bound beside the mirror's pages (`MarksMap`), when it is sparse.
     pub marks: Option<MarksMap>,
 }
 
 /// Device memory a mirror takes at once for its pages.
 pub const MIRROR_BLOCK: u64 = 64 << 20;
+
+/// A mirror page's move from block to block (`Mirror::plan_moves`): its index from the mirror's
+/// base, its slot (block, offset) now and the one it moves to.
+pub struct PageMove {
+    pub page: u64,
+    pub from: (u32, u64),
+    pub to: (u32, u64),
+}
+
+/// A plain buffer over a whole mirror block (`Mirror::block_bufs`), for the GPU's copies between
+/// blocks; null if it cannot be made there.
+fn block_buffer(gpu: &Gpu, m: vk::DeviceMemory) -> vk::Buffer {
+    let ci = vk::BufferCreateInfo::default().size(MIRROR_BLOCK).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let Ok(b) = (unsafe { gpu.device.create_buffer(&ci, None) }) else { return vk::Buffer::null() };
+    let req = unsafe { gpu.device.get_buffer_memory_requirements(b) };
+    if req.size > MIRROR_BLOCK || unsafe { gpu.device.bind_buffer_memory(b, m, 0) }.is_err() {
+        unsafe { gpu.device.destroy_buffer(b, None) };
+        return vk::Buffer::null();
+    }
+    b
+}
 
 /// Device memory the written-bit map takes at once for its pages.
 pub const MARKS_BLOCK: u64 = 16 << 20;
@@ -351,15 +379,54 @@ impl Mirror {
     /// A slot pages given back left (`unclaim`): the block filled last while it has one, else
     /// the block with the most pages bound among those with one.
     fn take_slot(&mut self) -> Option<(u32, u64)> {
-        let b = match self.fill.filter(|&b| !self.free_by[b as usize].is_empty()) {
+        // (Video memory's blocks first; a block in system memory only while video memory has no
+        // room for a new one, `vram_fits`.)
+        let b = match self.fill.filter(|&b| !self.free_by[b as usize].is_empty() && !self.sys[b as usize]) {
             Some(b) => b,
             None => {
-                let b = (0..self.free_by.len()).filter(|&i| !self.free_by[i].is_empty()).max_by_key(|&i| (self.live[i], std::cmp::Reverse(i)))? as u32;
+                let b = (0..self.free_by.len()).filter(|&i| !self.free_by[i].is_empty()).max_by_key(|&i| (!self.sys[i], self.live[i], std::cmp::Reverse(i)))? as u32;
+                if self.sys[b as usize] && vram_fits(MIRROR_BLOCK) {
+                    return None;
+                }
                 self.fill = Some(b);
                 b
             }
         };
         self.free_by[b as usize].pop().map(|off| (b, off))
+    }
+
+    /// A new block of the mirror's memory, the last (new pages' bump block): in video memory
+    /// while it has room, else in system memory where the mirror's buffer allows (`vram_fits`);
+    /// the last block's slots left put in its free list.
+    fn new_block(&mut self, gpu: &Gpu) -> Result<(), String> {
+        if let Some(last) = self.blocks.len().checked_sub(1) {
+            if self.blocks[last] != vk::DeviceMemory::null() {
+                let mut o = self.next;
+                while o + self.page <= MIRROR_BLOCK {
+                    self.free_by[last].push(o);
+                    o += self.page;
+                }
+            }
+        }
+        let fits = vram_fits(MIRROR_BLOCK);
+        let spill = if fits { None } else { self.sys_type };
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(spill.unwrap_or(self.mem_type)).push_next(&mut flags), None) }, "mirror block")?;
+        vram_note(MIRROR_BLOCK, spill.is_some(), !fits);
+        self.blocks.push(m);
+        self.sys.push(spill.is_some());
+        self.block_bufs.push(block_buffer(gpu, m));
+        self.live.push(0);
+        self.free_by.push(Vec::new());
+        self.next = 0;
+        Ok(())
+    }
+
+    /// The mirror's blocks in system memory now (`new_block`), and the pages bound there.
+    pub fn sys_census(&self) -> (u64, u64) {
+        let n = (0..self.blocks.len()).filter(|&b| self.sys[b] && self.blocks[b] != vk::DeviceMemory::null()).count() as u64;
+        let pages: u64 = (0..self.blocks.len()).filter(|&b| self.sys[b] && self.blocks[b] != vk::DeviceMemory::null()).map(|b| self.live[b] as u64).sum();
+        (n, pages)
     }
 
     /// Whether the page holding `guest` is bound now (a lost device's faulting address).
@@ -406,13 +473,11 @@ impl Mirror {
             let (bi, off) = match self.take_slot() {
                 Some(s) => s,
                 None => {
-                    if self.next + self.page > MIRROR_BLOCK {
-                        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                        let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "mirror block")?;
-                        self.blocks.push(m);
-                        self.live.push(0);
-                        self.free_by.push(Vec::new());
-                        self.next = 0;
+                    // (A bump block in system memory left for a new one in video memory once it
+                    // has room again, `new_block`.)
+                    let sys_last = self.sys.last().copied().unwrap_or(false);
+                    if self.next + self.page > MIRROR_BLOCK || (sys_last && vram_fits(MIRROR_BLOCK)) {
+                        self.new_block(gpu)?;
                     }
                     let off = self.next;
                     self.next += self.page;
@@ -445,7 +510,7 @@ impl Mirror {
     /// Pages (indices from the mirror's base) given back: unbound at the next bind, their slots
     /// taken by later pages; the blocks no page uses any more returned, to be freed once the GPU
     /// has passed the unbind (not the block new pages are taken from). Pages not bound are left.
-    pub fn unclaim(&mut self, pages: &[u64]) -> Vec<vk::DeviceMemory> {
+    pub fn unclaim(&mut self, pages: &[u64]) -> Vec<(vk::DeviceMemory, vk::Buffer)> {
         for &p in pages {
             let (w, b) = ((p / 64) as usize, p % 64);
             if w >= self.bound.len() || self.bound[w] & (1 << b) == 0 {
@@ -463,11 +528,17 @@ impl Mirror {
             self.live[bi as usize] -= 1;
             self.free_by[bi as usize].push(off);
         }
+        self.free_empty()
+    }
+
+    /// The blocks no page uses any more but the last (new pages' bump block): out of the mirror,
+    /// returned with their buffers to be freed once the GPU has passed the bind that unbinds them.
+    fn free_empty(&mut self) -> Vec<(vk::DeviceMemory, vk::Buffer)> {
         let mut freed = Vec::new();
         let last = self.blocks.len().saturating_sub(1);
         for bi in 0..self.blocks.len() {
             if bi != last && self.live[bi] == 0 && self.blocks[bi] != vk::DeviceMemory::null() {
-                freed.push(self.blocks[bi]);
+                freed.push((self.blocks[bi], std::mem::replace(&mut self.block_bufs[bi], vk::Buffer::null())));
                 self.blocks[bi] = vk::DeviceMemory::null();
                 self.free_by[bi].clear();
                 if self.fill == Some(bi as u32) {
@@ -476,6 +547,150 @@ impl Mirror {
             }
         }
         freed
+    }
+
+    /// Moves for the pages of blocks `from` (`compact_blocks`) into the other blocks' free slots,
+    /// the block filled last first, then the fullest: each new slot taken now (out of its block's
+    /// free list, counted live there), so nothing else takes it; fewer when those run out. The
+    /// pages stay bound where they are until `commit_moves`, after the GPU's copies (`copies`).
+    pub fn plan_moves(&mut self, from: &[u32]) -> Vec<PageMove> {
+        let mut moves = Vec::new();
+        let mut pages: Vec<(u64, (u32, u64))> = self.slot.iter().filter(|(_, s)| from.contains(&s.0)).map(|(&p, &s)| (p, s)).collect();
+        pages.sort_unstable();
+        for (page, at) in pages {
+            if self.block_bufs.get(at.0 as usize).is_none_or(|b| *b == vk::Buffer::null()) {
+                continue;
+            }
+            let to = self.fill.filter(|f| !from.contains(f) && !self.sys[*f as usize] && !self.free_by[*f as usize].is_empty() && self.block_bufs[*f as usize] != vk::Buffer::null()).or_else(|| {
+                (0..self.free_by.len()).filter(|&i| !from.contains(&(i as u32)) && !self.sys[i] && !self.free_by[i].is_empty() && self.block_bufs[i] != vk::Buffer::null()).max_by_key(|&i| (self.live[i], std::cmp::Reverse(i))).map(|i| i as u32)
+            });
+            let Some(tb) = to else { break };
+            self.fill = Some(tb);
+            let Some(off) = self.free_by[tb as usize].pop() else { break };
+            self.live[tb as usize] += 1;
+            moves.push(PageMove { page, from: at, to: (tb, off) });
+        }
+        moves
+    }
+
+    /// The GPU's copies for `moves`: by (source block's buffer, destination block's buffer), their
+    /// regions.
+    pub fn copies(&self, moves: &[PageMove]) -> Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> {
+        let mut out: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+        for m in moves {
+            let (s, d) = (self.block_bufs[m.from.0 as usize], self.block_bufs[m.to.0 as usize]);
+            let r = vk::BufferCopy { src_offset: m.from.1, dst_offset: m.to.1, size: self.page };
+            match out.iter_mut().find(|x| x.0 == s && x.1 == d) {
+                Some(x) => x.2.push(r),
+                None => out.push((s, d, vec![r])),
+            }
+        }
+        out
+    }
+
+    /// `moves` made, their copies submitted: each page bound at its new slot at the next bind,
+    /// which must wait for the work before it (the copies among it, `Exec::bind_after_work`), its
+    /// old slot free; the blocks left empty returned with their buffers (`free_empty`).
+    pub fn commit_moves(&mut self, moves: &[PageMove]) -> Vec<(vk::DeviceMemory, vk::Buffer)> {
+        for m in moves {
+            self.slot.insert(m.page, m.to);
+            self.live[m.from.0 as usize] -= 1;
+            self.free_by[m.from.0 as usize].push(m.from.1);
+            self.pending.push(vk::SparseMemoryBind { resource_offset: m.page * self.page, size: self.page, memory: self.blocks[m.to.0 as usize], memory_offset: m.to.1, flags: vk::SparseMemoryBindFlags::empty() });
+        }
+        self.free_empty()
+    }
+
+    /// Pages bound at a block's slot now that the GPU's copies have not moved yet (`plan_moves`).
+    pub fn pending_binds_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Free slots in the blocks held, bytes: pages given back leave them until new pages take
+    /// them, and a block's memory goes only once none of its pages is left (`compact_blocks`).
+    pub fn holes(&self) -> u64 {
+        let last = self.blocks.len().saturating_sub(1);
+        let mut n = 0u64;
+        for b in 0..self.blocks.len() {
+            if self.blocks[b] == vk::DeviceMemory::null() {
+                continue;
+            }
+            n += self.free_by[b].len() as u64;
+            if b == last {
+                n += (MIRROR_BLOCK - self.next) / self.page;
+            }
+        }
+        n * self.page
+    }
+
+    /// Blocks to empty so their memory can go (NATIVE-DESIGN.md 11): the emptiest first, not the
+    /// block new pages are taken from nor the last one, while the other blocks' free slots hold
+    /// their pages with a quarter block to spare; at most `max` blocks, each with its pages bound
+    /// now (indices from the mirror's base). Their pages given back are copied in again at their
+    /// next take into the fuller blocks' slots (`take_slot`).
+    pub fn compact_blocks(&self, max: usize) -> Vec<(u32, Vec<u64>)> {
+        let per = MIRROR_BLOCK / self.page;
+        let last = self.blocks.len().saturating_sub(1);
+        // (Blocks in system memory first, `new_block`: their pages moved into video memory's free
+        // slots, never into another of them, `plan_moves`.)
+        let mut cand: Vec<(bool, u32, u32)> = (0..self.blocks.len()).filter(|&b| b != last && Some(b as u32) != self.fill && self.blocks[b] != vk::DeviceMemory::null() && self.live[b] > 0).map(|b| (!self.sys[b], self.live[b], b as u32)).collect();
+        cand.sort_unstable();
+        let mut free = self.video_free_slots();
+        let mut out: Vec<u32> = Vec::new();
+        for (video, live, b) in cand {
+            if out.len() >= max {
+                break;
+            }
+            let own = if video { self.free_by[b as usize].len() as u64 } else { 0 };
+            let others = free.saturating_sub(own);
+            if others < live as u64 + if video { per / 4 } else { 0 } {
+                if video {
+                    break;
+                }
+                continue;
+            }
+            free = others - live as u64;
+            out.push(b);
+        }
+        if out.is_empty() {
+            return Vec::new();
+        }
+        let mut pages: Vec<(u32, Vec<u64>)> = out.iter().map(|&b| (b, Vec::new())).collect();
+        for (&p, &(b, _)) in &self.slot {
+            if let Some(e) = pages.iter_mut().find(|e| e.0 == b) {
+                e.1.push(p);
+            }
+        }
+        pages
+    }
+
+    /// Free slots in the blocks in video memory, pages (the bump block's rest too, as `holes`).
+    fn video_free_slots(&self) -> u64 {
+        let last = self.blocks.len().saturating_sub(1);
+        (0..self.blocks.len()).filter(|&b| !self.sys[b] && self.blocks[b] != vk::DeviceMemory::null()).map(|b| self.free_by[b].len() as u64 + if b == last { (MIRROR_BLOCK - self.next) / self.page } else { 0 }).sum()
+    }
+
+    /// Room in video memory's blocks for the pages of the blocks in system memory, made while video
+    /// memory has room (`vram_fits`, a block to spare): new blocks there, each slot of theirs in
+    /// their free list (`plan_moves` takes from those). Returns the blocks made.
+    pub fn grow_for_sys(&mut self, gpu: &Gpu) -> Result<u32, String> {
+        let (_, want) = self.sys_census();
+        let mut made = 0;
+        while want > 0 && self.video_free_slots() < want && vram_fits(2 * MIRROR_BLOCK) {
+            self.new_block(gpu)?;
+            let last = self.blocks.len() - 1;
+            if self.sys[last] {
+                break;
+            }
+            let mut o = self.next;
+            while o + self.page <= MIRROR_BLOCK {
+                self.free_by[last].push(o);
+                o += self.page;
+            }
+            self.next = MIRROR_BLOCK;
+            made += 1;
+        }
+        Ok(made)
     }
 
     /// The pages bound now (indices from the mirror's base).
@@ -640,6 +855,11 @@ impl Mirror {
             if self.buffer != vk::Buffer::null() {
                 gpu.device.destroy_buffer(self.buffer, None);
             }
+            for b in self.block_bufs.drain(..) {
+                if b != vk::Buffer::null() {
+                    gpu.device.destroy_buffer(b, None);
+                }
+            }
             for m in self.blocks.drain(..) {
                 if m != vk::DeviceMemory::null() {
                     gpu.device.free_memory(m, None);
@@ -724,6 +944,180 @@ fn buf_note(memory: vk::DeviceMemory, mapped: bool, size: u64, add: bool, at: Op
         BUF_CENSUS[i].fetch_sub(size, Relaxed);
         BUF_CENSUS[i + 1].fetch_sub(1, Relaxed);
     }
+}
+
+/// Video memory's limit for the executor's own allocations (bytes; 0 while none is known): the
+/// device's budget (`DS_NATIVE_VRAM_BUDGET_MIB` a lower one) less a margin, set by the runtime's
+/// memory thread (`set_vram_limit`). Past the budget drivers still allocate, then page the
+/// process's memory and lose the device (main's player reports): what would go past it goes to
+/// system memory where the resource allows (`vram_fits`, NATIVE-DESIGN.md 11).
+static VRAM_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The device-local heaps' use at the budget's last probe and our allocations since, for a
+/// driver without the report (`mem_report_vram`).
+static VRAM_PROBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VRAM_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Allocations put in system memory as video memory was at its limit (count, bytes), and those
+/// made in video memory past it all the same (none of the resource's types in system memory, or
+/// the GPU's own images; count, bytes).
+pub static VRAM_PAST: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `DS_NATIVE_VRAM_GATE=1`: allocations past video memory's limit put in system memory where the
+/// resource allows (being measured; off: made in video memory as before).
+pub fn vram_gate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_VRAM_GATE").ok().as_deref() == Some("1"))
+}
+
+/// Video memory's limit (`VRAM_LIMIT`) and the use the budget's probe gave, from the runtime's
+/// memory thread.
+pub fn set_vram_limit(limit: u64, probed: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    VRAM_LIMIT.store(limit, Relaxed);
+    VRAM_PROBED.store(probed, Relaxed);
+    VRAM_SINCE.store(0, Relaxed);
+}
+
+/// Video memory's limit for the executor's allocations, bytes (0: none known).
+pub fn vram_limit() -> u64 {
+    VRAM_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `need` more bytes of video memory stay within its limit: by the driver's report of
+/// the device-local heaps' live bytes where there is one, else by the budget's last probe and our
+/// allocations since; true while no limit is known or with the gate off.
+pub fn vram_fits(need: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let lim = VRAM_LIMIT.load(Relaxed);
+    if lim == 0 || !vram_gate_on() {
+        return true;
+    }
+    let used = match mem_report_vram() {
+        Some((now, _)) => now,
+        None => VRAM_PROBED.load(Relaxed) + VRAM_SINCE.load(Relaxed),
+    };
+    used.saturating_add(need) <= lim
+}
+
+/// An allocation of `bytes` the gate looked at: put in system memory (`spilled`), or made in video
+/// memory, past its limit or not (`past`).
+pub fn vram_note(bytes: u64, spilled: bool, past: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if spilled {
+        VRAM_PAST[0].fetch_add(1, Relaxed);
+        VRAM_PAST[1].fetch_add(bytes, Relaxed);
+        return;
+    }
+    VRAM_SINCE.fetch_add(bytes, Relaxed);
+    if past {
+        VRAM_PAST[2].fetch_add(1, Relaxed);
+        VRAM_PAST[3].fetch_add(bytes, Relaxed);
+    }
+}
+
+/// The device's memory as its driver reports it (VK_EXT_device_memory_report, `mem_report_line`):
+/// every allocation, ours and the driver's own (pipelines, pools, the swapchain, its internal
+/// heaps), by kind of object and heap, so the process's video memory is named whole beside the
+/// executor's own census (NATIVE-DESIGN.md 11). `DS_NATIVE_MEM_REPORT=0`: not asked for.
+#[derive(Default)]
+struct MemReport {
+    /// Each live allocation's (kind of object, heap with bit 31 for imports, bytes).
+    live: std::collections::HashMap<u64, (i32, u32, u64)>,
+    /// Live bytes and allocations by (kind of object, heap with bit 31 for imports).
+    by: std::collections::HashMap<(i32, u32), (u64, u64)>,
+    /// The peak of each heap's live bytes (imports apart), and allocations the driver refused.
+    peak: std::collections::HashMap<u32, u64>,
+    now: std::collections::HashMap<u32, u64>,
+    failed: u64,
+}
+
+static MEM_REPORT: std::sync::Mutex<Option<MemReport>> = std::sync::Mutex::new(None);
+
+/// The device-local heaps (a bit each), for `mem_report_line`.
+static LOCAL_HEAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "system" fn mem_report_cb(d: *const vk::DeviceMemoryReportCallbackDataEXT<'_>, _user: *mut std::ffi::c_void) {
+    let Some(d) = (unsafe { d.as_ref() }) else { return };
+    type E = vk::DeviceMemoryReportEventTypeEXT;
+    let mut g = MEM_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let r = g.get_or_insert_with(MemReport::default);
+    match d.ty {
+        E::ALLOCATE | E::IMPORT => {
+            let heap = d.heap_index | if d.ty == E::IMPORT { 1 << 31 } else { 0 };
+            r.live.insert(d.memory_object_id, (d.object_type.as_raw(), heap, d.size));
+            let e = r.by.entry((d.object_type.as_raw(), heap)).or_default();
+            e.0 += d.size;
+            e.1 += 1;
+            if d.ty == E::ALLOCATE {
+                let n = r.now.entry(d.heap_index).or_default();
+                *n += d.size;
+                let n = *n;
+                let p = r.peak.entry(d.heap_index).or_default();
+                *p = (*p).max(n);
+            }
+        }
+        E::FREE | E::UNIMPORT => {
+            if let Some((t, heap, size)) = r.live.remove(&d.memory_object_id) {
+                if let Some(e) = r.by.get_mut(&(t, heap)) {
+                    e.0 = e.0.saturating_sub(size);
+                    e.1 = e.1.saturating_sub(1);
+                }
+                if heap >> 31 == 0 {
+                    if let Some(n) = r.now.get_mut(&heap) {
+                        *n = n.saturating_sub(size);
+                    }
+                }
+            }
+        }
+        E::ALLOCATION_FAILED => r.failed += 1,
+        _ => {}
+    }
+}
+
+/// The device-local heaps' live bytes and the highest they have been, as the driver reports them
+/// (`MemReport`); None when not reported.
+pub fn mem_report_vram() -> Option<(u64, u64)> {
+    let g = MEM_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let r = g.as_ref()?;
+    let local = LOCAL_HEAPS.load(std::sync::atomic::Ordering::Relaxed);
+    let on = |h: u32| local >> (h & 31) & 1 != 0;
+    let now = r.now.iter().filter(|(h, _)| on(**h)).map(|(_, n)| *n).sum();
+    let peak = r.peak.iter().filter(|(h, _)| on(**h)).map(|(_, p)| *p).max().unwrap_or(0);
+    Some((now, peak))
+}
+
+/// The device's memory as its driver reports it (`MemReport`): video memory by kind of object
+/// (MiB and count, the largest first; the executor's own allocations are DEVICE_MEMORY), its peak,
+/// the system memory heaps' total and the imports of host memory; None when not reported.
+pub fn mem_report_line() -> Option<String> {
+    let g = MEM_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+    let r = g.as_ref()?;
+    let local = LOCAL_HEAPS.load(std::sync::atomic::Ordering::Relaxed);
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let mut vram: Vec<(u64, u64, i32)> = Vec::new();
+    let (mut vsum, mut host, mut imports, mut nimp) = (0u64, 0u64, 0u64, 0u64);
+    let mut kinds: std::collections::HashMap<i32, (u64, u64)> = std::collections::HashMap::new();
+    for (&(t, heap), &(b, n)) in &r.by {
+        if heap >> 31 != 0 {
+            imports += b;
+            nimp += n;
+        } else if local >> (heap & 31) & 1 != 0 {
+            vsum += b;
+            let e = kinds.entry(t).or_default();
+            e.0 += b;
+            e.1 += n;
+        } else {
+            host += b;
+        }
+    }
+    for (t, (b, n)) in kinds {
+        if b > 0 {
+            vram.push((b, n, t));
+        }
+    }
+    vram.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let peak: u64 = r.peak.iter().filter(|(h, _)| local >> (**h & 31) & 1 != 0).map(|(_, p)| *p).max().unwrap_or(0);
+    let v: Vec<String> = vram.iter().take(8).map(|&(b, n, t)| format!("{:?} {:.0} MiB ({n})", vk::ObjectType::from_raw(t), mib(b))).collect();
+    Some(format!("video memory {:.0} MiB (at most {:.0} so far): {}; system memory {:.0} MiB; host memory imported {:.0} MiB ({nimp}); refused {}", mib(vsum), mib(peak), v.join(", "), mib(host), mib(imports), r.failed))
 }
 
 pub struct Buffer {
@@ -975,6 +1369,21 @@ impl Gpu {
         if memory_budget {
             ext_names.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        // (The device's memory as its driver reports it, ours and its own: `mem_report_line`.)
+        let want_report = has_ext(ash::ext::device_memory_report::NAME) && std::env::var("DS_NATIVE_MEM_REPORT").ok().as_deref() != Some("0") && {
+            let mut q = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            q.device_memory_report == vk::TRUE
+        };
+        if want_report {
+            ext_names.push(ash::ext::device_memory_report::NAME.as_ptr());
+            let mp = unsafe { instance.get_physical_device_memory_properties(pick) };
+            let bits = (0..mp.memory_heap_count as usize).filter(|&i| mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).fold(0u32, |a, i| a | 1 << i);
+            LOCAL_HEAPS.store(bits, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default().device_memory_report(true);
+        let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(mem_report_cb));
         // Graphics pipeline libraries (VK_EXT_graphics_pipeline_library with VK_KHR_pipeline_library):
         // graphics pipelines by stage, `exec::GfxLibs` (NATIVE-DESIGN.md 9 step 4), where the
         // device links them fast and lets the stages' interpolation differ.
@@ -1090,6 +1499,9 @@ impl Gpu {
         if want_gpl {
             dinfo = dinfo.push_next(&mut gpl_f);
         }
+        if want_report {
+            dinfo = dinfo.push_next(&mut report_f).push_next(&mut report_ci);
+        }
         if want_pbin {
             dinfo = dinfo.push_next(&mut m5);
             // (The extension's own structures, chained by hand.)
@@ -1169,6 +1581,15 @@ impl Gpu {
     /// A device-local memory type among `bits`.
     pub fn device_memory_type(&self, bits: u32) -> Option<u32> {
         self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
+    /// A memory type in system memory among `bits` (not device-local), one the CPU does not map
+    /// first: where a resource goes when video memory is at its limit (`vram_fits`). None on a
+    /// device whose every type is device-local (one memory for both).
+    pub fn system_memory_type(&self, bits: u32) -> Option<u32> {
+        (0..self.mem.memory_type_count)
+            .filter(|&i| bits & (1 << i) != 0 && !self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+            .min_by_key(|&i| self.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
     }
 
     /// A buffer usable as storage and by device address; host-visible and
@@ -1561,7 +1982,7 @@ impl Gpu {
         let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, marks: None })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type: self.system_memory_type(req.memory_type_bits), sys: Vec::new(), blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`

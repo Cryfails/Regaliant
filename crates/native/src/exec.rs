@@ -633,7 +633,7 @@ fn ring_vram_on() -> bool {
 /// the lanes (NATIVE-DESIGN.md 7m) need many more. Nothing else uses the queue while the executor
 /// plays (`Gpu::run` and the waited binds are the tools' and the set-up's); the executor's end
 /// stops the thread before it waits for the device.
-fn submit_thread_on() -> bool {
+pub fn submit_thread_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_SUBMIT_THREAD").ok().as_deref() != Some("0"))
 }
@@ -641,8 +641,8 @@ fn submit_thread_on() -> bool {
 /// A queue operation for the `Submitter`.
 enum QOp {
     /// The mirror's binds on `buffer` (the graphics queue's) and the sparse textures', signalling
-    /// `sem` at `value`.
-    Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64 },
+    /// `sem` at `value`, after `waits` (none but for pages moved, `Exec::bind_after_work`).
+    Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64, waits: Vec<(vk::Semaphore, u64)> },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
     /// `value`, once the host writes begun before `host` are done (`host_writes`).
     Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64, host: u64 },
@@ -702,12 +702,13 @@ impl Submitter {
                             results = Some(r);
                             Ok(())
                         }
-                        QOp::Bind { sb, sem, value } => {
+                        QOp::Bind { sb, sem, value, waits } => {
                             let bi = sb.infos();
                             let (ii, io) = sb.image_infos();
                             let (sems, vals) = ([sem], [value]);
-                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
-                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).image_binds(&ii).image_opaque_binds(&io).signal_semaphores(&sems).push_next(&mut ts)];
+                            let (wsems, wvals): (Vec<vk::Semaphore>, Vec<u64>) = waits.iter().copied().unzip();
+                            let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals).wait_semaphore_values(&wvals);
+                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).image_binds(&ii).image_opaque_binds(&io).wait_semaphores(&wsems).signal_semaphores(&sems).push_next(&mut ts)];
                             let tb = Instant::now();
                             let r = {
                                 let _q = crate::gpu::queue_lock();
@@ -1088,6 +1089,13 @@ pub struct Stats {
     pub wait_ns: u64,
     pub binds: u64,
     pub bind_ns: u64,
+    /// Binds made to wait for the work submitted before them (`bind_after_work`), and the mirror's
+    /// pages moved and blocks freed by `mirror_compact`.
+    pub binds_after_work: u64,
+    pub mirror_moved_pages: u64,
+    pub mirror_blocks_freed: u64,
+    /// Blocks of video memory made for the pages of the mirror's blocks in system memory.
+    pub mirror_grown_for_sys: u64,
     /// Dispatches and draws recorded under a COND_EXEC's condition.
     pub conditional: u64,
     /// Record words copied from the mirror before their command (`rec_loads`).
@@ -1610,6 +1618,9 @@ pub struct Exec {
     /// The sparse textures' binds since the last submission (`make_texture`, `bind_parts`), sent
     /// with the mirror's before it: (their parts', their mip tails').
     pub(crate) img_binds: (Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)>, Vec<(vk::Image, Vec<vk::SparseMemoryBind>)>),
+    /// The next bind waits for every lane's work submitted before it: the mirror's pages moved out
+    /// of a block to empty it may still be read where they were (`Mirror::compact_blocks`).
+    pub bind_after_work: bool,
     /// Formats and usages a sparse texture can be made of, as the device answered.
     pub(crate) sparse_fmt: std::collections::HashMap<(vk::Format, vk::ImageUsageFlags, bool), bool>,
     /// Why sparse textures were made whole instead (`make_texture`), and how often.
@@ -1845,7 +1856,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2020,8 +2031,58 @@ impl Exec {
     pub fn mirror_release(&mut self, pages: &[u64]) -> u64 {
         let before = self.mirror.pages;
         let freed = self.mirror.unclaim(pages);
-        self.retire_mem_pending.extend(freed.into_iter().map(|m| (m, vk::Buffer::null())));
+        self.retire_mem_pending.extend(freed);
         before - self.mirror.pages
+    }
+
+    /// Under video memory's pressure (NATIVE-DESIGN.md 11): the mirror's emptiest blocks emptied
+    /// by moving their pages on the GPU into the other blocks' free slots (at most `max` blocks,
+    /// `Mirror::compact_blocks`): the work so far submitted, then the pages copied block to block
+    /// in a submission of their own, then bound at their new slots by a bind that waits for all of
+    /// that (`bind_after_work`), the blocks left empty freed once the GPU has passed it. Pages
+    /// given back leave free slots only new pages fill, and a block's memory goes only once none
+    /// of its pages is left: at an 8 GB card's budget the blocks held 0.13-0.67 GB more than the
+    /// pages (run -234955). The pages keep their contents (the GPU's results among them) and
+    /// their addresses. Returns the pages moved and the blocks freed.
+    pub fn mirror_compact(&mut self, max: usize) -> Result<(u64, u64), String> {
+        if !submit_thread_on() {
+            return Ok((0, 0));
+        }
+        // (Blocks put in system memory as video memory was at its limit, `Mirror::new_block`:
+        // their pages moved first, into new blocks of video memory while it has room for them.)
+        if self.mirror.sys_census().0 > 0 {
+            let made = self.mirror.grow_for_sys(&self.gpu)?;
+            self.stats.mirror_grown_for_sys += made as u64;
+        }
+        let from: Vec<u32> = self.mirror.compact_blocks(max).into_iter().map(|(b, _)| b).collect();
+        if from.is_empty() {
+            return Ok((0, 0));
+        }
+        // (The work recorded so far submitted with its binds: the copies read what it wrote.)
+        self.flush()?;
+        let moves = self.mirror.plan_moves(&from);
+        if moves.is_empty() {
+            return Ok((0, 0));
+        }
+        let copies = self.mirror.copies(&moves);
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe {
+            for (src, dst, regions) in &copies {
+                self.rc.cmd_copy_buffer(cb, *src, *dst, regions);
+            }
+        }
+        self.need_full();
+        // (The copies submitted before the pages are bound anew: nothing reads or writes them in
+        // between, the next bind waiting for both lanes' work, the next submissions for the bind.)
+        self.flush()?;
+        let freed = self.mirror.commit_moves(&moves);
+        let n = freed.len() as u64;
+        self.retire_mem_pending.extend(freed);
+        self.bind_after_work = true;
+        self.stats.mirror_moved_pages += moves.len() as u64;
+        self.stats.mirror_blocks_freed += n;
+        Ok((moves.len() as u64, n))
     }
 
     /// Lane `l`'s free command buffers (`lane`).
@@ -3418,7 +3479,20 @@ impl Exec {
             match sb {
                 Some(sb) => {
                     let (sem, value) = (self.bind_timeline, self.bind_value + 1);
-                    self.sub_send(QOp::Bind { sb, sem, value })?;
+                    // (Pages moved out of a block to empty it, `Mirror::compact_blocks`: unbound
+                    // or bound elsewhere only after every lane's work submitted before them, which
+                    // may still read them where they were.)
+                    let mut waits = Vec::new();
+                    if std::mem::take(&mut self.bind_after_work) {
+                        if self.value > 0 {
+                            waits.push((self.timeline, self.value));
+                        }
+                        if self.l1_value > 0 && self.l1_timeline != vk::Semaphore::null() {
+                            waits.push((self.l1_timeline, self.l1_value));
+                        }
+                        self.stats.binds_after_work += 1;
+                    }
+                    self.sub_send(QOp::Bind { sb, sem, value, waits })?;
                     true
                 }
                 None => false,

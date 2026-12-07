@@ -267,6 +267,9 @@ pub struct Imports {
     /// Entries written late so far (`entries`).
     pub entries_late: u64,
     pub dropped: u64,
+    /// Imports given back unused (`release_idle`): their count and bytes so far.
+    pub idle_released: u64,
+    pub idle_bytes: u64,
     /// Imports made over a mapping change before their install, freed unused (`service`).
     pub early: u64,
     /// The worker (`worker`) and its stop.
@@ -306,7 +309,7 @@ impl Imports {
                 None
             }
         };
-        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, early: 0, stop, worker }
+        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, idle_released: 0, idle_bytes: 0, early: 0, stop, worker }
     }
 
     pub fn live(&self) -> usize {
@@ -396,6 +399,39 @@ impl Imports {
     /// New imports' table entries wait to be written (`entries`).
     pub fn has_entries(&self) -> bool {
         !self.entries.is_empty()
+    }
+
+    /// The live imports installed at or before executor flip `made_by` whose guest range `idle`
+    /// says the walk has not used for long (NATIVE-DESIGN.md 11): each import pins its window's
+    /// pages, and they were 4.0-4.5 GB in 1,500-1,700 imports by a walk's end (run -002216), all
+    /// counted in system memory's heap. Their starts, for `release`.
+    pub fn idle(&self, made_by: u64, idle: impl Fn(u64, u64) -> bool) -> Vec<u64> {
+        self.live.iter().filter(|(s, (e, _))| self.made_at.get(s).is_some_and(|m| m.0 <= made_by) && idle(**s, *e)).map(|(&s, _)| s).collect()
+    }
+
+    /// Imports given back as a remap's are (out of the gather's table now, freed once the GPU has
+    /// passed `submitted`, all the work recorded so far, the caller having flushed it): asked for
+    /// again at their next use (the gather's ring, the uploads), the takes meanwhile copying
+    /// without them. Returns their bytes.
+    pub fn release(&mut self, starts: &[u64], submitted: u64, flip: u64) -> u64 {
+        let mut bytes = 0;
+        for &s in starts {
+            if let Some((e, b)) = self.live.remove(&s) {
+                LIVE_BYTES.fetch_sub(e - s, Ordering::Relaxed);
+                self.made_at.remove(&s);
+                self.set_blocks(s, e, None);
+                GRAVES.lock().push((s, e));
+                LIVE.lock().remove(&s);
+                self.graveyard.push((submitted, b, (s, e)));
+                self.grave_flips.push(flip);
+                self.idle_released += 1;
+                self.idle_bytes += e - s;
+                bytes += e - s;
+            }
+        }
+        // (New entries of imports given back are not written later.)
+        self.entries.retain(|x| self.live.get(&x.1).is_some_and(|(e, b)| *e == x.2 && b.address == x.3));
+        bytes
     }
 
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {

@@ -31,6 +31,9 @@
 //!   copy by the transfer path of the same bytes, whole and page by page, and the gather into a
 //!   write-combined buffer: what the turn's ~26 MB of write-backs a flip could take (NATIVE-
 //!   FINDINGS.md 2026-12-05).
+//! - `mem-types` (diagnosis): the device's memory heaps and types, and the types each kind of
+//!   the executor's resources may be put in (one in system memory when video memory is full needs
+//!   a type without DEVICE_LOCAL among its bits).
 //! - `image-test`: the executor's images: several formats, levels, layers
 //!   and a 3D image written level by level and read back.
 //! - `mark-time --hash <h> [--limit <s>] [--forms a,b] [<game folder>]`: the compute program
@@ -65,6 +68,7 @@ fn main() {
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),
+        "mem-types" => mem_types(),
         "host-mirror-test" => host_mirror_test(),
         "translate-prog" => translate_prog(args.collect()),
         "cross-lane-census" => cross_lane_census(args.collect()),
@@ -434,6 +438,80 @@ fn gpu_load(pct: f64, secs: f64, groups: u32, period: f64, each: f64, hold: u64)
         for (b, m) in held {
             device.destroy_buffer(b, None);
             device.free_memory(m, None);
+        }
+    }
+}
+
+/// `mem-types`: the heaps, the types and each resource kind's types (the module's head).
+fn mem_types() {
+    use ash::vk;
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mp = unsafe { gpu.instance.get_physical_device_memory_properties(gpu.pdev) };
+    println!("{}: {} heaps, {} memory types", gpu.name, mp.memory_heap_count, mp.memory_type_count);
+    for h in 0..mp.memory_heap_count as usize {
+        let heap = mp.memory_heaps[h];
+        println!("heap {h}: {} MiB {:?}", heap.size >> 20, heap.flags);
+    }
+    for t in 0..mp.memory_type_count as usize {
+        let ty = mp.memory_types[t];
+        println!("type {t}: heap {} {:?}", ty.heap_index, ty.property_flags);
+    }
+    let kind = |bits: u32| -> String {
+        (0..mp.memory_type_count)
+            .filter(|i| bits & (1 << i) != 0)
+            .map(|i| {
+                let f = mp.memory_types[i as usize].property_flags;
+                format!("{i} ({}{})", if f.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) { "video" } else { "system" }, if f.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) { ", mapped" } else { "" })
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let d = &gpu.device;
+    let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+    for (what, flags) in [("a buffer", vk::BufferCreateFlags::empty()), ("a sparse buffer (the mirror's)", vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)] {
+        let ci = vk::BufferCreateInfo::default().size(1 << 30).usage(usage).flags(flags);
+        match unsafe { d.create_buffer(&ci, None) } {
+            Ok(b) => {
+                let req = unsafe { d.get_buffer_memory_requirements(b) };
+                println!("{what}: types {}; alignment {:#x}", kind(req.memory_type_bits), req.alignment);
+                unsafe { d.destroy_buffer(b, None) };
+            }
+            Err(e) => println!("{what}: not made ({e})"),
+        }
+    }
+    let sampled = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+    let images = [
+        ("a texture (BC7 2048x2048, 12 levels)", vk::Format::BC7_UNORM_BLOCK, 2048, 12, sampled, vk::ImageCreateFlags::empty()),
+        ("a sparse texture (BC7 2048x2048, 12 levels)", vk::Format::BC7_UNORM_BLOCK, 2048, 12, sampled, vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY),
+        ("a colour target (RGBA16F 1920x1080)", vk::Format::R16G16B16A16_SFLOAT, 1920, 1, sampled | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE, vk::ImageCreateFlags::MUTABLE_FORMAT),
+        ("a depth target (D32 1920x1080)", vk::Format::D32_SFLOAT, 1920, 1, sampled | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, vk::ImageCreateFlags::empty()),
+    ];
+    for (what, format, w, levels, u, flags) in images {
+        let h = if w == 1920 { 1080 } else { w };
+        let ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(levels)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(u)
+            .flags(flags)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        match unsafe { d.create_image(&ci, None) } {
+            Ok(i) => {
+                let req = unsafe { d.get_image_memory_requirements(i) };
+                println!("{what}: types {}; {} KiB, alignment {:#x}", kind(req.memory_type_bits), req.size >> 10, req.alignment);
+                unsafe { d.destroy_image(i, None) };
+            }
+            Err(e) => println!("{what}: not made ({e})"),
         }
     }
 }

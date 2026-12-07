@@ -721,6 +721,11 @@ pub trait DrawDevice {
     fn zero_page(&mut self) -> Result<u64, &'static str> {
         Err(refusal::BUFFER_UNRESOLVED)
     }
+    /// Whether a descriptor or a vertex buffer binding may be null (Vulkan robustness2 `nullDescriptor`: reads return zero, writes are
+    /// discarded). A V# of no records is bound so (RDNA 2 ISA Tables 33 and 35: every access of an empty range is out of range).
+    fn null_descriptors(&self) -> bool {
+        false
+    }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
     /// The state commands from `old` to `new`.
@@ -1048,7 +1053,8 @@ impl DrawDevice for VkDraw {
             let (bufs, offs, sizes): (Vec<_>, Vec<_>, Vec<_>) = input.buffers.iter().map(|b| (b.0, b.1, b.2)).fold((Vec::new(), Vec::new(), Vec::new()), |mut acc, b| {
                 acc.0.push(b.0);
                 acc.1.push(b.1);
-                acc.2.push(b.2);
+                // (A null binding, an empty V#: `nullDescriptor` reads 0; its size is not one.)
+                acc.2.push(if b.0 == vk::Buffer::null() { vk::WHOLE_SIZE } else { b.2 });
                 acc
             });
             // (Strides come from the vertex input state, not this command: no `pStrides`.)
@@ -1059,6 +1065,10 @@ impl DrawDevice for VkDraw {
 
     fn fmt_limits(&self) -> super::fmtbuf::Limits {
         super::fmtbuf::device_limits()
+    }
+
+    fn null_descriptors(&self) -> bool {
+        crate::gpu::vk::ctx().robust2_null
     }
 
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
@@ -1630,9 +1640,10 @@ fn texel_index(
     let binding = bindless_binding_of(&program.bindless_slots, stage, res, Some(view_class.code())).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
     // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
-    let slot = table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?;
+    // (A range of no whole element has no view: slot 0 of the array, the null descriptor, `fmtbuf::texel_view`.)
+    let index = if range == 0 { 0 } else { table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?.index };
     // (A class the code does not say: the translation picks its variable by this word of the bind block.)
-    Ok((slot.index, (class == tr::NumClass::Any).then(|| view_class.code()), info))
+    Ok((index, (class == tr::NumClass::Any).then(|| view_class.code()), info))
 }
 
 /// The push set binding of a buffer resource in a bindless program's stored translation.
@@ -2984,7 +2995,10 @@ impl DrawLane {
                 for item in items {
                     if let Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } = *item {
                         if !io.is_written(res) {
-                            ranges.push(io.buffer(res)?.0);
+                            let r = io.buffer(res)?.0;
+                            if r.len > 0 {
+                                ranges.push(r);
+                            }
                         }
                     }
                 }
@@ -3123,7 +3137,8 @@ impl DrawLane {
                             super::fmtbuf::unpacked_ok(v, &mine)?;
                         }
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let va = self.dev.address_of(placed.buffer)? + placed.offset;
+                        // (An empty range: the zero page and no length, every access out of range.)
+                        let va = if placed.buffer == vk::Buffer::null() { self.dev.zero_page()? } else { self.dev.address_of(placed.buffer)? + placed.offset };
                         let len = r.len.min(u64::from(u32::MAX)) as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
@@ -3694,7 +3709,15 @@ impl DrawLane {
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
                         }
-                        let placed = if r.len == 0 { return Err(refusal::BUFFER_EMPTY) } else { cx.io.arena.locate(r)? };
+                        // A V# of no records binds nothing: the null descriptor (`null_buffer`).
+                        let placed = if r.len == 0 {
+                            if !self.dev.null_descriptors() {
+                                return Err(refusal::BUFFER_EMPTY);
+                            }
+                            null_buffer()
+                        } else {
+                            cx.io.arena.locate(r)?
+                        };
                         g.buffers.push(((r.base, r.len), placed));
                     }
                     Item::Image { res, .. } => {
@@ -3766,7 +3789,7 @@ impl DrawLane {
         for n in needs {
             match *n {
                 UseKey::Buffer { base, len, write } => {
-                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)) {
+                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| b.buffer != vk::Buffer::null()) {
                         cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
                         if write {
                             cx.images.memory_written(GuestRange { base, len });
@@ -3905,6 +3928,11 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
     Ok(())
 }
 
+/// What a V# of no records is bound to: no buffer (Vulkan robustness2 `nullDescriptor`; `DrawDevice::null_descriptors`).
+fn null_buffer() -> BufRef {
+    BufRef { buffer: vk::Buffer::null(), offset: 0, len: 0 }
+}
+
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,
 /// the bias that remains, and the resource's info block in the SGPR data (as the old core fills it:
 /// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
@@ -3912,6 +3940,12 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
 fn place_buffer(
     io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, stride: u32, limit: u32, data: &mut [u32],
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
+    // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
+    if placed.buffer == vk::Buffer::null() {
+        let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+        data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
+        return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
+    }
     let off = placed.offset & !(align - 1);
     let bias = placed.offset - off;
     let mut range = (bias + size).next_multiple_of(4);

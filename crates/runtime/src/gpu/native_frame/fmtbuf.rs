@@ -386,14 +386,18 @@ pub fn texel_view(
     if !supports(m.format, want) {
         return Err(refusal::FORMAT_UNSUPPORTED);
     }
+    let bytes = u64::from(m.bytes);
+    let range = len / bytes * bytes;
+    // A range that holds no whole element has no view to make: every access of it is out of range (RDNA 2 ISA, Tables 33 and 35: a load
+    // reads 0, 1 where DST_SEL is SEL_1; a store is dropped), which is what the table's null slot gives (Vulkan robustness2
+    // `nullDescriptor`: reads return zero, writes are discarded; the shader's count word is 0). The caller binds that slot (`range` 0).
+    if range == 0 {
+        let info = TexelInfo { stride: m.bytes, index_scale: if stride == 0 { 0 } else { stride / m.bytes }, count: 0, swizzle: m.swizzle, lead: 0, back: 0 };
+        return Ok((m.format, 0, m.class, info));
+    }
     let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
     let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
     let lead = texel_binding(l, storage, &m, stride, offset, len, &offsets, stored)?;
-    let bytes = u64::from(m.bytes);
-    let range = len / bytes * bytes;
-    if range == 0 {
-        return Err(refusal::TEXEL_RANGE_EMPTY);
-    }
     // The view starts `lead` elements before the V#'s range when the V#'s offset is not one a view may have (`view_lead`).
     let back = lead * bytes;
     // What the shader's bind block says of the resource: the element's size, the count of valid elements (the V#'s records, each

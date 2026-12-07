@@ -2107,11 +2107,12 @@ impl SeamCompute {
                         (Ok(f), Some(v), true) if f.has_form(i, rdna::translate::fmtplan::Form::Texel) => {
                             let (class, _) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
                             let storage = super::bindless::array_kind(slot.binding) == Some(super::bindless::ArrayKind::Storage);
-                            let buf = placed.buf.ok_or(Why::at(super::fmtbuf::refusal::TEXEL_RANGE_EMPTY, base))?;
+                            // (An empty range has no buffer: no view is made, the table's null slot is bound, `texel_view`.)
+                            let buf_offset = placed.buf.map_or(0, |b| b.offset);
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
+                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| Why::at(n, base))?;
                             // (The info block's stride and index limit words, as the shader's texel access reads them.)
                             texel_words = Some((info.stride, info.index_scale, info.count));
                             texel_back = info.back;
@@ -2387,12 +2388,18 @@ impl SeamCompute {
                     }
                     Bound::Buffer { res, binding, placed, back, texel: Some((format, range, class_word)), .. } => {
                         // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
-                        let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
-                        let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
-                        if slot.binding != *binding {
-                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
-                        }
-                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                        // (An empty range, `range` 0: slot 0 of the array, the null descriptor: reads 0, stores are dropped.)
+                        let index = if *range == 0 {
+                            0
+                        } else {
+                            let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
+                            let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
+                            if slot.binding != *binding {
+                                return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                            }
+                            slot.index
+                        };
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = index;
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *class_word;
                     }
                     // A storage image bound per mip level: each level's view is an element of the table's storage array, and the mip block

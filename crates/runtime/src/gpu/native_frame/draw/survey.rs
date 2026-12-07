@@ -239,7 +239,11 @@ impl DrawLane {
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => match io.buffer(res) {
                         Err(n) => out.push(Reason::own(n)),
-                        Ok((r, ..)) if r.len == 0 => out.push(Reason::own(refusal::BUFFER_EMPTY)),
+                        Ok((r, ..)) if r.len == 0 => {
+                            if !self.dev.null_descriptors() {
+                                out.push(Reason::own(refusal::BUFFER_EMPTY));
+                            }
+                        }
                         Ok((r, ..)) => {
                             if let Err(n) = cx.io.arena.locate(r) {
                                 out.push(Reason::own(n));

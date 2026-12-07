@@ -553,6 +553,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         image_uses: Vec::new(),
         compare_pairs: Vec::new(),
         unbounded_store: None,
+        ring_global: false,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         mrt_split: 0,
@@ -719,7 +720,7 @@ fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bin
     named.retain(|(stage, _)| *stage != GfxStage::Vertex);
     let mut ps = ps.unwrap();
     let words = |n: u32| (0..n).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect::<Vec<_>>();
-    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8), table: false }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4), table: false }];
+    ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8), table: false, written: false }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4), table: false, written: false }];
     *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
     r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![])));
     assert_eq!(r.auto(&regs), Verdict::Done);
@@ -747,7 +748,7 @@ fn a_gpu_written_image_in_a_program_that_is_not_bindless_is_refused_by_name() {
     let regs = regs_with(0x10d0980000);
     script_textured(&mut r, 0x1000, 0x10_0100);
     if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
-        ps.gpu_res.push(GpuRes { res: 0, kind: Kind::Image, words: (0..8).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect(), table: false });
+        ps.gpu_res.push(GpuRes { res: 0, kind: Kind::Image, words: (0..8).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect(), table: false, written: false });
     }
     assert_eq!(r.auto(&regs), Verdict::Skip(resolve::refusal::NOT_BINDLESS));
     let log = r.take();

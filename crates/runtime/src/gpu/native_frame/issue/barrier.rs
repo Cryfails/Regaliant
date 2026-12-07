@@ -153,6 +153,12 @@ pub struct VkRecorder {
     ring_reset: bool,
     /// A command read memory no range names (a GPU-resolved read): the next write (a buffer's or an image's) waits for it.
     unbounded_read: bool,
+    /// A command recorded since the last barrier may have written any byte of the arena (`Recorder::write_unbounded`).
+    unbounded_write: bool,
+    /// `dirty` already holds every run of the arena (`write_unbounded` made it so once).
+    all_dirty: bool,
+    /// `written` already holds the whole arena (this frame's).
+    all_written: bool,
     /// The writes to buffers this recorder was asked to order (`Recorder::write_epoch`).
     epoch: u64,
 }
@@ -190,7 +196,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, epoch: 0 })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0 })
         }
     }
 
@@ -205,6 +211,8 @@ impl VkRecorder {
     pub fn begin_frame(&mut self, written: Arc<Written>) {
         assert!(!self.open, "a frame starts after the last one was submitted");
         self.hazards.reset();
+        self.unbounded_write = false;
+        self.all_written = false;
         self.written = written;
         self.ring_reset = true;
     }
@@ -216,6 +224,7 @@ impl VkRecorder {
 
     /// The guest ranges written since the last call (and forgets them).
     pub fn take_dirty(&mut self) -> RangeSet {
+        self.all_dirty = false;
         std::mem::take(&mut self.dirty)
     }
 
@@ -236,6 +245,16 @@ impl VkRecorder {
         if self.ring_reset {
             self.ring_reset = false;
             self.ring.reset(self.cmd);
+        }
+    }
+
+    /// The first use after a command that may have written any byte: one global barrier (the same as `memory_barrier`), and what
+    /// the hazard table held is settled by it.
+    fn after_unbounded_write(&mut self) {
+        if self.unbounded_write {
+            self.unbounded_write = false;
+            self.memory_barrier();
+            self.hazards.reset();
         }
     }
 
@@ -419,6 +438,7 @@ impl Recorder for VkRecorder {
 
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         self.begin();
+        self.after_unbounded_write();
         if writes(u) {
             self.epoch += 1;
         }
@@ -439,8 +459,27 @@ impl Recorder for VkRecorder {
         self.unbounded_read = true;
     }
 
+    fn write_unbounded(&mut self, follow: bool) {
+        self.begin();
+        // Every write of the arena counts as one (the resolves of descriptor words batched across commands stop at it).
+        self.epoch += 1;
+        self.unbounded_write = true;
+        if let (Some(lo), Some(hi)) = (self.runs.iter().map(|r| r.1).min(), self.runs.iter().map(|r| r.1 + r.2).max()) {
+            if !self.all_dirty {
+                self.all_dirty = true;
+                self.dirty.add(lo, hi);
+            }
+            // One range for the whole arena: a bulk change in the version clock (every memo of reads is stale, one stamp), the
+            // gaps between runs hold no byte a read could see (`arena_gap`).
+            if follow && !self.all_written {
+                self.all_written = true;
+                self.written.add(lo, hi);
+            }
+        }
+    }
+
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
-        if self.unbounded_read && writes(u) {
+        if self.unbounded_write || (self.unbounded_read && writes(u)) {
             return true;
         }
         // The first command of a new command buffer after a submit is a barrier (`begin`); the draw lane asks with
@@ -450,6 +489,7 @@ impl Recorder for VkRecorder {
 
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
         self.begin();
+        self.after_unbounded_write();
         if self.unbounded_read && writes(u) {
             self.unbounded_read = false;
             self.memory_barrier();

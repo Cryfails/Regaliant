@@ -364,7 +364,7 @@ impl Session {
         if self.run_all {
             let _ = writeln!(txt, "tainted {}", tainted_at.len());
             for (at, dispatch) in &tainted_at {
-                let reasons: Vec<String> = unrun.taint.cmds.get(&at.seq).map(|v| v.iter().map(|r| r.text()).collect()).unwrap_or_default();
+                let reasons: Vec<String> = unrun.taint.cmds.get(&at.cmd()).map(|v| v.iter().map(|r| r.text()).collect()).unwrap_or_default();
                 let _ = writeln!(txt, "taint {} {:#x} q{} #{} {}", if *dispatch { "dispatch" } else { "draw" }, at.packet, at.queue, at.seq, reasons.join("; "));
             }
             txt.push_str(&taint::tables(&unrun.taint));

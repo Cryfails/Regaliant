@@ -1277,6 +1277,10 @@ pub mod ring {
     pub const CODE_DESC_GPU_LAYOUT: u32 = 19;
     /// A descriptor field the engine does not decode (add_tid, swizzle bits, a swizzled raw buffer, a range past 32 bits).
     pub const CODE_DESC_GPU_REFUSED: u32 = 20;
+    /// An access through a global pointer whose extent the analysis could not prove (`Resource::proven_extent` None), outside the
+    /// range the engine bound (from the pointer to the end of the memory the arena holds behind it): the load reads 0 and the store
+    /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
+    pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
     /// Several stored variants fit the program (named by the CPU, never written by a shader).
     /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
     pub const KIND_USE: u32 = 1;
@@ -1287,8 +1291,15 @@ pub mod ring {
     pub const USE_LOAD: u32 = 3;
     /// Byte offset of the command's sequence number in the push constants (the stages' own SGPR offsets take 0 and 4).
     pub const PUSH_SEQ: u32 = 8;
+    /// Byte offset of the command's queue in the push constants (the fixed layout only; the word after the sequence number).
+    pub const PUSH_QUEUE: u32 = 12;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
+}
+
+/// A global pointer whose accesses the analysis could not bound (`Resource::proven_extent`).
+pub fn unproven_global(r: &crate::analysis::Resource) -> bool {
+    r.kind == ResKind::Global && r.proven_extent.is_none()
 }
 
 /// Dword offset of the clip control of a vertex stage translated with `Spec::clip_planes`: one dword after the
@@ -1392,6 +1403,8 @@ pub(crate) struct T<'a> {
     /// `ring_writes`: the push constant block variable holding the command's sequence number and the refusal ring's
     /// address (`ring::PUSH_SEQ`, `ring::PUSH_ADDR`), and the members of the two in it.
     pub ring_push: Option<(Word, u32, u32)>,
+    /// The member of the push constant block holding the command's queue (the fixed layout's pad word), written to a HOLE's `detail`.
+    pub ring_queue: Option<u32>,
     pub table_offsets: HashMap<u32, Word>,
     /// Sampler resources, and their variables (declared at first use) for
     /// plain and for depth-compare instructions.
@@ -3188,7 +3201,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     b.capability(Capability::ImageGatherExtended);
     b.extension("SPV_KHR_storage_buffer_storage_class");
     // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
-    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable);
+    // A global pointer with no proven extent is bound as far as the arena holds memory behind it, and an access past that appends a
+    // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
+    let ring_writes = spec.bindless && plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x)));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -3351,6 +3366,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lane_slots: HashMap::default(),
         image_tables: HashMap::default(),
         ring_push: None,
+        ring_queue: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
         first_lane: Vec::new(),
@@ -3838,25 +3854,27 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
         // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
         let st = tr.b.id();
-        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
         tr.b.decorate(st, Decoration::Block, []);
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(spec.sgpr_pc.unwrap_or(0))]);
         tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
-        tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
-        tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
+        tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_QUEUE)]);
+        tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        tr.b.member_decorate(st, 4, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         let var = tr.global_var(pt, StorageClass::PushConstant);
         let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
         let p64 = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u64);
-        let (z, three) = (tr.u(0), tr.u(3));
+        let (z, four) = (tr.u(0), tr.u(4));
         if spec.sgpr_pc.is_some() {
             let p = e(tr.b.access_chain(pu, None, var, [z]))?;
             tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
         }
-        let p = e(tr.b.access_chain(p64, None, var, [three]))?;
+        let p = e(tr.b.access_chain(p64, None, var, [four]))?;
         tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
         if ring_writes {
-            tr.ring_push = Some((var, 1, 2));
+            tr.ring_push = Some((var, 1, 3));
+            tr.ring_queue = Some(2);
         }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and

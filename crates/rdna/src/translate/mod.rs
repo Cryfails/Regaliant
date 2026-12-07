@@ -196,12 +196,16 @@ pub struct MimgFacts {
     /// translation checks the slice of (`mem::slice_guard`: the loads, samples and gathers of a sampled image, never a store, an
     /// atomic or any access of a written (storage) image).
     pub slice_unguarded: bool,
+    /// An atomic (`image_atomic_*`): the number class it needs of the image, `Sint` where some atomic is a signed min or max and
+    /// `Uint` for the rest (SPIR-V `OpAtomic*` on an `OpImageTexelPointer` takes a 32-bit one-component integer image: format
+    /// R32ui or R32i, Vulkan "Image Format" of OpTypeImage in the SPIR-V environment appendix).
+    pub atomic: Option<NumClass>,
 }
 
 impl MimgFacts {
-    /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
+    /// The image has no filtered sample, no comparison and no atomic: its class is the bound T#'s (`NumClass::Any`).
     pub fn class_agnostic(&self) -> bool {
-        !self.filtered && !self.compared
+        !self.filtered && !self.compared && self.atomic.is_none()
     }
 }
 
@@ -231,6 +235,10 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
             if !form || plan.resources[r].written {
                 facts.slice_unguarded = true;
             }
+        }
+        if let Some(op) = name.strip_prefix("image_atomic_") {
+            let signed = matches!(op, "smin" | "smax");
+            facts.atomic = Some(if signed || facts.atomic == Some(NumClass::Sint) { NumClass::Sint } else { NumClass::Uint });
         }
         let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
         if name.starts_with("image_sample") || name.starts_with("image_gather4") {
@@ -3782,7 +3790,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                         NumClass::Uint => tr.t.u32,
                         NumClass::Any => return Err(format!("image resource {i}: no number class")),
                     };
-                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                    // An image the code applies atomics to is declared with the 32-bit one-component integer format its sampled
+                    // type names (Vulkan, "Image Format" of OpTypeImage in the SPIR-V environment: OpImageTexelPointer needs
+                    // R32ui, R32i or R32f). The class is the one the atomics need (`MimgFacts::atomic`) and the T# of the
+                    // bound image has to be of it: a 32-bit one-component integer format.
+                    let format = match (storage && r.atomic && !mips, class) {
+                        (true, NumClass::Uint) => spirv::ImageFormat::R32ui,
+                        (true, NumClass::Sint) => spirv::ImageFormat::R32i,
+                        _ => spirv::ImageFormat::Unknown,
+                    };
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, format, None);
                     let var_ty = if mips {
                         // Indexed by each lane's mip operand.
                         tr.b.extension("SPV_EXT_descriptor_indexing");
@@ -6181,6 +6198,42 @@ mod tests {
         plain.bindless = false;
         let out = translate(&code, &plan, &plain).unwrap();
         assert!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImageMips(_))));
+    }
+
+    /// image_atomic_umax on a storage image: the image is declared R32ui (OpImageTexelPointer needs it) and the atomic is an
+    /// OpAtomicUMax on the texel pointer; a float-class image is refused by name, and the other storage images keep Unknown.
+    #[test]
+    fn an_image_atomic_is_an_atomic_on_a_texel_pointer_of_a_r32ui_image() {
+        use crate::tables::MIMG;
+        let op = |n: &str| MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_atomic_umax v13, v[0:1], s[0:7] dmask 1 dim 2D glc; s_endpgm.
+        let words = [(0x3C << 26) | (op("image_atomic_umax") << 18) | (1 << 13) | (1 << 8) | (1 << 3), 13 << 8, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written && r.atomic), "{:?}", plan.resources);
+        let facts = mimg_facts(&code, &plan);
+        assert_eq!(facts.values().next().unwrap().atomic, Some(NumClass::Uint));
+        let spec_of = |class| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim: ImageDim::D2, class, depth: false } } else { ResSpec::Global }).collect();
+            spec
+        };
+        let out = translate(&code, &plan, &spec_of(NumClass::Uint)).expect("a uint storage image takes atomics");
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // OpImageTexelPointer (60), OpAtomicUMax (239), OpTypeImage ... R32ui (format 33) in the module.
+        let ops: Vec<u32> = {
+            let mut v = Vec::new();
+            let mut at = 5;
+            while at < out.spirv.len() {
+                v.push(out.spirv[at] & 0xFFFF);
+                at += (out.spirv[at] >> 16).max(1) as usize;
+            }
+            v
+        };
+        assert!(ops.contains(&60) && ops.contains(&239), "{ops:?}");
+        assert!(translate(&code, &plan, &spec_of(NumClass::Float)).is_err());
     }
 
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.

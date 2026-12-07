@@ -1264,7 +1264,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             };
             let img = match table {
                 Some((pc, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: false, table: None, extent: None, proven_extent: None }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: name.starts_with("image_atomic"), table: None, extent: None, proven_extent: None }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();

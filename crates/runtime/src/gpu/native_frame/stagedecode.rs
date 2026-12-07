@@ -1746,7 +1746,7 @@ mod tests {
     #[test]
     fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_slice_is_checked() {
         // (unproven, unguarded)
-        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded };
+        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded, atomic: None };
         let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
         let run = |dim, f, ring| {
             let mut r = spec(dim);

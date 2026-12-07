@@ -1611,6 +1611,11 @@ fn apply_dst_sel(tr: &mut T, v: [Word; 4], dst_sel: u16, float: bool) -> [Word; 
 
 fn atomic_op(tr: &mut T, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let u = tr.t.u32;
+    atomic_op_in(tr, u, op, p, scope, v, cmp)
+}
+
+/// [`atomic_op`] on a pointer to `u` (a 32-bit integer type, signed or not).
+fn atomic_op_in(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let scope = tr.u(scope as u32);
     let sem = tr.u(0);
     Ok(Some(match op {
@@ -2953,6 +2958,8 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Any => unreachable!("an image variable has a concrete class"),
     };
     let table = tr.image_tables.get(&ri).copied();
+    // The pointer to the image variable's element (an atomic's texel pointer is made from it), where the instruction has one.
+    let mut element: Option<Word> = None;
     let image = match table {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
@@ -2965,6 +2972,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
+            element = Some(p);
             let img = e(tr.b.load(img_ty, None, p, None, []))?;
             tr.b.decorate(img, Decoration::NonUniform, []);
             img
@@ -2985,9 +2993,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         None if bind.is_some() => {
             // An element of the bindless table, at the index the SGPR data's bind block holds.
             let p = tr.bindless_element(var, img_ty, bind.unwrap_or_default())?;
+            element = Some(p);
             e(tr.b.load(img_ty, None, p, None, []))?
         }
-        None => e(tr.b.load(img_ty, None, var, None, []))?,
+        None => {
+            element = Some(var);
+            e(tr.b.load(img_ty, None, var, None, []))?
+        }
     };
     // Writes dmask-selected components of a vec4 result to consecutive VGPRs.
     // Gathers return four texels (four VGPRs) of the component dmask selects.
@@ -3132,6 +3144,50 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
             tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+        }
+        n if n.starts_with("image_atomic_") => {
+            // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
+            // pre-op value returned into VDATA where GLC is set; image_atomic_cmpswap takes DATA[0] = src, DATA[1] = cmp.
+            // SPIR-V `OpAtomic*` on `OpImageTexelPointer`: the image is 2D/3D/... of format R32ui or R32i (declared so where
+            // `Resource::atomic`), the texel at the coordinate, sample 0.
+            let op = &n["image_atomic_".len()..];
+            let Some(el) = element.filter(|_| storage && !mips && matches!(class, NumClass::Uint | NumClass::Sint)) else {
+                return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
+            };
+            if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
+                tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+                return Ok(());
+            }
+            let mut cs = Vec::new();
+            for _ in 0..coord_count(idim) {
+                let v = ad.take_int(tr, a16)?;
+                cs.push(tr.to_i(v)?);
+            }
+            if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(&l)) = (idim, rdim, cs.get(2)) {
+                slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))?;
+            }
+            let coord = int_coord(tr, idim, rdim, cs)?;
+            let signed = class == NumClass::Sint;
+            let data = tr.vreg(vd)?;
+            let cmp = if op == "cmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
+            let (data, cmp) = if signed { (tr.to_i(data)?, cmp.map(|c| tr.to_i(c)).transpose()?) } else { (data, cmp) };
+            let glc = ins.glc();
+            let act = tr.active()?;
+            let pty = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
+            let zero = tr.u(0);
+            tr.guarded(act, &mut |tr| {
+                let texel = e(tr.b.image_texel_pointer(pty, None, el, coord, zero))?;
+                if table.is_some() || bind.is_some() {
+                    tr.b.decorate(texel, Decoration::NonUniform, []);
+                }
+                if let Some(old) = atomic_op_in(tr, comp_ty, op, texel, spirv::Scope::Device, data, cmp)? {
+                    if glc {
+                        let old = tr.to_u(old)?;
+                        tr.set_vreg_raw(vd, old)?;
+                    }
+                }
+                Ok(())
+            })
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]

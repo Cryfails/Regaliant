@@ -325,6 +325,8 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         let mut after: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut vs_after: BTreeMap<usize, BTreeSet<Vec<(u8, u8)>>> = BTreeMap::new();
         let mut exported: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut absent_by: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut absent_stage: BTreeMap<(usize, u32), BTreeSet<usize>> = BTreeMap::new();
         for (v, p) in set.all_pairs() {
             let (vh, ph) = (&all[v].stage.view.header, &all[p].stage.view.header);
             let (Some(outputs), Some(inputs)) = (recorded_semantics(vh), recorded_semantics(ph)) else {
@@ -340,6 +342,11 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             exported.insert(v, sem::out_semantics(&outputs).iter().filter(|&&(p, _)| p != sem::ZERO_PARAM).count());
             if sem::presence(&outputs, &inputs).count_ones() as usize != inputs.len().min(32) {
                 absent += 1;
+                let have: BTreeSet<u32> = outputs.iter().map(|w| w & 0xFF).collect();
+                for &w in inputs.iter().filter(|&&w| !have.contains(&(w & 0xFF))) {
+                    *absent_by.entry((w & 0xFF, (w >> 28) & 3)).or_default() += 1;
+                    absent_stage.entry((v, w & 0xFF)).or_default().insert(p);
+                }
             }
             match sem::ps_inputs(&inputs) {
                 Ok(now) => {
@@ -349,6 +356,9 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 Err(_) => {}
             }
         }
+        println!("A7 WHOLE_AXIS semantic_absent_inputs (semantic:DEFAULT_VAL=pairs): {}; vertex_stages_with_an_absent_semantic={} distinct_absent_semantics={}",
+            absent_by.iter().map(|((s, d), n)| format!("{s}:{d}={n}")).collect::<Vec<_>>().join(","),
+            absent_stage.keys().map(|k| k.0).collect::<BTreeSet<_>>().len(), absent_by.keys().map(|k| k.0).collect::<BTreeSet<_>>().len());
         println!("A7 WHOLE_AXIS semantic_vertex_exports: vertex_stages={} exported_semantics: avg={:.1} max={} written_zero_by_the_interface_each=limit-exported (limit={})",
             exported.len(), exported.values().sum::<usize>() as f64 / exported.len().max(1) as f64, exported.values().max().copied().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
         let worst = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().map(|s| s.len()).max().unwrap_or(0);

@@ -118,7 +118,7 @@ pub fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     let (hw, hw_ns) = ::native::exec::host_writes::waited();
     format!(
-        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
+        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread; {} pieces detiled by the fill thread, {:.0} ms, the submissions waiting for it {} times, {:.0} ms; {} parts not mapped zeroed ({} MiB, {} of them by the GPU, the rest sparse textures' left unbound), {} more found unmapped by the fill thread, {} MiB of them copied in once mapped), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
         s[FILLS],
         s[FILL_BYTES] >> 20,
         s[FILL_US] as f64 / 1e3,
@@ -310,6 +310,13 @@ fn map_table(base: u64, plan: &Plan, parts: &[usize]) -> Table {
             .collect()
     };
     Table { g0, whole, parts }
+}
+
+/// Whether guest memory maps all of a texture's span (`plan` of its memory at `base`): else some
+/// of its parts are not mapped, mips the title has not streamed in (its image made sparse,
+/// `images::Reg::make_new`).
+pub fn whole_mapped(base: u64, plan: &Plan) -> bool {
+    crate::gpu::cp::valid(base, plan.size) && crate::mem::host_readable(base, plan.size)
 }
 
 /// Under the guest-reader lock: whether each of `parts` is mapped, the table's answer while no
@@ -517,7 +524,8 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Arc<Plan>, regi
                     zeroed.push(p as u32);
                     add(FILL_ZEROED_BYTES, plan.packed(p));
                 }
-                add(GPU_ZEROED_PARTS, u.len() as u64);
+                // (A sparse texture's parts not bound read as zero: not written.)
+                add(GPU_ZEROED_PARTS, Exec::with_memory(img, &lp).len() as u64);
             }
             m
         }

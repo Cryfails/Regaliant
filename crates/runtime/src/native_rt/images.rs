@@ -1270,9 +1270,9 @@ impl Reg {
                 if later {
                     self.share_later.push_back((grown, 0));
                 }
-                (ex.make_image(&d)?, None)
+                (self.make_new(ex, &grown, &d)?, None)
             }
-            None => (ex.make_image(&d)?, None),
+            None => (self.make_new(ex, &grown, &d)?, None),
         };
         // (The hitch census, NATIVE-DESIGN.md 9 step 1: an image made at its first use.)
         crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Image, t_made, || format!("{:#x} {}x{}x{} {:?} ({} levels) made at flip {}", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels, self.title_flip));
@@ -1356,6 +1356,23 @@ impl Reg {
             self.fill_now(ex, &grown);
         }
         Ok(grown)
+    }
+
+    /// A new image of `key` (`d`): sparse where it is a texture the title has not mapped all of
+    /// (mips not streamed in), so that those parts take no video memory (`Exec::make_texture`;
+    /// 1.8-2.7 GB of the textures' 3.3-4.6 GB on the 8 GB card's budget, NATIVE-FINDINGS.md
+    /// 2026-12-06), else whole. Not one the GPU writes or may be given blocks or a page of
+    /// (`for_gpu`, `feed_new`, `page_for`): those whole from the start.
+    fn make_new(&mut self, ex: &mut Exec, key: &ImageKey, d: &ImageDesc) -> Result<NImage, String> {
+        let sparse = super::tex::on()
+            && ex.gpu.sparse_image
+            && !key.ty3d
+            && !crate::gpu::images::is_depth(key.format)
+            && !self.for_gpu(key)
+            && !self.block_srcs.contains_key(&key.base)
+            && self.page_for(key).is_none()
+            && self.tex_raw(key).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).ok()).is_some_and(|p| !super::tex::whole_mapped(key.base, &p));
+        ex.make_texture(d, sparse)
     }
 
     /// An image of `key` (`d`) over main's memory of it (`Images::share_source`), main's
@@ -1483,8 +1500,8 @@ impl Reg {
             };
             let e = by.entry(kind).or_insert((0, 0));
             e.0 += 1;
-            e.1 += img.n.bytes;
-            list.push((img.n.bytes, *k, kind));
+            e.1 += img.n.held_bytes();
+            list.push((img.n.held_bytes(), *k, kind));
         }
         list.sort_by(|a, b| b.0.cmp(&a.0));
         format!(
@@ -1547,6 +1564,10 @@ impl Reg {
             }
             self.gpu_made.insert(gpu_mem(key));
             self.tex_forget(key);
+            // (A sparse texture made whole: the GPU's writes to a part not bound would be lost.)
+            if let Some(img) = self.images.get(key).filter(|i| i.n.sparse.is_some()) {
+                ex.make_resident(&img.n)?;
+            }
             return Ok(*key);
         }
         if !self.shared.contains_key(key) {
@@ -1855,7 +1876,7 @@ impl Reg {
         self.used.remove(&k);
         let gone: HashSet<vk::ImageView> = views.iter().copied().collect();
         self.views.retain(|v| !gone.contains(v));
-        let bytes = img.n.bytes;
+        let bytes = img.n.held_bytes();
         ex.retire_image(img.n, views);
         Some(bytes)
     }
@@ -2441,6 +2462,8 @@ impl Reg {
         let (mut n, mut all, mut slab, mut own, mut shared) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut wn, mut wb, mut tn, mut tb, mut cn, mut cb) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let (mut zn, mut zb) = (0u64, 0u64);
+        // (Sparse textures: their bytes bound and those whole images of them would hold.)
+        let (mut pn, mut pb, mut pf) = (0u64, 0u64, 0u64);
         // (Textures in use whose handles in the last `keep` flips were tables' only.)
         let (mut on, mut ob) = (0u64, 0u64);
         // (The GPU's images holding content a later flip read, kept, `keeps_content`.)
@@ -2455,14 +2478,19 @@ impl Reg {
         // (The working set: the bytes of the images used in the last 2 and 8 flips.)
         let (mut r2, mut r8) = (0u64, 0u64);
         for (k, img) in &self.images {
-            let b = img.n.bytes;
+            let b = img.n.held_bytes();
             n += 1;
             all += b;
             if img.n.shared {
                 shared += b;
                 continue;
             }
-            if img.n.slab.is_some() { slab += b } else { own += b }
+            if img.n.slab.is_some() || img.n.sparse.is_some() { slab += b } else { own += b }
+            if let Some((h, f)) = img.n.sparse_bytes() {
+                pn += 1;
+                pb += h;
+                pf += f;
+            }
             let lu = self.last_use(k);
             if lu > 0 && lu + 2 >= now {
                 r2 += b;
@@ -2522,7 +2550,7 @@ impl Reg {
                 Some(format!("{:?} {:#x} {}x{}x{}{} {} levels {:.0} MiB {} {} (views {}: {})", d.format, k.base, d.width, d.height, d.layers, if d.ty3d { " 3d" } else if d.cube { " cube" } else { "" }, d.levels, mib(*b), if self.gpu_written(k) { "written" } else { "texture" }, if lu == 0 { "never used".to_string() } else { format!("used {} flips ago", now.saturating_sub(lu)) }, vu.len(), views.join(", ")))
             })
             .collect();
-        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB; put back under another key so far {}, made again zeroed beside one they did not fit {}; block-compressed images given their blocks as made {}, {} of them from there); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables), textures {tn} ({:.0} MiB; of it parts not mapped at their first fill, mips not streamed in then, {:.0} MiB in {zn}), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.paged_other, self.paged_unfit, self.fed_at_make[0] + self.fed_at_make[1], self.fed_at_make[1], self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], mib(tb), mib(zb), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
+        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB; put back under another key so far {}, made again zeroed beside one they did not fit {}; block-compressed images given their blocks as made {}, {} of them from there); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables), textures {tn} ({:.0} MiB; of it parts not mapped at their first fill, mips not streamed in then, {:.0} MiB in {zn}; sparse {pn}, {:.0} MiB bound of {:.0} MiB whole), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.paged_other, self.paged_unfit, self.fed_at_make[0] + self.fed_at_make[1], self.fed_at_make[1], self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], mib(tb), mib(zb), mib(pb), mib(pf), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
     }
 
     /// Under video memory's pressure, after `evict_unused`: one slab drained at a time. Images
@@ -2552,11 +2580,12 @@ impl Reg {
                 }
                 let mut per: HashMap<u32, (u64, bool)> = HashMap::default();
                 for (k, img) in &self.images {
-                    let Some((s, _, size)) = img.n.slab else { continue };
-                    let e = per.entry(s).or_insert((0, false));
-                    e.0 += size;
-                    if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
-                        e.1 = true;
+                    for (s, _, size) in img.n.slab_ranges() {
+                        let e = per.entry(s).or_insert((0, false));
+                        e.0 += size;
+                        if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
+                            e.1 = true;
+                        }
                     }
                 }
                 let pick = per.into_iter().filter(|(s, (_, bad))| !*bad && self.drain_skip.get(s).is_none_or(|&u| u <= now) && !ex.images.slab_alone(*s)).min_by_key(|(_, (used, _))| *used).map(|(s, _)| s);
@@ -2568,7 +2597,7 @@ impl Reg {
         };
         let (mut imgs, mut stuck) = (Vec::new(), 0u32);
         for (k, img) in &self.images {
-            if img.n.slab.is_none_or(|x| x.0 != target) {
+            if !img.n.slab_ranges().iter().any(|x| x.0 == target) {
                 continue;
             }
             if self.unfilled.contains_key(k) || stencils.contains(k) {
@@ -4061,7 +4090,7 @@ impl Reg {
 }
 
 fn ex_bytes(r: &Reg) -> u64 {
-    r.images.values().map(|i| i.n.bytes).sum()
+    r.images.values().map(|i| i.n.held_bytes()).sum()
 }
 
 /// Main's texels of an image's level (layers `layer`..+`count`), read with main's image cache

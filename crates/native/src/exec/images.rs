@@ -48,7 +48,57 @@ pub struct NImage {
     pub pin: Option<(u64, u64)>,
     /// Its range of a slab (the slab, offset, bytes), given back with it (`ImageArena`).
     pub slab: Option<(u32, u64, u64)>,
+    /// A sparse texture's parts and memory (`Exec::make_texture`): None for a whole image.
+    pub sparse: Option<Box<std::sync::Mutex<Sparse>>>,
 }
+
+/// A sparse texture (`Exec::make_texture`): video memory only for the parts (a level of a layer)
+/// bound, those the title has mapped as they are filled (`Exec::bind_parts`), and its mip tail
+/// (bound as it is made); a part never bound reads as zero (`Gpu::sparse_image`), as the zeroed
+/// part it stands for. Its memory is ranges of the image slabs, given back with it.
+pub struct Sparse {
+    /// The sparse block's bytes and texels (width, height) in a level.
+    page: u64,
+    gran: (u32, u32),
+    /// The levels from `tail_first` on are the mip tail's (bound as made).
+    tail_first: u32,
+    layers: u32,
+    mt: u32,
+    /// The parts below the tail bound (level * layers + layer).
+    bound: Vec<bool>,
+    /// Every part bound (`Exec::make_resident`).
+    whole: bool,
+    ranges: Vec<(u32, u64, u64)>,
+    /// The bytes bound, and those a whole image holds.
+    held: u64,
+    full: u64,
+}
+
+impl NImage {
+    /// Its video memory now: a sparse texture's bound bytes, else its own.
+    pub fn held_bytes(&self) -> u64 {
+        self.sparse.as_ref().map_or(self.bytes, |m| m.lock().unwrap_or_else(|e| e.into_inner()).held)
+    }
+
+    /// A sparse texture's bound bytes and those of a whole image of it.
+    pub fn sparse_bytes(&self) -> Option<(u64, u64)> {
+        self.sparse.as_ref().map(|m| {
+            let sp = m.lock().unwrap_or_else(|e| e.into_inner());
+            (sp.held, sp.full)
+        })
+    }
+
+    /// The slab ranges it holds (slab, offset, bytes).
+    pub fn slab_ranges(&self) -> Vec<(u32, u64, u64)> {
+        match self.sparse.as_ref() {
+            Some(m) => m.lock().unwrap_or_else(|e| e.into_inner()).ranges.clone(),
+            None => self.slab.into_iter().collect(),
+        }
+    }
+}
+
+/// A sparse texture's parts get ranges of a slab of this many bytes at most (a larger part alone).
+const SPARSE_RANGE: u64 = 4 << 20;
 
 /// Images of this size or more get memory of their own, so that an image the executor no
 /// longer uses gives its memory back (`Exec::retire_image`; every frame drawn, the gate's
@@ -176,6 +226,91 @@ impl SlabHelper {
     }
 }
 
+/// What a sparse texture's image is made with (`SparseAhead`'s jobs).
+#[derive(Clone, Copy)]
+struct SparseCreate {
+    flags: vk::ImageCreateFlags,
+    extent: vk::Extent3D,
+    layers: u32,
+    usage: vk::ImageUsageFlags,
+}
+
+/// Sparse textures' images made ahead by shape on a thread of their own: creating one took the
+/// executor's thread 0.35 ms on average and up to 26 ms (984 of the 1,020 ms it spent making
+/// them in a walk, its requirements and its slab ranges the rest, run -234305), the driver
+/// reserving the whole image's addresses. A shape met with none ready is made whole that time and
+/// more of it asked for, twice as many each time it runs dry (32 at most), one again for each
+/// taken. Made on the executor's thread, the flips of 100 ms or more were 24 and 33 in two walks
+/// against 10 and 24 without sparse textures; made ahead 11 and 19 against 14 and 21 (runs
+/// -232753 to -235813, NATIVE-FINDINGS.md 2026-12-07).
+struct SparseAhead {
+    tx: std::sync::mpsc::Sender<(ImageDesc, SparseCreate)>,
+    ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageDesc, Vec<vk::Image>>>>,
+    /// Each shape's spares wanted, and those asked for not yet taken (ready or being made).
+    want: std::collections::HashMap<ImageDesc, (u32, u32)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SparseAhead {
+    fn start(d: ash::Device, families: Vec<u32>) -> SparseAhead {
+        let (tx, rx) = std::sync::mpsc::channel::<(ImageDesc, SparseCreate)>();
+        let ready: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ImageDesc, Vec<vk::Image>>>> = Default::default();
+        let r = ready.clone();
+        let thread = std::thread::Builder::new()
+            .name("native-sparse-ahead".into())
+            .spawn(move || {
+                for (desc, c) in rx {
+                    let ci = vk::ImageCreateInfo::default()
+                        .flags(c.flags)
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(desc.format)
+                        .extent(c.extent)
+                        .mip_levels(desc.levels.max(1))
+                        .array_layers(c.layers)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(c.usage)
+                        .initial_layout(vk::ImageLayout::UNDEFINED);
+                    let ci = if families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families) } else { ci };
+                    if let Ok(img) = unsafe { d.create_image(&ci, None) } {
+                        r.lock().unwrap_or_else(|e| e.into_inner()).entry(desc).or_default().push(img);
+                    }
+                }
+            })
+            .ok();
+        SparseAhead { tx, ready, want: std::collections::HashMap::new(), thread }
+    }
+
+    /// A sparse image of `desc` made ahead, None when none is ready; more asked for either way.
+    fn take(&mut self, desc: &ImageDesc, c: SparseCreate) -> Option<vk::Image> {
+        let got = self.ready.lock().unwrap_or_else(|e| e.into_inner()).get_mut(desc).and_then(|v| v.pop());
+        let w = self.want.entry(*desc).or_insert((0, 0));
+        match got {
+            Some(_) => w.1 = w.1.saturating_sub(1),
+            None => w.0 = (w.0 * 2).clamp(2, 32),
+        }
+        while w.1 < w.0 {
+            if self.tx.send((*desc, c)).is_err() {
+                break;
+            }
+            w.1 += 1;
+        }
+        got
+    }
+
+    fn free(self, d: &ash::Device) {
+        drop(self.tx);
+        if let Some(t) = self.thread {
+            let _ = t.join();
+        }
+        for (_, v) in self.ready.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            for i in v {
+                unsafe { d.destroy_image(i, None) };
+            }
+        }
+    }
+}
+
 /// Image memory: slabs per memory type (`SLAB`), and with `DS_NATIVE_IMAGE_SLABS=0` blocks per
 /// memory type, each filled from its start.
 #[derive(Default)]
@@ -185,6 +320,10 @@ pub struct ImageArena {
     /// from the helper, made on the executor's thread, and freed empty.
     slabs: Vec<Option<Slab>>,
     helper: Option<SlabHelper>,
+    /// Sparse textures' images made ahead (`SparseAhead`).
+    sparse_ahead: Option<SparseAhead>,
+    /// Sparse textures made whole as none of their shape was made ahead yet.
+    pub sparse_unready: u64,
     /// The slab being drained (`set_draining`): no new image is placed there.
     draining: Option<u32>,
     /// The image made next gets memory of its own, not a slab's range (set by the registry
@@ -270,6 +409,9 @@ impl ImageArena {
     }
 
     pub fn free(&mut self, d: &ash::Device) {
+        if let Some(a) = self.sparse_ahead.take() {
+            a.free(d);
+        }
         if let Some(h) = self.helper.take() {
             drop(h.tx);
             if let Some(t) = h.thread {
@@ -409,6 +551,29 @@ impl Exec {
     /// the device allows it for the format (its views may differ:
     /// MUTABLE_FORMAT with EXTENDED_USAGE, as the translated renderer's).
     pub fn make_image(&mut self, d: &ImageDesc) -> Result<NImage, String> {
+        self.make_image_as(d, false)
+    }
+
+    /// A texture's image: with `sparse`, where the device and the format allow it, a sparse one
+    /// (`Sparse`) whose parts get video memory only as they are filled (`bind_parts`): the mips
+    /// the title has not streamed in take none. Else `make_image`'s.
+    pub fn make_texture(&mut self, d: &ImageDesc, sparse: bool) -> Result<NImage, String> {
+        if sparse && self.gpu.sparse_image && super::submit_thread_on() {
+            match self.make_image_as(d, true) {
+                Ok(n) => {
+                    self.stats.sparse_made += 1;
+                    return Ok(n);
+                }
+                Err(e) => {
+                    self.stats.sparse_refused += 1;
+                    *self.sparse_why.entry(e).or_insert(0) += 1;
+                }
+            }
+        }
+        self.make_image_as(d, false)
+    }
+
+    fn make_image_as(&mut self, d: &ImageDesc, sparse: bool) -> Result<NImage, String> {
         let chain = chain_levels(d);
         if d.levels > chain {
             self.stats.levels_clamped += 1;
@@ -419,6 +584,12 @@ impl Exec {
         let mut flags = if depth { vk::ImageCreateFlags::empty() } else { vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE };
         if d.cube && d.layers % 6 == 0 && !d.ty3d {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
+        if sparse {
+            if d.ty3d || depth {
+                return Err("a volume or depth".into());
+            }
+            flags |= vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
         }
         let (ty, extent, layers) = if d.ty3d {
             (vk::ImageType::TYPE_3D, vk::Extent3D { width: d.width, height: d.height, depth: d.layers.max(1) }, 1)
@@ -442,6 +613,21 @@ impl Exec {
             }
         }
         let (usage, lim) = usage.ok_or_else(|| format!("no usage the device offers for {:?} {}x{}x{} ({} levels)", d.format, d.width, d.height, d.layers, d.levels))?;
+        if sparse {
+            let k = (d.format, usage, d.cube);
+            let ok = match self.sparse_fmt.get(&k) {
+                Some(&ok) => ok,
+                None => {
+                    let p = unsafe { self.gpu.instance.get_physical_device_sparse_image_format_properties(self.gpu.pdev, d.format, vk::ImageType::TYPE_2D, vk::SampleCountFlags::TYPE_1, usage, vk::ImageTiling::OPTIMAL) };
+                    let ok = p.iter().any(|q| q.aspect_mask.contains(vk::ImageAspectFlags::COLOR));
+                    self.sparse_fmt.insert(k, ok);
+                    ok
+                }
+            };
+            if !ok {
+                return Err(format!("the device has no sparse {:?} images", d.format));
+            }
+        }
         // (Past the device's limits for this format and shape an image is refused, not made:
         // one made past them is laid out past its memory, `chain_levels`.)
         if extent.width > lim.max_extent.width || extent.height > lim.max_extent.height || extent.depth > lim.max_extent.depth || layers > lim.max_array_layers || d.levels > lim.max_mip_levels {
@@ -459,6 +645,20 @@ impl Exec {
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let ci = if self.gpu.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.gpu.share_families) } else { ci };
+        let tc = std::time::Instant::now();
+        if sparse {
+            let c = SparseCreate { flags, extent, layers, usage };
+            let (dev, fam) = (self.gpu.device.clone(), self.gpu.share_families.clone());
+            let image = self.images.sparse_ahead.get_or_insert_with(|| SparseAhead::start(dev, fam)).take(d, c);
+            let Some(image) = image else {
+                self.images.sparse_unready += 1;
+                return Err("none of its shape made ahead yet".into());
+            };
+            self.stats.sparse_ns[0] += tc.elapsed().as_nanos() as u64;
+            let r = self.sparse_setup(image, d, usage, depth);
+            self.stats.sparse_ns[3] = self.stats.sparse_ns[3].max(tc.elapsed().as_nanos() as u64);
+            return r;
+        }
         let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "image")?;
         let mut alone = vk::MemoryDedicatedRequirements::default();
         let mut req2 = vk::MemoryRequirements2::default().push_next(&mut alone);
@@ -518,8 +718,14 @@ impl Exec {
             use ash::vk::Handle;
             crate::addrbook::name_of(mem, || crate::addrbook::Name::OwnMemory { image: image.as_raw(), bytes: req.size });
         }
+        let aspect = self.made_general(image, d, depth, block)?;
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None, slab, sparse: None })
+    }
+
+    /// A new image into GENERAL before any use (the barrier recorded in the next work), then
+    /// zeroed (`zero_images`; not block-compressed ones): the aspect its copies and views use.
+    fn made_general(&mut self, image: vk::Image, d: &ImageDesc, depth: bool, block: bool) -> Result<vk::ImageAspectFlags, String> {
         let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        // Into GENERAL before any use (the barrier recorded in the next work).
         let full = if d.format == vk::Format::D32_SFLOAT_S8_UINT || d.format == vk::Format::D24_UNORM_S8_UINT || d.format == vk::Format::D16_UNORM_S8_UINT { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { aspect };
         let range = vk::ImageSubresourceRange { aspect_mask: full, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
         let cb = self.cb()?;
@@ -530,7 +736,8 @@ impl Exec {
             .new_layout(vk::ImageLayout::GENERAL)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
         unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
-        // (Zeroed after the change of layout, before any use: `zero_images`.)
+        // (Zeroed after the change of layout, before any use: `zero_images`. A sparse texture's
+        // clear reaches its bound mip tail only.)
         if zero_images() && !block {
             unsafe {
                 if depth {
@@ -542,7 +749,191 @@ impl Exec {
             self.stats.images_zeroed += 1;
         }
         self.need_full();
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None, slab })
+        Ok(aspect)
+    }
+
+    /// `make_texture`'s sparse image made: its layout (the sparse block, its mip tail), its mip
+    /// tail bound now (one slab range for every layer's), its parts left unbound.
+    fn sparse_setup(&mut self, image: vk::Image, d: &ImageDesc, usage: vk::ImageUsageFlags, depth: bool) -> Result<NImage, String> {
+        let dev = &self.gpu.device;
+        let tr = std::time::Instant::now();
+        let req = unsafe { dev.get_image_memory_requirements(image) };
+        let sreq = unsafe { dev.get_image_sparse_memory_requirements(image) };
+        self.stats.sparse_ns[1] += tr.elapsed().as_nanos() as u64;
+        let color = sreq.iter().find(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR)).copied();
+        let meta = sreq.iter().any(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::METADATA));
+        let mt = self.gpu.device_memory_type(req.memory_type_bits);
+        let (levels, layers) = (d.levels.max(1), d.layers.max(1));
+        let page = req.alignment.max(1);
+        let why = match (color, mt) {
+            _ if meta => Some("its metadata would need binding".to_string()),
+            (None, _) => Some("no sparse colour layout".to_string()),
+            (_, None) => Some("no device memory type".to_string()),
+            (Some(c), _) if c.image_mip_tail_first_lod == 0 => Some("all of it in the mip tail".to_string()),
+            (Some(c), _) if c.format_properties.image_granularity.width == 0 || c.format_properties.image_granularity.height == 0 || page > SPARSE_RANGE => Some(format!("a sparse block of {page} bytes, {}x{}", c.format_properties.image_granularity.width, c.format_properties.image_granularity.height)),
+            (Some(c), _) if (d.width.div_ceil(c.format_properties.image_granularity.width) as u64 * d.height.div_ceil(c.format_properties.image_granularity.height) as u64 * page) > SLAB / 2 => Some("a level larger than half a slab".to_string()),
+            _ => None,
+        };
+        if let Some(w) = why {
+            unsafe { dev.destroy_image(image, None) };
+            return Err(w);
+        }
+        let (c, mt) = (color.unwrap_or_default(), mt.unwrap_or(0));
+        let g = c.format_properties.image_granularity;
+        let tail_first = c.image_mip_tail_first_lod.min(levels);
+        let mut sp = Sparse { page, gran: (g.width, g.height), tail_first, layers, mt, bound: vec![false; (tail_first * layers) as usize], whole: false, ranges: Vec::new(), held: 0, full: req.size };
+        if tail_first < levels {
+            let single = c.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+            let n = if single { 1 } else { layers } as u64;
+            let each = c.image_mip_tail_size.next_multiple_of(page);
+            let need = each * n;
+            let tp = std::time::Instant::now();
+            let placed = if need <= SLAB { self.images.place(&self.gpu.device, mt, need, page) } else { Err(format!("a mip tail of {need} bytes")) };
+            self.stats.sparse_ns[2] += tp.elapsed().as_nanos() as u64;
+            let (slab, at, mem) = match placed {
+                Ok(x) => x,
+                Err(e) => {
+                    unsafe { self.gpu.device.destroy_image(image, None) };
+                    return Err(e);
+                }
+            };
+            let binds: Vec<vk::SparseMemoryBind> = (0..n).map(|k| vk::SparseMemoryBind { resource_offset: c.image_mip_tail_offset + k * c.image_mip_tail_stride, size: c.image_mip_tail_size, memory: mem, memory_offset: at + k * each, flags: vk::SparseMemoryBindFlags::empty() }).collect();
+            self.img_binds.1.push((image, binds));
+            sp.ranges.push((slab, at, need));
+            sp.held += need;
+        }
+        self.images.bytes += sp.held;
+        crate::addrbook::name_of(image, || crate::addrbook::Name::Image { format: d.format, w: d.width, h: d.height, layers: d.layers, levels: d.levels, bytes: req.size, slab: sp.ranges.first().map(|&(i, at, _)| (i, at)) });
+        let aspect = self.made_general(image, d, depth, block_of(d.format).is_some())?;
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: Some(Box::new(std::sync::Mutex::new(sp))) })
+    }
+
+    /// Binds the parts (level, layer) of a sparse `img` not bound yet (those of its mip tail are),
+    /// in slab ranges of `SPARSE_RANGE` bytes at most, the binds sent before the next submission
+    /// (`img_binds`): the parts newly bound, their content undefined until written. None for a
+    /// whole image.
+    pub fn bind_parts(&mut self, img: &NImage, parts: &[(u32, u32)]) -> Result<Vec<(u32, u32)>, String> {
+        let Some(m) = img.sparse.as_ref() else { return Ok(Vec::new()) };
+        let mut sp = m.lock().unwrap_or_else(|e| e.into_inner());
+        if sp.whole {
+            return Ok(Vec::new());
+        }
+        let d = img.desc;
+        let level_wh = |l: u32| ((d.width >> l).max(1), (d.height >> l).max(1));
+        let mut todo: Vec<(u32, u32, u64)> = Vec::new();
+        for &(l, y) in parts {
+            if l >= sp.tail_first || y >= sp.layers {
+                continue;
+            }
+            let i = (l * sp.layers + y) as usize;
+            if sp.bound[i] {
+                continue;
+            }
+            sp.bound[i] = true;
+            let (w, h) = level_wh(l);
+            todo.push((l, y, w.div_ceil(sp.gran.0) as u64 * h.div_ceil(sp.gran.1) as u64 * sp.page));
+        }
+        let mut binds = Vec::with_capacity(todo.len());
+        let mut k = 0;
+        while k < todo.len() {
+            let (mut j, mut need) = (k + 1, todo[k].2);
+            while j < todo.len() && need + todo[j].2 <= SPARSE_RANGE {
+                need += todo[j].2;
+                j += 1;
+            }
+            let tp = std::time::Instant::now();
+            let placed = self.images.place(&self.gpu.device, sp.mt, need, sp.page);
+            self.stats.sparse_ns[2] += tp.elapsed().as_nanos() as u64;
+            let (slab, at, mem) = match placed {
+                Ok(x) => x,
+                Err(e) => {
+                    for &(l, y, _) in &todo[k..] {
+                        let i = (l * sp.layers + y) as usize;
+                        sp.bound[i] = false;
+                    }
+                    if !binds.is_empty() {
+                        self.img_binds.0.push((img.image, binds));
+                    }
+                    return Err(e);
+                }
+            };
+            sp.ranges.push((slab, at, need));
+            sp.held += need;
+            self.images.bytes += need;
+            let mut off = at;
+            for &(l, y, b) in &todo[k..j] {
+                let (w, h) = level_wh(l);
+                binds.push(vk::SparseImageMemoryBind { subresource: vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: l, array_layer: y }, offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 }, memory: mem, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() });
+                off += b;
+            }
+            k = j;
+        }
+        if sp.bound.iter().all(|&b| b) {
+            sp.whole = true;
+        }
+        if !binds.is_empty() {
+            self.img_binds.0.push((img.image, binds));
+        }
+        self.stats.sparse_parts += todo.len() as u64;
+        Ok(todo.into_iter().map(|t| (t.0, t.1)).collect())
+    }
+
+    /// A sparse `img` made whole before the GPU writes it (writes to a part not bound are lost):
+    /// its parts not bound yet bound and zeroed, as a whole image holds them. Nothing for a whole
+    /// image.
+    pub fn make_resident(&mut self, img: &NImage) -> Result<(), String> {
+        let Some(m) = img.sparse.as_ref() else { return Ok(()) };
+        let rest: Vec<(u32, u32)> = {
+            let sp = m.lock().unwrap_or_else(|e| e.into_inner());
+            if sp.whole {
+                return Ok(());
+            }
+            let n = sp.layers;
+            (0..sp.tail_first).flat_map(|l| (0..n).map(move |y| (l, y))).filter(|&(l, y)| !sp.bound[(l * n + y) as usize]).collect()
+        };
+        let new = self.bind_parts(img, &rest)?;
+        self.zero_bound(img, &new)?;
+        if let Some(m) = img.sparse.as_ref() {
+            m.lock().unwrap_or_else(|e| e.into_inner()).whole = true;
+        }
+        self.stats.sparse_resident += 1;
+        Ok(())
+    }
+
+    /// Parts of `img` just bound zeroed after the work recorded so far (their memory was other
+    /// images' before): from the zero page if block-compressed, else cleared.
+    fn zero_bound(&mut self, img: &NImage, parts: &[(u32, u32)]) -> Result<(), String> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        if block_of(img.desc.format).is_some() {
+            return self.zero_some(img, Some(parts), false).map(|_| ());
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        let ranges: Vec<vk::ImageSubresourceRange> = parts.iter().map(|&(l, y)| vk::ImageSubresourceRange { aspect_mask: img.aspect, base_mip_level: l, level_count: 1, base_array_layer: y, layer_count: 1 }).collect();
+        unsafe { self.rc.cmd_clear_color_image(cb, img.image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [0; 4] }, &ranges) };
+        self.need_full();
+        self.stats.clears += 1;
+        Ok(())
+    }
+
+    /// Of `parts` (level, layer) of `img`, those with memory: a sparse texture's bound ones and its
+    /// mip tail's, else all.
+    pub fn with_memory(img: &NImage, parts: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        match img.sparse.as_ref() {
+            None => parts.to_vec(),
+            Some(m) => {
+                let sp = m.lock().unwrap_or_else(|e| e.into_inner());
+                parts.iter().filter(|&&(l, y)| sp.whole || l >= sp.tail_first || sp.bound.get((l * sp.layers + y) as usize).copied().unwrap_or(false)).copied().collect()
+            }
+        }
+    }
+
+    /// Every part (level, layer) of `img`.
+    fn all_parts(img: &NImage) -> Vec<(u32, u32)> {
+        let n = if img.desc.ty3d { 1 } else { img.desc.layers.max(1) };
+        (0..img.desc.levels.max(1)).flat_map(|l| (0..n).map(move |y| (l, y))).collect()
     }
 
     /// Memory another device on this GPU exported (`handle`, a Windows handle the caller closes),
@@ -629,20 +1020,21 @@ impl Exec {
         self.images.shared += 1;
         self.images.shared_bytes += req.size;
         let aspect = if is_depth(d.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None, slab: None })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None, slab: None, sparse: None })
     }
 
     /// An image and views of it no longer used: destroyed (its own memory freed) once the GPU has
     /// passed the work recorded so far (`flush`, `reclaim`).
     pub fn retire_image(&mut self, img: NImage, views: Vec<vk::ImageView>) {
+        let held = img.held_bytes();
         if img.shared {
             self.images.shared = self.images.shared.saturating_sub(1);
             self.images.shared_bytes = self.images.shared_bytes.saturating_sub(img.bytes);
         } else {
-            self.images.bytes = self.images.bytes.saturating_sub(img.bytes);
+            self.images.bytes = self.images.bytes.saturating_sub(held);
         }
         self.images.retired += 1;
-        self.images.retired_bytes += img.bytes;
+        self.images.retired_bytes += held;
         self.retire_pending.push((img, views));
     }
 
@@ -663,6 +1055,12 @@ impl Exec {
         }
         if let Some(r) = img.slab {
             self.images.give_back(r);
+        }
+        if let Some(m) = img.sparse.as_ref() {
+            let ranges = std::mem::take(&mut m.lock().unwrap_or_else(|e| e.into_inner()).ranges);
+            for r in ranges {
+                self.images.give_back(r);
+            }
         }
     }
 
@@ -716,6 +1114,7 @@ impl Exec {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.make_resident(img)?;
         if level >= img.desc.levels.max(1) {
             self.stats.past_chain += 1;
             return Ok(());
@@ -761,6 +1160,22 @@ impl Exec {
         if regions.is_empty() {
             return Ok(());
         }
+        // (A sparse texture: the parts copied into bound first, those a copy covers only in part
+        // zeroed first.)
+        if img.sparse.is_some() {
+            let parts: Vec<(u32, u32)> = regions.iter().flat_map(|r| {
+                let s = r.image_subresource;
+                (s.base_array_layer..s.base_array_layer + s.layer_count.max(1)).map(move |y| (s.mip_level, y))
+            }).collect();
+            let new = self.bind_parts(img, &parts)?;
+            let d = img.desc;
+            let covers = |r: &vk::BufferImageCopy, l: u32, y: u32| {
+                let s = r.image_subresource;
+                s.mip_level == l && (s.base_array_layer..s.base_array_layer + s.layer_count.max(1)).contains(&y) && r.image_offset.x == 0 && r.image_offset.y == 0 && r.image_extent.width >= (d.width >> l).max(1) && r.image_extent.height >= (d.height >> l).max(1)
+            };
+            let partial: Vec<(u32, u32)> = new.into_iter().filter(|&(l, y)| !regions.iter().any(|r| covers(r, l, y))).collect();
+            self.zero_bound(img, &partial)?;
+        }
         self.need_full();
         let cb = self.cb()?;
         unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, regions) };
@@ -775,6 +1190,7 @@ impl Exec {
         if texels.is_empty() || bytes.is_empty() {
             return Ok(());
         }
+        self.make_resident(img)?;
         let at = self.staging_alloc(bytes.len() as u64)?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.staging.ptr.add(at as usize), bytes.len()) };
         self.need_full();
@@ -836,6 +1252,10 @@ impl Exec {
     /// `page_out`'s copy put back into `img` (made again as it was) after the work recorded so
     /// far, its buffer freed once the GPU has passed it.
     pub fn page_in(&mut self, img: &NImage, p: Paged) -> Result<(), String> {
+        if let Err(e) = self.make_resident(img) {
+            self.retire_mem_pending.push((p.memory, p.buffer));
+            return Err(e);
+        }
         self.need_full();
         let r = self.cb().map(|cb| unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, &p.regions) });
         self.need_full();
@@ -848,6 +1268,7 @@ impl Exec {
     /// far, the page kept: the blocks the GPU stored through an uncompressed view given back, into
     /// a block-compressed image of the same memory made later.
     pub fn page_copy(&mut self, img: &NImage, p: &Paged, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        self.make_resident(img)?;
         self.need_full();
         let cb = self.cb()?;
         unsafe { self.rc.cmd_copy_buffer_to_image(cb, p.buffer, img.image, vk::ImageLayout::GENERAL, regions) };
@@ -867,6 +1288,7 @@ impl Exec {
     /// the staging buffer: a colour image's texels into a depth image's depth
     /// plane (no image copy joins a colour and a depth format).
     pub fn copy_through(&mut self, src: &NImage, dst: &NImage, layers: u32, texel: u32) -> Result<(), String> {
+        self.make_resident(dst)?;
         let len = Self::level_bytes(src, 0, layers, texel);
         if len > self.st_size {
             return Err(format!("a copy of {len} bytes"));
@@ -891,6 +1313,7 @@ impl Exec {
     /// into `dst`, block-compressed: the GPU's block compression stores the blocks through such a
     /// view of the compressed image's memory, which here is an image of its own.
     pub fn copy_blocks(&mut self, src: &NImage, dst: &NImage, levels: u32, layers: u32) -> Result<(), String> {
+        self.make_resident(dst)?;
         self.need_full();
         let cb = self.cb()?;
         let regions: Vec<vk::ImageCopy> = (0..levels.clamp(1, src.desc.levels.max(1).min(dst.desc.levels.max(1))))
@@ -910,6 +1333,7 @@ impl Exec {
     /// image's depth and stencil to `depth`, else its colour to `color` (the
     /// title's fast clears).
     pub fn clear_image(&mut self, img: &NImage, depth: Option<(f32, u32)>, color: Option<vk::ClearColorValue>, first: u32, count: u32) -> Result<(), String> {
+        self.make_resident(img)?;
         self.need_full();
         let cb = self.cb()?;
         let f = img.desc.format;
@@ -936,6 +1360,10 @@ impl Exec {
     /// stray store through a null buffer may land there). With `poison` (diagnosis) the record
     /// ring's bytes instead: garbage blocks. The number of regions.
     pub fn zero_image(&mut self, img: &NImage, poison: bool) -> Result<u32, String> {
+        if img.sparse.is_some() {
+            let parts = Self::with_memory(img, &Self::all_parts(img));
+            return self.zero_some(img, Some(&parts), poison);
+        }
         self.zero_some(img, None, poison)
     }
 
@@ -946,7 +1374,8 @@ impl Exec {
     /// of regions or ranges.
     pub fn zero_parts(&mut self, img: &NImage, parts: &[(u32, u32)]) -> Result<u32, String> {
         let have = img.desc.levels.max(1);
-        let parts: Vec<(u32, u32)> = parts.iter().filter(|p| p.0 < have).copied().collect();
+        // (A sparse texture's parts not bound read as zero already.)
+        let parts: Vec<(u32, u32)> = Self::with_memory(img, parts).into_iter().filter(|p| p.0 < have).collect();
         if parts.is_empty() {
             return Ok(0);
         }

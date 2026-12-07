@@ -66,6 +66,10 @@ pub const RING_BYTES: u64 = 128 << 20;
 pub const PAST_LIMITS: &str = "past the device's limits";
 /// What `pipe` is doing (diagnosis, the runtime's watchdog): 0 nothing, 1 translating, 2 the
 /// driver making the pipeline (left at 2 after it).
+/// The submission thread's sparse binds (`QOp::Bind`): their calls, the time in them and the
+/// longest (ns), and those of them with sparse textures' binds (calls, time).
+pub static BIND_TIMES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The mirror's pages bound by the records' buffer claims (`Exec::place`), bytes: 0 by V#s'
@@ -636,7 +640,8 @@ fn submit_thread_on() -> bool {
 
 /// A queue operation for the `Submitter`.
 enum QOp {
-    /// The mirror's binds on `buffer` (the graphics queue's), signalling `sem` at `value`.
+    /// The mirror's binds on `buffer` (the graphics queue's) and the sparse textures', signalling
+    /// `sem` at `value`.
     Bind { sb: crate::gpu::SparseBinds, sem: vk::Semaphore, value: u64 },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
     /// `value`, once the host writes begun before `host` are done (`host_writes`).
@@ -699,11 +704,24 @@ impl Submitter {
                         }
                         QOp::Bind { sb, sem, value } => {
                             let bi = sb.infos();
+                            let (ii, io) = sb.image_infos();
                             let (sems, vals) = ([sem], [value]);
                             let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
-                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
-                            let _q = crate::gpu::queue_lock();
-                            unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
+                            let info = [vk::BindSparseInfo::default().buffer_binds(&bi).image_binds(&ii).image_opaque_binds(&io).signal_semaphores(&sems).push_next(&mut ts)];
+                            let tb = Instant::now();
+                            let r = {
+                                let _q = crate::gpu::queue_lock();
+                                unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
+                            };
+                            let ns = tb.elapsed().as_nanos() as u64;
+                            BIND_TIMES[0].fetch_add(1, Ordering::Relaxed);
+                            BIND_TIMES[1].fetch_add(ns, Ordering::Relaxed);
+                            BIND_TIMES[2].fetch_max(ns, Ordering::Relaxed);
+                            if !ii.is_empty() || !io.is_empty() {
+                                BIND_TIMES[3].fetch_add(1, Ordering::Relaxed);
+                                BIND_TIMES[4].fetch_add(ns, Ordering::Relaxed);
+                            }
+                            r
                         }
                         QOp::Submit { queue, cbs: parts, waits, sem, value, host } => (|| {
                             // (Its copies' bytes written first: a wait not in the thread's own time.)
@@ -1049,6 +1067,17 @@ pub struct Stats {
     /// (`images::chain_levels`), and the uploads, stores and copies aimed past it left out.
     pub levels_clamped: u64,
     pub past_chain: u64,
+    /// Sparse textures (`make_texture`): made, refused by the device (made whole instead), made
+    /// whole later (`make_resident`: written by the GPU), the submissions that took their binds,
+    /// and their parts bound.
+    pub sparse_made: u64,
+    pub sparse_refused: u64,
+    pub sparse_resident: u64,
+    pub texture_binds: u64,
+    pub sparse_parts: u64,
+    /// The executor's time making sparse textures (ns): creating them, their requirements, their
+    /// slab ranges (`place`), and the longest make.
+    pub sparse_ns: [u64; 4],
     /// Time in `flush` (sparse binds and the submission), and the binds.
     pub flush_ns: u64,
     /// The submission thread's own time (`Submitter`), as of the last submission, and its time
@@ -1578,6 +1607,13 @@ pub struct Exec {
     pub stats: Stats,
     /// The memory of its images (`make_image`).
     pub images: ImageArena,
+    /// The sparse textures' binds since the last submission (`make_texture`, `bind_parts`), sent
+    /// with the mirror's before it: (their parts', their mip tails').
+    pub(crate) img_binds: (Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)>, Vec<(vk::Image, Vec<vk::SparseMemoryBind>)>),
+    /// Formats and usages a sparse texture can be made of, as the device answered.
+    pub(crate) sparse_fmt: std::collections::HashMap<(vk::Format, vk::ImageUsageFlags, bool), bool>,
+    /// Why sparse textures were made whole instead (`make_texture`), and how often.
+    pub sparse_why: std::collections::HashMap<String, u64>,
     /// A full barrier after every dispatch (else only where `order` asks
     /// for one: the title's own synchronization points).
     pub serial: bool,
@@ -1809,7 +1845,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3372,7 +3408,14 @@ impl Exec {
         // write past the mirror at the game's memory remaps, runs -030038, -034925, -041906.)
         let tb = Instant::now();
         let bound = if submit_thread_on() {
-            match self.mirror.take_binds() {
+            let mut sb = self.mirror.take_binds();
+            if !self.img_binds.0.is_empty() || !self.img_binds.1.is_empty() {
+                let s = sb.get_or_insert_with(crate::gpu::SparseBinds::default);
+                s.images = std::mem::take(&mut self.img_binds.0);
+                s.tails = std::mem::take(&mut self.img_binds.1);
+                self.stats.texture_binds += 1;
+            }
+            match sb {
                 Some(sb) => {
                     let (sem, value) = (self.bind_timeline, self.bind_value + 1);
                     self.sub_send(QOp::Bind { sb, sem, value })?;

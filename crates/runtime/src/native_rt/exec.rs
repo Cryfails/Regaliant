@@ -14768,6 +14768,11 @@ impl Run {
                     if image_census_on() && self.flips >= self.stats.last_image_census + 400 {
                         self.stats.last_image_census = self.flips;
                         crate::info!("native exec: the images by kind at flip {}: {}", self.flips, self.img.census_line(30));
+                        let st = &self.ex.stats;
+                        let why: Vec<String> = self.ex.sparse_why.iter().map(|(w, n)| format!("{w}: {n}")).collect();
+                        let bt: Vec<u64> = ::native::exec::BIND_TIMES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+                        let ms = |ns: u64| ns as f64 / 1e6;
+                        crate::info!("native exec: sparse textures at flip {}: made {}, made whole instead {} ({}), made whole later for the GPU's writes {}, parts bound {}, submissions with their binds {}; the executor's time making them {:.0} ms (created {:.0}, their requirements {:.0}, their ranges placed {:.0}; the longest {:.1}); the submission thread's binds {} in {:.0} ms (the longest {:.1} ms), {} with textures' in {:.0} ms", self.flips, st.sparse_made, st.sparse_refused, why.join("; "), st.sparse_resident, st.sparse_parts, st.texture_binds, ms(st.sparse_ns[0] + st.sparse_ns[1] + st.sparse_ns[2]), ms(st.sparse_ns[0]), ms(st.sparse_ns[1]), ms(st.sparse_ns[2]), ms(st.sparse_ns[3]), bt[0], ms(bt[1]), ms(bt[2]), bt[3], ms(bt[4]));
                     }
                     // (Every frame drawn: the mirror's pages the walk has not touched for long
                     // proposed for giving back: 120 flips under memory pressure, else 1800.)

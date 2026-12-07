@@ -67,6 +67,9 @@ pub struct Gpu {
     pub sparse: bool,
     /// Reads of a sparse buffer's unbound pages return zero (`residencyNonResidentStrict`).
     pub sparse_strict: bool,
+    /// Sparse 2D images are available and enabled, their unbound parts read as zero: textures
+    /// get video memory only for the parts the title has mapped (`Exec::make_texture`).
+    pub sparse_image: bool,
     /// VK_NV_shader_subgroup_partitioned is enabled (store marks' partitioned form,
     /// `Spec::marks_part`).
     pub partitioned: bool,
@@ -306,11 +309,15 @@ impl MarksMap {
     }
 }
 
-/// The mirror's binds and the written-bit map's, for one `vkQueueBindSparse`.
+/// The mirror's binds and the written-bit map's, for one `vkQueueBindSparse`, and the sparse
+/// textures' (their parts' and their mip tails').
+#[derive(Default)]
 pub struct SparseBinds {
     pub buffer: vk::Buffer,
     pub binds: Vec<vk::SparseMemoryBind>,
     pub marks: Option<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
+    pub images: Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)>,
+    pub tails: Vec<(vk::Image, Vec<vk::SparseMemoryBind>)>,
 }
 
 impl SparseBinds {
@@ -324,6 +331,15 @@ impl SparseBinds {
             v.push(vk::SparseBufferMemoryBindInfo::default().buffer(*b).binds(binds));
         }
         v
+    }
+
+    /// The sparse textures' bind infos: their parts', and their mip tails' (opaque).
+    pub fn image_infos(&self) -> (Vec<vk::SparseImageMemoryBindInfo<'_>>, Vec<vk::SparseImageOpaqueMemoryBindInfo<'_>>) {
+        (self.images.iter().map(|(i, b)| vk::SparseImageMemoryBindInfo::default().image(*i).binds(b)).collect(), self.tails.iter().map(|(i, b)| vk::SparseImageOpaqueMemoryBindInfo::default().image(*i).binds(b)).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.binds.is_empty() && self.marks.is_none() && self.images.is_empty() && self.tails.is_empty()
     }
 }
 
@@ -493,7 +509,7 @@ impl Mirror {
         if self.pending.is_empty() && marks.is_none() {
             None
         } else {
-            Some(SparseBinds { buffer: self.buffer, binds: std::mem::take(&mut self.pending), marks })
+            Some(SparseBinds { buffer: self.buffer, binds: std::mem::take(&mut self.pending), marks, ..Default::default() })
         }
     }
 
@@ -834,6 +850,9 @@ impl Gpu {
         let base = have.features;
         // The mirror's sparse buffer: the features and a queue of this family that binds.
         let sparse_ok = base.sparse_binding == vk::TRUE && base.sparse_residency_buffer == vk::TRUE && families[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING);
+        // (Sparse textures: only where unbound parts read as zero, as the zeroed parts they stand
+        // for; `DS_NATIVE_SPARSE_TEXTURES=0` off.)
+        let sparse_img = sparse_ok && base.sparse_residency_image2_d == vk::TRUE && props.sparse_properties.residency_non_resident_strict == vk::TRUE && std::env::var("DS_NATIVE_SPARSE_TEXTURES").ok().as_deref() != Some("0");
         let need = |ok: vk::Bool32, what: &str| if ok == vk::TRUE { Ok(()) } else { Err(format!("the device lacks {what}")) };
         need(base.shader_int64, "shaderInt64")?;
         need(base.shader_storage_image_read_without_format, "shaderStorageImageReadWithoutFormat")?;
@@ -858,6 +877,7 @@ impl Gpu {
             geometry_shader: base.geometry_shader,
             sparse_binding: sparse_ok as vk::Bool32,
             sparse_residency_buffer: sparse_ok as vk::Bool32,
+            sparse_residency_image2_d: sparse_img as vk::Bool32,
             sampler_anisotropy: base.sampler_anisotropy,
             depth_clamp: base.depth_clamp,
             multi_draw_indirect: base.multi_draw_indirect,
@@ -1129,7 +1149,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).

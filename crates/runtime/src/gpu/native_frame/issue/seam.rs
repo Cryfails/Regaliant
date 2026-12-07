@@ -315,6 +315,18 @@ pub trait Arena {
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
         Vec::new()
     }
+    /// A dword recorded device work wrote that a proven copy (`copyproof.rs`) made from memory the walk holds: the address of the
+    /// dword it was copied from, as long as nothing wrote the destination or the source since. None by default (an arena that
+    /// keeps no such record), and for a dword no proof covers.
+    fn forward_source(&self, _addr: u64) -> Option<u64> {
+        None
+    }
+    /// Whether the range was written by recorded device work and every written part of it is a proven copy (`forward_source`).
+    fn forwarded(&self, _r: GuestRange) -> bool {
+        false
+    }
+    /// The dispatch just recorded stores what `c` names: its destination is, from here, the words of its source.
+    fn set_forward(&self, _c: &crate::gpu::native_frame::copyproof::Copied) {}
     /// A stamp that grows with every change to what [`Arena::read`], [`Arena::save_hole`] and the other reads of this
     /// arena return, taken before a reader reads (see `arena::PageVersions`). None: this arena keeps none, and nothing is
     /// remembered over its reads.
@@ -1023,29 +1035,11 @@ pub struct GraphicsProgram {
     pub mrt: MrtClasses,
 }
 
-/// A stored graphics pair's resource facts for the lookup of resources a shader of the frame wrote the descriptors of: the
-/// `ResSpec` of each plan resource of each stage as the pair was translated under them. The draw takes the specs of the
-/// resources it cannot read from the one pair whose other specs equal its own (`stagedecode.rs`), and the stage's key then
-/// decides: a pair of other facts is a lookup that misses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GfxVariant {
-    pub vertex: Vec<rdna::translate::ResSpec>,
-    pub pixel: Option<Vec<rdna::translate::ResSpec>>,
-    /// The pair's stages read their buffers by device address (`Spec::addresses`): the form a draw whose V# a shader of the frame
-    /// wrote can use. A pair in this form and one in the plain form are never the same variant.
-    pub addresses: bool,
-}
-
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing
 /// compiles in a frame. A miss is [`hole::STORE_MISS`]; a pair or program the store refused when it was built
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
-    /// The stored pairs of these two stages' code hashes and the vertex form, with the resource specs they were translated under
-    /// (`GfxVariant`), each once. Empty: none (or a store that does not list them).
-    fn graphics_variants(&self, _vertex: u64, _pixel: Option<u64>, _instance_slot: Option<u8>) -> Vec<GfxVariant> {
-        Vec::new()
-    }
     /// The content hashes of compute programs the store built with no shader object next to their code, from the
     /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an
     /// address no header names only if its code hashes to one of these.

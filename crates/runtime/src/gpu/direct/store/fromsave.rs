@@ -428,9 +428,20 @@ pub(crate) fn shared_key_origin(
 ) -> Result<u64, &'static str> {
     let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot).map_err(|_| "store_miss")?;
     let canon = super::tool::canonical_program(program).map_err(|reason| {
-        if reason == super::tool::PIXEL_INPUT_CONTROL { super::tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" }
+        match reason.as_str() {
+            super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,
+            rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
+            rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
+            _ => "annotation_differs",
+        }
     })?;
     let origin = if game_file { super::shared::Origin::GameFile } else { super::shared::Origin::of(&canon) };
+    // A bindless program's layout is the one fixed layout (`layout::native_layout`), whatever the stages the draw prepared hold.
+    let mut canon = canon;
+    if canon.vs.key_spec().is_ok_and(|s| s.bindless) {
+        (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::native_layout();
+        canon.push = true;
+    }
     super::shared::SharedKey::of_origin(&canon, origin).map(|key| key.0).map_err(|_| "shader_control_differs")
 }
 

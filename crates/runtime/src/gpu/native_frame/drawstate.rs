@@ -256,7 +256,10 @@ pub fn polygon_mode(mode: u32, rect: bool) -> Result<vk::PolygonMode, &'static s
 /// faces that rasterize disagree on the enable or on the words, Vulkan has no state for both: the front face's is taken (the
 /// project's host mapping, which the old core made the same way) and the third value is true, so that the draw is recorded
 /// with the named hole `depth_bias_faces_differ` (the exact form is one draw for each face, which changes the order of the
-/// pixels). The offset's unit is set by
+/// pixels). Vulkan's text (fragops, depth bias): the bias is added to a fragment's depth by `depthBiasConstantFactor`,
+/// `depthBiasSlopeFactor` and `depthBiasClamp` of the one pipeline state, with no per-face value, so no single pipeline
+/// state carries two different face states; the draw is therefore refused-as-approximated only when the faces that rasterize
+/// disagree (`visible_faces` keeps a culled face out of that test), and never otherwise. The offset's unit is set by
 /// PA_SU_POLY_OFFSET_DB_FMT_CNTL (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8): RADV writes -16 (not float) for a D16
 /// depth format and -23 (float) for a D32 float one, which is Vulkan's least representable value (`radv_emit_depth_bias_state`);
 /// any other word for the bound format is a unit this state does not express and is refused. A draw with no depth
@@ -339,6 +342,9 @@ pub fn viewport(vte: u32, console: [u32; 6]) -> Result<[u32; 6], &'static str> {
 ///   the hardware clamps to PA_SC_VPORT_ZMIN_0 and ZMAX_0 unless DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (bit 16) is set
 ///   (RADV writes the ZMIN and ZMAX of the viewport range, `radv_emit_viewport`): the clamp must be on and its range the
 ///   viewport's (min and max of the two depth values), else the depth outside the range would be undefined in Vulkan;
+/// * Vulkan's text (primitive clipping): with depth clip enabled a primitive is clipped to 0 <= zc <= wc, and with depth
+///   clamp enabled (and no depthClipEnable state) the clip is off and the fragment depth is clamped to the viewport's range;
+///   there is one enable for both z planes, so a near-only disable has no exact state (below);
 /// * exactly one set (the game sends the near plane's disable alone): Vulkan has one depthClipEnable for both planes, so no
 ///   Vulkan state clips one plane and not the other. The mapping is the clamp's (both off, the one the project's host mapping
 ///   has always had): it draws what the console clips at the other plane unclipped, so [`clip_approximated`] is true for the
@@ -373,8 +379,30 @@ pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth:
 }
 
 /// Whether the clip volume maps to Vulkan only approximately: exactly one of the two Z clip disables is set (see `clip_volume`).
+/// Only for a vertex stage without the clip planes as clip distances (`Spec::clip_planes`): with them, `clip_plane_bits` makes
+/// it exact.
 pub fn clip_approximated(clip: u32) -> bool {
     (clip >> 26) & 1 != (clip >> 27) & 1
+}
+
+/// The planes a vertex stage with `Spec::clip_planes` clips against as clip distances (bit 0 the near plane, bit 1 the far
+/// plane), for PA_CL_CLIP_CNTL's ZCLIP_NEAR_DISABLE (bit 26) and ZCLIP_FAR_DISABLE (bit 27), with the state `clip_volume` gives.
+///
+/// * both clear: Vulkan's own depth clip clips both planes (depth clamp off): no clip distance clips (0);
+/// * both set: nothing clips in z and the depth is clamped (depth clamp on, depth clip off): none (0);
+/// * the near plane's disable alone: the clamp is on and Vulkan's depth clip is off, so the far plane is the clip distance
+///   w - z (bit 1). A primitive is clipped to the half-space where the distance is not negative (Vulkan, clipping.adoc,
+///   Primitive Clipping), which is the hardware's clip against the plane, and the depth beyond the near plane is clamped to
+///   the viewport's range as the console clamps it (`clip_volume` refuses a clamp that is off or has another range);
+/// * the far plane's disable alone: the near plane is the clip distance z (bit 0).
+///
+/// Exact for every combination: no combination is a named hole.
+pub fn clip_plane_bits(clip: u32) -> u32 {
+    match ((clip >> 26) & 1 != 0, (clip >> 27) & 1 != 0) {
+        (true, false) => 0b10,
+        (false, true) => 0b01,
+        _ => 0,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -800,6 +828,12 @@ mod tests {
         assert_eq!(clip_volume(dx | (1 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert!(clip_approximated(dx | (1 << 26)) && clip_approximated(dx | (1 << 27)));
         assert!(!clip_approximated(dx) && !clip_approximated(dx | (3 << 26)));
+        // The planes as clip distances: every combination of the two disables, with the clamp and clip state of each.
+        for (disables, clamp, clip, planes) in [(0u32, false, true, 0), (3, true, false, 0), (1, true, false, 0b10), (2, true, false, 0b01)] {
+            let word = dx | (disables << 26);
+            assert_eq!(clip_volume(word, 0, zmin, zmax, range), Ok((clamp, clip, false)), "disables {disables}");
+            assert_eq!(clip_plane_bits(word), planes, "disables {disables}");
+        }
         // The -1..1 clip space, the clip disable, a user plane and the edge flag.
         assert_eq!(clip_volume(0, 0, zmin, zmax, range), Err(refusal::CLIP_SPACE));
         assert_eq!(clip_volume(dx | (1 << 16), 0, zmin, zmax, range), Err(refusal::CLIP_DISABLED));

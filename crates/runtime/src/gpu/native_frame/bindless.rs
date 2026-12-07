@@ -36,7 +36,7 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 use parking_lot::{Mutex, MutexGuard};
 use rdna::translate::{self as tr};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 /// The engine stops by this name when the device lacks what the table needs.
@@ -52,10 +52,12 @@ pub const BINDING_DIFFERS: &str = "bindless_binding_differs";
 pub const WRITE_FAILED: &str = "bindless_write_failed";
 
 /// The fixed push constant range every program's layout has, vertex, fragment and compute stages alike:
-/// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, pad u32, ring address u64}` (C2).
-/// The first two dwords are the `Spec::sgpr_pc` offsets the translator reads (`tr::sgpr_pc_offset`); the rest is for the
-/// GPU refusal ring (`ring.rs`).
-pub const PUSH_BYTES: u32 = 24;
+/// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, pad u32, ring address u64, device address of
+/// the vertex or compute stage's SGPR data u64, of the pixel stage's u64}` (C2). The first two dwords are the `Spec::sgpr_pc`
+/// offsets the translator reads (`tr::sgpr_pc_offset`); the next two are for the GPU refusal ring (`ring.rs`); the last two
+/// are where a stage reads its SGPR data (`tr::push_sgpr_addr_offset`): the fixed layout has no descriptor for it. 40 bytes
+/// is inside the 128 every Vulkan device guarantees (`maxPushConstantsSize`).
+pub const PUSH_BYTES: u32 = 40;
 pub const PUSH_RANGE: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
     stage_flags: vk::ShaderStageFlags::from_raw(
         vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
@@ -415,8 +417,6 @@ pub struct Table {
     key_live: u32,
     /// Keys written for a slot, so that releasing it takes them out.
     keys_of: HashMap<Slot, Vec<Key>>,
-    /// `--run-all` STAND-IN (`force_layout_ok`): slots whose entries are `layout_ok` whatever layout the image is in.
-    forced_layout: HashSet<Slot>,
     /// The view and descriptor layout of each image slot.
     slot_meta: HashMap<Slot, (ViewInfo, vk::ImageLayout)>,
     by_image: HashMap<vk::Image, Vec<Slot>>,
@@ -662,7 +662,6 @@ impl Table {
                 key_cleared: false,
                 key_live: 0,
                 keys_of: HashMap::new(),
-                forced_layout: HashSet::new(),
                 slot_meta: HashMap::new(),
                 by_image: HashMap::new(),
             };
@@ -779,15 +778,7 @@ impl Table {
         }
     }
 
-    /// `--run-all` STAND-IN (test side only): the entries of `slot` stay `layout_ok` whatever layout the image has, so a descriptor
-    /// a first pass made from words a shader wrote is read, tainted, without the barrier the CPU never planned for it.
-    pub fn force_layout_ok(&mut self, slot: Slot) {
-        self.forced_layout.insert(slot);
-        self.set_layout_ok(slot, 1);
-    }
-
     fn set_layout_ok(&mut self, slot: Slot, ok: u32) {
-        let ok = if self.forced_layout.contains(&slot) { 1 } else { ok };
         for key in self.keys_of.get(&slot).cloned().unwrap_or_default() {
             let Some(pos) = self.keys_mut().find(&key) else { continue };
             let o = pos as usize * KEY_ENTRY_DWORDS + 13;
@@ -955,11 +946,6 @@ impl Table {
         self.keys_mut().find(key)
     }
 
-    /// RESEARCH PROBE (replay only): every live key of the shadow: (the eight words, the purpose).
-    pub fn probe_keys(&self) -> Vec<([u32; 8], u32)> {
-        self.shadow.chunks_exact(KEY_ENTRY_DWORDS).filter(|e| e[TAG] & TAG_LIVE != 0).map(|e| (e[..8].try_into().unwrap(), e[TAG] & !TAG_LIVE)).collect()
-    }
-
     pub fn key_count(&self) -> u32 {
         self.key_live
     }
@@ -1112,7 +1098,7 @@ mod tests {
 
     #[test]
     fn the_push_range_holds_the_two_stage_bases_and_the_ring_address() {
-        assert_eq!(PUSH_BYTES, 4 + 4 + 4 + 4 + 8);
+        assert_eq!(PUSH_BYTES, 4 + 4 + 4 + 4 + 8 + 8 + 8);
         assert_eq!(tr::sgpr_pc_offset(tr::Stage::Fragment) + 4, 8);
     }
     fn entry(index: u32) -> TableEntry {

@@ -880,7 +880,7 @@ mod seam_consumer {
         fn bind_table(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _recording: u64) {
             self.0.lock().binds += 1;
         }
-        fn push_ring(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64) {
+        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64, _sgpr: u64) {
             self.0.lock().pushes.push((seq, ring));
         }
         fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
@@ -1264,10 +1264,9 @@ mod seam_consumer {
         assert_eq!(v, Verdict::Done, "{:?}", t.holes.0);
         assert_eq!(t.rec.log, vec!["buffer 0x1000+0x100 Write".to_string()]);
         assert!(t.gpu.lock().resolved.is_empty(), "a write resolves nothing");
-        // A program with no dyn_buffers variant cannot take a V# the CPU may not read: named, with a want row for the builder.
+        // A program that does not read its buffers by address cannot take a V# the CPU may not read: named.
         let v = t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
-        assert!(matches!(v, Verdict::Skip(refusal::STORE_MISS_DYN) | Verdict::SkipDetail(refusal::STORE_MISS_DYN, _)), "{v:?}");
-        assert!(t.holes.0.last().is_some_and(|h| h.name.starts_with("store_miss_dyn:")), "{:?}", t.holes.0);
+        assert!(matches!(v, Verdict::Skip(refusal::SPEC_DIFFERS) | Verdict::SkipDetail(refusal::SPEC_DIFFERS, _)), "{v:?}");
         assert!(t.gpu.lock().resolved.is_empty());
         // The dyn_buffers program (a new walk: the writer runs first again), but no refusal ring: skipped.
         let mut t = rig(vec![]);
@@ -1501,15 +1500,17 @@ mod seam_consumer {
         (r, tsharp)
     }
 
-    fn bindless_rig(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>, own_bindings: u32) -> Rig {
+    fn bindless_rig(words: &[u32], p: u64, rsrc2: u32, bindings: Vec<CsBinding>, res: Vec<ResSlot>, _own_bindings: u32) -> Rig {
         let mut t = rig(vec![]);
         put_program(&mut t.arena, 0x800, words);
         let mut prog = program(bindings);
         prog.rsrc2 = rsrc2;
         prog.object.bindless = true;
+        // The fixed layout: buffers by device address, the SGPR block by a push constant, no binding of the set but the table.
+        prog.object.addresses = true;
         t.store.0.insert(p, prog);
         let mut s = Slots::default();
-        s.0.insert(p, ComputeSlots { sgpr: 0, res, watchdog: None, bindings: own_bindings });
+        s.0.insert(p, ComputeSlots { sgpr: 0, res, watchdog: None, bindings: 0 });
         t.c = SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())));
         t
     }
@@ -1534,8 +1535,7 @@ mod seam_consumer {
             let (descs, _) = &g.runs[n];
             // Only the SGPR block and the written buffer are pushed: no image descriptor, and no descriptor of the program's
             // own set for the view.
-            assert_eq!(descs.len(), 2, "{descs:?}");
-            assert!(matches!(descs[0], Desc::Uniform { .. }) && matches!(descs[1], Desc::Storage { binding: 2, .. }));
+            assert!(descs.is_empty(), "{descs:?}");
             // The block is the plain block (same words) with the bind block after it: the view's index.
             let b = &g.blocks[n];
             assert_eq!(b.len(), (rdna::translate::sgpr_data_dwords_bindless(&plan) as usize).next_multiple_of(4));
@@ -1543,7 +1543,7 @@ mod seam_consumer {
             assert_eq!(b[bind_at], 1);
             assert_eq!(b[bind_at + rdna::translate::BIND_INFO_DWORDS as usize], 0, "the written buffer has no index");
             // The table is bound for each dispatch (the device binds it once for each recording), the ring is not pushed.
-            assert_eq!((g.binds as usize, g.pushes.len()), (n + 1, 0));
+            assert_eq!((g.binds as usize, g.pushes.len()), (n + 1, n + 1));
         }
         let g = t.gpu.lock();
         // One slot, one descriptor write, for the three dispatches: a view already in the table is no write.
@@ -1557,7 +1557,7 @@ mod seam_consumer {
         // A slot the table gives in another array than the stored translation declared is refused by name.
         t.c = {
             let mut s = Slots::default();
-            s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, array + 3, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 2 });
+            s.0.insert(p, ComputeSlots { sgpr: 0, res: vec![slot(0, array + 3, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], watchdog: None, bindings: 0 });
             SeamCompute::new(Arc::new(s), Box::new(FakeGpu(t.gpu.clone())))
         };
         // (the fake gives the slot of the binding asked for: the stored binding it is asked in is the translation's own)
@@ -1724,7 +1724,9 @@ mod seam_consumer {
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
         t.ring = 0xA000_0000;
-        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        // The table's pointer is a global base the analysis cannot bound: the strict dispatch names that first (a global base is
+        // never sized by a guess); where a run-every instrument skips that rule, the table's own extent rule names it.
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
         assert!(t.gpu.lock().resolved.is_empty() && t.gpu.lock().runs.is_empty());
     }
 
@@ -1745,7 +1747,7 @@ mod seam_consumer {
             vec![slot(0, array, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }), slot(1, 2, raw_buffer())], 2);
         assert_eq!(u.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
         let g = u.gpu.lock();
-        assert_eq!((g.binds, g.pushes.len()), (1, 0));
+        assert_eq!((g.binds, g.pushes.len()), (1, 1));
         // And the stored program of a plain store has no table: a dispatch whose code has one is refused as it was.
         drop(g);
         let words = table_program();
@@ -2198,5 +2200,15 @@ mod seam_consumer {
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
         assert_eq!(t.holes.0.last().unwrap().addr, TABLE + 0x10);
+    }
+
+    /// The native range comes from the proof that covers every access.
+    #[test]
+    fn a_global_base_is_sized_by_the_proven_extent() {
+        let res = |extent, proven_extent| rdna::analysis::Resource { kind: rdna::analysis::ResKind::Global, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent };
+        assert_eq!(global_extent(&res(Some(64), Some(32))), Some(32));
+        assert_eq!(global_extent(&res(Some(64), None)), None);
+        assert_eq!(global_extent(&res(None, Some(816))), Some(816));
+        assert_eq!(global_extent(&res(None, None)), None);
     }
 }

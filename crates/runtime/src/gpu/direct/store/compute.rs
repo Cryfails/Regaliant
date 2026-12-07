@@ -105,6 +105,8 @@ pub(crate) mod refusal {
     /// An image table in a program that is not in the bindless form (its entries are elements of the bindless table's array).
     pub const IMAGE_TABLE: &str = "compute_image_table";
     pub const SGPR_BLOCK_NOT_UNIFORM: &str = "sgpr_block_not_uniform";
+    /// A cross-lane form (DPP, permlane, lane read, LDS lane exchange) no measurement has proven where it stands (`lanes`).
+    pub const CROSS_LANE_UNPROVEN: &str = "cross_lane_unproven";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
 }
@@ -332,6 +334,9 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         touch_test: false,
         pkrtz_rtz: true,
         bindless: false,
+        clip_planes: false,
+        out_semantics: Vec::new(),
+        lane_identity: true,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -473,16 +478,23 @@ pub(crate) fn lower(capture: &ComputeCapture, wave64: bool, resources: Option<&[
     lower_in(capture, wave64, resources, super::tool::bindless_records())
 }
 
+/// `lower` without the cross-lane check: the lane probe (`gpu::lane_probe`, test only) builds the forms the check has not
+/// proven yet, to measure them.
+#[cfg(test)]
+pub(crate) fn lower_unchecked_lanes(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>) -> Result<Lowered, Refusal> {
+    lower_with(capture, wave64, resources, super::tool::bindless_records(), false, false)
+}
+
 /// `lower`, in the bindless form (`Spec::bindless`: images and samplers are elements of the bindless set, the program's own
 /// set holds the rest, and an image table has a table block) or the plain one (which refuses an image table by name).
 pub(crate) fn lower_in(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool) -> Result<Lowered, Refusal> {
-    lower_with(capture, wave64, resources, bindless, false)
+    lower_with(capture, wave64, resources, bindless, false, true)
 }
 
 /// `lower_in`, optionally the dyn_buffers form (`Spec::addresses`, the bindless form only): the program's buffers are read
 /// through device addresses the dispatch writes into its SGPR block (or a resolver kernel does, for a V# a shader wrote), so
-/// no descriptor of the program's own set is a buffer.
-pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool) -> Result<Lowered, Refusal> {
+/// no descriptor of the program's own set is a buffer. `check_lanes`: the cross-lane check (`lanes::scan`) runs.
+pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Option<&[ResSpec]>, bindless: bool, addresses: bool, check_lanes: bool) -> Result<Lowered, Refusal> {
     if addresses && !bindless {
         return Err(Refusal::new(refusal::BINDING_UNSUPPORTED));
     }
@@ -504,8 +516,12 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     if regs.lds_dwords() > MAX_LDS_DWORDS {
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
-    // The resource list: the plan's order, each from the dispatch's spec or its default.
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
+    let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
+    if let Some(form) = lanes.refused {
+        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
+    }
+    // The resource list: the plan's order, each from the dispatch's spec or its default.
     let user_sgprs = regs.user_sgprs() as u16;
     let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false);
     if !plan.errors.is_empty() {
@@ -527,10 +543,15 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     };
     let mut spec = native_spec(&regs, wave64, specs);
     spec.bindless = bindless;
-    spec.addresses = addresses;
+    // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
+    spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
+    if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
+        return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
+    }
     if let Some(warning) = translated.out.warnings.first() {
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }
@@ -541,6 +562,8 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     }
     match translated.out.bindings.first().map(|b| b.kind) {
         Some(BindingKind::SgprUniform) => {}
+        // The fixed layout: the block is read by its device address (push constants), no uniform buffer.
+        Some(BindingKind::SgprData) if spec.bindless => {}
         _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
     }
     // Push descriptors while every descriptor of the set (array elements counted) fits the least `maxPushDescriptors` a
@@ -936,7 +959,8 @@ impl ComputeIndex {
     /// The stored program of `id` and its facts: the program that reads its buffers through descriptors (a dyn_buffers variant
     /// is only asked for by `facts_for`, with `addresses`).
     pub(crate) fn facts(&self, id: &ComputeId) -> Result<&Facts, &'static str> {
-        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().filter(|f| !f.addresses).collect();
+        // One program per id: the buffers of every program are read by address (`Spec::addresses`), so no form is left out.
+        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().collect();
         Self::one_of(&many)
     }
 
@@ -962,7 +986,8 @@ impl ComputeIndex {
     /// `addresses`: only the dyn_buffers variants (a V# a shader wrote cannot be read by the CPU, so the program reads every
     /// buffer by address); otherwise only the descriptor forms.
     pub(crate) fn facts_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<&Facts, &'static str> {
-        let forms: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().filter(|f| f.addresses == addresses).collect();
+        let _ = addresses;
+        let forms: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().collect();
         match Self::one_of(&forms) {
             Err(lookup::STORE_SPEC_AMBIGUOUS) => {}
             // One program that has no spec matching the dispatch's own (formats the stored program was not made for) is not
@@ -1037,10 +1062,6 @@ impl ComputeStore for ComputeIndex {
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts_for(id, specs, addresses)?)
     }
-
-    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
-        self.by_id.get(id).is_some_and(|v| v.iter().any(|f| f.addresses))
-    }
 }
 
 impl ComputeSlotSource for ComputeIndex {
@@ -1085,7 +1106,7 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
                 modifier: program.modifier, from_registers: program.from_registers,
             };
             let spec = program.cs.key_spec().map_err(Refusal::new)?;
-            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses)?;
+            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
             if again.program != program {
                 return Err(Refusal::new("compute_record_differs"));
             }
@@ -1185,7 +1206,7 @@ impl ComputeShape {
 
     /// The lowering of the shape.
     pub(crate) fn lower(&self) -> Result<Lowered, Refusal> {
-        lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses)
+        lower_with(&self.capture, self.wave64, Some(&self.resources), super::tool::bindless_records(), self.addresses, true)
     }
 }
 
@@ -1898,7 +1919,8 @@ mod tests {
         let v = Vsharp::decode(&[0xf667_0000, 0x0010_0010, 0x0000_0800, 0x0004_bfac]);
         assert_eq!((v.format, v.dst_sel), (75, 0xFAC));
         assert_eq!(buffer_spec(false, &v), buffer(0, 0));
-        assert_eq!(buffer_spec(true, &v), buffer(75, 0xFAC));
+        // One spec for every V# of the program: the format and swizzle are read from the V# at run time.
+        assert_eq!(buffer_spec(true, &v), buffer(rdna::translate::FORMAT_RT, 0));
         assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None }), Some(buffer(0, 0)));
     }
 
@@ -1992,7 +2014,8 @@ mod tests {
         let rows = recipe::binding_rows(&l.recipe);
         let array = tr::bindless_sampled_binding(0, tr::NumClass::Float);
         assert!(rows.contains(&(array, 1, recipe::BindingClass::ImageTable)), "{rows:?}");
-        assert_eq!(l.program.bindings.len(), 3);
+        // The fixed layout: the buffers are read by address, the SGPR block by a push constant: no binding of the program's own.
+        assert_eq!(l.program.bindings.len(), 0);
         let spec = l.program.cs.key_spec().unwrap();
         assert!(spec.bindless);
         recipe::validate(&l.recipe, &spec, &l.program.cs, &l.program.recipe_bindings()).unwrap();

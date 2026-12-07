@@ -12,7 +12,11 @@ use rspirv::spirv::{self, BuiltIn, Decoration, ExecutionMode, ExecutionModel, St
 /// in `param_mask` (bit n = Location n: the vertex stage's outputs) and
 /// writing zeros at the other locations of `out_mask` (a pixel stage's inputs
 /// the vertex stage does not write: every input needs an output before it).
-pub fn rect_list_gs(param_mask: u32, out_mask: u32) -> Vec<u32> {
+///
+/// `clip`: the vertex stage writes `Spec::clip_planes`' two clip distances (`gl_ClipDistance[2]`): they are passed on too, the
+/// fourth corner's the same combination as every other output (a clip distance is linear in the position, Vulkan Primitive
+/// Clipping), or the clip planes the game asked for would be lost on these draws.
+pub fn rect_list_gs(param_mask: u32, out_mask: u32, clip: bool) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(spirv::Capability::Geometry);
@@ -23,10 +27,7 @@ pub fn rect_list_gs(param_mask: u32, out_mask: u32) -> Vec<u32> {
     let u32t = b.type_int(32, 0);
     let v4 = b.type_vector(f32t, 4);
     let three = b.constant_bit32(u32t, 3);
-    let per_vertex = b.type_struct([v4]);
-    b.decorate(per_vertex, Decoration::Block, []);
-    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
-    b.member_decorate(per_vertex, 0, Decoration::Invariant, []);
+    let (per_vertex, clip_arr) = per_vertex_block(&mut b, f32t, v4, u32t, clip);
     let arr_pv = b.type_array(per_vertex, three);
     let p_in_pv = b.type_pointer(None, StorageClass::Input, arr_pv);
     let gl_in = global(&mut b, p_in_pv, StorageClass::Input);
@@ -81,13 +82,42 @@ pub fn rect_list_gs(param_mask: u32, out_mask: u32) -> Vec<u32> {
         b.f_sub(v4, None, s, v[0]).unwrap()
     };
     let pos3 = fourth(&mut b, &pos);
+    // The clip distances of each vertex, and the fourth corner's (the same combination, per element).
+    let clips: Option<(Vec<u32>, u32)> = clip_arr.map(|arr| {
+        let p_in_arr_f = b.type_pointer(None, StorageClass::Input, arr);
+        let k1 = b.constant_bit32(u32t, 1);
+        let vs: Vec<u32> = (0..3)
+            .map(|v| {
+                let p = b.access_chain(p_in_arr_f, None, gl_in, [idx[v], k1]).unwrap();
+                b.load(arr, None, p, None, []).unwrap()
+            })
+            .collect();
+        let f32_of = |b: &mut Builder, v: u32, e: u32| b.composite_extract(f32t, None, v, [e]).unwrap();
+        let parts: Vec<u32> = (0..2)
+            .map(|e| {
+                let (a, c, d) = (f32_of(&mut b, vs[0], e), f32_of(&mut b, vs[1], e), f32_of(&mut b, vs[2], e));
+                let s = b.f_add(f32t, None, c, d).unwrap();
+                b.f_sub(f32t, None, s, a).unwrap()
+            })
+            .collect();
+        let fourth = b.composite_construct(arr, None, parts).unwrap();
+        (vs, fourth)
+    });
     let f0 = b.constant_bit32(f32t, 0);
     let zero4 = b.constant_composite(v4, [f0, f0, f0, f0]);
     let p3: Vec<u32> = params.iter().map(|vs| fourth(&mut b, vs)).collect();
     let out_pos = b.access_chain(p_out_v4, None, gl_out, [k0]).unwrap();
+    let out_clip = clip_arr.map(|arr| {
+        let k1 = b.constant_bit32(u32t, 1);
+        let p = b.type_pointer(None, StorageClass::Output, arr);
+        b.access_chain(p, None, gl_out, [k1]).unwrap()
+    });
     for v in 0..4 {
         let pv = if v < 3 { pos[v] } else { pos3 };
         b.store(out_pos, pv, None, []).unwrap();
+        if let (Some(out), Some((vs, fourth))) = (out_clip, &clips) {
+            b.store(out, if v < 3 { vs[v] } else { *fourth }, None, []).unwrap();
+        }
         for (k, o) in outs.iter().enumerate() {
             let val = if v < 3 { params[k][v] } else { p3[k] };
             b.store(*o, val, None, []).unwrap();
@@ -142,7 +172,9 @@ impl BaryIo {
 /// (1, 0, 0), (0, 1, 0), (0, 0, 1) interpolated perspective-correct and
 /// linear. `batch`: location `BATCH_VARYING` carries a batched draw's
 /// unsigned SGPR data offset, passed through flat.
-pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Vec<u32> {
+///
+/// `clip`: the vertex stage's two clip distances are passed on, as in `rect_list_gs`.
+pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool, clip: bool) -> Vec<u32> {
     let mut b = Builder::new();
     b.set_version(1, 3);
     b.capability(spirv::Capability::Geometry);
@@ -153,10 +185,7 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
     let u32t = b.type_int(32, 0);
     let v4 = b.type_vector(f32t, 4);
     let three = b.constant_bit32(u32t, 3);
-    let per_vertex = b.type_struct([v4]);
-    b.decorate(per_vertex, Decoration::Block, []);
-    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
-    b.member_decorate(per_vertex, 0, Decoration::Invariant, []);
+    let (per_vertex, clip_arr) = per_vertex_block(&mut b, f32t, v4, u32t, clip);
     let arr_pv = b.type_array(per_vertex, three);
     let p_in_pv = b.type_pointer(None, StorageClass::Input, arr_pv);
     let gl_in = global(&mut b, p_in_pv, StorageClass::Input);
@@ -263,8 +292,23 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
         vs
     });
     let out_pos = b.access_chain(p_out_v4, None, gl_out, [k0]).unwrap();
+    let clip_io = clip_arr.map(|arr| {
+        let k1 = b.constant_bit32(u32t, 1);
+        let p_in = b.type_pointer(None, StorageClass::Input, arr);
+        let p_out = b.type_pointer(None, StorageClass::Output, arr);
+        let loaded: Vec<u32> = (0..3)
+            .map(|v| {
+                let p = b.access_chain(p_in, None, gl_in, [idx[v], k1]).unwrap();
+                b.load(arr, None, p, None, []).unwrap()
+            })
+            .collect();
+        (b.access_chain(p_out, None, gl_out, [k1]).unwrap(), loaded)
+    });
     for v in 0..3 {
         b.store(out_pos, pos[v], None, []).unwrap();
+        if let Some((out, loaded)) = &clip_io {
+            b.store(*out, loaded[v], None, []).unwrap();
+        }
         for (ov, src) in &pass {
             let val = src.map_or(zero4, |iv| vals[&iv][v]);
             b.store(*ov, val, None, []).unwrap();
@@ -291,6 +335,27 @@ pub fn bary_gs(param_mask: u32, ps_in_mask: u32, io: &BaryIo, batch: bool) -> Ve
     b.module().assemble()
 }
 
+/// The per-vertex block both geometry shaders read and write: `gl_Position`, and with `clip` also `gl_ClipDistance[2]` (the
+/// block's second member, the array type returned). Vulkan: the `ClipDistance` built-in is a float array in the block.
+fn per_vertex_block(b: &mut Builder, f32t: u32, v4: u32, u32t: u32, clip: bool) -> (u32, Option<u32>) {
+    let (members, arr) = if clip {
+        b.capability(spirv::Capability::ClipDistance);
+        let two = b.constant_bit32(u32t, 2);
+        let arr = b.type_array(f32t, two);
+        (vec![v4, arr], Some(arr))
+    } else {
+        (vec![v4], None)
+    };
+    let per_vertex = b.type_struct(members);
+    b.decorate(per_vertex, Decoration::Block, []);
+    b.member_decorate(per_vertex, 0, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    b.member_decorate(per_vertex, 0, Decoration::Invariant, []);
+    if clip {
+        b.member_decorate(per_vertex, 1, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::ClipDistance)]);
+    }
+    (per_vertex, arr)
+}
+
 fn global(b: &mut Builder, ptr: u32, sc: StorageClass) -> u32 {
     let id = b.id();
     let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(ptr), Some(id), vec![Operand::StorageClass(sc)]);
@@ -300,14 +365,23 @@ fn global(b: &mut Builder, ptr: u32, sc: StorageClass) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use rspirv::spirv;
+
     #[test]
     fn rect_gs_assembles() {
-        let w = super::rect_list_gs(0b1011, 0b1011);
+        let w = super::rect_list_gs(0b1011, 0b1011, false);
         assert_eq!(w[0], 0x0723_0203);
         // A pixel input at location 0 the vertex stage does not write.
-        let z = super::rect_list_gs(0b1010, 0b1011);
+        let z = super::rect_list_gs(0b1010, 0b1011, false);
         assert_eq!(z[0], 0x0723_0203);
-        assert_ne!(z, super::rect_list_gs(0b1010, 0b1010));
+        assert_ne!(z, super::rect_list_gs(0b1010, 0b1010, false));
+        // With the clip distances: the block gains the built-in and the module parses with the ClipDistance capability.
+        let c = super::rect_list_gs(0b1010, 0b1011, true);
+        assert_ne!(c, z);
+        let m = rspirv::dr::load_words(&c).expect("parses");
+        assert!(m.capabilities.iter().any(|x| x.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::Capability(spirv::Capability::ClipDistance)))));
+        let bary = super::bary_gs(0b0011, 0b1111_1011, &super::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] }, false, true);
+        assert!(rspirv::dr::load_words(&bary).is_ok());
     }
 
     #[test]
@@ -317,13 +391,13 @@ mod tests {
         // barycentrics at 6 and 7; with and without the batched varying.
         let io = super::BaryIo { per_vertex: vec![(1, [4, 5])], bary: [6, 7] };
         assert_eq!(io.added(), 0b1111_0000);
-        let w = super::bary_gs(0b0011, 0b1111_1011, &io, false);
+        let w = super::bary_gs(0b0011, 0b1111_1011, &io, false, false);
         assert_eq!(w[0], 0x0723_0203);
         let m = rspirv::dr::load_words(&w).expect("parses");
         let ep = &m.entry_points[0];
         // gl_in, gl_out, 2 inputs, 2 passed, 3 flat, 2 barycentrics.
         assert_eq!(ep.operands.len() - 3, 11);
-        let wb = super::bary_gs(0b0011, 0b1111_1011 | 1 << super::super::BATCH_VARYING, &io, true);
+        let wb = super::bary_gs(0b0011, 0b1111_1011 | 1 << super::super::BATCH_VARYING, &io, true, false);
         assert_ne!(w, wb);
         assert_eq!(rspirv::dr::load_words(&wb).expect("parses").entry_points[0].operands.len() - 3, 13);
         // `RDNA_GS_DUMP=<dir>`: both modules written there for spirv-val.

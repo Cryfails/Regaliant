@@ -42,6 +42,12 @@ pub(super) fn compute_push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRa
 /// address-mode buffer). No wildcard arm: a new `BindingKind` does not build until it is placed.
 fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, u32)> {
     use vk::DescriptorType as T;
+    // The fixed layout (`Spec::bindless`): no descriptor of the program's own. Its images and samplers are elements of the
+    // bindless set, its SGPR data and buffers are read by device address (push constants and the data's address entries); a
+    // binding of any other kind is refused by the translator (`layout_fixed_unsupported`).
+    if bindless {
+        return None;
+    }
     match kind {
         // A bindless translation's images and samplers are elements of the bindless set, no descriptors of the program's own.
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)
@@ -66,8 +72,19 @@ pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u
     layout_out((&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
 }
 
+/// The one layout every bindless program has (the fixed layout): the bindless set 0 and the one push range
+/// (`native_frame::bindless::PUSH_RANGE`), no set of the program's own. Its record fields: no set layout flags, a push range
+/// the stages read their SGPR data offset from, no descriptor bindings.
+pub(crate) fn native_layout() -> (u32, bool, Vec<Binding>) {
+    // The record's `push` is true and so its set layout flags say push (`Program::validate`); no set is made from them.
+    (vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw(), true, Vec::new())
+}
+
 /// `layout` over the translations' outputs alone (what the layout is made of), each with its `Spec::bindless`.
 pub(crate) fn layout_out(vs: (&tr::Output, bool), ps: Option<(&tr::Output, bool)>, push: bool) -> (u32, bool, Vec<Binding>) {
+    if vs.1 && ps.is_none_or(|p| p.1) {
+        return native_layout();
+    }
     let mut bindings = Vec::new();
     for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
         for b in stage.into_iter().flat_map(|(t, _)| &t.bindings) {

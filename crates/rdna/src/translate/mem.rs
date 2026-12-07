@@ -4,7 +4,7 @@ use super::{e, ok, ImageDim, NumClass, ResSpec, Stage, R, T};
 use crate::format::{self, Num};
 use crate::{bits, Enc, Inst};
 use rspirv::dr::Operand;
-use rspirv::spirv::{self, BuiltIn, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
+use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp, ImageOperands, StorageClass, Word};
 
 // ---------------------------------------------------------------------------
 // Stage inputs
@@ -122,17 +122,65 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             }
         }
         Stage::Compute => {
-            let lid = tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None);
+            let identity = tr.identity;
+            let lid = if identity { None } else { Some(tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None)) };
             // Batched dispatches loaded WorkgroupId in the entry block (one
             // variable per built-in).
             let wid = if tr.batch_wg.is_none() { Some(tr.input(tr.t.v3u, Some(BuiltIn::WorkgroupId), None)) } else { None };
-            let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
-            let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
-            for k in 0..=tid_cnt.min(2) {
-                let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
-                tr.set_vreg_raw(k, c)?;
-            }
+            // The guest's thread index in its group and its lane in its wave. With `Spec::lane_identity` (a group of a
+            // whole number of 32-lane subgroups) they are made from the subgroup built-ins alone (see `T::identity`):
+            // the thread index is SubgroupId * 32 + SubgroupLocalInvocationId, the thread ids are cut from it, and
+            // LocalInvocationId and LocalInvocationIndex are not read, so no claim about how Vulkan numbers invocations
+            // inside a workgroup is made. Otherwise the thread ids are LocalInvocationId and the index is
+            // LocalInvocationIndex (cross-lane operations are then refused, `T::identity_unproven`).
+            let idx = if identity {
+                let sgid = tr.input(tr.t.u32, Some(BuiltIn::SubgroupId), None);
+                tr.b.capability(Capability::GroupNonUniform);
+                let sg = e(tr.b.load(tr.t.u32, None, sgid, None, []))?;
+                let in_sg = tr.subgroup_lane()?;
+                let k32 = tr.u(32);
+                let base = e(tr.b.i_mul(tr.t.u32, None, sg, k32))?;
+                let idx = e(tr.b.i_add(tr.t.u32, None, base, in_sg))?;
+                let [sx, sy, sz] = tr.spec.cs_local_size.map(|x| x.max(1));
+                for k in 0..=tid_cnt.min(2) {
+                    // x-fastest, as the hardware packs a group's threads into waves (the translation's numbering since
+                    // `LocalInvocationIndex` was used for it).
+                    let c = match k {
+                        0 if sy * sz == 1 => idx,
+                        0 => {
+                            let kx = tr.u(sx);
+                            e(tr.b.u_mod(tr.t.u32, None, idx, kx))?
+                        }
+                        1 if sy == 1 => tr.u(0),
+                        1 => {
+                            let kx = tr.u(sx);
+                            let q = if sx == 1 { idx } else { e(tr.b.u_div(tr.t.u32, None, idx, kx))? };
+                            if sz == 1 {
+                                q
+                            } else {
+                                let ky = tr.u(sy);
+                                e(tr.b.u_mod(tr.t.u32, None, q, ky))?
+                            }
+                        }
+                        _ if sz == 1 => tr.u(0),
+                        _ => {
+                            let kxy = tr.u(sx * sy);
+                            e(tr.b.u_div(tr.t.u32, None, idx, kxy))?
+                        }
+                    };
+                    tr.set_vreg_raw(k, c)?;
+                }
+                idx
+            } else {
+                let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
+                let l = e(tr.b.load(tr.t.v3u, None, lid.unwrap(), None, []))?;
+                for k in 0..=tid_cnt.min(2) {
+                    let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
+                    tr.set_vreg_raw(k, c)?;
+                }
+                e(tr.b.load(tr.t.u32, None, lidx, None, []))?
+            };
             // Batched dispatches: x within the workgroup's own command.
             let w = match (tr.batch_wg, wid) {
                 (Some((local, w0)), _) => e(tr.b.composite_insert(tr.t.v3u, None, local, w0, [0]))?,
@@ -154,7 +202,6 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let v = tr.u(1 << 6);
                 tr.set_sreg(s, v)?;
             }
-            let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
             tr.local_index = Some(idx);
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {
@@ -346,24 +393,38 @@ fn rt_vsharp(tr: &mut T, r: usize, sr: u32) -> R<super::RtVsharp> {
     let st = e(tr.b.shift_right_logical(u, None, w1, sixteen))?;
     let m14 = tr.u(0x3FFF);
     let stride = e(tr.b.bitwise_and(u, None, st, m14))?;
-    // OOB_SELECT (word 3 bits 28-29): 2 checks nothing.
+    // OOB_SELECT (word 3 bits 28-29), RDNA2 ISA 8.1.5 table 35: 0 and 1 check the index against NumRecords (0 also the offset
+    // against the stride); 2 checks only NumRecords == 0; 3 (raw) checks the byte offset against NumRecords, unless the
+    // surface is swizzled (word 1 bit 31, SWIZZLE_ENABLE) and strided, which checks the index against NumRecords and the
+    // offset against the stride. NumRecords is bytes when the stride is 0 or the surface is not swizzled (table 33) and
+    // records otherwise; an index-checked buffer counts records (Mesa: GFX10 structured buffers hold NUM_RECORDS in units of
+    // STRIDE).
     let k28 = tr.u(28);
     let os = e(tr.b.shift_right_logical(u, None, w3, k28))?;
     let three = tr.u(3);
     let os = e(tr.b.bitwise_and(u, None, os, three))?;
     let two = tr.u(2);
     let one = tr.u(1);
+    let k31 = tr.u(31);
+    let sw = e(tr.b.shift_right_logical(u, None, w1, k31))?;
+    let swizzled = e(tr.b.i_equal(b, None, sw, one))?;
     let unchecked = e(tr.b.i_equal(b, None, os, two))?;
     let z = tr.u(0);
-    let structured = e(tr.b.i_not_equal(b, None, stride, z))?;
-    let idx_checked = e(tr.b.u_less_than_equal(b, None, os, one))?;
-    let idx_checked = e(tr.b.logical_and(b, None, idx_checked, structured))?;
+    let strided = e(tr.b.i_not_equal(b, None, stride, z))?;
+    let idx_mode = e(tr.b.u_less_than_equal(b, None, os, one))?;
+    let raw_mode = e(tr.b.i_equal(b, None, os, three))?;
+    let raw_swizzled = e(tr.b.logical_and(b, None, raw_mode, swizzled))?;
+    let idx_mode = e(tr.b.logical_or(b, None, idx_mode, raw_swizzled))?;
+    let idx_checked = e(tr.b.logical_and(b, None, idx_mode, strided))?;
     let all = tr.u(u32::MAX);
     let limit = e(tr.b.select(u, None, idx_checked, w2, all))?;
     let bytes = e(tr.b.i_mul(u, None, w2, stride))?;
-    let extent = e(tr.b.select(u, None, structured, bytes, w2))?;
+    let extent = e(tr.b.select(u, None, idx_checked, bytes, w2))?;
     let extent = e(tr.b.i_add(u, None, extent, bias))?;
-    let range = e(tr.b.select(u, None, unchecked, all, extent))?;
+    // OOB_SELECT 2 is out of bounds only for NumRecords == 0.
+    let none = e(tr.b.i_equal(b, None, w2, z))?;
+    let free = e(tr.b.select(u, None, none, z, all))?;
+    let range = e(tr.b.select(u, None, unchecked, free, extent))?;
     Ok(super::RtVsharp { r, base, bias, stride, limit, range })
 }
 
@@ -3487,6 +3548,39 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
 // ---------------------------------------------------------------------------
 // Exports
 
+/// The two Z clip planes as clip distances (`Spec::clip_planes`): near is the position's z (a primitive is clipped where it
+/// is below 0, the Vulkan clip volume 0 <= z <= w) and far is w - z. The draw's clip control dword (`clip_info_offset`, bit 0
+/// near, bit 1 far) says which plane clips; one that does not writes 1.0, positive everywhere, so no primitive is clipped by
+/// it. Vulkan (chapters/clipping.adoc, Primitive Clipping): a primitive is clipped to the half-space where each clip distance
+/// is not negative, and the interpolated distance is linear in clip space, as the hardware clips against its plane.
+fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let two = tr.u(2);
+    let arr_ty = tr.b.type_array(f, two);
+    let var = match tr.clip_var {
+        Some(v) => v,
+        None => {
+            tr.b.capability(spirv::Capability::ClipDistance);
+            let v = tr.output(arr_ty, Some(BuiltIn::ClipDistance), None);
+            tr.clip_var = Some(v);
+            v
+        }
+    };
+    let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
+    let zero = tr.u(0);
+    let one_f = tr.f(1.0);
+    let far_d = e(tr.b.f_sub(f, None, w, z))?;
+    let mut d = Vec::with_capacity(2);
+    for (bit, plane) in [(1u32, z), (2, far_d)] {
+        let m = tr.u(bit);
+        let on = e(tr.b.bitwise_and(u, None, info, m))?;
+        let clips = e(tr.b.i_not_equal(bt, None, on, zero))?;
+        d.push(e(tr.b.select(f, None, clips, plane, one_f))?);
+    }
+    let v = e(tr.b.composite_construct(arr_ty, None, d))?;
+    ok(tr.b.store(var, v, None, []))
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     let tgt = ins.exp_target();
     let en = ins.exp_en();
@@ -3545,46 +3639,63 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 }
                 c
             };
-            let (ty, var) = match tr.out_mrt.get(&tgt) {
-                Some(&x) => x,
-                None => {
-                    let ty = match mrt.class {
-                        1 => tr.t.v4i,
-                        2 => tr.t.v4u,
-                        _ => tr.t.v4f,
-                    };
-                    let v = tr.output(ty, None, Some(tgt));
-                    tr.out_mrt.insert(tgt, (ty, v));
-                    (ty, v)
-                }
-            };
+            // A multi-class slot (`mrt_multi`: an untyped export format whose class the program's code does not fix to one) writes its
+            // colour once per output class it may be bound to (`mrt_slot_classes`: float, sint, uint) at consecutive Locations; the
+            // draw's attachment-location remap picks the one of the bound target's class and the writes to the others are
+            // discarded (Vulkan, interfaces.adoc, Fragment Output Interface: "must be discarded").
+            let classes: &[u8] = super::mrt_slot_classes(&mrt);
+            let multi = super::mrt_multi(&mrt);
+            let base = tr.mrt_at[tgt as usize];
             tr.mrt_mask |= 1 << tgt;
-            let mut cs = Vec::new();
-            for c in comps {
-                cs.push(if ty == tr.t.v4f {
-                    c
-                } else {
-                    let u = tr.to_u(c)?;
-                    if ty == tr.t.v4i { tr.to_i(u)? } else { u }
-                });
-            }
-            while cs.len() < 4 {
-                cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
-            }
-            let mut v = e(tr.b.composite_construct(ty, None, cs))?;
-            if let Some(pv) = tr.probe_var {
-                let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
-                v = if ty == tr.t.v4f {
-                    let pf = tr.to_f(pu)?;
-                    let one = tr.f(1.0);
-                    e(tr.b.composite_construct(ty, None, [pf, pf, pf, one]))?
-                } else {
-                    // Integer targets: the raw bits in every channel.
-                    let pc = if ty == tr.t.v4i { tr.to_i(pu)? } else { pu };
-                    e(tr.b.composite_construct(ty, None, [pc, pc, pc, pc]))?
+            for (k, &class) in classes.iter().enumerate() {
+                let found = if multi { tr.out_mrt_split.get(&tgt).map(|a| a[class as usize]) } else { tr.out_mrt.get(&tgt).copied() };
+                let found = found.filter(|&(_, var)| !(multi && var == 0));
+                let (ty, var) = match found {
+                    Some(x) => x,
+                    None => {
+                        let ty = match class {
+                            1 => tr.t.v4i,
+                            2 => tr.t.v4u,
+                            _ => tr.t.v4f,
+                        };
+                        let v = tr.output(ty, None, Some(base + k as u32));
+                        if multi {
+                            let mut three = tr.out_mrt_split.get(&tgt).copied().unwrap_or([(ty, 0); 3]);
+                            three[class as usize] = (ty, v);
+                            tr.out_mrt_split.insert(tgt, three);
+                        } else {
+                            tr.out_mrt.insert(tgt, (ty, v));
+                        }
+                        (ty, v)
+                    }
                 };
+                let mut cs = Vec::new();
+                for &c in &comps {
+                    cs.push(if ty == tr.t.v4f {
+                        c
+                    } else {
+                        let u = tr.to_u(c)?;
+                        if ty == tr.t.v4i { tr.to_i(u)? } else { u }
+                    });
+                }
+                while cs.len() < 4 {
+                    cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
+                }
+                let mut v = e(tr.b.composite_construct(ty, None, cs))?;
+                if let Some(pv) = tr.probe_var {
+                    let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
+                    v = if ty == tr.t.v4f {
+                        let pf = tr.to_f(pu)?;
+                        let one = tr.f(1.0);
+                        e(tr.b.composite_construct(ty, None, [pf, pf, pf, one]))?
+                    } else {
+                        // Integer targets: the raw bits in every channel.
+                        let pc = if ty == tr.t.v4i { tr.to_i(pu)? } else { pu };
+                        e(tr.b.composite_construct(ty, None, [pc, pc, pc, pc]))?
+                    };
+                }
+                tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
         }
         8 => {
             if en & 1 != 0 {
@@ -3700,16 +3811,25 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 let o = tr.f([0.0, 0.0, -1.0, 1.0][k]);
                 *c = e(tr.b.select(tr.t.f32, None, bad, o, *c))?;
             }
-            let p = e(tr.b.composite_construct(tr.t.v4f, None, cs))?;
+            let p = e(tr.b.composite_construct(tr.t.v4f, None, cs.clone()))?;
             ok(tr.b.store(var, p, None, []))?;
+            if tr.spec.clip_planes {
+                clip_distances(tr, cs[2], cs[3])?;
+            }
         }
         13..=15 => tr.warn(format!("export to pos{} ignored", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
+            // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
+            let location = if tr.spec.out_semantics.is_empty() { Some(p) } else { super::semantic::out_location(&tr.spec.out_semantics, p) };
+            let Some(location) = location else {
+                tr.params = tr.params.max(p + 1);
+                return Ok(());
+            };
             let var = match tr.out_params.get(&p) {
                 Some(&v) => v,
                 None => {
-                    let v = tr.output(tr.t.v4f, None, Some(p));
+                    let v = tr.output(tr.t.v4f, None, Some(location));
                     tr.out_params.insert(p, v);
                     v
                 }
@@ -3850,13 +3970,166 @@ fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
     tr.set_vreg(ins.vdst() as u32, r)
 }
 
+/// The subgroup lane (0 to 31) `ds_swizzle_b32` with the immediate `off` reads, for lane `l` (RDNA2 ISA 12.13.1, pseudocode
+/// "offset = offset1:offset0"; the swizzle works inside groups of 32 lanes, `j |= i & 0x20`, which is one Vulkan subgroup
+/// under `Spec::lane_identity`): FFT (offset >= 0xe000): `j = reverse_bits(i & 0x1f) >> count_ones(mask) | (i & mask)`;
+/// rotate (0xc000 to 0xdfff): `j = (i & mask) | ((i + rotate) & ~mask)`, offset[9:5] the rotation, negated when offset[10]
+/// is set; quad (offset[15]): lane i of each four reads lane offset[2 (i % 4) + 1 : 2 (i % 4)] of its four; else
+/// `j = (((i & 0x1f) & and_mask) | or_mask) ^ xor_mask` (and [4:0], or [9:5], xor [14:10]). The guide's rotate examples with
+/// a mask other than 0 do not follow its pseudocode (rotate left by 1, mask 1: the example gives lane 0 the value of lane 1,
+/// the pseudocode lane 0's own), so that one case is None (a named refusal), as the guide does not say which holds.
+fn swizzle_source(tr: &mut T, off: u32, l: Word) -> R<Option<Word>> {
+    let u = tr.t.u32;
+    let k = |tr: &mut T, v: u32| tr.u(v);
+    let and = |tr: &mut T, a: Word, v: u32| -> R<Word> {
+        let c = tr.u(v);
+        e(tr.b.bitwise_and(tr.t.u32, None, a, c))
+    };
+    if off >= 0xE000 {
+        let mask = off & 0x1F;
+        // reverse_bits of the 5-bit lane number
+        let mut rev = tr.u(0);
+        for bit in 0..5u32 {
+            let b = and(tr, l, 1 << bit)?;
+            let sh = 4 - 2 * bit as i32;
+            let b = if sh > 0 {
+                let c = k(tr, sh as u32);
+                e(tr.b.shift_left_logical(u, None, b, c))?
+            } else if sh < 0 {
+                let c = k(tr, (-sh) as u32);
+                e(tr.b.shift_right_logical(u, None, b, c))?
+            } else {
+                b
+            };
+            rev = e(tr.b.bitwise_or(u, None, rev, b))?;
+        }
+        let c = k(tr, mask.count_ones());
+        let rev = e(tr.b.shift_right_logical(u, None, rev, c))?;
+        let own = and(tr, l, mask)?;
+        return Ok(Some(e(tr.b.bitwise_or(u, None, rev, own))?));
+    }
+    if off >= 0xC000 {
+        let mask = off & 0x1F;
+        if mask != 0 {
+            return Ok(None);
+        }
+        let r = (off >> 5) & 0x1F;
+        let rot = if off & 0x400 != 0 { (32 - r) & 31 } else { r };
+        let c = k(tr, rot);
+        let t = e(tr.b.i_add(u, None, l, c))?;
+        return Ok(Some(and(tr, t, 31)?));
+    }
+    if off & 0x8000 != 0 {
+        let three = k(tr, 3);
+        let q = e(tr.b.bitwise_and(u, None, l, three))?;
+        let base = e(tr.b.i_sub(u, None, l, q))?;
+        let two = k(tr, 2);
+        let sh = e(tr.b.i_mul(u, None, q, two))?;
+        let c = k(tr, off & 0xFF);
+        let sel = e(tr.b.shift_right_logical(u, None, c, sh))?;
+        let sel = e(tr.b.bitwise_and(u, None, sel, three))?;
+        return Ok(Some(e(tr.b.bitwise_or(u, None, base, sel))?));
+    }
+    let (and_m, or_m, xor_m) = (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F);
+    let s = and(tr, l, and_m)?;
+    let co = k(tr, or_m);
+    let s = e(tr.b.bitwise_or(u, None, s, co))?;
+    let cx = k(tr, xor_m);
+    Ok(Some(e(tr.b.bitwise_xor(u, None, s, cx))?))
+}
+
+/// `ds_swizzle_b32` for `Spec::lane_identity` (every offset mode the guide defines, `swizzle_source`): a read of the
+/// source lane's VGPR, 0 where that lane is not in EXEC (guide: "reading from an invalid thread results in 0x0"). One
+/// ballot, one shuffle and the lane's EXEC bit through a second shuffle, per instruction and invocation.
+fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
+    tr.exchange_site(ins, "ds_swizzle_b32");
+    let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
+    let v = tr.vreg(ins.ds_data0() as u32)?;
+    let l = tr.subgroup_lane()?;
+    let Some(src) = swizzle_source(tr, off, l)? else {
+        tr.warn(format!("{:#x}: ds_swizzle_b32 rotate with mask {:#x}: the guide's pseudocode and its examples disagree", ins.pc, off & 0x1F));
+        return Ok(());
+    };
+    let (r, _) = tr.lane_fetch_active(v, src)?;
+    tr.set_vreg(ins.vdst() as u32, r)
+}
+
+/// `ds_bpermute_b32` and `ds_permute_b32` for `Spec::lane_identity` (RDNA2 ISA 10.4.4 and 12.13): index = (VGPR[ADDR] +
+/// OFFSET) / 4; "only index bits [6:2] are used", so the lane is that mod 32, and in a wave64 each half is its own wave32
+/// (a subgroup here). The guide's pseudocode says `mod 64` over a wave64; its text for 10.4.4 says half-waves and 5 bits.
+/// This follows the text for every index below 128 (where both agree) and for the rest (the text defines the wrap, the
+/// pseudocode would address an absent lane). The text adds `offset0` only, the pseudocode a single OFFSET: a nonzero
+/// offset1 is a warning. Backward (`ds_bpermute_b32`): dst[i] = EXEC[src] ? src_data[src] : 0 for EXEC lanes. Forward
+/// (`ds_permute_b32`): every EXEC lane i writes lane idx(i); a lane nobody writes gets 0; with several writers the
+/// pseudocode says the highest-numbered source lane wins (the prose says "not predictable but will be the value from one of the writers", which
+/// that satisfies): the sources of lane d are those whose index equals d, found by five ballots (one per index bit) and an
+/// AND, the winner by a find-highest-bit, the value by one shuffle.
+fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    tr.exchange_site(ins, name);
+    if ins.ds_offset1() != 0 {
+        tr.warn(format!("{:#x}: {name} with offset1 {:#x}: the guide's text adds offset0 only", ins.pc, ins.ds_offset1()));
+        return Ok(());
+    }
+    let a = tr.vreg(ins.ds_addr() as u32)?;
+    let k = tr.u(ins.ds_offset0());
+    let a = e(tr.b.i_add(u, None, a, k))?;
+    let two = tr.u(2);
+    let idx = e(tr.b.shift_right_logical(u, None, a, two))?;
+    let k31 = tr.u(31);
+    let idx = e(tr.b.bitwise_and(u, None, idx, k31))?;
+    let v = tr.vreg(ins.ds_data0() as u32)?;
+    let vd = ins.vdst() as u32;
+    if name == "ds_bpermute_b32" {
+        let (r, _) = tr.lane_fetch_active(v, idx)?;
+        return tr.set_vreg(vd, r);
+    }
+    tr.b.capability(Capability::GroupNonUniformBallot);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let act = tr.active()?;
+    let lane = tr.subgroup_lane()?;
+    let mut sources = {
+        let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, act))?;
+        e(tr.b.composite_extract(u, None, b, [0]))?
+    };
+    for bit in 0..5u32 {
+        let kb = tr.u(bit);
+        let one = tr.u(1);
+        let ib = e(tr.b.shift_right_logical(u, None, idx, kb))?;
+        let ib = e(tr.b.bitwise_and(u, None, ib, one))?;
+        let z = tr.u(0);
+        let set = e(tr.b.i_not_equal(bt, None, ib, z))?;
+        let c = e(tr.b.logical_and(bt, None, act, set))?;
+        let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, c))?;
+        let m = e(tr.b.composite_extract(u, None, b, [0]))?;
+        let nm = e(tr.b.not(u, None, m))?;
+        let lb = e(tr.b.shift_right_logical(u, None, lane, kb))?;
+        let lb = e(tr.b.bitwise_and(u, None, lb, one))?;
+        let mine = e(tr.b.i_not_equal(bt, None, lb, z))?;
+        let pick = e(tr.b.select(u, None, mine, m, nm))?;
+        sources = e(tr.b.bitwise_and(u, None, sources, pick))?;
+    }
+    let z = tr.u(0);
+    let any = e(tr.b.i_not_equal(bt, None, sources, z))?;
+    let msb = tr.glsl1(tr.t.i32, spirv::GlslStd450Op::FindUMsb, sources)?;
+    let msb = tr.to_u(msb)?;
+    let src = e(tr.b.select(u, None, any, msb, z))?;
+    let (x, _) = tr.lane_fetch(v, src)?;
+    let r = e(tr.b.select(u, None, any, x, z))?;
+    tr.set_vreg(vd, r)
+}
+
 pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     if ins.ds_gds() {
         return gds(tr, ins, name);
     }
     if name == "ds_swizzle_b32" {
-        return swizzle(tr, ins);
+        return if tr.spec.lane_identity { swizzle_exact(tr, ins) } else { swizzle(tr, ins) };
+    }
+    if tr.spec.lane_identity && (name == "ds_bpermute_b32" || name == "ds_permute_b32") {
+        return permute_exact(tr, ins, name);
     }
     let u = tr.t.u32;
     let off16 = ins.ds_offset0() | (ins.ds_offset1() << 8);

@@ -86,6 +86,9 @@ impl Val {
     }
 }
 
+/// How many copies deep a forwarded word is followed (a descriptor copied into a table that is copied again).
+const FORWARD_DEPTH: u8 = 4;
+
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
 
@@ -163,25 +166,45 @@ pub(super) fn covered(written: &[GuestRange], r: GuestRange) -> bool {
 
 impl Guest<'_> {
     /// Whether a shader of the frame wrote any byte of `[addr, addr + len)`: the CPU view does not hold what the device holds.
+    /// A shader of the frame wrote it, and the CPU cannot say what: a range every written part of which is a proven copy of
+    /// memory the walk holds (`Arena::forwarded`) is the CPU's.
     pub(super) fn gpu_written(&self, addr: u64, len: u64) -> bool {
+        self.gpu_written_raw(addr, len) && !self.arena.forwarded(GuestRange { base: addr, len })
+    }
+
+    fn gpu_written_raw(&self, addr: u64, len: u64) -> bool {
         self.stale.overlaps(addr, addr.saturating_add(len)) || self.arena.gpu_written(GuestRange { base: addr, len })
     }
 
-    pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
+    /// A word a skipped command may have written is not the save's (and not a copy's destination, whose source it may have changed).
+    fn unrun_check(&self, addr: u64) -> Result<(), Why> {
         let r = GuestRange { base: addr, len: 4 };
-        // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there.
-        if self.gpu_written(addr, 4) {
-            return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr));
-        }
-        if self.log.is_none() {
-            // A word a skipped command may have written is not the save's.
-            if self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
-                match self.lax {
-                    Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
-                    None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
-                }
+        if self.log.is_none() && self.unrun.is_some_and(|u| if self.blanket { u.covers(r) } else { u.covers_known(r) }) {
+            match self.lax {
+                Some(l) => l.borrow_mut().push((addr, refusal::UNRUN_WRITER_READ)),
+                None => return Err(Why::at(refusal::UNRUN_WRITER_READ, addr)),
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn word(&self, addr: u64) -> Result<u32, Why> {
+        self.word_via(addr, 0)
+    }
+
+    /// `word`, through at most `FORWARD_DEPTH` copies: a copy of a copy is the word its first source holds.
+    fn word_via(&self, addr: u64, depth: u8) -> Result<u32, Why> {
+        let r = GuestRange { base: addr, len: 4 };
+        // A word a shader of the frame wrote is the device's: nothing is read, whatever the save holds there, unless a proven
+        // copy made it from memory the walk holds (`copyproof.rs`): then it is the word the copy read.
+        if self.gpu_written_raw(addr, 4) {
+            let source = if depth < FORWARD_DEPTH { self.arena.forward_source(addr) } else { None };
+            let Some(source) = source else { return Err(Why::at(refusal::DESC_GPU_WRITTEN_LOAD, addr)) };
+            self.unrun_check(addr)?;
+            self.note_read(r);
+            return self.word_via(source, depth + 1);
+        }
+        self.unrun_check(addr)?;
         let mut version = None;
         if let Some(kind) = self.arena.save_hole(r) {
             // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is

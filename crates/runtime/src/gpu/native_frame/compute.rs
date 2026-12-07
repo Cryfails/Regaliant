@@ -85,7 +85,6 @@ pub mod refusal {
     /// translation for those specs.
     pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
-    pub const STORE_MISS_DYN: &str = "store_miss_dyn";
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
@@ -699,13 +698,6 @@ pub trait ComputeStore: Send + Sync {
         self.compute(id)
     }
 
-    /// Whether the store holds a dyn_buffers variant of the program `id` (the form that reads its buffers by device address:
-    /// what a dispatch whose V# a shader of the frame wrote needs, even where a descriptor form of the id is the only one
-    /// `compute` finds).
-    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
-        let _ = id;
-        false
-    }
 }
 
 /// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
@@ -925,6 +917,15 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
+
+/// The span from the global base that contains every access of it.
+pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
+    res.proven_extent.map(u64::from)
+}
+/// The most ranges a consumer asks the walk to read back for one dispatch.
+pub const MAX_ASKS: usize = 16;
+/// The largest range one ask names: the 1 MiB window of the refused word.
+pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
 /// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
@@ -1054,10 +1055,10 @@ pub trait CsGpu {
     fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
         let _ = (cb, object, recording);
     }
-    /// A bindless program with an image table: the fixed push range's sequence number and the refusal ring's address
-    /// (`bindless::PUSH_RANGE`, the two stage bases stay 0: a dispatch's SGPR block is its own binding). Nothing by default.
-    fn push_ring(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64) {
-        let _ = (cb, object, seq, ring);
+    /// A bindless program: the fixed push range's sequence number, the refusal ring's address and the device address of the
+    /// dispatch's SGPR block (`bindless::PUSH_RANGE`, the two stage bases stay 0). Nothing by default.
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64, sgpr: u64) {
+        let _ = (cb, object, seq, ring, sgpr);
     }
     /// The slot of a sampled view in `layout` in the bindless table's array `binding` (made at the first request; a later
     /// request of the view is no descriptor write), and of a storage view and a sampler; `key` is the C4 entry of the
@@ -1098,7 +1099,16 @@ pub fn num_class(format: u16) -> NumClass {
 /// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one the
 /// V#'s format and swizzle.
 pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
-    if formatted { ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }
+    // One spec for every V# of a program (no variants): a formatted buffer takes its format and swizzle from its V# at run time
+    // (`FORMAT_RT`). A format with no run-time form (`rdna::translate::rt_format_entry` is 0) keeps its own format, which no
+    // stored program has: the dispatch is refused by the lookup's name.
+    if !formatted {
+        ResSpec::Buffer { format: 0, dst_sel: 0 }
+    } else if rdna::translate::rt_format_entry(v.format as u16) != 0 {
+        ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }
+    } else {
+        ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel }
+    }
 }
 
 /// The spec of an image resource, by the same single rule: the dimension of the T#'s TYPE (`ImageDim::from_type`,
@@ -1352,15 +1362,6 @@ fn ring_name(code: u32) -> &'static str {
     super::ring::code_name(code).unwrap_or("ring_code_unknown")
 }
 
-/// The refusal of a dispatch with a V# a shader wrote, for a program that has no dyn_buffers variant: `store_miss_dyn` and the
-/// masked key (the program with every resource's spec masked out: its content hash and wave size), and a want row for the
-/// store builder (`resolve::note_want`).
-fn dyn_miss(id: &ComputeId, packet: u64) -> Why {
-    let masked = [id.cs.get() as u32, (id.cs.get() >> 32) as u32, u32::from(id.spec.wave64)].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| (h ^ u64::from(*w)).wrapping_mul(0x100_0000_01b3));
-    super::resolve::note_want(id.cs.get(), id.spec.wave64);
-    Why::named(refusal::STORE_MISS_DYN, format!("{}:{masked:016x}", refusal::STORE_MISS_DYN), packet)
-}
-
 /// The program's plan, the one its dispatches share.
 type Facts = Result<Arc<Analysed>, &'static str>;
 
@@ -1372,6 +1373,9 @@ pub struct Analysed {
     pub order_matters: bool,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
+    /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
+    /// why it is not proven to.
+    pub copy: Result<super::copyproof::CopyShape, &'static str>,
     /// A write of the code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
     /// For each image resource the program writes: the levels its stores write, counted from the T#'s base level
@@ -1472,11 +1476,12 @@ impl SeamCompute {
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
+            let copy = super::copyproof::prove(&insts, user_sgprs as u16);
             let unbounded_store = rdna::analysis::unbounded_store(&insts);
             let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, unbounded_store, store_levels }));
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1602,30 +1607,13 @@ impl SeamCompute {
         // `--run-all`: a program the strict store lacks comes from the lax store, if there is one (`lax`: its forms and slots, the
         // refusal it covers); the dispatch is tainted `stand_in:lax_<form>` below. Never outside `--run-all`.
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
-        // A program that has a dyn_buffers variant and a V# a shader of the frame wrote: only the variant can serve the dispatch,
-        // whatever the descriptor form's lookup finds (`compute` answers the one plain program of the id). A pre-pass that fails
-        // is left to the checks below, which name it.
-        let dyn_pick = if cx.shaders.has_dyn_variant(&id) {
-            match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
-                Ok((specs, true)) => Some(specs),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let (prog, specs) = if let Some(specs) = dyn_pick {
-            let prog = cx.shaders.compute_for(&id, &specs, true).map_err(|n| match n {
-                refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
-                refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS => dyn_miss(&id, at.packet),
-                n => missed(cx, n),
-            })?;
-            (prog, Some((specs, true)))
-        } else {
+        // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
+        // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
+        let (prog, specs) = {
             match cx.shaders.compute(&id) {
                 Ok(p) => (p, None),
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                    // A descriptor a shader of the frame wrote has no spec here (`None`): the stored variant's is taken, and only
-                    // when one variant fits (the dyn_buffers ones, when a V# is written by a shader).
+                    // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
                     let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
                     match cx.shaders.compute_for(&id, &specs, addresses) {
                         Ok(p) => (p, Some((specs, addresses))),
@@ -1636,11 +1624,7 @@ impl SeamCompute {
                                 (l.program, Some((specs, addresses)))
                             }
                             None => {
-                                return Err(match n {
-                                    refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
-                                    refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS if addresses => dyn_miss(&id, at.packet),
-                                    n => missed(cx, n),
-                                })
+                                return Err(missed(cx, n))
                             }
                         },
                     }
@@ -1774,7 +1758,8 @@ impl SeamCompute {
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
         // block (the index of each entry of each image table): after the block the plain form ends with.
         let block_dwords = if bindless { tr::sgpr_data_dwords_bindless(&plan) } else { tr::sgpr_data_dwords(&plan) };
-        if block_dwords > SGPR_BLOCK_MAX {
+        // The fixed layout reads the block by its device address: no uniform buffer limit.
+        if !bindless && block_dwords > SGPR_BLOCK_MAX {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
@@ -1865,8 +1850,9 @@ impl SeamCompute {
                 }
                 match res.kind {
                     ResKind::Buffer => {
+                        // The fixed layout reads every buffer by address (`Spec::addresses`).
                         if !addressed {
-                            return Err(dyn_miss(&id, first));
+                            return Err(Why::at(refusal::SPEC_DIFFERS, first));
                         }
                         let ResSpec::Buffer { format, dst_sel } = slot.spec else { return Err(Why::at(refusal::SPEC_DIFFERS, first)) };
                         let info = ri + tr::RES_INFO_DWORDS as usize * i;
@@ -1904,8 +1890,12 @@ impl SeamCompute {
                         }
                         (v.base, v.isa_bytes(), v.stride, v.index_limit())
                     } else {
-                        (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from), 0, u32::MAX)
+                        (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
+                    if size.is_none() && !run_all {
+                        let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
+                        return Err(Why::at(name, base));
+                    }
                     let placed = self.place(cx.io.arena, base, size)?;
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     // Read by address, the range starts at the address itself: no bias.
@@ -2048,7 +2038,8 @@ impl SeamCompute {
         // images and samplers are elements of the bindless table, not bindings of its own set.
         // A program that reads its buffers by address has no descriptor for them either.
         let pushed = bound.iter().filter(|b| match b { Bound::Buffer { .. } => !addressed, Bound::Mips { .. } => true, _ => !bindless }).count();
-        if 1 + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
+        // The fixed layout has no descriptor for the SGPR block either (its device address is a push constant).
+        if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
         if run_all {
@@ -2247,7 +2238,9 @@ impl SeamCompute {
                 super::resolve::note_proofs(cx, at, &jobs);
             }
         }
-        let mut descs = vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }];
+        // The fixed layout (`bindless`) has no descriptor of the program's own: the SGPR block is read by its device address (push
+        // constants, below) and every other resource is a bindless element or read by address.
+        let mut descs = if bindless { Vec::new() } else { vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }] };
         for b in &bound {
             descs.push(match b {
                 // Read by address: no descriptor.
@@ -2290,11 +2283,13 @@ impl SeamCompute {
             None => Launch::Direct(groups),
         };
         if bindless {
+            if !descs.is_empty() {
+                return Err(Why::new("layout_fixed_descriptor"));
+            }
             let recording = cx.io.rec.recording();
             self.gpu.bind_table(cb, &prog.object, recording);
-            if has_table {
-                self.gpu.push_ring(cb, &prog.object, at.seq as u32, cx.ring);
-            }
+            let block_at = self.gpu.address_of(ring).map_err(Why::new)? + ring_at;
+            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, cx.ring, block_at);
         }
         self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
@@ -2320,6 +2315,21 @@ impl SeamCompute {
                     // A fill proven earlier no longer holds where this dispatch wrote.
                     cx.images.memory_written(placed.range);
                 }
+            }
+        }
+        // A dispatch the dataflow proves copies dwords of memory the walk holds (a descriptor table built from a staging table): its
+        // destination is, from here on, the words of its source (`Arena::forward_source`), so a descriptor read from it is a
+        // descriptor the CPU holds. Only words the walk proves are used: a constant buffer or a source it does not hold keeps
+        // the destination GPU-written.
+        if let Ok(shape) = &analysed.copy {
+            let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
+            let word = |a: u64| guest.word(a).map_err(|e| e.verdict);
+            match super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word) {
+                Ok(c) => {
+                    cx.io.arena.set_forward(&c);
+                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}{}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len, c.modulus.map_or(String::new(), |m| format!(" mod {m} elements"))));
+                }
+                Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x}: {why}")),
             }
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
@@ -2400,7 +2410,13 @@ impl SeamCompute {
                         Some(n) => Store::Buffer(GuestRange { base: Vsharp::decode(&w).base, len: n }),
                         None => Store::Unknown("dispatch_store_buffer_unbounded"),
                     },
-                    ResKind::Global => Store::Unknown("dispatch_store_pointer"),
+                    ResKind::Global => {
+                        let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
+                        match global_extent(res).filter(|len| base.checked_add(*len).is_some()) {
+                            Some(len) => Store::Buffer(GuestRange { base, len }),
+                            None => Store::Unknown("dispatch_store_pointer"),
+                        }
+                    }
                     ResKind::Image => Store::Image(w),
                     ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
                     ResKind::Sampler => continue,
@@ -2646,7 +2662,7 @@ impl CsGpu for VkGpu {
             .collect();
         // A push layout takes the writes as they are; any other is written into a set allocated for this dispatch (a table's
         // 64 sampled images and a storage image's 16 views do not fit the push limit).
-        let set = if object.push { None } else { Some(self.sets.set_for(object.set_layout)?) };
+        let set = if object.push || object.bindless { None } else { Some(self.sets.set_for(object.set_layout)?) };
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
             // A bindless program's own set is set 1 (set 0 is the table). A plain program's push set 0 is no table: the set
@@ -2656,6 +2672,8 @@ impl CsGpu for VkGpu {
                 self.table_in = None;
             }
             match set {
+                // The fixed layout has no set 1: nothing to push.
+                None if object.bindless => {}
                 None => c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &writes),
                 Some(set) => {
                     let writes: Vec<vk::WriteDescriptorSet> = writes.into_iter().map(|w| w.dst_set(set)).collect();
@@ -2785,10 +2803,11 @@ impl CsGpu for VkGpu {
         }
     }
 
-    fn push_ring(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64) {
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64, sgpr: u64) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[8..12].copy_from_slice(&seq.to_le_bytes());
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }

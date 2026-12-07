@@ -65,9 +65,11 @@
 
 mod active;
 mod alu;
+pub mod export_class;
 pub mod gs;
 mod mem;
 pub mod native;
+pub mod semantic;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -238,8 +240,87 @@ pub fn dims_of_mimg(dim: u8) -> Vec<ImageDim> {
 pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
-    /// 0 float, 1 sint, 2 uint (render target number type).
+    /// 0 float, 1 sint, 2 uint (render target number type), [`MRT_SPLIT`]: the slot's export format names no type (the
+    /// 32-bit formats 1, 2, 3, 9), so the stage writes the colour as float, sint and uint outputs at three Locations
+    /// (`mrt_locations`) and the draw maps the target's attachment to the Location of the target's own class
+    /// (`vkCmdSetRenderingAttachmentLocations`).
     pub class: u8,
+}
+
+/// `MrtSpec::class` of an untyped export slot whose class the program's own code does not name (`export_class`): float, signed
+/// and unsigned outputs at three Locations.
+pub const MRT_SPLIT: u8 = 3;
+/// `MrtSpec::class` of an untyped export slot the program's code makes both signed and unsigned: two Locations.
+pub const MRT_INTS: u8 = 4;
+/// `MrtSpec::class` of an untyped slot that is float or signed: two Locations.
+pub const MRT_FLOAT_SINT: u8 = 5;
+/// `MrtSpec::class` of an untyped slot that is float or unsigned: two Locations.
+pub const MRT_FLOAT_UINT: u8 = 6;
+
+/// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
+pub fn mrt_untyped(export_format: u8) -> bool {
+    matches!(export_format, 1 | 2 | 3 | 9)
+}
+
+/// Whether a slot's class writes more than one output type (`MRT_SPLIT`, `MRT_INTS`); only an untyped export has one.
+pub fn mrt_multi(m: &MrtSpec) -> bool {
+    m.class >= MRT_SPLIT && mrt_untyped(m.export_format)
+}
+
+/// The output classes (0 float, 1 signed, 2 unsigned: the render target's) a colour slot writes, in Location order.
+pub fn mrt_slot_classes(m: &MrtSpec) -> &'static [u8] {
+    match m.class {
+        MRT_SPLIT if mrt_untyped(m.export_format) => &[0, 1, 2],
+        MRT_INTS if mrt_untyped(m.export_format) => &[1, 2],
+        MRT_FLOAT_SINT if mrt_untyped(m.export_format) => &[0, 1],
+        MRT_FLOAT_UINT if mrt_untyped(m.export_format) => &[0, 2],
+        0 => &[0],
+        1 => &[1],
+        2 => &[2],
+        _ => &[0],
+    }
+}
+
+/// The colour slots (bit each) a program exports (the export target field of EXP, RDNA 2 ISA section 13.8: 0 to 7).
+pub fn mrt_exports(code: &[Inst]) -> u32 {
+    code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8).fold(0u32, |m, i| m | 1 << i.exp_target())
+}
+
+/// The class of each untyped colour slot of the program, from its own data flow (`export_class`): the `MrtSpec::class` the slot
+/// takes in the one form of the stage. A typed slot (an export format that names its type) keeps `MrtSpec::class` as the
+/// caller has it, so this is for the slots whose `mrt_untyped(export_format)` holds.
+pub fn mrt_export_classes(code: &[Inst]) -> [Option<u8>; 8] {
+    export_class::slot_classes(code).map(|c| c.map(export_class::slot_mrt_class))
+}
+
+/// `mrt_export_classes`, and for each slot the code leaves unknown the opcode that made it so (the dry run counts them).
+pub fn mrt_export_classes_why(code: &[Inst], why: &mut dyn FnMut(usize, &'static str)) -> [Option<u8>; 8] {
+    export_class::slot_classes_causes(code, why).map(|c| c.map(export_class::slot_mrt_class))
+}
+
+/// The first output Location of each colour slot. A pixel stage with no multi-class slot (`mrt_multi`) writes slot n at
+/// Location n. With one, the exported slots take consecutive Locations in slot order, as many as the slot has output
+/// classes (`mrt_slot_classes`); a slot the program does not export has none (`u32::MAX`). The draw's location remap uses
+/// the same function over the same two inputs.
+pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
+    if !mrt.iter().enumerate().any(|(n, m)| mrt_multi(m) && exported >> n & 1 != 0) {
+        return std::array::from_fn(|n| n as u32);
+    }
+    let mut at = 0u32;
+    std::array::from_fn(|n| {
+        if exported >> n & 1 == 0 {
+            return u32::MAX;
+        }
+        let first = at;
+        at += mrt_slot_classes(&mrt[n]).len() as u32;
+        first
+    })
+}
+
+/// How many Locations the stage's colour outputs take (`mrt_locations`): the highest used plus one.
+pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
+    let at = mrt_locations(mrt, exported);
+    (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + mrt_slot_classes(&mrt[n]).len() as u32).max().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -593,6 +674,24 @@ pub struct Spec {
     /// entries are indices in the table block ([`table_block_offset`]), and storage images with mip views keep their
     /// own pushed bindings.
     pub bindless: bool,
+    /// Vertex stage: the two Z clip planes are clip distances. The stage writes `ClipDistance[0]` (the near plane, the
+    /// position's z) and `ClipDistance[1]` (the far plane, its w minus z) and the draw says, in the dword at
+    /// [`clip_info_offset`] of the SGPR data (bit 0 the near plane, bit 1 the far plane), which of them clip: the one
+    /// stage serves every combination of PA_CL_CLIP_CNTL's two Z clip disables (a plane that does not clip writes 1.0,
+    /// which no primitive is clipped by). Part of the spec's words and hash only when set.
+    pub clip_planes: bool,
+    /// Vertex stage: the semantic of each parameter the stage exports, `(parameter, semantic)` (`semantic::out_semantics`).
+    /// When it is not empty a parameter is written at the Location of its semantic (`semantic::out_location`) and one with no
+    /// entry is not written: the interface by semantic, which does not depend on the pixel stage the stage is paired with.
+    /// Empty: a parameter is written at the Location of its number (the registers' interface). Part of the spec's words and
+    /// hash only when not empty.
+    pub out_semantics: Vec<(u8, u8)>,
+    /// Compute: the guest's thread numbering is built from the subgroup built-ins, not from `LocalInvocationId` and
+    /// `LocalInvocationIndex` (see `T::lane_identity`): the guest's thread index in its group is
+    /// `SubgroupId * 32 + SubgroupLocalInvocationId`, its 3D thread ids are cut from that index, the workgroup is declared
+    /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
+    /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
+    pub lane_identity: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -757,6 +856,16 @@ impl std::hash::Hash for Spec {
         if self.bindless {
             0x424E_444Cu32.hash(state);
         }
+        if self.clip_planes {
+            0x434C_4950u32.hash(state);
+        }
+        if !self.out_semantics.is_empty() {
+            0x4F53_454Du32.hash(state);
+            self.out_semantics.hash(state);
+        }
+        if self.lane_identity {
+            0x4C41_4944u32.hash(state);
+        }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
             t.hash(state);
@@ -789,6 +898,12 @@ pub const MIP_VIEWS: u32 = 16;
 
 /// The descriptor set of the bindless table: the same layout in every program.
 pub const BINDLESS_SET: u32 = 0;
+
+/// Byte offset in the fixed layout's push constants of the device address (u64) of the SGPR data of a stage: the vertex or compute
+/// stage's, the pixel stage's.
+pub fn push_sgpr_addr_offset(stage: Stage) -> u32 {
+    if stage == Stage::Fragment { 32 } else { 24 }
+}
 /// The program's own push-descriptor set (SGPR data, buffers, the watchdog, image tables, mip-view storage images).
 pub const PUSH_SET: u32 = 1;
 /// The binding of the sampler array.
@@ -1032,6 +1147,29 @@ pub struct Output {
     /// A pixel stage translated with `Spec::bary_gs` that reads per vertex:
     /// the locations its geometry shader writes (`gs::bary_gs`).
     pub bary_gs: Option<gs::BaryIo>,
+    /// How each `v_readfirstlane_b32` was translated, by pc (see [`FirstLane`]). Filled by a fresh translation; a
+    /// translation read back from the translation cache (`trcache`) does not carry it, so it is empty there.
+    pub first_lane: Vec<(u32, FirstLane)>,
+}
+
+/// How the translation of a `v_readfirstlane_b32` reads the wave's first active lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirstLane {
+    /// A wave64 compute program in a uniform block (every invocation of the group runs it together), more than 32 threads
+    /// in the group: each 32-lane subgroup finds its first active lane with a ballot and the two halves of the wave
+    /// combine their candidates through workgroup memory (`T::wave_read_first`). Written for 32-lane subgroups.
+    Exchange,
+    /// A compute group of at most 32 threads, or a wave32 program: the subgroup's first active lane.
+    OneSubgroup,
+    /// Wave-mask mode per subgroup (`Spec::sg_waves`): the subgroup's first active lane.
+    SubgroupWaves,
+    /// Outside a uniform block (or not compute): the first active lane of the invocation's own 32-lane subgroup, reported as
+    /// a warning.
+    SubgroupOnly,
+    /// The result of an append done per subgroup ([`Appends`]): its leader's value.
+    Leader,
+    /// The invocation's own value: outside a uniform block, or the result of an atomic ([`atomic_result_reads`]).
+    Own,
 }
 
 /// Dwords of user data at the start of the SGPR data buffer.
@@ -1140,7 +1278,6 @@ pub mod ring {
     /// A descriptor field the engine does not decode (add_tid, swizzle bits, a swizzled raw buffer, a range past 32 bits).
     pub const CODE_DESC_GPU_REFUSED: u32 = 20;
     /// Several stored variants fit the program (named by the CPU, never written by a shader).
-    pub const CODE_DESC_GPU_VARIANT_AMBIGUOUS: u32 = 21;
     /// `kind` of an entry that records what a GPU-resolved read bound (replay and test builds only).
     pub const KIND_USE: u32 = 1;
     /// A USE entry's `code`: a buffer (`addr` its guest base, `extra` its size in bytes), an image (`addr` its binding, `extra` its
@@ -1152,6 +1289,18 @@ pub mod ring {
     pub const PUSH_SEQ: u32 = 8;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
+}
+
+/// Dword offset of the clip control of a vertex stage translated with `Spec::clip_planes`: one dword after the
+/// SGPR data (bit 0: the near plane clips, bit 1: the far plane clips). The draw sizes the stage's data one dword
+/// longer (`clip_data_dwords`).
+pub fn clip_info_offset(plan: &Plan, bindless: bool) -> u32 {
+    if bindless { sgpr_data_dwords_bindless(plan) } else { sgpr_data_dwords(plan) }
+}
+
+/// The dwords of a stage's SGPR data with its clip control (`Spec::clip_planes`) when it has one.
+pub fn clip_data_dwords(plan: &Plan, bindless: bool, clip_planes: bool) -> u32 {
+    clip_info_offset(plan, bindless) + u32::from(clip_planes)
 }
 
 /// Total dwords of the SGPR data buffer.
@@ -1222,6 +1371,9 @@ pub(crate) struct T<'a> {
     /// The command's offset into the SGPR data binding (`Spec::sgpr_pc`),
     /// loaded in the entry block.
     pub sgpr_base: Option<Word>,
+    /// The fixed layout (`Spec::bindless`): the SGPR data's device address (u64), loaded from the push constants in the entry
+    /// block ([`push_sgpr_addr_offset`]).
+    pub sgpr_addr: Option<Word>,
     pub load_offsets: Vec<u32>,
     pub res_info: u32,
     /// Offset of the program's address in the SGPR data.
@@ -1255,6 +1407,12 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
+    /// A split slot's three outputs (float, sint, uint), `MRT_SPLIT`.
+    pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
+    /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
+    pub mrt_at: [u32; 8],
+    /// The stage's ClipDistance output (`Spec::clip_planes`).
+    pub clip_var: Option<Word>,
     pub out_depth: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -1322,6 +1480,8 @@ pub(crate) struct T<'a> {
     /// Lane reads that take the invocation's own value (see
     /// [`atomic_result_reads`]).
     pub own_lane_reads: BTreeSet<u32>,
+    /// How each `v_readfirstlane_b32` was translated (`Output::first_lane`).
+    pub first_lane: Vec<(u32, FirstLane)>,
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
@@ -1343,6 +1503,22 @@ pub(crate) struct T<'a> {
     pub wave_masks: bool,
     /// Subgroup waves (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// Lane identity by construction (`Spec::lane_identity`, compute, a group of a whole number of 32-lane subgroups, not
+    /// subgroup waves). The guest's thread index in the group, and so its lane in its wave and its thread ids, are made
+    /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
+    /// [threads, 1, 1]) and the runtime creates the pipeline with 32-lane full subgroups. Vulkan spec, built-in
+    /// variables: SubgroupId is the "index of the subgroup within the local workgroup", in [0, NumSubgroups-1];
+    /// SubgroupLocalInvocationId is the "index of the invocation within the subgroup", in [0, SubgroupSize-1]. Vulkan spec,
+    /// VkPipelineShaderStageCreateFlagBits, REQUIRE_FULL_SUBGROUPS: "subgroup sizes must be launched with all invocations
+    /// active", valid when the local size in X is a multiple of requiredSubgroupSize (VkPipelineShaderStageRequired
+    /// SubgroupSizeCreateInfo, here 32). So subgroup `s` holds exactly the invocations the guest numbers 32 s to 32 s +
+    /// 31, every Vulkan subgroup operation (ballot, shuffle) acts on one guest half-wave or wave32, and no relation
+    /// between LocalInvocationIndex and SubgroupLocalInvocationId is assumed.
+    pub identity: bool,
+    /// `Spec::lane_identity` with a group that is not a whole number of 32-lane subgroups: Vulkan does not say which
+    /// invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
+    /// (a refusal in the native store).
+    pub identity_unproven: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -1799,6 +1975,19 @@ impl<'a> T<'a> {
 
     /// Reads dword `i` of the SGPR data binding itself (no command offset).
     pub fn sgpr_raw(&mut self, i: Word) -> R<Word> {
+        if let Some(base) = self.sgpr_addr {
+            // The fixed layout: dword `i` at `base + 4 * i`, a Vulkan physical storage buffer access (aligned to its 4 bytes).
+            let (u64t, pu) = (self.t.u64, self.t.u32);
+            let two = self.u(2);
+            let i64_ = e(self.b.u_convert(u64t, None, i))?;
+            let two64 = self.u64c(2);
+            let _ = two;
+            let off = e(self.b.shift_left_logical(u64t, None, i64_, two64))?;
+            let a = e(self.b.i_add(u64t, None, base, off))?;
+            let pt = self.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, pu);
+            let p = e(self.b.convert_u_to_ptr(pt, None, a))?;
+            return e(self.b.load(pu, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]));
+        }
         let z = self.u(0);
         if let Some(pt) = self.sgpr_ub {
             let two = self.u(2);
@@ -2029,11 +2218,27 @@ impl<'a> T<'a> {
         e(self.b.load(self.t.u32, None, var, None, []))
     }
 
+    /// Whether the module so far uses any subgroup operation or the subgroup built-ins (capability GroupNonUniform and
+    /// its group operation families).
+    fn uses_subgroup_ops(&self) -> bool {
+        self.b.module_ref().capabilities.iter().any(|c| matches!(c.operands.first(), Some(Operand::Capability(cap)) if format!("{cap:?}").starts_with("GroupNonUniform")))
+    }
+
     /// Hardware lane index of this invocation within its wave.
     pub fn lane(&mut self) -> R<Word> {
         match self.lane_id {
             Some(l) => Ok(l),
             None => self.subgroup_lane(),
+        }
+    }
+
+    /// A lane exchange by subgroup shuffle (DPP, permlane) at `ins`. It reads the values of the other invocations of the
+    /// subgroup, which are the wave's other lanes only where every invocation executes it together (a block
+    /// [`crate::uniform`] calls uniform): in a block some invocations skipped, their lanes read 0 where the hardware reads
+    /// their registers. Reported for compute (a warning is a refusal in the native store).
+    pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
+        if self.spec.stage == Stage::Compute && !self.uniformity.is_uniform(ins.pc) {
+            self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
         }
     }
 
@@ -2125,6 +2330,13 @@ impl<'a> T<'a> {
     /// combines the two 32-lane halves through workgroup memory; elsewhere a
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
+        // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
+        // its EXEC bit is ("Lane# = 0 if exec is zero", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
+        // say which SubgroupLocalInvocationId a lone invocation has.
+        if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
+            return Ok(v);
+        }
         let u = self.t.u32;
         let bt = self.t.bool_;
         self.b.capability(Capability::GroupNonUniformBallot);
@@ -2139,6 +2351,7 @@ impl<'a> T<'a> {
             let any = e(self.b.group_non_uniform_any(bt, None, sg, act))?;
             let lsb = e(self.b.group_non_uniform_ballot_find_lsb(u, None, sg, ballot))?;
             let first = e(self.b.select(u, None, any, lsb, z))?;
+            self.first_lane.push((ins.pc, FirstLane::SubgroupWaves));
             return Ok(self.lane_fetch(v, first)?.0);
         }
         let bits = e(self.b.composite_extract(u, None, ballot, [0]))?;
@@ -2150,12 +2363,15 @@ impl<'a> T<'a> {
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
         let compute = self.spec.stage == Stage::Compute;
         if !self.spec.wave64 || (compute && threads <= 32) {
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(val);
         }
         if !(compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some()) {
             self.warn(format!("{:#x}: wave64 first-lane read within the 32-lane subgroup", ins.pc));
+            self.first_lane.push((ins.pc, FirstLane::SubgroupOnly));
             return Ok(val);
         }
+        self.first_lane.push((ins.pc, FirstLane::Exchange));
         // Each lane publishes its half's candidate and whether that half has
         // an active lane; the wave takes the lower half's unless it has none.
         self.lds_state = 0;
@@ -2977,12 +3193,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
-    if spec.addresses || ring_writes {
+    // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
+    if spec.bindless && spec.batched {
+        return Err("layout_fixed_unsupported:batched".into());
+    }
+    if spec.addresses || ring_writes || spec.bindless {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
-    let addressing = if spec.addresses || ring_writes { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
+    let addressing = if spec.addresses || ring_writes || spec.bindless { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
     b.memory_model(addressing, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -3076,6 +3296,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sgpr_data: 0,
         sgpr_ub: None,
         sgpr_base: None,
+        sgpr_addr: None,
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
         code_base_at: code_base_offset(plan),
@@ -3093,6 +3314,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         out_pos: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
+        out_mrt_split: HashMap::default(),
+        mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
+        clip_var: None,
         out_depth: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -3129,6 +3353,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         ring_push: None,
         table_offsets: HashMap::default(),
         // In wave-mask mode lane reads and elections are exact.
+        first_lane: Vec::new(),
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
         sg,
@@ -3140,6 +3365,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         in_locs: 0,
         wave_masks,
         sg_waves,
+        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
+        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -3179,27 +3406,56 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = if spec.bindless { sgpr_data_dwords_bindless(plan) } else { sgpr_data_dwords(plan) };
-    let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
-    let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
-    let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
-    let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
-    tr.decorate_binding(sd, bnd);
-    if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
-        // Read-only: its loads need not wait for device-pointer stores.
-        tr.b.decorate(sd, Decoration::NonWritable, []);
+    let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes);
+    let window = !spec.bindless && spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
+    let ubo = window || (!spec.bindless && spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
+    if spec.bindless {
+        // The fixed layout: no descriptor, the data is at the address the push constants hold (listed with no binding slot, as an
+        // address-form buffer is).
+        tr.bindings.push(Binding { binding: u32::MAX, kind: BindingKind::SgprData });
+    } else {
+        let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
+        let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
+        tr.decorate_binding(sd, bnd);
+        if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
+            // Read-only: its loads need not wait for device-pointer stores.
+            tr.b.decorate(sd, Decoration::NonWritable, []);
+        }
+        tr.sgpr_data = sd;
+        if ubo {
+            tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+        }
     }
-    tr.sgpr_data = sd;
-    if ubo {
-        tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+    if spec.bindless {
+        // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
+        let own = |why: &str| Err(format!("layout_fixed_unsupported:{why}"));
+        if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+            return own("gds");
+        }
+        if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+            return own("marks");
+        }
+        if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
+            return own("debug");
+        }
+        if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
+            return own("lod_stats");
+        }
+        #[cfg(feature = "loop-watchdog")]
+        if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+            return own("watchdog");
+        }
+        if !spec.addresses && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+            return own("buffer_descriptor");
+        }
     }
-    if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+    if !spec.bindless && code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Gds);
         tr.decorate_binding(v, bnd);
         tr.gds = Some(v);
     }
-    if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+    if !spec.bindless && spec.write_marks && plan.resources.iter().any(|r| r.written) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Marks);
         tr.decorate_binding(v, bnd);
@@ -3208,19 +3464,19 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // Only test builds cap loops (feature `loop-watchdog`): a default build translates every loop as the game wrote
     // it, and a loop that never ends is the driver's device loss.
     #[cfg(feature = "loop-watchdog")]
-    if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+    if !spec.bindless && code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Watchdog);
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
-    if (spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)) {
+    if !spec.bindless && ((spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
         tr.dump_buf = Some(v);
     }
-    if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
+    if !spec.bindless && spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::LodStats);
         tr.decorate_binding(v, bnd);
@@ -3577,6 +3833,31 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
         tr.b.decorate(v, Decoration::Flat, []);
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, v, None, []))?);
+    } else if spec.bindless {
+        // The fixed layout's one push constant block ([`PUSH_RANGE`] of the runtime: every stage of every program has these
+        // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
+        // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
+        let st = tr.b.id();
+        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        tr.b.decorate(st, Decoration::Block, []);
+        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(spec.sgpr_pc.unwrap_or(0))]);
+        tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+        tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
+        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+        let var = tr.global_var(pt, StorageClass::PushConstant);
+        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
+        let p64 = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u64);
+        let (z, three) = (tr.u(0), tr.u(3));
+        if spec.sgpr_pc.is_some() {
+            let p = e(tr.b.access_chain(pu, None, var, [z]))?;
+            tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        }
+        let p = e(tr.b.access_chain(p64, None, var, [three]))?;
+        tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        if ring_writes {
+            tr.ring_push = Some((var, 1, 2));
+        }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and
         // this one's member offset is the stage's). With a refusal ring the one push constant block of the entry point
@@ -3771,9 +4052,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         }
         Stage::Compute => {
             let l = spec.cs_local_size;
-            tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
+            let size = if tr.identity { [l.iter().map(|&x| x.max(1)).product::<u32>(), 1, 1] } else { [l[0].max(1), l[1].max(1), l[2].max(1)] };
+            tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
         Stage::Vertex => {}
+    }
+    if tr.identity_unproven && tr.uses_subgroup_ops() {
+        tr.warn(format!(
+            "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
+            spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
+        ));
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -3781,7 +4069,14 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    if spec.bindless {
+        // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
+        // storage image's per-mip array) is refused by name.
+        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::StorageImageMips(_))) {
+            return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
+        }
+    }
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io, first_lane: tr.first_lane })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -4971,6 +5266,9 @@ impl Spec {
             outlier,
             pkrtz_rtz,
             bindless,
+            clip_planes,
+            out_semantics,
+            lane_identity,
         } = self;
         let flags = [
             *wave64,
@@ -5007,6 +5305,8 @@ impl Spec {
             *pt_linear,
             *pkrtz_rtz,
             *bindless,
+            *clip_planes,
+            *lane_identity,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5073,6 +5373,9 @@ impl Spec {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        if !out_semantics.is_empty() {
+            w.push(format!("o{}", out_semantics.iter().map(|(p, s)| format!("{p}.{s}")).collect::<Vec<_>>().join(",")));
+        }
         w.join(" ")
     }
 
@@ -5213,7 +5516,19 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        if t.next().is_some() {
+        let mut out_semantics = Vec::new();
+        let mut rest = t.next();
+        if let Some(list) = rest.and_then(|w| w.strip_prefix('o')) {
+            out_semantics = list
+                .split(',')
+                .map(|w| {
+                    let (p, s) = w.split_once('.')?;
+                    Some((p.parse().ok()?, s.parse().ok()?))
+                })
+                .collect::<Option<Vec<(u8, u8)>>>()?;
+            rest = t.next();
+        }
+        if rest.is_some() {
             return None;
         }
         Some(Spec {
@@ -5270,6 +5585,9 @@ impl Spec {
             outlier,
             pkrtz_rtz: f(32),
             bindless: f(33),
+            clip_planes: f(34),
+            out_semantics,
+            lane_identity: f(35),
         })
     }
 }
@@ -5277,6 +5595,22 @@ impl Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mrt_locations`: no split slot keeps slot n at Location n; a split slot takes three consecutive Locations and the
+    /// exported slots after it follow; an unexported slot has none.
+    #[test]
+    fn mrt_locations_are_slot_order_with_three_for_a_split_slot() {
+        let typed = MrtSpec { export_format: 4, class: 0 };
+        let split = MrtSpec { export_format: 9, class: MRT_SPLIT };
+        let mut mrt = [typed; 8];
+        assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, 2, 3, 4, 5, 6, 7]);
+        mrt[1] = split;
+        assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, u32::MAX, 4, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(mrt_location_count(&mrt, 0b1011), 5);
+        // A split slot that the program does not export changes nothing.
+        assert_eq!(mrt_locations(&mrt, 0b1001), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(mrt_untyped(9) && !mrt_untyped(4));
+    }
 
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.
     #[test]
@@ -5345,6 +5679,7 @@ mod tests {
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
         s.pkrtz_rtz = true;
+        s.lane_identity = b();
         s.bindless = true;
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
@@ -5459,6 +5794,41 @@ mod tests {
         assert_ne!(h(&a), h(&b));
     }
 
+    /// The fixed layout (`Spec::bindless`): the SGPR data is no binding of a set (its row has no binding number), it is read through
+    /// the device address in the push constants (a PhysicalStorageBuffer pointer); the plain form still has its set-1 binding.
+    /// A buffer read through a descriptor of the old per-program set has no place in the fixed layout: refused by name.
+    #[test]
+    fn the_fixed_layout_reads_the_sgpr_data_by_address_and_refuses_a_descriptor_buffer() {
+        let code = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 4, 0);
+        let mut fixed = cs_spec([64, 1, 1]);
+        fixed.bindless = true;
+        let out = translate(&code, &plan, &fixed).unwrap();
+        let sgpr = out.bindings.iter().find(|b| b.kind == BindingKind::SgprData).expect("the SGPR data row");
+        assert_eq!(sgpr.binding, u32::MAX);
+        assert!(out.bindings.iter().all(|b| b.binding == u32::MAX || bindless_binding_shape(b.binding).is_some() || !matches!(b.kind, BindingKind::SgprData)));
+        let has_pointer = |spirv: &[u32]| {
+            let mut i = 5;
+            while i < spirv.len() {
+                // OpTypePointer (32) of the storage class PhysicalStorageBuffer (5349).
+                if spirv[i] & 0xFFFF == 32 && spirv[i + 2] == 5349 {
+                    return true;
+                }
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            false
+        };
+        assert!(has_pointer(&out.spirv));
+        let plain = translate(&code, &plan, &cs_spec([64, 1, 1])).unwrap();
+        assert!(!has_pointer(&plain.spirv));
+        assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
+        // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
+        let mut with_buffer = plan.clone();
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
+        let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
+        assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
+    }
+
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.
     #[test]
     fn s_trap_without_handler_is_nop() {
@@ -5536,6 +5906,9 @@ mod tests {
             outlier: None,
             pkrtz_rtz: false,
             bindless: false,
+            clip_planes: false,
+            out_semantics: Vec::new(),
+            lane_identity: false,
         }
     }
 
@@ -5944,6 +6317,8 @@ mod tests {
         let mut spec = cs_spec([64, 1, 1]);
         spec.user_sgprs = 16;
         spec.bindless = true;
+        // The fixed layout reads buffers by address.
+        spec.addresses = true;
         spec.resources = plan
             .resources
             .iter()
@@ -6141,7 +6516,7 @@ mod tests {
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), flat(1), flat(2), flat(3), flat(4), flat(5), flat(6), (7, false, false), (8, false, false)]);
         assert!(!out.spirv.windows(2).any(|w| w[0] & 0xFFFF == 17 && w[1] == 5284), "no FragmentBarycentricKHR capability");
         // The geometry shader for it, with a vertex stage writing 0..=2.
-        let g = gs::bary_gs(0b111, out.in_mask, &io, false);
+        let g = gs::bary_gs(0b111, out.in_mask, &io, false, false);
         assert_eq!(rspirv::dr::load_words(&g).expect("parses").entry_points[0].operands.len() - 3, 2 + 3 + 1 + 6 + 2);
         // `RDNA_GS_DUMP=<dir>`: both stages written there for spirv-val.
         if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {
@@ -6251,6 +6626,27 @@ mod tests {
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         let ors = loader.module().functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::GroupNonUniformBitwiseOr).count();
         assert_eq!(ors, 2);
+    }
+
+    /// A vertex stage with `clip_planes` writes a two-element ClipDistance (near: z, far: w - z, each 1.0 when its bit of the clip
+    /// control dword is clear); without it the module has none.
+    #[test]
+    fn clip_planes_write_a_two_plane_clip_distance_only_when_asked() {
+        // exp pos0 v0, v1, v2, v3 done; s_endpgm
+        let words = [0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let count = |clip: bool| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.clip_planes = clip;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            loader.module().annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
+        };
+        assert_eq!((count(false), count(true)), (0, 1));
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

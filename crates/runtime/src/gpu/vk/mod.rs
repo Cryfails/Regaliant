@@ -67,6 +67,10 @@ pub struct Ctx {
     /// Stages given 32-lane subgroups (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`):
     /// the translation's cross-lane code is written for subgroups of 32 (`subgroup32`).
     pub subgroup32: vk::ShaderStageFlags,
+    /// Compute pipelines can be created with 32-lane full subgroups (subgroupSizeControl, computeFullSubgroups, 32 inside
+    /// [minSubgroupSize, maxSubgroupSize], compute among `requiredSubgroupSizeStages`): what the translation's lane
+    /// identity needs (`Spec::lane_identity`). Without it the native store refuses those programs, `lane_identity_device`.
+    pub compute_full32: bool,
     /// VK_EXT_calibrated_timestamps with the device and performance-counter
     /// time domains (`gpu::timeline`: GPU timestamps on the CPU clock).
     pub calibrated: Option<ash::ext::calibrated_timestamps::Device>,
@@ -299,6 +303,9 @@ const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
 static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
 static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_KHR_dynamic_rendering_local_read` with its feature enabled: a colour attachment may be mapped to a
+/// fragment output Location other than its index (`vkCmdSetRenderingAttachmentLocations`).
+static LOCAL_READ: std::sync::OnceLock<ash::khr::dynamic_rendering_local_read::Device> = std::sync::OnceLock::new();
 /// The device waits for presents (`DS_PRESENT_STATS=1`: VK_KHR_present_id and present_wait).
 pub static PRESENT_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -346,6 +353,11 @@ pub fn sampler_anisotropy() -> bool {
 /// Whether a sampled image view may carry a minimum LOD (`VkImageViewMinLodCreateInfoEXT`, feature `minLod` enabled).
 pub fn image_view_min_lod() -> bool {
     IMAGE_VIEW_MIN_LOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The attachment-location commands of `VK_KHR_dynamic_rendering_local_read`, when the device has them.
+pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::Device> {
+    LOCAL_READ.get()
 }
 
 /// Whether a sampler may turn seamless cube filtering off (`VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT`, feature
@@ -730,6 +742,21 @@ fn init_inner() -> Result<(), String> {
             instance.get_physical_device_features2(pdev, &mut f2);
             (has(MIN_LOD_EXT) && ml.min_lod != 0, has(NON_SEAMLESS_EXT) && ns.non_seamless_cube_map != 0)
         };
+        // Attachment location remap (an untyped colour output is written at the Location of the target's class).
+        let has_local_read = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has_ext = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::dynamic_rendering_local_read::NAME);
+            let mut lr = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
+            if has_ext {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut lr);
+                instance.get_physical_device_features2(pdev, &mut f2);
+            }
+            has_ext && lr.dynamic_rendering_local_read != 0
+        };
+        let mut local_read_f = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default().dynamic_rendering_local_read(true);
+        if has_local_read {
+            dexts.push(ash::khr::dynamic_rendering_local_read::NAME.as_ptr());
+        }
         let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
         let mut nonseamless_f = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default().non_seamless_cube_map(true);
         if has_min_lod {
@@ -863,7 +890,7 @@ fn init_inner() -> Result<(), String> {
         // differs (AMD 64, Intel 8 to 32), the stages it lets a pipeline give a size get 32
         // (subgroupSizeControl, Vulkan 1.3); `DS_SUBGROUP32=1` does so on any device (a test
         // of the path), `=0` never.
-        let (subgroup_size, subgroup32, sg_note) = {
+        let (subgroup_size, subgroup32, compute_full32, sg_note) = {
             let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
             let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
@@ -880,16 +907,18 @@ fn init_inner() -> Result<(), String> {
             // AMD RDNA2 and Intel let compute alone be given a size (RDNA3 and 4 fragment too).
             let allowed = if gpu_compat().is_some() { p13.required_subgroup_size_stages & vk::ShaderStageFlags::COMPUTE } else { p13.required_subgroup_size_stages };
             let stages = if wanted && control { allowed } else { vk::ShaderStageFlags::empty() };
+            let compute_full32 = control && f13s.compute_full_subgroups != 0 && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
             let note = format!(
-                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}",
+                "Vulkan subgroups: default {} lanes (sizes {}-{}; a size can be required for {:?}{}); 32 required for {:?}; compute with 32-lane full subgroups {}",
                 p11.subgroup_size,
                 p13.min_subgroup_size,
                 p13.max_subgroup_size,
                 p13.required_subgroup_size_stages,
                 if f13s.subgroup_size_control != 0 { "" } else { ", subgroupSizeControl unsupported" },
-                stages
+                stages,
+                if compute_full32 { "available" } else { "unavailable (lane identity programs are refused)" }
             );
-            (p11.subgroup_size, stages, note)
+            (p11.subgroup_size, stages, compute_full32, note)
         };
         crate::info!("{sg_note}");
         // (What the driver lets a module declare about denormals, signed zeros, infinities, NaNs and
@@ -1082,7 +1111,7 @@ fn init_inner() -> Result<(), String> {
         };
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty()).private_data(private_data).pipeline_creation_cache_control(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty() || compute_full32).compute_full_subgroups(compute_full32).private_data(private_data).pipeline_creation_cache_control(true);
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
@@ -1146,6 +1175,9 @@ fn init_inner() -> Result<(), String> {
         if has_min_lod {
             dci = dci.push_next(&mut min_lod_f);
         }
+        if has_local_read {
+            dci = dci.push_next(&mut local_read_f);
+        }
         if has_nonseamless {
             dci = dci.push_next(&mut nonseamless_f);
         }
@@ -1175,6 +1207,9 @@ fn init_inner() -> Result<(), String> {
         // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
         crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
         // Its command functions go through deferred recording's (`defer`).
+        if has_local_read {
+            let _ = LOCAL_READ.set(ash::khr::dynamic_rendering_local_read::Device::new(&instance, &device));
+        }
         let device = defer::install(device);
         init_stage(4);
         crate::info!(
@@ -1298,6 +1333,7 @@ fn init_inner() -> Result<(), String> {
             memory_budget,
             subgroup_size,
             subgroup32,
+            compute_full32,
         };
         crate::info!("Vulkan device: {} (queue family {qf}, validation {}; {driver_desc})", ctx.device_name, validation);
         if let Some(v) = gpu_compat() {

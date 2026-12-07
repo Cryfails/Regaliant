@@ -45,6 +45,9 @@ impl DrawDevice for FakeDev {
         self.args_at = at + bytes;
         Ok((vk::Buffer::from_raw(700), at, 0x7000_0000 + at))
     }
+    fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
+        Ok(self.buffer_address(buffer))
+    }
     fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
         0x1000_0000 * (buffer.as_raw() + 1)
     }
@@ -515,7 +518,7 @@ fn regs_with(base: u64) -> Regs {
 }
 
 fn vsharp(base: u64, bytes: u32) -> Resolved {
-    Resolved::Buffer(Vsharp { base, stride: 4, num_records: bytes / 4, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })
+    Resolved::Buffer(Vsharp { base, stride: 4, num_records: bytes, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })
 }
 
 fn tsharp(word0: u32) -> Resolved {
@@ -551,6 +554,11 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         compare_pairs: Vec::new(),
         unbounded_store: None,
         class_agnostic: std::sync::Arc::from([]),
+        clip_info: None,
+        mrt_split: 0,
+        mrt_classes: [0; 8],
+        mrt_at: [0; 8],
+        mrt_count: 0,
     }
 }
 
@@ -704,12 +712,16 @@ fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bin
     r.live = true;
     r.ring = 1;
     let regs = regs_with(0x10d0980000);
-    let (vs, ps, named) = textured(0x1000, 0x10_0100);
+    // The fixed layout has no descriptor write for a buffer: the vertex stage reads only its SGPR block (by address).
+    let (_, ps, mut named) = textured(0x1000, 0x10_0100);
+    let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData)], vec![]);
+    vs.sgpr_pc = Some(0);
+    named.retain(|(stage, _)| *stage != GfxStage::Vertex);
     let mut ps = ps.unwrap();
     let words = |n: u32| (0..n).map(|k| Src::Chain(Chain { base: 0x10_0000, ops: vec![Op::Deref32(4 * k)] })).collect::<Vec<_>>();
     ps.gpu_res = vec![GpuRes { res: 0, kind: Kind::Image, words: words(8), table: false }, GpuRes { res: 1, kind: Kind::Sampler, words: words(4), table: false }];
     *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
-    r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![(GfxStage::Vertex, 0, 1)])));
+    r.store = Store(Ok(bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![])));
     assert_eq!(r.auto(&regs), Verdict::Done);
     let log = r.take();
     let bind = tr::BIND_INFO_DWORDS as usize;
@@ -720,7 +732,7 @@ fn an_image_and_a_sampler_a_shader_wrote_are_resolved_on_the_device_into_the_bin
     let resolve = log.iter().position(|x| x.starts_with("resolve ")).unwrap();
     let begin = log.iter().position(|x| x.starts_with("begin ")).unwrap();
     assert!(resolve < begin, "{log:#?}");
-    // The CPU bound neither the image nor the sampler: the push set holds the vertex stage's buffer and the two SGPR blocks only.
+    // The CPU bound neither the image nor the sampler: the fixed layout pushes no descriptor at all.
     assert!(!log.iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{log:#?}");
 }
 
@@ -1986,11 +1998,12 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
     r.instance.set(Instance::Unread);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::INSTANCE_SLOT_UNREAD));
     assert!(asked().is_empty());
-    // The direct forms ask for the plain form whatever the header says (their start instance is the register file's 0).
+    // The direct forms ask for the same form: the one form is the base-instance form whenever the header names a slot, and the
+    // draw passes its first instance (the register file's 0 for these).
     r.instance.set(Instance::Slot(2));
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
-    assert_eq!(asked(), vec![None, None]);
+    assert_eq!(asked(), vec![Some(2), Some(2)]);
     // The refusal carries the draw's screen area.
     assert!(r.holes.0.iter().any(|h| h.name == refusal::INSTANCE_SLOT_UNREAD && h.area.is_some()));
 }
@@ -2770,7 +2783,7 @@ fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_re
 /// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
 fn code_buffer_store() -> CodeStore {
     use rdna::analysis::{Prov, ResKind};
-    CodeStore { kind: ResKind::Buffer, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: [0; 32], code_base: 0 }
+    CodeStore { kind: ResKind::Buffer, proven_extent: None, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: [0; 32], code_base: 0 }
 }
 
 #[test]
@@ -2804,7 +2817,7 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     let mut r = refused();
     r.auto(&regs);
     assert_eq!(r.unrun.unknown, 1, "{:?}", r.unrun.why);
-    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: [0; 32], code_base: 0 };
+    let pointer = CodeStore { kind: rdna::analysis::ResKind::Global, proven_extent: None, dwords: vec![rdna::analysis::Prov::Const(0x1000), rdna::analysis::Prov::Const(0)], user: [0; 32], code_base: 0 };
     CODE_ONLY.with(|c| *c.borrow_mut() = Some(Ok(vec![pointer])));
     let mut r = refused();
     r.auto(&regs);

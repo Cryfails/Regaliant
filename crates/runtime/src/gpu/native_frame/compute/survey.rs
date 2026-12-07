@@ -232,7 +232,7 @@ impl SeamCompute {
                         }
                         (v.base, v.isa_bytes())
                     } else {
-                        (w[0] as u64 | (w[1] as u64) << 32, res.extent.map(u64::from))
+                        (w[0] as u64 | (w[1] as u64) << 32, super::global_extent(res))
                     };
                     match self.place(cx.io.arena, base, size) {
                         Err(e) => out.push(hole_name(&e)),

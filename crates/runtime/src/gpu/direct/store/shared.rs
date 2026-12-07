@@ -477,34 +477,12 @@ pub(super) fn note_record_conflict(root: &SharedRoot, k: u64, field: &str) -> Re
 
 // ---------------------------------------------------------------- the save's key list
 
-/// The name of the key list of the store's dyn_buffers pairs (the pairs whose stages read their buffers by device address,
-/// `Spec::addresses`): every build adds the keys of its input's such pairs, and every save's load reads the list, so a draw whose V# a
-/// shader of the frame wrote finds the pair another save's capture made (`savedstore::open_shared`).
-pub(crate) const GPU_VARIANTS: &str = "gpu-variants";
-
 /// `<root>/saves/<name>.keys`; the name is one plain file name.
 pub(crate) fn keys_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || name.starts_with('.') {
         return Err(format!("not a save name: {name}"));
     }
     child(root, Path::new("saves").join(format!("{name}.keys")))
-}
-
-/// The graphics keys of every save's list in the store (`<root>/saves/*.keys`, the dyn_buffers list included): the pairs any save's
-/// capture made. A draw whose descriptors a shader wrote takes the specs of its resources from a stored pair of the same two programs,
-/// which only another save's capture may have made (`startup::NativeStore::load_shared`).
-pub(crate) fn all_graphics_keys(root: &Path) -> Result<std::collections::BTreeSet<u64>, String> {
-    let mut keys = std::collections::BTreeSet::new();
-    let dir = child(root, Path::new("saves"))?;
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(keys) };
-    let mut names: Vec<String> = entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".keys")).map(str::to_owned)).collect();
-    names.sort();
-    for name in names {
-        if keys_path(root, &name).is_ok() {
-            keys.extend(KeyList::read(root, &name)?.graphics);
-        }
-    }
-    Ok(keys)
 }
 
 impl KeyList {
@@ -793,23 +771,6 @@ mod tests {
         assert_eq!(results.iter().filter(|r| **r == Ok(Added::Already)).count(), 5, "{results:?}");
         assert_eq!(root.stage_leftovers(), 0);
         assert_eq!(root.counts().0, 1);
-    }
-
-    /// The pairs every save's capture made (the replay's store admits the pairs of all of them): the union of every list, none for a
-    /// store with no lists, and a file that is not a list of a save's name is not read.
-    #[test]
-    fn every_saves_graphics_keys_are_the_store_index_of_pairs() {
-        let temp = Temp::new();
-        let root = temp.0.clone();
-        assert!(all_graphics_keys(&root).unwrap().is_empty());
-        KeyList { graphics: [1, 2].into(), compute: [9].into(), ..Default::default() }.write(&root, "a-save").unwrap();
-        KeyList { graphics: [2, 3].into(), ..Default::default() }.write(&root, "title.sess").unwrap();
-        KeyList { graphics: [4].into(), ..Default::default() }.write(&root, GPU_VARIANTS).unwrap();
-        fs::write(root.join("saves").join("not a list.keys"), "g 99
-").unwrap();
-        fs::write(root.join("saves").join("readme.txt"), "g 98
-").unwrap();
-        assert_eq!(all_graphics_keys(&root).unwrap(), [1, 2, 3, 4].into());
     }
 
     #[test]

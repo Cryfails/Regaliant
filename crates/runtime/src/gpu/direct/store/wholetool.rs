@@ -68,7 +68,7 @@ const BYTES_PER_RECORD: u64 = 315_000;
 const STOP_BYTES: u64 = 60_000_000_000;
 
 /// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
-const ENUMERATOR_VERSION: u32 = 4;
+const ENUMERATOR_VERSION: u32 = 5;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
 fn pair_cap() -> u64 {
@@ -168,13 +168,13 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     // The axes.
     let vs: Vec<&Entry> = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_VERTEX && e.refusal().is_none()).collect();
     let ps: Vec<&Entry> = all.iter().filter(|e| e.stage.kind == wholeset::BUNDLE_PIXEL && e.refusal().is_none()).collect();
-    println!("A7 WHOLE_AXIS vertex_forms: plain_only={} with_instance_slot={}",
-        vs.iter().filter(|e| e.forms.len() == 1).count(), vs.iter().filter(|e| e.forms.len() == 2).count());
+    println!("A7 WHOLE_AXIS vertex_forms: one_form_each={}/{} base_instance_slot={} (the draw passes the first instance), plain={}",
+        vs.iter().filter(|e| e.forms.len() == 1).count(), vs.len(), vs.iter().filter(|e| e.forms[0].is_some()).count(), vs.iter().filter(|e| e.forms[0].is_none()).count());
     println!("A7 WHOLE_AXIS vertex_resource_variants {}", histogram(vs.iter().map(|e| e.resources.as_ref().map_or(0, |r| r.len() as u64)), &[1, 2, 4, 16, 64]));
     println!("A7 WHOLE_AXIS pixel_resource_variants {}", histogram(ps.iter().map(|e| e.resources.as_ref().map_or(0, |r| r.len() as u64)), &[1, 2, 4, 16, 64]));
     let mrt = |e: &Entry| {
         let px = e.stage.view.pixel().unwrap();
-        wholeset::mrt_variants(px.export_formats, e.facts.exports).len() as u64
+        wholeset::mrt_variants(px.export_formats, &e.facts).len() as u64
     };
     println!("A7 WHOLE_AXIS pixel_mrt_variants {}", histogram(ps.iter().map(|e| mrt(e)), &[1, 3, 9, 27]));
     let untyped_unexported = ps.iter().filter(|e| {
@@ -189,6 +189,78 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     let typed_vs = vs.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     let typed_ps = ps.iter().filter(|e| !e.facts.formatted.is_empty()).count();
     println!("A7 WHOLE_AXIS typed_buffers (read at run time): vertex_stages={typed_vs} pixel_stages={typed_ps}");
+    // The compute programs: one record each (the wave size from the object's own dispatch modifier, the resources by the same one
+    // form as the graphics stages).
+    {
+        let start = Instant::now();
+        let compute = compute_set(game)?;
+        println!("A7 WHOLE_COMPUTE_SET programs={} distinct_records={} one_form_each=true wave64={} wave32={} programs_with_typed_buffers={} programs_with_images={} refused=[{}] seconds={:.1}",
+            compute.programs, compute.records.len(), compute.wave64, compute.records.len() as u32 - compute.wave64, compute.buffers_rt, compute.image_programs,
+            compute.refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+    }
+    // The one-form axes: how many programs each rule covers, and the limits the draw side names a hole for.
+    {
+        let lim = crate::gpu::vk::ctx().limits.max_fragment_output_attachments;
+        // The Locations before the code is typed (every untyped exported slot writes three) and after (`mrt_export_classes`), per
+        // pixel stage; the class of every untyped exported slot; the opcodes that left a slot unknown.
+        let (mut before_over, mut after_over, mut max_before, mut max_after) = (0u32, 0u32, 0u32, 0u32);
+        let mut slots = [0u32; 6];
+        let mut dumped = 0u32;
+        let mut causes: BTreeMap<&'static str, u32> = BTreeMap::new();
+        let mut after_hist: BTreeMap<u32, u32> = BTreeMap::new();
+        for e in &ps {
+            let px = e.stage.view.pixel().unwrap();
+            let fmt = |n: usize| ((px.export_formats >> (4 * n)) & 0xf) as u8;
+            let typed: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: wholeset::mrt_variants(px.export_formats, &e.facts)[0][n] });
+            let untyped_all: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: rdna::translate::MRT_SPLIT });
+            let (before, after) = (rdna::translate::mrt_location_count(&untyped_all, u32::from(e.facts.exports)), rdna::translate::mrt_location_count(&typed, u32::from(e.facts.exports)));
+            before_over += u32::from(before > lim);
+            after_over += u32::from(after > lim);
+            (max_before, max_after) = (max_before.max(before), max_after.max(after));
+            *after_hist.entry(after).or_default() += 1;
+            for n in (0..8).filter(|&n| e.facts.exports >> n & 1 != 0 && rdna::translate::mrt_untyped(fmt(n))) {
+                let k = match typed[n].class { 0 => 0, 1 => 1, 2 => 2, rdna::translate::MRT_INTS => 3, rdna::translate::MRT_FLOAT_SINT | rdna::translate::MRT_FLOAT_UINT => 4, _ => 5 };
+                slots[k] += 1;
+            }
+            for &(n, name) in &e.facts.causes {
+                if rdna::translate::mrt_untyped(fmt(n)) {
+                    *causes.entry(name).or_default() += 1;
+                }
+            }
+            // Diagnosis only: `DS_CLASS_DUMP=<cause>:<count>` prints the code of that many stages whose slot says nothing for that cause.
+            if let Some((want, n)) = std::env::var("DS_CLASS_DUMP").ok().as_deref().and_then(|v| v.split_once(':')) {
+                if dumped < n.parse::<u32>().unwrap_or(0) && e.facts.causes.iter().any(|&(_, name)| name == want) {
+                    dumped += 1;
+                    println!("A7 CLASS_DUMP cause={want} slots={:?}", e.facts.causes);
+                    if let Ok(insts) = rdna::decode_program(&e.stage.code) {
+                        for i in &insts {
+                            println!("  {:4x}: {}", i.pc, rdna::disasm(i));
+                        }
+                    }
+                }
+            }
+        }
+        println!("A7 WHOLE_AXIS mrt_locations: pixel_stages={} locations_before_typing: max={max_before} over_device_limit({lim})={before_over}; after_typing: max={max_after} over_device_limit({lim})={after_over} histogram=[{}]",
+            ps.len(), after_hist.iter().map(|(k, n)| format!("{k}:{n}")).collect::<Vec<_>>().join(","));
+        println!("A7 WHOLE_AXIS mrt_slot_classes: untyped_exported_slots float={} sint={} uint={} sint_and_uint={} float_and_one_integer={} all_three_classes={}",
+            slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]);
+        let mut by: Vec<(&&str, &u32)> = causes.iter().collect();
+        by.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        println!("A7 WHOLE_AXIS mrt_unknown_causes (the opcode behind the first component of an untyped exported slot that says nothing): {}",
+            by.iter().take(40).map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+        println!("A7 WHOLE_AXIS mrt_untyped_over_locations: pixel_stages_over_the_device_limit_after_typing={after_over} (named hole: the pair is not built and the draw names the same)");
+        let (mut cube, mut compared, mut agnostic, mut tables, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for e in vs.iter().chain(ps.iter()) {
+            for (&i, u) in &e.facts.images {
+                images += 1;
+                tables += u32::from(e.facts.kinds[i] == rdna::analysis::ResKind::ImageTable);
+                cube += u32::from(wholeset::image_dims(u).iter().any(|d| matches!(d, rdna::translate::ImageDim::Cube | rdna::translate::ImageDim::CubeArray)));
+                compared += u32::from(u.compared);
+                agnostic += u32::from(u.class_agnostic());
+            }
+        }
+        println!("A7 WHOLE_AXIS image_forms: images={images} one_form_each=true cube_dim_images(always cube array)={cube} compared_images(always Dref)={compared} class_agnostic_images={agnostic} image_tables(three classes each, m2nw1)={tables}");
+    }
     let image_ps = ps.iter().filter(|e| !e.facts.images.is_empty()).count();
     let image_vs = vs.iter().filter(|e| !e.facts.images.is_empty()).count();
     println!("A7 WHOLE_AXIS image_stages vertex={image_vs} pixel={image_ps} max_images_vertex={} max_images_pixel={}",
@@ -207,7 +279,11 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             continue;
         }
         let px = pe.stage.view.pixel().unwrap();
-        let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
+        if wholeset::output_locations(px.export_formats, &pe.facts) > crate::gpu::vk::ctx().limits.max_fragment_output_attachments {
+            *pair_refused.entry("mrt_untyped_over_locations").or_default() += 1;
+            continue;
+        }
+        let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, &pe.facts) };
         let n = plan.count();
         if n > pair_cap() {
             over += 1;
@@ -222,6 +298,42 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     println!("A7 WHOLE_PAIRS pairs={} listed={} records={total} over_pair_cap={over} refused=[{}] per_pair {}",
         set.all_pairs().len(), sizes.len(), pair_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","),
         histogram(sizes.iter().copied(), &[1, 2, 4, 16, 64, 256, 1024]));
+    // The interface by semantic (`rdna::translate::semantic`) over every pair: the pixel stage's variants before (the pair's own
+    // SPI_PS_INPUT_CNTL words, `semantic_ps_input_controls`) and after (its own semantic words), the vertex stage's variants, and
+    // the pairs the rule refuses.
+    {
+        use rdna::translate::semantic as sem;
+        use super::super::store_id::{recorded_semantics, semantic_ps_input_controls};
+        let (mut absent, mut over, mut no_arrays, mut max_sem, mut max_out) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let mut before: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
+        let mut after: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
+        let mut vs_after: BTreeMap<usize, BTreeSet<Vec<(u8, u8)>>> = BTreeMap::new();
+        for (v, p) in set.all_pairs() {
+            let (vh, ph) = (&all[v].stage.view.header, &all[p].stage.view.header);
+            let (Some(outputs), Some(inputs)) = (recorded_semantics(vh), recorded_semantics(ph)) else {
+                no_arrays += 1;
+                continue;
+            };
+            max_sem = outputs.iter().chain(&inputs).map(|w| w & 0xFF).fold(max_sem, u32::max);
+            max_out = outputs.iter().map(|w| w & 0xFF).fold(max_out, u32::max);
+            if let Some(Some((old, _))) = semantic_ps_input_controls(vh, ph) {
+                before.entry(p).or_default().insert(old);
+            }
+            vs_after.entry(v).or_default().insert(sem::out_semantics(&outputs));
+            match sem::check(&outputs, &inputs).and_then(|()| sem::ps_inputs(&inputs)) {
+                Ok(now) => {
+                    after.entry(p).or_default().insert(now);
+                }
+                Err(sem::ABSENT) => absent += 1,
+                Err(sem::OVER_LOCATIONS) => over += 1,
+                Err(_) => {}
+            }
+        }
+        let worst = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().map(|s| s.len()).max().unwrap_or(0);
+        let more = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().filter(|s| s.len() > 1).count();
+        println!("A7 WHOLE_AXIS semantic_interface: pairs={} pixel_stages_variants_before: stages_with_more_than_one={} max={}; after: stages_with_more_than_one={} max={}; vertex_stages_variants_after: max={};             max_semantic={max_sem} max_output_semantic={max_out} limit={}; pairs_ps_input_semantic_absent={absent} pairs_semantic_over_locations={over} pairs_without_semantic_arrays={no_arrays}",
+            set.all_pairs().len(), more(&before), worst(&before), more(&after), worst(&after), vs_after.values().map(|s| s.len()).max().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
+    }
     let by_cap: Vec<String> = [1u64, 2, 4, 16, 64, 256, 1024, 4096].iter().map(|&cap| {
         let (n, r) = sizes.iter().filter(|&&s| s <= cap).fold((0u64, 0u64), |(n, r), &s| (n + 1, r + s));
         format!("cap{cap}:pairs={n},records={r}")
@@ -238,7 +350,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         let (ve, pe) = (&all[v], &all[p]);
         if ve.refusal().is_some() || pe.refusal().is_some() { continue; }
         let px = pe.stage.view.pixel().unwrap();
-        let mrt = wholeset::mrt_variants(px.export_formats, pe.facts.exports).len() as u64;
+        let mrt = wholeset::mrt_variants(px.export_formats, &pe.facts).len() as u64;
         let pres = pe.resources.as_ref().map_or(0, |r| r.len() as u64);
         let vres = ve.resources.as_ref().map_or(0, |r| r.len() as u64);
         let forms = ve.forms.len() as u64;
@@ -370,7 +482,7 @@ fn cover(rec: &Program, set: &GameSet, all: &[Entry], by_hash: &BTreeMap<u64, Ve
             let Some(vres) = ve.resources.as_ref() else { continue };
             let pres_default: Vec<Vec<ResSpec>> = vec![Vec::new()];
             let (mrt, pres) = match pe {
-                Some(p) => (wholeset::mrt_variants(p.stage.view.pixel().unwrap().export_formats, p.facts.exports), p.resources.as_ref().unwrap_or(&pres_default)),
+                Some(p) => (wholeset::mrt_variants(p.stage.view.pixel().unwrap().export_formats, &p.facts), p.resources.as_ref().unwrap_or(&pres_default)),
                 None => (vec![[0u8; 8]], &pres_default),
             };
             let mut closest_fields: Option<Vec<&'static str>> = None;
@@ -438,6 +550,85 @@ impl Verb {
     }
 }
 
+/// One compute program of the game's files in its one form: the capture its object makes, the wave size and the resource specs
+/// its own code gives (`wholeset::resource_variants`: one spec per resource).
+pub(super) struct ComputeRecord {
+    pub capture: super::compute::ComputeCapture,
+    pub wave64: bool,
+    pub specs: Vec<ResSpec>,
+}
+
+/// The compute programs of the game's files, each distinct one once.
+#[derive(Default)]
+pub(super) struct ComputeSet {
+    /// Programs in the files (stage 0), and the distinct records among them.
+    pub programs: u32,
+    pub records: Vec<ComputeRecord>,
+    /// Programs with no record, by name.
+    pub refused: BTreeMap<&'static str, u32>,
+    pub buffers_rt: u32,
+    pub image_programs: u32,
+    pub wave64: u32,
+}
+
+/// The wave size of a compute program: the game dispatches it with the DISPATCH_MODIFIER of its own object (the specials
+/// block, `agc::specials`), whose bit 15 is COMPUTE_DISPATCH_INITIATOR.CS_W32_EN (`native_frame::compute::INITIATOR_W32`);
+/// wave64 when it is clear. The whole-game proof (`whole-compute`) counts the captured dispatches that agree.
+pub(super) fn compute_wave64(capture: &super::compute::ComputeCapture) -> bool {
+    capture.modifier & crate::gpu::native_frame::compute::INITIATOR_W32 == 0
+}
+
+pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
+    use super::compute::ComputeRegs;
+    let mut set = ComputeSet::default();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut captures = Vec::new();
+    wholeset::scan_raw(game, |raw| {
+        if raw.kind != wholeset::BUNDLE_COMPUTE {
+            return;
+        }
+        set.programs += 1;
+        match wholeset::compute_capture(raw) {
+            Ok(cap) => {
+                if seen.insert(cap.id()) {
+                    captures.push(cap);
+                }
+            }
+            Err(name) => *set.refused.entry(name).or_default() += 1,
+        }
+    })?;
+    // The facts of each distinct program (decode, plan, images): on the threads.
+    let made = parallel(&captures, threads(), |cap| {
+        let regs = ComputeRegs::read(&cap.header).map_err(|_| "compute_header_unreadable")?;
+        let facts = wholeset::facts_of(&cap.code, regs.user_sgprs() as u16, 0);
+        if facts.plan_error.is_some() {
+            return Err("stage_plan_errors");
+        }
+        if facts.images.values().any(|u| u.dims.is_empty()) {
+            return Err("image_dim_not_named");
+        }
+        let mut variants = wholeset::resource_variants(&facts).ok_or("variant_product_not_listed")?;
+        if variants.len() != 1 {
+            // An image table keeps its three classes (the resource tables' part: m2tbl / m2nw1).
+            return Err("image_table_classes");
+        }
+        Ok((variants.remove(0), facts.formatted.len() as u32, !facts.images.is_empty()))
+    });
+    for (cap, made) in captures.into_iter().zip(made) {
+        match made {
+            Ok((specs, formatted, images)) => {
+                set.buffers_rt += u32::from(formatted != 0);
+                set.image_programs += u32::from(images);
+                let wave64 = compute_wave64(&cap);
+                set.wave64 += u32::from(wave64);
+                set.records.push(ComputeRecord { capture: cap, wave64, specs });
+            }
+            Err(name) => *set.refused.entry(name).or_default() += 1,
+        }
+    }
+    Ok(set)
+}
+
 /// The compute programs of the game's files against the shapes of capture inputs (`input` is one input folder or a folder of
 /// them): for each captured program, whether the file has it and whether the capture made from the file's object is the
 /// same record (`ComputeCapture::id`: header, code, modifier), or which field differs. Nothing is built or written.
@@ -476,6 +667,7 @@ fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
             let Ok(shape) = super::compute::ComputeShape::read(&path) else { *tally.entry("shape_unreadable".into()).or_default() += 1; continue };
             let cap = &shape.capture;
             if !seen.insert(cap.id()) { continue; }
+            *tally.entry(if cap.from_registers { "wave64_no_modifier_in_shape" } else if shape.wave64 == compute_wave64(cap) { "wave64_agrees_with_modifier" } else { "wave64_differs_from_modifier" }.to_string()).or_default() += 1;
             let result = match by_code.get(&cap.code_hash) {
                 None => "code_not_in_files".to_string(),
                 Some(list) if list.iter().any(|c| c.id() == cap.id()) => "same_record".to_string(),
@@ -662,7 +854,11 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
             continue;
         }
         let px = pe.stage.view.pixel().ok_or("object_stage_kind")?;
-        let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, pe.facts.exports) };
+        if wholeset::output_locations(px.export_formats, &pe.facts) > c.limits.max_fragment_output_attachments {
+            *refused_pairs.entry("mrt_untyped_over_locations").or_default() += 1;
+            continue;
+        }
+        let plan = PairPlan { vs: ve, ps: Some(pe), mrt: wholeset::mrt_variants(px.export_formats, &pe.facts) };
         if plan.count() > cap {
             let name = plan.over_cap_name();
             *refused_pairs.entry(name).or_default() += 1;
@@ -773,6 +969,53 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         if added == 0 { 0.0 } else { built_us as f64 / 1000.0 / f64::from(added) }, if added == 0 { 0.0 } else { compile_s * 1000.0 / f64::from(added) });
     for e in &first_errors {
         println!("A7 WHOLE_ERROR {e}");
+    }
+    // The compute programs of the files, each lowered once in its one form and published like a graphics entry. `DS_WHOLE_SAMPLE`
+    // takes every n-th, as it does for the pairs.
+    {
+        let start = Instant::now();
+        let compute = compute_set(game)?;
+        let mut records: Vec<&ComputeRecord> = compute.records.iter().collect();
+        if let Some(n) = std::env::var("DS_WHOLE_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
+            records = records.into_iter().enumerate().filter(|(i, _)| i % n == 0).map(|(_, r)| r).collect();
+        }
+        let lowered = parallel(&records, threads(), |r| super::compute::lower(&r.capture, r.wave64, Some(&r.specs)));
+        let mut refused: BTreeMap<String, u32> = BTreeMap::new();
+        let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
+        let mut seen: BTreeSet<u64> = BTreeSet::new();
+        for (r, l) in records.iter().zip(lowered) {
+            match l {
+                Ok(l) => {
+                    let k = l.program.id();
+                    if seen.insert(k) {
+                        todo.push((k, l));
+                    }
+                }
+                Err(refusal) => {
+                    *refused.entry(refusal.name.clone()).or_default() += 1;
+                    listed.refuse(r.capture.code_hash, r.wave64, &refusal.name);
+                }
+            }
+        }
+        let results = parallel(&todo, threads().min(compile_threads()), |(k, l)| super::sharedtool::publish_compute(c, d, &shared, *k, l));
+        let (mut added, mut have, mut cerrors) = (0u32, 0u32, 0u32);
+        for ((k, _), r) in todo.iter().zip(&results) {
+            match r {
+                Ok(Added::New) => { added += 1; listed.compute.insert(*k); }
+                Ok(Added::Already) => { have += 1; listed.compute.insert(*k); }
+                Err(e) => {
+                    cerrors += 1;
+                    if first_errors.len() < 10 { first_errors.push(format!("compute {k:016x} {e}")); }
+                }
+            }
+        }
+        errors += cerrors;
+        println!("A7 WHOLE_COMPUTE_BUILD programs={} distinct_records={} lowered_distinct={} added={added} have={have} lowering_refused=[{}] errors={cerrors} seconds={:.1}",
+            compute.programs, compute.records.len(), todo.len(),
+            refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
+        for e in first_errors.iter().filter(|e| e.starts_with("compute")) {
+            println!("A7 WHOLE_ERROR {e}");
+        }
     }
     listed.write(&root, SET_NAME)?;
     let (entries_n, refusals_n) = shared.counts();

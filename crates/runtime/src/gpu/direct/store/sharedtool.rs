@@ -58,17 +58,9 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     let start = Instant::now();
     let shared = SharedRoot::open(&root, identity, true)?;
     let mut list = KeyList::read(&root, name)?;
-    // The store's list of dyn_buffers pairs (`shared::GPU_VARIANTS`): the keys of this input's pairs that read their buffers by address.
-    let mut variants = KeyList::read(&root, shared::GPU_VARIANTS)?;
     let (graphics, keyed) = graphics_keys(&shared, input)?;
     let mut tally = graphics;
     list.graphics.extend(keyed.keys().copied());
-    for (&k, (_, canon)) in &keyed {
-        let addressed = |stage: &super::StageRecord| stage.key_spec().is_ok_and(|spec| spec.addresses);
-        if addressed(&canon.vs) || canon.ps.as_ref().is_some_and(addressed) {
-            variants.graphics.insert(k);
-        }
-    }
     let mut compiled = 0u32;
     let mut compile_us = 0u128;
     for (&k, (row, canon)) in &keyed {
@@ -82,6 +74,21 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
         }
         if shared.has_refusal(k) {
             tally.have += 1;
+            continue;
+        }
+        // A pixel stage whose one form needs more fragment output Locations than the device has (`rdna::translate::mrt_location_count`)
+        // is not built: the named refusal `mrt_untyped_over_locations`, as the draw and the whole-game build name it.
+        if output_locations(canon) > c.limits.max_fragment_output_attachments {
+            let reason = crate::gpu::native_frame::draw::refusal::MRT_UNTYPED_OVER_LOCATIONS;
+            match shared::publish_refusal(&shared, k, reason) {
+                Ok(Added::New) => tally.refuse(reason),
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 SHARED_ERROR key={k:016x} {e}");
+                    tally.errors += 1;
+                }
+            }
             continue;
         }
         let begun = Instant::now();
@@ -131,7 +138,6 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
                     eprintln!("A7 SHARED_ERROR key={k:016x} {why}");
                     tally.errors += 1;
                     list.graphics.remove(&k);
-                    variants.graphics.remove(&k);
                 }
             }
         }
@@ -145,9 +151,6 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     println!("{}", cs.row("SHARED_COMPUTE"));
 
     list.write(&root, name)?;
-    if !variants.graphics.is_empty() {
-        variants.write(&root, shared::GPU_VARIANTS)?;
-    }
     let (entries, refusals) = shared.counts();
     println!("A7 SHARED_STORE entries={entries} refused={refusals} conflict_keys={} tmp_left={} keys_graphics={} keys_compute={} seconds={:.3}",
         shared.conflict_keys()?.len(), shared.stage_leftovers(), list.graphics.len(), list.compute.len(), start.elapsed().as_secs_f64());
@@ -197,10 +200,24 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
             Ok(canon) => canon,
             Err(reason) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
-                tally.refuse(if reason == tool::PIXEL_INPUT_CONTROL { tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" });
+                // The names a canonical program has of its own: the pixel input control and the one form's image dimension.
+                tally.refuse(match reason.as_str() {
+                    r if r == tool::PIXEL_INPUT_CONTROL => tool::PIXEL_INPUT_CONTROL,
+                    "image_type_not_dim" => "image_type_not_dim",
+                    rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
+                    rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
+                    _ => "annotation_differs",
+                });
                 continue;
             }
         };
+        // The one form: the layout and the modules are those of the one-form specs, not of the spec the capture was made under.
+        let mut canon = canon;
+        if let Err(reason) = super::wholeset::relayout(&mut canon, crate::gpu::native_frame::stagedecode::push_fits) {
+            eprintln!("A7 PROGRAM_REFUSED prog={captured:016x} reason={reason}");
+            tally.refuse(reason);
+            continue;
+        }
         let key = match SharedKey::of(&canon) {
             Ok(key) => key.0,
             Err(reason) => {
@@ -305,6 +322,29 @@ fn compute_entries(
     Ok(())
 }
 
+/// One lowered compute program published into the shared root under its own id (a content id): written into a stage folder,
+/// its driver binary made and proved, then committed like a graphics entry. `Already` when the root has it.
+pub(super) fn publish_compute(
+    c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, k: u64, lowered: &super::compute::Lowered,
+) -> Result<Added, String> {
+    use super::computevk;
+    if shared.has_entry(k) {
+        return Ok(Added::Already);
+    }
+    let stage = shared.new_stage(k)?;
+    let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
+    let built = lowered.program.encode()
+        .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
+        .and_then(|()| computevk::make_binary(c, d, &folder, lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)));
+    match built {
+        Ok(()) => shared::publish_entry(shared, k, &stage, Kind::Compute),
+        Err(why) => {
+            let _ = fs::remove_dir_all(&stage);
+            Err(why)
+        }
+    }
+}
+
 /// `--native-objects lax <lax-input> <new-lax-root> <save-name>` (test side only; `lax.rs`): the lax capture's compute shapes
 /// built into a NEW lax store root, each entry recording the forms its program was translated with (`lax.txt`, written into the
 /// entry before it is published), and the keys listed under the save name. Nothing of any other store is read or written.
@@ -397,4 +437,12 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
         return Err(format!("A7 LAX errors={}", tally.errors));
     }
     Ok(())
+}
+
+/// How many fragment output Locations a program's pixel stage takes in its recorded form: the colour slots its code exports, one
+/// each, three for a split one (`rdna::translate::mrt_location_count`). 0 for a program with no pixel stage.
+fn output_locations(program: &super::Program) -> u32 {
+    let Some(ps) = &program.ps else { return 0 };
+    let (Ok(spec), Ok(code)) = (ps.key_spec(), rdna::decode_program(&ps.code)) else { return 0 };
+    rdna::translate::mrt_location_count(&spec.mrt, rdna::translate::mrt_exports(&code))
 }

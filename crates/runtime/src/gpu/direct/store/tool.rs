@@ -6,8 +6,8 @@ use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::store_id::{
-    MrtClass, recorded_pixel_inputs, recorded_ps_input_controls, recorded_ps_input_raw_controls,
-    semantic_ps_input_controls,
+    recorded_pixel_inputs, recorded_ps_input_controls, recorded_ps_input_raw_controls,
+    recorded_semantics, semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
 use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
@@ -418,14 +418,37 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         }
         vertex = Some(id.spec.vertex);
     }
-    // Read before the ids are projected: only a record of a saved frame carries the draw's own render target classes.
-    let saved = program.classes_explicit();
     program.store_ids = program.store_ids.into_iter().map(NativeTag::projected).collect();
     let ps_inputs = program.ps.as_ref().map(|ps| pixel_input_controls(&program.vs.header, &ps.header)).transpose()?;
+    // The interface by semantic (`rdna::translate::semantic`): where both stages' saved semantic arrays exist, the vertex stage
+    // writes each semantic at its Location and the pixel stage reads its own semantics there, whatever stage it is paired with;
+    // an input no output word names is `ps_input_semantic_absent`. Without the arrays the registers' interface stays.
+    let (out_semantics, ps_inputs) = {
+        use rdna::translate::semantic as sem;
+        let outputs = recorded_semantics(&program.vs.header);
+        match (&program.ps, outputs) {
+            (Some(ps), Some(outputs)) => match recorded_semantics(&ps.header) {
+                Some(inputs) => {
+                    sem::check(&outputs, &inputs)?;
+                    (sem::out_semantics(&outputs), Some(sem::ps_inputs(&inputs)?))
+                }
+                None => (Vec::new(), ps_inputs),
+            },
+            (None, Some(outputs)) => (sem::out_semantics(&outputs), None),
+            (_, None) => (Vec::new(), ps_inputs),
+        }
+    };
     if let Some(inputs) = vertex {
         let mut spec = program.vs.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.base_instance_sgpr = inputs.instance_location.map(|slot| 8 + u16::from(slot));
+        program.vs.spec = spec.to_words();
+    }
+    // The one form of the vertex stage, whether or not its record names the stage's inputs (`stagedecode`).
+    {
+        let mut spec = program.vs.key_spec()?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true)?;
+        spec.out_semantics = out_semantics;
         program.vs.spec = spec.to_words();
     }
     if let Some((stage, inputs)) = program.ps.as_mut().zip(pixel) {
@@ -437,16 +460,14 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
+        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
         // Native recipes do not admit the LOD-statistics binding.
         (spec.lod_stats, spec.lod_lean) = (false, false);
-        let original = spec.mrt;
-        spec.mrt = std::array::from_fn(|slot| {
-            let export_format = ((inputs.export_formats >> (4 * slot)) & 0xf) as u8;
-            let class = MrtClass::of_slot(MrtSpec { export_format, class: original[slot].class }, saved).map_or(0, MrtClass::spec_value);
-            MrtSpec { export_format, class }
-        });
+        // The one form: the export formats of the stage's record, each slot's class the program's own (`mrt_export_classes`).
+        spec.mrt = std::array::from_fn(|slot| MrtSpec { export_format: ((inputs.export_formats >> (4 * slot)) & 0xf) as u8, class: 0 });
+        crate::gpu::native_frame::stagedecode::one_form_mrt(&mut spec.mrt, &code);
         stage.spec = spec.to_words();
     }
     Ok(program)
@@ -1441,15 +1462,18 @@ mod tests {
             ps.header.extend(ps_in.iter().flat_map(|word| word.to_le_bytes()));
             program
         };
-        // Semantic 0x0c at hardware slot 0, PS input flat: parameter 0, flat, no default (eb531919's 0x400).
-        let flat = PsInput { param: 0, flat: true, default: None };
+        // Semantic 0x0c: the pixel input is its own semantic's Location (12), flat by its own word, whatever stage it is paired with.
+        let flat = PsInput { param: 12, flat: true, default: None };
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0040_000c])).unwrap()), [flat]);
-        // The first output with the same semantic wins; its hardware slot is the parameter.
-        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()),
-            [PsInput { param: 3, flat: true, default: None }]);
-        // No producer: the default value (bits 29:28 of the PS word) with OFFSET bit 5.
-        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap()),
-            [PsInput { param: 0, flat: false, default: Some(2) }]);
+        // The vertex stage's hardware slot (the parameter) gives the Location of its semantic: a pair's other outputs change
+        // neither stage's spec.
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()), [flat]);
+        let vs_out = |program: Program| program.vs.key_spec().unwrap().out_semantics;
+        assert_eq!(vs_out(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()), vec![(1, 9), (3, 12)]);
+        // No producer of the input's semantic: refused by name (the console's register default is not a value of the stage).
+        assert_eq!(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap_err(), "ps_input_semantic_absent");
+        // A semantic with no Location is refused by name.
+        assert_eq!(canonical_program(arrays(&capture, &[0x0000_0040], &[0x0000_0040])).unwrap_err(), "semantic_over_locations");
         // FP16 halves cannot be carried: refused by name.
         assert_eq!(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0010_000c])).unwrap_err(), PIXEL_INPUT_CONTROL);
         // The array count must equal SPI_PS_IN_CONTROL.NUM_INTERP.
@@ -1481,7 +1505,7 @@ mod tests {
         let empty = empty.unwrap();
         assert_eq!(empty.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs, []);
         assert_eq!(ps_inputs_text(&[]), "-");
-        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "0:flat:-,4:smooth:1");
+        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "12:flat:-,4:smooth:1");
     }
 
     #[test]
@@ -1577,27 +1601,20 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_frame_record_keeps_the_class_of_its_32_bit_exports_and_another_record_does_not() {
+    fn a_32_bit_export_has_the_one_form_whatever_the_record_says() {
         let root = Temp::new();
-        // EXP MRT0 with all four channels, done; s_endpgm. Export format 1 (32_R), class 2 (uint, from CB_COLOR0_INFO).
+        // EXP MRT0 with all four channels, done; s_endpgm: the registers it exports are never written, so the code says nothing of
+        // the number type and the stage writes every class (`MRT_SPLIT`); the record's class (CB_COLOR0_INFO) and its origin
+        // make no difference to the canonical spec.
         let code = || vec![0xf800080f, 0, 0xbf810000];
-        let (_, saved) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, 2), "unformed:saved_frame");
-        assert!(saved.from_saved_frame());
-        let spec = saved.ps.as_ref().unwrap().key_spec().unwrap();
-        assert_eq!(spec.mrt[0], MrtSpec { export_format: 1, class: 2 });
-        let facts = Sources::check(&saved).unwrap().sources.unwrap().ps_facts.unwrap();
-        assert_eq!(facts.mrt_mask, 1);
-        // A float class stays float, a sint class sint.
-        for class in [0u8, 1] {
-            let (_, other) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, class), "unformed:saved_frame");
-            assert_eq!(other.ps.as_ref().unwrap().key_spec().unwrap().mrt[0].class, class);
+        let one = MrtSpec { export_format: 1, class: rdna::translate::MRT_SPLIT };
+        for (class, tag) in [(2u8, "unformed:saved_frame"), (0, "unformed:saved_frame"), (1, "unformed:saved_frame"), (2, "unformed:registered_bytes")] {
+            let (_, program) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, class), tag);
+            assert_eq!(program.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], one);
+            let facts = Sources::check(&program).unwrap().sources.unwrap().ps_facts.unwrap();
+            assert_eq!(facts.mrt_mask, 1);
         }
-        // The same record under a formed or legacy tag has no proven class: class 0 and the old refusal.
-        let (_, live) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, 2), "unformed:registered_bytes");
-        assert!(!live.from_saved_frame());
-        assert_eq!(live.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 1, class: 0 });
-        assert!(matches!(Sources::check(&live), Err(reason) if reason == "mrt_export_class_unknown slot=0 format=1"));
-        // Formats that name their type ignore the record's class in both.
+        // Formats that name their type ignore the record's class.
         let (_, typed) = import_fixture(&root.0, captured_ps(vec![0xf8000c0f, 0, 0xbf810000], 0, 7, true, 0), "unformed:saved_frame");
         assert_eq!(typed.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 7, class: 2 });
     }
@@ -1646,7 +1663,8 @@ mod tests {
         assert!(!modes.contains(&ExecutionMode::EarlyFragmentTests));
 
         let (_, raw) = import_fixture(&root.0, captured_ps(vec![0xf800080f, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
-        assert!(matches!(Sources::check(&raw), Err(reason) if reason == "mrt_export_class_unknown slot=0 format=9"));
+        assert_eq!(raw.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 9, class: rdna::translate::MRT_SPLIT });
+        assert!(Sources::check(&raw).is_ok());
         let (_, null) = import_fixture(&root.0, captured_ps(vec![0xf8000890, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
         let source = Sources::check(&null).unwrap().sources.unwrap();
         assert_eq!(source.ps_facts, Some(PsFacts::default()));

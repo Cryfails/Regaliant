@@ -413,16 +413,18 @@ pub trait Recorder {
     /// is stale everywhere from here (`Written`: a descriptor word read from it is followed on the device); false in `--run-all`,
     /// where the unrun book's unknown writer taints the later reads instead. Nothing by default.
     fn write_unbounded(&mut self, _follow: bool) {}
-    /// The command about to be recorded samples or loads an image whose descriptor a shader wrote: no command names it, so no
+    /// The command about to be recorded samples, loads or stores an image whose descriptor a shader wrote: no command names it, so no
     /// image use is declared for it and no image barrier can come from the recorder's own state. Whether one global memory
-    /// barrier is owed first: an image was written (attachment, storage or transfer) since the last global memory barrier. A
-    /// pure query; false by default.
-    fn would_sync_unbounded_images(&self) -> bool {
+    /// barrier or a layout change is owed first: an image was written (attachment, storage or transfer) since the last global memory
+    /// barrier, or an image a descriptor can name rests in a layout its descriptor does not name. `storage`: the command stores to
+    /// (or loads as a storage image) a descriptor a shader wrote, which must name `GENERAL`. A pure query; false by default.
+    fn would_sync_unbounded_images(&self, _storage: bool) -> bool {
         false
     }
-    /// Records the barrier [`Recorder::would_sync_unbounded_images`] says is owed (every earlier write visible to every later
-    /// read, images in `GENERAL` need no layout change), outside a rendering instance. Nothing by default.
-    fn sync_unbounded_images(&mut self) {}
+    /// Records what [`Recorder::would_sync_unbounded_images`] says is owed (every earlier write visible to every later read, every
+    /// image a descriptor can name in the layout its descriptor names), outside a rendering instance. Called before the command
+    /// declares its own uses. Nothing by default.
+    fn sync_unbounded_images(&mut self, _storage: bool) {}
 }
 
 /// What the walk skipped that may have written guest memory: a command a consumer skipped (or could not record)

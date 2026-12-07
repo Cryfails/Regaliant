@@ -3018,6 +3018,7 @@ impl DrawLane {
         // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
         // (one global barrier, outside the rendering instance), so such a draw does not stay in an instance that began before.
         let image_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image));
+        let storage_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.kind == resolve::Kind::Image && g.written));
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
@@ -3025,7 +3026,7 @@ impl DrawLane {
         });
         let same = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb
-                && !(image_jobs && cx.io.rec.would_sync_unbounded_images())
+                && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
                 // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
                 // depth or stencil opens its own.
@@ -3045,7 +3046,7 @@ impl DrawLane {
         } else {
             self.end_group();
             if image_jobs {
-                cx.io.rec.sync_unbounded_images();
+                cx.io.rec.sync_unbounded_images(storage_jobs);
             }
             self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
         }
@@ -3232,10 +3233,18 @@ impl DrawLane {
                         // is not the stored translation's kind of view, holds 0 (the null slot) and its reason: the
                         // shader's own refusal names it only when a lane selects it.
                         // A table a shader wrote is filled by its jobs (below), over the count its words prove.
-                        if io.gpu_res.iter().any(|g| g.table && g.res == res) {
+                        // The table's row of the bind block: its entry count (a draw's table is the fixed part of the block alone).
+                        let row = bind_at + tr::BIND_INFO_DWORDS as usize * res;
+                        if let Some(g) = io.gpu_res.iter().find(|g| g.table && g.res == res) {
+                            if program.bindless {
+                                data[row + tr::TABLE_ROW_LEN as usize] = (g.words.len() / 8).min(tr::IMAGE_TABLE_LEN as usize) as u32;
+                            }
                             continue;
                         }
                         let entries = io.table(res)?;
+                        if program.bindless {
+                            data[row + tr::TABLE_ROW_LEN as usize] = entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u32;
+                        }
                         super::bindless::table_gate(entries.len().min(tr::IMAGE_TABLE_LEN as usize) as u64)?;
                         let at_table = table_at + tr::IMAGE_TABLE_LEN as usize * io.resources[..res].iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
                         let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;

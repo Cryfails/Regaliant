@@ -2864,7 +2864,16 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
         if let Some([sint, uint]) = tr.image_class_alts.get(&ri).copied() {
             let main = tr.images[&ri];
-            let class = tr.res_info(ri, super::IMAGE_CLASS_INFO)?;
+            // A table: the class is the entry's own (the bits of the table block entry the lane selects, `TABLE_CLASS_SHIFT`), so the
+            // switch is per lane; the slot is read once for the three variants. A plain image: the class dword of its bind block.
+            let class = match tr.image_tables.get(&ri).copied() {
+                Some(pc) => {
+                    let (slot, class) = table_slot_class(tr, ins, pc, ri)?;
+                    tr.table_slot_pending = Some(slot);
+                    class
+                }
+                None => tr.res_info(ri, super::IMAGE_CLASS_INFO)?,
+            };
             let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
             ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
@@ -2877,6 +2886,7 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
                 ok(tr.b.branch(merge))?;
             }
             e(tr.b.begin_block(Some(merge)))?;
+            tr.table_slot_pending = None;
             return Ok(());
         }
     }
@@ -2947,7 +2957,11 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
             // of its entries (32 bytes each), per invocation.
-            let idx = if tr.spec.bindless { table_slot(tr, ins, pc, ri)? } else { table_index(tr, ins, pc)? };
+            let idx = match tr.table_slot_pending {
+                Some(slot) => slot,
+                None if tr.spec.bindless => table_slot(tr, ins, pc, ri)?,
+                None => table_index(tr, ins, pc)?,
+            };
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
@@ -2958,10 +2972,15 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         // A storage image bound per mip level: the first view (the T#'s
         // base level); image_store_mip and image_load_mip select their own.
         None if mips => {
-            let z = tr.u(0);
-            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
-            let p = e(tr.b.access_chain(pt, None, var, [z]))?;
-            e(tr.b.load(img_ty, None, p, None, []))?
+            if bind.is_some() {
+                let z = tr.u(0);
+                mip_view(tr, var, img_ty, z, bind)?
+            } else {
+                let z = tr.u(0);
+                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+                let p = e(tr.b.access_chain(pt, None, var, [z]))?;
+                e(tr.b.load(img_ty, None, p, None, []))?
+            }
         }
         None if bind.is_some() => {
             // An element of the bindless table, at the index the SGPR data's bind block holds.
@@ -3001,7 +3020,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 // image_load_mip reads the level its operand selects.
                 let img = if mips && name == "image_load_mip" {
                     let lod = ad.take_int(tr, a16)?;
-                    mip_view(tr, var, img_ty, lod)?
+                    mip_view(tr, var, img_ty, lod, bind)?
                 } else {
                     image
                 };
@@ -3067,7 +3086,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             if name == "image_store_mip" {
                 let lod = ad.take_int(tr, a16)?;
                 if mips {
-                    target = mip_view(tr, var, img_ty, lod)?;
+                    target = mip_view(tr, var, img_ty, lod, bind)?;
                     in_range = Some(mip_in_range(tr, ins, lod)?);
                 } else {
                     tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
@@ -3158,10 +3177,28 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
 
 /// View `lod` (clamped to the views bound) of a storage image bound as one
 /// view per mip level (`BindingKind::StorageImageMips`), per invocation.
-fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word) -> R<Word> {
+///
+/// The fixed layout (`bind` = the dword of the SGPR data's mip block, `super::mip_block_offset`): `var` is the bindless storage
+/// array of the image's kind and the dword `bind + level` holds the index of that level's view (0, the null slot, for a level the
+/// command bound no view of). The index is per lane: a non-uniform descriptor index (Vulkan, "Descriptor Indexing":
+/// `shaderStorageImageArrayNonUniformIndexing`, the capability the translation declares).
+fn mip_view(tr: &mut T, var: Word, img_ty: Word, lod: Word, bind: Option<u32>) -> R<Word> {
     let u = tr.t.u32;
     let max = tr.u(super::MIP_VIEWS - 1);
     let idx = tr.glsl2(u, GLOp::UMin, lod, max)?;
+    if let Some(base) = bind {
+        let b = tr.u(base);
+        let at = e(tr.b.i_add(u, None, b, idx))?;
+        let at = tr.sgpr_index(at)?;
+        let slot = tr.sgpr_raw(at)?;
+        tr.b.decorate(slot, Decoration::NonUniform, []);
+        let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
+        let p = e(tr.b.access_chain(pt, None, var, [slot]))?;
+        tr.b.decorate(p, Decoration::NonUniform, []);
+        let img = e(tr.b.load(img_ty, None, p, None, []))?;
+        tr.b.decorate(img, Decoration::NonUniform, []);
+        return Ok(img);
+    }
     tr.b.decorate(idx, Decoration::NonUniform, []);
     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
     let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
@@ -3207,18 +3244,34 @@ fn table_index(tr: &mut T, ins: &Inst, pc: u32) -> R<Word> {
 /// nullDescriptor only covers a null descriptor, not an out of range index, so no lane indexes past slot 0 or a
 /// CPU-written index.
 fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
+    let entry = table_entry(tr, ins, pc, r)?;
+    tr.b.decorate(entry, Decoration::NonUniform, []);
+    Ok(entry)
+}
+
+/// The entry the lane selects, as the table block holds it, or 0 (the null slot) when the index is out of range or the entry is
+/// empty (each appends its HOLE to the ring, as `table_slot` says).
+fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
     let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
     let off = e(tr.b.load(u, None, ov, None, []))?;
     let k5 = tr.u(5);
     let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
-    let len = tr.u(super::IMAGE_TABLE_LEN);
+    // The table's own count and, past the block's `IMAGE_TABLE_LEN` entries, where the rest are (the table's row of the bind block).
+    let row = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32;
+    let len = tr.sgpr_data(row + super::TABLE_ROW_LEN)?;
+    let over = tr.sgpr_data(row + super::TABLE_ROW_OVERFLOW)?;
     let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
     let z = tr.u(0);
     let safe = e(tr.b.select(u, None, inr, raw, z))?;
+    let fixed = tr.u(super::IMAGE_TABLE_LEN);
+    let in_fixed = e(tr.b.u_less_than(bt, None, safe, fixed))?;
     let base = tr.u(super::table_block_offset(tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(tr.plan, r));
-    let at = e(tr.b.i_add(u, None, base, safe))?;
+    let near = e(tr.b.i_add(u, None, base, safe))?;
+    let past = e(tr.b.i_sub(u, None, safe, fixed))?;
+    let far_at = e(tr.b.i_add(u, None, over, past))?;
+    let at = e(tr.b.select(u, None, in_fixed, near, far_at))?;
     let at = tr.sgpr_index(at)?;
     let entry = tr.sgpr_raw(at)?;
     let set = e(tr.b.i_not_equal(bt, None, entry, z))?;
@@ -3232,8 +3285,21 @@ fn table_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     let empty = e(tr.b.logical_and(bt, None, inr, empty))?;
     let empty = e(tr.b.logical_and(bt, None, empty, act))?;
     tr.guarded(empty, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_TABLE_ENTRY, z, raw))?;
-    tr.b.decorate(slot, Decoration::NonUniform, []);
     Ok(slot)
+}
+
+/// The slot and the class of the entry a lane selects in a table of no one class (`NumClass::Any`): the entry holds the index in
+/// its low [`super::TABLE_CLASS_SHIFT`] bits and the class (0 float, 1 sint, 2 uint) above them. Both are per lane (the lanes of a
+/// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
+fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)> {
+    let u = tr.t.u32;
+    let entry = table_entry(tr, ins, pc, r)?;
+    let shift = tr.u(super::TABLE_CLASS_SHIFT);
+    let class = e(tr.b.shift_right_logical(u, None, entry, shift))?;
+    let mask = tr.u((1 << super::TABLE_CLASS_SHIFT) - 1);
+    let slot = e(tr.b.bitwise_and(u, None, entry, mask))?;
+    tr.b.decorate(slot, Decoration::NonUniform, []);
+    Ok((slot, class))
 }
 
 /// Appends a HOLE entry to the GPU refusal ring (`super::ring`): one atomic add on the header's count takes a slot; a

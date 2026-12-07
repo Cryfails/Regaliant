@@ -142,10 +142,15 @@ pub enum NumClass {
     /// Shader Interface Matching): "If multiple shader variables are declared with the same set and binding values, and
     /// with the same underlying descriptor type, they can all be statically used within the same shader"; the format
     /// against the Sampled Type is checked per access (VUID-vkCmdDraw-viewType-07752 / 07753 family), and only the
-    /// variable of the bound view's class is executed. Only the spec of a graphics image resource names it (never a
-    /// table, never a compute resource, never an image the code samples with a filter or a comparison).
+    /// variable of the bound view's class is executed. Never an image the code samples with a filter or a comparison. An image
+    /// table (bindless form) of this class has each entry name its own class ([`TABLE_CLASS_SHIFT`]).
     Any,
 }
+
+/// An entry of the table block of an image table of no one class ([`NumClass::Any`], bindless form) holds the bindless index of the
+/// entry's view in its low bits and the class of the view (0 float, 1 sint, 2 uint, [`NumClass::code`]) from this bit up: the shader
+/// reads the entry's class from the entry itself, so one translation serves a table whose entries are of any classes.
+pub const TABLE_CLASS_SHIFT: u32 = 30;
 
 /// Which dword of an image resource's info block holds the class of a [`NumClass::Any`] resource (the block's dword 1 is
 /// a buffer's stride and is not read for an image).
@@ -966,6 +971,10 @@ pub const SPILL_SLOTS: u32 = 64;
 /// Entries of an image table bound as one array of sampled images
 /// (`ResKind::ImageTable`); later entries are not reachable.
 pub const IMAGE_TABLE_LEN: u32 = 64;
+/// The most entries one image table has in a bindless command's block (one dword each, after the block's fixed part: 64 KiB at the
+/// most for a table). A table of more is refused by name; the count is the table's own (a V#'s range check or the length the
+/// analysis proved), never cut.
+pub const IMAGE_TABLE_MAX: u32 = 16384;
 
 /// Views bound for a storage image whose program selects mip levels
 /// (`BindingKind::StorageImageMips`).
@@ -1007,6 +1016,12 @@ pub const BINDLESS_BINDINGS: u32 = 1 + 2 * BINDLESS_DIMS * 3;
 /// Dwords per resource in the SGPR data's bind block: the table index of the resource (0: the null slot), and, for a
 /// sampler resource, of its depth-comparing form, or, for a `D3OrD2` image, of its 2D variable.
 pub const BIND_INFO_DWORDS: u32 = 2;
+/// An image table's row of the bind block (an `ImageTable` resource has no view index of its own): dword 0 is where the entries
+/// from [`IMAGE_TABLE_LEN`] on are in the block (entry `k` at `row[0] + k - IMAGE_TABLE_LEN`; unused while the table has no more
+/// than `IMAGE_TABLE_LEN` entries), dword 1 the count of entries the table has (an index at or past it is out of range).
+pub const TABLE_ROW_OVERFLOW: u32 = 0;
+/// See [`TABLE_ROW_OVERFLOW`].
+pub const TABLE_ROW_LEN: u32 = 1;
 
 /// The index (0..[`BINDLESS_DIMS`]) of the array a shader image dimension is bound from: 1D and 2D images are 2D views.
 /// `D3OrD2` is the 3D kind (its 2D variable is `D2`).
@@ -1334,10 +1349,32 @@ pub fn table_block_offset(plan: &Plan) -> u32 {
     bind_info_offset(plan) + BIND_INFO_DWORDS * plan.resources.len() as u32
 }
 
-/// Total dwords of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind block
-/// and the table block.
+/// Total dwords of the fixed part of the SGPR data buffer of a bindless translation: the block `sgpr_data_dwords` counts, the bind
+/// block, the table block and the mip block. A table of more than [`IMAGE_TABLE_LEN`] entries has the rest of its entries after
+/// these dwords (the command's block is as long as its tables need; [`TABLE_ROW_OVERFLOW`]).
 pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+    mip_block_offset(plan) + mip_block_dwords(plan)
+}
+
+/// Position of the storage image resource `r` among the plan's written image resources (the mip block's rows).
+pub fn mip_slot(plan: &Plan, r: usize) -> u32 {
+    plan.resources[..r].iter().filter(|x| x.kind == ResKind::Image && x.written).count() as u32
+}
+
+/// Dword offset of the mip block of a bindless translation, after the table block: [`MIP_VIEWS`] dwords for each written image
+/// resource of the plan, in plan order, the bindless index of the storage view of each mip level of the T#'s image (level 0 is the
+/// T#'s base level; 0 is the null slot). A storage image whose code selects the mip level of a store or load (`image_store_mip`,
+/// `image_load_mip`) reads its view's index here by the level (Vulkan, "Descriptor Set and Binding": a storage image descriptor
+/// views one mip level range, so one view per level is the way a program names a level chosen at run time). Only a compute
+/// dispatch fills it (a draw refuses a stage that has such a binding, `binding_kind_unsupported:storage_image_mips`); its dwords
+/// are in every bindless block so a stage's blocks (clip, presence) sit after one layout.
+pub fn mip_block_offset(plan: &Plan) -> u32 {
     table_block_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
+}
+
+/// Dwords of the mip block ([`mip_block_offset`]).
+pub fn mip_block_dwords(plan: &Plan) -> u32 {
+    MIP_VIEWS * plan.resources.iter().filter(|x| x.kind == ResKind::Image && x.written).count() as u32
 }
 
 /// The GPU refusal ring a shader appends to (`native_frame::ring`, GPU-data plan contract C1): the layout of its header
@@ -1506,6 +1543,9 @@ pub(crate) struct T<'a> {
     /// `NumClass::Any` resources' sint and uint variables (`images` holds the float one): the same binding, picked by the
     /// class dword of the resource's info block (`mem::image`).
     pub image_class_alts: HashMap<usize, [ImageRes; 2]>,
+    /// The table slot of the image instruction being translated, taken before its class switch (a table of `NumClass::Any`: the
+    /// entry's class picks the variable, `mem::image`); `mem::image_with` takes it in place of reading the entry again.
+    pub table_slot_pending: Option<Word>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -3440,6 +3480,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         images: HashMap::default(),
         image_alts: HashMap::default(),
         image_class_alts: HashMap::default(),
+        table_slot_pending: None,
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
@@ -3737,12 +3778,21 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     } else {
                         BindingKind::Image(i)
                     };
-                    let (v, bind) = if tr.spec.bindless && !mips {
+                    let (v, bind) = if tr.spec.bindless {
                         let d = bindless_dim(dim);
                         let binding = if storage { bindless_storage_binding(d, class) } else { bindless_sampled_binding(d, class) };
                         let v = tr.bindless_array(img_ty, binding);
                         tr.bindings.push(Binding { binding, kind });
-                        (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
+                        if mips {
+                            // One storage view per mip level, each an element of the table's storage array: the mip block holds
+                            // their indices, the level selects the dword (`mem::mip_view`).
+                            tr.b.extension("SPV_EXT_descriptor_indexing");
+                            tr.b.capability(Capability::ShaderNonUniform);
+                            tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+                            (v, Some(mip_block_offset(plan) + MIP_VIEWS * mip_slot(plan, i)))
+                        } else {
+                            (v, Some(bind_info_offset(plan) + BIND_INFO_DWORDS * i as u32))
+                        }
                     } else {
                         let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
                         let v = tr.global_var(pt, StorageClass::UniformConstant);
@@ -3773,7 +3823,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
-                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table")),
+                    // The bindless form's one table: the entry names its class (below).
+                    NumClass::Any if tr.spec.bindless => tr.t.f32,
+                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table (not in the bindless form)")),
                 };
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
@@ -3792,11 +3844,26 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                         return Err(format!("image table {i} is a 3D-or-2D view (not in the bindless form)"));
                     }
                     let ms = u32::from(matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray));
-                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, 1, spirv::ImageFormat::Unknown, None);
-                    let binding = bindless_sampled_binding(bindless_dim(dim), class);
-                    let v = tr.bindless_array(img_ty, binding);
-                    tr.bindings.push(Binding { binding, kind: BindingKind::ImageArray(i) });
-                    tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
+                    // A table of no one class (`NumClass::Any`): one array of each class, and each entry of the table block names the
+                    // array its view is in (`TABLE_CLASS_SHIFT`), so one translation serves a table of any classes; else the one array.
+                    let classes: &[NumClass] = if class == NumClass::Any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
+                    let mut made: Vec<ImageRes> = Vec::with_capacity(3);
+                    for &class in classes {
+                        let sampled_ty = match class {
+                            NumClass::Sint => tr.t.i32,
+                            NumClass::Uint => tr.t.u32,
+                            _ => tr.t.f32,
+                        };
+                        let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, 1, spirv::ImageFormat::Unknown, None);
+                        let binding = bindless_sampled_binding(bindless_dim(dim), class);
+                        let v = tr.bindless_array(img_ty, binding);
+                        tr.bindings.push(Binding { binding, kind: BindingKind::ImageArray(i) });
+                        made.push(ImageRes { var: v, img_ty, dim, class, storage: false, depth: false, mips: false, bind: None });
+                    }
+                    tr.images.insert(i, made[0]);
+                    if made.len() == 3 {
+                        tr.image_class_alts.insert(i, [made[1], made[2]]);
+                    }
                     tr.image_tables.insert(i, r.table.ok_or("image table without its load")?);
                     continue;
                 }
@@ -4290,7 +4357,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if spec.bindless {
         // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
         // storage image's per-mip array) is refused by name.
-        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::StorageImageMips(_))) {
+        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks)) {
             return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
         }
     }
@@ -6053,6 +6120,42 @@ mod tests {
         with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
         let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
         assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
+    }
+
+    /// A storage image whose code selects the mip level of its stores (`image_store_mip`) in the fixed layout (`Spec::bindless`): no
+    /// binding of the program's own set, the views are elements of the table's storage array and the mip block of the SGPR data
+    /// (after the table block, `MIP_VIEWS` dwords for each written image) holds their indices. The block ends with it, so a stage's
+    /// clip or presence word sits after one layout.
+    #[test]
+    fn a_mip_selecting_storage_image_in_the_fixed_layout_reads_its_levels_from_the_mip_block() {
+        use crate::tables::MIMG;
+        let op = |n: &str| MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_store_mip v[4:7], v[0:2], s[0:7] dmask 0xf dim 2D; s_endpgm.
+        let words = [(0x3C << 26) | (op("image_store_mip") << 18) | (0xF << 8) | (1 << 3), 4 << 8, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        let written: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == ResKind::Image && r.written).map(|(i, _)| i).collect();
+        assert_eq!(written.len(), 1, "{:?}", plan.resources);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.mip_views = true;
+        spec.bindless = true;
+        spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false } } else { ResSpec::Global }).collect();
+        let out = translate(&code, &plan, &spec).expect("the fixed layout takes a mip-selecting storage image");
+        let mips = out.bindings.iter().find(|b| matches!(b.kind, BindingKind::StorageImageMips(_))).expect("the per-level storage binding");
+        assert_eq!(mips.binding, bindless_storage_binding(bindless_dim(ImageDim::D2), NumClass::Float));
+        // The mip block follows the table block and ends the block: one row of MIP_VIEWS dwords for the one written image.
+        assert_eq!(mip_block_offset(&plan), table_block_offset(&plan) + IMAGE_TABLE_LEN * 0);
+        assert_eq!(mip_block_dwords(&plan), MIP_VIEWS);
+        assert_eq!(sgpr_data_dwords_bindless(&plan), mip_block_offset(&plan) + MIP_VIEWS);
+        assert_eq!(mip_slot(&plan, written[0]), 0);
+        assert_eq!(presence_info_offset(&plan, true), sgpr_data_dwords_bindless(&plan));
+        // The plain form keeps the per-program set's array of views.
+        let mut plain = spec.clone();
+        plain.bindless = false;
+        let out = translate(&code, &plan, &plain).unwrap();
+        assert!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImageMips(_))));
     }
 
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.

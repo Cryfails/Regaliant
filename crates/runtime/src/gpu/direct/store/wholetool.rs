@@ -291,7 +291,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 agnostic += u32::from(u.class_agnostic());
             }
         }
-        println!("A7 WHOLE_AXIS image_forms: images={images} one_form_each=true cube_dim_images(always cube array)={cube} compared_images(always Dref)={compared} class_agnostic_images={agnostic} image_tables(three classes each, m2nw1)={tables}");
+        println!("A7 WHOLE_AXIS image_forms: images={images} one_form_each=true cube_dim_images(always cube array)={cube} compared_images(always Dref)={compared} class_agnostic_images={agnostic} image_tables(one form each)={tables}");
     }
     let image_ps = ps.iter().filter(|e| !e.facts.images.is_empty()).count();
     let image_vs = vs.iter().filter(|e| !e.facts.images.is_empty()).count();
@@ -655,8 +655,8 @@ pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
         }
         let mut variants = wholeset::resource_variants(&facts).ok_or("variant_product_not_listed")?;
         if variants.len() != 1 {
-            // An image table keeps its three classes (the resource tables' part: m2tbl / m2nw1).
-            return Err("image_table_classes");
+            // (An image table is one form too: `wholeset::image_choices`. More than one is more than one dimension the code names.)
+            return Err("image_forms_differ");
         }
         Ok((variants.remove(0), facts.formatted.len() as u32, !facts.images.is_empty()))
     });

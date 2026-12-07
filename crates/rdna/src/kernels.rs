@@ -2772,6 +2772,46 @@ pub const OP_HI: u32 = 3;
 /// Bytes a buffer's range is cut to when its V# does not bound it (a 32-bit field's last dword).
 pub const RESOLVE_UNBOUNDED_CAP: u32 = 0xFFFF_FFFC;
 
+// The indirect-arguments job (`JOB_ARGS`). All of these are `static`s, not `const`s: a constant line of this file is part of the
+// translator source hash (see `RESOLVE_HEADER_DWORDS`), and the engine's own kernels are not stored translations.
+/// A job that copies the argument records of an indirect draw or dispatch (written by the game or by a shader of the frame) into the
+/// engine's indirect ring, checking Vulkan's rules on the device.
+pub static JOB_ARGS: u32 = 4;
+/// Job dwords of an args job: source device address (low, high); form; record count (the packet's, the most the job copies);
+/// flags; source stride in bytes; (10 and 11 are the command's sequence number and queue, as for every job); destination stride
+/// in bytes; elements of the bound index buffer (indexed form); count word's device address (low, high; flag COUNT_WORD);
+/// the guest address of the arguments (17, 18: the ring entry's address); group limits (x, y, z); local size (x, y, z; flag
+/// THREAD_DIMS); the destination count word's device address (low, high). The destination records start at the job's block
+/// address (dwords 2 and 3).
+pub static ARGS_SRC: u32 = 4;
+pub static ARGS_FORM: u32 = 6;
+pub static ARGS_COUNT: u32 = 7;
+pub static ARGS_FLAGS: u32 = 8;
+pub static ARGS_SRC_STRIDE: u32 = 9;
+pub static ARGS_DST_STRIDE: u32 = 12;
+pub static ARGS_INDEX_ELEMS: u32 = 13;
+pub static ARGS_COUNT_SRC: u32 = 14;
+pub static ARGS_GUEST: u32 = 17;
+pub static ARGS_LIMITS: u32 = 19;
+pub static ARGS_LOCAL: u32 = 22;
+pub static ARGS_COUNT_DST: u32 = 25;
+/// Forms: `VkDrawIndirectCommand` (16 bytes), `VkDrawIndexedIndirectCommand` (20), `VkDispatchIndirectCommand` (12).
+pub static ARGS_FORM_DRAW: u32 = 0;
+pub static ARGS_FORM_INDEXED: u32 = 1;
+pub static ARGS_FORM_DISPATCH: u32 = 2;
+/// Flags: the record's vertex word (first vertex, or the vertex offset of an indexed record) and its first instance word reach no
+/// shader (the packet's location for it is 0), so a nonzero one is refused; the dispatch's sizes are threads; the count word.
+pub static ARGS_ZERO_VERTEX: u32 = 1;
+pub static ARGS_ZERO_INSTANCE: u32 = 2;
+pub static ARGS_THREAD_DIMS: u32 = 4;
+pub static ARGS_COUNT_WORD: u32 = 8;
+/// Ring codes of the args job's refusals (`native_frame::ring` names them): a nonzero vertex word, a nonzero first instance word with
+/// no slot for it, an indexed record that reaches past the bound index buffer, a dispatch beyond `maxComputeWorkGroupCount`.
+pub static CODE_ARGS_VERTEX_WORD: u32 = 22;
+pub static CODE_ARGS_INSTANCE_WORD: u32 = 23;
+pub static CODE_ARGS_PAST_INDEX: u32 = 24;
+pub static CODE_ARGS_GROUPS_OVER_LIMIT: u32 = 25;
+
 type Rr<T> = Result<T, rspirv::dr::Error>;
 
 struct K {
@@ -3031,6 +3071,152 @@ impl K {
 /// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
 pub fn desc_resolve() -> Vec<u32> {
     build_desc_resolve().expect("descriptor resolver kernel")
+}
+
+/// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
+/// by writing a record that draws or launches nothing, a record Vulkan would not accept or the game's packet says nothing for:
+/// * a draw: `instanceCount` 0 for a record whose vertex word or first instance word is nonzero where the packet's location for
+///   it is 0 (the word reaches no shader on the hardware: it is not a request the game made, so it is refused, never dropped),
+///   and for an indexed record with `firstIndex + indexCount` past the elements of the index buffer the draw binds (Vulkan's
+///   valid usage for vkCmdDrawIndexedIndirect);
+/// * a dispatch: groups (x, y, z) 0 for a count above `maxComputeWorkGroupCount` (Vulkan's valid usage for
+///   vkCmdDispatchIndirect); with thread dimensions the counts are the threads divided by the local size, rounded up.
+/// The first failing record's code is the invocation's failure (the caller appends one HOLE entry); every failing record is zeroed.
+/// With a count word the records copied are the first `min(count word, count)` and that number is written to the ring.
+fn args_body(k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word) -> Rr<()> {
+    let zero = k.c(0);
+    let one = k.c(1);
+    let form = k.ld_at(job, 4 * u64::from(ARGS_FORM))?;
+    let count = k.ld_at(job, 4 * u64::from(ARGS_COUNT))?;
+    let flags = k.ld_at(job, 4 * u64::from(ARGS_FLAGS))?;
+    let (sl, sh) = (k.ld_at(job, 4 * u64::from(ARGS_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_SRC) + 4)?);
+    let src = k.join(sl, sh)?;
+    let sstride = k.ld_at(job, 4 * u64::from(ARGS_SRC_STRIDE))?;
+    let dstride = k.ld_at(job, 4 * u64::from(ARGS_DST_STRIDE))?;
+    let index_elems = k.ld_at(job, 4 * u64::from(ARGS_INDEX_ELEMS))?;
+    let f_count = k.mask(flags, ARGS_COUNT_WORD)?;
+    let has_count = k.ne(f_count, zero)?;
+    k.put32(an_v, count)?;
+    k.if_(has_count, |k| {
+        let (cl, ch) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC) + 4)?);
+        let ca = k.join(cl, ch)?;
+        let word = k.ld(ca)?;
+        let less = k.b.u_less_than(k.bool_, None, word, count)?;
+        let n = k.b.select(k.u32t, None, less, word, count)?;
+        k.put32(an_v, n)?;
+        let (dl, dh) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST) + 4)?);
+        let da = k.join(dl, dh)?;
+        k.st(da, n)
+    })?;
+    let f_zv = k.mask(flags, ARGS_ZERO_VERTEX)?;
+    let zero_vertex = k.ne(f_zv, zero)?;
+    let f_zi = k.mask(flags, ARGS_ZERO_INSTANCE)?;
+    let zero_instance = k.ne(f_zi, zero)?;
+    let f_td = k.mask(flags, ARGS_THREAD_DIMS)?;
+    let thread_dims = k.ne(f_td, zero)?;
+    let is_dispatch = {
+        let c = k.c(ARGS_FORM_DISPATCH);
+        k.eq(form, c)?
+    };
+    let is_indexed = {
+        let c = k.c(ARGS_FORM_INDEXED);
+        k.eq(form, c)?
+    };
+    k.put32(ai_v, zero)?;
+    k.while_(
+        |k| {
+            let (i, n) = (k.get32(ai_v)?, k.get32(an_v)?);
+            k.b.u_less_than(k.bool_, None, i, n)
+        },
+        |k| {
+            let i = k.get32(ai_v)?;
+            let i64_ = k.b.u_convert(k.u64t, None, i)?;
+            let ss = k.b.u_convert(k.u64t, None, sstride)?;
+            let ds = k.b.u_convert(k.u64t, None, dstride)?;
+            let so = k.b.i_mul(k.u64t, None, i64_, ss)?;
+            let doff = k.b.i_mul(k.u64t, None, i64_, ds)?;
+            let s = k.b.i_add(k.u64t, None, src, so)?;
+            let d = k.b.i_add(k.u64t, None, blk, doff)?;
+            k.if_else(
+                is_dispatch,
+                |k| {
+                    let mut over = k.eq(zero, one)?;
+                    let mut outs = Vec::new();
+                    for j in 0..3u64 {
+                        let w = k.ld_at(s, 4 * j)?;
+                        let local = k.ld_at(job, 4 * (u64::from(ARGS_LOCAL) + j))?;
+                        let limit = k.ld_at(job, 4 * (u64::from(ARGS_LIMITS) + j))?;
+                        // Thread dimensions: (threads + local - 1) / local in 64 bits, as `ceil(threads / local)`.
+                        let w64 = k.b.u_convert(k.u64t, None, w)?;
+                        let l64 = k.b.u_convert(k.u64t, None, local)?;
+                        let one64 = k.k64(1);
+                        let lm1 = k.b.i_sub(k.u64t, None, l64, one64)?;
+                        let num = k.b.i_add(k.u64t, None, w64, lm1)?;
+                        let q = k.b.u_div(k.u64t, None, num, l64)?;
+                        let q = k.lo(q)?;
+                        let g = k.b.select(k.u32t, None, thread_dims, q, w)?;
+                        let o = k.b.u_greater_than(k.bool_, None, g, limit)?;
+                        over = k.or(over, o)?;
+                        outs.push(g);
+                    }
+                    k.if_(over, |k| k.set_fail_first(CODE_ARGS_GROUPS_OVER_LIMIT))?;
+                    for (j, g) in outs.into_iter().enumerate() {
+                        let v = k.b.select(k.u32t, None, over, zero, g)?;
+                        let a = k.at(d, 4 * j as u64)?;
+                        k.st(a, v)?;
+                    }
+                    Ok(())
+                },
+                |k| {
+                    // The words of the record: (count, instances, first, [vertex offset,] first instance).
+                    let w0 = k.ld_at(s, 0)?;
+                    let w1 = k.ld_at(s, 4)?;
+                    let w2 = k.ld_at(s, 8)?;
+                    let w3 = k.ld_at(s, 12)?;
+                    k.put32(w4v, zero)?;
+                    k.if_(is_indexed, |k| {
+                        let w4 = k.ld_at(s, 16)?;
+                        k.put32(w4v, w4)
+                    })?;
+                    let w4 = k.get32(w4v)?;
+                    let vertex_word = k.b.select(k.u32t, None, is_indexed, w3, w2)?;
+                    let inst_word = k.b.select(k.u32t, None, is_indexed, w4, w3)?;
+                    let nz_v = k.ne(vertex_word, zero)?;
+                    let bad_v = k.and(zero_vertex, nz_v)?;
+                    let nz_i = k.ne(inst_word, zero)?;
+                    let bad_i = k.and(zero_instance, nz_i)?;
+                    // firstIndex + indexCount against the bound index buffer (indexCount 0 draws nothing).
+                    let a64 = k.b.u_convert(k.u64t, None, w2)?;
+                    let b64 = k.b.u_convert(k.u64t, None, w0)?;
+                    let end = k.b.i_add(k.u64t, None, a64, b64)?;
+                    let have = k.b.u_convert(k.u64t, None, index_elems)?;
+                    let past = k.b.u_greater_than(k.bool_, None, end, have)?;
+                    let some = k.ne(w0, zero)?;
+                    let past = k.and(past, some)?;
+                    let past = k.and(past, is_indexed)?;
+                    let (c_v, c_i, c_p) = (k.c(CODE_ARGS_VERTEX_WORD), k.c(CODE_ARGS_INSTANCE_WORD), k.c(CODE_ARGS_PAST_INDEX));
+                    let code = k.b.select(k.u32t, None, past, c_p, zero)?;
+                    let code = k.b.select(k.u32t, None, bad_i, c_i, code)?;
+                    let code = k.b.select(k.u32t, None, bad_v, c_v, code)?;
+                    let bad = k.ne(code, zero)?;
+                    k.if_(bad, |k| {
+                        let ok = k.clean()?;
+                        k.if_(ok, |k| k.b.store(k.g_fail, code, None, []))
+                    })?;
+                    let inst = k.b.select(k.u32t, None, bad, zero, w1)?;
+                    for (j, v) in [w0, inst, w2, w3].into_iter().enumerate() {
+                        let a = k.at(d, 4 * j as u64)?;
+                        k.st(a, v)?;
+                    }
+                    k.if_(is_indexed, |k| {
+                        let a = k.at(d, 16)?;
+                        k.st(a, w4)
+                    })
+                },
+            )?;
+            k.bump(ai_v)
+        },
+    )
 }
 
 fn build_desc_resolve() -> Rr<Vec<u32>> {
@@ -3430,6 +3616,7 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let (ptr_v, dev_v, base_v) = (k.var64(z64)?, k.var64(z64)?, k.var64(z64)?);
     let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let entry_v = k.var64(z64)?;
+    let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let g = k.b.load(v3, None, gid_v, None, [])?;
     let gx = k.b.composite_extract(u32t, None, g, [0])?;
     // The batch header (written by the host before the submit, the count grows while the batch is open): `{groups, 1, 1, jobs}`;
@@ -3504,6 +3691,10 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 )
             },
         )?;
+        // ---- the arguments of an indirect draw or dispatch: copied to the engine's ring, checked on the device
+        let args_kind = k.c(JOB_ARGS);
+        let is_args = k.eq(kind, args_kind)?;
+        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v))?;
         // ---- a buffer
         let ok = k.clean()?;
         let do_buf = k.and(is_buf, ok)?;

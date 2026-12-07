@@ -31,7 +31,7 @@ impl DrawLane {
         let regs = c.regs;
         let replay = cx.unrun.is_replay();
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
-        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
+        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
         if !direct && !indirect {
             out.push(Reason::own(refusal::DRAW_OPCODE_UNSUPPORTED));
             return;
@@ -130,34 +130,14 @@ impl DrawLane {
         };
 
         // An indirect draw's records.
-        if let (true, Some(Issue::Indirect { indexed: rec_indexed, args, count, stride, index, .. })) = (replay, &issue) {
+        if let (true, Some(Issue::Indirect { args, index, count_word, .. })) = (replay, &issue) {
             if cx.unrun.covers(args.range) {
                 out.push(Reason::with(refusal::INDIRECT_ARGS_UNRUN_WRITER, true, cx.unrun.roots_or_unknown(args.range)));
                 out.push(Reason::unknown("indirect_args_words"));
-            } else {
-                let slotted = indirect_slot(pair, if let Some(Issue::Indirect { start_loc, .. }) = &issue { *start_loc } else { 0 }).ok();
-                let (vertex_word, instance_word) = if *rec_indexed { (3, 4) } else { (2, 3) };
-                let record = record_bytes(*rec_indexed) as usize;
-                for i in 0..u64::from(*count) {
-                    let at = GuestRange { base: args.range.base + i * u64::from(*stride), len: record as u64 };
-                    let mut bytes = [0u8; 20];
-                    match cx.io.arena.read(at, &mut bytes[..record]) {
-                        Ok(()) => {
-                            let word = |k: usize| u32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
-                            if word(vertex_word) != 0 {
-                                out.push(Reason::own(refusal::INDIRECT_BASE_VERTEX));
-                            }
-                            match slotted {
-                                Some(false) if word(instance_word) != 0 => out.push(Reason::own(refusal::INDIRECT_START_INSTANCE)),
-                                None => out.push(Reason::unknown("start_instance_slot")),
-                                _ => {}
-                            }
-                        }
-                        // (Words a shader of the frame wrote are drawn with a named hole, not refused.)
-                        Err(super::super::compute::refusal::DESC_GPU_WRITTEN_LOAD) => {}
-                        Err(e) => out.push(Reason::own(e)),
-                    }
-                }
+            }
+            // (No record word is read: the args job checks them on the device.)
+            if let Some(p) = count_word.as_ref().filter(|p| cx.unrun.covers(p.range)) {
+                out.push(Reason::with(refusal::INDIRECT_ARGS_UNRUN_WRITER, true, cx.unrun.roots_or_unknown(p.range)));
             }
             if let Some((_, p)) = index.as_ref().filter(|(_, p)| cx.unrun.covers(p.range)) {
                 out.push(Reason::with(refusal::INDEX_UNRUN_WRITER, true, cx.unrun.roots_or_unknown(p.range)));

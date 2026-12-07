@@ -17,10 +17,10 @@
 //!
 //! Strict: a draw this lane cannot prove is skipped and named (`Verdict::Skip(name)` and a hole with the draw's
 //! address and screen area), never drawn with a guessed value. Drawn forms: DRAW_INDEX_AUTO, DRAW_INDEX_OFFSET_2
-//! (16 and 32-bit indices from the arena), DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT (straight
-//! from the arena with `vkCmdDrawIndexedIndirect` and `vkCmdDrawIndirect`: the argument records are never read on the
-//! CPU, except the base vertex and start instance words while no recorded command wrote them). The other forms
-//! (DRAW_INDEX_2, DRAW_INDEX_MULTI_AUTO, DRAW_INDIRECT_MULTI) refuse by name.
+//! (16 and 32-bit indices from the arena), DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DRAW_INDIRECT and DRAW_INDIRECT_MULTI,
+//! with a count word or without (`vkCmdDraw(Indexed)Indirect` and `vkCmdDraw(Indexed)IndirectCount`, from the engine's indirect
+//! ring: an args job of the resolver kernel copies the argument records there and checks Vulkan's rules on the device, so no
+//! record word is ever read on the CPU). The other forms (DRAW_INDEX_2, DRAW_INDEX_MULTI_AUTO) refuse by name.
 //!
 //! An indirect draw reads memory the walk's skipped commands may have written (the culls and copies write the argument
 //! records and the culled index buffers): the walk's [`Unrun`](super::issue::seam::Unrun) book says whether any
@@ -134,7 +134,14 @@ pub mod refusal {
     pub const RESTART_INDEX_UNSUPPORTED: &str = "restart_index_unsupported";
     /// An indirect packet names an SGPR for the base vertex, start index or start instance.
     pub const INDIRECT_SGPR_LOCS: &str = "indirect_sgpr_locs";
-    pub const MULTI_COUNT_INDIRECT: &str = "multi_count_indirect";
+    /// A count-word draw (COUNT_INDIRECT_ENABLE) on a device without `drawIndirectCount` (core 1.2).
+    pub const DRAW_INDIRECT_COUNT_UNAVAILABLE: &str = "draw_indirect_count_unavailable";
+    /// A multi-draw packet field no source defines (bit 28 of a non-indexed multi packet).
+    pub const MULTI_RESERVED_BITS: &str = "multi_reserved_bits";
+    /// The args job's source is in no memory the device holds, or the draw's indirect ring has no place left.
+    pub const INDIRECT_ARGS_UNMAPPED: &str = "indirect_args_unmapped";
+    /// SET_BASE named a base the reader does not decode (`reader::SET_BASE_UNKNOWN`) since the last SET_BASE that set this one.
+    pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
     pub const MULTI_DRAW_INDEX: &str = "multi_draw_index";
     pub const MULTI_USE_VGPRS: &str = "multi_use_vgprs";
     pub const MULTI_DRAW_INDIRECT_UNAVAILABLE: &str = "multi_draw_indirect_unavailable";
@@ -155,20 +162,14 @@ pub mod refusal {
     /// `--run-all`: a readable argument record of a draw whose arguments a command that did not run wrote names indices
     /// past the index buffer the draw binds (Vulkan's index range rule for an indexed draw).
     pub const INDIRECT_ARGS_PAST_INDEX_BUFFER: &str = "indirect_args_past_index_buffer";
-    /// `--run-all`: an argument record a command that did not run (or ran tainted) may have written that a recorded command
-    /// also wrote, so the CPU cannot read it: it cannot be checked against Vulkan's rules, so the draw is refused.
-    pub const INDIRECT_ARGS_TAINTED_UNREAD: &str = "indirect_args_tainted_unread";
-    /// A readable argument record has a nonzero base vertex (indexed) or start vertex.
+    /// An argument record (the device names it after the fence, `ring::code_name`) has a nonzero base vertex (indexed) or start
+    /// vertex, where the packet's location for it is 0.
     pub const INDIRECT_BASE_VERTEX: &str = "indirect_base_vertex";
-    /// A readable argument record has a start instance and the vertex stage has no slot for it.
+    /// An argument record (named after the fence) has a start instance and the vertex stage has no slot for it.
     pub const INDIRECT_START_INSTANCE: &str = "indirect_start_instance";
     /// An indirect packet's start-instance location is neither 0 nor the user-data register of the slot the vertex
     /// stage's header names (or the header names no slot): not the request the game made, so not issued.
     pub const INDIRECT_START_INSTANCE_LOC_MISMATCH: &str = "indirect_start_instance_loc_mismatch";
-    /// Drawn, but the base vertex words are GPU-written: not proven zero (a hole named with the draw).
-    pub const INDIRECT_BASE_VERTEX_UNREAD: &str = "indirect_base_vertex_unread";
-    /// Drawn, but the start instance words are GPU-written: not proven zero (a hole named with the draw).
-    pub const INDIRECT_START_INSTANCE_UNREAD: &str = "indirect_start_instance_unread";
     /// A pixel stage that stores to an image, whose depth and stencil tests may reject a fragment, built without the
     /// early tests: where the hardware ran the shader for a rejected fragment is not proven.
     pub const PS_STORE_TEST_ORDER: &str = "ps_image_store_test_order_unproven";
@@ -513,6 +514,24 @@ pub trait DrawDevice {
     fn draw_indexed_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
     /// `count` records of 16 bytes `stride` apart from `buffer` at `offset`.
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32);
+    /// As `draw_indexed_indirect`, with the count `min(the word at count_buffer + count_offset, max)`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32);
+    /// As `draw_indirect`, with the count `min(the word at count_buffer + count_offset, max)`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32);
+    /// Whether the device was brought up with `drawIndirectCount` (core 1.2).
+    fn has_draw_indirect_count(&self) -> bool {
+        false
+    }
+    /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
+    fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+    /// The device address of a buffer (0: none).
+    fn buffer_address(&self, _buffer: vk::Buffer) -> u64 {
+        0
+    }
     /// The next frame of a session starts (the last was submitted and waited for): data given out by `upload` may be reused.
     fn begin_frame(&mut self) {}
     /// Gives a block of `dwords` its place in the data ring (as `upload` would) without writing it: the descriptor check
@@ -738,6 +757,26 @@ impl DrawDevice for VkDraw {
 
     fn draw_indirect(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect(cb, buffer, offset, count, stride) };
+    }
+
+    fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indexed_indirect_count(cb, buffer, offset, count_buffer, count_offset, max, stride) };
+    }
+
+    fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        unsafe { crate::gpu::vk::ctx().device.cmd_draw_indirect_count(cb, buffer, offset, count_buffer, count_offset, max, stride) };
+    }
+
+    fn has_draw_indirect_count(&self) -> bool {
+        crate::gpu::vk::ctx().draw_indirect_count
+    }
+
+    fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc(bytes)
+    }
+
+    fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
+        crate::gpu::vk::ctx().buffer_address(buffer)
     }
     #[cfg(feature = "loop-watchdog")]
     fn watchdog(&mut self) -> Result<vk::Buffer, &'static str> {
@@ -1221,7 +1260,8 @@ enum Issue {
     /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range.
     Indexed { ty: vk::IndexType, index: Place, count: u32 },
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
-    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32 },
+    /// `count_word`: the count the packet reads from memory (COUNT_INDIRECT_ENABLE; `count` is then the most it may be).
+    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
 }
 
 impl Issue {
@@ -1239,8 +1279,11 @@ impl Issue {
         match self {
             Issue::Auto(_) => Vec::new(),
             Issue::Indexed { index, .. } => vec![index_use(index)],
-            Issue::Indirect { args, index, .. } => {
+            Issue::Indirect { args, index, count_word, .. } => {
                 let mut v = vec![(UseKey::Args { base: args.range.base, len: args.range.len }, args.buf, Use::Indirect)];
+                if let Some(p) = count_word {
+                    v.push((UseKey::Args { base: p.range.base, len: p.range.len }, p.buf, Use::Indirect));
+                }
                 if let Some((_, p)) = index {
                     v.push(index_use(p));
                 }
@@ -1785,39 +1828,47 @@ impl DrawLane {
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
-    /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI and DRAW_INDIRECT: the checks before the stages are prepared.
-    /// Payloads: [data offset, base vertex loc | start index loc << 16, start instance loc, initiator] and, multi,
-    /// [data offset, locs, start instance loc, flags, count, count address lo, hi, stride, initiator] (AMD's packet
-    /// layouts). None: nothing to draw.
+    /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DRAW_INDIRECT and DRAW_INDIRECT_MULTI: the checks before the stages are
+    /// prepared. Payloads, after PAL's packet structs (`PM4_PFP_DRAW_INDEX_INDIRECT`, `_MULTI`, `PM4_PFP_DRAW_INDIRECT`,
+    /// `_MULTI`, gfx9_plus_merged_f32_pfp_pm4_packets.h): [data offset, base vertex loc (15:0) | start index loc (31:16),
+    /// start instance loc (15:0) | start index enable (28, non-multi indexed), initiator]; a multi packet has instead of the
+    /// initiator [flags, count, count address (31:2) low, high, stride, initiator], the flags word being draw_index_loc (15:0),
+    /// use_vgprs (27), start_indx_enable (28, indexed only), thread_trace_marker_enable (29), count_indirect_enable (30) and
+    /// draw_index_enable (31). The data offset is from the SET_BASE base. None: nothing to draw.
     fn plan_indirect(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
-        let indexed = c.opcode != op::DRAW_INDIRECT;
-        let multi = c.opcode == op::DRAW_INDEX_INDIRECT_MULTI;
+        let indexed = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI);
+        let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         let words = if multi { 9 } else { 4 };
         if c.payload.len() < words {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
         let p = |i: usize| c.payload[i];
-        // The initiator the saved frames carry: DMA source for the indexed forms, auto index for DRAW_INDIRECT.
+        // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
         let initiator = if multi { p(8) } else { p(3) };
         if initiator != if indexed { 0 } else { 2 } {
             return Err(Skip::of(refusal::DRAW_INITIATOR));
         }
-        // The base vertex location is 0. The start instance location is 0 or one of the 32 GS user-data registers (the
-        // vertex stage's header says which one it is: `check_indirect`).
+        // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
+        // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
+        // is: `check_indirect`).
         if p(1) != 0 || (p(2) != 0 && !(GS_USER_DATA..GS_USER_DATA + 32).contains(&p(2))) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
+        if c.bases_unknown & 1 != 0 {
+            return Err(Skip::of(refusal::SET_BASE_UNKNOWN));
+        }
         let record = record_bytes(indexed);
         let caps = self.dev.caps();
+        let mut count_addr = None;
         let (count, stride) = if multi {
             let flags = p(3);
             // Bits 15:0 draw index loc, 28 start index enable (both name an SGPR the CP would write).
-            if flags & 0xFFFF != 0 || flags & (1 << 28) != 0 {
+            if flags & 0xFFFF != 0 || (indexed && flags & (1 << 28) != 0) {
                 return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
             }
-            if flags & (1 << 30) != 0 {
-                return Err(Skip::of(refusal::MULTI_COUNT_INDIRECT));
+            if !indexed && flags & (1 << 28) != 0 {
+                return Err(Skip::of(refusal::MULTI_RESERVED_BITS));
             }
             if flags & (1 << 31) != 0 {
                 return Err(Skip::of(refusal::MULTI_DRAW_INDEX));
@@ -1826,6 +1877,16 @@ impl DrawLane {
                 return Err(Skip::of(refusal::MULTI_USE_VGPRS));
             }
             let (count, stride) = (p(4), p(7));
+            if flags & (1 << 30) != 0 {
+                // The count is read from memory when the draw executes: min(the word, `count`) records.
+                if !self.dev.has_draw_indirect_count() {
+                    return Err(Skip::of(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
+                }
+                if p(5) & 3 != 0 {
+                    return Err(Skip::of(refusal::INDIRECT_ARGS_MISALIGNED));
+                }
+                count_addr = Some(u64::from(p(5)) | u64::from(p(6)) << 32);
+            }
             if count == 0 {
                 return Ok(None);
             }
@@ -1852,113 +1913,62 @@ impl DrawLane {
             }
             index_state_ok(regs, width)?;
         }
+        let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
+        let count_word = match count_addr {
+            Some(a) => Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?),
+            None => None,
+        };
         let index = if indexed {
             if c.index_count == 0 {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
-            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?))
+            Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
         } else {
             None
         };
-        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2) }))
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2), count_word }))
     }
 
-    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a
-    /// packet whose start-instance location is the one that decision allows, and in a replay no skipped command that may
-    /// have written its arguments or indices, and base vertex words that are zero (read from the arena while no
-    /// recorded command wrote them; else named after the draw). The live engine reads no record. Returns the holes to
-    /// name with a draw that goes through.
+    /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a packet whose
+    /// start-instance location is the one that decision allows, and in a replay no skipped command that may have written its
+    /// arguments, count word or indices (`--run-all`: noted as taint and drawn from what the arena holds). No record word is read
+    /// here or anywhere on the CPU: the args job copies the records and the device refuses the ones Vulkan or the packet does
+    /// not allow (`ring::code_name`: `indirect_base_vertex`, `indirect_start_instance`, `indirect_args_past_index_buffer`).
     ///
     /// The game's draw modifier names the user word the start instance goes to (`pair.instance`); the packet's
     /// location field is 0 or that word's register. The command processor writes a record's start instance to the
     /// register a location names; the translation reads it back as `gl_BaseInstance` (the base-instance form), which is
     /// the record's start instance. So with a slot any record start instance is what the game asked for; with none, a
-    /// nonzero one has nowhere to go.
+    /// nonzero one has nowhere to go (the args job refuses it).
     fn check_indirect(&self, cx: &mut Ctx<'_>, pair: &StagePair, issue: &Issue) -> Result<Vec<&'static str>, Skip> {
-        let Issue::Indirect { indexed, args, count, stride, index, start_loc } = issue else { return Ok(Vec::new()) };
-        let slotted = indirect_slot(pair, *start_loc).map_err(Skip::of)?;
-        // The record words are read only in a replay (the save holds the arena); a live engine reads no record.
+        let Issue::Indirect { args, index, start_loc, count_word, .. } = issue else { return Ok(Vec::new()) };
+        indirect_slot(pair, *start_loc).map_err(Skip::of)?;
         if !cx.unrun.is_replay() {
             return Ok(Vec::new());
         }
         let run_all = cx.unrun.run_all();
         let detail = cx.unrun.unknown().min(u64::from(u32::MAX)) as u32;
-        // Whether the arguments are what a command that did not run may have left (`--run-all`): their records are then
-        // checked against what Vulkan allows, since the device reads them as they stand.
-        let mut guessed = false;
-        let mut args_tainted = false;
-        // The arguments and indices a command that did not run may have written: refused, or (`--run-all`) read as the
-        // arena holds them, and the draw is tainted.
-        if cx.unrun.covers(args.range) {
+        // The arguments, count word and indices a command that did not run may have written: refused, or (`--run-all`) read by
+        // the device as the arena holds them, and the draw is tainted.
+        for (p, name) in [(Some(args), refusal::INDIRECT_ARGS_UNRUN_WRITER), (count_word.as_ref(), refusal::INDIRECT_ARGS_UNRUN_WRITER), (index.as_ref().map(|(_, p)| p), refusal::INDEX_UNRUN_WRITER)] {
+            let Some(p) = p.filter(|p| cx.unrun.covers(p.range)) else { continue };
             if !run_all {
-                return Err(Skip { detail: Some(detail), ..Skip::of(refusal::INDIRECT_ARGS_UNRUN_WRITER) });
-            }
-            let roots = cx.unrun.roots_or_unknown(args.range);
-            cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, args.range.base, &roots);
-            guessed = true;
-            args_tainted = true;
-        }
-        if let Some((_, p)) = index.as_ref().filter(|(_, p)| cx.unrun.covers(p.range)) {
-            if !run_all {
-                return Err(Skip { detail: Some(detail), ..Skip::of(refusal::INDEX_UNRUN_WRITER) });
+                return Err(Skip { detail: Some(detail), ..Skip::of(name) });
             }
             let roots = cx.unrun.roots_or_unknown(p.range);
-            cx.unrun.taint_note(refusal::INDEX_UNRUN_WRITER, p.range.base, &roots);
-            guessed = true;
+            cx.unrun.taint_note(name, p.range.base, &roots);
         }
-        // Words per record: (base vertex or start vertex, start instance).
-        let (vertex_word, instance_word) = if *indexed { (3, 4) } else { (2, 3) };
-        let record = record_bytes(*indexed) as usize;
-        let (mut vertex_unread, mut instance_unread) = (false, false);
-        for i in 0..u64::from(*count) {
-            let at = GuestRange { base: args.range.base + i * u64::from(*stride), len: record as u64 };
-            let mut bytes = [0u8; 20];
-            match cx.io.arena.read(at, &mut bytes[..record]) {
-                Ok(()) => {
-                    let word = |k: usize| u32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]]);
-                    if word(vertex_word) != 0 {
-                        return Err(Skip::of(refusal::INDIRECT_BASE_VERTEX));
-                    }
-                    if !slotted && word(instance_word) != 0 {
-                        return Err(Skip::of(refusal::INDIRECT_START_INSTANCE));
-                    }
-                    // (indexCount, instanceCount, firstIndex, ..): the indices the record fetches lie inside the index buffer
-                    // the draw binds. Only for arguments a command that did not run may have written.
-                    if guessed && *indexed {
-                        let width = index.as_ref().map_or(2, |(ty, _)| if *ty == vk::IndexType::UINT32 { 4 } else { 2 });
-                        let have = index.as_ref().map_or(0, |(_, p)| p.range.len / width);
-                        if u64::from(word(0)) != 0 && u64::from(word(2)) + u64::from(word(0)) > have {
-                            return Err(Skip::of(refusal::INDIRECT_ARGS_PAST_INDEX_BUFFER));
-                        }
-                    }
-                }
-                // Tainted arguments the CPU cannot read cannot be checked: never run unchecked.
-                Err(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) if args_tainted => return Err(Skip::of(refusal::INDIRECT_ARGS_TAINTED_UNREAD)),
-                Err(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) => {
-                    vertex_unread = true;
-                    instance_unread = !slotted;
-                }
-                Err(e) => return Err(Skip::of(e)),
-            }
-        }
-        let mut notes = Vec::new();
-        if vertex_unread {
-            notes.push(refusal::INDIRECT_BASE_VERTEX_UNREAD);
-        }
-        if instance_unread {
-            notes.push(refusal::INDIRECT_START_INSTANCE_UNREAD);
-        }
-        Ok(notes)
+        Ok(Vec::new())
     }
 
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2);
-        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT);
+        let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
         if !direct && !indirect {
             return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
         }
@@ -2077,7 +2087,9 @@ impl DrawLane {
         if program.pixel.is_some() != pair.pixel.is_some() {
             return Err(refusal::STORE_BINDINGS_DIFFER);
         }
-        let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>();
+        // One more job for an indirect draw: the args job that copies its records into the engine's indirect ring.
+        let job_count = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().map(|io| io.gpu_loads.len() + io.gpu_res.len()).sum::<usize>()
+            + usize::from(matches!(issue, Issue::Indirect { .. }));
         if job_count > resolve::MAX_JOBS {
             return Err(resolve::refusal::TOO_MANY);
         }
@@ -2184,8 +2196,9 @@ impl DrawLane {
             match issue {
                 Issue::Auto(_) => {}
                 Issue::Indexed { index, .. } => ranges.push(index.range),
-                Issue::Indirect { args, index, .. } => {
+                Issue::Indirect { args, index, count_word, .. } => {
                     ranges.push(args.range);
+                    ranges.extend(count_word.iter().map(|p| p.range));
                     ranges.extend(index.iter().map(|(_, p)| p.range));
                 }
             }
@@ -2376,6 +2389,44 @@ impl DrawLane {
             sgpr_pc_used |= io.sgpr_pc.is_some();
             writes.extend(stage_writes);
         }
+        // The records of an indirect draw: copied into the engine's ring, where the draw reads them (below).
+        let mut indirect_at: Option<(vk::Buffer, u64, u64)> = None;
+        if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word } = issue {
+            let slotted = indirect_slot(pair, *start_loc)?;
+            let record = record_bytes(*indexed);
+            // The ring holds, 16 bytes apart: the count word, then the records packed `record` apart (the stride Vulkan is
+            // given is the record's own, so the game's stride is only the source's).
+            let (buffer, offset, addr) = self.dev.args_alloc(16 + u64::from(*count) * record)?;
+            let src = |p: &Place| {
+                let a = self.dev.buffer_address(p.buf.buffer);
+                if a == 0 { Err(refusal::INDIRECT_ARGS_UNMAPPED) } else { Ok(a + p.buf.offset) }
+            };
+            let index_elems = match index {
+                Some((ty, p)) => (p.range.len / if *ty == vk::IndexType::UINT32 { 4 } else { 2 }).min(u64::from(u32::MAX)) as u32,
+                None => 0,
+            };
+            let a = resolve::ArgsJob {
+                src: src(args)?,
+                guest: args.range.base,
+                form: if *indexed { rdna::kernels::ARGS_FORM_INDEXED } else { rdna::kernels::ARGS_FORM_DRAW },
+                count: *count,
+                // The record's vertex word reaches no shader (the packet's location for it is 0); its first instance word only
+                // where the vertex stage has a slot for it.
+                flags: rdna::kernels::ARGS_ZERO_VERTEX | if slotted { 0 } else { rdna::kernels::ARGS_ZERO_INSTANCE } | if count_word.is_some() { rdna::kernels::ARGS_COUNT_WORD } else { 0 },
+                src_stride: *stride,
+                dst_stride: record as u32,
+                index_elems,
+                count_src: match count_word {
+                    Some(p) => src(p)?,
+                    None => 0,
+                },
+                count_dst: addr,
+                limits: [0; 3],
+                local: [1; 3],
+            };
+            jobs.push(Job::args(a, (buffer, offset + 16)));
+            indirect_at = Some((buffer, offset, 16));
+        }
         if job_count != 0 {
             if jobs.len() != job_count {
                 return Err(refusal::STORE_BINDINGS_DIFFER);
@@ -2443,8 +2494,18 @@ impl DrawLane {
         match issue {
             Issue::Auto(vertices) => self.dev.draw(cb, *vertices),
             Issue::Indexed { count, .. } => self.dev.draw_indexed(cb, *count),
-            Issue::Indirect { indexed: true, args, count, stride, .. } => self.dev.draw_indexed_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
-            Issue::Indirect { indexed: false, args, count, stride, .. } => self.dev.draw_indirect(cb, args.buf.buffer, args.buf.offset, *count, *stride),
+            // Vulkan: vkCmdDraw(Indexed)Indirect(Count) from the engine's ring (the args job's copy), the records `record` bytes apart;
+            // with a count word, the job wrote min(word, count) there and `count` is the most the draw may run.
+            Issue::Indirect { indexed, count, count_word, .. } => {
+                let (buffer, offset, _) = indirect_at.expect("the args job was made above");
+                let record = record_bytes(*indexed) as u32;
+                match (indexed, count_word) {
+                    (true, None) => self.dev.draw_indexed_indirect(cb, buffer, offset + 16, *count, record),
+                    (false, None) => self.dev.draw_indirect(cb, buffer, offset + 16, *count, record),
+                    (true, Some(_)) => self.dev.draw_indexed_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                    (false, Some(_)) => self.dev.draw_indirect_count(cb, buffer, offset + 16, buffer, offset, *count, record),
+                }
+            }
         }
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");

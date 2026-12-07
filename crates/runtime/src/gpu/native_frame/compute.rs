@@ -149,9 +149,14 @@ pub mod refusal {
     /// the buffer to `vkCmdDispatchIndirect`, which reads the counts when it executes; the arguments that need arithmetic
     /// (thread dimensions, a start) are the compute dispatch part's (the group counts are computed on the device).
     pub const INDIRECT_ARGS_GPU_WRITTEN: &str = "indirect_args_gpu_written";
-    /// `--run-all`: the arguments a command that did not run may have written name a group count beyond the device's
-    /// `maxComputeWorkGroupCount` (Vulkan's rule for a dispatch): refused, never clamped.
+    /// An indirect launch names a group count beyond the device's `maxComputeWorkGroupCount` (Vulkan's valid usage for
+    /// vkCmdDispatchIndirect): the args job (`resolve.rs`) launches nothing and the device names it after the fence, never clamped.
     pub const INDIRECT_GROUPS_OVER_LIMIT: &str = "indirect_groups_over_limit";
+    /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
+    /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
+    pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
+    /// A SET_BASE the reader does not decode came since the last one that set the base this dispatch reads (`reader.rs`).
+    pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
 }
 
 /// The detail of a refusal name that has none.
@@ -1022,6 +1027,10 @@ pub trait CsGpu {
         let _ = (sampler, key);
         Err(super::bindless::UNAVAILABLE)
     }
+    /// A place for `bytes` of indirect arguments in the frame's ring (`Resolver::args_alloc`): (buffer, offset, device address).
+    fn args_alloc(&mut self, _bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        Err(super::resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
     /// `maxComputeWorkGroupCount`: the most groups one dispatch may launch in each dimension. A stand-in device without a
     /// limit says so (no limit).
     fn max_group_count(&self) -> [u32; 3] {
@@ -1510,40 +1519,40 @@ impl SeamCompute {
         let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
+        // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
+        let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
         let mut groups = match (d.groups, d.indirect) {
             (Some(g), None) => g,
             (None, Some(r)) => {
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
-                let args_unproven = cx.unrun.covers(r);
-                if args_unproven {
+                if cx.unrun.covers(r) {
                     if !run_all {
                         return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                     }
-                    // `--run-all`: the device reads them as they stand, so they are read here as well, and a count the device
-                    // may not launch is refused (below).
+                    // `--run-all`: the device reads them as they stand, and the args job checks the counts it launches by.
                     let roots = cx.unrun.roots_or_unknown(r);
                     cx.unrun.taint_note(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base, &roots);
                 }
-                if thread_dims || start != [0, 0, 0] || args_unproven {
-                    let lax = run_all.then_some(&self.lax);
-                    let g = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax };
-                    let word = |a: u64| g.word(a).map_err(|e| if e.verdict == refusal::DESC_GPU_WRITTEN_LOAD { Why { addr: e.addr, ..Why::new(refusal::INDIRECT_ARGS_GPU_WRITTEN) } } else { e });
-                    let words = [word(r.base)?, word(r.base + 4)?, word(r.base + 8)?];
-                    if thread_dims || start != [0, 0, 0] {
-                        words
-                    } else {
-                        args = Some(BufRef { len: 12, ..buf });
-                        if args_unproven {
-                            self.check_group_counts(words)?;
-                        }
-                        [0; 3]
+                // Bytes the save does not hold (a hole under the arguments) are not what the device should launch by: refused by the
+                // hole's kind (`--run-all`: tainted, as any read of what the save does not prove), unless the hole is a page the CPU
+                // rewrote between reads and the save holds this submission's version of it (swapped in below).
+                if let Some(kind) = cx.io.arena.save_hole(r) {
+                    match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), r) {
+                        Some(pages) => args_pages.extend(pages),
+                        None if run_all => cx.unrun.taint_note(super::draw::save_kind_name(kind), r.base, &[]),
+                        None => return Err(Why::named(refusal::DESC_NOT_PROVEN, kind, r.base)),
                     }
-                } else {
-                    args = Some(BufRef { len: 12, ..buf });
-                    [0; 3]
                 }
+                // Vulkan has no indirect form of vkCmdDispatchBase: a start offset cannot be launched by the arguments.
+                if start != [0, 0, 0] {
+                    return Err(Why::at(refusal::INDIRECT_DISPATCH_START_OFFSET, r.base));
+                }
+                // No word of the arguments is read here: the args job copies them to the engine's ring (thread dimensions turned
+                // into groups, counts checked against `maxComputeWorkGroupCount`) and the launch reads them from there.
+                args = Some(BufRef { len: 12, ..buf });
+                [0; 3]
             }
             _ => return Err(Why::new(refusal::PACKET_SHORT)),
         };
@@ -1553,9 +1562,6 @@ impl SeamCompute {
                     whole_threads &= groups[k] % local[k].max(1) == 0;
                     groups[k] = groups[k].div_ceil(local[k].max(1));
                 }
-            }
-            if (cx.unrun.is_replay() && matches!(d.indirect, Some(r) if cx.unrun.covers(r))) && run_all {
-                self.check_group_counts(groups)?;
             }
             if groups.contains(&0) {
                 // Nothing to run (the old core counts a no-op too).
@@ -1658,7 +1664,7 @@ impl SeamCompute {
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
         // The pages of this submission's version to put on the device before the dispatch reads them (`swap_pages`).
-        let mut swaps: Vec<(u64, u32)> = Vec::new();
+        let mut swaps: Vec<(u64, u32)> = std::mem::take(&mut args_pages);
         let mut grown = cx.images.grown();
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
@@ -1979,8 +1985,29 @@ impl SeamCompute {
         if let Some((_, slot)) = watchdog {
             cx.io.rec.buffer_use(slot, Use::Write);
         }
+        let mut launch_args: Option<(vk::Buffer, u64)> = None;
         if let Some(a) = args {
             cx.io.rec.buffer_use(a, Use::Indirect);
+            // The arguments are copied to the engine's indirect ring by the resolver kernel, just before this dispatch.
+            let guest = d.indirect.map_or(0, |r| r.base);
+            let (rb, ro, _) = self.gpu.args_alloc(12).map_err(|n| Why::at(n, guest))?;
+            let src = self.gpu.address_of(a.buffer).map_err(|n| Why::at(n, guest))? + a.offset;
+            let job = super::resolve::ArgsJob {
+                src,
+                guest,
+                form: rdna::kernels::ARGS_FORM_DISPATCH,
+                count: 1,
+                flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 },
+                src_stride: 12,
+                dst_stride: 12,
+                index_elems: 0,
+                count_src: 0,
+                count_dst: 0,
+                limits: self.gpu.max_group_count(),
+                local,
+            };
+            jobs.push(Job::args(job, (rb, ro)));
+            launch_args = Some((rb, ro));
         }
         // What the command stands on that a shader of the frame wrote is resolved on the device just before it (`resolve.rs`):
         // the kernel writes the block's words, so the block is given its place first.
@@ -1997,7 +2024,7 @@ impl SeamCompute {
         };
         let cb = cx.io.rec.cmd();
         let (ring, ring_at) = if jobs.is_empty() { self.gpu.upload(cb, &block) } else { self.gpu.upload_resolved(cb, &block) }.map_err(Why::new)?;
-        for j in &mut jobs {
+        for j in jobs.iter_mut().filter(|j| j.kind != super::resolve::Kind::Args) {
             j.block = (ring, ring_at);
         }
         if let Some(runs) = &runs {
@@ -2039,8 +2066,8 @@ impl SeamCompute {
         if let Some((binding, slot)) = watchdog {
             descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
-        let launch = match args {
-            Some(a) => Launch::Indirect { buffer: a.buffer, offset: a.offset },
+        let launch = match launch_args {
+            Some((buffer, offset)) => Launch::Indirect { buffer, offset },
             None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
             None => Launch::Direct(groups),
         };
@@ -2092,16 +2119,6 @@ impl SeamCompute {
 }
 
 impl SeamCompute {
-    /// `--run-all`: the group counts of arguments a command that did not run may have written, against what the device may
-    /// launch (`maxComputeWorkGroupCount`): over it, the dispatch is refused by name (never clamped).
-    fn check_group_counts(&self, groups: [u32; 3]) -> Result<(), Why> {
-        let max = self.gpu.max_group_count();
-        if (0..3).any(|k| groups[k] > max[k]) {
-            return Err(Why::new(refusal::INDIRECT_GROUPS_OVER_LIMIT));
-        }
-        Ok(())
-    }
-
     /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
     /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
     /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
@@ -2463,6 +2480,10 @@ impl CsGpu for VkGpu {
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
         self.host_at = at + bytes;
         Ok((*buffer, at))
+    }
+
+    fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        self.resolver.args_alloc(bytes)
     }
 
     fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {

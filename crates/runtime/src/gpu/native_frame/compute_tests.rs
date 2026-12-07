@@ -837,6 +837,8 @@ mod seam_consumer {
         pushes: Vec<(u32, u64)>,
         /// The descriptor checks recorded before a command (`CsGpu::resolve`): each call's jobs.
         resolved: Vec<Vec<crate::gpu::native_frame::resolve::Job>>,
+        /// The next free byte of the fake indirect ring.
+        args_at: u64,
     }
 
     impl GpuLog {
@@ -882,6 +884,15 @@ mod seam_consumer {
         }
         fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {
             Ok(0x4_0000_0000 + buffer.as_raw())
+        }
+        fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+            let mut g = self.0.lock();
+            let at = g.args_at.next_multiple_of(16);
+            g.args_at = at + bytes;
+            Ok((vk::Buffer::from_raw(51), at, 0x5_0000_0000 + at))
+        }
+        fn max_group_count(&self) -> [u32; 3] {
+            [65535; 3]
         }
         fn zero_page(&mut self, _cb: vk::CommandBuffer) -> Result<u64, &'static str> {
             Ok(0x7000)
@@ -1338,45 +1349,54 @@ mod seam_consumer {
     }
 
     #[test]
-    fn an_indirect_dispatch_goes_to_the_device_as_it_is_or_after_a_read_back() {
+    fn an_indirect_dispatch_launches_from_the_engines_ring_and_its_arguments_are_never_read() {
+        use crate::gpu::native_frame::resolve::Kind;
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         let p = hash_of(&READER);
         let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        // The arguments are declared as an indirect read; the launch is from the ring (the fake's buffer 51), where the args job
+        // writes them: the job names the arena place by its device address, 12-byte records, no thread dimensions.
         assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
-        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::null(), offset: 0x3000 });
-        // A start offset cannot be an indirect dispatch: the arguments are read as guest words, the groups counted
-        // from the start. Nothing is read back by the consumer.
-        t.rec.log.clear();
-        put(&mut t.arena.bytes, ARGS, &[8, 1, 1]);
-        let mut r = regs_for(READER_AT, TABLE);
-        r.set(Space::Sh, REG_START_X, 2);
-        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Done);
-        assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
-        assert_eq!(t.gpu.lock().runs[1].1, Launch::Base { start: [2, 0, 0], count: [6, 1, 1] });
-        // Thread dimensions the same way.
-        put(&mut t.arena.bytes, ARGS, &[100, 3, 1]);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 0 });
+        let job = t.gpu.lock().resolved.iter().flatten().find(|j| j.kind == Kind::Args).cloned().expect("an args job");
+        let a = job.args.clone().unwrap();
+        assert_eq!((a.form, a.count, a.flags, a.src_stride, a.dst_stride, a.guest, a.limits), (rdna::kernels::ARGS_FORM_DISPATCH, 1, 0, 12, 12, ARGS, [65535; 3]));
+        assert_eq!((job.block.0, job.block.1), (vk::Buffer::from_raw(51), 0));
+        // Thread dimensions: the job turns them into groups (the program's local size is the divisor); no CPU read of the words.
         let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS, ..indirect };
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
-        assert_eq!(t.gpu.lock().runs[2].1, Launch::Direct([2, 3, 1]));
+        assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16 });
+        let flags: Vec<u32> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.as_ref().map(|a| a.flags)).collect();
+        assert_eq!(flags, vec![0, rdna::kernels::ARGS_THREAD_DIMS]);
+        // A start offset cannot be an indirect dispatch (Vulkan has no indirect vkCmdDispatchBase): refused by name, nothing read.
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, REG_START_X, 2);
+        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
+        assert_eq!(t.gpu.lock().runs.len(), 2);
+        assert!(!t.rec.log.iter().any(|l| l.starts_with("read_back")), "{:?}", t.rec.log);
     }
 
     #[test]
-    fn indirect_arguments_in_a_save_hole_or_a_shaders_write_are_not_read() {
+    fn indirect_arguments_in_a_save_hole_are_refused_and_a_shaders_write_is_launched_by_the_device() {
         let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: INITIATOR_USE_THREAD_DIMENSIONS, predicated: false };
         let p = hash_of(&READER);
         // A save hole: named by its kind, nothing recorded.
         let mut t = rig(vec![(GuestRange { base: ARGS + 4, len: 4 }, "cpu_write_during_frame".into())]);
+        t.ring = 0x9000;
         assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::DESC_NOT_PROVEN));
-        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS + 4));
+        assert_eq!((t.holes.0[0].name.as_str(), t.holes.0[0].addr), ("cpu_write_during_frame", ARGS));
         assert!(t.gpu.lock().runs.is_empty());
         // Written by an earlier dispatch (the writer's V# covers the arguments): the arguments are the device's own words, and
-        // the launch is the indirect one, read by the device. Nothing is read as a hint.
+        // the launch is the indirect one, from the args job's copy. Nothing is read, not even as a hint.
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         put(&mut t.arena.bytes, TABLE + 0x800, &vsharp(ARGS, 0x40));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800)), Verdict::Done);
-        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::INDIRECT_ARGS_GPU_WRITTEN));
-        assert!(t.gpu.lock().resolved.is_empty(), "the arguments are not a descriptor: no hint, no device check");
+        assert_eq!(t.dispatch(&indirect, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert!(matches!(t.gpu.lock().runs.last().unwrap().1, Launch::Indirect { .. }));
+        assert!(t.gpu.lock().resolved.iter().flatten().any(|j| j.args.is_some()), "the args job");
     }
 
     #[test]
@@ -2087,6 +2107,7 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0));
         // A range beside the arguments changes nothing.
         let mut t = rig(vec![]);
+        t.ring = 0x9000;
         t.unrun.note(GuestRange { base: ARGS + 12, len: 4 });
         assert_eq!(t.dispatch(&indirect, hash_of(&READER), &regs_for(READER_AT, TABLE)), Verdict::Done);
     }

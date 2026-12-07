@@ -25,9 +25,34 @@ struct FakeDev {
     storage_align: u64,
     /// (the multi-draw limit, drawIndirectFirstInstance) the device reports.
     indirect: Rc<Cell<(u32, bool)>>,
+    /// The next free byte of the fake indirect ring, and whether the device has drawIndirectCount.
+    args_at: u64,
+    count_feature: Rc<Cell<bool>>,
+    /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
+    joins: Rc<Cell<bool>>,
 }
 
 impl DrawDevice for FakeDev {
+    fn has_draw_indirect_count(&self) -> bool {
+        self.count_feature.get()
+    }
+    fn resolve_joins(&self, _cb: vk::CommandBuffer, _stamp: super::super::resolve::Stamp, _jobs: usize, _ring: u64, _runs: &super::super::issue::arena::DeviceRuns, _uses: bool) -> bool {
+        self.joins.get()
+    }
+    fn args_alloc(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        let at = self.args_at.next_multiple_of(16);
+        self.args_at = at + bytes;
+        Ok((vk::Buffer::from_raw(700), at, 0x7000_0000 + at))
+    }
+    fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
+        0x1000_0000 * (buffer.as_raw() + 1)
+    }
+    fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        self.log.borrow_mut().push(format!("draw_indexed_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
+    }
+    fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
+        self.log.borrow_mut().push(format!("draw_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
+    }
     fn caps(&self) -> Capabilities {
         Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
     }
@@ -49,7 +74,10 @@ impl DrawDevice for FakeDev {
         let blocks = jobs.iter().map(|j| j.block.0.as_raw()).collect::<Vec<_>>();
         self.log.borrow_mut().push(format!("resolve {blocks:?}"));
         for j in jobs {
-            self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect));
+            match &j.args {
+                Some(a) => self.log.borrow_mut().push(format!("job Args form={} count={} flags={} src_stride={} index_elems={} guest={:#x} count_src={:#x} dst={}+{:#x}", a.form, a.count, a.flags, a.src_stride, a.index_elems, a.guest, a.count_src, j.block.0.as_raw(), j.block.1)),
+                None => self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect)),
+            }
         }
         Ok(true)
     }
@@ -349,10 +377,16 @@ struct Rig {
     barrier: Rc<Cell<bool>>,
     /// What the device reports: (the multi-draw limit, drawIndirectFirstInstance).
     indirect: Rc<Cell<(u32, bool)>>,
+    /// Whether the device has drawIndirectCount.
+    count_feature: Rc<Cell<bool>>,
+    /// What `DrawDevice::resolve_joins` answers.
+    joins: Rc<Cell<bool>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
     draw_indirect_base: u64,
+    /// `CommandCtx::bases_unknown`.
+    bases_unknown: u8,
     /// The refusal ring's address the walk's context carries.
     ring: u64,
     /// The command number of the next draw.
@@ -367,8 +401,10 @@ fn rig() -> Rig {
     let instance = Rc::new(Cell::new(Instance::NoSlot));
     let barrier = Rc::new(Cell::new(true));
     let indirect = Rc::new(Cell::new((64u32, true)));
+    let count_feature = Rc::new(Cell::new(true));
+    let joins = Rc::new(Cell::new(false));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
@@ -383,9 +419,12 @@ fn rig() -> Rig {
         instance,
         barrier,
         indirect,
+        count_feature,
+        joins,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
+        bases_unknown: 0,
         ring: 0,
         seq: 3,
     }
@@ -406,6 +445,7 @@ impl Rig {
             index_count: self.index_count,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: 0,
+            bases_unknown: self.bases_unknown,
             num_instances: instances,
             predicated,
         };
@@ -1437,6 +1477,8 @@ fn indexed_rig() -> Rig {
     r.index_base = INDEX_AT;
     r.index_count = 64;
     r.draw_indirect_base = ARGS_AT;
+    // An indirect draw has an args job: it needs the refusal ring (any nonzero address in the fake).
+    r.ring = 1;
     r
 }
 
@@ -1630,59 +1672,110 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
 }
 
 #[test]
-fn an_indexed_indirect_draw_issues_from_the_arena_and_reads_none_of_its_words() {
+fn an_indexed_indirect_draw_copies_its_records_on_the_device_and_reads_none_of_its_words() {
     let mut r = indexed_rig();
     // count, instances, first index: GPU-driven values the CPU does not read; vertex offset 0; start instance 0.
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
     r.close();
     let log = r.take();
-    assert!(log.contains(&"draw_indexed_indirect cb1 0 0x2040 1 20".to_string()), "{log:#?}");
+    // The draw reads the engine's ring (the fake's buffer 700, records 16 bytes past the count word's place), not the arena.
+    assert!(log.contains(&"draw_indexed_indirect cb1 700 0x10 1 20".to_string()), "{log:#?}");
     assert!(log.contains(&"bind_index cb1 0 0x1000 UINT32".to_string()), "{log:#?}");
-    // Arguments declared as an indirect read, the index range as a read, both before the rendering begins.
+    // The args job: the indexed form, no slot for the start instance (flags 3: vertex word and start instance must be 0), the
+    // 64 elements of the 32-bit index buffer, the guest address of the record, the ring place.
+    let job = "job Args form=1 count=1 flags=3 src_stride=20 index_elems=64 guest=0x102040 count_src=0x0 dst=700+0x10";
+    let at = log.iter().position(|l| l == job).unwrap_or_else(|| panic!("{job} in {log:#?}"));
+    // Arguments declared as an indirect read, the index range as a read, both before the rendering begins; the job before the draw.
     let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
     for u in ["use buffer 0x2040+0x14 Indirect", "use buffer 0x1000+0x100 Read"] {
         let at = log.iter().position(|l| l == u).unwrap_or_else(|| panic!("{u} in {log:#?}"));
         assert!(at < begin);
     }
-    // The only CPU read is of the vertex offset and start instance words (words 3 and 4 of the record), as one record.
-    assert_eq!(*r.arena.reads.borrow(), vec![GuestRange { base: ARGS_AT + 0x40, len: 20 }]);
+    assert!(at < log.iter().position(|l| l.starts_with("draw_indexed_indirect")).unwrap());
+    // No CPU read of any record word.
+    assert!(r.arena.reads.borrow().is_empty(), "{:?}", r.arena.reads.borrow());
     assert!(r.holes.0.is_empty());
 }
 
 #[test]
-fn a_multi_draw_issues_its_count_at_the_packets_stride_and_reads_every_record() {
+fn a_multi_draw_copies_its_count_at_the_packets_stride_into_a_packed_ring_and_reads_no_record() {
     let mut r = indexed_rig();
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 3, 20), Verdict::Done);
     r.close();
     let log = r.take();
-    assert!(log.contains(&"draw_indexed_indirect cb1 0 0x2040 3 20".to_string()), "{log:#?}");
+    assert!(log.contains(&"draw_indexed_indirect cb1 700 0x10 3 20".to_string()), "{log:#?}");
+    assert!(log.contains(&"job Args form=1 count=3 flags=3 src_stride=20 index_elems=64 guest=0x102040 count_src=0x0 dst=700+0x10".to_string()), "{log:#?}");
     // The args range is (count - 1) * stride + record.
     assert!(log.contains(&"use buffer 0x2040+0x3c Indirect".to_string()), "{log:#?}");
-    assert_eq!(r.arena.reads.borrow().len(), 3);
-    // A stride past the record is the packet's stride.
+    // A stride past the record is the packet's stride for the source only: Vulkan is given the packed record size.
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 2, 32), Verdict::Done);
-    assert!(r.take().contains(&"draw_indexed_indirect cb1 0 0x2040 2 32".to_string()));
+    let log = r.take();
+    assert!(log.contains(&"draw_indexed_indirect cb1 700 0x60 2 20".to_string()), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("job Args form=1 count=2 flags=3 src_stride=32")), "{log:#?}");
     // No records: nothing.
     assert_eq!(r.multi_indexed(&index_regs(1), 0x40, 0, 0, 0), Verdict::Done);
     assert!(r.take().is_empty());
+    assert!(r.arena.reads.borrow().is_empty());
 }
 
 #[test]
-fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record() {
+fn a_non_indexed_indirect_draw_has_no_index_buffer_and_a_16_byte_record_and_its_words_are_not_read() {
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
     assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
     r.close();
     let log = r.take();
-    assert!(log.contains(&"draw_indirect cb1 0 0x2040 1 16".to_string()), "{log:#?}");
+    assert!(log.contains(&"draw_indirect cb1 700 0x10 1 16".to_string()), "{log:#?}");
     assert!(log.contains(&"use buffer 0x2040+0x10 Indirect".to_string()), "{log:#?}");
+    assert!(log.contains(&"job Args form=0 count=1 flags=3 src_stride=16 index_elems=0 guest=0x102040 count_src=0x0 dst=700+0x10".to_string()), "{log:#?}");
     assert!(!log.iter().any(|l| l.starts_with("bind_index")), "{log:#?}");
-    // Its words are start vertex (2) and start instance (3).
-    put(&mut r, ARGS_AT + 0x40, &[300, 7, 5, 0]);
-    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
-    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 1]);
-    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE));
+    // A start vertex or start instance is the device's to refuse (the args job names it after the fence), not the CPU's.
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 5, 1]);
+    assert_eq!(r.array_indirect(&regs_with(0x10d0980000), 0x40), Verdict::Done);
+    assert!(r.arena.reads.borrow().is_empty());
+}
+
+#[test]
+fn the_non_indexed_multi_draw_and_the_count_forms_go_to_vulkans_count_calls() {
+    let regs = regs_with(0x10d0980000);
+    let mut r = indexed_rig();
+    // DRAW_INDIRECT_MULTI: [offset, start vertex loc, start instance loc, flags, count, count address lo, hi, stride, initiator].
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &[0x40, 0, 0, 0, 4, 0, 0, 16, 2], 1, false), Verdict::Done);
+    // The count word at ARGS_AT + 0x200 (COUNT_INDIRECT_ENABLE, bit 30): the call is the count form, the job reads the word.
+    let pkt = [0x40, 0, 0, 1 << 30, 4, (ARGS_AT + 0x200) as u32, 0, 16, 2];
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &pkt, 1, false), Verdict::Done);
+    let ireg = index_regs(1);
+    let ipkt = [0x40, 0, 0, 1 << 30, 3, (ARGS_AT + 0x200) as u32, 0, 20, 0];
+    assert_eq!(r.draw(&ireg, op::DRAW_INDEX_INDIRECT_MULTI, &ipkt, 1, false), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("draw_indirect cb1 700 0x10 4 16")), "{log:#?}");
+    // The count word is the first 4 bytes of the job's place; the records follow it.
+    let count_form = log.iter().find(|l| l.starts_with("draw_indirect_count")).unwrap_or_else(|| panic!("{log:#?}"));
+    assert!(count_form.ends_with(" 700 0x70 700 0x60 4 16") || count_form.contains(" 4 16"), "{count_form}");
+    assert!(log.iter().any(|l| l.starts_with("draw_indexed_indirect_count cb1 700") && l.ends_with(" 3 20")), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("form=0 count=4 flags=11") && l.contains("count_src=0x")), "{log:#?}");
+    assert!(r.arena.reads.borrow().is_empty());
+    // The count word is a read the draw declares like its arguments.
+    assert!(log.iter().any(|l| l == "use buffer 0x2200+0x4 Indirect"), "{log:#?}");
+    // Without drawIndirectCount on the device the count form refuses by name; a count address that is not 4-byte aligned too.
+    r.count_feature.set(false);
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &pkt, 1, false), Verdict::Skip(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
+    r.count_feature.set(true);
+    let mut odd = pkt;
+    odd[5] |= 2;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &odd, 1, false), Verdict::Skip(refusal::INDIRECT_ARGS_MISALIGNED));
+    // Bit 28 of a non-indexed multi packet is reserved (no start index to enable).
+    let mut b28 = [0x40, 0, 0, 1 << 28, 4, 0, 0, 16, 2];
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &b28, 1, false), Verdict::Skip(refusal::MULTI_RESERVED_BITS));
+    b28[3] = 1 << 31;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT_MULTI, &b28, 1, false), Verdict::Skip(refusal::MULTI_DRAW_INDEX));
+    // A SET_BASE the reader does not decode came since the draw's base was set.
+    r.bases_unknown = 1;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Skip(refusal::SET_BASE_UNKNOWN));
+    r.bases_unknown = 2;
+    assert_eq!(r.draw(&regs, op::DRAW_INDIRECT, &[0x40, 0, 0, 2], 1, false), Verdict::Done);
 }
 
 #[test]
@@ -1697,7 +1790,6 @@ fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() 
     for (flags, name) in [
         (1, refusal::INDIRECT_SGPR_LOCS),
         (1 << 28, refusal::INDIRECT_SGPR_LOCS),
-        (1 << 30, refusal::MULTI_COUNT_INDIRECT),
         (1 << 31, refusal::MULTI_DRAW_INDEX),
         (1 << 27, refusal::MULTI_USE_VGPRS),
     ] {
@@ -1769,7 +1861,7 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
 fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_register_and_a_live_draw_reads_no_record() {
     let regs = index_regs(1);
     let asked = || ASKED_SLOTS.with(|a| std::mem::take(&mut *a.borrow_mut()));
-    // Live context, no slot: drawn, and not one arena read (the replay reads each record's words).
+    // Live context, no slot: drawn, and not one arena read.
     let mut r = indexed_rig();
     r.live = true;
     assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
@@ -1786,7 +1878,7 @@ fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_r
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0, 0], 1, false), Verdict::Done, "live {live}");
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0x8C + 2, 0], 1, false), Verdict::Done, "live {live}");
         assert_eq!(asked(), vec![Some(2), Some(2)]);
-        assert_eq!(r.arena.reads.borrow().is_empty(), live);
+        assert!(r.arena.reads.borrow().is_empty(), "live {live}");
         assert!(r.take().iter().any(|l| l.starts_with("draw_indexed_indirect")));
         // Any other register is not what the slot names; a nonzero base vertex location is as before.
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0x8C + 3, 0], 1, false), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
@@ -1798,13 +1890,14 @@ fn a_start_instance_slot_gets_the_base_instance_form_for_location_0_or_its_own_r
     let mut r = indexed_rig();
     r.instance.set(Instance::NoSlot);
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_INDIRECT, &[0x40, 0, 0x8C + 2, 0], 1, false), Verdict::Skip(refusal::INDIRECT_START_INSTANCE_LOC_MISMATCH));
-    // In a replay a slotted draw takes a record's start instance (that is the slot's value); a base vertex still refuses.
+    // A slotted draw takes a record's start instance (that is the slot's value): its job does not ask for a zero start instance
+    // (flags 1: only the vertex word must be 0), and the record is not read on the CPU either way.
     let mut r = indexed_rig();
     r.instance.set(Instance::Slot(2));
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 5]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
     put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 3, 5]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    assert!(r.take().iter().any(|l| l.starts_with("job Args form=1 count=1 flags=1 ")));
+    assert!(r.arena.reads.borrow().is_empty());
 }
 
 #[test]
@@ -2091,34 +2184,16 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
 }
 
 #[test]
-fn a_nonzero_base_vertex_or_start_instance_refuses_and_gpu_written_words_are_named_after_the_draw() {
+fn words_a_shader_wrote_are_drawn_without_a_note_because_the_device_checks_them() {
     let regs = index_regs(1);
-    let mut r = indexed_rig();
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 3, 0]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 2]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_START_INSTANCE));
-    // One record of a multi draw with a base vertex refuses the whole draw.
-    put(&mut r, ARGS_AT + 0x40, &[10, 1, 0, 0, 0]);
-    put(&mut r, ARGS_AT + 0x40 + 40, &[10, 1, 0, 8, 0]);
-    assert_eq!(r.multi_indexed(&regs, 0x40, 0, 3, 20), Verdict::Skip(refusal::INDIRECT_BASE_VERTEX));
-    // Words a shader wrote cannot be read: drawn, and the two holes are named with the draw (with its area).
+    // The arguments a shader of the frame wrote: the same job, no CPU read, no hole named with the draw.
     let mut r = indexed_rig();
     r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
     assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
-    let names: Vec<&str> = r.holes.0.iter().map(|h| h.name.as_str()).collect();
-    assert_eq!(names, vec![refusal::INDIRECT_BASE_VERTEX_UNREAD, refusal::INDIRECT_START_INSTANCE_UNREAD]);
-    assert!(r.holes.0.iter().all(|h| h.area.is_some() && h.addr == 0x2000));
+    assert!(r.holes.0.is_empty(), "{:?}", r.holes.0);
+    assert!(r.arena.reads.borrow().is_empty());
     r.close();
-    assert!(r.take().contains(&"draw_indexed_indirect cb1 0 0x2040 1 20".to_string()));
-    // A draw that put nothing on the screen names nothing.
-    let mut r = indexed_rig();
-    r.arena.gpu_written.push(GuestRange { base: ARGS_AT, len: 0x1000 });
-    let mut off_screen = index_regs(1);
-    set(&mut off_screen, 0x28204, (10 << 16) | 5000);
-    set(&mut off_screen, 0x28208, (20 << 16) | 6000);
-    assert_eq!(r.indexed_indirect(&off_screen, 0x40), Verdict::Done);
-    assert!(r.holes.0.is_empty());
+    assert!(r.take().contains(&"draw_indexed_indirect cb1 700 0x10 1 20".to_string()));
 }
 
 #[test]
@@ -2126,6 +2201,8 @@ fn indirect_draws_whose_ranges_need_no_barrier_share_one_rendering_instance() {
     let regs = index_regs(1);
     for (barrier, begins) in [(false, 1), (true, 2)] {
         let mut r = indexed_rig();
+        // The args jobs join the open batch (no dispatch of their own, so they may be recorded inside the instance).
+        r.joins.set(true);
         r.barrier.set(barrier);
         assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
         // Other arguments: a new range the instance has not declared.

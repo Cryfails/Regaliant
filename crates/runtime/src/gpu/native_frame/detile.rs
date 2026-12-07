@@ -28,9 +28,12 @@
 //! full-coordinate rule. For exactly those cases the pipe input is `GAME_PIPES` (`for_game`),
 //! `detile_pipes_unproven` does not fire and the native full-coordinate result is the proven
 //! one (the old core's block-only result is the divergence, kept in `DIVERGENCE_AT_16_PIPES`).
-//! The library also XORs the reversed slice bits into address bits 8..11 (value `max(z, slice)`);
-//! that is not modelled, so those modes refuse array or 3D surfaces as
-//! `detile_slice_xor_unmodeled`.
+//! AMD AddrLib (`Gfx10Lib::HwlComputeSlicePipeBankXor`, `ComputeOffsetFromSwizzlePattern`) derives the slice
+//! contribution from the third field of the selected pattern. Address bit i XORs in the parity of
+//! `slice & mask_z[i]`. Thin mip tails have `mipTailCoordZ = 0` (`ComputeSurfaceInfoMacroTiled`). For the game's
+//! nine records in modes 24 and 27 the masks reverse the four low slice bits into address bits 8..11.
+//! Other pattern rows supply their own masks. The contribution stays within the selected block and leaves
+//! slice size unchanged. Layouts using the sample field stay refused as `detile_slice_xor_unmodeled`.
 //!
 //! Unchanged from the old core: block sizes, the mip chain with its tail block (except the 256 B
 //! modes, `LAYOUT_DIVERGENCE_256B`) and the 4x4 block element rule for BCn. Thick 3D volumes are `NativeLayout::for_game_3d` (64 KiB S only). Not covered (refused or absent, see `Refusal`): the
@@ -68,8 +71,8 @@ pub enum Refusal {
     /// differs from the old core's): which side matches the PS5 is not proven by a GPU-written
     /// image yet.
     XorUnproven,
-    /// A proven game mode (see `game_record_proven`) with more than one array slice or depth: the
-    /// library XORs the reversed slice bits into address bits 8..11, which is not modelled.
+    /// A pattern with a sample field (MSAA): the slice and sample parity terms are not modelled together. (The slice
+    /// parity itself is: `NativeLayout::slice_xor`.)
     SliceXorUnmodeled,
     /// A thick 3D volume outside what is modelled: a mode other than 64 KiB S (9), more than one level, a block
     /// format, or a pattern that has a bit above the block (see `NativeLayout::for_game_3d`).
@@ -186,7 +189,7 @@ fn tables(sw: u32) -> Option<(&'static [[u16; 5]], &'static [[u16; 5]])> {
     })
 }
 
-/// The full 20-bit swizzle pattern (x mask in the low 16 bits of each entry, y in the next 16).
+/// The 20 address bits of the pattern, each with four 16-bit masks (x, y, slice, sample).
 pub fn pattern(sw: u32, elem_log2: u32, pipes: Pipes) -> Result<[u64; 20], Refusal> {
     let (nonrb, rb) = tables(sw).ok_or(Refusal::ModeUnmapped)?;
     if elem_log2 > 4 {
@@ -354,6 +357,8 @@ pub struct NativeLayout {
     /// the in-block offset of (x, y) is `xs[x] ^ ys[y]` (parity is linear over XOR).
     xs: Vec<u32>,
     ys: Vec<u32>,
+    /// Slice-coordinate mask for each address bit within the largest mapped thin block (64 KiB).
+    z_masks: [u16; 16],
     /// A thick 3D volume (`for_game_3d`): `slice_size` is then the whole volume.
     pub thick: Option<Thick>,
 }
@@ -396,9 +401,8 @@ impl NativeLayout {
 
     /// The layout under the console's own pipe input: `GAME_PIPES` for the (mode, element size)
     /// cases with a record in the game binary, `Pipes::Unproven` (so `detile_pipes_unproven` for
-    /// the XOR modes) for every other case. Those cases also skip `detile_xor_unproven` (the
-    /// full-coordinate result is the proven one) and refuse `slices > 1` as
-    /// `detile_slice_xor_unmodeled`.
+    /// the XOR modes) for every other case. The records also prove the full-coordinate and
+    /// single-sample slice terms for those cases.
     pub fn for_game(desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
         let (elem_log2, _) = format_elem(desc.format)?;
         Self::build(desc, game_pipes(desc.sw_mode, elem_log2), true)
@@ -440,7 +444,7 @@ impl NativeLayout {
         let ys = (0..ph).map(|y| field_offset(&p, block_log2, 1, y)).collect();
         let zs = (0..pd).map(|z| field_offset(&p, block_log2, 2, z)).collect();
         let mips = vec![MipLayout { width: desc.width, height: desc.height, texel_w: desc.width, texel_h: desc.height, pitch, padded_height: ph, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs }) })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks: [0; 16], thick: Some(Thick { block_d: bd, depth: desc.slices, padded_depth: pd, zs }) })
     }
 
     /// Byte offset of element (x, y, z) of a thick volume (`for_game_3d`). `x < pitch`, `y < padded height`, `z < padded depth`.
@@ -497,14 +501,18 @@ impl NativeLayout {
             if LAYOUT_DIVERGENCE_256B.contains(&desc.sw_mode) && desc.levels > 1 {
                 return Err(Refusal::TailRuleUnproven);
             }
-            if pipes == GAME_PIPES && game_record_proven(desc.sw_mode, elem_log2) {
-                // The game's record is the proof of the full-coordinate rule; its slice XOR is not modelled.
-                if desc.slices > 1 {
-                    return Err(Refusal::SliceXorUnmodeled);
-                }
-            } else if !high_terms(desc.sw_mode, elem_log2, pipes)?.is_empty() {
+            if !(pipes == GAME_PIPES && game_record_proven(desc.sw_mode, elem_log2)) && !high_terms(desc.sw_mode, elem_log2, pipes)?.is_empty() {
                 return Err(Refusal::XorUnproven);
             }
+        }
+        // AddrLib evaluates the masks only for `blockBits` address bits.
+        let mut z_masks = [0; 16];
+        let block_pattern = &p[..block_log2 as usize];
+        if block_pattern.iter().any(|&b| b >> 48 != 0) {
+            return Err(Refusal::SliceXorUnmodeled);
+        }
+        for (mask, &bit) in z_masks.iter_mut().zip(block_pattern) {
+            *mask = (bit >> 32) as u16;
         }
         let (lw, lh) = thin_block(block_log2, elem_log2);
         let (bw, bh) = (1u32 << lw, 1u32 << lh);
@@ -581,7 +589,7 @@ impl NativeLayout {
         let yn = mips[0].padded_height.max(bh);
         let xs = (0..xn).map(|x| field_offset(&p, block_log2, 0, x)).collect();
         let ys = (0..yn).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, thick: None })
+        Ok(NativeLayout { sw: desc.sw_mode, elem_log2, block_w: bw, block_h: bh, block_log2, linear: false, slice_size, mips, xs, ys, z_masks, thick: None })
     }
 
     fn new_linear(desc: &SurfaceDesc, elem_log2: u32, width: u32, height: u32) -> Result<NativeLayout, Refusal> {
@@ -594,7 +602,7 @@ impl NativeLayout {
         }
         let slice_size = pitch as u64 * height as u64 * (1u64 << elem_log2);
         let mips = vec![MipLayout { width, height, texel_w: desc.width.max(1), texel_h: desc.height.max(1), pitch, padded_height: height, offset: 0, tail: None }];
-        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), thick: None })
+        Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None })
     }
 
     /// Total bytes of `slices` array slices.
@@ -624,7 +632,17 @@ impl NativeLayout {
             return base + ((y as u64 * m.pitch as u64 + x as u64) << self.elem_log2);
         }
         let (x, y) = self.tail_adjusted(mip, x, y);
-        base + self.block_base(m, x, y) + (self.xs[x as usize] ^ self.ys[y as usize]) as u64
+        base + self.block_base(m, x, y) + (self.xs[x as usize] ^ self.ys[y as usize] ^ self.slice_xor(slice)) as u64
+    }
+
+    /// The in-block offset bits the array slice `z` XORs in (AMD's address library: the parity of `z & mask_z[i]` for
+    /// address bit i, see the module doc). Zero for slice 0 and for a mode with no slice bits. Constant per slice: a
+    /// walk of a mip computes it once.
+    fn slice_xor(&self, z: u32) -> u32 {
+        if z == 0 {
+            return 0;
+        }
+        self.z_masks.iter().enumerate().fold(0, |offset, (bit, &mask)| offset | (((z & u32::from(mask)).count_ones() & 1) << bit))
     }
 
     /// What the old core's rule gives for the same element: the in-block offset from
@@ -640,7 +658,7 @@ impl NativeLayout {
         base + self.block_base(m, x, y) + inner as u64
     }
 
-    /// The part of the in-block offset the old rule drops: `offset ^ legacy_offset`.
+    /// The XY part of the in-block offset the old rule drops.
     pub fn high_xor(&self, mip: usize, x: u32, y: u32) -> u32 {
         if self.linear {
             return 0;
@@ -659,6 +677,17 @@ impl NativeLayout {
 
     /// `detile_mip` into `dst`, exactly the mip's packed size.
     pub fn detile_mip_into(&self, src: &[u8], mip: usize, slice: u32, dst: &mut [u8]) {
+        self.detile_mip_at(src, mip, slice, slice, dst);
+    }
+
+    /// [`NativeLayout::detile_mip_into`] of the array slice `z` whose own bytes are `src` (the slice's chain starts at
+    /// `src[0]`): the slice index still takes part in the address through the pattern's slice bits.
+    pub fn detile_mip_of_slice_into(&self, src: &[u8], mip: usize, z: u32, dst: &mut [u8]) {
+        self.detile_mip_at(src, mip, 0, z, dst);
+    }
+
+    /// `slice_at`: the slice whose chain starts `slice_at * slice_size` into `src`; `z`: the slice index of the pattern.
+    fn detile_mip_at(&self, src: &[u8], mip: usize, slice_at: u32, z: u32, dst: &mut [u8]) {
         let e = 1usize << self.elem_log2;
         let m = &self.mips[mip];
         let (w, h) = (m.width as usize, m.height as usize);
@@ -666,7 +695,7 @@ impl NativeLayout {
         if w == 0 || h == 0 {
             return;
         }
-        self.walk(mip, slice, |x, y, o| {
+        self.walk(mip, slice_at, z, |x, y, o| {
             let d = (y * w + x) * e;
             match src.get(o..o + e) {
                 Some(s) => dst[d..d + e].copy_from_slice(s),
@@ -685,7 +714,7 @@ impl NativeLayout {
         let (w, h) = (m.width as usize, m.height as usize);
         assert_eq!(linear.len(), w * h * e, "tile_mip: source size");
         let mut ok = true;
-        self.walk(mip, slice, |x, y, o| {
+        self.walk(mip, slice, slice, |x, y, o| {
             let s = (y * w + x) * e;
             match tiled.get_mut(o..o + e) {
                 Some(d) => d.copy_from_slice(&linear[s..s + e]),
@@ -702,10 +731,11 @@ impl NativeLayout {
 
     /// Calls `f(x, y, byte_offset)` for every element of the mip in row order until it
     /// returns false.
-    fn walk(&self, mip: usize, slice: u32, mut f: impl FnMut(usize, usize, usize) -> bool) {
+    fn walk(&self, mip: usize, slice_at: u32, z: u32, mut f: impl FnMut(usize, usize, usize) -> bool) {
         let m = &self.mips[mip];
         let (w, h) = (m.width as usize, m.height as usize);
-        let base = slice as u64 * self.slice_size + m.offset;
+        let base = slice_at as u64 * self.slice_size + m.offset;
+        let zx = self.slice_xor(z);
         if self.linear {
             for y in 0..h {
                 for x in 0..w {
@@ -722,7 +752,7 @@ impl NativeLayout {
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
         for y in 0..h {
             let gy = y + ty;
-            let ysv = self.ys[gy];
+            let ysv = self.ys[gy] ^ zx;
             let rb = base + (((gy >> lh) as u64 * pitch_blocks) << self.block_log2);
             for x in 0..w {
                 let gx = x + tx;
@@ -934,8 +964,10 @@ mod tests {
                                     // The old rule, kept natively for the other pipe inputs, is the old core's.
                                     assert_eq!(l, o, "legacy rule sw {sw} el {el} mip {mip} ({x},{y})");
                                     // The native address differs by exactly the dropped terms.
-                                    assert_eq!(n ^ o, new.high_xor(mip, x, y) as u64, "sw {sw} el {el} mip {mip} ({x},{y})");
-                                    if n != o {
+                                    // The old core has no slice XOR: it is the other named difference (slice 1 and up).
+                                    let zx = new.slice_xor(slice);
+                                    assert_eq!(n ^ o, (new.high_xor(mip, x, y) ^ zx) as u64, "sw {sw} el {el} mip {mip} ({x},{y})");
+                                    if n != o && zx == 0 {
                                         any_diff = true;
                                         differing_elems += 1;
                                         assert!(named, "mode {sw} elem {el}: differs but no high term is named");
@@ -1052,7 +1084,8 @@ mod tests {
                         }
                     }
                     assert_eq!(got, want, "mode {sw} elem {el} mip {mip} slice {slice} cut {cut}");
-                    if layout_differs {
+                    if layout_differs || new.slice_xor(slice) != 0 {
+                        // The old core has no slice XOR (a named difference of its own: `slice_xor`).
                         continue;
                     }
                     let mut old_out = Vec::new();
@@ -1336,21 +1369,69 @@ mod tests {
         assert_eq!(NativeLayout::new(&desc(27, 64, 512, 512, 1), Pipes::RbPlus { group: 10 }).unwrap_err().name(), "detile_xor_unproven");
     }
 
+    /// The game's own slice rule (RE-ADDRLIB-PASS section 4): slice bit 0 to address bit 11, 1 to 10, 2 to 9, 3 to 8, no other
+    /// slice bit takes part, and nothing outside the 4 KiB block it names changes.
+    fn game_slice_xor(z: u32) -> u32 {
+        ((z & 1) << 11) | ((z >> 1 & 1) << 10) | ((z >> 2 & 1) << 9) | ((z >> 3 & 1) << 8)
+    }
+
     #[test]
-    fn slice_xor_is_refused_for_the_lifted_cases_and_not_elsewhere() {
+    fn the_slice_xor_of_the_game_records_is_the_pattern_third_field() {
         for &(rec, sw, el, ..) in GAME_RECORDS {
             let mut d = desc(sw, FMT_BY_LOG2[el as usize], 512, 512, 1);
-            assert!(NativeLayout::for_game(&d).is_ok(), "record {rec}");
-            for slices in [2u32, 6, 64] {
+            let one = NativeLayout::for_game(&d).unwrap();
+            for slices in [2u32, 6, 17, 64] {
                 d.slices = slices;
-                assert_eq!(NativeLayout::for_game(&d).unwrap_err().name(), "detile_slice_xor_unmodeled", "record {rec} slices {slices}");
-                assert_eq!(NativeLayout::new(&d, GAME_PIPES).unwrap_err(), Refusal::SliceXorUnmodeled);
+                let l = NativeLayout::for_game(&d).unwrap_or_else(|e| panic!("record {rec} slices {slices}: {e}"));
+                assert_eq!(l.slice_size, one.slice_size, "the XOR stays in the block: record {rec}");
+                for z in 0..slices {
+                    // Bits above bit 3 of the slice index take no part (the pattern has four slice bits).
+                    assert_eq!(l.slice_xor(z), game_slice_xor(z & 15), "record {rec} slice {z}");
+                    for (x, y) in [(0u32, 0u32), (5, 9), (130, 77), (511, 300)] {
+                        assert_eq!(l.offset(0, z, x, y), z as u64 * l.slice_size + (one.offset(0, 0, x, y) ^ game_slice_xor(z & 15) as u64), "record {rec} slice {z} ({x},{y})");
+                    }
+                }
             }
         }
-        // A mode outside the lift is not touched by the slice refusal (mode 25 identical case).
-        let mut d = desc(25, 56, 300, 200, 1);
-        d.slices = 4;
-        assert!(NativeLayout::new(&d, GAME_PIPES).is_ok());
+        // A mode with no slice bits in its pattern is laid out as before: a slice only moves the start.
+        let mut d = desc(9, 56, 300, 200, 1);
+        d.slices = 5;
+        let l = NativeLayout::new(&d, Pipes::Unproven).unwrap();
+        assert_eq!(l.slice_xor(3), 0);
+    }
+
+    #[test]
+    fn an_array_of_the_game_modes_detiles_each_slice_through_its_own_bits_and_round_trips() {
+        for &(rec, sw, el, ..) in GAME_RECORDS {
+            let mut d = desc(sw, FMT_BY_LOG2[el as usize], 200, 130, 1);
+            d.slices = 5;
+            let l = NativeLayout::for_game(&d).unwrap();
+            let lin: Vec<Vec<u8>> = (0..5).map(|z| noise(l.mips[0].width as usize * l.mips[0].height as usize * (1 << el), z as usize * 7 + rec as usize)).collect();
+            let mut tiled = vec![0u8; l.size(5) as usize];
+            for z in 0..5 {
+                l.tile_mip(&lin[z as usize], 0, z, &mut tiled).unwrap();
+            }
+            for z in 0..5u32 {
+                assert_eq!(l.detile_mip(&tiled, 0, z), lin[z as usize], "record {rec} slice {z} whole array");
+                // The slice's own bytes alone (the upload reads each layer's range): the same texels.
+                let own = &tiled[(z as u64 * l.slice_size) as usize..((z as u64 + 1) * l.slice_size) as usize];
+                let mut got = vec![0u8; lin[z as usize].len()];
+                l.detile_mip_of_slice_into(own, 0, z, &mut got);
+                assert_eq!(got, lin[z as usize], "record {rec} slice {z} own bytes");
+            }
+            // Slice 1 differs from slice 0's addressing: a layout without the XOR would not read it back.
+            assert_ne!(l.offset(0, 1, 3, 3) - l.slice_size, l.offset(0, 0, 3, 3));
+        }
+    }
+
+    #[test]
+    fn a_pattern_with_a_sample_field_still_refuses_as_the_slice_xor() {
+        // No 1xaa table has one; the refusal stays named for a pattern that would.
+        for &(_, sw, el, ..) in GAME_RECORDS {
+            let p = pattern(sw, el, GAME_PIPES).unwrap();
+            assert!(p.iter().all(|b| b >> 48 == 0), "mode {sw} elem {el}");
+        }
+        assert_eq!(Refusal::SliceXorUnmodeled.name(), "detile_slice_xor_unmodeled");
     }
 
     #[test]

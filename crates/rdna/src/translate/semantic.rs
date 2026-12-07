@@ -18,23 +18,34 @@
 //! it. Vulkan (interfaces.adoc, Interface Matching): "All input variables and blocks must have an interface match in the
 //! preceding shader stage, except for built-in variables in fragment shaders", and "The value of an input variable is poison
 //! if the preceding stage does not write to a matching output variable". So the pixel stage may not declare an input no
-//! output matches, and the vertex stage, which does not know its pixel stage, declares and writes every Location a semantic
-//! can have: those its own words export, and zero (`ZERO_PARAM`) at the others. The pixel stage reads each input at its
-//! Location and picks the input or its DEFAULT_VAL by one bit of a word the draw passes (`PsInput::by_presence`, the pixel
-//! stage's presence dword, `presence_info_offset`): bit `i` is set when the vertex stage's words have input `i`'s semantic
-//! (`presence`). Cost: per draw a pass over at most 32 inputs, cached with the pair; on the device `SEMANTIC_LOCATIONS` vec4
-//! exports in every vertex stage (a vertex stage exports about 6 of them itself) and in a pixel stage one uniform dword load,
-//! one bit test and one select for each interpolation.
+//! output matches, and the vertex stage, which does not know its pixel stage, declares and writes every Location a pixel input
+//! can be absent at: those its own words export, and zero (`ZERO_PARAM`) at the others of [`PAD_SEMANTICS`]. The pixel stage reads
+//! each input at its Location and picks the input or its DEFAULT_VAL by one bit of a word the draw passes
+//! (`PsInput::by_presence`, the pixel stage's presence dword, `presence_info_offset`): bit `i` is set when the vertex stage's
+//! words have input `i`'s semantic (`presence`).
+//!
+//! [`PAD_SEMANTICS`] is the game's own data: the semantics some pixel stage of the game reads that some vertex stage lacks
+//! (whole-game dry run, `A7 WHOLE_AXIS semantic_absent_inputs`: 15 to 21, DEFAULT_VAL 0 in every case, 1480 of 15221 pairs, 38 of
+//! 1273 vertex stages). An absent input outside it is the named refusal `ps_input_semantic_absent`, not a draw. Cost: per draw a
+//! lookup of the pair's presence word, cached with the pair; on the device up to 7 zero vec4 exports in a vertex stage (an
+//! average of 2.3 semantics exported by the game's own vertex stages; padding every semantic Location up to
+//! [`SEMANTIC_LOCATIONS`] would be 25 more on average) and in a pixel stage one uniform dword load, one bit test and one select
+//! for each interpolation.
 
 use super::PsInput;
 
 /// The Locations a semantic can name: the semantics `0..SEMANTIC_LOCATIONS` are their own Locations.
 pub const SEMANTIC_LOCATIONS: u32 = 28;
 
+/// The semantics (bit each) a vertex stage writes as zero when its own words do not export them: every one a pixel input of the
+/// game is absent at (15 to 21).
+pub const PAD_SEMANTICS: u32 = 0b111_1111 << 15;
+
 /// The parameter of an `out_semantics` entry that is not exported: the vertex stage writes zero at the semantic's Location.
 pub const ZERO_PARAM: u8 = 32;
 
 pub const OVER_LOCATIONS: &str = "semantic_over_locations";
+pub const ABSENT: &str = "ps_input_semantic_absent";
 pub const INPUT_CONTROL: &str = "pixel_input_control";
 
 /// The Location of a semantic, `None` above the limit.
@@ -43,8 +54,8 @@ pub fn semantic_location(s: u8) -> Option<u32> {
 }
 
 /// A vertex stage's parameters by semantic: `(parameter, semantic)` of the first output word of each semantic that has a
-/// Location (the game's rule takes the first word of a semantic), then `(ZERO_PARAM, semantic)` for each semantic with a
-/// Location that no output word has.
+/// Location (the game's rule takes the first word of a semantic), then `(ZERO_PARAM, semantic)` for each semantic of
+/// [`PAD_SEMANTICS`] that no output word has.
 pub fn out_semantics(outputs: &[u32]) -> Vec<(u8, u8)> {
     let mut seen = [false; 256];
     let mut out = Vec::new();
@@ -57,7 +68,7 @@ pub fn out_semantics(outputs: &[u32]) -> Vec<(u8, u8)> {
             }
         }
     }
-    out.extend((0..SEMANTIC_LOCATIONS as u8).filter(|&s| !seen[s as usize]).map(|s| (ZERO_PARAM, s)));
+    out.extend((0..SEMANTIC_LOCATIONS as u8).filter(|&s| !seen[s as usize] && PAD_SEMANTICS >> s & 1 != 0).map(|s| (ZERO_PARAM, s)));
     out
 }
 
@@ -79,6 +90,16 @@ pub fn ps_inputs(inputs: &[u32]) -> Result<Vec<PsInput>, &'static str> {
             Ok(PsInput::selected(location as u8, (w >> 22) & 1 != 0 || (w >> 24) & 1 != 0, ((w >> 28) & 3) as u8))
         })
         .collect()
+}
+
+/// Every pixel input has a vertex output word of its semantic, or its semantic is one the vertex stage writes as zero.
+pub fn check(outputs: &[u32], inputs: &[u32]) -> Result<(), &'static str> {
+    let mut have = [false; 256];
+    for &w in outputs {
+        have[(w & 0xFF) as usize] = true;
+    }
+    let padded = |s: usize| s < 32 && PAD_SEMANTICS >> s & 1 != 0;
+    if inputs.iter().all(|&w| have[(w & 0xFF) as usize] || padded((w & 0xFF) as usize)) { Ok(()) } else { Err(ABSENT) }
 }
 
 /// The presence word of a draw (`presence_info_offset`): bit `i` is set when a vertex output word has the semantic of pixel
@@ -104,13 +125,13 @@ mod tests {
     }
 
     #[test]
-    fn the_vertex_stage_writes_each_semantic_once_by_its_first_word_and_zero_at_the_other_locations() {
-        // Parameters 0, 1, 2 for semantics 5, 9, 5 (the second 5 is not the one the game feeds), and 90 (over the limit).
-        let words = [0x005, 0x109, 0x205, 0x35A];
+    fn the_vertex_stage_writes_each_semantic_once_by_its_first_word_and_zero_at_the_padded_locations() {
+        // Parameters 0, 1, 2 for semantics 5, 9, 5 (the second 5 is not the one the game feeds), 17 and 90 (over the limit).
+        let words = [0x005, 0x109, 0x205, 0x311, 0x45A];
         let list = out_semantics(&words);
-        assert_eq!(&list[..2], &[(0, 5), (1, 9)]);
-        let zeros: Vec<u8> = list[2..].iter().map(|&(p, s)| { assert_eq!(p, ZERO_PARAM); s }).collect();
-        assert_eq!(zeros, (0..28u8).filter(|s| *s != 5 && *s != 9).collect::<Vec<_>>());
+        assert_eq!(&list[..3], &[(0, 5), (1, 9), (3, 17)]);
+        let zeros: Vec<u8> = list[3..].iter().map(|&(p, s)| { assert_eq!(p, ZERO_PARAM); s }).collect();
+        assert_eq!(zeros, (15..22u8).filter(|s| *s != 17).collect::<Vec<_>>());
         assert_eq!(out_location(&list, 1), Some(9));
         assert_eq!(out_location(&list, 2), None);
         // A zero entry is never a parameter.
@@ -139,5 +160,13 @@ mod tests {
         assert_eq!(presence(&[0x005, 0x109], &[9, 5]), 0b11);
         assert_eq!(presence(&[0x005], &[9, 5]), 0b10);
         assert_eq!(presence(&[], &[]), 0);
+    }
+
+    #[test]
+    fn an_absent_input_is_refused_unless_the_vertex_stage_writes_its_semantic_as_zero() {
+        assert_eq!(check(&[0x005, 0x109], &[9, 5]), Ok(()));
+        assert_eq!(check(&[0x005], &[16, 5]), Ok(()));
+        assert_eq!(check(&[0x005], &[9, 5]), Err(ABSENT));
+        assert_eq!(check(&[], &[]), Ok(()));
     }
 }

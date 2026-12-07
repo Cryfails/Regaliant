@@ -799,8 +799,15 @@ pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
     }
 }
 
-/// The (T# TYPE, MIMG DIM) pairs `image_type_not_dim` refused, counted per run. The ISA defines the DIM field as the image's
-/// type (RDNA2 ISA, MIMG: "DIM ... must match the T# TYPE"), so a refused pair is a game-code fact the replay report prints.
+/// The (T# TYPE, MIMG DIM) pairs `image_type_not_dim` refused, counted per run, so a refused pair is a game-code fact the replay
+/// report prints. What the sources say of the pair: RDNA 2 ISA, MIMG fields: DIM is the "Dimensionality of the resource constant.
+/// Set to bits [3:1] of the resource type field"; Table 45 (Image Resource Definition): `depth` is the "last array slice for a
+/// 2D-array or 1D-array or cube-map" and `base array` the "First slice in array of the resource view", both only in the 256-bit
+/// resource, and `type` 9 (2d) is among the 128-bit resources ("1D-tex, 2d-tex, 2d-msaa"). No text of the ISA says what an image
+/// instruction of DIM 2D-array does with a T# of type 2D (whether the slice is clamped to the view's layers, or what a 128-bit
+/// resource holds as its layers); Mesa's resource builder (`si_state.c`, `si_make_texture_descriptor`) fills `depth` with the last
+/// layer for 2D types too but says nothing of the instruction side. Nothing proves the slice is clamped to the T#'s layer range, so
+/// a 2D-array view of the T#'s layers is not built and the pair stays the named refusal.
 static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
 fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {

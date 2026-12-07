@@ -320,7 +320,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     {
         use rdna::translate::semantic as sem;
         use super::super::store_id::{recorded_semantics, semantic_ps_input_controls};
-        let (mut absent, mut over, mut no_arrays, mut max_sem, mut max_out) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut absent, mut unpadded, mut over, mut no_arrays, mut max_sem, mut max_out) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         let mut before: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut after: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut vs_after: BTreeMap<usize, BTreeSet<Vec<(u8, u8)>>> = BTreeMap::new();
@@ -348,10 +348,11 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                     absent_stage.entry((v, w & 0xFF)).or_default().insert(p);
                 }
             }
-            match sem::ps_inputs(&inputs) {
+            match sem::check(&outputs, &inputs).and_then(|()| sem::ps_inputs(&inputs)) {
                 Ok(now) => {
                     after.entry(p).or_default().insert(now);
                 }
+                Err(sem::ABSENT) => unpadded += 1,
                 Err(sem::OVER_LOCATIONS) => over += 1,
                 Err(_) => {}
             }
@@ -363,7 +364,7 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             exported.len(), exported.values().sum::<usize>() as f64 / exported.len().max(1) as f64, exported.values().max().copied().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
         let worst = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().map(|s| s.len()).max().unwrap_or(0);
         let more = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().filter(|s| s.len() > 1).count();
-        println!("A7 WHOLE_AXIS semantic_interface: pairs={} pixel_stages_variants_before: stages_with_more_than_one={} max={}; after: stages_with_more_than_one={} max={}; vertex_stages_variants_after: max={};             max_semantic={max_sem} max_output_semantic={max_out} limit={}; pairs_with_inputs_the_vertex_stage_lacks(DEFAULT_VAL by the presence word, not refused)={absent} pairs_semantic_over_locations={over} pairs_without_semantic_arrays={no_arrays}",
+        println!("A7 WHOLE_AXIS semantic_interface: pairs={} pixel_stages_variants_before: stages_with_more_than_one={} max={}; after: stages_with_more_than_one={} max={}; vertex_stages_variants_after: max={};             max_semantic={max_sem} max_output_semantic={max_out} limit={}; pairs_with_inputs_the_vertex_stage_lacks(DEFAULT_VAL by the presence word)={absent} pairs_ps_input_semantic_absent={unpadded} pairs_semantic_over_locations={over} pairs_without_semantic_arrays={no_arrays}",
             set.all_pairs().len(), more(&before), worst(&before), more(&after), worst(&after), vs_after.values().map(|s| s.len()).max().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
     }
     let by_cap: Vec<String> = [1u64, 2, 4, 16, 64, 256, 1024, 4096].iter().map(|&cap| {

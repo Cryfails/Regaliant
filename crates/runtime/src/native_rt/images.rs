@@ -103,6 +103,9 @@ pub struct IStats {
     /// Views made dummies for a volume's or an array's T# whose first layer lies past its last
     /// (`make_view`).
     pub malformed: u64,
+    /// Views made dummies for a volume's or an array's T# whose memory runs past the end of the
+    /// title's allocation that holds its base (`make_view`).
+    pub past_alloc: u64,
     /// Views left null for memory not readable then, made again at their next use (`ensure_view`).
     pub null_retries: u64,
     /// Heap indices the title's registry gave back and gave another view (`register`).
@@ -129,6 +132,11 @@ pub struct IStats {
     /// Images over main's memory given up (`retire_one`).
     pub share_retired: u64,
     pub evicted_bytes: u64,
+    /// Textures made again after `evict_unused` or a slab's draining gave them back: by how soon
+    /// (within 60, 300 and 1,800 flips, later), and their bytes by their whole sizes (`tex_new`;
+    /// a sparse image's whole extent, not what was bound when it was given back).
+    pub remade_after: [u64; 4],
+    pub remade_bytes: u64,
     /// Images given back by `evict_slabs`, the slabs it began to drain and those it gave up.
     pub slab_drained: u64,
     pub slabs_draining: u64,
@@ -362,6 +370,8 @@ pub struct Reg {
     /// for the report when one is made again zeroed (`tex_new`), and the count of those.
     lost_gpu: HashSet<(u64, u32, u32)>,
     lost_gpu_remade: u64,
+    /// Textures given back by `evict_unused` or a slab's draining, with the flip (`remade_after`).
+    evicted_at: HashMap<ImageKey, u64>,
     /// Diagnosis: the GPU's images made again zeroed, until the GPU writes them (the flip made
     /// again), and the count of those a sampled view read first (directly, named in a table of
     /// views): content lost on screen (`zeroed_check`).
@@ -1612,6 +1622,11 @@ impl Reg {
     /// one whose memory the executor wrote before, or one a registered storage T# writes.
     fn tex_new(&mut self, ex: &mut Exec, key: &ImageKey) {
         let gpu = self.for_gpu(key);
+        if let Some(at) = self.evicted_at.remove(key) {
+            let age = self.now.saturating_sub(at);
+            self.stats.remade_after[if age < 60 { 0 } else if age < 300 { 1 } else if age < 1_800 { 2 } else { 3 }] += 1;
+            self.stats.remade_bytes += self.images.get(key).map_or(0, |i| i.n.bytes);
+        }
         if gpu && watch_init(key.base) {
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&gpu_mem(key)), self.storage_writes(key));
         }
@@ -2029,6 +2044,24 @@ impl Reg {
             }
             return Ok(());
         }
+        // (Nor a volume's or an array's whose memory runs well past the end of the title's
+        // allocation that holds its base, by the engine's own records (more than twice what is
+        // left of it from its base, and a MiB or more: a layout counted a little larger than the
+        // title's never trips it): words 4-7 other data whose first layer happens to lie before
+        // its last. A 256x256x4768 R32_SFLOAT volume of a known 256x256x4 one, floats in words
+        // 5-6, was made in 1,362 MiB of video memory of its own, NATIVE-FINDINGS.md 2026-12-07.
+        // `DS_NATIVE_PAST_ALLOC=0` makes them.)
+        if matches!(t.ty, 10 | 12 | 13 | 15) && past_alloc_check() {
+            let past = |&(size, end): &(u64, u64)| end > t.base && size > 2 * (end - t.base) && t.base + size >= end + (1 << 20);
+            if let Some((size, end)) = crate::gpu::images::guest_size(&t).zip(crate::engine::record_extent(t.base)).filter(past) {
+                self.dummy_view(ex, i, storage, view)?;
+                self.stats.past_alloc += 1;
+                if self.stats.past_alloc <= 16 {
+                    crate::info!("native exec: view {i} of program {:016x} a dummy at flip {}: its T# runs {:#x} past the end of its allocation at {end:#x} ({:#x} {}x{}x{} {:?}, type {}, {} MiB; words {:08x?})", self.cur_writer, self.title_flip, t.base + size - end, t.base, t.width, t.height, t.depth, tformat, t.ty, size >> 20, raw);
+                }
+                return Ok(());
+            }
+        }
         // (A stencil plane the draws bind, sampled as R8_UINT: the depth image's stencil aspect.)
         if !storage && tformat == vk::Format::R8_UINT {
             if let Some(dk) = self.stencil_of.get(&t.base).copied().filter(|k| self.images.contains_key(k)) {
@@ -2431,9 +2464,16 @@ impl Reg {
                 if gw && !kept {
                     self.lost_gpu.insert((k.base, k.width, k.height));
                 }
+                if !gw {
+                    self.evicted_at.insert(k, now);
+                }
                 n += 1;
                 bytes += b;
             }
+        }
+        if self.evicted_at.len() > 65_536 {
+            let cut = now.saturating_sub(3_600);
+            self.evicted_at.retain(|_, f| *f >= cut);
         }
         self.stats.evicted += n;
         self.stats.evicted_bytes += bytes;
@@ -2664,9 +2704,16 @@ impl Reg {
                 if gw && !kept {
                     self.lost_gpu.insert((k.base, k.width, k.height));
                 }
+                if !gw {
+                    self.evicted_at.insert(k, now);
+                }
                 n += 1;
                 bytes += b;
             }
+        }
+        if self.evicted_at.len() > 65_536 {
+            let cut = now.saturating_sub(3_600);
+            self.evicted_at.retain(|_, f| *f >= cut);
         }
         self.stats.evicted += n;
         self.stats.evicted_bytes += bytes;
@@ -4226,4 +4273,11 @@ fn cube_guess() -> bool {
 fn refill_flip_bytes() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| if std::env::var("DS_NATIVE_REFILL_PIECES").ok().as_deref() == Some("1") { 64 << 20 } else { u64::MAX })
+}
+
+/// `DS_NATIVE_PAST_ALLOC=0`: a volume's or an array's T# whose memory runs past its allocation's
+/// end gets its image made as named (`make_view`).
+fn past_alloc_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_PAST_ALLOC").ok().as_deref() != Some("0"))
 }

@@ -27,10 +27,12 @@
 //! end made runnable, or a burst, are taken by more hands at once, each taking
 //! one waking the next), and so does the GPU's label landing in guest memory
 //! (`cp::native_guest_write`, the jobs waiting on it). The watcher kept one
-//! worker looking without sleeps at all times: ~0.7 of a logical CPU, 105 and
-//! 103 of the workers' 85-91 ms of CPU a flip without it, on a 6-core PC's 12
-//! logical CPUs; without it and without wakes, the arrivals' window ran 4-6%
-//! slower in both pairs.
+//! worker looking without sleeps at all times: with the wakes instead the
+//! workers use 82 ms of CPU a flip against 100 (six pairs of walks on a 6-core
+//! PC's 12 logical CPUs), the rates the same (40.2 flips a second either way);
+//! without the watcher and without wakes, the arrivals' window ran 4-6% slower.
+//! Wakes at the title's job pushes and a short watch after a job were tried
+//! and not kept (NATIVE-TRIED.md 2026-12-07).
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

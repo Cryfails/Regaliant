@@ -4850,7 +4850,7 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The executor's image slabs (`ImageArena`): bytes given out, slabs taken from the helper, made
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
-static EXEC_SLABS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static EXEC_SLABS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// The pages' arena (`exec::images::PageArena`): its blocks' bytes, the bytes given out, the
 /// page-outs that waited for a block and those made in a buffer of their own.
 static EXEC_PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -5407,7 +5407,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5420,6 +5420,10 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         EXEC_SLABS[7].load(Ordering::Relaxed),
         EXEC_SLABS[2].load(Ordering::Relaxed),
         EXEC_SLABS[3].load(Ordering::Relaxed),
+        EXEC_SLABS[8].load(Ordering::Relaxed),
+        EXEC_SLABS[9].load(Ordering::Relaxed),
+        EXEC_SLABS[10].load(Ordering::Relaxed),
+        EXEC_SLABS[11].load(Ordering::Relaxed),
         ic(3),
         EXEC_SLABS[4].load(Ordering::Relaxed),
         EXEC_SLABS[5].load(Ordering::Relaxed),
@@ -11926,8 +11930,8 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", self.ex.stats.images_zeroed, self.ex.stats.levels_clamped, self.ex.stats.past_chain);
-            if self.img.stats.past_limits > 0 || self.img.stats.malformed > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
-                crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}; images the records left out, their programs' flags off, {}", self.img.stats.past_limits, self.img.stats.malformed, super::shadow::GUARDED.load(Ordering::Relaxed));
+            if self.img.stats.past_limits > 0 || self.img.stats.malformed > 0 || self.img.stats.past_alloc > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
+                crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}, for T#s past their allocation's end {}; images the records left out, their programs' flags off, {}", self.img.stats.past_limits, self.img.stats.malformed, self.img.stats.past_alloc, super::shadow::GUARDED.load(Ordering::Relaxed));
             }
             if shares_textures() {
                 let st = &self.img.stats;
@@ -14903,7 +14907,8 @@ impl Run {
                         tp[1] += te.elapsed();
                         self.stats.evict_rounds += 1;
                         if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
-                            crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB)", self.flips, b >> 20, self.img.stats.evicted, self.img.stats.evicted_bytes >> 20);
+                            let st = &self.img.stats;
+                            crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB; made again after a give-back {} within 60 flips, {} within 300, {} within 1,800, {} later, {} MiB)", self.flips, b >> 20, st.evicted, st.evicted_bytes >> 20, st.remade_after[0], st.remade_after[1], st.remade_after[2], st.remade_after[3], st.remade_bytes >> 20);
                         }
                         // (Under video memory's pressure one slab drained at a time while the slabs'
                         // holes are large, at most 64 MiB and 64 images a round: `Reg::evict_slabs`.)
@@ -14999,6 +15004,12 @@ impl Run {
                     EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
                     for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain, self.ex.images.ahead_now(), self.ex.images.ahead_freed].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
+                    }
+                    for (i, v) in self.ex.images.slab_why.into_iter().enumerate() {
+                        EXEC_SLABS[8 + i].store(v, Ordering::Relaxed);
+                    }
+                    for n in std::mem::take(&mut self.ex.images.slab_notes) {
+                        crate::info!("native exec: {n} (flip {})", self.flips);
                     }
                     let pa = &self.ex.images.pages;
                     for (i, v) in [pa.bytes, pa.used, pa.waited, pa.own].into_iter().enumerate() {

@@ -597,6 +597,12 @@ pub struct ImageArena {
     pub ahead_freed: u64,
     pub slab_bytes: u64,
     pub slab_counts: [u64; 3],
+    /// New slabs by why none of the slabs held took the image (`place`): none of its memory type
+    /// yet, the drained one had a range it fitted, the others' free bytes enough but no range of
+    /// them, the others full; and the first of them described for the log (taken by the runtime).
+    pub slab_why: [u64; 4],
+    pub slab_notes: Vec<String>,
+    slab_noted: u32,
     /// Images whose memory of their own was freed.
     pub own_freed: u64,
     /// Memory another device on this GPU exported, imported once each (by the exporter's id: its
@@ -717,6 +723,7 @@ impl ImageArena {
         let (i, range) = match best.map(|b| (b.0, b.1)) {
             Some(b) => b,
             None => {
+                self.note_new_slab(mt, need, align);
                 let helper = self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
                 let ahead = helper.ready.lock().unwrap_or_else(|e| e.into_inner()).remove(&mt);
                 let mem = match ahead {
@@ -753,6 +760,36 @@ impl ImageArena {
         take_range(&mut s.free, range, need);
         s.used += need;
         Ok((i as u32, range.2, s.mem))
+    }
+
+    /// Why a new slab of memory type `mt` is made for `need` bytes at `align` (`slab_why`), the
+    /// first 24 described: the slabs held then (used, free and largest free range, MiB).
+    fn note_new_slab(&mut self, mt: u32, need: u64, align: u64) {
+        let same = || self.slabs.iter().enumerate().filter_map(|(i, s)| s.as_ref().filter(|s| s.mt == mt).map(|s| (i as u32, s)));
+        let drained_fits = same().any(|(i, s)| self.draining == Some(i) && fit(&s.free, need, align).is_some());
+        let free: u64 = same().filter(|(i, _)| self.draining != Some(*i)).map(|(_, s)| SLAB - s.used).sum();
+        let why = if same().next().is_none() {
+            0
+        } else if drained_fits {
+            1
+        } else if free >= need {
+            2
+        } else {
+            3
+        };
+        self.slab_why[why] += 1;
+        if why > 0 && self.slab_noted < 24 {
+            self.slab_noted += 1;
+            let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+            let held: Vec<String> = same()
+                .map(|(i, s)| {
+                    let big = s.free.values().copied().max().unwrap_or(0);
+                    format!("{i}: {:.1}/{:.1}/{:.1}{}", mib(s.used), mib(SLAB - s.used), mib(big), if self.draining == Some(i) { " drained" } else { "" })
+                })
+                .collect();
+            let others: u64 = self.slabs.iter().flatten().filter(|s| s.mt != mt).map(|s| SLAB - s.used).sum();
+            self.slab_notes.push(format!("a new slab of memory type {mt} for {:.2} MiB at {align:#x} ({}): its type's slabs (used/free/largest free range, MiB) {}; other types' free {:.1} MiB", mib(need), ["none of its type", "the drained slab had a range", "the free bytes enough, no range", "the slabs full"][why], held.join(", "), mib(others)));
+        }
     }
 
     /// A range a destroyed image held, back to its slab (the GPU done with it): a slab left empty

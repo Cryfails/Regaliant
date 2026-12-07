@@ -2012,11 +2012,18 @@ impl SeamCompute {
                     }
                     // A formatted buffer is a texel buffer view (`fmtplan::Form::Texel`; a dispatch has no vertex input): the V#'s range in
                     // the V#'s format, checked by name before any view is made.
+                    // (An MTBUF load with a standard unpack reads the range by address: the V#'s layout and swizzle are checked.)
+                    if let (Ok(f), Some(v), true) = (&analysed.fmt, vsharp.as_ref(), res.formatted) {
+                        if f.has_form(i, rdna::translate::fmtplan::Form::Unpacked) {
+                            let mine: Vec<_> = f.unpacked.iter().filter(|u| u.res == i).collect();
+                            super::fmtbuf::unpacked_ok(v, &mine).map_err(|n| Why::at(n, base))?;
+                        }
+                    }
                     let mut texel_binding = None;
                     let texel = match (&analysed.fmt, vsharp, res.formatted) {
                         (_, _, false) => None,
                         (Err(n), _, true) => return Err(Why::at(n, base)),
-                        (Ok(f), Some(v), true) if f.form_of(i) == Some(rdna::translate::fmtplan::Form::Texel) => {
+                        (Ok(f), Some(v), true) if f.has_form(i, rdna::translate::fmtplan::Form::Texel) => {
                             let (class, _) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
                             let storage = super::bindless::array_kind(slot.binding) == Some(super::bindless::ArrayKind::Storage);
                             let buf = placed.buf.ok_or(Why::at(super::fmtbuf::refusal::TEXEL_RANGE_EMPTY, base))?;

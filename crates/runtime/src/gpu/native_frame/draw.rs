@@ -1361,7 +1361,7 @@ impl StageIo {
         }
         // The vertex attributes have no binding: the vertex input unit reads them.
         for &(res, form) in &self.fmt.forms {
-            if form == Form::Attribute {
+            if form == Form::Attribute && !self.fmt.has_form(res, Form::Texel) {
                 out.push(Item::Formatted { res });
             }
         }
@@ -3003,6 +3003,12 @@ impl DrawLane {
                     Item::Address { res } => {
                         // The range starts at the address itself (no bias): `{bias 0, stride, bytes, limit}` and `{address, bytes, marks}`.
                         let (r, stride, limit) = io.buffer(res)?;
+                        // (An MTBUF load with a standard unpack reads the range by address: the V#'s layout and swizzle are checked.)
+                        if io.fmt.has_form(res, Form::Unpacked) {
+                            let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                            let mine: Vec<_> = io.fmt.unpacked.iter().filter(|u| u.res == res).collect();
+                            super::fmtbuf::unpacked_ok(v, &mine)?;
+                        }
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                         let va = self.dev.address_of(placed.buffer)? + placed.offset;
                         let len = r.len.min(u64::from(u32::MAX)) as u32;
@@ -3014,7 +3020,7 @@ impl DrawLane {
                     Item::Formatted { res } => {
                         // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`); a texel buffer is a view
                         // in the bindless table whose index the bind block holds.
-                        if io.fmt.form_of(res) == Some(Form::Texel) {
+                        if io.fmt.has_form(res, Form::Texel) {
                             let (r, stride, limit) = io.buffer(res)?;
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                             let limits = self.dev.fmt_limits();

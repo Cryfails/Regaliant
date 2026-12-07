@@ -66,6 +66,8 @@ struct St {
     fx: [u64; 256],
     /// What each VGPR holds when it is a hardware id the vertex stage starts with (`IX_*`).
     ix: [u8; 256],
+    /// The value of each SGPR where the program's own scalar code makes it a constant of the stage's start state (`sk_step`).
+    sk: [Option<u32>; 128],
 }
 
 impl St {
@@ -96,6 +98,12 @@ impl St {
         for (a, b) in self.ix.iter_mut().zip(&o.ix) {
             if *a != *b && *a != IX_OTHER {
                 *a = IX_OTHER;
+                changed = true;
+            }
+        }
+        for (a, b) in self.sk.iter_mut().zip(&o.sk) {
+            if *a != *b && a.is_some() {
+                *a = None;
                 changed = true;
             }
         }
@@ -218,8 +226,93 @@ fn exec_after(st: &mut St, name: &str, a: u16, b: u16, d: u16) {
     st.full = full;
 }
 
+/// The hardware id a `v_add_u32` (VOP2, no extension) of an id register and a scalar that is the constant 0 leaves in its destination.
+fn zero_add_of_id(st: &St, ins: &Inst, name: &str) -> Option<u8> {
+    if ins.enc != Enc::Vop2 || !matches!(name, "v_add_u32" | "v_add_nc_u32") || !matches!(ins.ext, Ext::None) {
+        return None;
+    }
+    let (a, b) = (ins.src(0), ins.src(1));
+    if !(256..512).contains(&b) || a >= 256 || a == OP_LITERAL && ins.lit != Some(0) {
+        return None;
+    }
+    let ix = st.ix[(b - 256) as usize & 255];
+    (ix != IX_OTHER && sk_value(&st.sk, ins, a) == Some(0)).then_some(ix)
+}
+
+/// The value of a scalar source operand where it is a constant: an SGPR the stage's own start state and scalar code made one, an inline
+/// integer (RDNA 2 ISA, scalar operand table: 128 is 0, 129 to 192 are 1 to 64, 193 to 208 are -1 to -16) or the literal.
+fn sk_value(sk: &[Option<u32>; 128], ins: &Inst, op: u16) -> Option<u32> {
+    match op {
+        0..=127 => sk[op as usize],
+        128 => Some(0),
+        129..=192 => Some(u32::from(op - 128)),
+        193..=208 => Some((192 - i32::from(op)) as u32),
+        OP_LITERAL => ins.lit,
+        _ => None,
+    }
+}
+
+/// The scalar constants after an instruction: every SGPR it may write is unknown, then the ones its modelled scalar ALU form
+/// computes from constants are known (RDNA 2 ISA, SOP1, SOP2 and SOPK: `s_mov_b32`, `s_movk_i32`, add, subtract, multiply, shifts,
+/// the bit operations and `s_bfe_u32`, whose second operand has the offset in bits 4:0 and the width in bits 22:16).
+fn sk_step(sk: &mut [Option<u32>; 128], ins: &Inst) {
+    if sk.iter().all(Option::is_none) {
+        return;
+    }
+    let name = ins.base_name().unwrap_or("");
+    let made: Option<(u16, u32)> = match ins.enc {
+        Enc::Sop1 if name == "s_mov_b32" => sk_value(sk, ins, ins.ssrc0()).map(|v| (ins.sdst(), v)),
+        Enc::Sopk if name == "s_movk_i32" => Some((ins.sdst(), i32::from(ins.simm16() as i16) as u32)),
+        Enc::Sop2 => {
+            let (a, b) = (sk_value(sk, ins, ins.ssrc0()), sk_value(sk, ins, ins.ssrc1()));
+            // A product or an AND with a constant 0 is 0 whatever the other operand is.
+            let zero = matches!(name, "s_mul_i32" | "s_and_b32") && (a == Some(0) || b == Some(0));
+            // (0 and 0 give 0 under either operation.)
+            if zero { Some((0, 0)) } else { a.zip(b) }.and_then(|(a, b)| {
+                Some(match name {
+                    "s_add_u32" | "s_add_i32" => a.wrapping_add(b),
+                    "s_sub_u32" | "s_sub_i32" => a.wrapping_sub(b),
+                    "s_mul_i32" => a.wrapping_mul(b),
+                    "s_and_b32" => a & b,
+                    "s_or_b32" => a | b,
+                    "s_xor_b32" => a ^ b,
+                    "s_lshl_b32" => a << (b & 31),
+                    "s_lshr_b32" => a >> (b & 31),
+                    "s_ashr_i32" => ((a as i32) >> (b & 31)) as u32,
+                    "s_bfe_u32" => {
+                        let (off, width) = (b & 31, (b >> 16) & 0x7f);
+                        let shifted = a >> off;
+                        if width >= 32 { shifted } else { shifted & ((1u32 << width) - 1) }
+                    }
+                    _ => return None,
+                })
+            }).map(|v| (ins.sdst(), v))
+        }
+        _ => None,
+    };
+    // (A scalar load writes as many registers as it loads, not `writes_sgpr`'s sixteen.)
+    let loaded = (ins.enc == Enc::Smem && (name.starts_with("s_load") || name.starts_with("s_buffer_load"))).then(|| (ins.sdst(), ins.sdst() + load_width(name)));
+    for s in 0..128u16 {
+        let hit = match loaded {
+            Some((lo, hi)) => (lo..hi).contains(&s),
+            None => super::writes_sgpr(ins, s),
+        };
+        if hit {
+            sk[s as usize] = None;
+        }
+    }
+    if let Some((d, v)) = made {
+        if d < 128 && !is_exec(d) {
+            sk[d as usize] = Some(v);
+        }
+    }
+}
+
 fn step(st: &mut St, ins: &Inst, ids: &[u32]) {
     let name = ins.base_name().unwrap_or("");
+    // (The scalar constants before the instruction decide the vector add of a hardware id below.)
+    let zero_add = zero_add_of_id(st, ins, name);
+    sk_step(&mut st.sk, ins);
     match ins.enc {
         Enc::Sop2 => {
             let (d, a, b) = (ins.sdst(), ins.ssrc0(), ins.ssrc1());
@@ -293,7 +386,16 @@ fn step(st: &mut St, ins: &Inst, ids: &[u32]) {
                 st.full = false;
             }
         }
-        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => valu(st, ins, name),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
+            let was_full = st.full;
+            let d = ins.vdst() as usize & 255;
+            let old_ix = st.ix[d];
+            valu(st, ins, name);
+            // `v_add_u32 vD, 0, vS` (the zero a constant scalar): vD is what vS was, an id still.
+            if let Some(i) = zero_add {
+                st.ix[d] = if was_full || old_ix == i { i } else { IX_OTHER };
+            }
+        }
         Enc::Ds => {
             let reads = name.contains("read") || name.contains("rtn") || name.contains("swizzle") || name.contains("permute") || name.contains("append") || name.contains("consume");
             if reads {
@@ -451,7 +553,7 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
     }
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
-    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, fx: [0; 256], ix: [IX_OTHER; 256] };
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, fx: [0; 256], ix: [IX_OTHER; 256], sk: [None; 128] };
     let mut entry: Vec<Option<St>> = vec![None; nb];
     entry[0] = Some(start);
     let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
@@ -654,7 +756,12 @@ pub fn fetch_accesses(code: &[Inst], vertex: bool) -> Vec<Access> {
         ix[5] = IX_VERTEX;
         ix[8] = IX_INSTANCE;
     }
-    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, fx: [0; 256], ix };
+    let mut sk = [None; 128];
+    if vertex {
+        // The merged wave info of the stage's one wave (`mem::stage_inputs`).
+        sk[3] = Some(super::mem::NGG_WAVE_INFO);
+    }
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, fx: [0; 256], ix, sk };
     let mut entry: Vec<Option<St>> = vec![None; nb];
     entry[0] = Some(start);
     let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
@@ -887,6 +994,48 @@ mod tests {
         let acc = fetch_accesses(&code, true);
         assert_eq!(acc.iter().map(|x| x.index).collect::<Vec<_>>(), vec![IX_VERTEX, IX_INSTANCE, IX_OTHER]);
         assert!(acc.iter().all(|x| x.comps == 3));
+    }
+
+    fn sop2(op: u16, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | (op as u32) << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+
+    /// The vertex stage's own scalar code that makes a wave id of the merged wave info (0: a stage is one wave) a constant zero adds
+    /// zero to the vertex id: the index is still the vertex id. A scalar that is not a proven constant, or not zero, does not.
+    #[test]
+    fn a_vertex_id_plus_a_scalar_the_stage_proves_zero_is_the_vertex_id() {
+        let load = name_of("buffer_load_format_x", Enc::Mubuf) as u32;
+        let add = name_of("v_add_u32", Enc::Vop2);
+        let bfe = name_of("s_bfe_u32", Enc::Sop2);
+        let shl = name_of("s_lshl_b32", Enc::Sop2);
+        let mul = name_of("s_mul_i32", Enc::Sop2);
+        let or = name_of("s_or_b32", Enc::Sop2);
+        // s107 = bfe(s3, offset 24 width 4) (the wave id in the group), s106 = s107 << 12, s106 = s106 * s107.
+        let wave = [sop2(bfe, 107, 3, 255), 24 | 4 << 16];
+        let shifted = sop2(shl, 106, 107, 140);
+        let scaled = sop2(mul, 106, 106, 107);
+        let sum = vop2(add, 0, 106, 5);
+        let ld = mubuf(load, false, true, 0, 0, 4, 0, 128);
+        let zero = program(&[&wave, &[shifted], &[scaled], &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&zero, true)[0].index, IX_VERTEX);
+        // Not the vertex stage: s3 says nothing.
+        assert_eq!(fetch_accesses(&zero, false)[0].index, IX_OTHER);
+        // A scalar load into s106 leaves it unknown.
+        let sload = name_of("s_load_dword", Enc::Smem);
+        let load_s106 = [0xF400_0000 | (sload as u32) << 18 | 106 << 6 | 4, 0];
+        let unknown = program(&[&wave, &[shifted], &load_s106, &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&unknown, true)[0].index, IX_OTHER);
+        // The product of a loaded (unknown) s106 and the proven zero s107 is zero.
+        let loaded_times_zero = program(&[&wave, &load_s106, &[scaled], &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&loaded_times_zero, true)[0].index, IX_VERTEX);
+        // A constant that is not zero: wave id bits of another field (offset 0, width 4 of 0x4040 is 0; offset 6 width 4 is 1).
+        let one = [sop2(bfe, 106, 3, 255), 6 | 1 << 16];
+        let nonzero = program(&[&one, &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&nonzero, true)[0].index, IX_OTHER);
+        // Zero from the OR of two zero constants, through a join of two paths that agree.
+        let or0 = sop2(or, 106, 107, 107);
+        let ored = program(&[&wave, &[or0], &[sum], &ld, &[END]]);
+        assert_eq!(fetch_accesses(&ored, true)[0].index, IX_VERTEX);
     }
 
     /// A branch that rewrites the id on one path leaves the index unknown after the join.

@@ -76,13 +76,7 @@ pub fn of_stage(io: &StageIo, limits: &Limits, first_instance: u32, placed: &dyn
             if a.instance && first_instance != 0 {
                 return Err(fmtbuf::refusal::VERTEX_FIRST_INSTANCE);
             }
-            let mut m = fmtbuf::map_used(a.own_format.unwrap_or(u16::from(v.format)), v.dst_sel, a.comps)?;
-            // A value the code types as no one class is raw bits: a float input, and an integer format with 32-bit components is read
-            // as the float format of the same bits (the unit moves them unchanged); a narrower integer format has no such twin.
-            if a.raw && m.class != rdna::translate::NumClass::Float {
-                m.format = fmtbuf::float_twin(m.format).ok_or(fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH)?;
-                m.class = rdna::translate::NumClass::Float;
-            }
+            let m = fmtbuf::map_used(a.own_format.unwrap_or(u16::from(v.format)), v.dst_sel, a.comps)?;
             if !supports(m.format) {
                 return Err(fmtbuf::refusal::FORMAT_UNSUPPORTED);
             }

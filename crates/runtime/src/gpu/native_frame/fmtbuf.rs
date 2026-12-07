@@ -213,19 +213,6 @@ pub fn swizzled(v: &crate::gpu::desc::Vsharp) -> bool {
     v.add_tid || v.swizzle_en()
 }
 
-/// The float format with the same bits as an integer format whose components are all 32 bits (`R32G32_UINT` and `R32G32_SINT` are
-/// both `R32G32_SFLOAT`): the vertex unit moves 32-bit components unchanged either way.
-pub fn float_twin(f: vk::Format) -> Option<vk::Format> {
-    use vk::Format as V;
-    Some(match f {
-        V::R32_UINT | V::R32_SINT => V::R32_SFLOAT,
-        V::R32G32_UINT | V::R32G32_SINT => V::R32G32_SFLOAT,
-        V::R32G32B32_UINT | V::R32G32B32_SINT => V::R32G32B32_SFLOAT,
-        V::R32G32B32A32_UINT | V::R32G32B32A32_SINT => V::R32G32B32A32_SFLOAT,
-        _ => return None,
-    })
-}
-
 /// The device limits the vertex and texel unit checks read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -302,6 +289,22 @@ pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset:
     // The ISA gives a store with fewer data components than the format has no meaning for the rest: not guessed.
     if stored_comps.is_some_and(|c| c < m.comps) {
         return Err(refusal::TEXEL_STORE_PARTIAL);
+    }
+    Ok(())
+}
+
+/// The checks of a V# whose MTBUF loads take raw dwords and a standard unpack (`fmtplan::Form::Unpacked`): its layout is the linear one,
+/// and its DST_SEL swizzle is the identity for the components each load takes (the shader applies none; a buffer format load's
+/// components the format lacks keep their defaults). Cost: a few comparisons per draw and resource.
+pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
+    if swizzled(v) {
+        return Err(refusal::SWIZZLED_ADDRESSING);
+    }
+    for u in mine {
+        let comps = u.unpack.comps().min(4) as u8;
+        if (0..4u32).any(|i| matches!((v.dst_sel >> (3 * i)) & 7, 2 | 3)) || !identity_like(v.dst_sel, comps, u.comps) {
+            return Err(refusal::SWIZZLE_UNSUPPORTED);
+        }
     }
     Ok(())
 }
@@ -519,6 +522,31 @@ mod tests {
         assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(2)), Err(refusal::TEXEL_STORE_PARTIAL));
         assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(4)), Ok(()));
         assert_eq!(texel_binding(&l, true, &m, 8, 0, 160, &[0], Some(4)), Ok(()));
+    }
+
+    #[test]
+    fn an_unpacked_load_needs_the_identity_swizzle_for_the_components_it_takes() {
+        use rdna::translate::fmtplan::{Unpack, UnpackFetch};
+        let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
+        let rgba = UnpackFetch { pc: 0, res: 0, unpack: Unpack::Unorm8x4, comps: 4 };
+        let rg = UnpackFetch { pc: 4, res: 0, unpack: Unpack::Unorm16 { dwords: 1 }, comps: 2 };
+        v.dst_sel = IDENTITY;
+        assert_eq!(unpacked_ok(&v, &[&rgba, &rg]), Ok(()));
+        // B, G, R, A: not expressible without a swizzle in the shader.
+        v.dst_sel = BGRA;
+        assert_eq!(unpacked_ok(&v, &[&rgba]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // A swap of the components the two-component load does not take does not matter; of ones it takes, it does.
+        v.dst_sel = sel(0) | sel(1) << 3 | sel(3) << 6 | sel(2) << 9;
+        assert_eq!(unpacked_ok(&v, &[&rg]), Ok(()));
+        v.dst_sel = sel(1) | sel(0) << 3 | sel(2) << 6 | sel(3) << 9;
+        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // The values 2 and 3 name nothing.
+        v.dst_sel = 2 | sel(1) << 3 | sel(2) << 6 | sel(3) << 9;
+        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // AMD's swizzled layout.
+        v.dst_sel = IDENTITY;
+        v.add_tid = true;
+        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLED_ADDRESSING));
     }
 
     #[test]

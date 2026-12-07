@@ -12,13 +12,17 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp,
 /// PS input VGPR counts per SPI_PS_INPUT_ADDR bit.
 const PS_INPUT_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
 
+/// The merged wave info (s3) the vertex stage starts with: ES threads in [7:0], GS threads in [15:8], wave id in the group 0 (a
+/// stage is one wave). `export_class` proves scalar constants from it.
+pub const NGG_WAVE_INFO: u32 = 0x4040;
+
 pub fn stage_inputs(tr: &mut T) -> R<()> {
     match tr.spec.stage {
         Stage::Vertex => {
             // NGG (merged ES/GS) wave: s3 = merged wave info (ES threads in
             // [7:0], GS threads in [15:8]); v0 = primitive export data,
             // v5 = vertex id, v8 = instance id.
-            let k = tr.u(0x4040);
+            let k = tr.u(NGG_WAVE_INFO);
             tr.set_sreg(3, k)?;
             let vid = tr.input(tr.t.i32, Some(BuiltIn::VertexIndex), None);
             let iid = tr.input(tr.t.i32, Some(BuiltIn::InstanceIndex), None);
@@ -1650,6 +1654,10 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     }
     let var = tr.buffers[&r];
     if matches!(tr.spec.resources.get(r), Some(ResSpec::Buffer { format: super::FORMAT_NATIVE, .. })) && name.contains("_format_") {
+        let unpacked = tr.fmt_plan.as_ref().and_then(|p| p.unpacked.iter().find(|u| u.pc == ins.pc)).copied();
+        if let Some(u) = unpacked {
+            return native_unpacked(tr, ins, r, var, u);
+        }
         return native_formatted(tr, ins, r);
     }
     if gpu_resolved(tr, r) {
@@ -1673,6 +1681,57 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     res
 }
 
+/// An MTBUF load whose own format has a standard unpack (`fmtplan::unpack_of`): the element's dwords are loaded by device address with
+/// the translator's own bounds rule (`buffer_addr`, `load_dwords`), then the one SPIR-V unpack instruction of that format makes the
+/// components (GLSL.std.450 `UnpackUnorm4x8`, `UnpackSnorm4x8`, `UnpackUnorm2x16`, `UnpackSnorm2x16`, `UnpackHalf2x16`; 32-bit
+/// components are the dwords). A component the format lacks is 0, 0, 0 and 1 (1.0 for a float-valued format), as a buffer format load
+/// gives. The V#'s DST_SEL is not applied (the draw refuses a swizzle that is not the identity for the components taken).
+fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtplan::UnpackFetch) -> R<()> {
+    use super::fmtplan::Unpack;
+    let addr = buffer_addr(tr, ins, r)?;
+    let dws = load_dwords(tr, var, addr, u.unpack.dwords(), true)?;
+    let (f, v2f, v4f) = (tr.t.f32, tr.t.v2f, tr.t.v4f);
+    let mut comps: Vec<Word> = Vec::with_capacity(4);
+    let mut push_vec = |tr: &mut T, v: Word, ty: Word, n: u32| -> R<()> {
+        let _ = ty;
+        for k in 0..n {
+            let c = e(tr.b.composite_extract(f, None, v, [k]))?;
+            comps.push(tr.to_u(c)?);
+        }
+        Ok(())
+    };
+    match u.unpack {
+        Unpack::Unorm8x4 => {
+            let v = tr.glsl1(v4f, GLOp::UnpackUnorm4x8, dws[0])?;
+            push_vec(tr, v, v4f, 4)?;
+        }
+        Unpack::Snorm8x4 => {
+            let v = tr.glsl1(v4f, GLOp::UnpackSnorm4x8, dws[0])?;
+            push_vec(tr, v, v4f, 4)?;
+        }
+        Unpack::Unorm16 { .. } | Unpack::Snorm16 { .. } | Unpack::Half16 { .. } => {
+            let op = match u.unpack {
+                Unpack::Unorm16 { .. } => GLOp::UnpackUnorm2x16,
+                Unpack::Snorm16 { .. } => GLOp::UnpackSnorm2x16,
+                _ => GLOp::UnpackHalf2x16,
+            };
+            for &dw in &dws {
+                let v = tr.glsl1(v2f, op, dw)?;
+                push_vec(tr, v, v2f, 2)?;
+            }
+        }
+        Unpack::Raw32 { .. } => comps.extend(dws.iter().copied()),
+    }
+    let one = if u.unpack.float() { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
+    let zero = tr.u(0);
+    let vd = ins.vdst() as u32;
+    for k in 0..u.comps as usize {
+        let x = comps.get(k).copied().unwrap_or(if k == 3 { one } else { zero });
+        tr.set_vreg(vd + k as u32, x)?;
+    }
+    Ok(())
+}
+
 /// A formatted access of a `FORMAT_NATIVE` resource (`fmtplan`): the card's own unit converts, the shader only moves the
 /// converted components between the unit and the registers.
 ///
@@ -1680,7 +1739,8 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
 ///   Input Attribute": a format with fewer components than the variable gives 0, 0, 0 and 1 for the missing ones, as a buffer
 ///   format load does for the components its format lacks).
 fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
-    if let Some(ir) = tr.texel.get(&r).copied() {
+    // (A V# can have vertex attribute loads and texel buffer accesses: each access is one or the other, by its own plan row.)
+    if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc)) {
         // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
         // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
         // translated for that class, as a resource of that class would have it.

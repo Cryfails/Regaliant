@@ -445,6 +445,14 @@ pub(super) struct Facts {
     /// The slots the code leaves unknown (class `MRT_SPLIT`) and the opcode that made each so (the dry run's count).
     pub causes: Vec<(usize, &'static str)>,
     pub plan_error: Option<String>,
+    /// Why the stage's formatted accesses have no form (`rdna::translate::fmtplan::format_plan`), by name: the stage is not built.
+    pub fmt_refusal: Option<&'static str>,
+    /// A vertex stage with a formatted access that is not a vertex attribute (`vertex_fetch_index_not_attribute`: its index is not
+    /// the vertex or instance id as it started, or it stores): a texel buffer element, which the draw takes only for a V# whose stride
+    /// is its element's.
+    pub fmt_index_other: bool,
+    /// For the dry run: what leaves each vertex attribute fetch of the stage without a class (`fmtplan::unknown_why`), one name per fetch.
+    pub fmt_unknown: Vec<&'static str>,
 }
 
 pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
@@ -457,6 +465,23 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
     }
     let mut f = Facts { kinds: plan.resources.iter().map(|r| r.kind).collect(), ..Facts::default() };
     let formats = crate::gpu::desc::format_resources(&insts, &plan);
+    if formats != 0 {
+        match rdna::translate::fmtplan::format_plan(&insts, &plan, user_base == 8) {
+            Err(why) => f.fmt_refusal = Some(why),
+            Ok(p) => f.fmt_index_other = user_base == 8 && !p.texels.is_empty(),
+        }
+        if user_base == 8 {
+            use rdna::translate::export_class as ec;
+            // (The same fetches `fmtplan` makes attributes of: a load by the unchanged vertex or instance id, no unpack of its own.)
+            f.fmt_unknown = ec::fetch_accesses(&insts, true)
+                .iter()
+                .filter(|a| !a.store && a.idxen && !a.offen && a.soffset == 128 && matches!(a.index, ec::IX_VERTEX | ec::IX_INSTANCE))
+                .filter(|a| a.own_format.is_none_or(|id| rdna::translate::fmtplan::unpack_of(id).is_none()))
+                .filter(|a| !matches!(a.class, ec::F | ec::S | ec::U) && a.own_format.is_none())
+                .map(rdna::translate::fmtplan::unknown_why)
+                .collect();
+        }
+    }
     for (i, r) in plan.resources.iter().enumerate() {
         if r.kind == rdna::analysis::ResKind::Buffer && (plan.resources.len() > 64 || formats & (1 << i) != 0) {
             f.formatted.insert(i);
@@ -670,6 +695,9 @@ impl Entry {
     pub(super) fn refusal(&self) -> Option<&'static str> {
         if self.facts.plan_error.is_some() {
             return Some("stage_plan_errors");
+        }
+        if let Some(why) = self.facts.fmt_refusal {
+            return Some(why);
         }
         if self.facts.images.values().any(|u| u.dims.is_empty()) {
             return Some("image_dim_not_named");

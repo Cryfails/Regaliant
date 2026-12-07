@@ -10,6 +10,12 @@
 //!   with no VGPR byte offset and a constant byte offset, is a vertex input attribute: the draw binds the V#'s range as a vertex
 //!   buffer (`vkCmdBindVertexBuffers2`) and gives the attribute its format (`vkCmdSetVertexInputEXT`), so one shader serves
 //!   every format.
+//! * `Form::Unpacked`: an MTBUF load whose instruction names its own format, when SPIR-V has a standard unpack for that format
+//!   (`unpack_of`: GLSL.std.450 `UnpackUnorm4x8`, `UnpackSnorm4x8`, `UnpackUnorm2x16`, `UnpackSnorm2x16`, `UnpackHalf2x16`, and the
+//!   32-bit components as they are). The format is known when the program is translated, so the shader loads the element's dwords
+//!   by device address (the translator's own bounds rule) and applies that one unpack; no format table is in the shader and the
+//!   V#'s format word is not read. The V#'s DST_SEL swizzle is not applied either: the draw refuses one that is not the identity
+//!   for the components the instruction takes (`buffer_swizzle_unsupported`), as for the other forms.
 //! * `Form::Texel`: every other formatted access is a texel buffer image element in the bindless table, a view of the V#'s range
 //!   with the V#'s format (`VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER`; `STORAGE_TEXEL_BUFFER` when the resource is stored through).
 //!
@@ -29,8 +35,9 @@ pub mod refusal {
     pub const LDS_TFE: &str = "buffer_format_lds_tfe_unsupported";
     /// A 16-bit-data formatted access (`buffer_load_format_d16_*`): the data layout of D16 is not translated.
     pub const D16: &str = "buffer_format_d16_unsupported";
-    /// A vertex attribute fetch whose value the code uses as no one class or as two, from a V# whose format has no float twin of the
-    /// same bits (`vertex_attr_class_unknown` is what a stage prepare names it; the draw names `vertex_attr_class_mismatch`).
+    /// A vertex attribute fetch whose value the code uses as no one class or as two (the Input variable's numeric type must match
+    /// the attribute format's class, and a class key would be a variant). The draw names a V# of another class
+    /// `vertex_attr_class_mismatch`.
     pub const ATTR_CLASS_UNKNOWN: &str = "vertex_attr_class_unknown";
     /// A texel buffer access with a VGPR byte offset, an SGPR byte offset or a stored-through resource whose accesses cannot be
     /// proven whole elements.
@@ -41,6 +48,88 @@ pub mod refusal {
 pub enum Form {
     Attribute,
     Texel,
+    Unpacked,
+}
+
+/// The standard SPIR-V unpack of one MTBUF format (the unified format ids are the RDNA 2 ISA's, `rdna::format`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unpack {
+    /// `UnpackUnorm4x8` of the dword (8_8_8_8 UNORM).
+    Unorm8x4,
+    /// `UnpackSnorm4x8` (8_8_8_8 SNORM).
+    Snorm8x4,
+    /// `UnpackUnorm2x16` of each dword (16_16 and 16_16_16_16 UNORM): `dwords` of them.
+    Unorm16 { dwords: u8 },
+    Snorm16 { dwords: u8 },
+    /// `UnpackHalf2x16` (16_16 and 16_16_16_16 FLOAT).
+    Half16 { dwords: u8 },
+    /// 32-bit components moved as they are: `comps` dwords, `float` for the number type that takes 1.0 for a missing W.
+    Raw32 { comps: u8, float: bool },
+}
+
+impl Unpack {
+    /// Dwords one element takes.
+    pub fn dwords(self) -> u32 {
+        match self {
+            Unpack::Unorm8x4 | Unpack::Snorm8x4 => 1,
+            Unpack::Unorm16 { dwords } | Unpack::Snorm16 { dwords } | Unpack::Half16 { dwords } => u32::from(dwords),
+            Unpack::Raw32 { comps, .. } => u32::from(comps),
+        }
+    }
+
+    /// Components the format has.
+    pub fn comps(self) -> u32 {
+        match self {
+            Unpack::Unorm8x4 | Unpack::Snorm8x4 => 4,
+            Unpack::Unorm16 { dwords } | Unpack::Snorm16 { dwords } | Unpack::Half16 { dwords } => 2 * u32::from(dwords),
+            Unpack::Raw32 { comps, .. } => u32::from(comps),
+        }
+    }
+
+    /// Whether a missing component W is 1.0 (else the integer 1).
+    pub fn float(self) -> bool {
+        !matches!(self, Unpack::Raw32 { float: false, .. })
+    }
+}
+
+/// The standard unpack of a unified format id, for the formats SPIR-V has one for (the ids and their layouts: RDNA 2 ISA, unified
+/// buffer format table; Mesa's `gfx10-rsrc.json`, `rdna::format`, X in the least significant bits): 8_8_8_8 UNORM and SNORM (56, 57),
+/// 16_16 UNORM, SNORM and FLOAT (23, 24, 29), 16_16_16_16 (65, 66, 71), and 32, 32_32, 32_32_32 and 32_32_32_32 as floats (22, 64, 74,
+/// 77), unsigned (20, 62, 72, 75) and signed (21, 63, 73, 76) integers. Any other format has no such instruction.
+pub fn unpack_of(id: u16) -> Option<Unpack> {
+    Some(match id {
+        56 => Unpack::Unorm8x4,
+        57 => Unpack::Snorm8x4,
+        23 => Unpack::Unorm16 { dwords: 1 },
+        24 => Unpack::Snorm16 { dwords: 1 },
+        29 => Unpack::Half16 { dwords: 1 },
+        65 => Unpack::Unorm16 { dwords: 2 },
+        66 => Unpack::Snorm16 { dwords: 2 },
+        71 => Unpack::Half16 { dwords: 2 },
+        22 => Unpack::Raw32 { comps: 1, float: true },
+        64 => Unpack::Raw32 { comps: 2, float: true },
+        74 => Unpack::Raw32 { comps: 3, float: true },
+        77 => Unpack::Raw32 { comps: 4, float: true },
+        20 => Unpack::Raw32 { comps: 1, float: false },
+        62 => Unpack::Raw32 { comps: 2, float: false },
+        72 => Unpack::Raw32 { comps: 3, float: false },
+        75 => Unpack::Raw32 { comps: 4, float: false },
+        21 => Unpack::Raw32 { comps: 1, float: false },
+        63 => Unpack::Raw32 { comps: 2, float: false },
+        73 => Unpack::Raw32 { comps: 3, float: false },
+        76 => Unpack::Raw32 { comps: 4, float: false },
+        _ => return None,
+    })
+}
+
+/// One MTBUF load taken as raw dwords and a standard unpack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnpackFetch {
+    pub pc: u32,
+    pub res: usize,
+    pub unpack: Unpack,
+    /// Components the instruction takes (1 to 4).
+    pub comps: u8,
 }
 
 /// One vertex attribute: a formatted load that is a vertex input.
@@ -60,9 +149,6 @@ pub struct AttrFetch {
     pub offset: u32,
     /// MTBUF: the instruction's own unified format.
     pub own_format: Option<u16>,
-    /// The code uses the value as no one class (or as two): the input is a float one (`class`) and the draw gives a V# whose format
-    /// is an integer one with 32-bit components the float format of the same bits, any narrower integer format a named refusal.
-    pub raw: bool,
 }
 
 /// One texel buffer access.
@@ -85,11 +171,13 @@ pub struct FormatPlan {
     pub forms: Vec<(usize, Form)>,
     pub attrs: Vec<AttrFetch>,
     pub texels: Vec<TexelAccess>,
+    pub unpacked: Vec<UnpackFetch>,
 }
 
 impl FormatPlan {
-    pub fn form_of(&self, res: usize) -> Option<Form> {
-        self.forms.iter().find(|(r, _)| *r == res).map(|(_, f)| *f)
+    /// Whether a resource has accesses in this form (a V# can have both: its vertex fetches and its other accesses).
+    pub fn has_form(&self, res: usize, form: Form) -> bool {
+        self.forms.iter().any(|&(r, f)| r == res && f == form)
     }
 
     /// The number class the texel accesses of a resource share and whether any of them stores.
@@ -158,25 +246,38 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
         if mine.is_empty() {
             continue;
         }
-        if vertex && mine.iter().all(|a| attribute_like(a)) {
-            out.forms.push((i, Form::Attribute));
-            for a in mine {
-                let known = access_class(a);
-                let class = known.unwrap_or(NumClass::Float);
-                out.attrs.push(AttrFetch { pc: a.pc, res: i, location: 0, class, comps: a.comps, instance: a.index == IX_INSTANCE, offset: a.offset, own_format: a.own_format, raw: known.is_none() });
+        // Each access takes its own unit: a vertex stage's load by the hardware vertex or instance id is a vertex input attribute,
+        // every other access (a computed index, a store, another stage) a texel buffer element. One V# may have both.
+        let unpacked_by = |a: &Access| if a.store { None } else { a.own_format.and_then(unpack_of) };
+        let (raw, rest): (Vec<&Access>, Vec<&Access>) = mine.iter().partition(|a| unpacked_by(a).is_some());
+        if !raw.is_empty() {
+            out.forms.push((i, Form::Unpacked));
+            for a in raw {
+                out.unpacked.push(UnpackFetch { pc: a.pc, res: i, unpack: unpacked_by(a).unwrap(), comps: a.comps });
             }
-        } else {
+        }
+        let (attr, texel): (Vec<&Access>, Vec<&Access>) = rest.into_iter().partition(|a| vertex && attribute_like(a));
+        if !attr.is_empty() {
+            out.forms.push((i, Form::Attribute));
+            for a in attr {
+                // A value the code uses as no one class (or as two) has no Input type: refused by name. (Reading integer data
+                // as the float format of the same bits is not done: Vulkan does not say a float vertex attribute keeps every NaN
+                // or denormal bit pattern, so the bits would not be the game's.)
+                let class = access_class(a).ok_or(refusal::ATTR_CLASS_UNKNOWN)?;
+                out.attrs.push(AttrFetch { pc: a.pc, res: i, location: 0, class, comps: a.comps, instance: a.index == IX_INSTANCE, offset: a.offset, own_format: a.own_format });
+            }
+        }
+        if !texel.is_empty() {
             out.forms.push((i, Form::Texel));
             // The class is the V#'s own format's, decided at the draw (`NumClass::Any`): the card's unit gives that class's bits, and the
             // code reads them as it does whatever class it uses them as (a texel buffer array is of one class, so one variable of each).
-            for a in &mine {
+            for a in &texel {
                 if a.offen || a.soffset != 128 {
                     return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
                 }
             }
-            let class = NumClass::Any;
-            for a in mine {
-                out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class, comps: a.comps, idxen: a.idxen, offset: a.offset, own_format: a.own_format });
+            for a in texel {
+                out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class: NumClass::Any, comps: a.comps, idxen: a.idxen, offset: a.offset, own_format: a.own_format });
             }
         }
     }
@@ -185,6 +286,7 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
         a.location = n as u32;
     }
     out.texels.sort_by_key(|t| t.pc);
+    out.unpacked.sort_by_key(|u| u.pc);
     Ok(out)
 }
 
@@ -236,19 +338,18 @@ mod tests {
         let mut d = access(2, F, IX_VERTEX);
         d.offen = true;
         assert_eq!(plan_of(&[d], true), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
-        // One resource with an attribute load and a computed one is a texel buffer: one form per resource.
-        assert_eq!(plan_of(&[a, access(4, F, IX_OTHER)], true).unwrap().forms, vec![(0, Form::Texel)]);
+        // One resource with an attribute load and a computed one has both: each access takes its own unit.
+        let p = plan_of(&[a, access(4, F, IX_OTHER)], true).unwrap();
+        assert_eq!(p.forms, vec![(0, Form::Attribute), (0, Form::Texel)]);
+        assert_eq!((p.attrs.iter().map(|x| x.pc).collect::<Vec<_>>(), p.texels.iter().map(|x| x.pc).collect::<Vec<_>>()), (vec![2], vec![4]));
     }
 
     #[test]
     fn a_vertex_attribute_class_the_code_does_not_name_is_refused_and_a_texel_buffers_is_the_v_sharps() {
-        // A vertex attribute the code types as no one class is a float input marked raw (the draw maps the V#'s format to the float
-        // format of the same bits, or refuses it by name).
+        // A vertex attribute the code types as no one class (or as two) has no Input type: refused by name.
         for class in [ALL, I] {
-            let p = plan_of(&[access(2, class, IX_VERTEX)], true).unwrap();
-            assert_eq!((p.attrs[0].class, p.attrs[0].raw), (NumClass::Float, true));
+            assert_eq!(plan_of(&[access(2, class, IX_VERTEX)], true), Err(refusal::ATTR_CLASS_UNKNOWN));
         }
-        assert!(!plan_of(&[access(2, U, IX_VERTEX)], true).unwrap().attrs[0].raw);
         // A texel buffer's unknown class is the V#'s own (`NumClass::Any`).
         assert_eq!(plan_of(&[access(2, ALL, IX_OTHER)], true).unwrap().texel_of(0), Some((NumClass::Any, false)));
         let mut m = access(2, ALL, IX_VERTEX);
@@ -262,6 +363,61 @@ mod tests {
         let mut y = access(4, U, IX_OTHER);
         y.srsrc = 8;
         assert_eq!(plan_of(&[x, y], true).unwrap().texel_of(2), Some((NumClass::Any, false)));
+    }
+
+    /// Every unified format with a standard unpack has exactly the layout and number format the unpack reads, and every other format
+    /// has none.
+    #[test]
+    fn a_standard_unpack_matches_the_unified_formats_layout_and_number_format() {
+        use crate::format::Num;
+        let mut n = 0;
+        for id in 0..128u16 {
+            let Some(u) = unpack_of(id) else { continue };
+            n += 1;
+            let f = crate::format::gfx10(id).unwrap();
+            assert_eq!(f.bytes(), 4 * u.dwords(), "format {id}");
+            assert_eq!(f.components() as u32, u.comps(), "format {id}");
+            let widths: Vec<u8> = f.bits.iter().copied().filter(|&b| b != 0).collect();
+            match u {
+                Unpack::Unorm8x4 => assert!(f.num == Num::Unorm && widths == [8, 8, 8, 8], "{id}"),
+                Unpack::Snorm8x4 => assert!(f.num == Num::Snorm && widths == [8, 8, 8, 8], "{id}"),
+                Unpack::Unorm16 { .. } => assert!(f.num == Num::Unorm && widths.iter().all(|&b| b == 16), "{id}"),
+                Unpack::Snorm16 { .. } => assert!(f.num == Num::Snorm && widths.iter().all(|&b| b == 16), "{id}"),
+                Unpack::Half16 { .. } => assert!(f.num == Num::Float && widths.iter().all(|&b| b == 16), "{id}"),
+                Unpack::Raw32 { float, .. } => {
+                    assert!(widths.iter().all(|&b| b == 32), "{id}");
+                    assert_eq!(f.num == Num::Float, float, "{id}");
+                    assert!(float || matches!(f.num, Num::Uint | Num::Sint), "{id}");
+                }
+            }
+        }
+        assert_eq!(n, 20);
+        // The formats without one: 8-bit and 16-bit single and pair formats, the 2_10_10_10 and 10_11_11 packings, sRGB.
+        for id in [1, 5, 7, 13, 14, 27, 36, 50, 60, 69] {
+            assert_eq!(unpack_of(id), None, "format {id}");
+        }
+    }
+
+    #[test]
+    fn an_mtbuf_load_with_a_standard_unpack_is_a_raw_unpacked_fetch_and_the_others_keep_their_unit() {
+        let mut a = access(2, F, IX_VERTEX);
+        a.own_format = Some(56);
+        let p = plan_of(&[a.clone()], true).unwrap();
+        assert_eq!((p.forms.clone(), p.attrs.len(), p.texels.len()), (vec![(0, Form::Unpacked)], 0, 0));
+        assert_eq!((p.unpacked[0].pc, p.unpacked[0].unpack, p.unpacked[0].comps), (2, Unpack::Unorm8x4, 4));
+        // A format with no standard unpack (8_8 UNORM) stays a vertex attribute under its own format; a store stays a texel access.
+        let mut b = access(2, F, IX_VERTEX);
+        b.own_format = Some(14);
+        assert_eq!(plan_of(&[b], true).unwrap().forms, vec![(0, Form::Attribute)]);
+        let mut c = access(2, F, IX_VERTEX);
+        c.own_format = Some(56);
+        c.store = true;
+        assert_eq!(plan_of(&[c], true).unwrap().forms, vec![(0, Form::Texel)]);
+        // Not the vertex stage: raw all the same (its index and offsets are the instruction's own).
+        let mut d = access(2, F, IX_OTHER);
+        d.own_format = Some(56);
+        d.offen = true;
+        assert_eq!(plan_of(&[d], false).unwrap().forms, vec![(0, Form::Unpacked)]);
     }
 
     #[test]

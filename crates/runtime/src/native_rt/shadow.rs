@@ -1325,6 +1325,17 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
             spec.gpu_loads = m;
             spec.pt_linear = true;
         }
+        // (`gpu_chains_for`: its read-only buffers behind pointer chains from its user words read on
+        // the GPU too, their V#s and the chains' pointers loaded by the shader as it runs.)
+        if gpu_chains_for(hash) {
+            let (lm, rm) = gpu_chain_sets(&plan);
+            if rm != 0 {
+                spec.gpu_loads |= lm;
+                spec.gpu_res |= rm;
+                spec.pt_linear = true;
+                GPU_CHAIN_PROGS.fetch_add(1, Relaxed);
+            }
+        }
     }
     let layout = rdna::translate::native::layout(&insts, &plan, &spec).map_err(|e| format!("layout: {e}"))?;
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
@@ -1335,6 +1346,76 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         MAKE_STATS[i].fetch_add(v, Relaxed);
     }
     Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images }, end))
+}
+
+/// `DS_NATIVE_GPU_CHAINS=<hash>+<hash>` or `all` (core system 3's batches, NATIVE-DESIGN.md 10
+/// step 3): those programs' read-only buffers whose V# lies behind a chain of pointers from their
+/// user words read by the shader itself from the mirror as it runs (`Spec::gpu_res`, its range and
+/// stride from the V#), the chain's loads too (`Spec::gpu_loads`): their records then hold no
+/// words of those chains and no address of those buffers. The walk still resolves the chains to
+/// take their pages.
+fn gpu_chains_for(hash: u64) -> bool {
+    static P: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
+    let (all, list) = P.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_GPU_CHAINS").unwrap_or_default();
+        (v.trim() == "all", v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+    });
+    *all || list.contains(&hash)
+}
+
+/// Programs made with GPU-resolved chains (`gpu_chains_for`).
+pub(super) static GPU_CHAIN_PROGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `gpu_chains_for`'s loads and buffers: (loads, resources) as masks. A read-only buffer whose
+/// four descriptor dwords lie together behind one pointer, each link of whose chain back to a
+/// user pair is a pointer pair one load reads whole, and the loads that read them.
+fn gpu_chain_sets(plan: &rdna::analysis::Plan) -> (u64, u64) {
+    use rdna::analysis::{Prov, Ptr, ResKind};
+    // (Every dword of [ptr + off, + 4n) read by a load of that pointer, below the masks' 64.)
+    let cover = |p: &Ptr, off: u32, n: u32, m: &mut u64| -> bool {
+        (0..n).all(|k| {
+            let o = off + 4 * k;
+            match plan.loads.iter().take(64).position(|l| l.ptr == *p && l.offset <= o && o < l.offset + 4 * l.dwords) {
+                Some(i) => {
+                    *m |= 1 << i;
+                    true
+                }
+                None => false,
+            }
+        })
+    };
+    let (mut lm, mut rm) = (0u64, 0u64);
+    for (r, res) in plan.resources.iter().enumerate().take(64) {
+        if res.kind != ResKind::Buffer || res.written || res.dwords.len() != 4 {
+            continue;
+        }
+        let Prov::Mem(p, o0) = &res.dwords[0] else { continue };
+        if !res.dwords.iter().enumerate().all(|(k, d)| matches!(d, Prov::Mem(q, o) if q == p && *o == o0 + 4 * k as u32)) {
+            continue;
+        }
+        let mut m = 0u64;
+        if !cover(p, *o0, 4, &mut m) {
+            continue;
+        }
+        let mut q = p;
+        let ok = loop {
+            match q {
+                Ptr::User(_) => break true,
+                Ptr::Mem(inner, off) => {
+                    if !cover(&**inner, *off, 2, &mut m) {
+                        break false;
+                    }
+                    q = &**inner;
+                }
+                Ptr::Pc(_) => break false,
+            }
+        };
+        if ok {
+            lm |= m;
+            rm |= 1 << r;
+        }
+    }
+    (lm, rm)
 }
 
 /// The program at `addr` for a stage read and made (`make_prog`), and the words its instructions

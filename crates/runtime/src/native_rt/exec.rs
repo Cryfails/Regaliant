@@ -3959,6 +3959,22 @@ fn own_bytes_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_OWN_BYTES").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_LOAD_BYTES=0` (A/B; core system 2): a record's loads on a page GPU work wrote that
+/// guest memory does not hold yet are read from the mirror, as before 2026-12-07. Otherwise only
+/// those on the bytes it wrote (`Run::wb_bytes`, its written ranges as they are): ~75-84% of the
+/// ~1,000-1,400 records a flip read from the mirror in the main walk's heavy windows had none of
+/// their loads on them (`DS_NATIVE_OWN_BYTES=1`, run -215706), each a copy from the mirror and a
+/// full barrier on the GPU. The fills and copies of the command processor stay by page.
+fn load_bytes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LOAD_BYTES").ok().as_deref() != Some("0"))
+}
+
+/// Whether the bytes GPU work wrote are kept (`Run::wb_bytes`).
+fn wb_bytes_kept() -> bool {
+    load_bytes() || own_bytes_on()
+}
+
 /// `DS_NATIVE_LANDED_EXACT=0` (A/B; core system 2): the write-backs' landings stamped from the
 /// pages of the ranges the work wrote, a 64 KiB block at a time (`Run::stamp_landed`), as before
 /// 2026-12-04. Otherwise from what landed in guest memory: the pages the gathers wrote dwords into,
@@ -6075,6 +6091,67 @@ fn guest_value(a: u64, wide: bool) -> Option<u64> {
         return None;
     }
     Some(unsafe { if wide { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } })
+}
+
+/// Byte ranges [start, end) GPU work wrote (`Run::wb_bytes`), kept by page: the pages a range
+/// covers whole (`full`) and, on a page it covers in part (its first and last), its bytes there
+/// (`part`). A question costs a lookup or two a page: thousands of ranges are added a flip and a
+/// few thousand loads asked about (those on a page the page sets name). In an ordered map of the
+/// ranges with a union rebuilt at every gather done they cost the executor ~0.4-1.3 ms a flip
+/// more than the page sets they refine (runs -220554 against -220845); sorted at each question
+/// after an append, still ~0.6 ms (run -221736).
+#[derive(Default, Clone)]
+struct Bytes {
+    full: Pages,
+    part: crate::gpu::fx::Map<u64, smallvec::SmallVec<[(u16, u16); 4]>>,
+}
+
+impl Bytes {
+    fn add(&mut self, a: u64, e: u64) {
+        if a >= e {
+            return;
+        }
+        let (p0, pl) = (a >> 12, (e - 1) >> 12);
+        let (mut f0, mut f1) = (p0, pl + 1);
+        if a & (PAGE - 1) != 0 || (p0 == pl && e & (PAGE - 1) != 0) {
+            let end = if p0 == pl { e - (p0 << 12) } else { PAGE };
+            self.part.entry(p0).or_default().push(((a & (PAGE - 1)) as u16, end as u16));
+            f0 = p0 + 1;
+        }
+        if pl > p0 && e & (PAGE - 1) != 0 {
+            self.part.entry(pl).or_default().push((0, (e & (PAGE - 1)) as u16));
+            f1 = pl;
+        }
+        if f0 < f1 {
+            self.full.add(f0, f1);
+        }
+    }
+
+    /// Whether any byte of [a, e) is in the set.
+    fn overlaps(&self, a: u64, e: u64) -> bool {
+        if a >= e {
+            return false;
+        }
+        (a >> 12..=(e - 1) >> 12).any(|p| {
+            let (lo, hi) = (a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
+            self.full.contains(p) || self.part.get(&p).is_some_and(|v| v.iter().any(|&(x, y)| (x as u64) < hi && lo < y as u64))
+        })
+    }
+
+    /// The ranges meeting [a, e), at most `n` (whole pages as one range each).
+    fn near(&self, a: u64, e: u64, n: usize) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for p in a >> 12..=(e.max(a + 1) - 1) >> 12 {
+            if self.full.contains(p) {
+                out.push((p << 12, (p + 1) << 12));
+            }
+            for &(x, y) in self.part.get(&p).map(|v| &v[..]).unwrap_or(&[]) {
+                out.push(((p << 12) + x as u64, (p << 12) + y as u64));
+            }
+        }
+        out.truncate(n);
+        out
+    }
 }
 
 /// Pages as merged intervals [start, end) (the taint of left-out work's
@@ -10795,11 +10872,10 @@ struct Run {
     /// reach guest memory by the range write-backs (the guest thread), not the gather: uploads
     /// over them take the drained way.
     dma_dirty: Pages,
-    /// `own_bytes_on`: the bytes GPU work wrote since the last gather, those of each gather not yet
-    /// done (in step with `gather_pending`) and their union.
-    wb_bytes: Pages,
-    wb_bytes_pending: VecDeque<Pages>,
-    wb_bytes_union: Pages,
+    /// `wb_bytes_kept`: the bytes GPU work wrote since the last gather and those of each gather not
+    /// yet done (in step with `gather_pending`).
+    wb_bytes: Bytes,
+    wb_bytes_pending: VecDeque<Bytes>,
     /// Alone mode's guest memory imported into the executor's device (`DS_NATIVE_ALONE_IMPORTS=1`
     /// with exact write-backs): the gather stores into it, the uploads copy from it.
     imports: Option<super::imports::Imports>,
@@ -12611,7 +12687,7 @@ impl Run {
         let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
         let mut written: Vec<(u64, u64)> = Vec::new();
         let mut gathered_pages: Option<Pages> = None;
-        let mut gathered_bytes: Option<Pages> = None;
+        let mut gathered_bytes: Option<Bytes> = None;
         let mut gath_by_lane: Option<[Pages; 2]> = None;
         if gathered {
             let d = std::mem::take(&mut self.dirty_gather);
@@ -12670,12 +12746,8 @@ impl Run {
                 self.pending_union.add(a, b);
             }
             self.gather_pending.push_back((v, p));
-            if own_bytes_on() {
-                let db = gathered_bytes.take().unwrap_or_default();
-                for (&a, &b) in &db.0 {
-                    self.wb_bytes_union.add(a, b);
-                }
-                self.wb_bytes_pending.push_back(db);
+            if wb_bytes_kept() {
+                self.wb_bytes_pending.push_back(gathered_bytes.take().unwrap_or_default());
             }
         }
         if !wb_pages.is_empty() {
@@ -14229,7 +14301,7 @@ impl Run {
             let lost = LANDED_LOST.load(Ordering::Acquire);
             while self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
                 if let Some((v, p)) = self.gather_pending.pop_front() {
-                    if own_bytes_on() {
+                    if wb_bytes_kept() {
                         self.wb_bytes_pending.pop_front();
                     }
                     // (A gather whose landed list ran over: its written ranges' pages, as before.)
@@ -14245,23 +14317,15 @@ impl Run {
                 }
             }
             self.pending_union = u;
-            if own_bytes_on() {
-                let mut ub = Pages::default();
-                for p in &self.wb_bytes_pending {
-                    for (&a, &b) in &p.0 {
-                        ub.add(a, b);
-                    }
-                }
-                self.wb_bytes_union = ub;
-            }
         }
     }
 
     /// Whether a record's load words need nothing at its command (`loads_foot`): none outside the
-    /// marks window, none on a page GPU work wrote that guest memory does not hold yet (the sets
-    /// `mirror_split` reads) and none on a page a write-back landed on after `h` (the clocks
-    /// `loads_changed` reads). Its loads' pages gathered into up to `LOAD_RANGES` ranges in one
-    /// pass, each range checked once; false where they need more (checked load by load then).
+    /// marks window, none on bytes GPU work wrote that guest memory does not hold yet (the sets
+    /// `mirror_split` reads, by page then by byte, `load_bytes`) and none on a page a write-back
+    /// landed on after `h` (the clocks `loads_changed` reads). Its loads' pages gathered into up
+    /// to `LOAD_RANGES` ranges in one pass, each range checked once; false where they need more
+    /// (checked load by load then).
     /// ~4,800 records a flip at the level load need more than three, none with a load outside
     /// the window (`DS_NATIVE_LOADS_WHY`); sixteen ranges for them saved ~0.1 ms of the
     /// executor's ~3.2 a flip of these checks, the rate the same (NATIVE-TRIED.md 2026-12-04).
@@ -14274,7 +14338,7 @@ impl Run {
     }
 
     /// `loads_clean`'s answer with its reason: 0 clean, 1 outside the window or past
-    /// `LOAD_RANGES` ranges, 2 GPU writes not yet landed on their pages, 3 a landing stamped
+    /// `LOAD_RANGES` ranges, 2 GPU writes not yet landed on their bytes, 3 a landing stamped
     /// after the hand-over.
     fn loads_clean_why(&mut self, loads: &[(u32, u64, u32)], h: u64) -> usize {
         let mut r = [(0u64, 0u64); LOAD_RANGES];
@@ -14301,10 +14365,19 @@ impl Run {
         self.settle_gathers();
         let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
         let base = MARKS_BASE >> 12;
+        // (`load_bytes`: a range on the pages GPU work wrote checked again by its loads' bytes, all
+        // the record's loads at once.)
+        let mut bytes_clean = false;
         for &(p0, p1) in &r[..n] {
             let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
-            if (near(0) && self.dirty_gather.overlaps(p0, p1)) || (near(1) && self.pending_union.overlaps(p0, p1)) || (near(2) && self.dma_dirty.overlaps(p0, p1)) {
+            if near(2) && self.dma_dirty.overlaps(p0, p1) {
                 return 2;
+            }
+            if !bytes_clean && ((near(0) && self.dirty_gather.overlaps(p0, p1)) || (near(1) && self.pending_union.overlaps(p0, p1))) {
+                if !load_bytes() || loads.iter().any(|&(_, a, k)| k > 0 && self.bytes_written(a & !3, (a & !3) + 4 * k as u64)) {
+                    return 2;
+                }
+                bytes_clean = true;
             }
             if !self.landed_at.is_empty() && p0 >= base {
                 for blk in (p0 - base) >> LANDED_SHIFT..=(p1 - 1 - base) >> LANDED_SHIFT {
@@ -14323,6 +14396,14 @@ impl Run {
         0
     }
 
+    /// Whether bytes [a, e) lie on bytes GPU work wrote that guest memory does not hold yet
+    /// (`load_bytes`): since the last gather or by a gather the guest thread has not made yet, the
+    /// gathers settled before.
+    fn bytes_written(&self, a: u64, e: u64) -> bool {
+        self.wb_bytes.overlaps(a, e) || self.wb_bytes_pending.iter().any(|p| p.overlaps(a, e))
+    }
+
+
     fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: &[(u32, u64, u32)]) -> (Vec<(u32, u64, u32)>, Option<Vec<(u32, u64, u32)>>) {
         // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
         // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
@@ -14334,21 +14415,28 @@ impl Run {
         let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
         // (The last few answers by page range: a record's loads mostly lie in one to three pages, and
         // the sets' lookups were ~3.5% of the executor's thread in heavy views, run -045316.)
-        let mut memo = [(u64::MAX, 0u64, false); 4];
+        // (`load_bytes`: a load on the pages GPU work wrote read from the mirror only where it lies
+        // on the bytes it wrote; the fills and copies of the command processor by page.)
+        let bytes = load_bytes();
+        let mut memo = [(u64::MAX, 0u64, false, false); 4];
         let mut mi = 0usize;
         let mut dirty = |s: &Self, a: u64, n: u32| {
             if !in_window(a, 4 * n as u64) {
                 return false;
             }
             let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
-            if let Some(e) = memo.iter().find(|e| e.0 == p0 && e.1 == p1) {
-                return e.2;
-            }
-            let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
-            let r = (near(0) && s.dirty_gather.overlaps(p0, p1)) || (near(1) && s.pending_union.overlaps(p0, p1)) || (near(2) && s.dma_dirty.overlaps(p0, p1));
-            memo[mi & 3] = (p0, p1, r);
-            mi += 1;
-            r
+            let (pg, dma) = match memo.iter().find(|e| e.0 == p0 && e.1 == p1) {
+                Some(e) => (e.2, e.3),
+                None => {
+                    let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
+                    let pg = (near(0) && s.dirty_gather.overlaps(p0, p1)) || (near(1) && s.pending_union.overlaps(p0, p1));
+                    let dma = near(2) && s.dma_dirty.overlaps(p0, p1);
+                    memo[mi & 3] = (p0, p1, pg, dma);
+                    mi += 1;
+                    (pg, dma)
+                }
+            };
+            dma || (pg && (!bytes || s.bytes_written(a, a + 4 * n.max(1) as u64)))
         };
         if !mirror_loads() || !loads.iter().any(|&(_, a, n)| n > 0 && dirty(self, a & !3, n)) {
             return (Vec::new(), None);
@@ -14388,7 +14476,7 @@ impl Run {
             if own_bytes_on() {
                 let hit = |s: &Self, a: u64, n: u32| {
                     let e = a + 4 * n as u64;
-                    s.wb_bytes.overlaps(a, e) || s.wb_bytes_union.overlaps(a, e) || s.dma_dirty.overlaps(a >> 12, (e + PAGE - 1) >> 12)
+                    s.bytes_written(a, e) || s.dma_dirty.overlaps(a >> 12, (e + PAGE - 1) >> 12)
                 };
                 let clean = gpu.iter().filter(|g| !hit(self, g.1, g.2)).count() as u64;
                 self.stats.own_pieces_clean += clean;
@@ -14398,7 +14486,7 @@ impl Run {
                     if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                         let a = gpu[0].1;
                         let (p0, p1) = (a & !(PAGE - 1), (a & !(PAGE - 1)) + PAGE);
-                        let near: Vec<String> = self.wb_bytes.0.range(..p1).rev().take_while(|e| *e.1 > p0).chain(self.wb_bytes_union.0.range(..p1).rev().take_while(|e| *e.1 > p0)).take(6).map(|(&x, &y)| format!("[{:#x}, {:#x})", x, y)).collect();
+                        let near: Vec<String> = std::iter::once(&self.wb_bytes).chain(self.wb_bytes_pending.iter()).flat_map(|b| b.near(p0, p1, 6)).take(6).map(|(x, y)| format!("[{:#x}, {:#x})", x, y)).collect();
                         crate::info!("native exec: own bytes: a record's loads read from the mirror at flip {} with none on bytes GPU work wrote: {} pieces, the first {a:#x}+{} dwords; written on its page: {}", self.flips, gpu.len(), gpu[0].2, near.join(" "));
                     }
                 }
@@ -14788,7 +14876,7 @@ impl Run {
                 // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)
                 if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
-                    if own_bytes_on() {
+                    if wb_bytes_kept() {
                         self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
                     }
                     if self.ex.lanes_active() {
@@ -16853,7 +16941,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    if own_bytes_on() {
+                    if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
                     if self.ex.lanes_active() {
@@ -17164,7 +17252,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    if own_bytes_on() {
+                    if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
                     if self.ex.lanes_active() {
@@ -17502,7 +17590,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    if own_bytes_on() {
+                    if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
                     if self.ex.lanes_active() {
@@ -18453,7 +18541,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Pages::default(), wb_bytes_pending: VecDeque::new(), wb_bytes_union: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

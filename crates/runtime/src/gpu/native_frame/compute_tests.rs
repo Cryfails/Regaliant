@@ -1856,14 +1856,16 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "{:?}", t.holes.0);
     }
 
-    /// The count of a table: a V#'s bytes or the length the analysis proves, cut to the entries the translation indexes (a lane at or
-    /// past the cut names itself to the ring, never another entry's slot); no length at all is the pointer form's unknown extent.
+    /// The count of a table: a V#'s bytes or the length the analysis proves, up to the entries a command's block holds (`IMAGE_TABLE_MAX`;
+    /// the rows past the translation's own `IMAGE_TABLE_LEN` follow the fixed block, `TABLE_ROW_OVERFLOW`); more than that is the named
+    /// over-limit refusal, and no length at all is the pointer form's unknown extent.
     #[test]
-    fn a_table_longer_than_the_translation_indexes_is_cut_and_one_with_no_length_is_named() {
-        let max = u64::from(rdna::translate::IMAGE_TABLE_LEN);
+    fn a_table_is_counted_up_to_what_a_commands_block_holds_and_one_with_no_length_is_named() {
+        let (len, max) = (u64::from(rdna::translate::IMAGE_TABLE_LEN), u64::from(rdna::translate::IMAGE_TABLE_MAX));
         assert_eq!(table_entries(false, false, Some(32 * 3)), Ok(3));
-        assert_eq!(table_entries(false, false, Some(32 * (max + 10))), Ok(max));
-        assert_eq!(table_entries(true, false, Some(32 * (max + 1))), Ok(max));
+        assert_eq!(table_entries(false, false, Some(32 * (len + 10))), Ok(len + 10));
+        assert_eq!(table_entries(true, false, Some(32 * max)), Ok(max));
+        assert_eq!(table_entries(true, false, Some(32 * (max + 1))), Err(refusal::IMAGE_TABLE_OVER));
         assert_eq!(table_entries(true, false, Some(31)), Err(refusal::IMAGE_TABLE_EMPTY));
         assert_eq!(table_entries(true, false, None), Err(refusal::IMAGE_TABLE_EXTENT));
         assert_eq!(table_entries(false, false, None), Err(refusal::IMAGE_TABLE_UNCHECKED));

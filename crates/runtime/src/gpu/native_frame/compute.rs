@@ -2054,6 +2054,10 @@ impl SeamCompute {
                     // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
                     // fixed layout has no ring: it keeps the refusal.
                     let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
+                    // A pointer with no memory behind it in the arena (not even four bytes) holds no byte the engine can bind: its extent is
+                    // zero, every lane that reaches through it names itself to the ring (`global_out_of_extent`) and reads 0, and the range is
+                    // the zero page's (as an empty V#'s is). Nothing is guessed about what the console has there.
+                    let size = if by_address && cx.io.arena.locate(GuestRange { base, len: 4 }).is_err() { Some(0) } else { size };
                     if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));

@@ -3140,8 +3140,12 @@ impl DrawLane {
                             let mine: Vec<_> = io.fmt.unpacked.iter().filter(|u| u.res == res).collect();
                             super::fmtbuf::unpacked_ok(v, &mine)?;
                         }
-                        let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let va = self.dev.address_of(placed.buffer)? + placed.offset;
+                        let va = if r.len == 0 {
+                            self.dev.zero_page()?
+                        } else {
+                            let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                            self.dev.address_of(placed.buffer)? + placed.offset
+                        };
                         let len = r.len.min(u64::from(u32::MAX)) as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
@@ -3726,6 +3730,11 @@ impl DrawLane {
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
                         }
+                        // A range read by address with no byte in it (a V# of no records, a pointer with no memory behind it): every lane is
+                        // out of range, reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2), and the address entry is the zero page's.
+                        if r.len == 0 && matches!(*item, Item::Address { .. }) {
+                            continue;
+                        }
                         let placed = if r.len == 0 { return Err(refusal::BUFFER_EMPTY) } else { cx.io.arena.locate(r)? };
                         g.buffers.push(((r.base, r.len), placed));
                     }
@@ -3897,6 +3906,10 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                 if !by_address {
                     found.push(*base);
                 }
+            } else if by_address {
+                // No memory behind the pointer in the arena: no byte to bind. The extent is zero, every lane that reaches through it names
+                // itself to the ring (`global_out_of_extent`) and reads 0, and the range is the zero page's (as an empty V#'s is).
+                *extent = Some(0);
             }
         }
     }

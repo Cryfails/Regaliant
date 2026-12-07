@@ -3058,7 +3058,7 @@ fn an_unchecked_v_sharp_is_bound_by_its_stated_bytes_in_every_access_form_that_n
     let unchecked = |oob: u8| Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
     let stage = |oob: u8, forms: Vec<(usize, Form)>, ring: bool, on: bool| {
         let mut s = io(1, Vec::new(), vec![unchecked(oob)]);
-        s.fmt.forms = forms;
+        s.fmt = std::sync::Arc::new(rdna::translate::fmtplan::FormatPlan { forms, ..Default::default() });
         s.ring_buffers = ring;
         s.addressing.on = on;
         s

@@ -108,11 +108,11 @@ unsafe fn run_order(dir: &Path) -> R<()> {
         let _ = std::fs::remove_file(&p);
         println!("spirv-val order shader: {:?}", o.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string())));
     }
-    let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
+    let sm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Test), "shader module")?;
     let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(64);
     let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main").flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS).push_next(&mut req);
     let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
-    let pipe = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
+    let pipe = dev.work_compute_pipelines(vk::PipelineCache::null(), &ci, None, Site::Test).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
     dev.destroy_shader_module(sm, None);
     let n = (GROUPS * LANES) as usize;
     let sbuf = cx.buf(((1 + n) * 4) as u64, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;

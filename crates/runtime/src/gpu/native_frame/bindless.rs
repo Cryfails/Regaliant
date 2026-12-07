@@ -52,10 +52,12 @@ pub const BINDING_DIFFERS: &str = "bindless_binding_differs";
 pub const WRITE_FAILED: &str = "bindless_write_failed";
 
 /// The fixed push constant range every program's layout has, vertex, fragment and compute stages alike:
-/// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, pad u32, ring address u64}` (C2).
-/// The first two dwords are the `Spec::sgpr_pc` offsets the translator reads (`tr::sgpr_pc_offset`); the rest is for the
-/// GPU refusal ring (`ring.rs`).
-pub const PUSH_BYTES: u32 = 24;
+/// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, pad u32, ring address u64, device address of
+/// the vertex or compute stage's SGPR data u64, of the pixel stage's u64}` (C2). The first two dwords are the `Spec::sgpr_pc`
+/// offsets the translator reads (`tr::sgpr_pc_offset`); the next two are for the GPU refusal ring (`ring.rs`); the last two
+/// are where a stage reads its SGPR data (`tr::push_sgpr_addr_offset`): the fixed layout has no descriptor for it. 40 bytes
+/// is inside the 128 every Vulkan device guarantees (`maxPushConstantsSize`).
+pub const PUSH_BYTES: u32 = 40;
 pub const PUSH_RANGE: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
     stage_flags: vk::ShaderStageFlags::from_raw(
         vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
@@ -1112,7 +1114,7 @@ mod tests {
 
     #[test]
     fn the_push_range_holds_the_two_stage_bases_and_the_ring_address() {
-        assert_eq!(PUSH_BYTES, 4 + 4 + 4 + 4 + 8);
+        assert_eq!(PUSH_BYTES, 4 + 4 + 4 + 4 + 8 + 8 + 8);
         assert_eq!(tr::sgpr_pc_offset(tr::Stage::Fragment) + 4, 8);
     }
     fn entry(index: u32) -> TableEntry {

@@ -1054,10 +1054,10 @@ pub trait CsGpu {
     fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
         let _ = (cb, object, recording);
     }
-    /// A bindless program with an image table: the fixed push range's sequence number and the refusal ring's address
-    /// (`bindless::PUSH_RANGE`, the two stage bases stay 0: a dispatch's SGPR block is its own binding). Nothing by default.
-    fn push_ring(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64) {
-        let _ = (cb, object, seq, ring);
+    /// A bindless program: the fixed push range's sequence number, the refusal ring's address and the device address of the
+    /// dispatch's SGPR block (`bindless::PUSH_RANGE`, the two stage bases stay 0). Nothing by default.
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64, sgpr: u64) {
+        let _ = (cb, object, seq, ring, sgpr);
     }
     /// The slot of a sampled view in `layout` in the bindless table's array `binding` (made at the first request; a later
     /// request of the view is no descriptor write), and of a storage view and a sampler; `key` is the C4 entry of the
@@ -2243,7 +2243,9 @@ impl SeamCompute {
                 super::resolve::note_proofs(cx, at, &jobs);
             }
         }
-        let mut descs = vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }];
+        // The fixed layout (`bindless`) has no descriptor of the program's own: the SGPR block is read by its device address (push
+        // constants, below) and every other resource is a bindless element or read by address.
+        let mut descs = if bindless { Vec::new() } else { vec![Desc::Uniform { binding: slots.sgpr, buffer: ring, offset: ring_at, range: block.len() as u64 * 4 }] };
         for b in &bound {
             descs.push(match b {
                 // Read by address: no descriptor.
@@ -2286,11 +2288,13 @@ impl SeamCompute {
             None => Launch::Direct(groups),
         };
         if bindless {
+            if !descs.is_empty() {
+                return Err(Why::new("layout_fixed_descriptor"));
+            }
             let recording = cx.io.rec.recording();
             self.gpu.bind_table(cb, &prog.object, recording);
-            if has_table {
-                self.gpu.push_ring(cb, &prog.object, at.seq as u32, cx.ring);
-            }
+            let block_at = self.gpu.address_of(ring).map_err(Why::new)? + ring_at;
+            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, cx.ring, block_at);
         }
         self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
@@ -2642,7 +2646,7 @@ impl CsGpu for VkGpu {
             .collect();
         // A push layout takes the writes as they are; any other is written into a set allocated for this dispatch (a table's
         // 64 sampled images and a storage image's 16 views do not fit the push limit).
-        let set = if object.push { None } else { Some(self.sets.set_for(object.set_layout)?) };
+        let set = if object.push || object.bindless { None } else { Some(self.sets.set_for(object.set_layout)?) };
         unsafe {
             crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
             // A bindless program's own set is set 1 (set 0 is the table). A plain program's push set 0 is no table: the set
@@ -2652,6 +2656,8 @@ impl CsGpu for VkGpu {
                 self.table_in = None;
             }
             match set {
+                // The fixed layout has no set 1: nothing to push.
+                None if object.bindless => {}
                 None => c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &writes),
                 Some(set) => {
                     let writes: Vec<vk::WriteDescriptorSet> = writes.into_iter().map(|w| w.dst_set(set)).collect();
@@ -2781,10 +2787,11 @@ impl CsGpu for VkGpu {
         }
     }
 
-    fn push_ring(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64) {
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, ring: u64, sgpr: u64) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[8..12].copy_from_slice(&seq.to_le_bytes());
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }

@@ -839,6 +839,12 @@ pub const MIP_VIEWS: u32 = 16;
 
 /// The descriptor set of the bindless table: the same layout in every program.
 pub const BINDLESS_SET: u32 = 0;
+
+/// Byte offset in the fixed layout's push constants of the device address (u64) of the SGPR data of a stage: the vertex or compute
+/// stage's, the pixel stage's.
+pub fn push_sgpr_addr_offset(stage: Stage) -> u32 {
+    if stage == Stage::Fragment { 32 } else { 24 }
+}
 /// The program's own push-descriptor set (SGPR data, buffers, the watchdog, image tables, mip-view storage images).
 pub const PUSH_SET: u32 = 1;
 /// The binding of the sampler array.
@@ -1284,6 +1290,9 @@ pub(crate) struct T<'a> {
     /// The command's offset into the SGPR data binding (`Spec::sgpr_pc`),
     /// loaded in the entry block.
     pub sgpr_base: Option<Word>,
+    /// The fixed layout (`Spec::bindless`): the SGPR data's device address (u64), loaded from the push constants in the entry
+    /// block ([`push_sgpr_addr_offset`]).
+    pub sgpr_addr: Option<Word>,
     pub load_offsets: Vec<u32>,
     pub res_info: u32,
     /// Offset of the program's address in the SGPR data.
@@ -1867,6 +1876,19 @@ impl<'a> T<'a> {
 
     /// Reads dword `i` of the SGPR data binding itself (no command offset).
     pub fn sgpr_raw(&mut self, i: Word) -> R<Word> {
+        if let Some(base) = self.sgpr_addr {
+            // The fixed layout: dword `i` at `base + 4 * i`, a Vulkan physical storage buffer access (aligned to its 4 bytes).
+            let (u64t, pu) = (self.t.u64, self.t.u32);
+            let two = self.u(2);
+            let i64_ = e(self.b.u_convert(u64t, None, i))?;
+            let two64 = self.u64c(2);
+            let _ = two;
+            let off = e(self.b.shift_left_logical(u64t, None, i64_, two64))?;
+            let a = e(self.b.i_add(u64t, None, base, off))?;
+            let pt = self.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, pu);
+            let p = e(self.b.convert_u_to_ptr(pt, None, a))?;
+            return e(self.b.load(pu, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]));
+        }
         let z = self.u(0);
         if let Some(pt) = self.sgpr_ub {
             let two = self.u(2);
@@ -3045,12 +3067,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
     }
-    if spec.addresses || ring_writes {
+    // The fixed layout (`Spec::bindless`): the SGPR data is read by its device address from the push constants.
+    if spec.bindless && spec.batched {
+        return Err("layout_fixed_unsupported:batched".into());
+    }
+    if spec.addresses || ring_writes || spec.bindless {
         b.capability(Capability::PhysicalStorageBufferAddresses);
         b.extension("SPV_KHR_physical_storage_buffer");
     }
     let glsl = b.ext_inst_import("GLSL.std.450");
-    let addressing = if spec.addresses || ring_writes { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
+    let addressing = if spec.addresses || ring_writes || spec.bindless { spirv::AddressingModel::PhysicalStorageBuffer64 } else { spirv::AddressingModel::Logical };
     b.memory_model(addressing, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -3144,6 +3170,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sgpr_data: 0,
         sgpr_ub: None,
         sgpr_base: None,
+        sgpr_addr: None,
         load_offsets: load_offsets(plan),
         res_info: res_info_offset(plan),
         code_base_at: code_base_offset(plan),
@@ -3251,26 +3278,55 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     // SGPR data buffer (binding base + 0).
     let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes);
-    let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
-    let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
-    let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
-    let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
-    tr.decorate_binding(sd, bnd);
-    if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
-        // Read-only: its loads need not wait for device-pointer stores.
-        tr.b.decorate(sd, Decoration::NonWritable, []);
+    let window = !spec.bindless && spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
+    let ubo = window || (!spec.bindless && spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
+    if spec.bindless {
+        // The fixed layout: no descriptor, the data is at the address the push constants hold (listed with no binding slot, as an
+        // address-form buffer is).
+        tr.bindings.push(Binding { binding: u32::MAX, kind: BindingKind::SgprData });
+    } else {
+        let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
+        let bnd = tr.alloc_binding(if ubo { BindingKind::SgprUniform } else { BindingKind::SgprData });
+        tr.decorate_binding(sd, bnd);
+        if !ubo && (spec.addresses || spec.sgpr_ubo != 0) {
+            // Read-only: its loads need not wait for device-pointer stores.
+            tr.b.decorate(sd, Decoration::NonWritable, []);
+        }
+        tr.sgpr_data = sd;
+        if ubo {
+            tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+        }
     }
-    tr.sgpr_data = sd;
-    if ubo {
-        tr.sgpr_ub = Some(tr.b.type_pointer(None, StorageClass::Uniform, tr.t.u32));
+    if spec.bindless {
+        // A binding of the old per-program set has no place in the fixed layout: refused by name, never bound as a guess.
+        let own = |why: &str| Err(format!("layout_fixed_unsupported:{why}"));
+        if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+            return own("gds");
+        }
+        if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+            return own("marks");
+        }
+        if spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex) || spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex) {
+            return own("debug");
+        }
+        if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
+            return own("lod_stats");
+        }
+        #[cfg(feature = "loop-watchdog")]
+        if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+            return own("watchdog");
+        }
+        if !spec.addresses && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
+            return own("buffer_descriptor");
+        }
     }
-    if code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
+    if !spec.bindless && code.iter().any(|i| i.enc == Enc::Ds && i.ds_gds()) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Gds);
         tr.decorate_binding(v, bnd);
         tr.gds = Some(v);
     }
-    if spec.write_marks && plan.resources.iter().any(|r| r.written) {
+    if !spec.bindless && spec.write_marks && plan.resources.iter().any(|r| r.written) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Marks);
         tr.decorate_binding(v, bnd);
@@ -3279,19 +3335,19 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // Only test builds cap loops (feature `loop-watchdog`): a default build translates every loop as the game wrote
     // it, and a loop that never ends is the driver's device loss.
     #[cfg(feature = "loop-watchdog")]
-    if code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
+    if !spec.bindless && code.iter().any(|i| i.branch_target().is_some_and(|t| t <= i.pc)) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Watchdog);
         tr.decorate_binding(v, bnd);
         tr.watchdog = Some(v);
     }
-    if (spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex)) {
+    if !spec.bindless && ((spec.dump.is_some() && matches!(spec.stage, Stage::Compute | Stage::Vertex)) || (spec.outlier.is_some() && matches!(spec.stage, Stage::Vertex))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::Debug);
         tr.decorate_binding(v, bnd);
         tr.dump_buf = Some(v);
     }
-    if spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
+    if !spec.bindless && spec.lod_stats && code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_sample"))) {
         let v = tr.sb_var();
         let bnd = tr.alloc_binding(BindingKind::LodStats);
         tr.decorate_binding(v, bnd);
@@ -3648,6 +3704,31 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
         tr.b.decorate(v, Decoration::Flat, []);
         tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, v, None, []))?);
+    } else if spec.bindless {
+        // The fixed layout's one push constant block ([`PUSH_RANGE`] of the runtime: every stage of every program has these
+        // members at these offsets): the stage's SGPR data offset (when it has one), the command's sequence number, the refusal
+        // ring's address and the SGPR data's device address (one for the vertex or compute stage, one for the pixel stage).
+        let st = tr.b.id();
+        tr.b.type_struct_id(Some(st), [tr.t.u32, tr.t.u32, tr.t.u64, tr.t.u64]);
+        tr.b.decorate(st, Decoration::Block, []);
+        tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(spec.sgpr_pc.unwrap_or(0))]);
+        tr.b.member_decorate(st, 1, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_SEQ)]);
+        tr.b.member_decorate(st, 2, Decoration::Offset, [Operand::LiteralBit32(ring::PUSH_ADDR)]);
+        tr.b.member_decorate(st, 3, Decoration::Offset, [Operand::LiteralBit32(push_sgpr_addr_offset(spec.stage))]);
+        let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
+        let var = tr.global_var(pt, StorageClass::PushConstant);
+        let pu = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u32);
+        let p64 = tr.b.type_pointer(None, StorageClass::PushConstant, tr.t.u64);
+        let (z, three) = (tr.u(0), tr.u(3));
+        if spec.sgpr_pc.is_some() {
+            let p = e(tr.b.access_chain(pu, None, var, [z]))?;
+            tr.sgpr_base = Some(e(tr.b.load(tr.t.u32, None, p, None, []))?);
+        }
+        let p = e(tr.b.access_chain(p64, None, var, [three]))?;
+        tr.sgpr_addr = Some(e(tr.b.load(tr.t.u64, None, p, None, []))?);
+        if ring_writes {
+            tr.ring_push = Some((var, 1, 2));
+        }
     } else if let Some(off) = spec.sgpr_pc {
         // A struct type of its own (rspirv merges identical ones, and
         // this one's member offset is the stage's). With a refusal ring the one push constant block of the entry point
@@ -3852,6 +3933,13 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
+    if spec.bindless {
+        // The fixed layout has set 0 and the push constants only: a binding of the old per-program set (a storage buffer or a
+        // storage image's per-mip array) is refused by name.
+        if let Some(b) = tr.bindings.iter().find(|b| matches!(b.kind, BindingKind::SgprUniform | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks | BindingKind::StorageImageMips(_))) {
+            return Err(format!("layout_fixed_unsupported:{:?}", b.kind));
+        }
+    }
     Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
 }
 

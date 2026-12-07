@@ -127,7 +127,7 @@ impl PreparedObjects {
 
     pub(crate) fn interface<'a>(&'a self) -> Interface<'a> {
         Interface {
-            set_layouts: &self.layouts[usize::from(!self.bindless)..],
+            set_layouts: if self.bindless { &self.layouts[..1] } else { &self.layouts[1..] },
             push_ranges: if self.bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(self.sgpr_pc) },
             layout_generation: self.layout_generation,
         }
@@ -200,13 +200,16 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     } else {
         vk::DescriptorSetLayout::null()
     };
-    let set_layout = unsafe { c.device.create_descriptor_set_layout(
-        &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
-    )? };
+    // The fixed layout is the bindless set and the one push range: no set of the program's own.
+    let set_layout = if bindless {
+        vk::DescriptorSetLayout::null()
+    } else {
+        unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None)? }
+    };
     let both = [bindless_layout, set_layout];
     let own = [set_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
-        .set_layouts(if bindless { &both } else { &own })
+        .set_layouts(if bindless { &both[..1] } else { &own })
         .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) });
     let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None) } {
         Ok(layout) => layout,
@@ -262,7 +265,7 @@ fn create_objects<'a>(
     let mut objects = Objects { ctx: c, direct: d, prepared };
     let (layouts, bindless) = (objects.prepared.layouts, objects.prepared.bindless);
     let interface = Interface {
-        set_layouts: &layouts[usize::from(!bindless)..],
+        set_layouts: if bindless { &layouts[..1] } else { &layouts[1..] },
         push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) },
         layout_generation: 0,
     };

@@ -125,6 +125,44 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
     })
 }
 
+/// The one spec every draw of a program has (no variants): what a stage's `ResSpec`s say comes from its instructions and the
+/// engine, never from the words of a descriptor a draw binds.
+///
+/// * Buffers and globals are read by device address (`Spec::addresses`): the fixed layout has no storage buffer descriptor.
+/// * A buffer the program reads or writes by format takes its format and swizzle from its V# at run time (`FORMAT_RT`).
+///   A format with no run-time form (`translate::rt_format_entry`) is the named refusal `buffer_format_no_run_time_form`.
+/// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
+///   class its use gives (`one_form_images`: unfiltered `NumClass::Any`, a filtered sample or a comparison float). A dimension
+///   that is not one, or a table whose class no T# the CPU read gives, is a named refusal.
+fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(), &'static str> {
+    for (i, r) in spec.resources.iter_mut().enumerate() {
+        if let ResSpec::Buffer { format, dst_sel } = r {
+            if planned.formats & (1 << i.min(63)) != 0 {
+                if let Some(Resolved::Buffer(v)) = facts.resources.get(i) {
+                    if !facts.gpu.iter().any(|g| g.res == i) && translate::rt_format_entry(v.format as u16) == 0 {
+                        return Err("buffer_format_no_run_time_form");
+                    }
+                }
+                (*format, *dst_sel) = (translate::FORMAT_RT, 0);
+            }
+        }
+    }
+    for g in &facts.gpu {
+        match g.kind {
+            Kind::Image if g.table => return Err("desc_gpu_table_class_unproven"),
+            Kind::Image => {
+                let f = planned.images.iter().find(|(i, _)| *i == g.res).map(|(_, f)| f).ok_or("image_dim_unknown")?;
+                let [d] = f.dims.iter().copied().collect::<Vec<_>>()[..] else { return Err(if f.dims.is_empty() { "image_dim_unknown" } else { "image_dim_not_single" }) };
+                spec.resources[g.res] = ResSpec::Image { dim: translate::dims_of_mimg(d)[0], class: if f.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
+            }
+            Kind::Buffer if planned.formats & (1 << g.res.min(63)) != 0 => spec.resources[g.res] = ResSpec::Buffer { format: translate::FORMAT_RT, dst_sel: 0 },
+            _ => {}
+        }
+    }
+    spec.addresses = addressable(&planned.plan);
+    Ok(())
+}
+
 /// Whether a stage has a buffer or a global base: the resources the dyn_buffers form reads by device address.
 fn addressable(plan: &Plan) -> bool {
     plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global))
@@ -1096,6 +1134,7 @@ impl NativeStages {
         self.stand_now.extend(facts.stood.iter().copied());
         spec.resources = facts.spec_resources.clone();
         Self::depth_views(mem, &planned, &facts.resources, &mut spec);
+        native_specs(&planned, &facts, &mut spec).map_err(failed)?;
         if one_form() {
             match kind {
                 StageKind::Vertex => spec.clip_planes = true,

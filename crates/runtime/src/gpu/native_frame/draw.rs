@@ -674,8 +674,8 @@ pub trait DrawDevice {
     }
     /// A bindless program's fixed push range (`bindless::PUSH_RANGE`): the two stages' SGPR bases, the draw's sequence number
     /// and the GPU refusal ring's address. The default is `push_sgpr_bases`.
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64) {
-        let _ = (seq, ring);
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64, sgpr: [u64; 2]) {
+        let _ = (seq, ring, sgpr);
         self.push_sgpr_bases(cb, layout, bases);
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
@@ -989,12 +989,14 @@ impl DrawDevice for VkDraw {
         push_set(cb, layout, tr::PUSH_SET, writes);
     }
 
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64) {
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, ring: u64, sgpr: [u64; 2]) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
         bytes[4..8].copy_from_slice(&bases[1].to_le_bytes());
         bytes[8..12].copy_from_slice(&seq.to_le_bytes());
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
+        bytes[24..32].copy_from_slice(&sgpr[0].to_le_bytes());
+        bytes[32..40].copy_from_slice(&sgpr[1].to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }
@@ -2802,6 +2804,8 @@ impl DrawLane {
         let mut jobs = Vec::with_capacity(job_count);
         let mut writes: Vec<DescWrite> = Vec::new();
         let mut sgpr_pc_used = false;
+        // The fixed layout: each stage's SGPR data is read by its device address, which the push constants hold.
+        let mut sgpr_addrs = [0u64; 2];
         for (si, (io, items, stage)) in [(Some(&pair.vertex), &v_items, GfxStage::Vertex), (pair.pixel.as_ref(), &p_items, GfxStage::Pixel)].into_iter().enumerate() {
             let Some(io) = io else { continue };
             let mut data = io.sgpr_data.clone();
@@ -2992,8 +2996,12 @@ impl DrawLane {
                     }));
                     up
                 };
-                let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
-                writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
+                if program.bindless {
+                    sgpr_addrs[si] = self.dev.address_of(up.buffer)? + up.offset;
+                } else {
+                    let range = if uniform { up.len.next_multiple_of(16) } else { up.len };
+                    writes.push(DescWrite::Buffer { binding, uniform, buffer: up.buffer, offset: up.offset, range });
+                }
             }
             sgpr_pc_used |= io.sgpr_pc.is_some();
             writes.extend(stage_writes);
@@ -3076,15 +3084,13 @@ impl DrawLane {
                 self.dev.bind_bindless_set(cb, program.pipeline_layout);
                 self.bindless_in = Some(cb);
             }
-            // A program with more descriptors than a push set holds has an ordinary set layout: its set is allocated for the
-            // draw, written and bound (the sets of a frame are all freed when the next frame starts).
-            if program.push {
-                self.dev.push_descriptors_bindless(cb, program.pipeline_layout, &writes);
-            } else {
-                self.dev.bind_set(cb, program.pipeline_layout, program.set_layout, tr::PUSH_SET, &writes)?;
+            // The fixed layout has no set of the program's own (no push descriptor, no set to allocate): every stage reads its data
+            // by the address in the push constants, so the draw makes no descriptor call. Each stage's data block starts at its
+            // address: the dword offset the shader adds is 0.
+            if !writes.is_empty() {
+                return Err(refusal::BINDING_MISMATCH);
             }
-            // Each stage's data block starts at its binding's offset: the dword offset the shader adds is 0.
-            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, cx.ring);
+            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, cx.ring, sgpr_addrs);
         } else {
             // A plain program with more descriptors than a push set holds (an image table is no part of this form) has an
             // ordinary set layout: its set is allocated for the draw, written and bound.

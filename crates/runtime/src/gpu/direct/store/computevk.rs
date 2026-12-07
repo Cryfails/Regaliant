@@ -98,10 +98,15 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
         return Err(bad("push_descriptors_over_limit"));
     }
     let flags = vk::DescriptorSetLayoutCreateFlags::from_raw(program.flags);
-    let set_layout = unsafe { c.device.create_descriptor_set_layout(
-        &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
-    ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?;
     let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
+    // The fixed layout is the bindless set and the one push range: no set of the program's own.
+    let set_layout = if bindless {
+        vk::DescriptorSetLayout::null()
+    } else {
+        unsafe { c.device.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().flags(flags).bindings(&bindings), None,
+        ) }.map_err(|e| Refusal::with(refusal::LAYOUT, format!("{e:?}")))?
+    };
     let table = if bindless {
         match crate::gpu::native_frame::bindless::set_layout() {
             Ok(l) => l,
@@ -116,7 +121,7 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
     let both = [table, set_layout];
     let own = [set_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
-        .set_layouts(if bindless { &both } else { &own })
+        .set_layouts(if bindless { &both[..1] } else { &own })
         .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] });
     match unsafe { c.device.create_pipeline_layout(&info, None) } {
         Ok(layout) => Ok((set_layout, layout)),
@@ -138,7 +143,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     let table = if bindless { crate::gpu::native_frame::bindless::set_layout().unwrap_or_default() } else { vk::DescriptorSetLayout::null() };
     let both = [table, set_layout];
     let interface = Interface {
-        set_layouts: &both[usize::from(!bindless)..],
+        set_layouts: if bindless { &both[..1] } else { &both[1..] },
         push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] },
         layout_generation: 0,
     };

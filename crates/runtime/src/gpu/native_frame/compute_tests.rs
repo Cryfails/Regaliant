@@ -880,7 +880,7 @@ mod seam_consumer {
         fn bind_table(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _recording: u64) {
             self.0.lock().binds += 1;
         }
-        fn push_ring(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64) {
+        fn push_fixed(&mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, seq: u32, ring: u64, _sgpr: u64) {
             self.0.lock().pushes.push((seq, ring));
         }
         fn address_of(&mut self, buffer: vk::Buffer) -> Result<u64, &'static str> {

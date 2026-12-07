@@ -42,6 +42,12 @@ pub(super) fn compute_push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRa
 /// address-mode buffer). No wildcard arm: a new `BindingKind` does not build until it is placed.
 fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, u32)> {
     use vk::DescriptorType as T;
+    // The fixed layout (`Spec::bindless`): no descriptor of the program's own. Its images and samplers are elements of the
+    // bindless set, its SGPR data and buffers are read by device address (push constants and the data's address entries); a
+    // binding of any other kind is refused by the translator (`layout_fixed_unsupported`).
+    if bindless {
+        return None;
+    }
     match kind {
         // A bindless translation's images and samplers are elements of the bindless set, no descriptors of the program's own.
         BindingKind::Image(_) | BindingKind::ImageAlt(_) | BindingKind::StorageImage(_) | BindingKind::Sampler(_) | BindingKind::CompareSampler(_)

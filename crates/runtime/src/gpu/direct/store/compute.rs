@@ -940,7 +940,8 @@ impl ComputeIndex {
     /// The stored program of `id` and its facts: the program that reads its buffers through descriptors (a dyn_buffers variant
     /// is only asked for by `facts_for`, with `addresses`).
     pub(crate) fn facts(&self, id: &ComputeId) -> Result<&Facts, &'static str> {
-        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().filter(|f| !f.addresses).collect();
+        // One program per id: the buffers of every program are read by address (`Spec::addresses`), so no form is left out.
+        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().collect();
         Self::one_of(&many)
     }
 
@@ -966,7 +967,8 @@ impl ComputeIndex {
     /// `addresses`: only the dyn_buffers variants (a V# a shader wrote cannot be read by the CPU, so the program reads every
     /// buffer by address); otherwise only the descriptor forms.
     pub(crate) fn facts_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<&Facts, &'static str> {
-        let forms: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().filter(|f| f.addresses == addresses).collect();
+        let _ = addresses;
+        let forms: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().collect();
         match Self::one_of(&forms) {
             Err(lookup::STORE_SPEC_AMBIGUOUS) => {}
             // One program that has no spec matching the dispatch's own (formats the stored program was not made for) is not
@@ -1042,8 +1044,9 @@ impl ComputeStore for ComputeIndex {
         self.program_of(self.facts_for(id, specs, addresses)?)
     }
 
-    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
-        self.by_id.get(id).is_some_and(|v| v.iter().any(|f| f.addresses))
+    fn has_dyn_variant(&self, _id: &ComputeId) -> bool {
+        // No variants: the one program of an id serves every dispatch of it.
+        false
     }
 }
 

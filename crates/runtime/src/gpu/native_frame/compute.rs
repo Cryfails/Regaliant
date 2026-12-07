@@ -1098,7 +1098,16 @@ pub fn num_class(format: u16) -> NumClass {
 /// checks a dispatch against. A raw buffer (the program does not read its format) gives (0, 0), a formatted one the
 /// V#'s format and swizzle.
 pub fn buffer_spec(formatted: bool, v: &Vsharp) -> ResSpec {
-    if formatted { ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }
+    // One spec for every V# of a program (no variants): a formatted buffer takes its format and swizzle from its V# at run time
+    // (`FORMAT_RT`). A format with no run-time form (`rdna::translate::rt_format_entry` is 0) keeps its own format, which no
+    // stored program has: the dispatch is refused by the lookup's name.
+    if !formatted {
+        ResSpec::Buffer { format: 0, dst_sel: 0 }
+    } else if rdna::translate::rt_format_entry(v.format as u16) != 0 {
+        ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }
+    } else {
+        ResSpec::Buffer { format: v.format, dst_sel: v.dst_sel }
+    }
 }
 
 /// The spec of an image resource, by the same single rule: the dimension of the T#'s TYPE (`ImageDim::from_type`,
@@ -2049,7 +2058,8 @@ impl SeamCompute {
         // images and samplers are elements of the bindless table, not bindings of its own set.
         // A program that reads its buffers by address has no descriptor for them either.
         let pushed = bound.iter().filter(|b| match b { Bound::Buffer { .. } => !addressed, Bound::Mips { .. } => true, _ => !bindless }).count();
-        if 1 + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
+        // The fixed layout has no descriptor for the SGPR block either (its device address is a push constant).
+        if usize::from(!bindless) + pushed + usize::from(slots.watchdog.is_some()) != slots.bindings as usize {
             return Err(Why::at(refusal::BINDING_UNFILLED, at.packet));
         }
         if run_all {

@@ -76,7 +76,8 @@ pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u
 /// (`native_frame::bindless::PUSH_RANGE`), no set of the program's own. Its record fields: no set layout flags, a push range
 /// the stages read their SGPR data offset from, no descriptor bindings.
 pub(crate) fn native_layout() -> (u32, bool, Vec<Binding>) {
-    (0, true, Vec::new())
+    // The record's `push` is true and so its set layout flags say push (`Program::validate`); no set is made from them.
+    (vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw(), true, Vec::new())
 }
 
 /// `layout` over the translations' outputs alone (what the layout is made of), each with its `Spec::bindless`.

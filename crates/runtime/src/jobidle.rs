@@ -45,8 +45,29 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 /// [sleeps, ns asleep, watcher changes, failed takes, jobs run after a
 /// sleep, jobs run, the workers' own cycles in streaks that ended in a job
 /// (`DS_IDLE_CENSUS=1`: polling, watching and the sleeps' overhead), wakes
-/// sent at a job's run, at a label, and sleeps ended by a wake].
-static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// sent at a job's run, at a label, sleeps ended by a wake, and wakes left
+/// out while a worker was looking (`wake_idle`)].
+static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// The workers looking for work, awake: in a streak without work that has not
+/// slept yet (its first `job_idle` us).
+static LOOKING: AtomicU32 = AtomicU32::new(0);
+
+/// `DS_JOB_WAKE_IDLE=1`: no sleeper woken while a worker is looking (it takes
+/// what came itself).
+fn wake_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_JOB_WAKE_IDLE").ok().as_deref() == Some("1"))
+}
+
+/// A wake asked for: left out while a worker is looking (`wake_idle`).
+fn wake_wanted() -> bool {
+    if wake_idle() && LOOKING.load(Ordering::Relaxed) != 0 {
+        STATS[10].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
 
 /// `DS_JOB_WAKE`: 2 (the default) sleepers woken at a job's run and at the
 /// GPU's labels, 1 at a job's run only, 0 none (the watcher's alone).
@@ -104,7 +125,7 @@ fn wake_one(why: usize) {
 /// The GPU's results landed in guest memory (a label, `cp::native_guest_write`):
 /// a job waiting on them may run now.
 pub fn wake_label() {
-    if wake_mode() >= 2 && ASLEEP.load(Ordering::Relaxed) != 0 {
+    if wake_mode() >= 2 && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {
         wake_one(8);
     }
 }
@@ -153,6 +174,7 @@ fn nothing_found() {
     let mut st = STREAK.with(Cell::get);
     if st.since == 0 {
         st.since = now;
+        LOOKING.fetch_add(1, Ordering::Relaxed);
         if crate::gpu::threadcpu::idle_census() {
             st.cycles = crate::gpu::threadcpu::own_cycles();
         }
@@ -177,6 +199,9 @@ fn nothing_found() {
         STREAK.with(|c| c.set(st));
         STATS[2].fetch_add(1, Ordering::Relaxed);
         return;
+    }
+    if !st.slept {
+        LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     let t = std::time::Instant::now();
     let d = std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1));
@@ -223,13 +248,16 @@ pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
-        if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 {
+        if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 && wake_wanted() {
             wake_one(7);
         }
     }
     let st = STREAK.with(Cell::get);
     if st.since == 0 && st.watching == 0 {
         return;
+    }
+    if st.since != 0 && !st.slept {
+        LOOKING.fetch_sub(1, Ordering::Relaxed);
     }
     if st.watching != 0 {
         WATCHED.store(false, Ordering::Release);
@@ -251,7 +279,7 @@ pub fn status() -> String {
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     format!(
-        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label{census}\n",
+        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label, {} left out while a worker looked{census}\n",
         crate::gpu::tune::job_idle(),
         crate::gpu::tune::job_sleep(),
         crate::gpu::tune::job_watch(),
@@ -264,6 +292,7 @@ pub fn status() -> String {
         v[4],
         v[2],
         v[7],
-        v[8]
+        v[8],
+        v[10]
     )
 }

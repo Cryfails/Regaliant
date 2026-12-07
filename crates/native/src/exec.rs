@@ -77,8 +77,10 @@ pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 /// The mirror's pages bound by the records' buffer claims (`Exec::place`), bytes: 0 by V#s'
 /// ranges, 1 by global pointers with an extent the translator found, 2 by global pointers
-/// without one (the writer's default 256 MiB, clamped to the registry's extent).
-pub static MIRROR_GROWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// without one (the writer's default 256 MiB, clamped to the registry's extent), 3 the part of 0
+/// by V#s the program writes (all of it in the walks of 2026-12-07: the read-only ones' pages
+/// the takes bind first).
+pub static MIRROR_GROWN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The most of the mirror a read-only global pointer without an extent the translator found
 /// claims (`Exec::place`): the pages the takes copy for it (the walk's `RANGE_CAP`, 64 MiB from
@@ -2044,6 +2046,9 @@ impl Exec {
             if grew > 0 {
                 let k = if matches!(res.kind, ResKind::Buffer) { 0 } else if res.extent.is_some() { 1 } else { 2 };
                 MIRROR_GROWN[k].fetch_add(grew * self.mirror.page, std::sync::atomic::Ordering::Relaxed);
+                if k == 0 && res.written {
+                    MIRROR_GROWN[3].fetch_add(grew * self.mirror.page, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             self.mirror.device_address(va)
         } else {

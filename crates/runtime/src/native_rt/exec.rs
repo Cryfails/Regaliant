@@ -5407,7 +5407,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB ({} MiB of it written ones'), their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5442,6 +5442,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
             v.iter().take(8).map(|&(k, b)| format!("{} {} MiB", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), b >> 20)).collect::<Vec<_>>().join(", ")
         },
         ::native::exec::MIRROR_GROWN[0].load(Ordering::Relaxed) >> 20,
+        ::native::exec::MIRROR_GROWN[3].load(Ordering::Relaxed) >> 20,
         ::native::exec::MIRROR_GROWN[1].load(Ordering::Relaxed) >> 20,
         ::native::exec::MIRROR_GROWN[2].load(Ordering::Relaxed) >> 20,
         {
@@ -11947,17 +11948,26 @@ impl Run {
                     let t = touch_map();
                     let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
                     let mut n = [0u64; 6];
+                    // (The pages never touched by their engine allocator, MiB.)
+                    let mut never = [0u64; 256];
                     if self.ex.mirror.base == SPAN_BASE && self.ex.mirror.page == 1 << TOUCH_SHIFT {
                         for g in self.ex.mirror.bound_pages() {
                             let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
                             let i = if last == 0 { 5 } else if last + 2 >= now { 0 } else if last + 8 >= now { 1 } else if last + 30 >= now { 2 } else if last + 120 >= now { 3 } else { 4 };
                             n[i] += 1;
+                            if i == 5 {
+                                never[crate::engine::owner(SPAN_BASE + (g << TOUCH_SHIFT)) as usize] += 1;
+                            }
                         }
                     }
                     let m = |k: u64| (k << TOUCH_SHIFT) >> 20;
-                    format!("{}, {}, {}, {}, {}, {}", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
+                    let names = crate::engine::names();
+                    let mut nv: Vec<(usize, u64)> = never.iter().copied().enumerate().filter(|x| x.1 > 0).collect();
+                    nv.sort_by_key(|x| std::cmp::Reverse(x.1));
+                    let nv = nv.iter().take(6).map(|&(k, c)| format!("{} {}", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), m(c))).collect::<Vec<_>>().join(", ");
+                    format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
-                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.ex.stats.mirror_moved_pages, self.ex.stats.mirror_blocks_freed, self.ex.stats.binds_after_work, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.ex.stats.mirror_moved_pages, self.ex.stats.mirror_blocks_freed, self.ex.stats.binds_after_work, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), self.ex.stats.marks_zeroed >> 20);
             }
         }
         self.last_rep = Some(cur);

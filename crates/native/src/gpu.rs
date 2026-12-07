@@ -262,8 +262,10 @@ pub const MARKS_BLOCK: u64 = 16 << 20;
 
 /// The written-bit map in a sparse buffer of its own (`Gpu::marks_map`, NATIVE-DESIGN.md 11):
 /// its bit words (a bit a dword of guest memory from `window` on) bound for each mirror page
-/// when that page is first bound, never unbound, so a 64 KiB page of the map serves 2 MiB of the
-/// mirror; its tail (the page bits, the touched-page list and the rest) bound whole when it is
+/// when that page is first bound, so a 64 KiB page of the map serves 2 MiB of the mirror, and
+/// given back once none of those 2 MiB is bound (`uncover_window`; `DS_NATIVE_MARKS_TRIM=0`
+/// keeps them: bound once, never given back, they held 176 MiB at a walk's peak for a mirror of
+/// 2.3 GB); its tail (the page bits, the touched-page list and the rest) bound whole when it is
 /// made. Pages newly bound are zeroed at the front of the executor's next submission
 /// (`take_fills`), which waits for the bind that binds them. Made dense, the map took ~1 GiB of
 /// video memory and as much commit (NATIVE-FINDINGS.md 2026-12-06 evening).
@@ -281,6 +283,13 @@ pub struct MarksMap {
     fills: Vec<(u64, u64)>,
     /// The map's bytes bound now.
     pub bytes: u64,
+    /// Each bit-word page bound now: its memory (block, offset); the slots pages given back left,
+    /// taken before new memory; the map's offset where its tail begins (never given back); and
+    /// the pages given back so far.
+    slot: std::collections::HashMap<u64, (u32, u64)>,
+    free: Vec<(u32, u64)>,
+    tail: u64,
+    pub given_back: u64,
 }
 
 impl MarksMap {
@@ -294,17 +303,29 @@ impl MarksMap {
             if w >= self.bound.len() || self.bound[w] & (1 << b) != 0 {
                 continue;
             }
-            if self.next + self.page > MARKS_BLOCK {
-                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "written-bit map block")?;
-                buf_note(m, false, MARKS_BLOCK, true, Some(std::panic::Location::caller()));
-                self.blocks.push(m);
-                self.next = 0;
-            }
-            let memory = *self.blocks.last().ok_or("no block")?;
             let at = mp * self.page;
-            self.pending.push(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory, memory_offset: self.next, flags: vk::SparseMemoryBindFlags::empty() });
-            self.next += self.page;
+            // (Given back and not yet unbound: the unbind dropped, the page bound again below.)
+            if let Some(i) = self.pending.iter().position(|x| x.resource_offset == at && x.memory == vk::DeviceMemory::null()) {
+                self.pending.remove(i);
+            }
+            let (bi, off) = match self.free.pop() {
+                Some(s) => s,
+                None => {
+                    if self.next + self.page > MARKS_BLOCK {
+                        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                        let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "written-bit map block")?;
+                        buf_note(m, false, MARKS_BLOCK, true, Some(std::panic::Location::caller()));
+                        self.blocks.push(m);
+                        self.next = 0;
+                    }
+                    let off = self.next;
+                    self.next += self.page;
+                    ((self.blocks.len() - 1) as u32, off)
+                }
+            };
+            let memory = *self.blocks.get(bi as usize).ok_or("no block")?;
+            self.pending.push(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory, memory_offset: off, flags: vk::SparseMemoryBindFlags::empty() });
+            self.slot.insert(mp, (bi, off));
             self.bound[w] |= 1 << b;
             self.bytes += self.page;
             match self.fills.last_mut() {
@@ -330,6 +351,47 @@ impl MarksMap {
     pub fn take_fills(&mut self) -> Vec<(u64, u64)> {
         std::mem::take(&mut self.fills)
     }
+
+    /// The bit-word pages serving guest bytes [guest, guest + len) given back where `bound(lo,
+    /// hi)` says no mirror page holding guest bytes of [lo, hi) is bound: unbound at the next
+    /// bind, their slots taken by later pages. Not the tail, nor a page bound or to be zeroed in
+    /// the batch not yet submitted (its fill would meet an unbound page).
+    fn uncover_window(&mut self, guest: u64, len: u64, bound: impl Fn(u64, u64) -> bool) {
+        let span = rdna::kernels::MARK_SPAN_BYTES;
+        let (lo, hi) = (guest.max(self.window), (guest + len).min(self.window + span));
+        if lo >= hi {
+            return;
+        }
+        // (A map page's bytes serve 32 times as many guest bytes.)
+        let serves = self.page * 32;
+        let (first, last) = ((lo - self.window) / serves, (hi - 1 - self.window) / serves);
+        for mp in first..=last {
+            let (w, b) = ((mp / 64) as usize, mp % 64);
+            let at = mp * self.page;
+            if w >= self.bound.len() || self.bound[w] & (1 << b) == 0 || at + self.page > self.tail {
+                continue;
+            }
+            let g0 = self.window + mp * serves;
+            if bound(g0, g0 + serves) {
+                continue;
+            }
+            if self.pending.iter().any(|x| x.resource_offset == at) || self.fills.iter().any(|f| f.0 < at + self.page && at < f.0 + f.1) {
+                continue;
+            }
+            let Some(s) = self.slot.remove(&mp) else { continue };
+            self.pending.push(vk::SparseMemoryBind { resource_offset: at, size: self.page, memory: vk::DeviceMemory::null(), memory_offset: 0, flags: vk::SparseMemoryBindFlags::empty() });
+            self.free.push(s);
+            self.bound[w] &= !(1 << b);
+            self.bytes -= self.page;
+            self.given_back += 1;
+        }
+    }
+}
+
+/// `DS_NATIVE_MARKS_TRIM=0`: the written-bit map's pages never given back (`MarksMap`).
+fn marks_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MARKS_TRIM").ok().as_deref() != Some("0"))
 }
 
 /// The mirror's binds and the written-bit map's, for one `vkQueueBindSparse`, and the sparse
@@ -503,7 +565,33 @@ impl Mirror {
             self.live[bi as usize] -= 1;
             self.free_by[bi as usize].push(off);
         }
+        // (The written-bit map's pages that served only pages given back, given back too.)
+        if marks_trim() {
+            if let Some(mut m) = self.marks.take() {
+                for &p in pages {
+                    let g = self.base + p * self.page;
+                    m.uncover_window(g, self.page, |lo, hi| self.any_bound(lo, hi));
+                }
+                self.marks = Some(m);
+            }
+        }
         self.free_empty()
+    }
+
+    /// Whether any page holding guest bytes of [lo, hi) is bound now.
+    fn any_bound(&self, lo: u64, hi: u64) -> bool {
+        let (lo, hi) = (lo.max(self.base), hi.min(self.base + self.size));
+        if lo >= hi {
+            return false;
+        }
+        let (first, last) = ((lo - self.base) / self.page, (hi - 1 - self.base) / self.page);
+        let (w0, w1) = ((first / 64) as usize, (last / 64) as usize);
+        (w0..=w1.min(self.bound.len().saturating_sub(1))).any(|w| {
+            let a = if w == w0 { first % 64 } else { 0 };
+            let z = if w == w1 { last % 64 } else { 63 };
+            let m = (u64::MAX >> (63 - (z - a))) << a;
+            self.bound[w] & m != 0
+        })
     }
 
     /// The blocks no page uses any more but the last (new pages' bump block): out of the mirror,
@@ -1983,7 +2071,7 @@ impl Gpu {
             return Ok(None);
         };
         let pages = size.div_ceil(req.alignment);
-        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), fills: Vec::new(), bytes: 0 };
+        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), fills: Vec::new(), bytes: 0, slot: std::collections::HashMap::new(), free: Vec::new(), tail: dense_from, given_back: 0 };
         m.cover(self, dense_from, size)?;
         Ok(Some(m))
     }

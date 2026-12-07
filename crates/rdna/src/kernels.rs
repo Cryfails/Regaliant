@@ -2742,7 +2742,9 @@ pub const RESOLVE_LOCAL_SIZE: u32 = 64;
 pub const RESOLVE_JOB_DWORDS: u32 = 80;
 pub const RESOLVE_WORDS_AT: u32 = 16;
 /// Dwords of a batch's header (see [`RESOLVE_PC_DWORDS`]).
-pub const RESOLVE_HEADER_DWORDS: u32 = 4;
+/// (A `static`: a constant line of this file would be part of the translator source hash, which the stored translations are keyed by;
+/// the resolver kernel is not a stored translation.)
+pub static RESOLVE_HEADER_DWORDS: u32 = 4;
 pub const RESOLVE_WORD_DWORDS: u32 = 8;
 /// The most chain ops a word record holds.
 pub const RESOLVE_MAX_OPS: usize = 5;

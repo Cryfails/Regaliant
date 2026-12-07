@@ -179,6 +179,10 @@ impl ComputeStore for SavedStore {
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.compute.compute_for(id, specs, addresses).map_err(|n| self.named_miss(id, n))
     }
+
+    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
+        self.compute.has_dyn_variant(id)
+    }
 }
 
 impl ComputeSlotSource for SavedStore {
@@ -208,6 +212,10 @@ impl ComputeStore for Arc<SavedStore> {
 
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         (**self).compute_for(id, specs, addresses)
+    }
+
+    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
+        (**self).has_dyn_variant(id)
     }
 }
 

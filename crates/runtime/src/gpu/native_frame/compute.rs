@@ -653,6 +653,14 @@ pub trait ComputeStore: Send + Sync {
         let _ = (specs, addresses);
         self.compute(id)
     }
+
+    /// Whether the store holds a dyn_buffers variant of the program `id` (the form that reads its buffers by device address:
+    /// what a dispatch whose V# a shader of the frame wrote needs, even where a descriptor form of the id is the only one
+    /// `compute` finds).
+    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
+        let _ = id;
+        false
+    }
 }
 
 /// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
@@ -1438,20 +1446,40 @@ impl SeamCompute {
             refusal::STORE_MISS => Why::new(cx.shaders.compute_refusal(at.packet).unwrap_or(name)),
             _ => Why::new(name),
         };
-        let (prog, specs) = match cx.shaders.compute(&id) {
-            Ok(p) => (p, None),
-            Err(refusal::STORE_SPEC_AMBIGUOUS) => {
-                // A descriptor a shader of the frame wrote has no spec here (`None`): the stored variant's is taken, and only
-                // when one variant fits (the dyn_buffers ones, when a V# is written by a shader).
-                let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
-                let prog = cx.shaders.compute_for(&id, &specs, addresses).map_err(|n| match n {
-                    refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
-                    refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS if addresses => dyn_miss(&id, at.packet),
-                    n => missed(cx, n),
-                })?;
-                (prog, Some((specs, addresses)))
+        // A program that has a dyn_buffers variant and a V# a shader of the frame wrote: only the variant can serve the dispatch,
+        // whatever the descriptor form's lookup finds (`compute` answers the one plain program of the id). A pre-pass that fails
+        // is left to the checks below, which name it.
+        let dyn_pick = if cx.shaders.has_dyn_variant(&id) {
+            match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
+                Ok((specs, true)) => Some(specs),
+                _ => None,
             }
-            Err(n) => return Err(missed(cx, n)),
+        } else {
+            None
+        };
+        let (prog, specs) = if let Some(specs) = dyn_pick {
+            let prog = cx.shaders.compute_for(&id, &specs, true).map_err(|n| match n {
+                refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
+                refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS => dyn_miss(&id, at.packet),
+                n => missed(cx, n),
+            })?;
+            (prog, Some((specs, true)))
+        } else {
+            match cx.shaders.compute(&id) {
+                Ok(p) => (p, None),
+                Err(refusal::STORE_SPEC_AMBIGUOUS) => {
+                    // A descriptor a shader of the frame wrote has no spec here (`None`): the stored variant's is taken, and only
+                    // when one variant fits (the dyn_buffers ones, when a V# is written by a shader).
+                    let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
+                    let prog = cx.shaders.compute_for(&id, &specs, addresses).map_err(|n| match n {
+                        refusal::STORE_SPEC_AMBIGUOUS if specs.iter().any(Option::is_none) => Why::at(ring_name(rc::CODE_DESC_GPU_VARIANT_AMBIGUOUS), at.packet),
+                        refusal::STORE_SPEC_UNMATCHED | refusal::STORE_MISS if addresses => dyn_miss(&id, at.packet),
+                        n => missed(cx, n),
+                    })?;
+                    (prog, Some((specs, addresses)))
+                }
+                Err(n) => return Err(missed(cx, n)),
+            }
         };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {

@@ -1000,6 +1000,10 @@ impl ComputeStore for ComputeIndex {
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts_for(id, specs, addresses)?)
     }
+
+    fn has_dyn_variant(&self, id: &ComputeId) -> bool {
+        self.by_id.get(id).is_some_and(|v| v.iter().any(|f| f.addresses))
+    }
 }
 
 impl ComputeSlotSource for ComputeIndex {

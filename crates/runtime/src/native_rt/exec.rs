@@ -14986,6 +14986,11 @@ impl Run {
                         for (k, b) in by.iter().enumerate() {
                             EXEC_MIRROR_OWNERS[k].store(*b, Ordering::Relaxed);
                         }
+                        // (The rings' bytes in flight at most since the last line, for their sizes:
+                        // NATIVE-DESIGN.md 11.)
+                        let pk = std::mem::take(&mut self.ex.stats.ring_peaks);
+                        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+                        crate::info!("native exec: the rings' bytes in flight at most in the last 300 flips: the records' {:.1} of {} MiB, staging {:.1} of {} MiB, the guard's {:.1} of {} MiB ({} laps of the guard's so far, {} waits for a ring's room)", mib(pk[0]), ::native::exec::ring_bytes() >> 20, mib(pk[1]), ::native::exec::staging_bytes() >> 20, mib(pk[2]), ::native::exec::guard_bytes() >> 20, self.ex.stats.guard_laps, self.ex.stats.ring_waits);
                     }
                 }
                 let mark = WINDOW_MARK_EXEC.lock().take();

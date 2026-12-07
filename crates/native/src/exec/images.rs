@@ -1464,6 +1464,7 @@ impl Exec {
     }
 
     /// The bytes of a level of `img` once the work recorded so far is done.
+    #[track_caller]
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
         if level >= img.desc.levels.max(1) {
             return Err(format!("level {level} past the image's {}", img.desc.levels));

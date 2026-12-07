@@ -17,8 +17,12 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, Execut
 
 /// Workgroup size of the guard pass (a record per invocation).
 pub const GUARD_LOCAL: u32 = 64;
-/// The scratch ring the guarded copies go to.
-pub const GUARD_SCRATCH_BYTES: u64 = 64 << 20;
+/// The scratch ring the guarded copies go to, in video memory: 64 MiB until 2026-12-07, when at
+/// most 0.2 MiB of it was in flight in a walk (NATIVE-FINDINGS.md 2026-12-07). Its laps wait
+/// only for the submissions that read the bytes written again (`RingMarks`).
+pub fn guard_bytes() -> u64 {
+    8 << 20
+}
 /// The push constants' dwords: the records' device address (low, high), the
 /// copy's, the record count, the stride in dwords, the dwords a record has
 /// (3 a dispatch's, 4 a draw's, 5 an indexed draw's), the limit (low,
@@ -36,6 +40,8 @@ pub(super) struct Guard {
     head: u64,
     /// The last allocation's records' end and stride (`guard_alloc`'s `follow`).
     last: Option<(u64, u32)>,
+    /// The submissions that read the ring's bytes, without the lanes (`guard_alloc`).
+    marks: super::RingMarks,
 }
 
 /// A guard pass not yet recorded (`Exec::guard_alloc`): its push constants and groups.
@@ -228,10 +234,10 @@ impl Exec {
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * PC_DWORDS }];
         let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| format!("the guard's layout: {e:?}"))?;
         let (pipeline, _) = self.gpu.compute_pipeline(&guard_spirv(), layout)?;
-        let scratch = self.gpu.buffer_usage(GUARD_SCRATCH_BYTES, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        let scratch = self.gpu.buffer_usage(guard_bytes(), false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
         let counts = self.gpu.buffer(64, true)?;
         unsafe { std::ptr::write_bytes(counts.ptr, 0, 64) };
-        Ok(Guard { pipeline, layout, scratch, counts, head: 0, last: None })
+        Ok(Guard { pipeline, layout, scratch, counts, head: 0, last: None, marks: super::RingMarks::default() })
     }
 
     /// The guard pass over `n` records of `stride` bytes at guest address
@@ -264,22 +270,47 @@ impl Exec {
         // stride`, into the first dwords of the records placed right after it by the next draw's
         // guard pass, which runs beside it: a candidate for the garbage over the courtyard while
         // `follow` was on, NATIVE-FINDINGS.md 2026-12-01; the 64-byte rounding had hidden it.)
-        let at = if follow && stride % 4 == 0 && stride as u64 >= 4 * words as u64 && exact >= 4 * words as u64 { self.guard.as_ref().and_then(|g| g.last.filter(|&(e, s)| s == stride && e + exact <= GUARD_SCRATCH_BYTES).map(|(e, _)| e)) } else { None };
+        let at = if follow && stride % 4 == 0 && stride as u64 >= 4 * words as u64 && exact >= 4 * words as u64 { self.guard.as_ref().and_then(|g| g.last.filter(|&(e, s)| s == stride && e + exact <= guard_bytes()).map(|(e, _)| e)) } else { None };
         let bytes = if at.is_some() { exact } else { exact.max(4 * words as u64).next_multiple_of(64) };
-        if bytes > GUARD_SCRATCH_BYTES {
+        if bytes > guard_bytes() {
             return Err(format!("indirect records of {bytes} bytes for the guard"));
         }
-        // (The ring wraps once every copy in it has been read: all the work first.)
-        if at.is_none() && self.guard.as_ref().is_some_and(|g| g.head.next_multiple_of(64) + bytes > GUARD_SCRATCH_BYTES) {
-            self.wait_idle()?;
+        // (The ring wraps: its lap's last copies submitted, then each of its bytes written again
+        // once the submission that read them is done (`RingMarks`), as the records' ring. With
+        // the lanes, whose submissions are not marked here, after all the work.)
+        let lanes = self.lane_other.is_some() || self.lane == 1;
+        if at.is_none() && self.guard.as_ref().is_some_and(|g| g.head.next_multiple_of(64) + bytes > guard_bytes()) {
+            if lanes {
+                self.wait_idle()?;
+                if let Some(g) = self.guard.as_mut() {
+                    g.marks = super::RingMarks::default();
+                }
+            } else {
+                self.flush()?;
+                if let Some(g) = self.guard.as_mut() {
+                    g.marks.wrap();
+                }
+            }
             if let Some(g) = self.guard.as_mut() {
                 g.head = 0;
                 g.last = None;
             }
+            self.stats.guard_laps += 1;
+        }
+        let off = match self.guard.as_ref() {
+            Some(g) => at.unwrap_or(g.head.next_multiple_of(64)),
+            None => return Err("no guard".into()),
+        };
+        if !lanes {
+            if let Some(v) = self.guard.as_ref().and_then(|g| g.marks.need(off + bytes)) {
+                self.wait_ring(v)?;
+                if let Some(g) = self.guard.as_mut() {
+                    g.marks.passed(v);
+                }
+            }
         }
         let src_a = self.mirror.device_address(src);
         let Some(g) = self.guard.as_mut() else { return Err("no guard".into()) };
-        let off = at.unwrap_or(g.head.next_multiple_of(64));
         g.head = g.head.max(off + bytes);
         g.last = Some((off + exact, stride));
         let dst_a = g.scratch.address + off;
@@ -287,6 +318,23 @@ impl Exec {
         let pc: [u32; PC_DWORDS as usize] = [src_a as u32, (src_a >> 32) as u32, dst_a as u32, (dst_a >> 32) as u32, n, stride / 4, words, limit as u32, (limit >> 32) as u32, cnt_a as u32, (cnt_a >> 32) as u32];
         self.stats.guarded += 1;
         Ok((g.scratch.buffer, off, GuardJob { pc, groups: n.div_ceil(GUARD_LOCAL) }))
+    }
+
+    /// A submission (timeline value `value`, lane 0's) read the guard's ring up to its head.
+    pub(crate) fn guard_submitted(&mut self, value: u64) {
+        if self.lane_other.is_none() && self.lane == 0 {
+            if let Some(g) = self.guard.as_mut() {
+                g.marks.submitted(g.head, value);
+            }
+        }
+    }
+
+    /// The guard's ring's bytes in flight by timeline value `done` (`RingMarks::in_flight`).
+    pub(crate) fn guard_in_flight(&self, done: u64) -> u64 {
+        match self.guard.as_ref() {
+            Some(g) if self.lane_other.is_none() => g.marks.in_flight(g.head, guard_bytes(), done),
+            _ => 0,
+        }
     }
 
     /// Records guard passes (`guard_alloc`'s jobs), without the barrier after them (the caller's).

@@ -22,7 +22,7 @@ mod images;
 mod defer;
 // (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
-pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
+pub use guard::{guard_bytes, GUARD_DISPATCH, GUARD_DRAW};
 
 /// Called first on the executor's own threads (the submission thread, the recording worker): its
 /// user's placement of them (the runtime's `thread::pin_native`, `DS_NATIVE_AFFINITY`).
@@ -56,10 +56,13 @@ use defer::Cmds;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// The record ring's bytes (64 MiB until 2026-11-30: a heavy flip writes ~21,500 records, and with
-/// the GPU up to two flips behind the executor waited for the ring's room, `wait_ring` ~1.6% of its
-/// thread, run -045316).
-pub const RING_BYTES: u64 = 128 << 20;
+/// The record ring's bytes, and its copy's in video memory. 128 MiB from 2026-11-30 (64 before: a
+/// heavy flip wrote ~21,500 records and the executor waited for the ring's room, run -045316);
+/// 32 since 2026-12-07: what the GPU had not yet read was at most 6.2 MiB in a walk at the 8 GB
+/// card's budget (`Stats::ring_peaks`, NATIVE-FINDINGS.md 2026-12-07).
+pub fn ring_bytes() -> u64 {
+    32 << 20
+}
 
 /// What an image's making says when its format and shape are past the device's limits (the
 /// runtime binds a dummy view for it instead of leaving its command out).
@@ -263,8 +266,11 @@ pub const WB_TABLE_BLOCK: u64 = 16 << 10;
 
 /// Exact write-backs: the gathers whose heads are kept (`WbGather::heads`).
 pub const WB_HEADS: u64 = 4096;
-/// The staging ring's bytes (uploads and readbacks).
-pub const STAGING_BYTES: u64 = 256 << 20;
+/// The staging ring's bytes (uploads and readbacks; a texture's part larger than it is refused):
+/// up to 255 MiB of them in flight at the arrivals' fills (NATIVE-FINDINGS.md 2026-12-07).
+pub fn staging_bytes() -> u64 {
+    256 << 20
+}
 /// A rendering instance's targets (`Exec::open_pass`): draws with equal keys share one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PassKey {
@@ -285,6 +291,8 @@ struct RingMarks {
     lap: u64,
     marked: u64,
     marks: VecDeque<(u64, u64, u64)>,
+    /// The newest mark dropped as done (`passed`): its lap and head.
+    done_at: (u64, u64),
 }
 
 impl RingMarks {
@@ -312,7 +320,25 @@ impl RingMarks {
     /// The marks older than `v` (done) dropped.
     fn passed(&mut self, v: u64) {
         while self.marks.front().is_some_and(|m| m.2 < v) {
-            self.marks.pop_front();
+            if let Some(m) = self.marks.pop_front() {
+                self.done_at = (m.0, m.1);
+            }
+        }
+    }
+
+    /// The ring's bytes from the newest submission done by timeline value `done` to `head` (`size`
+    /// a lap): those the GPU may still read or not yet handed to it (`Stats::ring_peaks`).
+    fn in_flight(&self, head: u64, size: u64, done: u64) -> u64 {
+        let (lap, at) = self.marks.iter().rev().find(|m| m.2 <= done).map_or(self.done_at, |m| (m.0, m.1));
+        if lap == self.lap {
+            head.saturating_sub(at)
+        } else if lap + 1 == self.lap {
+            // (The lap before's bytes from there to its last submission's head: a lap ends where
+            // the next piece did not fit.)
+            let end = self.marks.iter().rev().find(|m| m.0 == lap).map_or(at, |m| m.1).max(at);
+            (end - at + head).min(size)
+        } else {
+            size
         }
     }
 }
@@ -1061,6 +1087,11 @@ pub struct Stats {
     pub markers: u64,
     /// Waits for all work because a ring wrapped.
     pub ring_waits: u64,
+    /// The rings' bytes in flight at most after a submission (`Exec::note_rings`): the records',
+    /// the staging's, the guard's. Their reader sets them back to zero.
+    pub ring_peaks: [u64; 3],
+    /// The guard's scratch ring's laps begun (`guard_alloc`).
+    pub guard_laps: u64,
     pub readback_bytes: u64,
     /// Images made zeroed (`images::zero_images`).
     pub images_zeroed: u64,
@@ -1746,6 +1777,8 @@ pub struct Exec {
     /// is not asked of the driver again. After a ring's wrap every record placed met its lap's
     /// mark and asked (`wait_ring` ~2% of the executor's busy time, runs -144437 and -144610).
     tl_done: [u64; 2],
+    /// The caller of `wait_idle` while it waits (the hitch census's note names it).
+    idle_site: Option<&'static std::panic::Location<'static>>,
     l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>, Vec<u64>)>,
     /// Each lane's next submission's wait on the other lane's timeline (`lane_wait`, and in the
     /// serial form every change of lane), and the lane-1 value lane 0's submissions have waited
@@ -1814,15 +1847,15 @@ impl Exec {
         // (`DS_NATIVE_RING_VRAM=1`: the records' ring in video memory the CPU maps. Every command's
         // shader reads its record from it, in system memory across the bus. The CPU only writes it.)
         let (ring, ring_vram) = if ring_vram_on() && !ring_copy_on() {
-            match gpu.buffer_vram_mapped(RING_BYTES) {
+            match gpu.buffer_vram_mapped(ring_bytes()) {
                 Ok(b) => (b, Ok(())),
-                Err(e) => (gpu.buffer(RING_BYTES, true)?, Err(e)),
+                Err(e) => (gpu.buffer(ring_bytes(), true)?, Err(e)),
             }
         } else {
-            (gpu.buffer(RING_BYTES, true)?, Err("off".to_string()))
+            (gpu.buffer(ring_bytes(), true)?, Err("off".to_string()))
         };
-        let ring_dev = if ring_copy_on() { Some(gpu.buffer(RING_BYTES, false)?) } else { None };
-        let staging = gpu.buffer(STAGING_BYTES, true)?;
+        let ring_dev = if ring_copy_on() { Some(gpu.buffer(ring_bytes(), false)?) } else { None };
+        let staging = gpu.buffer(staging_bytes(), true)?;
         // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
         // by the first command buffer, `cb_in`.)
         let zero = gpu.buffer(ZERO_BYTES + LOD_STATS_BYTES, false)?;
@@ -1854,7 +1887,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1892,7 +1925,7 @@ impl Exec {
         let mut marks_at = None;
         for b in &bindings {
             match b.kind {
-                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring_gpu(), RING_BYTES)),
+                K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.ring_gpu(), ring_bytes())),
                 K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.gds.buffer, self.gds.size)),
                 K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.watch.buffer, self.watch.size)),
                 K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, self.debug.buffer, self.debug.size)),
@@ -2127,7 +2160,7 @@ impl Exec {
             // work that may still read them is done: once a run.)
             self.flush_lane()?;
             self.reclaim(true)?;
-            let (rh, sh) = (RING_BYTES / 2, STAGING_BYTES / 2);
+            let (rh, sh) = (ring_bytes() / 2, staging_bytes() / 2);
             if self.ring_head > rh {
                 self.ring_marks.wrap();
                 self.ring_restart();
@@ -2268,6 +2301,8 @@ impl Exec {
         }
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);
+        self.guard_submitted(self.value);
+        self.note_rings();
         self.stats.submits += 1;
         Ok(())
     }
@@ -2409,7 +2444,10 @@ impl Exec {
                 let vals = [last.value];
                 vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for the executor's work")?;
                 self.stats.wait_ns += t.elapsed().as_nanos() as u64;
-                note_gpu_wait(t, "all of the executor's work done (its command buffers back)");
+                match self.idle_site {
+                    Some(l) => note_gpu_wait(t, &format!("all of the executor's work done (its command buffers back), for {}:{}", l.file().rsplit(['/', '\\']).take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/"), l.line())),
+                    None => note_gpu_wait(t, "all of the executor's work done (its command buffers back)"),
+                }
             }
             // (The join's last value: both lanes' work.)
             if let Some((s, v)) = self.join.as_ref().map(|j| (j.sem, j.value)).filter(|&(_, v)| v > 0) {
@@ -2421,6 +2459,7 @@ impl Exec {
             }
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }, "timeline value")?;
+        self.tl_done[0] = self.tl_done[0].max(done);
         // (Retirements keyed by the join's values when the lanes are joined there.)
         let rdone = match self.join.as_ref() {
             Some(j) => vkr(unsafe { self.gpu.device.get_semaphore_counter_value(j.sem) }, "the join's value")?,
@@ -3552,6 +3591,7 @@ impl Exec {
             // submission, which waits for this one.)
             self.st_marks.submitted(self.st_head, val);
             self.ring_marks.submitted(self.ring_head, val);
+            self.note_rings();
             // (Lane 1's work untimed: its counts not left to lane 0's next submission.)
             let _ = self.sub_what(0, 0);
             self.l1_in_flight.push_back((val, own, wjobs));
@@ -3572,6 +3612,8 @@ impl Exec {
         }
         self.st_marks.submitted(self.st_head, self.value);
         self.ring_marks.submitted(self.ring_head, self.value);
+        self.guard_submitted(self.value);
+        self.note_rings();
         self.stats.submits += 1;
         self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
@@ -3677,9 +3719,12 @@ impl Exec {
     }
 
     /// Submits what is recorded and waits for all of it.
+    #[track_caller]
     pub fn wait_idle(&mut self) -> Result<(), String> {
-        self.flush()?;
-        self.reclaim(true)
+        self.idle_site = Some(std::panic::Location::caller());
+        let r = self.flush().and_then(|()| self.reclaim(true));
+        self.idle_site = None;
+        r
     }
 
     /// A queue operation handed to the submission thread (started at the first).
@@ -3788,8 +3833,21 @@ impl Exec {
         Ok(self.st_base + lo)
     }
 
+    /// The rings' bytes in flight after a submission (`RingMarks::in_flight`, by the timeline
+    /// value last read, so at most what they are), kept as their peaks (`Stats::ring_peaks`).
+    fn note_rings(&mut self) {
+        let done = self.tl_done[(self.lane == 1) as usize];
+        let r = self.ring_marks.in_flight(self.ring_head, self.ring_size, done);
+        let s = self.st_marks.in_flight(self.st_head, self.st_size, done);
+        let g = self.guard_in_flight(done);
+        let p = &mut self.stats.ring_peaks;
+        p[0] = p[0].max(r);
+        p[1] = p[1].max(s);
+        p[2] = p[2].max(g);
+    }
+
     /// Waits for timeline value `v` before a ring's bytes are written again (`RingMarks`).
-    fn wait_ring(&mut self, v: u64) -> Result<(), String> {
+    pub(crate) fn wait_ring(&mut self, v: u64) -> Result<(), String> {
         // (A lane's ring regions hold its own timeline's values.)
         let tl = if self.lane == 1 { self.l1_timeline } else { self.timeline };
         let l = (self.lane == 1) as usize;
@@ -4304,6 +4362,7 @@ impl Exec {
 
     /// Reads the mirror's bytes at `guest` once all work recorded so far is
     /// done (unbound pages read zero).
+    #[track_caller]
     pub fn read(&mut self, guest: u64, out: &mut [u8]) -> Result<(), String> {
         if !self.mirror.contains(guest, out.len() as u64) {
             return Err(format!("a read of {} bytes at {guest:#x} outside the mirror", out.len()));

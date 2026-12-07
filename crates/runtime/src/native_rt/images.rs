@@ -1372,17 +1372,20 @@ impl Reg {
     /// (mips not streamed in), so that those parts take no video memory (`Exec::make_texture`;
     /// 1.8-2.7 GB of the textures' 3.3-4.6 GB on the 8 GB card's budget, NATIVE-FINDINGS.md
     /// 2026-12-06), else whole. Not one the GPU writes or may be given blocks or a page of
-    /// (`for_gpu`, `feed_new`, `page_for`): those whole from the start.
+    /// (`for_gpu`, `feed_new`, `page_for`): those whole from the start. With `tex_less` a
+    /// block-compressed texture of 512x512 or more is sparse, mapped all or not, and held
+    /// without its top level.
     fn make_new(&mut self, ex: &mut Exec, key: &ImageKey, d: &ImageDesc) -> Result<NImage, String> {
-        let sparse = super::tex::on()
+        let can = super::tex::on()
             && ex.gpu.sparse_image
             && !key.ty3d
             && !crate::gpu::images::is_depth(key.format)
             && !self.for_gpu(key)
             && !self.block_srcs.contains_key(&key.base)
-            && self.page_for(key).is_none()
-            && self.tex_raw(key).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).ok()).is_some_and(|p| !super::tex::whole_mapped(key.base, &p));
-        ex.make_texture(d, sparse)
+            && self.page_for(key).is_none();
+        let less = can && ::native::exec::tex_less() && ex.gpu.min_lod && block_format(key.format) && key.width >= 512 && key.height >= 512 && key.levels >= 2;
+        let sparse = can && self.tex_raw(key).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).ok()).is_some_and(|p| less || !super::tex::whole_mapped(key.base, &p));
+        ex.make_texture(d, sparse, less)
     }
 
     /// An image of `key` (`d`) over main's memory of it (`Images::share_source`), main's
@@ -1711,7 +1714,9 @@ impl Reg {
             self.zeroed_unread.insert(*key, self.now);
         }
         let raw = if gpu { None } else { self.tex_raw(key) };
-        let planned = raw.ok_or_else(|| "no T# of it".to_string()).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).map(|p| (r, std::sync::Arc::new(p))));
+        // (A texture held without its top level, `tex_less`: its parts from its second level.)
+        let low = u32::from(self.images.get(key).is_some_and(|i| i.n.top_left()));
+        let planned = raw.ok_or_else(|| "no T# of it".to_string()).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).map(|p| (r, std::sync::Arc::new(p.from_level(low)))));
         let filled = planned.and_then(|(raw, plan)| {
             let region = super::watch::watch(key.base, plan.size).ok_or("its memory not watchable")?;
             let img = &self.images.get(key).ok_or("no image")?.n;

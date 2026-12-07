@@ -175,6 +175,9 @@ pub struct Plan {
     block: bool,
     layers: u32,
     levels: u32,
+    /// The first level its parts begin at (1 for a texture held without its top level,
+    /// `native::exec::tex_less`).
+    first: u32,
     /// The guest bytes it spans.
     pub size: u64,
 }
@@ -191,12 +194,20 @@ impl Plan {
             }
             let l = tiling::layout_3d(t.sw_mode, el, key.width, key.height, key.layers).ok_or_else(|| format!("3D swizzle mode {}", t.sw_mode))?;
             let size = l.size();
-            return Ok(Plan { lay: Lay::D3(l), elem: 1 << el, block, layers: 1, levels: 1, size });
+            return Ok(Plan { lay: Lay::D3(l), elem: 1 << el, block, layers: 1, levels: 1, first: 0, size });
         }
         let (layers, levels) = (key.layers.max(1), key.levels.max(1));
         let l = tiling::layout(t.sw_mode, el, key.width, key.height, levels, block).ok_or_else(|| format!("swizzle mode {}", t.sw_mode))?;
         let size = l.size(layers);
-        Ok(Plan { lay: Lay::D2(l), elem: 1 << el, block, layers, levels, size })
+        Ok(Plan { lay: Lay::D2(l), elem: 1 << el, block, layers, levels, first: 0, size })
+    }
+
+    /// The same, its parts from level `first` on (a 2D texture's, below its last level).
+    pub fn from_level(mut self, first: u32) -> Plan {
+        if matches!(self.lay, Lay::D2(_)) && first < self.levels {
+            self.first = first;
+        }
+        self
     }
 
     /// Part `i`'s level and layer, the image's.
@@ -207,12 +218,12 @@ impl Plan {
 
     /// Its parts.
     pub fn parts(&self) -> usize {
-        self.levels as usize * self.layers as usize
+        (self.levels - self.first) as usize * self.layers as usize
     }
 
     /// Part `i`'s level and layer.
     fn at(&self, i: usize) -> (usize, u32) {
-        (i / self.layers as usize, (i % self.layers as usize) as u32)
+        (self.first as usize + i / self.layers as usize, (i % self.layers as usize) as u32)
     }
 
     /// Part `i`'s tiled bytes in guest memory: their offset from the base and length (a level in

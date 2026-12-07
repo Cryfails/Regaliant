@@ -72,12 +72,20 @@ pub struct Sparse {
     /// The bytes bound, and those a whole image holds.
     held: u64,
     full: u64,
+    /// Its top level never bound, its views sampling from the second (`tex_less`): until the
+    /// GPU writes it (`Exec::make_resident`).
+    top_left: bool,
 }
 
 impl NImage {
     /// Its video memory now: a sparse texture's bound bytes, else its own.
     pub fn held_bytes(&self) -> u64 {
         self.sparse.as_ref().map_or(self.bytes, |m| m.lock().unwrap_or_else(|e| e.into_inner()).held)
+    }
+
+    /// A texture held without its top level (`tex_less`).
+    pub fn top_left(&self) -> bool {
+        self.sparse.as_ref().is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).top_left)
     }
 
     /// A sparse texture's bound bytes and those of a whole image of it.
@@ -592,6 +600,11 @@ pub struct ImageArena {
     /// around `make_image` for its dummies, kept for the run: one in a slab kept that slab from
     /// emptying, its draining stuck there, run -203956).
     pub own_next: bool,
+    /// The texture made next is held without its top level where it can be (`make_texture`'s
+    /// `less`), and the textures so held so far and the bytes their top levels would take.
+    top_left_next: bool,
+    pub top_left_made: u64,
+    pub top_left_bytes: u64,
     /// No slab made ahead (`set_ahead`), and the spares freed unused so far.
     ahead_off: bool,
     pub ahead_freed: u64,
@@ -845,6 +858,19 @@ pub fn block_of(f: vk::Format) -> Option<(u32, u32, u32)> {
 /// held: the suspected root of the level load's intermittent fault (the fog's scattering volume
 /// NaN at its first frames over the level, kept by its frame-to-frame state; NATIVE.md), which
 /// main's nested blocks made more frequent.
+/// `DS_NATIVE_TEX_LESS=1` (for cards of 6 GB and less, an explicit trade-off the player picks,
+/// off by default): block-compressed textures of 512x512 and more held without their top level,
+/// sampled from their second (a view's lowest level, VK_EXT_image_view_min_lod), the top level
+/// neither filled nor given video memory: close up they look as the game's next level down.
+pub fn tex_less() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TEX_LESS").ok().as_deref() == Some("1"))
+}
+
+/// Views of a texture held without its top level that asked for its top level alone (a view's
+/// lowest level cannot lie past its last): given its second level instead (`image_view`).
+pub static TOP_ALONE_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn zero_images() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ZERO_IMAGES").ok().as_deref() != Some("0"))
@@ -861,10 +887,15 @@ impl Exec {
 
     /// A texture's image: with `sparse`, where the device and the format allow it, a sparse one
     /// (`Sparse`) whose parts get video memory only as they are filled (`bind_parts`): the mips
-    /// the title has not streamed in take none. Else `make_image`'s.
-    pub fn make_texture(&mut self, d: &ImageDesc, sparse: bool) -> Result<NImage, String> {
+    /// the title has not streamed in take none. With `less` too (`tex_less`), its top level
+    /// never bound and its views sampling from the second, where its top level lies below its
+    /// mip tail. Else `make_image`'s.
+    pub fn make_texture(&mut self, d: &ImageDesc, sparse: bool, less: bool) -> Result<NImage, String> {
         if sparse && self.gpu.sparse_image && super::submit_thread_on() {
-            match self.make_image_as(d, true) {
+            self.images.top_left_next = less && self.gpu.min_lod;
+            let r = self.make_image_as(d, true);
+            self.images.top_left_next = false;
+            match r {
                 Ok(n) => {
                     self.stats.sparse_made += 1;
                     return Ok(n);
@@ -1086,7 +1117,14 @@ impl Exec {
         let (c, mt) = (color.unwrap_or_default(), mt.unwrap_or(0));
         let g = c.format_properties.image_granularity;
         let tail_first = c.image_mip_tail_first_lod.min(levels);
-        let mut sp = Sparse { page, gran: (g.width, g.height), tail_first, layers, mt, bound: vec![false; (tail_first * layers) as usize], whole: false, ranges: Vec::new(), held: 0, full: req.size };
+        // (Its top level left out: only below the mip tail and with a level after it.)
+        let top_left = self.images.top_left_next && tail_first >= 1 && levels >= 2;
+        if top_left {
+            let (bw, bh) = (d.width.div_ceil(g.width) as u64, d.height.div_ceil(g.height) as u64);
+            self.images.top_left_made += 1;
+            self.images.top_left_bytes += bw * bh * page * layers as u64;
+        }
+        let mut sp = Sparse { page, gran: (g.width, g.height), tail_first, layers, mt, bound: vec![false; (tail_first * layers) as usize], whole: false, ranges: Vec::new(), held: 0, full: req.size, top_left };
         if tail_first < levels {
             let single = c.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
             let n = if single { 1 } else { layers } as u64;
@@ -1127,7 +1165,7 @@ impl Exec {
         let level_wh = |l: u32| ((d.width >> l).max(1), (d.height >> l).max(1));
         let mut todo: Vec<(u32, u32, u64)> = Vec::new();
         for &(l, y) in parts {
-            if l >= sp.tail_first || y >= sp.layers {
+            if l >= sp.tail_first || y >= sp.layers || (l == 0 && sp.top_left) {
                 continue;
             }
             let i = (l * sp.layers + y) as usize;
@@ -1189,10 +1227,12 @@ impl Exec {
     pub fn make_resident(&mut self, img: &NImage) -> Result<(), String> {
         let Some(m) = img.sparse.as_ref() else { return Ok(()) };
         let rest: Vec<(u32, u32)> = {
-            let sp = m.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sp = m.lock().unwrap_or_else(|e| e.into_inner());
             if sp.whole {
                 return Ok(());
             }
+            // (Written by the GPU: its top level held too, views made from here on sampling it.)
+            sp.top_left = false;
             let n = sp.layers;
             (0..sp.tail_first).flat_map(|l| (0..n).map(move |y| (l, y))).filter(|&(l, y)| !sp.bound[(l * n + y) as usize]).collect()
         };
@@ -1376,9 +1416,22 @@ impl Exec {
         let have = img.desc.levels.max(1);
         let base_level = base_level.min(have - 1);
         let levels = levels.clamp(1, have - base_level);
+        // (A texture held without its top level, `tex_less`: sampled from its second, a view of
+        // its top level alone given its second.)
+        let top_left = self.gpu.min_lod && img.top_left() && have >= 2;
+        let (base_level, levels) = if top_left && base_level == 0 && levels < 2 {
+            TOP_ALONE_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (1, 1)
+        } else {
+            (base_level, levels)
+        };
         let range = vk::ImageSubresourceRange { aspect_mask: img.aspect, base_mip_level: base_level, level_count: levels.max(1), base_array_layer: base_layer, layer_count: layers.max(1) };
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
-        let ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(view_type).format(format).components(if storage { vk::ComponentMapping::default() } else { components }).subresource_range(range).push_next(&mut usage);
+        let mut ci = vk::ImageViewCreateInfo::default().image(img.image).view_type(view_type).format(format).components(if storage { vk::ComponentMapping::default() } else { components }).subresource_range(range).push_next(&mut usage);
+        let mut min = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(1.0);
+        if top_left && base_level == 0 {
+            ci = ci.push_next(&mut min);
+        }
         vkr(unsafe { self.gpu.device.create_image_view(&ci, None) }, "image view")
     }
 
@@ -1452,12 +1505,14 @@ impl Exec {
     /// Copies `regions` of the staging ring (their buffer offsets `staging_block`'s) into `img`,
     /// after the work recorded before and before the work after (native textures' uploads).
     pub fn upload_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
-        // (Levels past the image's chain left out, `chain_levels`.)
+        // (Levels past the image's chain left out, `chain_levels`, and a texture's top level
+        // held without it, `tex_less`.)
         let have = img.desc.levels.max(1);
+        let low = u32::from(img.top_left());
         let kept: Vec<vk::BufferImageCopy>;
-        let regions = if regions.iter().any(|r| r.image_subresource.mip_level >= have) {
-            kept = regions.iter().filter(|r| r.image_subresource.mip_level < have).copied().collect();
-            self.stats.past_chain += (regions.len() - kept.len()) as u64;
+        let regions = if regions.iter().any(|r| r.image_subresource.mip_level >= have || r.image_subresource.mip_level < low) {
+            kept = regions.iter().filter(|r| r.image_subresource.mip_level < have && r.image_subresource.mip_level >= low).copied().collect();
+            self.stats.past_chain += regions.iter().filter(|r| r.image_subresource.mip_level >= have).count() as u64;
             &kept[..]
         } else {
             regions

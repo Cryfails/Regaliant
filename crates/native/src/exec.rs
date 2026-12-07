@@ -50,7 +50,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
 }
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{build_gfx, gpl_in_play, shared_sets_on, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
-pub use images::{block_of, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES};
+pub use images::{block_of, tex_less, ImageArena, ImageDesc, NImage, Paged, SLAB_BYTES, TOP_ALONE_VIEWS};
 use ash::vk;
 use defer::Cmds;
 use std::collections::VecDeque;

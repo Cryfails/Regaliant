@@ -70,6 +70,9 @@ pub struct Gpu {
     /// Sparse 2D images are available and enabled, their unbound parts read as zero: textures
     /// get video memory only for the parts the title has mapped (`Exec::make_texture`).
     pub sparse_image: bool,
+    /// VK_EXT_image_view_min_lod is enabled: a view's lowest level (textures held without their
+    /// top level, `exec::tex_less`).
+    pub min_lod: bool,
     /// VK_NV_shader_subgroup_partitioned is enabled (store marks' partitioned form,
     /// `Spec::marks_part`).
     pub partitioned: bool,
@@ -1485,6 +1488,18 @@ impl Gpu {
         }
         let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default().device_memory_report(true);
         let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(mem_report_cb));
+        // (A view's lowest level, VK_EXT_image_view_min_lod, with `exec::tex_less` where the
+        // device offers it: textures held without their top level are sampled from their second.)
+        let want_min_lod = crate::exec::tex_less() && has_ext(ash::ext::image_view_min_lod::NAME) && {
+            let mut q = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            q.min_lod == vk::TRUE
+        };
+        if want_min_lod {
+            ext_names.push(ash::ext::image_view_min_lod::NAME.as_ptr());
+        }
+        let mut min_lod_f = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
         // Graphics pipeline libraries (VK_EXT_graphics_pipeline_library with VK_KHR_pipeline_library):
         // graphics pipelines by stage, `exec::GfxLibs` (NATIVE-DESIGN.md 9 step 4), where the
         // device links them fast and lets the stages' interpolation differ.
@@ -1592,6 +1607,9 @@ impl Gpu {
         if want_report {
             dinfo = dinfo.push_next(&mut report_f).push_next(&mut report_ci);
         }
+        if want_min_lod {
+            dinfo = dinfo.push_next(&mut min_lod_f);
+        }
         if want_pbin {
             dinfo = dinfo.push_next(&mut m5);
             // (The extension's own structures, chained by hand.)
@@ -1651,7 +1669,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).

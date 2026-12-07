@@ -1334,7 +1334,7 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|_| failed("translate_failed"))?;
+        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| { if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG translate_failed: {e}"); } failed("translate_failed") })?;
         let plan_key = code.hash ^ u64::from(spec.user_sgprs) << 48 ^ u64::from(spec.user_base) << 56;
         let made = Arc::new(translated(&code.insts, out, plan, plan_key, spec_hash, spec));
         self.translations.entry((code.hash, spec_hash)).or_default().push(made.clone());

@@ -528,10 +528,11 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     };
     let mut spec = native_spec(&regs, wave64, specs);
     spec.bindless = bindless;
-    spec.addresses = addresses;
+    // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
+    spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
     let spec_words = spec.to_words();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
-        .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+        .map_err(|e| { if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG compute translate_refused: {e}"); } Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)) })?;
     if let Some(warning) = translated.out.warnings.first() {
         return Err(Refusal::with(refusal::TRANSLATOR_WARNING, normalized(warning)));
     }

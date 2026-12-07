@@ -134,7 +134,7 @@ pub mod tune {
         Tunable { name: "batch_cs", env: "DS_BATCH_CS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "job_idle", env: "DS_JOB_IDLE", default: 50, value: AtomicU64::new(UNSET) },
         Tunable { name: "job_sleep", env: "DS_JOB_SLEEP", default: 200, value: AtomicU64::new(UNSET) },
-        Tunable { name: "job_watch", env: "DS_JOB_WATCH", default: 2000, value: AtomicU64::new(UNSET) },
+        Tunable { name: "job_watch", env: "DS_JOB_WATCH", default: 0, value: AtomicU64::new(UNSET) },
         Tunable { name: "sgpr_ubo", env: "DS_SGPR_UBO", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "power_optout", env: "DS_POWER_OPTOUT", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "flip_grid", env: "DS_FLIP_GRID", default: 1, value: AtomicU64::new(UNSET) },
@@ -1219,7 +1219,8 @@ pub mod tune {
     }
 
     /// Microseconds one such worker at a time looks without sleeps (the
-    /// watch rotates; 0: no watcher; `job_idle`).
+    /// watch rotates; 0: no watcher, the default since the native line's
+    /// wakes, `jobidle`; `job_idle`).
     #[inline]
     pub fn job_watch() -> u64 {
         get(101)
@@ -3588,6 +3589,7 @@ pub fn profile_report() -> String {
         s.push_str(&crate::mem::host_calls_line());
         s.push_str(&crate::hle::kernel::timeouts_line());
         s.push_str(&crate::mem::ww_lines());
+        s.push_str(&crate::jobidle::status());
         return s;
     }
     let mut s = profile_summary();

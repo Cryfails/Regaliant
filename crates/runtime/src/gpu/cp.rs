@@ -1143,6 +1143,8 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
     if !crate::native_rt::own() {
         super::precache::invalidate(a, 4 * data.len() as u64);
     }
+    // (A job waiting on what landed may run now: a sleeping job worker looks.)
+    crate::jobidle::wake_label();
 }
 
 /// Main's caches over guest [a, a+len) invalidated after the native guest thread stored there

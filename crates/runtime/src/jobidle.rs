@@ -20,9 +20,21 @@
 //! (`titlefix`): `take_hook` at the end of a take's pass over one queue (the
 //! last queue's end is a failed take), `wait_hook` where the wait's scan
 //! found nothing, `run_hook` where the worker runs a job (it is busy again).
+//!
+//! The native line's wakes (`DS_JOB_WAKE`, NATIVE-FINDINGS.md 2026-12-07): a
+//! sleeping worker is woken when work may have come instead of one worker
+//! watching. A worker that starts a job wakes one sleeper (the jobs a job's
+//! end made runnable, or a burst, are taken by more hands at once, each taking
+//! one waking the next), and so does the GPU's label landing in guest memory
+//! (`cp::native_guest_write`, the jobs waiting on it). The watcher kept one
+//! worker looking without sleeps at all times: ~0.7 of a logical CPU, 105 and
+//! 103 of the workers' 85-91 ms of CPU a flip without it, on a 6-core PC's 12
+//! logical CPUs; without it and without wakes, the arrivals' window ran 4-6%
+//! slower in both pairs.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// The three hooks are in place (`titlefix::apply`).
 static READY: AtomicBool = AtomicBool::new(false);
@@ -30,8 +42,70 @@ static READY: AtomicBool = AtomicBool::new(false);
 static WATCHED: AtomicBool = AtomicBool::new(false);
 /// [sleeps, ns asleep, watcher changes, failed takes, jobs run after a
 /// sleep, jobs run, the workers' own cycles in streaks that ended in a job
-/// (`DS_IDLE_CENSUS=1`: polling, watching and the sleeps' overhead)].
-static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// (`DS_IDLE_CENSUS=1`: polling, watching and the sleeps' overhead), wakes
+/// sent at a job's run, at a label, and sleeps ended by a wake].
+static STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// `DS_JOB_WAKE`: 2 (the default) sleepers woken at a job's run and at the
+/// GPU's labels, 1 at a job's run only, 0 none (the watcher's alone).
+fn wake_mode() -> u32 {
+    static M: OnceLock<u32> = OnceLock::new();
+    *M.get_or_init(|| std::env::var("DS_JOB_WAKE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// The workers asleep in `nothing_found`, a bit each by slot, each slot's
+/// event, and the slots given out.
+static ASLEEP: AtomicU64 = AtomicU64::new(0);
+static WAKERS: [OnceLock<crate::thread::Waker>; 64] = [const { OnceLock::new() }; 64];
+static SLOTS: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// This worker's slot (u32::MAX: none yet; 64: none left).
+    static SLOT: Cell<u32> = const { Cell::new(u32::MAX) };
+}
+
+/// This worker's slot and its event, given out at its first sleep.
+fn my_slot() -> Option<u32> {
+    let mut s = SLOT.with(Cell::get);
+    if s == u32::MAX {
+        let n = SLOTS.fetch_add(1, Ordering::Relaxed);
+        s = if n < 64 {
+            let _ = WAKERS[n as usize].set(crate::thread::Waker::new());
+            n
+        } else {
+            64
+        };
+        SLOT.with(|c| c.set(s));
+    }
+    (s < 64).then_some(s)
+}
+
+/// One sleeping worker woken (the lowest slot asleep), if any sleeps; `why`
+/// the stat it counts in.
+fn wake_one(why: usize) {
+    let mut a = ASLEEP.load(Ordering::Acquire);
+    while a != 0 {
+        let b = a.trailing_zeros();
+        match ASLEEP.compare_exchange_weak(a, a & !(1u64 << b), Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                if let Some(w) = WAKERS[b as usize].get() {
+                    w.wake();
+                }
+                STATS[why].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Err(x) => a = x,
+        }
+    }
+}
+
+/// The GPU's results landed in guest memory (a label, `cp::native_guest_write`):
+/// a job waiting on them may run now.
+pub fn wake_label() {
+    if wake_mode() >= 2 && ASLEEP.load(Ordering::Relaxed) != 0 {
+        wake_one(8);
+    }
+}
 
 /// A worker's streak without work.
 #[derive(Clone, Copy, Default)]
@@ -103,7 +177,18 @@ fn nothing_found() {
         return;
     }
     let t = std::time::Instant::now();
-    crate::thread::short_sleep(std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1)));
+    let d = std::time::Duration::from_micros(crate::gpu::tune::job_sleep().max(1));
+    match my_slot().filter(|_| wake_mode() > 0) {
+        Some(s) => {
+            ASLEEP.fetch_or(1u64 << s, Ordering::AcqRel);
+            let woken = WAKERS[s as usize].get().is_some_and(|w| crate::thread::sleep_or_wake(d, w));
+            ASLEEP.fetch_and(!(1u64 << s), Ordering::AcqRel);
+            if woken {
+                STATS[9].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        None => crate::thread::short_sleep(d),
+    }
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if !st.slept {
@@ -136,6 +221,9 @@ pub extern "sysv64" fn run_hook(_: *const u64, _: u32) {
     crate::placement::note(&|| crate::log::thread_name());
     if crate::gpu::tune::job_idle() != 0 {
         STATS[5].fetch_add(1, Ordering::Relaxed);
+        if wake_mode() > 0 && ASLEEP.load(Ordering::Relaxed) != 0 {
+            wake_one(7);
+        }
     }
     let st = STREAK.with(Cell::get);
     if st.since == 0 && st.watching == 0 {
@@ -161,15 +249,19 @@ pub fn status() -> String {
     let v: Vec<u64> = STATS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     let census = if crate::gpu::threadcpu::idle_census() { format!(", {:.1} s of their CPU in streaks without work", crate::gpu::threadcpu::ms(v[6]) / 1000.0) } else { String::new() };
     format!(
-        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us): {} failed takes, {} sleeps ({:.1} s asleep), {} jobs run ({} after a sleep), {} watches{census}\n",
+        "    idle job workers (`tune job_idle` {} us, `job_sleep` {} us, `job_watch` {} us, `DS_JOB_WAKE` {}): {} failed takes, {} sleeps ({:.1} s asleep, {} ended by a wake), {} jobs run ({} after a sleep), {} watches, wakes sent {} at a job's run and {} at a label{census}\n",
         crate::gpu::tune::job_idle(),
         crate::gpu::tune::job_sleep(),
         crate::gpu::tune::job_watch(),
+        wake_mode(),
         v[3],
         v[0],
         v[1] as f64 / 1e9,
+        v[9],
         v[5],
         v[4],
-        v[2]
+        v[2],
+        v[7],
+        v[8]
     )
 }

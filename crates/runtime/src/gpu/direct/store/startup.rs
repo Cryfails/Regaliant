@@ -94,6 +94,11 @@ pub(crate) fn stamp_enabled() -> bool {
     STAMP_ENABLED.load(Relaxed)
 }
 
+/// Microseconds the shared load spent per phase (record read and decode, module index, binary read, object creation,
+/// the rest of the admission): one row in the load line, so a slow load names its phase.
+static LOAD_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+fn phase(slot: usize, since: Instant) { LOAD_US[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed); }
+
 static STAMP_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAMP_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -535,42 +540,23 @@ impl NativeStore {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
-        let ps_shader_control = match &program.ps {
-            Some(ps) => match recorded_shader_control(&ps.header) {
-                Some(word) => Some(word),
-                None => {
-                    *missing += 1;
-                    return Ok(Err(Poison::ShaderControl));
-                }
-            },
-            None => None,
+        let staged = match stage_record(c, d, folder, captured, id, program, modules, incompatible, missing)? {
+            Ok(staged) => staged,
+            Err(poison) => return Ok(Err(poison)),
         };
-        let headers = Headers::new(c, program, modules);
-        let vs_spec = program.vs.key_spec()?;
+        self.admit(id, program, staged, missing)
+    }
+
+    /// The second half of a record's load: the part that changes the store (handles, recipes, lowering), in key order.
+    fn admit(
+        &mut self, id: u64, program: &super::Program, staged: Staged<'_>, missing: &mut u64,
+    ) -> Result<Result<u64, Poison>, String> {
+        let Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control } = staged;
         // Handles are u16 and recipe rows are addressed by u32: a program past either is not admitted.
         if self.handles.len() >= MAX_PROGRAMS {
             *missing += 1;
             return Ok(Err(Poison::Unavailable));
         }
-        let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
-        let mut mrt_classes = [None; 8];
-        if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
-            for (slot, class) in mrt_classes.iter_mut().enumerate() {
-                if facts.mrt_mask & (1 << slot) == 0 { continue; }
-                let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.classes_explicit()) else {
-                    *missing += 1;
-                    return Ok(Err(Poison::MrtExportClassUnknown));
-                };
-                *class = Some(emitted);
-            }
-        }
-        let attempt = tool::attempt(folder, id, headers, |b| b.validate(program), |binaries| {
-            vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
-        });
-        let (objects, recipes) = match attempt.result {
-            Ok(loaded) => loaded,
-            Err(error) => return Ok(Err(load_refusal(error, captured, incompatible, missing))),
-        };
         let vs_key = StageKey::record(&program.vs, &vs_spec);
         let ps_key = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(stage, spec)| StageKey::record(stage, spec));
         if self.recipes.len() + recipes.vs.len() + recipes.fs.as_ref().map_or(0, Vec::len) > MAX_ARENA_ROWS {
@@ -697,51 +683,44 @@ impl NativeStore {
         let mut store = Self::default();
         store.note_conflicts(root.conflict_keys()?);
         let (mut incompatible, mut missing) = (0, 0);
-        for &key in &keys.graphics {
-            if let Err(why) = store.load_shared_key(c, d, &root, key, &mut incompatible, &mut missing)? {
+        // The first half of each key's load (its files read, its objects made) runs on threads, a batch of keys at a
+        // time; the second half (handles, recipes, lowering) runs here in key order, so the store is what a
+        // single-threaded load would make.
+        let threads = load_threads();
+        let ordered: Vec<u64> = keys.graphics.iter().copied().collect();
+        for batch in ordered.chunks(LOAD_BATCH) {
+            let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key));
+            for (&key, out) in batch.iter().zip(outs) {
+                incompatible += out.incompatible;
+                missing += out.missing;
+                let why = match out.load? {
+                    KeyLoad::Done(Ok(())) => continue,
+                    KeyLoad::Done(Err(why)) => why,
+                    KeyLoad::Staged { program, staged } => {
+                        let t = Instant::now();
+                        let admitted = if store.programs.len() >= MAX_PROGRAMS {
+                            missing += 1;
+                            Err(Poison::Unavailable)
+                        } else {
+                            store.admit(key, &program, staged, &mut missing)?
+                        };
+                        phase(4, t);
+                        match admitted {
+                            Ok(_) => continue,
+                            Err(poison) => refusal_name(poison, &program),
+                        }
+                    }
+                };
                 store.key_refused.insert(key, why);
             }
         }
         store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered);
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
-        crate::info!("NATIVE SHARED keys={} loaded={} refused={} conflicts={} incompatible={incompatible} missing={missing} lowered={lowered} us={}",
-            keys.graphics.len(), store.programs.len(), store.key_refused.len(), store.conflicts.len(), start.elapsed().as_micros());
+        crate::info!("NATIVE SHARED keys={} loaded={} refused={} conflicts={} incompatible={incompatible} missing={missing} lowered={lowered} us={} phase_us(record={} modules={} read={} create={} rest={})",
+            keys.graphics.len(), store.programs.len(), store.key_refused.len(), store.conflicts.len(), start.elapsed().as_micros(),
+            LOAD_US[0].load(Relaxed), LOAD_US[1].load(Relaxed), LOAD_US[2].load(Relaxed), LOAD_US[3].load(Relaxed), LOAD_US[4].load(Relaxed));
         let _ = super::super::sgpr_witness::enabled();
         Ok((store, keys))
-    }
-
-    /// One key of a save's list: Ok(Ok) loaded (or left to the lookup: a conflict, an absent key), Ok(Err(name)) refused.
-    fn load_shared_key(
-        &mut self, c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, key: u64,
-        incompatible: &mut u64, missing: &mut u64,
-    ) -> Result<Result<(), &'static str>, String> {
-        if self.conflicts.contains(&key) {
-            return Ok(Ok(()));
-        }
-        if !root.has_entry(key) {
-            return Ok(match root.refusal(key)? {
-                Some(why) => Err(super::shared::intern(&why)),
-                None => Ok(()),
-            });
-        }
-        let folder = root.entry_folder(key)?;
-        let program = match super::read_limited(&super::child(&folder.dir, "record.a7p")?, super::MAX_PROGRAM_BYTES)
-            .map_err(|e| e.to_string()).and_then(|bytes| super::Program::decode(&bytes))
-        {
-            Ok(program) => program,
-            Err(_) => return Ok(Err(Poison::Unavailable.label())),
-        };
-        let index = match folder.modules(key, &[], program.ps.is_some()) {
-            Ok(index) => index,
-            Err(error) => return Ok(Err(refusal_name(load_refusal(error, key, incompatible, missing), &program))),
-        };
-        if !index.accepts(&program) {
-            return Ok(Err(Poison::Annotation.label()));
-        }
-        Ok(match self.load_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing)? {
-            Ok(_) => Ok(()),
-            Err(poison) => Err(refusal_name(poison, &program)),
-        })
     }
 
     pub(in crate::gpu) fn lookup_pair(&self, id: u64) -> Option<PreparedObjects> {
@@ -865,6 +844,127 @@ fn refusal_name(poison: Poison, program: &super::Program) -> &'static str {
 /// (the clause of the recipe's mode check the stage fails, else `recipe_unavailable`).
 pub(super) fn missing_recipe_name(program: &super::Program) -> &'static str {
     refusal_name(Poison::MissingRecipe, program)
+}
+
+/// What the first half of a record's load made: everything that needs neither the store nor the order of the keys (the
+/// record's binaries read, its objects created), so a start can make it on several threads.
+pub(super) struct Staged<'a> {
+    objects: vulkan::Objects<'a>,
+    recipes: recipe::Recipes,
+    headers: Headers,
+    vs_spec: Spec,
+    ps_spec: Option<Spec>,
+    mrt_classes: MrtClasses,
+    ps_shader_control: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_record<'a>(
+    c: &'a runtime_vk::Ctx, d: &'a Device, folder: &Folder, captured: u64, id: u64, program: &super::Program, modules: Modules,
+    incompatible: &mut u64, missing: &mut u64,
+) -> Result<Result<Staged<'a>, Poison>, String> {
+    let ps_shader_control = match &program.ps {
+        Some(ps) => match recorded_shader_control(&ps.header) {
+            Some(word) => Some(word),
+            None => {
+                *missing += 1;
+                return Ok(Err(Poison::ShaderControl));
+            }
+        },
+        None => None,
+    };
+    let headers = Headers::new(c, program, modules);
+    let vs_spec = program.vs.key_spec()?;
+    let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
+    let mut mrt_classes = [None; 8];
+    if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
+        for (slot, class) in mrt_classes.iter_mut().enumerate() {
+            if facts.mrt_mask & (1 << slot) == 0 { continue; }
+            let Some(emitted) = MrtClass::of_slot(spec.mrt[slot], program.classes_explicit()) else {
+                *missing += 1;
+                return Ok(Err(Poison::MrtExportClassUnknown));
+            };
+            *class = Some(emitted);
+        }
+    }
+    let attempt = tool::attempt(folder, id, headers, |b| b.validate(program), |binaries| {
+        vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+    });
+    LOAD_US[2].fetch_add(attempt.read_us as u64, Relaxed);
+    LOAD_US[3].fetch_add(attempt.create_us as u64, Relaxed);
+    let (objects, recipes) = match attempt.result {
+        Ok(loaded) => loaded,
+        Err(error) => return Ok(Err(load_refusal(error, captured, incompatible, missing))),
+    };
+    Ok(Ok(Staged { objects, recipes, headers, vs_spec, ps_spec, mrt_classes, ps_shader_control }))
+}
+
+/// Keys staged on the threads at a time.
+const LOAD_BATCH: usize = 256;
+
+/// The threads a shared load stages keys on: `DS_LOAD_THREADS`, else the machine's, at most 16.
+fn load_threads() -> usize {
+    std::env::var("DS_LOAD_THREADS").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(16))
+}
+
+/// One key of a save's list, staged: refused or left to the lookup (`Done`), or its record and made objects.
+enum KeyLoad<'a> {
+    Done(Result<(), &'static str>),
+    Staged { program: super::Program, staged: Staged<'a> },
+}
+
+struct KeyOut<'a> {
+    load: Result<KeyLoad<'a>, String>,
+    incompatible: u64,
+    missing: u64,
+}
+
+/// The first half of one key's load. Ok(Done(Ok)) is a conflict or an absent key left to the lookup, Done(Err(name))
+/// a refusal.
+fn stage_shared_key<'a>(
+    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
+) -> KeyOut<'a> {
+    let (mut incompatible, mut missing) = (0, 0);
+    let load = stage_shared_key_inner(c, d, root, conflicts, key, &mut incompatible, &mut missing);
+    KeyOut { load, incompatible, missing }
+}
+
+fn stage_shared_key_inner<'a>(
+    c: &'a runtime_vk::Ctx, d: &'a Device, root: &super::shared::SharedRoot, conflicts: &BTreeSet<u64>, key: u64,
+    incompatible: &mut u64, missing: &mut u64,
+) -> Result<KeyLoad<'a>, String> {
+    if conflicts.contains(&key) {
+        return Ok(KeyLoad::Done(Ok(())));
+    }
+    if !root.has_entry(key) {
+        return Ok(KeyLoad::Done(match root.refusal(key)? {
+            Some(why) => Err(super::shared::intern(&why)),
+            None => Ok(()),
+        }));
+    }
+    let t0 = Instant::now();
+    let folder = root.entry_folder(key)?;
+    let program = match super::read_limited(&super::child(&folder.dir, "record.a7p")?, super::MAX_PROGRAM_BYTES)
+        .map_err(|e| e.to_string()).and_then(|bytes| super::Program::decode(&bytes))
+    {
+        Ok(program) => program,
+        Err(_) => return Ok(KeyLoad::Done(Err(Poison::Unavailable.label()))),
+    };
+    phase(0, t0);
+    let t1 = Instant::now();
+    let index = match folder.modules(key, &[], program.ps.is_some()) {
+        Ok(index) => index,
+        Err(error) => return Ok(KeyLoad::Done(Err(refusal_name(load_refusal(error, key, incompatible, missing), &program)))),
+    };
+    if !index.accepts(&program) {
+        return Ok(KeyLoad::Done(Err(Poison::Annotation.label())));
+    }
+    phase(1, t1);
+    Ok(match stage_record(c, d, &folder, key, key, &program, index.modules, incompatible, missing)? {
+        Ok(staged) => KeyLoad::Staged { program, staged },
+        Err(poison) => KeyLoad::Done(Err(refusal_name(poison, &program))),
+    })
 }
 
 fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missing: &mut u64) -> Poison {

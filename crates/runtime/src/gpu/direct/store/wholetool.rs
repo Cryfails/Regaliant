@@ -195,6 +195,33 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         format!("cap{cap}:pairs={n},records={r}")
     }).collect();
     println!("A7 WHOLE_BY_CAP {}", by_cap.join(" "));
+    // Where the records of the pairs over a 16-record cap come from: the product's factors, and the per-stage totals a
+    // store of stage objects would hold (each stage variant once).
+    let (mut big_pairs, mut big_records, mut mrt_dom, mut res_dom, mut form_dom) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut ps_variants = 0u64;
+    let mut seen_ps: BTreeSet<usize> = BTreeSet::new();
+    let mut seen_vs: BTreeSet<usize> = BTreeSet::new();
+    let mut vs_variants = 0u64;
+    for &(v, p) in &set.pairs {
+        let (ve, pe) = (&all[v], &all[p]);
+        if ve.refusal().is_some() || pe.refusal().is_some() { continue; }
+        let px = pe.stage.view.pixel().unwrap();
+        let mrt = wholeset::mrt_variants(px.export_formats, pe.facts.exports).len() as u64;
+        let pres = pe.resources.as_ref().map_or(0, |r| r.len() as u64);
+        let vres = ve.resources.as_ref().map_or(0, |r| r.len() as u64);
+        let forms = ve.forms.len() as u64;
+        if seen_ps.insert(p) { ps_variants += mrt * pres; }
+        if seen_vs.insert(v) { vs_variants += forms * vres; }
+        let n = forms * vres * mrt * pres;
+        if n > 16 {
+            big_pairs += 1;
+            big_records += n;
+            let top = [(mrt, 0u8), (pres, 1), (forms * vres, 2)].into_iter().max_by_key(|x| x.0).unwrap().1;
+            match top { 0 => mrt_dom += 1, 1 => res_dom += 1, _ => form_dom += 1 }
+        }
+    }
+    println!("A7 WHOLE_OVER16 pairs={big_pairs} records={big_records} largest_factor: mrt_classes={mrt_dom} pixel_images={res_dom} vertex_forms_images={form_dom}");
+    println!("A7 WHOLE_STAGE_VARIANTS vertex_stage_variants={vs_variants} pixel_stage_variants={ps_variants} pair_records_total={total}");
     let vo: u64 = set.vertex_only.iter().filter(|&&v| all[v].refusal().is_none())
         .map(|&v| all[v].forms.len() as u64 * all[v].resources.as_ref().map_or(0, |r| r.len() as u64)).sum();
     println!("A7 WHOLE_VERTEX_ONLY vertex_only_in_files={} records={vo}", set.vertex_only.len());
@@ -228,7 +255,7 @@ fn check_existing(root: &Path, set: &GameSet, all: &[Entry], device: DeviceFacts
     for r in &results {
         *tally.entry(r.clone()).or_default() += 1;
     }
-    let covered = results.iter().filter(|r| r.as_str() == "covered").count();
+    let covered = results.iter().filter(|r| r.starts_with("covered")).count();
     println!("A7 WHOLE_COVER records={} covered={covered} seconds={:.1} by_result=[{}]", records.len(), start.elapsed().as_secs_f64(),
         tally.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     Ok(())
@@ -322,7 +349,11 @@ fn cover(rec: &Program, set: &GameSet, all: &[Entry], by_hash: &BTreeMap<u64, Ve
                             let layout_same = (made.push, made.sgpr_pc, made.flags, &made.bindings) == (rec.push, rec.sgpr_pc, rec.flags, &rec.bindings);
                             if same_stage(&made.vs, &rec.vs) && made.ps.as_ref().zip(rec.ps.as_ref()).is_none_or(|(a, b)| same_stage(a, b)) && made.ps.is_some() == rec.ps.is_some() {
                                 // A record with a typed buffer made its layout from the fixed-format translation: its layout is the draw's own to name.
-                                if layout_same || rt_changed != 0 { return "covered".into(); }
+                                if layout_same || rt_changed != 0 {
+                                    // The pair's whole record count: a draw in a pair over 16 records is what a 16-record cap leaves out.
+                                    let n = ve.forms.len() * vres.len() * mrt.len() * pres.len();
+                                    return if n > 16 { "covered_pair_over_16".into() } else { "covered".into() };
+                                }
                                 note("layout_differs".into());
                                 continue;
                             }

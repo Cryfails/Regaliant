@@ -2521,6 +2521,20 @@ fn fill_element(user: &[u32]) -> Option<FillElement> {
     Some(FillElement { base: v.base, bytes: bits.to_le_bytes(), size: size as u8, stride: if v.stride == 0 { size } else { v.stride } })
 }
 
+/// The word a fill kernel's fill of [b, b + n) leaves in a fast clear's metadata, and the bytes its
+/// groups reach (`Front::dispatch`): its element one byte repeated, laid end to end from the V#'s
+/// base at `b`, each of a group's 64 threads storing one. None where that is not known at the
+/// walk (indirect groups, another shape, an element of differing bytes).
+fn fill_clear_word(el: &FillElement, b: u64, n: u64, groups: Groups, local: [u32; 3]) -> Option<(u32, u64)> {
+    let s = el.size as usize;
+    let Groups::Direct(g) = groups else { return None };
+    if s == 0 || el.stride as usize != s || b != el.base || local != [64, 1, 1] {
+        return None;
+    }
+    let x = el.bytes[0];
+    el.bytes[..s].iter().all(|&y| y == x).then(|| (u32::from_le_bytes([x; 4]), n.min(g[0] as u64 * 64 * s as u64)))
+}
+
 /// A register value as a typed store writes one component of `w` bits (the translator's
 /// `pack_component` on the host): normalized formats clamp and round to even (NaN to 0), scaled
 /// ones convert, integers keep their low bits, floats are 32 or 16 bits.
@@ -8331,7 +8345,15 @@ impl Front {
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
-            self.fast_clears(b, b + n, None, prog.hash);
+            // (A fill kernel's element of one byte repeated is the word it leaves in a fast
+            // clear's metadata: the clear decided by it at the walk, not by a read of the mirror
+            // after all the GPU's work at the surface's first clear (4-38 ms) nor predicted from
+            // the clear before (one surface's metadata filled with 0x00 and 0x10 in turn, 8 wrong
+            // a walk, 2026-12-07).)
+            match fill.and_then(|el| fill_clear_word(&el, b, n, groups, local)) {
+                Some((word, reach)) => self.fast_clears(b, b + reach, Some(word), prog.hash),
+                None => self.fast_clears(b, b + n, None, prog.hash),
+            }
             match fill {
                 Some(el) => {
                     // (Its groups' 64 threads store an element each: the bytes past them stay.)
@@ -14932,9 +14954,12 @@ impl Run {
                         crate::info!("native exec: sparse textures at flip {}: made {}, made whole instead {} ({}), made whole later for the GPU's writes {}, parts bound {}, submissions with their binds {}; the executor's time making them {:.0} ms (created {:.0}, their requirements {:.0}, their ranges placed {:.0}; the longest {:.1}); the submission thread's binds {} in {:.0} ms (the longest {:.1} ms), {} with textures' in {:.0} ms", self.flips, st.sparse_made, st.sparse_refused, why.join("; "), st.sparse_resident, st.sparse_parts, st.texture_binds, ms(st.sparse_ns[0] + st.sparse_ns[1] + st.sparse_ns[2]), ms(st.sparse_ns[0]), ms(st.sparse_ns[1]), ms(st.sparse_ns[2]), ms(st.sparse_ns[3]), bt[0], ms(bt[1]), ms(bt[2]), bt[3], ms(bt[4]));
                     }
                     // (Every frame drawn: the mirror's pages the walk has not touched for long
-                    // proposed for giving back: 120 flips under memory pressure, else 1800.)
+                    // proposed for giving back: 30 flips under memory pressure, as the images',
+                    // else 1800. At 120 under pressure, until 2026-12-07, the mirror's blocks
+                    // peaked at 2.75-2.88 GB a walk on an 8 GB card's budget, at 30 at 2.56, the
+                    // copies into the mirror within the walks' spread: NATIVE-FINDINGS.md.)
                     if mirror_trim_on() {
-                        let (every_m, keep_m) = if MEM_PRESSURE.load(Ordering::Relaxed) { (30, 120) } else { (300, 1800) };
+                        let (every_m, keep_m) = if MEM_PRESSURE.load(Ordering::Relaxed) { (30, 30) } else { (300, 1800) };
                         if self.flips >= self.stats.last_mirror_trim + every_m {
                             self.stats.last_mirror_trim = self.flips;
                             let tm = Instant::now();

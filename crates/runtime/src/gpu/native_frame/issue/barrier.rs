@@ -183,13 +183,6 @@ pub(crate) fn watch_of(aspect: vk::ImageAspectFlags, layout: vk::ImageLayout) ->
 }
 
 impl Watched {
-    /// The image is destroyed.
-    fn forget(&mut self, image: vk::Image) {
-        self.attach.remove(&image);
-        self.read_only.remove(&image);
-        self.depth.remove(&image);
-    }
-
     /// The image is now in `layout`.
     fn note(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, layout: vk::ImageLayout) {
         self.attach.remove(&image);
@@ -735,11 +728,6 @@ impl Recorder for VkRecorder {
 
     fn settle(&mut self) -> Result<(), &'static str> {
         self.submit_wait()
-    }
-
-    fn forget_image(&mut self, image: vk::Image) {
-        self.images.remove(&image);
-        self.watched.forget(image);
     }
 
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {

@@ -379,18 +379,6 @@ fn view_info(view: vk::ImageView) -> Option<ViewInfo> {
     VIEWS.get_or_init(Default::default).lock().get(&view).copied()
 }
 
-/// The image store destroyed an image and its views: the table's books of their handles go (a handle the driver gives to a
-/// later image or view must not find these).
-pub fn forget_image(image: vk::Image, views: impl Iterator<Item = vk::ImageView>) {
-    {
-        let mut v = VIEWS.get_or_init(Default::default).lock();
-        for view in views {
-            v.remove(&view);
-        }
-    }
-    LAYOUTS.get_or_init(Default::default).lock().remove(&image);
-}
-
 /// The recorder put `image` in `layout` (every layout change of every image, in the order recorded).
 pub fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
     LAYOUTS.get_or_init(Default::default).lock().insert(image, layout);

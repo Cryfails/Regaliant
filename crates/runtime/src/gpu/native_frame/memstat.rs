@@ -14,6 +14,7 @@ pub enum Kind {
     PlaneCopy = 1,
     PlaneExport = 2,
     PlaneImport = 3,
+    /// An image taken out of the store (kept until the store goes).
     Retired = 4,
 }
 
@@ -33,6 +34,12 @@ pub fn held(kind: Kind, bytes: u64) {
     LIVE_N.fetch_add(1, Relaxed);
     let now = LIVE_BYTES.fetch_add(bytes, Relaxed) + bytes;
     PEAK_LIVE.fetch_max(now, Relaxed);
+}
+
+/// `bytes` of `kind` were made and are not freed in the frame (reported only).
+pub fn made(kind: Kind, bytes: u64) {
+    MADE_N[kind as usize].fetch_add(1, Relaxed);
+    MADE_BYTES[kind as usize].fetch_add(bytes, Relaxed);
 }
 
 /// `bytes` of what was `held` were freed.

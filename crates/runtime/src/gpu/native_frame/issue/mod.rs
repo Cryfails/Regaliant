@@ -246,8 +246,6 @@ impl Session {
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;
             rec.begin_frame(arena.written.clone());
-            // The last frame's final submit completed: what the image store held only for it goes now.
-            consumers.images.settled(&mut rec);
             consumers.images.begin_frame(&FrameStart { frame, changed: Arc::new(changed), prev: self.prev.clone(), memory: arena.carry_memory() });
             arena.carry_frame(&self.prev, consumers.images.written_bases(), &consumers.images.written_ranges());
             consumers.draw.begin_frame();

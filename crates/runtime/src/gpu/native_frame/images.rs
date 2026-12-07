@@ -1357,9 +1357,8 @@ pub struct NativeImages {
     sampler_states: HashMap<rres_sampler::SamplerSpec, vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
     staging: Vec<Staging>,
-    /// Bytes of `staging` and of the images in the graveyard (an estimate: size of level 0): what `held_bytes` says.
+    /// Bytes of `staging`: what `held_bytes` says.
     staging_bytes: u64,
-    grave_bytes: u64,
     /// The device buffer plane copies go through: one, as large as the largest copy so far, reused (`scratch_for`).
     scratch: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
     /// The frame of a session the store is in (0 for the first).
@@ -1825,7 +1824,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, grave_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2123,8 +2122,7 @@ impl NativeImages {
     /// A surface taken out of the store: kept until the store goes (the recorder still knows its handles).
     fn bury(&mut self, e: Entry) {
         let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
-        super::memstat::held(super::memstat::Kind::Retired, bytes);
-        self.grave_bytes += bytes;
+        super::memstat::made(super::memstat::Kind::Retired, bytes);
         self.graveyard.push(e);
     }
 
@@ -3591,35 +3589,15 @@ impl NativeImages {
 
 impl ImageStore for NativeImages {
     fn held_bytes(&self) -> u64 {
-        self.staging_bytes + self.grave_bytes
+        self.staging_bytes
     }
 
-    fn settled(&mut self, rec: &mut dyn Recorder) {
+    fn settled(&mut self, _rec: &mut dyn Recorder) {
+        // Every submit made so far has completed: the staging buffers (uploads, a replaced plane scratch) are no longer read.
+        // The images taken out of the store (`graveyard`) stay until the store goes: a mid-frame free of them was tried
+        // (views released, handles forgotten) and a replay with the budget at 0 lost the device, cause not found.
         self.release_staging();
-        let c = ctx();
-        let mut table = super::bindless::existing();
-        let n = self.graveyard.len() as u64;
-        for e in self.graveyard.drain(..) {
-            // The surface's slots are released when it is taken out (`retire`); the other ways in release what is left, here.
-            if let Some(t) = table.as_mut() {
-                for v in e.views.values() {
-                    t.release_view(*v);
-                }
-            }
-            rec.forget_image(e.image);
-            super::bindless::forget_image(e.image, e.views.values().copied());
-            unsafe {
-                for v in e.views.values() {
-                    c.device.destroy_image_view(*v, None);
-                }
-                c.device.destroy_image(e.image, None);
-                c.device.free_memory(e.memory, None);
-            }
-        }
-        drop(table);
-        super::memstat::freed(self.grave_bytes, n);
         super::memstat::settled();
-        self.grave_bytes = 0;
     }
 
     fn set_run_all(&mut self, on: bool) {

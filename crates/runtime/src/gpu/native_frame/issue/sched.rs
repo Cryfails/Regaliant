@@ -279,15 +279,16 @@ impl World {
     }
 
     /// Between two commands: when the image store holds more than [`HELD_BUDGET`] only until a submit has completed (host staging
-    /// of image uploads, plane copy buffers, images taken out of the store), submits what is recorded, waits for it and lets the store
+    /// of image uploads, a replaced plane scratch buffer), submits what is recorded, waits for it and lets the store
     /// free them. A frame is one command buffer and its uploads are all in it, so without this a frame holds every upload and every
     /// replaced image until its end. Cost: one load per command; a submit and a wait each time the budget is passed (about every
     /// GiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
     /// (`Recorder::recording`).
-    pub fn settle_over_budget(&mut self) {
+    pub fn settle_over_budget(&mut self, at: &At) {
         if self.images.held_bytes() <= held_budget() {
             return;
         }
+        crate::info!("native issue: settle before command q{} #{} (the store holds {} MiB)", at.queue, at.seq, self.images.held_bytes() >> 20);
         self.close_draw();
         if self.rec.settle().is_ok() {
             self.images.settled(&mut self.rec);
@@ -577,7 +578,7 @@ impl CommandHook for Hook {
         }
         let mut w = self.sh.world();
         w.flush_pending();
-        w.settle_over_budget();
+        w.settle_over_budget(&at);
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
@@ -604,7 +605,7 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
-        w.settle_over_budget();
+        w.settle_over_budget(at);
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
         let v = w.with_ctx(|cx, draw, dispatch| {

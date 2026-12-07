@@ -408,9 +408,6 @@ pub trait Recorder {
     fn settle(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
-    /// The image is destroyed (after a [`Recorder::settle`]): the recorder forgets its layout, so a new image that gets the same
-    /// handle starts as a new image does.
-    fn forget_image(&mut self, _image: vk::Image) {}
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}
@@ -1026,13 +1023,11 @@ pub trait ImageStore {
     fn carry_note(&self) -> Option<String> {
         None
     }
-    /// Bytes the store holds only until a submit has completed (host staging of uploads, buffers of plane copies, an estimate
-    /// of the images taken out of the store): the walk settles when this passes its budget. 0 for a store that holds none.
+    /// Bytes the store holds only until a submit has completed (host staging of uploads, a replaced plane scratch buffer): the walk settles when this passes its budget. 0 for a store that holds none.
     fn held_bytes(&self) -> u64 {
         0
     }
-    /// A [`Recorder::settle`] completed: everything recorded so far has run, so what [`ImageStore::held_bytes`] counts is freed
-    /// (the recorder forgets the destroyed images).
+    /// A [`Recorder::settle`] completed: everything recorded so far has run, so what [`ImageStore::held_bytes`] counts is freed.
     fn settled(&mut self, _rec: &mut dyn Recorder) {}
     /// The next frame of a session starts (every earlier frame was submitted and waited for): what was written is
     /// remembered, the frame's own record starts empty. Nothing by default.

@@ -727,7 +727,7 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
     }
     let translate = |stage: &StageRecord| -> Result<crate::gpu::shaders::Translated, &'static str> {
         crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
-            .map_err(|_| "translate_failed")
+            .map_err(|e| { if std::env::var_os("DS_DBG_TR").is_some() { eprintln!("DBG relayout translate_failed: {e}"); } "translate_failed" })
     };
     let vt = translate(&canon.vs)?;
     let pt = canon.ps.as_ref().map(translate).transpose()?;

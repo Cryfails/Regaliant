@@ -133,6 +133,9 @@ pub struct IStats {
     pub slab_drained: u64,
     pub slabs_draining: u64,
     pub drain_gaveup: u64,
+    /// Images `evict_slabs` moved to another slab on the GPU (`move_one`), and their bytes.
+    pub slab_moved: u64,
+    pub slab_moved_bytes: u64,
 }
 
 /// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
@@ -455,6 +458,13 @@ fn same_class(a: vk::Format, b: vk::Format) -> bool {
 /// the executor at its next flip as before; its read-backs of main's textures wait for the
 /// refresh's batch (`MAIN_TEX`).
 /// `DS_NATIVE_ALONE_RETEX_THREAD=0`: on the executor's thread, as before 2026-11-30.
+/// Images in use moved out of a slab being drained on the GPU (`Reg::move_one`), not given back
+/// and filled again at their next use: `DS_NATIVE_SLAB_MOVE=0` gives them back as before.
+fn slab_moves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SLAB_MOVE").ok().as_deref() != Some("0"))
+}
+
 fn retex_thread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX_THREAD").ok().as_deref() != Some("0"))
@@ -1851,16 +1861,31 @@ impl Reg {
                 crate::info!("native exec: image {:#x} {}x{}x{} {:?} over main's memory (region {:#x}+{:#x}) retired at title flip {} ({why}; {n} so far)", k.base, k.width, k.height, k.layers, k.format, p.0, p.1, self.title_flip);
             }
         }
+        let views = self.take_views(&k);
+        self.alias.retain(|_, v| *v != k);
+        if let Some(v) = self.at_base.get_mut(&k.base) {
+            v.retain(|x| *x != k);
+        }
+        self.seqs.remove(&k);
+        self.used.remove(&k);
+        let bytes = img.n.held_bytes();
+        ex.retire_image(img.n, views);
+        Some(bytes)
+    }
+
+    /// Image `k`'s views out of the registry's tables, for the caller to retire with its image:
+    /// those at the heap indices it holds (each made again at its next use) and its attachments'.
+    fn take_views(&mut self, k: &ImageKey) -> Vec<vk::ImageView> {
         let mut views = Vec::new();
-        for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
+        for (i, st, vs) in self.view_users.remove(k).unwrap_or_default() {
             // (An index holding another image's view now keeps it, `idx_owner`.)
-            if let Some(o) = self.idx_owner[st as usize].get_mut(i as usize).filter(|o| **o == Some(k)) {
+            if let Some(o) = self.idx_owner[st as usize].get_mut(i as usize).filter(|o| **o == Some(*k)) {
                 *o = None;
                 self.made.remove(&(i, st as u32));
             }
             views.extend(vs);
         }
-        let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == k).copied().collect();
+        let att: Vec<(ImageKey, i32, u32, u32)> = self.att.keys().filter(|a| a.0 == *k).copied().collect();
         for a in att {
             if let Some(v) = self.att.remove(&a) {
                 views.push(v);
@@ -1868,16 +1893,35 @@ impl Reg {
         }
         views.sort_unstable_by_key(|v| vk::Handle::as_raw(*v));
         views.dedup();
-        self.alias.retain(|_, v| *v != k);
-        if let Some(v) = self.at_base.get_mut(&k.base) {
-            v.retain(|x| *x != k);
-        }
-        self.seqs.remove(&k);
-        self.used.remove(&k);
         let gone: HashSet<vk::ImageView> = views.iter().copied().collect();
         self.views.retain(|v| !gone.contains(v));
-        let bytes = img.n.held_bytes();
-        ex.retire_image(img.n, views);
+        views
+    }
+
+    /// Image `k`, in the slab being drained, moved on the GPU to a free range of another slab
+    /// (`Exec::move_image`): its content and its state kept, its views made again at their next
+    /// use. None where it was not moved (no other slab had room).
+    fn move_one(&mut self, ex: &mut Exec, k: ImageKey) -> Option<u64> {
+        let moved = match ex.move_image(&self.images.get(&k)?.n) {
+            Ok(Some(n)) => n,
+            Ok(None) => return None,
+            Err(e) => {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    crate::warn!("native exec: image {:#x} {}x{}x{} {:?} not moved out of a slab being drained: {e}", k.base, k.width, k.height, k.layers, k.format);
+                }
+                return None;
+            }
+        };
+        let Some(img) = self.images.get_mut(&k) else {
+            ex.retire_image(moved, Vec::new());
+            return None;
+        };
+        let old = std::mem::replace(&mut img.n, moved);
+        self.layout_gen += 1;
+        let views = self.take_views(&k);
+        let bytes = old.held_bytes();
+        ex.retire_image(old, views);
         Some(bytes)
     }
 
@@ -2584,11 +2628,16 @@ impl Reg {
     pub fn evict_slabs(&mut self, ex: &mut Exec, keep: u64, max_bytes: u64, max_images: usize) -> (u64, u64) {
         let now = self.now;
         let stencils: HashSet<ImageKey> = self.stencil_of.values().copied().collect();
+        // (Images in use moved on the GPU, `move_one`, not given back and filled again: a slab is
+        // drained once the holes pass a slab and an eighth, not a slab and a quarter of what is
+        // given out, and the GPU's images in use no longer keep their slab from it.)
+        let moves = slab_moves();
         let target = match ex.images.draining() {
             Some(s) => s,
             None => {
                 let (held, used) = (ex.images.slab_bytes, ex.images.slab_used());
-                if held.saturating_sub(used) < ::native::exec::SLAB_BYTES + used / 4 {
+                let slab = ::native::exec::SLAB_BYTES;
+                if held.saturating_sub(used) < slab + if moves { slab / 8 } else { used / 4 } {
                     return (0, 0);
                 }
                 let mut per: HashMap<u32, (u64, bool)> = HashMap::default();
@@ -2596,7 +2645,7 @@ impl Reg {
                     for (s, _, size) in img.n.slab_ranges() {
                         let e = per.entry(s).or_insert((0, false));
                         e.0 += size;
-                        if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
+                        if !e.1 && (self.unfilled.contains_key(k) || stencils.contains(k) || (!moves && self.gpu_written(k) && (self.last_use(k) + keep >= now || (self.keeps_content(k) && !self.pageable(k))))) {
                             e.1 = true;
                         }
                     }
@@ -2618,7 +2667,7 @@ impl Reg {
                 continue;
             }
             let at = self.last_use(k);
-            if self.gpu_written(k) && (at + keep >= now || (self.keeps_content(k) && !self.pageable(k))) {
+            if !moves && self.gpu_written(k) && (at + keep >= now || (self.keeps_content(k) && !self.pageable(k))) {
                 stuck = u32::MAX;
                 break;
             }
@@ -2643,14 +2692,29 @@ impl Reg {
             return (0, 0);
         }
         imgs.sort_unstable_by_key(|x| x.0);
-        let (mut n, mut bytes) = (0u64, 0u64);
+        let (mut n, mut bytes, mut mv, mut mv_bytes, mut left) = (0u64, 0u64, 0u64, 0u64, 0u32);
         for (_, k) in imgs {
-            if n as usize >= max_images || bytes >= max_bytes {
+            if (n + mv) as usize >= max_images || bytes + mv_bytes >= max_bytes {
                 break;
             }
             let gw = self.gpu_written(&k);
             let kept = gw && self.keeps_content(&k);
+            // (In use, or holding content a later flip reads: moved where another slab has room.
+            // The GPU's image in use that none has room for stays, its slab given up below if
+            // nothing else left it.)
+            if moves && (self.last_use(&k) + keep >= now || kept) {
+                if let Some(b) = self.move_one(ex, k) {
+                    mv += 1;
+                    mv_bytes += b;
+                    continue;
+                }
+                if gw && self.last_use(&k) + keep >= now {
+                    left += 1;
+                    continue;
+                }
+            }
             if kept && !(self.pageable(&k) && self.page_out(ex, k)) {
+                left += 1;
                 continue;
             }
             if let Some(b) = self.retire_one(ex, k, "a slab drained") {
@@ -2671,7 +2735,16 @@ impl Reg {
         self.stats.evicted += n;
         self.stats.evicted_bytes += bytes;
         self.stats.slab_drained += n;
-        (n, bytes)
+        self.stats.slab_moved += mv;
+        self.stats.slab_moved_bytes += mv_bytes;
+        // (A round that could neither move nor give back any of what is left: the slab given up,
+        // so new images may use its room again.)
+        if n + mv == 0 && left > 0 {
+            ex.images.set_draining(None);
+            self.drain_skip.insert(target, now + 600);
+            self.stats.drain_gaveup += 1;
+        }
+        (n + mv, bytes + mv_bytes)
     }
 
     /// The T# and view registered at heap index `i` (`storage`: the storage heap's).

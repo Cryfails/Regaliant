@@ -1039,6 +1039,9 @@ pub struct Stats {
     pub paged_out: u64,
     pub paged_out_bytes: u64,
     pub paged_in: u64,
+    /// Images moved out of a slab being drained on the GPU (`move_image`), and their bytes.
+    pub moved: u64,
+    pub moved_bytes: u64,
     /// Rendering instances begun (`draw`: consecutive draws with the same targets share one).
     pub passes: u64,
     pub dispatches: u64,

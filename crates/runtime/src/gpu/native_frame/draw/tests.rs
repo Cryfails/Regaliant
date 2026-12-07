@@ -59,6 +59,10 @@ impl DrawDevice for FakeDev {
     fn push_descriptors(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.log.borrow_mut().push(format!("desc {writes:?}"));
     }
+    fn bind_set(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, set_layout: vk::DescriptorSetLayout, writes: &[DescWrite]) -> Result<(), &'static str> {
+        self.log.borrow_mut().push(format!("set {} {writes:?}", set_layout.as_raw()));
+        Ok(())
+    }
     fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, bases: [u32; 2]) {
         self.log.borrow_mut().push(format!("sgpr_pc {bases:?}"));
     }
@@ -272,6 +276,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         storage_images: Vec::new(),
         compare_samplers: Vec::new(),
         ps_early_tests: false,
+        push: true,
         mrt: [None; 8],
     })
 }
@@ -466,6 +471,55 @@ fn count(log: &[String], prefix: &str) -> usize {
 // ---------------------------------------------------------------------------------------------
 // The draw
 // ---------------------------------------------------------------------------------------------
+
+/// A pixel stage that samples a table of two T#s, in a program whose layout is not a push layout.
+fn script_table(r: &mut Rig, entries: Vec<Option<Tsharp>>) {
+    let vs = io(0xaa, vec![bind(0, BindingKind::SgprData)], vec![]);
+    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::ImageArray(0))], vec![Resolved::ImageTable(entries)]);
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    let mut p = Arc::try_unwrap(program(vec![named(GfxStage::Pixel, 0, BindKind::ImageTable)], true)).unwrap();
+    p.push = false;
+    p.set_layout = vk::DescriptorSetLayout::from_raw(77);
+    r.store = Store(Ok(Arc::new(p)));
+}
+
+fn table_entry(word0: u32) -> Option<Tsharp> {
+    Some(Tsharp::decode(&[word0, 0, 0, 9 << 28, 0, 0, 0, 0]))
+}
+
+#[test]
+fn an_image_table_binds_every_entry_in_one_array_write_through_an_ordinary_set() {
+    let mut r = rig();
+    script_table(&mut r, vec![table_entry(0x1000), table_entry(0x2000)]);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    // Both textures are resolved, and the draw's descriptors are one write of two views into the program's own set.
+    assert_eq!(count(&log, "texture"), 2, "{log:#?}");
+    assert_eq!(count(&log, "desc "), 0, "a program over the push limit pushes nothing: {log:#?}");
+    let sets: Vec<&String> = log.iter().filter(|l| l.starts_with("set 77 ")).collect();
+    assert_eq!(sets.len(), 1, "{log:#?}");
+    assert_eq!(sets[0].matches("ImageTable").count(), 1, "{sets:?}");
+    assert_eq!(count(&log, "draw "), 1, "{log:#?}");
+}
+
+#[test]
+fn an_image_table_with_an_unusable_entry_is_refused_by_name_and_binds_nothing() {
+    let mut r = rig();
+    script_table(&mut r, vec![table_entry(0x1000), None]);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::IMAGE_TABLE_ENTRY));
+    assert_eq!(count(&r.take(), "draw "), 0);
+}
+
+#[test]
+fn a_program_with_a_push_layout_still_pushes_its_descriptors() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "desc "), count(&log, "set ")), (1, 0), "{log:#?}");
+}
 
 #[test]
 fn a_store_miss_skips_the_draw_and_names_its_hole_with_the_screen_area() {
@@ -713,7 +767,6 @@ fn bindings_this_lane_does_not_bind_refuse_by_name() {
     for (kind, name) in [
         (BindingKind::Gds, "binding_kind_unsupported:gds"),
         (BindingKind::CompareSampler(0), refusal::COMPARE_SAMPLER),
-        (BindingKind::ImageArray(0), "binding_kind_unsupported:image_array"),
         (BindingKind::StorageImageMips(0), "binding_kind_unsupported:storage_image_mips"),
         (BindingKind::ImageAlt(0), "binding_kind_unsupported:image_alt"),
     ] {

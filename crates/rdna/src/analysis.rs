@@ -821,6 +821,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     let with_data = |mut p: Plan| {
         p.load_data = data_only_loads(&p);
         table_extents(&mut p);
+        table_proven_extents(&mut p, code);
         p.number_chains();
         p
     };
@@ -861,6 +862,37 @@ fn table_extents(plan: &mut Plan) {
             plan.resources[i].extent = Some(32 * k);
         }
     }
+}
+
+/// The native path's length of an image table read through a pointer (`Resource::proven_extent`): the bytes from the
+/// table's base the run-time offset register of its T#-sized load can reach, plus the entry it selects. Only a range
+/// proven on every path to the load counts (`tableidx`), and only for an offset that is a whole number of entries (a
+/// multiple of 32, the translator's index is the offset shifted right by 5); no loads counted at constant offsets (they
+/// say what some path reads, never how far the run-time one reaches). None when the offset is not bounded: the caller
+/// names the refusal.
+fn table_proven_extents(plan: &mut Plan, code: &[Inst]) {
+    let pcs: Vec<u32> = plan.resources.iter().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 2).filter_map(|r| r.table).collect();
+    if pcs.is_empty() {
+        return;
+    }
+    let bounds = crate::tableidx::offset_ranges(code, &pcs);
+    for r in plan.resources.iter_mut().filter(|r| r.kind == ResKind::ImageTable && r.dwords.len() == 2) {
+        if let Some(&(hi, tz)) = r.table.and_then(|pc| bounds.get(&pc)) {
+            if tz >= 5 {
+                // The last entry the offset can select starts at `hi` rounded down to a whole entry.
+                r.proven_extent = (hi & !31).checked_add(32);
+            }
+        }
+    }
+}
+
+/// `table_proven_extents` over one resource, for the tests of `tableidx`.
+#[cfg(test)]
+pub(crate) fn table_proven_extents_for_test(code: &[Inst], res: Resource) -> Option<u32> {
+    let mut plan = Plan::default();
+    plan.resources.push(res);
+    table_proven_extents(&mut plan, code);
+    plan.resources[0].proven_extent
 }
 
 /// Which scalar loads only produce data: no dword they read is a descriptor

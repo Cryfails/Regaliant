@@ -1358,7 +1358,7 @@ fn pipe_bench(args: Vec<String>, cwd: &std::path::Path) {
         let Ok(pp) = native::compile::prepare(p) else { continue };
         let Ok((out, _)) = native::compile::compile(&pp) else { continue };
         let Ok((set0, layout)) = gpu.module_layout(&out.bindings) else { continue };
-        mods.push((native::gpu::compute_code(gpu.max_reconv, &out.spirv).into_owned(), set0, layout));
+        mods.push((native::gpu::device_code(&out.spirv).into_owned(), set0, layout));
     }
     println!("{} modules translated in {:.1} s (every {every}th of {} compute programs)", mods.len(), t0.elapsed().as_secs_f64(), progs.len());
     let d = &gpu.device;

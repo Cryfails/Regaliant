@@ -401,8 +401,6 @@ pub struct PipeFactory {
     /// The pipeline store (`Gpu::store`): pipelines made from its files, else through `pcache`.
     store: Option<std::sync::Arc<crate::store::Store>>,
     heap_layout: vk::DescriptorSetLayout,
-    /// `Gpu::max_reconv`.
-    max_reconv: bool,
     /// `Gpu::gfx_libs`: graphics pipelines by stage.
     gfx_libs: Option<std::sync::Arc<GfxLibs>>,
 }
@@ -410,7 +408,7 @@ pub struct PipeFactory {
 /// The device's part of pipeline making for other threads (`Exec::pipe_factory`; the
 /// preparation's, which makes no executor).
 pub fn factory_of(g: &crate::gpu::Gpu) -> PipeFactory {
-    PipeFactory { device: g.device.clone(), pcache: g.pcache, store: g.store.clone(), heap_layout: g.heap_layout, max_reconv: g.max_reconv, gfx_libs: g.gfx_libs.clone() }
+    PipeFactory { device: g.device.clone(), pcache: g.pcache, store: g.store.clone(), heap_layout: g.heap_layout, gfx_libs: g.gfx_libs.clone() }
 }
 
 impl PipeFactory {
@@ -494,9 +492,9 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
         }
     };
     let made = (|| {
-        let code = crate::gpu::compute_code(f.max_reconv, &out.spirv);
-        // (`DS_NATIVE_COLD=1`: unique to the boot, `gpu::cold`.)
-        let code = crate::gpu::cold_code(&code);
+        // (The module as the device takes it already, `trcache::translate`; `DS_NATIVE_COLD=1`:
+        // unique to the boot, `gpu::cold`.)
+        let code = crate::gpu::cold_code(&out.spirv);
         let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];

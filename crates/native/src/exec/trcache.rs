@@ -131,8 +131,19 @@ fn unpack(v: &[u8]) -> Option<Output> {
     decode(&b)
 }
 
-/// `translate_native` through the cache: program `hash` with `spec`.
+/// `translate_native` through the cache: program `hash` with `spec`, its module as this process's
+/// device takes it (`gpu::device_code`: the declarations of the designs not checked here, kept
+/// out of the cache's own records).
 pub fn translate(hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Output, String> {
+    let mut out = translate_kept(hash, insts, plan, spec)?;
+    if let std::borrow::Cow::Owned(v) = crate::gpu::device_code(&out.spirv) {
+        out.spirv = v;
+    }
+    Ok(out)
+}
+
+/// `translate_native` through the cache: program `hash` with `spec`, as translated.
+fn translate_kept(hash: u64, insts: &[rdna::Inst], plan: &rdna::analysis::Plan, spec: &rdna::translate::Spec) -> Result<Output, String> {
     let t = std::time::Instant::now();
     let Some(dir) = DIR.get() else {
         return rdna::translate::native::translate_native(insts, plan, spec).map(|x| x.0);

@@ -17735,7 +17735,7 @@ fn run(rx: Receiver<Msg>) {
             return;
         }
     };
-    crate::info!("native exec: the records' ring in {}; compute modules declare maximal reconvergence: {}", ex.ring_place(), ex.gpu.max_reconv);
+    crate::info!("native exec: the records' ring in {}; the modules as the device takes them: {}", ex.ring_place(), ::native::gpu::decl().said);
     // (The hitch census: the executor's waits for its GPU noted, NATIVE-DESIGN.md 9 step 1.)
     let _ = ::native::exec::HITCH_GPU_WAIT.set(|t0, what| crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::GpuWait, t0, || what.to_string()));
     let _ = ::native::exec::HITCH_HOST_WAIT.set(|t0, what| crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t0, || what.to_string()));

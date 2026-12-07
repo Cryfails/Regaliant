@@ -1305,6 +1305,16 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         let mh = crate::gpu::shaders::hash_words(&words);
         crate::gpu::shaders::note_program(&words, &insts, mh);
         crate::gpu::shaders::apply_modes(&mut spec, mh);
+        // (Only where native's device takes them, `native::gpu::decl`: on a design they were
+        // not seen right on, every compute program in the mode its code alone gives. Main's own
+        // check never runs in alone mode, so its lists applied on every card until 2026-12-07.)
+        if !::native::gpu::decl().checked {
+            spec.per_lane = false;
+            spec.lane_votes = false;
+            spec.lockstep_off = false;
+            spec.sg_waves = false;
+            spec.sg_appends = false;
+        }
     }
     // (`DS_NATIVE_GPU_LOADS=1`: its data-only scalar loads read on the GPU from the mirror, where the
     // takes put the CPU's words and the GPU's own already are, instead of copied into each

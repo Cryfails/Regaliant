@@ -77,8 +77,7 @@ pub struct Gpu {
     /// in the GPU's order, `import_host`), and its pointers' and sizes' alignment.
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
     pub import_align: u64,
-    /// Compute modules declare maximal reconvergence (`declare_max_reconvergence`,
-    /// `DS_NATIVE_MAX_RECONV=1` where the device offers it).
+    /// Every module declares maximal reconvergence (`decl`, `device_code`).
     pub max_reconv: bool,
     mem: vk::PhysicalDeviceMemoryProperties,
     pub heap_layout: vk::DescriptorSetLayout,
@@ -1038,8 +1037,134 @@ fn device_lacks(instance: &ash::Instance, p: vk::PhysicalDevice, pr: &vk::Physic
     (lacks, sparse)
 }
 
+/// The device `Gpu::new` takes of `pdevs` (`device_lacks`; of the usable ones the card's own
+/// driver before a layer's, one with sparse buffers, discrete before integrated, virtual and the
+/// CPU's last, of equal rank the first listed), and every device with what it lacks.
+fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice]) -> (Option<vk::PhysicalDevice>, String) {
+    let mut report = Vec::new();
+    let mut best: Option<(u32, vk::PhysicalDevice)> = None;
+    for (i, &p) in pdevs.iter().enumerate() {
+        let pr = unsafe { instance.get_physical_device_properties(p) };
+        let mut drv = vk::PhysicalDeviceDriverProperties::default();
+        if pr.api_version >= vk::API_VERSION_1_2 {
+            let mut pp = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+            unsafe { instance.get_physical_device_properties2(p, &mut pp) };
+        }
+        let (lacks, sparse) = device_lacks(&instance, p, &pr);
+        let layer = matches!(drv.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MOLTENVK | vk::DriverId::MESA_VENUS);
+        let ty = match pr.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 4,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+            vk::PhysicalDeviceType::CPU => 0,
+            _ => 1,
+        };
+        let rank = (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
+        let name = pr.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let state = if lacks.is_empty() { if sparse { "usable".to_string() } else { "usable, without sparse buffers".to_string() } } else { format!("lacks {}", lacks.join(", ")) };
+        report.push(format!("{i} {name} ({:?}, driver {:?}{}, Vulkan {}.{}): {state}", pr.device_type, drv.driver_id, if layer { ", a layer over another API" } else { "" }, vk::api_version_major(pr.api_version), vk::api_version_minor(pr.api_version)));
+        if lacks.is_empty() && best.is_none_or(|b| rank > b.0) {
+            best = Some((rank, p));
+        }
+    }
+    (best.map(|b| b.1), report.join("; "))
+}
+
+/// How the translated modules are given to the device (`decl`), decided once from the device
+/// `Gpu::new` takes (NATIVE-DESIGN.md 11: what main's player reports showed, native's own code).
+#[derive(Clone, Debug)]
+pub struct Decl {
+    /// The translation's lane modes by program (main's lists: per lane, without lockstep, as
+    /// subgroup waves, with per-subgroup appends) are used: on the designs they were seen right on
+    /// (`lanes_seen_right`). Elsewhere every compute program takes the mode its code alone gives
+    /// (lockstep, wave masks), whose cross-lane work goes through workgroup memory and barriers.
+    /// `DS_NATIVE_PORTABLE=1` takes that path here too, `=0` the lane modes anywhere.
+    pub checked: bool,
+    /// Every module declares maximal reconvergence, where the device offers it: the translation's
+    /// cross-lane reads (DPP, lane reads, the lockstep votes' rounds) assume a subgroup's lanes are
+    /// back together at each structured merge, which Vulkan promises only to such a module. On the
+    /// designs not checked (`DS_NATIVE_MAX_RECONV=1` / `0` forces it).
+    pub max_reconv: bool,
+    /// The float widths every module declares `SignedZeroInfNanPreserve` for, of those it uses and
+    /// the device allows (bit 0: 16, bit 1: 32, bit 2: 64): without it a compiler may take no
+    /// value for a NaN or an infinity, where the title's code makes and tests them. On the designs
+    /// not checked (`DS_NATIVE_NAN_PRESERVE=1` / `0` forces it).
+    pub nan_widths: u32,
+    /// What was decided, for the log.
+    pub said: String,
+}
+
+static DECL: std::sync::OnceLock<Decl> = std::sync::OnceLock::new();
+
+/// How the translated modules are given to this process's device (`Decl`): decided by `Gpu::new`
+/// from the device it takes, or before any device is made from the device it will take (a Vulkan
+/// instance of its own, gone after).
+pub fn decl() -> &'static Decl {
+    DECL.get_or_init(|| {
+        let made = (|| -> Result<Decl, String> {
+            let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
+            let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
+            let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }, "instance")?;
+            let d = vkr(unsafe { instance.enumerate_physical_devices() }, "devices").and_then(|pdevs| match pick_device(&instance, &pdevs) {
+                (Some(p), _) => Ok(decide(&instance, p)),
+                (None, devices) => Err(format!("no usable Vulkan device ({devices})")),
+            });
+            unsafe { instance.destroy_instance(None) };
+            d
+        })();
+        made.unwrap_or_else(|e| Decl { checked: false, max_reconv: false, nan_widths: 0, said: format!("no device to decide by ({e}): the portable modes") })
+    })
+}
+
+/// Whether the translation's lane modes, and the driver bringing a subgroup's lanes back together
+/// on its own, were seen right on `vendor`'s design `device`: NVIDIA's before the RTX 50 series,
+/// whose device ids start at 0x2b80. Main's players drew right with those modes on the RTX 20, 30
+/// and 40 series; on RTX 50 cards (drivers 621.24 and 621.35) the game's first tunnel was drawn
+/// black until main took the portable modes there and declared maximal reconvergence and the NaN
+/// rules (its issues #4 and #6, 2026-11-23 to 25). Native's were seen on an RTX 4090 alone.
+/// AMD's and Intel's designs are not checked.
+pub fn lanes_seen_right(vendor: u32, device: u32) -> bool {
+    vendor == 0x10de && device < 0x2b80
+}
+
+/// `Decl` for device `p`.
+fn decide(instance: &ash::Instance, p: vk::PhysicalDevice) -> Decl {
+    let forced = |n: &str| match std::env::var(n).ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    };
+    let pr = unsafe { instance.get_physical_device_properties(p) };
+    let seen = lanes_seen_right(pr.vendor_id, pr.device_id);
+    let checked = forced("DS_NATIVE_PORTABLE").map_or(seen, |portable| !portable);
+    let exts = unsafe { instance.enumerate_device_extension_properties(p) }.unwrap_or_default();
+    let has = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
+    let mr_offered = has(ash::khr::shader_maximal_reconvergence::NAME) && has(ash::khr::shader_subgroup_uniform_control_flow::NAME) && {
+        let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+        let mut ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mr).push_next(&mut ucf);
+        unsafe { instance.get_physical_device_features2(p, &mut f2) };
+        mr.shader_maximal_reconvergence == vk::TRUE && ucf.shader_subgroup_uniform_control_flow == vk::TRUE
+    };
+    let max_reconv = forced("DS_NATIVE_MAX_RECONV").unwrap_or(!checked) && mr_offered;
+    let mut fc = vk::PhysicalDeviceFloatControlsProperties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc);
+    unsafe { instance.get_physical_device_properties2(p, &mut p2) };
+    let nan_offered = (fc.shader_signed_zero_inf_nan_preserve_float16 == vk::TRUE) as u32 | ((fc.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE) as u32) << 1 | ((fc.shader_signed_zero_inf_nan_preserve_float64 == vk::TRUE) as u32) << 2;
+    let nan_widths = if forced("DS_NATIVE_NAN_PRESERVE").unwrap_or(!checked) { nan_offered } else { 0 };
+    let said = format!(
+        "device {:04x}:{:04x} {} for the lane modes; {}; maximal reconvergence {} (offered: {mr_offered}); NaN rules declared for widths {nan_widths:#x} (offered: {nan_offered:#x})",
+        pr.vendor_id,
+        pr.device_id,
+        if seen { "seen right" } else { "not checked" },
+        if checked { "the lane modes by program" } else { "the portable modes" },
+        if max_reconv { "declared" } else { "not declared" },
+    );
+    Decl { checked, max_reconv, nan_widths, said }
+}
+
 impl Gpu {
-    /// The device (`device_lacks`, the pick's order in `new`), with the native modules' features.
+    /// The device (`pick_device`), with the native modules' features.
     pub fn new() -> Result<Gpu, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
@@ -1072,34 +1197,10 @@ impl Gpu {
         // Direct3D 12's, Metal's, a virtual machine's), one with sparse buffers (the executor's
         // mirror needs them), discrete before integrated, virtual and the CPU's last; of equal
         // rank the first the loader lists. Each device reported with what it lacks.)
-        let mut report = Vec::new();
-        let mut best: Option<(u32, vk::PhysicalDevice)> = None;
-        for (i, &p) in pdevs.iter().enumerate() {
-            let pr = unsafe { instance.get_physical_device_properties(p) };
-            let mut drv = vk::PhysicalDeviceDriverProperties::default();
-            if pr.api_version >= vk::API_VERSION_1_2 {
-                let mut pp = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
-                unsafe { instance.get_physical_device_properties2(p, &mut pp) };
-            }
-            let (lacks, sparse) = device_lacks(&instance, p, &pr);
-            let layer = matches!(drv.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MOLTENVK | vk::DriverId::MESA_VENUS);
-            let ty = match pr.device_type {
-                vk::PhysicalDeviceType::DISCRETE_GPU => 4,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
-                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
-                vk::PhysicalDeviceType::CPU => 0,
-                _ => 1,
-            };
-            let rank = (!layer as u32) * 16 + (sparse as u32) * 8 + ty;
-            let name = pr.device_name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
-            let state = if lacks.is_empty() { if sparse { "usable".to_string() } else { "usable, without sparse buffers".to_string() } } else { format!("lacks {}", lacks.join(", ")) };
-            report.push(format!("{i} {name} ({:?}, driver {:?}{}, Vulkan {}.{}): {state}", pr.device_type, drv.driver_id, if layer { ", a layer over another API" } else { "" }, vk::api_version_major(pr.api_version), vk::api_version_minor(pr.api_version)));
-            if lacks.is_empty() && best.is_none_or(|b| rank > b.0) {
-                best = Some((rank, p));
-            }
-        }
-        let devices = report.join("; ");
-        let Some((_, pick)) = best else { return Err(format!("no usable Vulkan device ({devices})")) };
+        let (best, devices) = pick_device(&instance, &pdevs);
+        let Some(pick) = best else { return Err(format!("no usable Vulkan device ({devices})")) };
+        // (How the translated modules are given to it, decided once: `decl`.)
+        let lanes = DECL.get_or_init(|| decide(&instance, pick));
         let props = unsafe { instance.get_physical_device_properties(pick) };
         if props.api_version < vk::API_VERSION_1_3 {
             return Err("the device does not offer Vulkan 1.3".into());
@@ -1286,22 +1387,11 @@ impl Gpu {
         }
         let mut gpl_f = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         // Maximal reconvergence (VK_KHR_shader_maximal_reconvergence, with the subgroup uniform
-        // control flow extension it needs): the translation's cross-lane code (lockstep votes,
-        // lane reads, DPP) assumes a subgroup's invocations come back together at each structured
-        // merge, which Vulkan promises only to a module declaring `MaximallyReconvergesKHR`.
-        // `DS_NATIVE_MAX_RECONV=1`: compute modules declare it where the device offers it. (Off:
-        // with the nested blocks on, the fog fault came in 1 of 2 runs with it, NATIVE-FINDINGS.md
-        // 2026-12-02; NVIDIA's compiler brings the subgroup together at the merges without it.)
-        let want_mr = std::env::var("DS_NATIVE_MAX_RECONV").ok().as_deref() == Some("1")
-            && has_ext(ash::khr::shader_maximal_reconvergence::NAME)
-            && has_ext(ash::khr::shader_subgroup_uniform_control_flow::NAME)
-            && {
-                let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
-                let mut ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mr).push_next(&mut ucf);
-                unsafe { instance.get_physical_device_features2(pick, &mut f2) };
-                mr.shader_maximal_reconvergence == vk::TRUE && ucf.shader_subgroup_uniform_control_flow == vk::TRUE
-            };
+        // control flow extension it needs) where every module declares it (`decl`: on the designs
+        // not checked; on this RTX 4090, with the nested blocks on, the fog fault came in 1 of 2
+        // runs with it, NATIVE-FINDINGS.md 2026-12-02, NVIDIA's compiler bringing a subgroup
+        // together at the merges without it).
+        let want_mr = lanes.max_reconv;
         if want_mr {
             ext_names.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
             ext_names.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
@@ -1600,7 +1690,7 @@ impl Gpu {
     /// store when there is one, keyed by the code alone: the executor's own pipelines, each
     /// code with its one layout).
     pub fn compute_pipeline(&self, spirv: &[u32], layout: vk::PipelineLayout) -> Result<(vk::Pipeline, std::time::Duration), String> {
-        let spirv = compute_code(self.max_reconv, spirv);
+        let spirv = device_code(spirv);
         let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
@@ -1636,8 +1726,9 @@ impl Gpu {
     /// dynamic), and the driver's time to make it. The vertex stage fetches
     /// its own vertices: no vertex input state.
     pub fn graphics_pipeline(&self, vs: &[u32], ps: &[u32], layout: vk::PipelineLayout, colors: &[vk::Format], depth: Option<vk::Format>) -> Result<(vk::Pipeline, std::time::Duration), String> {
-        let vm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vs), None) }, "vertex module")?;
-        let pm = match unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(ps), None) } {
+        let (vs, ps) = (device_code(vs), device_code(ps));
+        let vm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs), None) }, "vertex module")?;
+        let pm = match unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&ps), None) } {
             Ok(m) => m,
             Err(e) => {
                 unsafe { self.device.destroy_shader_module(vm, None) };
@@ -2208,21 +2299,67 @@ fn with_source_extension(spirv: &[u32], text: &str) -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// A compute module as the device takes it: declaring maximal reconvergence with `max_reconv`
-/// (`Gpu::max_reconv`), else as translated.
-pub fn compute_code(max_reconv: bool, spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
-    match max_reconv.then(|| declare_max_reconvergence(spirv)).flatten() {
-        Some(v) => std::borrow::Cow::Owned(v),
-        None => std::borrow::Cow::Borrowed(spirv),
+/// A module as this process's device takes it (`decl`): declaring maximal reconvergence and the
+/// NaN rules where decided, else as translated. Every translated module passes here
+/// (`exec::trcache::translate`), before the store keys it by its code.
+pub fn device_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    let d = decl();
+    let mut code = std::borrow::Cow::Borrowed(spirv);
+    if d.max_reconv {
+        if let Some(v) = declare_max_reconvergence(&code) {
+            code = std::borrow::Cow::Owned(v);
+        }
     }
+    if d.nan_widths != 0 {
+        if let Some(v) = declare_nan_rules(&code, d.nan_widths) {
+            code = std::borrow::Cow::Owned(v);
+        }
+    }
+    code
 }
 
 /// `spirv` with the SPV_KHR_maximal_reconvergence extension and every entry point declaring
 /// `MaximallyReconvergesKHR`; None when the module does not read as expected or declares it
 /// already.
 pub fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
-    const EXT: &str = "SPV_KHR_maximal_reconvergence";
-    const MODE: u32 = 6023;
+    with_declarations(spirv, None, Some("SPV_KHR_maximal_reconvergence"), &[(6023, None)])
+}
+
+/// `spirv` with every entry point declaring `SignedZeroInfNanPreserve` for each float width it
+/// uses of `widths` (bit 0: 16, bit 1: 32, bit 2: 64; the capability, and SPV_KHR_float_controls
+/// before SPIR-V 1.4); None when the module does not read as expected, uses none of those widths
+/// or declares them already.
+pub fn declare_nan_rules(spirv: &[u32], widths: u32) -> Option<Vec<u32>> {
+    const OP_TYPE_FLOAT: u32 = 22;
+    let mut used = 0;
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return None;
+        }
+        if op == OP_TYPE_FLOAT && wc >= 3 {
+            used |= match spirv[i + 2] {
+                16 => 1,
+                32 => 2,
+                64 => 4,
+                _ => 0,
+            };
+        }
+        i += wc;
+    }
+    let modes: Vec<(u32, Option<u32>)> = [(1, 16), (2, 32), (4, 64)].iter().filter(|(b, _)| used & widths & b != 0).map(|&(_, w)| (4461, Some(w))).collect();
+    if modes.is_empty() || spirv.len() < 5 {
+        return None;
+    }
+    let ext = (spirv[1] < 0x0001_0400).then_some("SPV_KHR_float_controls");
+    with_declarations(spirv, Some(4466), ext, &modes)
+}
+
+/// `spirv` with capability `cap`, extension `ext` and, on every entry point, each execution mode
+/// of `modes` (with its one literal operand, if any), those it does not declare already; None when
+/// the module does not read as expected or declares every one of them.
+fn with_declarations(spirv: &[u32], cap: Option<u32>, ext: Option<&str>, modes: &[(u32, Option<u32>)]) -> Option<Vec<u32>> {
     const OP_EXTENSION: u32 = 10;
     const OP_MEMORY_MODEL: u32 = 14;
     const OP_ENTRY_POINT: u32 = 15;
@@ -2232,10 +2369,12 @@ pub fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
     if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
         return None;
     }
-    // The extension goes after the capabilities and extensions, the modes after the entry
-    // points and the modes declared already (the debug and type sections follow those).
-    let (mut ext_at, mut mode_at) = (None, None);
+    // A capability goes after the capabilities, an extension after the extensions, the modes
+    // after the entry points and the modes declared already (the debug and type sections follow).
+    let (mut cap_at, mut ext_at, mut mode_at) = (None, None, None);
+    let (mut has_cap, mut has_ext) = (cap.is_none(), ext.is_none());
     let mut entries = Vec::new();
+    let mut declared: Vec<(u32, u32, Option<u32>)> = Vec::new();
     let mut i = 5;
     while i < spirv.len() {
         let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
@@ -2243,12 +2382,14 @@ pub fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
             return None;
         }
         match op {
-            OP_CAPABILITY => ext_at = Some(i + wc),
+            OP_CAPABILITY => {
+                has_cap |= wc >= 2 && Some(spirv[i + 1]) == cap;
+                cap_at = Some(i + wc);
+                ext_at = Some(i + wc);
+            }
             OP_EXTENSION => {
                 let name: Vec<u8> = spirv[i + 1..i + wc].iter().flat_map(|w| w.to_le_bytes()).take_while(|&b| b != 0).collect();
-                if name == EXT.as_bytes() {
-                    return None;
-                }
+                has_ext |= ext.is_some_and(|e| name == e.as_bytes());
                 ext_at = Some(i + wc);
             }
             OP_MEMORY_MODEL => mode_at = Some(i + wc),
@@ -2260,8 +2401,8 @@ pub fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
                 mode_at = Some(i + wc);
             }
             OP_EXECUTION_MODE | OP_EXECUTION_MODE_ID => {
-                if wc >= 3 && spirv[i + 2] == MODE {
-                    return None;
+                if wc >= 3 {
+                    declared.push((spirv[i + 1], spirv[i + 2], (wc >= 4).then(|| spirv[i + 3])));
                 }
                 mode_at = Some(i + wc);
             }
@@ -2270,24 +2411,107 @@ pub fn declare_max_reconvergence(spirv: &[u32]) -> Option<Vec<u32>> {
         }
         i += wc;
     }
-    let (ext_at, mode_at) = (ext_at?, mode_at?);
-    if entries.is_empty() || ext_at > mode_at {
+    let (cap_at, ext_at, mode_at) = (cap_at?, ext_at?, mode_at?);
+    if entries.is_empty() || cap_at > ext_at || ext_at > mode_at {
         return None;
     }
-    let mut name = EXT.as_bytes().to_vec();
-    name.push(0);
-    while name.len() % 4 != 0 {
-        name.push(0);
+    let mut new_modes = Vec::new();
+    for &f in &entries {
+        for &(m, operand) in modes {
+            if !declared.iter().any(|&(e, dm, dop)| e == f && dm == m && (operand.is_none() || dop == operand)) {
+                new_modes.push(match operand {
+                    Some(o) => vec![(4 << 16) | OP_EXECUTION_MODE, f, m, o],
+                    None => vec![(3 << 16) | OP_EXECUTION_MODE, f, m],
+                });
+            }
+        }
     }
-    let words: Vec<u32> = name.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let mut out = Vec::with_capacity(spirv.len() + 1 + words.len() + 3 * entries.len());
-    out.extend_from_slice(&spirv[..ext_at]);
-    out.push(((1 + words.len() as u32) << 16) | OP_EXTENSION);
-    out.extend_from_slice(&words);
+    if has_cap && has_ext && new_modes.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(spirv.len() + 16 + 4 * new_modes.len());
+    out.extend_from_slice(&spirv[..cap_at]);
+    if !has_cap {
+        out.extend_from_slice(&[(2 << 16) | OP_CAPABILITY, cap.unwrap_or(0)]);
+    }
+    out.extend_from_slice(&spirv[cap_at..ext_at]);
+    if let Some(e) = ext.filter(|_| !has_ext) {
+        let mut name = e.as_bytes().to_vec();
+        name.push(0);
+        while name.len() % 4 != 0 {
+            name.push(0);
+        }
+        out.push(((1 + name.len() as u32 / 4) << 16) | OP_EXTENSION);
+        out.extend(name.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    }
     out.extend_from_slice(&spirv[ext_at..mode_at]);
-    for f in entries {
-        out.extend_from_slice(&[(3 << 16) | OP_EXECUTION_MODE, f, MODE]);
+    for m in new_modes {
+        out.extend_from_slice(&m);
     }
     out.extend_from_slice(&spirv[mode_at..]);
     Some(out)
+}
+
+#[cfg(test)]
+mod decl_tests {
+    /// A compute module with 32-bit floats: `v_add_f32 v0, v0, v0; s_endpgm`, translated.
+    fn float_module() -> Vec<u32> {
+        let insts = rdna::decode_program(&[0x0600_0100, 0xbf81_0000]).expect("decodes");
+        let plan = rdna::analysis::analyze(&insts, 0, 0);
+        let spec = crate::compile::native_spec_plain(rdna::translate::Stage::Compute);
+        rdna::translate::native::translate_native(&insts, &plan, &spec).expect("translates").0.spirv
+    }
+
+    /// Whether `m` has an instruction of opcode `op` whose words after the opcode start with
+    /// `operands`.
+    fn has(m: &[u32], op: u32, operands: &[u32]) -> usize {
+        let mut i = 5;
+        let mut n = 0;
+        while i < m.len() {
+            let (wc, o) = ((m[i] >> 16) as usize, m[i] & 0xffff);
+            if o == op && m[i + 1..i + wc].starts_with(operands) {
+                n += 1;
+            }
+            i += wc.max(1);
+        }
+        n
+    }
+
+    #[test]
+    fn the_declarations_are_added_once() {
+        let m = float_module();
+        let mr = super::declare_max_reconvergence(&m).expect("declared");
+        assert!(super::declare_max_reconvergence(&mr).is_none());
+        let both = super::declare_nan_rules(&mr, 7).expect("declared");
+        assert!(super::declare_nan_rules(&both, 7).is_none());
+        // (The capability, the extension before SPIR-V 1.4 and the 32-bit mode alone: the module
+        // has no 16- or 64-bit floats.)
+        assert_eq!(has(&both, 17, &[4466]), 1);
+        assert_eq!(has(&both, 16, &[]), has(&m, 16, &[]) + 2);
+        assert!(super::declare_nan_rules(&m, 5).is_none());
+    }
+
+    #[test]
+    fn the_lane_modes_only_where_seen_right() {
+        assert!(super::lanes_seen_right(0x10de, 0x2684));
+        assert!(!super::lanes_seen_right(0x10de, 0x2b85));
+        assert!(!super::lanes_seen_right(0x10de, 0x2c02));
+        assert!(!super::lanes_seen_right(0x1002, 0x744c));
+        assert!(!super::lanes_seen_right(0x8086, 0x56a0));
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn the_declared_modules_validate() {
+        use spirv_tools::val::Validator;
+        let val = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2));
+        let m = float_module();
+        let nan = super::declare_nan_rules(&m, 7).expect("declared");
+        let both = super::declare_max_reconvergence(&nan).expect("declared");
+        for (what, code) in [("as translated", &m), ("with the NaN rules", &nan), ("with both", &both)] {
+            if let Err(e) = val.validate(code, None) {
+                panic!("the module {what} does not validate: {e}");
+            }
+        }
+    }
 }

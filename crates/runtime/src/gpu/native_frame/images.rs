@@ -1364,6 +1364,9 @@ pub struct NativeImages {
     /// native had written the surface.
     touches: [u32; 3],
     touches_native: [u32; 3],
+    /// The surfaces (guest base) a command of an earlier frame wrote, tried to write, or a refused or skipped one would have
+    /// written: the save's GPU texels (`Arena::gpu_image`) are not their contents any more.
+    session_written: BTreeSet<u64>,
     /// Guest ranges (start, end, byte) a recorded dispatch proved filled with one byte this frame, with no later write
     /// recorded over them: a surface made from such memory is cleared, not uploaded.
     fills: Vec<(u64, u64, u8)>,
@@ -1812,7 +1815,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2269,6 +2272,13 @@ impl NativeImages {
         };
         // Made whole from the GPU texels the save holds (`first_upload_range` took them: a depth image's plane is another rule).
         let saved_gpu = p.made != Made::Depth && uploaded.is_some() && filled_with.is_none() && p.start_hole.is_none() && names.is_empty();
+        // The texels are the session's start, and a command of an earlier frame that did not run may have written the surface since:
+        // what it holds is the save's texels where nothing wrote it, so it is made as the save's, and named `carry_incomplete`.
+        let had_holes = !names.is_empty();
+        let carry_dirty = uploaded.is_some() && filled_with.is_none() && p.start_hole.is_none() && !had_holes && match &p.layout {
+            Ok(l) => io.arena.gpu_image_dirty(GuestRange { base: p.base, len: l.slice_size.saturating_mul(p.layers as u64) }),
+            Err(_) => false,
+        };
         let mut named_any = false;
         let mut unnamed: Vec<String> = Vec::new();
         let pending = if p.made == Made::Texture {
@@ -2285,10 +2295,12 @@ impl NativeImages {
                 unnamed = names;
             }
             Vec::new()
+        } else if carry_dirty {
+            vec![name::CARRY_INCOMPLETE.to_string()]
         } else {
             names
         };
-        let created_holes = if p.made == Made::Texture { named_any } else { !pending.is_empty() };
+        let created_holes = if p.made == Made::Texture { named_any } else { had_holes };
         Ok((
             Entry {
                 image,
@@ -2315,7 +2327,7 @@ impl NativeImages {
                 created_holes,
                 prior_shape_wrote: false,
                 stale: false,
-                incomplete: false,
+                incomplete: carry_dirty,
                 saved_gpu,
                 range: range.or(free.filter(|_| filled_with.is_some()).map(|f| f.0)),
                 slice: slice.or(free.filter(|_| filled_with.is_some()).map(|f| f.1)),
@@ -3844,6 +3856,10 @@ impl ImageStore for NativeImages {
         self.surfaces.get(&base).and_then(|e| e.last)
     }
 
+    fn written_bases(&self) -> BTreeSet<u64> {
+        self.session_written.clone()
+    }
+
     fn carry_note(&self) -> Option<String> {
         let (t, n) = (self.touches, self.touches_native);
         Some(format!("surfaces of earlier frames met: kept {} (native-made {}), kept named {} (native-made {}), replaced {} (native-made {})", t[0], n[0], t[1], n[1], t[2], n[2]))
@@ -3891,6 +3907,14 @@ impl ImageStore for NativeImages {
                     Some((start, len)) => p.e.stale |= meets_block(&f.changed, start, len),
                     None => p.e.stale = true,
                 }
+            }
+        }
+        // The surfaces this frame's commands wrote or tried to write: the save's texels are no longer theirs.
+        let l = &self.ledger;
+        self.session_written.extend(l.attempted.iter().map(|k| k.0).chain(l.recorded.iter().map(|k| k.0)).chain(l.refused.iter().map(|k| k.0)));
+        for (b, list) in &self.parked {
+            if list.iter().any(|p| !p.rows.attempted.is_empty() || !p.rows.recorded.is_empty() || !p.rows.refused.is_empty()) {
+                self.session_written.insert(*b);
             }
         }
         // `written()` and the final copy mean the frame's own writes: the record starts empty.

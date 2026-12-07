@@ -281,6 +281,13 @@ pub trait Arena {
     fn gpu_image(&self, _base: u64) -> Option<&SavedTexels> {
         None
     }
+    /// Whether the texels [`Arena::gpu_image`] gives for a surface over `r` may be older than the device's contents: an
+    /// earlier frame of the session had a command that did not run and may have written it (an unknown writer, a range that
+    /// meets `r`, or a surface named by base). The texels are the session's start; a frame later than the first
+    /// holds them still, until a command that ran or may have run writes the surface. False by default and in the first frame.
+    fn gpu_image_dirty(&self, _r: super::super::compute::GuestRange) -> bool {
+        false
+    }
     /// The frame's submission number (the save tool's own: the order of the trace's `START` records) of the submission
     /// `submit` of `queue` (`At::queue`, `At::submit`). None: the save gives no numbering.
     fn submission(&self, _queue: u32, _submit: u64) -> Option<u32> {
@@ -1007,6 +1014,12 @@ pub trait ImageStore {
     /// remembered, the frame's own record starts empty. Nothing by default.
     fn begin_frame(&mut self, f: &FrameStart) {
         let _ = f;
+    }
+    /// The surfaces (guest base) a command of an earlier frame of the session wrote, tried to write (fetched for writing), or
+    /// a refused or skipped one would have written: the save's GPU texels (`Arena::gpu_image`) no longer hold their contents.
+    /// Empty by default.
+    fn written_bases(&self) -> BTreeSet<u64> {
+        BTreeSet::new()
     }
 }
 

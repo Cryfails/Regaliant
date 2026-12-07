@@ -37,6 +37,36 @@ const CHUNK: u64 = 64 << 20;
 // Sets of guest ranges
 // ---------------------------------------------------------------------------------------------
 
+/// What the frames of a session after the first may have done to the texels the session started with (the save's GPU image
+/// texels, read at the hold that starts frame 0; the device holds them from then on and nothing loads them again): a texel
+/// set is still the contents of a surface until a command wrote it (`written`: a command that ran, one that was fetched for
+/// writing, or a refused or skipped one that would have written it), and it is only the best known where a command that did not
+/// run may have written it (`dirty`: an unknown writer, guest memory that meets it, or the surface named by base).
+#[derive(Default, Debug, Clone)]
+pub struct GpuCarry {
+    unknown: bool,
+    ranges: RangeSet,
+    surfaces: BTreeSet<u64>,
+    /// The surfaces (guest base) a command of an earlier frame wrote or tried to write, all frames so far.
+    pub written: BTreeSet<u64>,
+}
+
+impl GpuCarry {
+    /// A frame ended: `prev` is what its refused and skipped commands may have written, `written` the image store's surfaces
+    /// written or tried so far.
+    pub fn frame(&mut self, prev: &super::seam::PrevWrites, written: BTreeSet<u64>) {
+        self.unknown |= prev.unknown_writer;
+        self.ranges.union_with(&prev.ranges);
+        self.surfaces.extend(prev.surfaces.iter().copied());
+        self.written = written;
+    }
+
+    /// Whether the texels of a surface over `r` may be older than the device's contents.
+    pub fn dirty(&self, r: GuestRange) -> bool {
+        self.unknown || self.surfaces.contains(&r.base) || self.ranges.overlaps(r.base, r.base.saturating_add(r.len))
+    }
+}
+
 /// Disjoint half-open guest ranges (start to end), merged when they touch.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct RangeSet(BTreeMap<u64, u64>);
@@ -707,6 +737,11 @@ pub struct GpuArena {
     /// The GPU image texels the save holds for the frame (`gimg-<i>.bin`), by base: only for saved frame 0 as the first
     /// frame of the arena (the session's start), else empty.
     gpu_images: HashMap<u64, SavedTexels>,
+    /// What the frames of the session after the first carry of the texels in `gpu_images` (they are the session's start; the device
+    /// holds them from then on, nothing loads them again): a skipped command of an earlier frame that may have written anywhere,
+    /// the guest memory refused or skipped commands wrote, the surfaces they named, and the surfaces a command of an earlier
+    /// frame wrote or tried to write (`carry_frame`).
+    carry: GpuCarry,
     /// The current frame's submission numbering (`submission_map`), empty until the frame's trace is known.
     subs: HashMap<(u32, u64), u32>,
     pub written: Arc<Written>,
@@ -788,6 +823,7 @@ impl GpuArena {
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
             gpu_images: HashMap::new(),
+            carry: GpuCarry::default(),
             subs: HashMap::new(),
             written: Arc::new(Written::tracked(host.versions())),
             stats: ArenaStats::default(),
@@ -859,11 +895,12 @@ impl GpuArena {
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
-        // The images were read at the hold that starts saved frame 0: they are the contents of a session that starts there.
-        self.gpu_images = match (frame, first_load) {
-            (0, true) => save.gpu_images(0)?.unwrap_or_default().into_iter().map(|t| (t.base, t)).collect(),
-            _ => HashMap::new(),
-        };
+        // The images were read at the hold that starts saved frame 0: they are the contents of a session that starts there. The
+        // device holds them from then on and they are loaded once (a frame after the first keeps the texels in memory, and
+        // `gpu_image` hands one out only for a surface nothing wrote since: `carry_frame`).
+        if let (0, true) = (frame, first_load) {
+            self.gpu_images = save.gpu_images(0)?.unwrap_or_default().into_iter().map(|t| (t.base, t)).collect();
+        }
         self.subs.clear();
         self.written = Arc::new(Written::tracked(self.vers.clone()));
         self.space = FrameSpace::default();
@@ -872,6 +909,14 @@ impl GpuArena {
         // (After the frame's holes, list and written set are in: a read made before them is stale.)
         self.vers.changed_all();
         Ok(changed)
+    }
+
+    /// A frame of the session ended and the next one starts: what the frames so far may have written, for the texels the session
+    /// started with (`gpu_images`). `prev` is the frame that ended (its refused and skipped writes), `written` the image store's
+    /// surfaces a command wrote or tried to write (`ImageStore::written_bases`, all frames so far). Called once per frame after
+    /// the first, before its commands.
+    pub fn carry_frame(&mut self, prev: &super::seam::PrevWrites, written: BTreeSet<u64>) {
+        self.carry.frame(prev, written);
     }
 
     /// The current frame's submission numbering (`submission_map` of its trace's records).
@@ -1051,7 +1096,14 @@ impl Arena for GpuArena {
     }
 
     fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
+        if self.carry.written.contains(&base) {
+            return None;
+        }
         self.gpu_images.get(&base)
+    }
+
+    fn gpu_image_dirty(&self, r: GuestRange) -> bool {
+        self.carry.dirty(r)
     }
 
     fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
@@ -1155,6 +1207,27 @@ mod tests {
     use super::*;
 
     const B: u64 = BLOCK_BYTES;
+
+    #[test]
+    fn the_sessions_gpu_texels_are_dirty_only_where_a_command_that_did_not_run_may_have_written() {
+        use super::super::seam::PrevWrites;
+        let r = |base, len| GuestRange { base, len };
+        // The first frame, and a frame after nothing skipped or written anything: the texels are the contents.
+        let mut c = GpuCarry::default();
+        assert!(!c.dirty(r(0x10_0000, 0x1000)));
+        c.frame(&PrevWrites::default(), BTreeSet::new());
+        assert!(!c.dirty(r(0x10_0000, 0x1000)) && c.written.is_empty());
+        // Memory a skipped command wrote meets one surface and not the next; the surface named by base is dirty.
+        let mut ranges = RangeSet::default();
+        ranges.add(0x10_0800, 0x10_0900);
+        c.frame(&PrevWrites { ranges: Arc::new(ranges), surfaces: Arc::new([0x30_0000u64].into_iter().collect()), ..PrevWrites::default() }, [0x40_0000u64].into_iter().collect());
+        assert!(c.dirty(r(0x10_0000, 0x1000)) && !c.dirty(r(0x20_0000, 0x1000)) && c.dirty(r(0x30_0000, 0x10)));
+        assert!(c.written.contains(&0x40_0000));
+        // An unknown writer makes every surface dirty, for every later frame; a later frame's quiet does not clear it.
+        c.frame(&PrevWrites { unknown_writer: true, ..PrevWrites::default() }, BTreeSet::new());
+        c.frame(&PrevWrites::default(), BTreeSet::new());
+        assert!(c.dirty(r(0x20_0000, 0x1000)));
+    }
 
     #[test]
     fn a_proven_copy_makes_its_destination_the_words_of_its_source_until_either_changes() {

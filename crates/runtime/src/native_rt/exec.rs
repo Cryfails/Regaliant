@@ -14891,6 +14891,40 @@ impl Run {
                     if image_census_on() && self.flips >= self.stats.last_image_census + 400 {
                         self.stats.last_image_census = self.flips;
                         crate::info!("native exec: the images by kind at flip {}: {}", self.flips, self.img.census_line(30));
+                        // (The mirror's pages inside the images' guest spans, held twice: MiB by
+                        // the image's kind (a texture, the GPU's) and by the walk's last touch of
+                        // the page, in its last 2 flips, 120, longer, never.)
+                        if self.ex.mirror.base == SPAN_BASE && self.ex.mirror.page == 1 << TOUCH_SHIFT {
+                            // (Each kind's spans merged, sorted by start: a page's overlap found by
+                            // a binary search.)
+                            let mut merged: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
+                            let mut sp = self.img.guest_spans();
+                            sp.sort_unstable();
+                            for (a, b, w) in sp {
+                                let v = &mut merged[w as usize];
+                                match v.last_mut() {
+                                    Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                                    _ => v.push((a, b)),
+                                }
+                            }
+                            let t = touch_map();
+                            let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
+                            let mut by = [[0u64; 4]; 2];
+                            let pb = 1u64 << TOUCH_SHIFT;
+                            for g in self.ex.mirror.bound_pages() {
+                                let (a, b) = (SPAN_BASE + g * pb, SPAN_BASE + (g + 1) * pb);
+                                for (w, v) in merged.iter().enumerate() {
+                                    let i = v.partition_point(|e| e.1 <= a);
+                                    if i < v.len() && v[i].0 < b {
+                                        let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
+                                        let k = if last == 0 { 3 } else if last + 2 >= now { 0 } else if last + 120 >= now { 1 } else { 2 };
+                                        by[w][k] += pb;
+                                    }
+                                }
+                            }
+                            let m = |v: &[u64; 4]| v.iter().map(|x| (x >> 20).to_string()).collect::<Vec<_>>().join("/");
+                            crate::info!("native exec: the mirror's pages inside the images' guest spans at flip {}: textures' {} MiB, the GPU's images' {} MiB (by the walk's last touch in its last 2 flips, 120, longer, never)", self.flips, m(&by[0]), m(&by[1]));
+                        }
                         let st = &self.ex.stats;
                         let why: Vec<String> = self.ex.sparse_why.iter().map(|(w, n)| format!("{w}: {n}")).collect();
                         let bt: Vec<u64> = ::native::exec::BIND_TIMES.iter().map(|a| a.load(Ordering::Relaxed)).collect();

@@ -2452,6 +2452,19 @@ impl Reg {
         self.drawn.contains(k) || self.write_gen.contains_key(k) || self.last_drawn.contains_key(k) || self.fed.contains_key(k)
     }
 
+    /// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): each image's guest span with a known extent (its
+    /// base, its end, written by the GPU), for the mirror's pages inside images.
+    pub fn guest_spans(&mut self) -> Vec<(u64, u64, bool)> {
+        let keys: Vec<ImageKey> = self.images.iter().filter(|(_, i)| !i.n.shared).map(|(k, _)| *k).collect();
+        let mut v = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(s) = self.own_span(&k) {
+                v.push((k.base, k.base + s, self.gpu_written(&k)));
+            }
+        }
+        v
+    }
+
     /// `DS_NATIVE_IMAGE_CENSUS=1` (diagnosis): the executor's images by kind, a line: written by
     /// the GPU (targets, stores, depth fed) or textures (filled from guest memory), those of the
     /// latter unused for `keep` flips, in slabs or memory of their own, by format, and the

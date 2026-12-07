@@ -69,6 +69,8 @@ struct State {
     /// The recorded frame: (queue, command buffers, their contents at
     /// submission).
     frame: Vec<(u32, Vec<(u64, u32)>, Vec<Vec<u8>>)>,
+    /// (Saved-frame tool.) Each frame submission's number on its queue (`Submission::index`, the command processor's `sub_index`).
+    frame_idx: Vec<u64>,
     /// (Saved-frame tool.) A title submission was noted at a hold when none could be: in `Start`, or in `End` after
     /// the frame list was taken. Its effects may be inside the register and memory copies of the next frame's start.
     late: bool,
@@ -78,7 +80,7 @@ struct State {
     taking: bool,
 }
 
-static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new(), late: false, taken: false, taking: false });
+static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new(), frame_idx: Vec::new(), late: false, taken: false, taking: false });
 static CV: Condvar = Condvar::new();
 /// A replay is armed or running (checked without the lock per submission).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -150,11 +152,21 @@ struct CpuAcc {
     takes: super::native_frame::save::CpuTakes,
     bytes: u64,
     ns: u64,
+    /// The takes made so far (`CpuTakes::seqs`).
+    seq: u32,
+    /// How many times each (queue, packet) of the frame's submissions was reached by its command processor (`wait_reached`).
+    reached: Option<std::collections::HashMap<(u32, u64), u32>>,
 }
 
 impl CpuAcc {
     const fn new() -> CpuAcc {
-        CpuAcc { takes: super::native_frame::save::CpuTakes { dirty: Vec::new(), lost: Vec::new(), tail: Vec::new(), failed: Vec::new() }, bytes: 0, ns: 0 }
+        CpuAcc {
+            takes: super::native_frame::save::CpuTakes { dirty: Vec::new(), lost: Vec::new(), tail: Vec::new(), failed: Vec::new(), seqs: Vec::new(), lost_seqs: Vec::new(), rel: Vec::new() },
+            bytes: 0,
+            ns: 0,
+            seq: 0,
+            reached: None,
+        }
     }
 }
 
@@ -544,6 +556,7 @@ fn keep_pages(pages: &[u64], interval: u32, acc: &mut CpuAcc) {
         if acc.bytes + n <= CPU_VERSION_MAX_BYTES && read_whole_unheld(a, &mut run) {
             acc.bytes += n;
             acc.takes.dirty.push((interval, a, run.into_boxed_slice()));
+            acc.takes.seqs.push(acc.seq);
         } else {
             // (A run that is not all readable: its readable pages one by one.)
             for &p in &pages[i..j] {
@@ -551,8 +564,10 @@ fn keep_pages(pages: &[u64], interval: u32, acc: &mut CpuAcc) {
                 if acc.bytes + 4096 <= CPU_VERSION_MAX_BYTES && read_whole_unheld(p, &mut page) {
                     acc.bytes += 4096;
                     acc.takes.dirty.push((interval, p, page.into_boxed_slice()));
+                    acc.takes.seqs.push(acc.seq);
                 } else {
                     acc.takes.lost.push((interval, p));
+                    acc.takes.lost_seqs.push(acc.seq);
                 }
             }
         }
@@ -563,21 +578,72 @@ fn keep_pages(pages: &[u64], interval: u32, acc: &mut CpuAcc) {
 /// (Saved-frame tool.) One take of the CPU's writes: the pages written since the last take (`mem::save_take`) are interval
 /// `interval` of the frame, and unless it is the tail their bytes now are kept (version `interval`). Pages that cannot be
 /// read, or past the cap, are listed as lost. A take that fails is listed too.
-fn cpu_take(interval: u32, tail: bool) {
+fn cpu_take(interval: u32, tail: bool) -> u32 {
     let t0 = Instant::now();
     let mut pages = Vec::new();
     let mut acc = CPU_V.lock();
+    acc.seq += 1;
+    let seq = acc.seq;
     if crate::mem::save_take(&mut pages).is_none() {
         acc.takes.failed.push(interval);
-        return;
+        return seq;
     }
     if tail {
         acc.takes.tail = pages;
         acc.ns += t0.elapsed().as_nanos() as u64;
-        return;
+        return seq;
     }
     keep_pages(&pages, interval, &mut acc);
     acc.ns += t0.elapsed().as_nanos() as u64;
+    seq
+}
+
+/// The most releases of waits one frame keeps a take for.
+const WAIT_REL_MAX: usize = 1024;
+
+/// (Saved-frame tool.) A command processor reached a WAIT_REG_MEM on a label at the packet `at` while the frame is recorded:
+/// the number of times its queue reached that packet before, in this frame's submissions, or `None` (no save is taking, or the
+/// submission is not one of the frame's). The walk counts the packet's executions the same way (`RecHost::wait_packet`).
+pub fn wait_reached(queue: &str, sub_index: u64, at: u64) -> Option<u32> {
+    if !RECORDING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let q = queue_of(queue)?;
+    let g = ST.lock();
+    if !g.taking || !g.frame.iter().zip(&g.frame_idx).any(|(f, &i)| f.0 == q && i == sub_index) {
+        return None;
+    }
+    drop(g);
+    let mut acc = CPU_V.lock();
+    let n = acc.reached.get_or_insert_with(Default::default).entry((q, at)).or_insert(0);
+    *n += 1;
+    Some(*n - 1)
+}
+
+/// (Saved-frame tool.) The wait at `at` that was reached as the `nth` of its queue (`wait_reached`) released: a take of the CPU's
+/// writes is made now and kept with the packet's identity, so that what a read after the wait saw is what the CPU had written by
+/// now. Never past the tail take (the frame's end): the writes after it are the frame's `cpu_write_after_frame`.
+pub fn wait_released(queue: &str, at: u64, nth: u32, label: u64, reference: u64) {
+    let Some(q) = queue_of(queue) else { return };
+    let g = ST.lock();
+    if !g.taking {
+        return;
+    }
+    let interval = g.frame.len() as u32;
+    if CPU_V.lock().takes.rel.len() >= WAIT_REL_MAX {
+        return;
+    }
+    let seq = cpu_take(interval, false);
+    CPU_V.lock().takes.rel.push(super::native_frame::save::WaitRel { queue: q, at, nth, label, reference, interval, seq });
+    drop(g);
+}
+
+/// The queue number of a command processor's name (`gpu-gfx`, `gpu-acb0x28`).
+fn queue_of(name: &str) -> Option<u32> {
+    if name == "gpu-gfx" {
+        return Some(super::GFX);
+    }
+    u32::from_str_radix(name.strip_prefix("gpu-acb0x")?, 16).ok()
 }
 
 #[cfg(test)]
@@ -587,7 +653,7 @@ pub(super) fn cpu_state_len() -> (usize, usize, usize) {
 }
 
 /// A title submission being queued (under its queue's lock: in queue order).
-pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
+pub fn note_submitted(queue: u32, index: u64, bufs: &[(u64, u32)]) {
     if !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -623,6 +689,7 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
                 })
                 .collect();
             g.frame.push((queue, bufs.to_vec(), copies));
+            g.frame_idx.push(index);
             if g.phase == Phase::Recording && super::has_flip(bufs) {
                 g.phase = Phase::End;
                 CV.notify_all();
@@ -851,6 +918,7 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
         }
         g.phase = Phase::Armed;
         g.frame.clear();
+        g.frame_idx.clear();
     }
     // Replay's `enqueue` counts submissions that never reach `apply`: the stamp's lists would miss them.
     ACTIVE.store(true, Ordering::SeqCst);
@@ -895,7 +963,11 @@ fn record() -> bool {
             *KEPT.lock() = None;
         }
         UNRESTORED.store(0, Ordering::Relaxed);
-        ST.lock().frame.clear();
+        {
+            let mut g = ST.lock();
+            g.frame.clear();
+            g.frame_idx.clear();
+        }
         RECORDING.store(true, Ordering::SeqCst);
         set_phase(Phase::Recording);
         if !wait_held(Phase::End, Duration::from_secs(30)) {
@@ -1122,6 +1194,7 @@ pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) 
         }
         g.phase = Phase::Armed;
         g.frame.clear();
+        g.frame_idx.clear();
     }
     ACTIVE.store(true, Ordering::SeqCst);
     super::native_pass::report::stop_stamp_for_replay();
@@ -1329,6 +1402,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::co
         {
             let mut g = ST.lock();
             g.frame.clear();
+        g.frame_idx.clear();
             g.taking = false;
         }
         SAVING.store(true, Ordering::SeqCst);

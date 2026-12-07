@@ -972,6 +972,56 @@ frame.2.cpuv=cpuv-2.bin versions=3
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A frame stores an image only when its bytes changed: the same bytes in a later frame are a reference (`from`) to the file
+    /// that holds them, read back as the image; a reference to the first frame's file takes its offset once that file is written.
+    #[test]
+    fn an_unchanged_image_is_a_reference_to_the_file_that_holds_it() {
+        let dir = scratch("gimgref");
+        std::fs::create_dir_all(&dir).unwrap();
+        let imgs = gimg_images();
+        // Frame 1 stores image 0 and refers to the first frame's file for image 1 (not written yet: no offset).
+        let mut changed = imgs.clone();
+        changed[0].data[0] ^= 0xFF;
+        let m1 = write_gimg_with(&dir, 1, &changed, &[None, Some((0, u64::MAX))]).unwrap();
+        assert_eq!((m1.bytes, m1.recs[0].from, m1.recs[1].from), (changed[0].data.len() as u64, None, Some(0)));
+        // Frame 2 refers to frame 1's image 0 and to frame 0's image 1.
+        let m2 = write_gimg_with(&dir, 2, &changed[..1], &[Some((1, m1.recs[0].offset))]).unwrap();
+        assert_eq!(m2.bytes, 0);
+        assert_eq!(read_gimg(&dir, 2, &m2).unwrap(), vec![changed[0].clone()]);
+        // The first frame's file, written last, gives the offsets.
+        let m0 = write_gimg(&dir, 0, &imgs).unwrap();
+        let mut m1 = m1;
+        resolve_refs(&mut m1, &m0, 0).unwrap();
+        assert_eq!(m1.recs[1].offset, m0.recs[1].offset);
+        assert_eq!(read_gimg(&dir, 1, &m1).unwrap(), changed);
+        // The text carries `from=`, and a line without it reads as before.
+        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![(0x1000, 0x3000)], gimg: g };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(m0.clone())), f(Some(m1.clone()))] }.render();
+        assert!(text.contains("fnv=") && text.lines().filter(|l| l.starts_with("gimg.1.") && l.contains(" from=0")).count() == 1, "{text}");
+        assert!(text.contains("nonres.1.0=1000 3000\n"), "{text}");
+        let kv: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(parse_gimg(1, &|k| kv.get(k).map(String::as_str)).unwrap(), Some(m1));
+        // A reference whose image the first frame's file does not hold is an error.
+        let mut other = write_gimg_with(&dir, 3, &imgs[..1], &[Some((0, u64::MAX))]).unwrap();
+        other.recs[0].fnv ^= 1;
+        assert!(resolve_refs(&mut other, &m0, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A volume of several levels halves its slice count with each level (Vulkan spec, "Image Miplevel Sizing"): the levels'
+    /// regions follow each other with their own depth.
+    #[test]
+    fn a_3d_image_of_several_levels_halves_its_slices_each_level() {
+        let tb = 4u64;
+        let texels = (4 * 4 * 8 + 2 * 2 * 4 + 1 * 1 * 2 + 1 * 1 * 1) as u64;
+        let v = SavedTexels { base: 0x1000, vkformat: 37, width: 4, height: 4, layers: 1, depth: 8, levels: 4, data: vec![0; (texels * tb) as usize] };
+        assert_eq!(v.texel_bytes(), Some(4));
+        assert_eq!((v.region(0, 0), v.region(1, 0), v.region(2, 0), v.region(3, 0)), (Some((0, 4, 4)), Some((512, 2, 2)), Some((576, 1, 1)), Some((584, 1, 1))));
+        assert_eq!(level_extent3(4, 4, 2, 8), (1, 1, 2));
+        assert_eq!(level_extent3(4, 4, 5, 8), (1, 1, 1));
+        assert_eq!(level_extent3(4, 4, 3, 1), (1, 1, 1));
+    }
+
     #[test]
     fn the_gpu_image_texels_round_trip_and_a_cut_file_is_refused() {
         let dir = scratch("gimg");

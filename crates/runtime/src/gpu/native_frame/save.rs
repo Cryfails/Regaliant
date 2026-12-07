@@ -301,11 +301,41 @@ pub struct CpuTakes {
     pub tail: Vec<u64>,
     /// Takes that failed: their intervals (what the CPU wrote then is unknown).
     pub failed: Vec<u32>,
+    /// The order the takes were made in (a counter over all takes, submissions' and releases'): one for each `dirty` run and
+    /// each `lost` page, as the takes' order inside one interval. Empty (a save of the tests): the order of the lists.
+    pub seqs: Vec<u32>,
+    pub lost_seqs: Vec<u32>,
+    /// The waits that released while the frame was recorded, each with the take made at its release.
+    pub rel: Vec<WaitRel>,
+}
+
+/// A wait on a label (WAIT_REG_MEM) of the frame's that the command processor saw released, and the take made then: the CPU's
+/// writes up to the release are in the takes up to (`interval`, `seq`). `nth`: how many times its queue had reached the packet
+/// `at` before in the frame (a packet a buffer runs again waits again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitRel {
+    pub queue: u32,
+    pub at: u64,
+    pub nth: u32,
+    pub label: u64,
+    pub reference: u64,
+    pub interval: u32,
+    pub seq: u32,
 }
 
 /// Set in the submission number of a read that the walk made after a wait of its queue that could not pass (the CPU or a
 /// shader releases the label): the read happened after that release, so the CPU's writes up to then may be what it saw.
-const POST_WAIT: u32 = 1 << 31;
+const POST_WAIT: u64 = 1 << 31;
+
+/// A read's tag: its submission (bits 0..31), `POST_WAIT`, and in the upper half the wait release the walk knew for that wait
+/// (an index into `CpuTakes::rel`, plus one; 0: none).
+fn tag_sub(tag: u64) -> u32 {
+    (tag & 0x7FFF_FFFF) as u32
+}
+
+fn tag_rel(tag: u64) -> u32 {
+    (tag >> 32) as u32
+}
 
 /// Where a run is not kept.
 const NO_RUN: u32 = u32::MAX;
@@ -325,31 +355,37 @@ struct CpuIndex {
     takes: Arc<CpuTakes>,
     /// (interval, run, page in the run), by page and interval; run `NO_RUN`: not kept (or the tail).
     ents: Vec<(u32, u32, u32)>,
+    /// The take each entry was made by (`CpuTakes::seqs`): the order of the entries of one interval.
+    seqs: Vec<u32>,
     /// (page, first entry, end entry), by page.
     pages: Vec<(u64, u32, u32)>,
 }
 
 impl CpuIndex {
     fn build(takes: Arc<CpuTakes>) -> CpuIndex {
-        let mut flat: Vec<(u64, u32, u32, u32)> = Vec::new();
+        // (page, interval, take, run, page in the run)
+        let mut flat: Vec<(u64, u32, u32, u32, u32)> = Vec::new();
         for (run, (interval, at, bytes)) in takes.dirty.iter().enumerate() {
+            let seq = takes.seqs.get(run).copied().unwrap_or(0);
             for k in 0..bytes.len() / PAGE as usize {
-                flat.push((at + k as u64 * PAGE, *interval, run as u32, k as u32));
+                flat.push((at + k as u64 * PAGE, *interval, seq, run as u32, k as u32));
             }
         }
-        flat.extend(takes.lost.iter().map(|&(i, p)| (p & !(PAGE - 1), i, NO_RUN, 0)));
-        flat.extend(takes.tail.iter().map(|&p| (p & !(PAGE - 1), TAIL, NO_RUN, 0)));
-        flat.sort_unstable_by_key(|e| (e.0, e.1));
+        flat.extend(takes.lost.iter().enumerate().map(|(n, &(i, p))| (p & !(PAGE - 1), i, takes.lost_seqs.get(n).copied().unwrap_or(0), NO_RUN, 0)));
+        flat.extend(takes.tail.iter().map(|&p| (p & !(PAGE - 1), TAIL, u32::MAX, NO_RUN, 0)));
+        flat.sort_by_key(|e| (e.0, e.1, e.2));
         let mut ents = Vec::with_capacity(flat.len());
+        let mut seqs = Vec::with_capacity(flat.len());
         let mut pages: Vec<(u64, u32, u32)> = Vec::new();
-        for (page, interval, run, k) in flat {
+        for (page, interval, seq, run, k) in flat {
             match pages.last_mut() {
                 Some(l) if l.0 == page => l.2 += 1,
                 _ => pages.push((page, ents.len() as u32, ents.len() as u32 + 1)),
             }
             ents.push((interval, run, k));
+            seqs.push(seq);
         }
-        CpuIndex { takes, ents, pages }
+        CpuIndex { takes, ents, seqs, pages }
     }
 
     /// The latest entry of page `i` at interval `r` or before.
@@ -362,6 +398,16 @@ impl CpuIndex {
     /// What the content at read `r` is: the version, or the hold's copy before the first write.
     fn sel_at(&self, i: usize, r: u32) -> Sel {
         sel_of(self.at(i, r))
+    }
+
+    /// The latest entry of page `i` made by the take of the wait release `rel` (index into `takes.rel`, plus one; 0: none) or
+    /// before it, when the release is later than submission `r`'s own take; else `at(i, r)`: a read after a wait that released
+    /// before its submission was queued sees what that submission saw.
+    fn at_rel(&self, i: usize, r: u32, rel: u32) -> Option<(u32, u32, u32)> {
+        let Some(w) = rel.checked_sub(1).and_then(|k| self.takes.rel.get(k as usize)).filter(|w| w.interval > r) else { return self.at(i, r) };
+        let (lo, hi) = (self.pages[i].1 as usize, self.pages[i].2 as usize);
+        let n = (lo..hi).take_while(|&k| (self.ents[k].0, self.seqs[k]) <= (w.interval, w.seq)).count();
+        n.checked_sub(1).map(|k| self.ents[lo + k])
     }
 
     /// Whether page `i` was written after interval `r`.
@@ -381,8 +427,8 @@ fn sel_of(e: Option<(u32, u32, u32)>) -> Sel {
 /// Which content the CPU layer gives a read.
 #[derive(Clone, Copy)]
 enum CpuMode {
-    /// A read of submission `r` in the walk.
-    At(u32),
+    /// A read of submission `r` in the walk (after the wait released by `rel`, a `CpuTakes::rel` index plus one, or 0).
+    At(u32, u32),
     /// What the page is saved as.
     Saved,
     /// This content for the page at the start of the range.
@@ -414,8 +460,8 @@ impl StartView {
     }
 
     /// The bytes a read of submission `sub` sees in the walk.
-    fn apply_at(&self, a: u64, out: &mut [u8], sub: u32) {
-        self.apply_mode(a, out, CpuMode::At(sub));
+    fn apply_at(&self, a: u64, out: &mut [u8], sub: u32, rel: u32) {
+        self.apply_mode(a, out, CpuMode::At(sub, rel));
     }
 
     fn apply_mode(&self, a: u64, out: &mut [u8], mode: CpuMode) {
@@ -483,7 +529,7 @@ impl StartView {
         let mut i = ci.pages.partition_point(|p| p.0 + PAGE <= a);
         while let Some(&(page, ..)) = ci.pages.get(i).filter(|p| p.0 < end) {
             let sel = match mode {
-                CpuMode::At(r) => ci.sel_at(i, r),
+                CpuMode::At(r, rel) => sel_of(ci.at_rel(i, r, rel)),
                 _ => saved.map_or(Sel::Live, |s| s[i]),
             };
             if let Some(src) = self.sel_bytes(ci, sel, page) {
@@ -526,10 +572,16 @@ struct Inner {
     clock: u64,
     eops: u64,
     /// The guest ranges read (merged while adjacent in one submission) and the submission that read them.
-    reads: Vec<(u64, u64, u32)>,
+    reads: Vec<(u64, u64, u64)>,
     /// The queues where a wait could not pass (it waits on something the walk cannot answer: a label the CPU or a shader
     /// writes): what a queue reads after such a wait is read after the CPU released it (`POST_WAIT`).
     waited: HashSet<u32>,
+    /// The wait release the walk knows for each queue's last wait that could not pass (`CpuTakes::rel` index plus one).
+    released: HashMap<u32, u32>,
+    /// Set by `wait_packet` for the wait that is about to be skipped, taken by `wait_budget`.
+    pending_rel: u32,
+    /// How many times each (queue, packet) was reached in the walk.
+    reached: HashMap<(u32, u64), u32>,
 }
 
 impl Inner {
@@ -539,7 +591,7 @@ impl Inner {
         }
     }
 
-    fn note_read(&mut self, a: u64, len: u64, sub: u32) {
+    fn note_read(&mut self, a: u64, len: u64, sub: u64) {
         let e = a + len;
         match self.reads.last_mut() {
             Some(l) if l.2 == sub && a <= l.1 && e >= l.0 => {
@@ -586,9 +638,11 @@ impl RecHost {
         }
     }
 
-    /// Whether a wait of `queue` could not pass so far in the walk.
-    fn queue_waited(&self, queue: u32) -> bool {
-        self.inner.lock().waited.contains(&queue)
+    /// The tag of what `queue` reads now: after a wait of its queue that could not pass, `POST_WAIT` and the release the
+    /// frame's takes hold for that wait (upper half); else 0.
+    fn wait_tag(&self, queue: u32) -> u64 {
+        let g = self.inner.lock();
+        if g.waited.contains(&queue) { POST_WAIT | (g.released.get(&queue).copied().unwrap_or(0) as u64) << 32 } else { 0 }
     }
 
     /// Submission `sub` of `queue` runs next: its reads see the CPU's writes as of its queueing.
@@ -605,14 +659,14 @@ impl RecHost {
             return;
         }
         let sub = self.cur_sub.load(std::sync::atomic::Ordering::Relaxed);
+        let wt = self.wait_tag(self.cur_queue.load(std::sync::atomic::Ordering::Relaxed));
         self.mem.read(a, out);
-        self.start.apply_at(a, out, sub);
+        self.start.apply_at(a, out, sub, tag_rel(wt));
         let mut g = self.inner.lock();
         let covered = g.overlay.apply(a, out);
         if covered < out.len() {
             g.touch(a, len);
-            let post = if g.waited.contains(&self.cur_queue.load(std::sync::atomic::Ordering::Relaxed)) { POST_WAIT } else { 0 };
-            g.note_read(a, len, sub | post);
+            g.note_read(a, len, sub as u64 | wt);
         }
     }
 
@@ -701,8 +755,30 @@ impl Host for RecHost {
     fn wait_budget(&self) -> Duration {
         // (Asked only where a wait did not pass: the walk has zero budget.)
         let queue = self.cur_queue.load(std::sync::atomic::Ordering::Relaxed);
-        self.inner.lock().waited.insert(queue);
+        let mut g = self.inner.lock();
+        g.waited.insert(queue);
+        // (A wait that is not a packet of the frame's buffers has no release the takes know.)
+        let rel = std::mem::take(&mut g.pending_rel);
+        g.released.insert(queue, rel);
         Duration::ZERO
+    }
+
+    fn wait_packet(&self, at: u64, label: u64, reference: u64, met: bool) {
+        let queue = self.cur_queue.load(std::sync::atomic::Ordering::Relaxed);
+        let mut g = self.inner.lock();
+        let n = g.reached.entry((queue, at)).or_insert(0);
+        *n += 1;
+        let nth = *n - 1;
+        g.pending_rel = 0;
+        if met || nth != 0 {
+            return;
+        }
+        // (The take made at the release of this very wait: the packet, the label and the value it waited for agree.)
+        if let Some(cpu) = &self.start.cpu {
+            if let Some(k) = cpu.takes.rel.iter().position(|w| w.queue == queue && w.at == at && w.nth == 0 && w.label == label && w.reference == reference) {
+                g.pending_rel = k as u32 + 1;
+            }
+        }
     }
 }
 
@@ -733,9 +809,9 @@ pub struct Touch {
     /// [start, end) guest ranges and their origin bits.
     pub ranges: Vec<(u64, u64, u32)>,
     /// The submission each range was found in (parallel to `ranges`).
-    pub range_subs: Vec<u32>,
+    pub range_subs: Vec<u64>,
     /// The submission being walked.
-    pub cur_sub: u32,
+    pub cur_sub: u64,
     pub holes: Vec<(String, u64)>,
     hole_seen: HashSet<(String, u64)>,
     code_seen: HashSet<u64>,
@@ -1135,8 +1211,8 @@ impl CommandHook for Collector {
     fn command(&mut self, c: &CommandCtx) {
         let touch = self.touch.clone();
         let mut t = touch.lock();
-        let post = self.waits.as_ref().is_some_and(|(h, q)| h.queue_waited(*q));
-        t.cur_sub = (t.cur_sub & !POST_WAIT) | if post { POST_WAIT } else { 0 };
+        let wt = self.waits.as_ref().map_or(0, |(h, q)| h.wait_tag(*q));
+        t.cur_sub = (t.cur_sub & 0x7FFF_FFFF) | wt;
         match c.opcode {
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => self.dispatch(&mut t, c),
             _ => self.draw(&mut t, c),
@@ -1292,7 +1368,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
             }
         };
         host.begin_submission(sub as u32, *queue);
-        touch.lock().cur_sub = sub as u32;
+        touch.lock().cur_sub = sub as u64;
         readers[i].run_submission(bufs);
     }
     trace.set_active(false);
@@ -1309,7 +1385,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     // What each page the CPU wrote is saved as, and what stays unknown about it.
     let mut cpuv = Vec::new();
     if let Some(ci) = &start.cpu {
-        let reads: Vec<(u64, u64, u32)> = rec_reads.iter().copied().chain(t.ranges.iter().zip(&t.range_subs).map(|(r, &sub)| (r.0, r.1, sub))).collect();
+        let reads: Vec<(u64, u64, u64)> = rec_reads.iter().copied().chain(t.ranges.iter().zip(&t.range_subs).map(|(r, &sub)| (r.0, r.1, sub))).collect();
         let (sel, named) = resolve_cpu(ci, &start, &*mem, &reads);
         let _ = start.sel.set(sel);
         holes.extend(named);
@@ -1379,20 +1455,17 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
 /// `reads`: the guest ranges read and the submission that read each (`POST_WAIT` set: read after a wait of its queue that
 /// could not pass).
-fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u64, u64, u32)]) -> (Vec<Sel>, Vec<(String, u64)>) {
-    let mut by_page: Vec<Vec<u32>> = vec![Vec::new(); ci.pages.len()];
-    // The submissions that read each page after such a wait.
-    let mut post_page: Vec<Vec<u32>> = vec![Vec::new(); ci.pages.len()];
+fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u64, u64, u64)]) -> (Vec<Sel>, Vec<(String, u64)>) {
+    // The reads of each page: (submission, the wait release the read follows or 0, whether it follows a wait that could not
+    // pass). A read after a wait the walk could not pass sees what the CPU had written when the wait released.
+    let mut by_page: Vec<Vec<(u32, u32, bool)>> = vec![Vec::new(); ci.pages.len()];
     for &(s, e, tag) in reads {
-        let sub = tag & !POST_WAIT;
+        let point = (tag_sub(tag), tag_rel(tag), tag & POST_WAIT != 0);
         let mut i = ci.pages.partition_point(|p| p.0 + PAGE <= s);
-        while let Some(&(page, ..)) = ci.pages.get(i).filter(|p| p.0 < e) {
+        while let Some(&(_page, ..)) = ci.pages.get(i).filter(|p| p.0 < e) {
             let v = &mut by_page[i];
-            if v.last() != Some(&sub) {
-                v.push(sub);
-            }
-            if tag & POST_WAIT != 0 {
-                post_page[i].push(sub);
+            if v.last() != Some(&point) {
+                v.push(point);
             }
             i += 1;
         }
@@ -1415,31 +1488,43 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
     };
     let mut sel = vec![Sel::Live; ci.pages.len()];
     let mut holes = Vec::new();
-    for (i, subs_read) in by_page.iter_mut().enumerate() {
-        if subs_read.is_empty() {
+    for (i, points) in by_page.iter_mut().enumerate() {
+        if points.is_empty() {
             continue;
         }
-        subs_read.sort_unstable();
-        subs_read.dedup();
+        points.sort_unstable();
+        points.dedup();
         let page = ci.pages[i].0;
-        let first = ci.at(i, subs_read[0]);
+        // What a read sees: the latest take by its submission's queueing, or by the release of the wait it follows when that
+        // came later (`at_rel`).
+        let seen = |p: &(u32, u32, bool)| ci.at_rel(i, p.0, p.1);
+        let first = seen(&points[0]);
         let s0 = sel_of(first);
         match s0 {
             Sel::Snap if !usable(s0, page) => holes.push(("cpu_start_not_saved".to_string(), page)),
             Sel::Live => holes.push(("cpu_version_not_kept".to_string(), page)),
             _ => sel[i] = s0,
         }
+        // Reads that see other bytes than the first: the page's versions by submission are kept for them
+        // (`cpu_rewrote_between_reads`), but a read that sees what a wait's release made of the page is no submission's
+        // version: that is a read the save cannot give its own bytes (`read_after_cpu_wait`).
         if usable(s0, page) {
-            for &r in &subs_read[1..] {
-                let c = ci.at(i, r);
+            let mut other = false;
+            let mut by_release = false;
+            for p in &points[1..] {
+                let c = seen(p);
                 if c != first && usable(sel_of(c), page) && differs(page, s0, sel_of(c)) {
-                    holes.push(("cpu_rewrote_between_reads".to_string(), page));
-                    break;
+                    other = true;
+                    by_release |= p.1 != 0 && c != ci.at(i, p.0);
                 }
             }
+            by_release |= other && points[0].1 != 0 && first != ci.at(i, points[0].0);
+            if other {
+                holes.push((if by_release { "read_after_cpu_wait" } else { "cpu_rewrote_between_reads" }.to_string(), page));
+            }
         }
-        // A read after a wait the CPU releases may see what the CPU wrote up to the release, later than the submission's
-        // queueing: a page written after the read's submission is not proven to be the version the read saw.
+        // A read after a wait whose release the takes do not know may see what the CPU wrote up to the release, later than the
+        // submission's queueing: a page written after the read's submission is not proven to be the version the read saw.
         // A write after the read's submission that leaves the bytes as they were (a ring slot written again with its own words) is no
         // different content: every later entry of the page is a kept version or the tail that equals the version the read is saved
         // with, so whichever of them the read saw, it saw these bytes. A later take whose bytes were not kept proves nothing.
@@ -1457,7 +1542,7 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
                 }
             })
         };
-        if post_page[i].iter().any(|&r| ci.written_after(i, r) && !unchanged_after(r)) {
+        if points.iter().any(|p| p.2 && p.1 == 0 && ci.written_after(i, p.0) && !unchanged_after(p.0)) {
             holes.push(("read_after_cpu_wait".to_string(), page));
         }
     }
@@ -2330,6 +2415,43 @@ mod tests {
     }
 
     #[test]
+    fn a_read_after_a_wait_sees_what_the_cpu_had_written_when_the_wait_released() {
+        let m = mem();
+        let (mut input, index) = frame_of(&m, &[false, true, false], 0x2222);
+        let page = index & !4095;
+        let label = BASE + 0x20_0000;
+        let wait = pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3, lo(label), hi(label), 1, 0xFFFF_FFFF, 10]);
+        m.put_words(BASE, &wait);
+        input.subs[0].1 = vec![(BASE, wait.len() as u32)];
+        let rel = |interval: u32, seq: u32, reference: u64| WaitRel { queue: crate::gpu::GFX, at: BASE, nth: 0, label, reference, interval, seq };
+        // Takes: submission 1's (0x0A0A), the release's (the CPU wrote the page between submission 1's queueing and the release:
+        // 0x2222), submission 2's (written again after the release: 0x3333).
+        let takes = |release: WaitRel| {
+            Arc::new(CpuTakes {
+                dirty: vec![(1, page, page_with(0x0A0A)), (2, page, page_with(0x2222)), (2, page, page_with(0x3333))],
+                seqs: vec![1, 2, 3],
+                rel: vec![release],
+                ..Default::default()
+            })
+        };
+        // The release is known and later than the submission that reads: the read saw the page as of the release, and that
+        // is what is saved; the write after the release is not what it saw. No hole.
+        input.cpu = Some(takes(rel(2, 2, 1)));
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(cpu_holes(&a).is_empty(), "{:?}", a.holes);
+        assert_eq!(saved_word(&a, &m, "wait-rel", index), 0x2222);
+        // A release no later than the submission's own queueing: the submission's own bytes, and no hole either.
+        input.cpu = Some(takes(rel(1, 1, 1)));
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(cpu_holes(&b).is_empty(), "{:?}", b.holes);
+        assert_eq!(saved_word(&b, &m, "wait-rel", index), 0x0A0A);
+        // A release recorded for another value of the label is not this wait's: the hole stays.
+        input.cpu = Some(takes(rel(2, 2, 7)));
+        let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(cpu_holes(&c), vec![("read_after_cpu_wait".to_string(), page)], "{:?}", c.holes);
+    }
+
+    #[test]
     fn only_a_read_made_after_the_wait_is_a_read_after_it() {
         let m = mem();
         let (mut input, index) = frame_of(&m, &[true], 0x0A0A);
@@ -2369,6 +2491,7 @@ mod tests {
             lost: vec![(1, BASE + 0x7000)],
             tail: vec![BASE + 0x3000, BASE + 0x2000],
             failed: vec![5],
+            ..Default::default()
         };
         let post = [BASE + 0x9_0000, BASE + 0x20_0000];
         let want = vec![BASE + 0x1000, BASE + 0x2000, BASE + 0x3000, BASE + 0x7000, BASE + 0x9_0000, BASE + 0x20_0000];
@@ -2866,7 +2989,7 @@ mod tests {
         assert_eq!(crate::gpu::replay::tool_state_len(), (0, 0));
         // Nor do the CPU takes: no page is noted, the other callers owe nothing, and a title submission with no tool armed
         // makes no take.
-        crate::gpu::replay::note_submitted(crate::gpu::GFX, &[(0x4_0000_0000, 4)]);
+        crate::gpu::replay::note_submitted(crate::gpu::GFX, 1, &[(0x4_0000_0000, 4)]);
         crate::gpu::replay::hold();
         assert_eq!(crate::gpu::replay::cpu_state_len(), (0, 0, 0));
         assert_eq!(crate::mem::save_state_len(), (0, 0));

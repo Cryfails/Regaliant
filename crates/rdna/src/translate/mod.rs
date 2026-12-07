@@ -1576,6 +1576,9 @@ pub(crate) struct T<'a> {
     /// The stage's ClipDistance output (`Spec::clip_planes`).
     pub clip_var: Option<Word>,
     pub out_depth: Option<Word>,
+    /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
+    pub out_stencil: Option<Word>,
+    pub out_smask: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
     pub in_attrs: HashMap<u32, Word>,
@@ -3495,6 +3498,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
         clip_var: None,
         out_depth: None,
+        out_stencil: None,
+        out_smask: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
         per_vertex_in: HashMap::default(),
@@ -4329,9 +4334,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     match spec.stage {
         Stage::Fragment => {
             tr.b.execution_mode(func, ExecutionMode::OriginUpperLeft, []);
+            if tr.out_stencil.is_some() {
+                tr.b.execution_mode(func, ExecutionMode::StencilRefReplacingEXT, []);
+            }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if spec.early_tests || (spec.early_ok && !writes_memory(code)) {
+            } else if tr.out_stencil.is_none() && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
@@ -7128,6 +7136,38 @@ mod tests {
                 && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
         };
         assert_eq!((count(false), count(true)), (0, 1));
+    }
+
+    /// The Z export (target 8) of a pixel stage: depth to FragDepth, the stencil to FragStencilRefEXT (capability StencilExportEXT),
+    /// the sample mask to SampleMask; a compressed export takes the stencil from X[23:16] and the mask from Y[15:0] (Mesa
+    /// `ac_export_mrt_z`). The alpha channel and an invalid compressed EN stay warnings.
+    #[test]
+    fn mrtz_export_forms() {
+        let run = |en: u32, compr: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let out = translate(&code, &plan, &ps_spec(&[])).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let builtin = |b: spirv::BuiltIn| m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b))).count();
+            let stencil_cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::StencilExportEXT))));
+            (builtin(spirv::BuiltIn::FragDepth), builtin(spirv::BuiltIn::FragStencilRefEXT), builtin(spirv::BuiltIn::SampleMask), stencil_cap, out.warnings)
+        };
+        let (d, s, m, cap, w) = run(0x1, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 0, 0, false, true));
+        let (d, s, m, cap, w) = run(0x7, false);
+        assert_eq!((d, s, m, cap, w.is_empty()), (1, 1, 1, true, true));
+        let (d, s, m, cap, w) = run(0x3, true);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 0, true, true));
+        let (d, s, m, cap, w) = run(0xF, true);
+        assert_eq!((d, s, m, cap, w.is_empty()), (0, 1, 1, true, true));
+        let (_, _, _, _, w) = run(0x8, false);
+        assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
+        let (_, _, _, _, w) = run(0x1, true);
+        assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

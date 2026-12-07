@@ -66,7 +66,7 @@
 //! EXEC is known equal to, and M0. Full holds at the program start of a program whose group is a whole number of waves (guide
 //! section 3.12.1, Table 6: EXEC starts as the work-item valid mask), after `s_mov_b64 exec, -1` (wave64) or
 //! `s_mov_b32 exec_lo, -1` (wave32), and after `s_orn2_saveexec_b64 *, exec` or `s_orn2_saveexec_b32 *, exec_lo`
-//! (section 12.3, S_ORN2_SAVEEXEC: "D = EXEC; EXEC = S0 | ~EXEC" gives all ones whatever EXEC was; the upper half of EXEC is
+//! (section 12.3, S_ORN2_SAVEEXEC: "D.u64 = EXEC; EXEC = S0.u64 | ~EXEC" gives all ones whatever EXEC was; the upper half of EXEC is
 //! ignored for a wave32, section 2.1). The pair fact is set by `s_mov_b64 exec, X` (X an even SGPR pair, VCC or a TTMP pair)
 //! and says EXEC equals X (operand codes: guide Table 10); then `s_orn2_saveexec_b64 *, X` computes X | ~X, all ones. The
 //! pair fact is dropped at a branch target, at any other EXEC write, and at any instruction that may write X or X+1. A group

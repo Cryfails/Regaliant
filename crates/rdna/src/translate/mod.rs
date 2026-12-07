@@ -1127,8 +1127,8 @@ pub(crate) struct T<'a> {
     /// from `SubgroupId` and `SubgroupLocalInvocationId` only, the workgroup is declared as one row (`LocalSize`
     /// [threads, 1, 1]) and the runtime creates the pipeline with 32-lane full subgroups. Vulkan spec, built-in
     /// variables: SubgroupId is the "index of the subgroup within the local workgroup", in [0, NumSubgroups-1];
-    /// SubgroupLocalInvocationId is the "index of an invocation within a subgroup", in [0, SubgroupSize-1]. Vulkan spec,
-    /// VkPipelineShaderStageCreateFlagBits, REQUIRE_FULL_SUBGROUPS: "the subgroups must be launched with all invocations
+    /// SubgroupLocalInvocationId is the "index of the invocation within the subgroup", in [0, SubgroupSize-1]. Vulkan spec,
+    /// VkPipelineShaderStageCreateFlagBits, REQUIRE_FULL_SUBGROUPS: "subgroup sizes must be launched with all invocations
     /// active", valid when the local size in X is a multiple of requiredSubgroupSize (VkPipelineShaderStageRequired
     /// SubgroupSizeCreateInfo, here 32). So subgroup `s` holds exactly the invocations the guest numbers 32 s to 32 s +
     /// 31, every Vulkan subgroup operation (ballot, shuffle) acts on one guest half-wave or wave32, and no relation
@@ -1878,7 +1878,7 @@ impl<'a> T<'a> {
     /// wave64 read stays within the 32-lane subgroup (reported).
     pub fn wave_read_first(&mut self, ins: &Inst, v: Word) -> R<Word> {
         // A group of one thread (`Spec::lane_identity`): its wave has the one lane, lane 0, which is this invocation whatever
-        // its EXEC bit is ("lane 0 if EXEC is 0", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
+        // its EXEC bit is ("Lane# = 0 if exec is zero", guide 12.8), so the value is its own. No subgroup operation: Vulkan does not
         // say which SubgroupLocalInvocationId a lone invocation has.
         if self.spec.lane_identity && self.spec.stage == Stage::Compute && !self.sg_waves && self.spec.cs_local_size.iter().all(|&x| x.max(1) == 1) {
             self.first_lane.push((ins.pc, FirstLane::OneSubgroup));

@@ -3857,7 +3857,7 @@ fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
 /// pseudocode would address an absent lane). The text adds `offset0` only, the pseudocode a single OFFSET: a nonzero
 /// offset1 is a warning. Backward (`ds_bpermute_b32`): dst[i] = EXEC[src] ? src_data[src] : 0 for EXEC lanes. Forward
 /// (`ds_permute_b32`): every EXEC lane i writes lane idx(i); a lane nobody writes gets 0; with several writers the
-/// pseudocode says the highest-numbered source lane wins (the prose says "not predictable but one of the writers", which
+/// pseudocode says the highest-numbered source lane wins (the prose says "not predictable but will be the value from one of the writers", which
 /// that satisfies): the sources of lane d are those whose index equals d, found by five ballots (one per index bit) and an
 /// AND, the winner by a find-highest-bit, the value by one shuffle.
 fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {

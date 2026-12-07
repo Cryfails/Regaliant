@@ -1296,6 +1296,11 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
 /// Whether an image of spec `have` (the T#'s own, `image_spec`) is one the stored translation's spec `want` takes: the same spec, or a
 /// spec of no one class (`NumClass::Any`) of the same dimension (the shader picks the variable of the view's class).
 pub(super) fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
+    // A cube T# is read through the cube array the one form names (the view of a cube is a cube array view: one layer of six faces).
+    let have = match (want, have) {
+        (ResSpec::Image { dim: ImageDim::CubeArray, .. }, ResSpec::Image { dim: ImageDim::Cube, class, depth }) => ResSpec::Image { dim: ImageDim::CubeArray, class, depth },
+        _ => have,
+    };
     match (want, have) {
         (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth == dp,
         _ => want == have,

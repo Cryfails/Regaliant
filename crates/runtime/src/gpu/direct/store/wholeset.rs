@@ -554,7 +554,8 @@ pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
     for dim in image_dims(u) {
         if table {
             // One form for a table too: an unfiltered table is of no one class (`NumClass::Any`, each entry names its own,
-            // `rdna::translate::TABLE_CLASS_SHIFT`), a filtered one is float.
+            // `rdna::translate::TABLE_CLASS_SHIFT`), a filtered one is float, and a cube is a cube array (as for a plain image).
+            let dim = if dim == ImageDim::Cube { ImageDim::CubeArray } else { dim };
             let one = ResSpec::Image { dim, class: if u.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
             if !out.contains(&one) {
                 out.push(one);
@@ -922,6 +923,9 @@ mod tests {
         assert_eq!(image_choices(&filtered, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
         assert_eq!(image_choices(&load, true), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
         assert_eq!(image_choices(&filtered, true), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
+        // A table read as cubes is one form, a cube array, as a plain cube image is.
+        let cubes = ImageUse { dims: [3u8].into(), ..ImageUse::default() };
+        assert_eq!(image_choices(&cubes, true), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
     }
 
     #[test]

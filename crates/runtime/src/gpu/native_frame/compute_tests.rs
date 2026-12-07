@@ -1699,6 +1699,17 @@ mod seam_consumer {
         assert!(notes.take().iter().all(|n| n.failed.iter().all(|f| f.0 >= 2)), "no entry of the two is refused");
     }
 
+    /// An entry that is a cube is taken by a table of the cube array form (the one form of a cube), of any class or of the float one.
+    #[test]
+    fn a_cube_entry_fits_the_cube_array_form_of_a_table() {
+        let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+        assert!(spec_fits(img(ImageDim::CubeArray, NumClass::Any), img(ImageDim::Cube, NumClass::Uint)));
+        assert!(spec_fits(img(ImageDim::CubeArray, NumClass::Float), img(ImageDim::Cube, NumClass::Float)));
+        assert!(!spec_fits(img(ImageDim::CubeArray, NumClass::Float), img(ImageDim::Cube, NumClass::Uint)));
+        assert!(!spec_fits(img(ImageDim::D2, NumClass::Any), img(ImageDim::Cube, NumClass::Float)));
+        assert!(!spec_fits(img(ImageDim::Cube, NumClass::Any), img(ImageDim::D2, NumClass::Float)));
+    }
+
     /// A table of more than `IMAGE_TABLE_LEN` entries has the rest of them after the block's fixed part: the table's row of the bind
     /// block holds its count and where the rest begin, the block is lengthened by exactly those entries, and a table of no more has
     /// a row with its count and nothing else.

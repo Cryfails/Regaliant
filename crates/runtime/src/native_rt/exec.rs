@@ -1507,6 +1507,14 @@ pub(super) fn exec_takes() -> bool {
 /// work's results only once a drain has made them: the tone curve's exposure, computed earlier in
 /// the frame, was read a frame or more late, the scene twice as bright as main's (101 for 52,
 /// run -184054). `DS_NATIVE_ALONE_MIRROR_LOADS=0` (diagnosis): all from guest memory, as before.
+/// A global pointer without an extent the translator found covers its allocation, to the end of
+/// the engine's record holding its base (`native::record::GLOBAL_EXTENT`, `engine::record_extent`,
+/// checked live), not the default 256 MiB. `DS_NATIVE_GLOBAL_RECORDS=0`: 256 MiB, as before
+/// 2026-12-07.
+fn global_records() -> bool {
+    std::env::var("DS_NATIVE_GLOBAL_RECORDS").ok().as_deref() != Some("0")
+}
+
 fn mirror_loads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MIRROR_LOADS").ok().as_deref() != Some("0"))
@@ -5407,7 +5415,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB ({} MiB of it written ones'), their global pointers with an extent {} MiB, without one {} MiB; records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident ({} page faults a second{}); video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks and slabs {} MiB (the slabs' {} MiB given out, {} MiB free; slabs made ahead {} ({} held now, {} freed unused), on its thread {}, freed empty {}; new ones by why: the first of their type {}, the drained one had a range {}, free bytes enough but no range {}, the others full {}), {} images in memory of their own, {} made with fewer levels than their T#s name (their extent's chain; {} uploads past it left out), its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; the written-bit map's {}; by owner: {}; bound so far by the records' V#s {} MiB ({} MiB of it written ones'), their global pointers with an extent {} MiB, without one {} MiB (the engine's records looked up for them: {} found, {} read again, {} misses); records whose V#s claimed short of their range {}), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB; pages' blocks in system memory {} MiB ({} MiB given out; page-outs that waited for a block {}, made in a buffer of their own {})",
         fault_rate(),
         ws_cap_note(),
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -5445,6 +5453,9 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         ::native::exec::MIRROR_GROWN[3].load(Ordering::Relaxed) >> 20,
         ::native::exec::MIRROR_GROWN[1].load(Ordering::Relaxed) >> 20,
         ::native::exec::MIRROR_GROWN[2].load(Ordering::Relaxed) >> 20,
+        crate::engine::record_stats()[0],
+        crate::engine::record_stats()[1],
+        crate::engine::record_stats()[2],
         {
             let (n, (va, range, written)) = *::native::exec::BUFFER_CAPS.lock().unwrap_or_else(|e| e.into_inner());
             if n == [0, 0] {
@@ -6779,6 +6790,9 @@ impl Front {
 
     pub fn new() -> Front {
         let _ = ::native::exec::THREAD_START.set(crate::thread::pin_native);
+        if global_records() {
+            let _ = ::native::record::GLOBAL_EXTENT.set(crate::engine::record_extent);
+        }
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new()
             .name("native-exec".into())

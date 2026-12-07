@@ -53,11 +53,13 @@ static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// slept yet (its first `job_idle` us).
 static LOOKING: AtomicU32 = AtomicU32::new(0);
 
-/// `DS_JOB_WAKE_IDLE=1`: no sleeper woken while a worker is looking (it takes
-/// what came itself).
+/// No sleeper woken while a worker is looking (it takes what came itself):
+/// ~15% fewer wakes, the title's job workers ~2-3 of ~82 ms a flip less, the
+/// rates the same (NATIVE-FINDINGS.md 2026-12-07). `DS_JOB_WAKE_IDLE=0`:
+/// every wake sent.
 fn wake_idle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_JOB_WAKE_IDLE").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_JOB_WAKE_IDLE").ok().as_deref() != Some("0"))
 }
 
 /// A wake asked for: left out while a worker is looking (`wake_idle`).

@@ -83,6 +83,20 @@ pub trait Registry {
     fn zero_page(&self) -> u64;
 }
 
+/// The end of the engine's allocation holding a global pointer's base, from the engine's own
+/// records (the runtime's `engine::record_extent`, set where it has them): None outside them.
+pub static GLOBAL_EXTENT: std::sync::OnceLock<fn(u64) -> Option<u64>> = std::sync::OnceLock::new();
+
+/// The bytes a global pointer without an extent the translator found covers (its record's range,
+/// the walk's take and the executor's claim): to the end of the engine's allocation holding its
+/// base where `GLOBAL_EXTENT` knows it, at most the default 256 MiB. A written one claimed its
+/// whole 256 MiB of the mirror, ~840 MiB of a walk's ~2,280 bound first by such claims (runs of
+/// 2026-12-07).
+fn global_size(base: u64) -> u64 {
+    const DEFAULT: u64 = 256 << 20;
+    GLOBAL_EXTENT.get().and_then(|f| f(base)).map_or(DEFAULT, |end| end.saturating_sub(base).clamp(4, DEFAULT))
+}
+
 /// A T#'s identity: its words without the texture streaming's feedback
 /// fields, which the title rewrites every frame for the textures it measures
 /// (word 5 bit 25 LOD_HDW_CNT_EN, word 6 bits 0-7 the counter bank: the
@@ -574,7 +588,7 @@ impl<'a> Writer<'a> {
                 ResKind::Global => {
                     if let Some(w) = self.desc::<2>(i, &mut c) {
                         let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
-                        let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
+                        let size = r.extent.map_or_else(|| global_size(base), |e| e as u64);
                         let bias = base & 3;
                         v.push((i, base - bias, (bias + size).next_multiple_of(4)));
                     }
@@ -687,7 +701,7 @@ impl<'a> Writer<'a> {
         let ri = (self.res_info + tl::RES_INFO_DWORDS * i as u32) as usize;
         let ai = self.address_entry(i);
         let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
-        let size = self.plan.resources[i].extent.map(|e| e as u64).unwrap_or(256 << 20);
+        let size = self.plan.resources[i].extent.map_or_else(|| global_size(base), |e| e as u64);
         let b3 = base & 3;
         let bias = base & mark_align();
         out[ri] = bias as u32;

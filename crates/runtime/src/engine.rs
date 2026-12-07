@@ -1010,6 +1010,11 @@ fn recs_rebuild() {
     *RECS.write() = (Some(std::time::Instant::now()), v);
 }
 
+/// The record lookups so far: [found and still linked, rebuilds, misses] (`REC_STATS`).
+pub fn record_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| REC_STATS[i].load(Ordering::Relaxed))
+}
+
 /// Whether record `rec` still describes [start, end) and is linked in its
 /// pool's list (a freed record is unlinked: its neighbours no longer point
 /// at it).

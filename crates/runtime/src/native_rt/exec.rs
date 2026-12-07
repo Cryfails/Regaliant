@@ -2910,6 +2910,18 @@ fn take_dedupe() -> bool {
 /// heavy flip, 11% of the executor's thread in the system call (run -224612).
 static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_IMPORT_IDLE_EVERY=<every>,<keep>`, diagnosis: the imports' give-back rounds every
+/// `every` flips, of those unused for `keep`, under pressure or not (a churn of imports to bare what
+/// still uses one after its give-back, with `DS_NATIVE_GRAVE_FLIPS`).
+fn import_idle_override() -> Option<(u64, u64)> {
+    static V: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_IMPORT_IDLE_EVERY").ok()?;
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse::<u64>().ok()?.max(1), b.trim().parse().ok()?))
+    })
+}
+
 /// `DS_NATIVE_ZERO_ASK_ALL=1`: a take asks the OS about every run of its pages from here, marked
 /// zero or not, as before 2026-12-07 (for the A/B).
 fn zero_ask_all() -> bool {
@@ -12536,7 +12548,7 @@ impl Run {
         // not locked (`Imports::idle`, `import_idle_on`); under the PC's memory pressure every 15
         // flips after 30 (`import_press_on`). A new import is used at its first copy.)
         let press = import_press_on() && PHYS_PRESSURE.load(Ordering::Relaxed);
-        let (every_i, keep_i) = if press { (15, 30) } else { (120, 300) };
+        let (every_i, keep_i) = import_idle_override().unwrap_or(if press { (15, 30) } else { (120, 300) });
         if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + every_i {
             self.stats.last_import_idle = self.flips;
             let keep = keep_i;
@@ -12676,7 +12688,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
@@ -12688,6 +12700,22 @@ impl Run {
         LAST_SENT_V.fetch_max(v, Ordering::Release);
         guest_send(dev, sem, v, acts);
         Ok(())
+    }
+
+    /// Copies from imports (`copies`: buffer, offset, address, bytes) just recorded, their imports
+    /// looked up before a gather of the same op (`guest_point`, whose service may give back or
+    /// drop imports): those given back or dropped meanwhile held for them (`Imports::hold_graves`).
+    fn hold_late_imports(&mut self, copies: &[(ash::vk::Buffer, u64, u64, u64)]) {
+        let flips = self.flips;
+        let Some(im) = self.imports.as_mut() else { return };
+        if !im.has_graves() {
+            return;
+        }
+        let mut bufs: Vec<ash::vk::Buffer> = copies.iter().map(|c| c.0).collect();
+        bufs.dedup();
+        if im.in_graves(&bufs) {
+            let _ = im.hold_graves(&bufs, flips);
+        }
     }
 
     /// Lanes: copies from imported guest memory into the mirror (`copies`: buffer, offset, address,
@@ -13081,10 +13109,12 @@ impl Run {
         tparts[0] = ti0.elapsed();
         let tg0 = Instant::now();
         if !copies.is_empty() {
+            let mut between = false;
             if copies.iter().any(|&(_, _, a, n)| self.dirty_gather.overlaps(a >> 12, (a + n) >> 12)) {
                 let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
                 let _ = self.guest_point(empty, None, true);
                 self.stats.import_gathers += 1;
+                between = true;
             }
             self.stats.take_gpu_pages += gpu_pages;
             for &(_, _, a, n) in &copies {
@@ -13092,6 +13122,9 @@ impl Run {
             }
             self.copies_after_gathers(&copies);
             self.ex.copy_imports(&copies)?;
+            if between {
+                self.hold_late_imports(&copies);
+            }
             if label_overlay() && !self.pending_labels.is_empty() {
                 let done = GUEST_V_DONE.load(Ordering::Acquire);
                 let mut again: Vec<(u64, u32)> = Vec::new();
@@ -14586,10 +14619,12 @@ impl Run {
                     }
                     v = rest;
                     if !copies.is_empty() {
+                        let mut between = false;
                         if copies.iter().any(|&(_, _, a, n)| self.dirty_gather.overlaps(a >> 12, (a + n + PAGE - 1) >> 12)) {
                             let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
                             let _ = self.guest_point(empty, None, true);
                             self.stats.import_gathers += 1;
+                            between = true;
                         }
                         let bytes: u64 = copies.iter().map(|c| c.3).sum();
                         for &(_, _, a, n) in &copies {
@@ -14597,6 +14632,9 @@ impl Run {
                         }
                         self.copies_after_gathers(&copies);
                         gpu_r = self.ex.copy_imports(&copies);
+                        if between && gpu_r.is_ok() {
+                            self.hold_late_imports(&copies);
+                        }
                         QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
                     }
                 }

@@ -164,8 +164,25 @@ fn freer(imp: HostImporter, rx: std::sync::mpsc::Receiver<FreeJob>) {
 /// the device was lost in ~9 of ~35 gate runs, each as imports were dropped (a GPU write above the
 /// mirror's addresses), and in none of 4 with dropped imports never freed
 /// (`DS_NATIVE_ALONE_KEEP_GRAVES=1`, runs -055023, -055333, -055641, -055951): some work still uses a
-/// dropped import after that value, not yet found (NATIVE-FINDINGS.md).
+/// dropped import after that value, not yet found (NATIVE-FINDINGS.md). (Copies recorded after a
+/// gather's service gave their import back are held for since 2026-12-07, `hold_graves`; with no
+/// margin and imports given back every 5 flips two walks lost no device, runs -195650, -200000.)
 const GRAVE_FLIPS: u64 = 4;
+
+/// `DS_NATIVE_GRAVE_FLIPS=<n>`, diagnosis: `GRAVE_FLIPS` other than 4 (0: a dropped import freed
+/// once the GPU has passed its value, to bare what still uses one after it).
+fn grave_flips() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_GRAVE_FLIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(GRAVE_FLIPS))
+}
+
+/// `DS_NATIVE_IMPORT_LATE_HOLD=0`: an import given back or dropped between a copy's lookup of it
+/// and the copy's recording not held for the copy (`Imports::hold_graves`), as before 2026-12-07:
+/// only counted.
+pub fn late_hold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_IMPORT_LATE_HOLD").ok().as_deref() != Some("0"))
+}
 
 /// Whether an import of the executor's, live or dropped and not yet freed, may cover [base, base +
 /// len) (true when that cannot be told without waiting): main's memory manager defers a decommit
@@ -338,6 +355,10 @@ pub struct Imports {
     pub idle_bytes: u64,
     /// Imports made over a mapping change before their install, freed unused (`service`).
     pub early: u64,
+    /// Copies recorded from an import given back or dropped since their lookup (`hold_graves`):
+    /// the imports so met, and those held for the copies.
+    pub late: u64,
+    pub late_held: u64,
     /// The worker (`worker`) and its stop.
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -398,7 +419,7 @@ impl Imports {
                 None
             }
         };
-        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, idle_released: 0, idle_bytes: 0, early: 0, stop, worker, freer, imp: own }
+        Imports { base, table: table as *mut u64, entries: Vec::new(), entries_late: 0, live: BTreeMap::new(), graveyard: Vec::new(), grave_flips: Vec::new(), made_at: HashMap::new(), dropped: 0, idle_released: 0, idle_bytes: 0, early: 0, late: 0, late_held: 0, stop, worker, freer, imp: own }
     }
 
     pub fn live(&self) -> usize {
@@ -523,6 +544,39 @@ impl Imports {
         bytes
     }
 
+    /// Whether any of `bufs` is an import given back or dropped and not yet freed.
+    pub fn in_graves(&self, bufs: &[ash::vk::Buffer]) -> bool {
+        self.graveyard.iter().any(|g| bufs.contains(&g.1.buffer))
+    }
+
+    /// Copies from `bufs` were just recorded at executor flip `flip`, their imports looked up
+    /// before a gather of the same op whose service gave back or dropped some of them (`exec`'s
+    /// takes and uploads, `guest_point`): those are held until the GPU has passed the work
+    /// recorded by the next service, these copies among it (their value restamped there), and
+    /// `GRAVE_FLIPS` counted from `flip` (`DS_NATIVE_IMPORT_LATE_HOLD=0`: only counted). Freed at
+    /// the value of their give-back, such a copy read host memory no longer imported once the GPU
+    /// ran behind by `GRAVE_FLIPS` flips. Returns the imports met.
+    pub fn hold_graves(&mut self, bufs: &[ash::vk::Buffer], flip: u64) -> u64 {
+        let mut n = 0;
+        for k in 0..self.graveyard.len() {
+            if !bufs.contains(&self.graveyard[k].1.buffer) {
+                continue;
+            }
+            n += 1;
+            self.late += 1;
+            if self.late <= 8 {
+                let (v, _, (s, e)) = &self.graveyard[k];
+                crate::info!("native exec: alone mode: a copy from the import of guest {s:#x}..{e:#x} recorded at flip {flip} after it was given back or dropped at flip {} (timeline value {v}){} (the {}th)", self.grave_flips[k], if late_hold_on() { ": held until the copy is done" } else { ", not held (DS_NATIVE_IMPORT_LATE_HOLD=0)" }, self.late);
+            }
+            if late_hold_on() {
+                self.graveyard[k].0 = u64::MAX;
+                self.grave_flips[k] = self.grave_flips[k].max(flip);
+                self.late_held += 1;
+            }
+        }
+        n
+    }
+
     pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
         let t0 = std::time::Instant::now();
         let _ = gpu;
@@ -571,6 +625,13 @@ impl Imports {
                 k += 1;
             }
         }
+        // (Imports held for copies recorded after they were given back or dropped
+        // (`hold_graves`): their value now the work recorded so far's, those copies among it.)
+        for g in self.graveyard.iter_mut() {
+            if g.0 == u64::MAX {
+                g.0 = submitted;
+            }
+        }
         // (Imports nothing uses any more: freed, their pages unpinned; then the decommits deferred
         // under them done, `may_cover`.)
         let mut k = 0;
@@ -580,7 +641,7 @@ impl Imports {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let keep = *KEEP.get_or_init(|| std::env::var("DS_NATIVE_ALONE_KEEP_GRAVES").ok().as_deref() == Some("1"));
         while !keep && k < self.graveyard.len() {
-            if self.graveyard[k].0 <= passed && flip >= self.grave_flips[k] + GRAVE_FLIPS {
+            if self.graveyard[k].0 <= passed && flip >= self.grave_flips[k] + grave_flips() {
                 let (_, b, r) = self.graveyard.swap_remove(k);
                 self.grave_flips.swap_remove(k);
                 let log = (b.address, b.address + (r.1 - r.0), r.0, r.1, flip);

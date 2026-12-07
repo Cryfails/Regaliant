@@ -399,6 +399,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             "frame {i}: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}",
             native.draws.done, native.draws.tainted, native.draws.refused(), native.dispatches.done, native.dispatches.tainted, native.dispatches.refused()
         );
+        for l in super::stagedecode::take_type_dim() {
+            println!("frame {i}: A7 IMAGE_TYPE_DIM {l}");
+        }
         let timing = stats(&run.loop_ms).map_or(String::new(), |(lo, mid, hi)| format!(" cpu_ms min={lo:.3} median={mid:.3} max={hi:.3}"));
         println!("frame {i}: {}{timing}; wall {:.1} s; wrote {}, {}, {} and {}", native.summary, frame_start.elapsed().as_secs_f64(), txt.display(), holes_txt.display(), png_path.display(), holes_png_path.display());
     }

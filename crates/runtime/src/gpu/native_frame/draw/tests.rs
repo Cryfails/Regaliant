@@ -104,7 +104,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None }),
             Err(e) => Err(e),
         }
     }
@@ -453,6 +453,12 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         image_uses: Vec::new(),
         compare_pairs: Vec::new(),
         unbounded_store: None,
+        class_agnostic: std::sync::Arc::from([]),
+        clip_info: None,
+        mrt_split: 0,
+        mrt_classes: [0; 8],
+        mrt_at: [0; 8],
+        mrt_count: 0,
     }
 }
 
@@ -1777,11 +1783,12 @@ fn an_indirect_draw_asks_the_store_for_the_form_its_vertex_header_names_and_an_u
     r.instance.set(Instance::Unread);
     assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Skip(refusal::INSTANCE_SLOT_UNREAD));
     assert!(asked().is_empty());
-    // The direct forms ask for the plain form whatever the header says (their start instance is the register file's 0).
+    // The direct forms ask for the same form: the one form is the base-instance form whenever the header names a slot, and the
+    // draw passes its first instance (the register file's 0 for these).
     r.instance.set(Instance::Slot(2));
     assert_eq!(r.offset2(&index_regs(1), 64, 0, 6), Verdict::Done);
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
-    assert_eq!(asked(), vec![None, None]);
+    assert_eq!(asked(), vec![Some(2), Some(2)]);
     // The refusal carries the draw's screen area.
     assert!(r.holes.0.iter().any(|h| h.name == refusal::INSTANCE_SLOT_UNREAD && h.area.is_some()));
 }
@@ -2657,6 +2664,27 @@ fn a_skipped_draw_whose_stages_did_not_prepare_is_bounded_by_what_its_code_write
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
     r.auto(&regs);
     assert_eq!((r.unrun.unknown, r.unrun.why.get("store_global_vaddr")), (1, Some(&1)));
+}
+
+#[test]
+fn a_class_agnostic_image_gets_the_class_of_its_t_sharp_in_its_info_block_and_nothing_else_does() {
+    // FORMAT (word 1, bits 28:20): 20 is 32_UINT, 21 is 32_SINT, 22 is 32_FLOAT.
+    let raw = |format: u32| [0x1000, format << 20, 0, 9 << 28, 0, 0, 0, 0];
+    let mut s = io(0xcc, vec![], vec![Resolved::Image(Tsharp::decode(&raw(20))), Resolved::Image(Tsharp::decode(&raw(21))), Resolved::Image(Tsharp::decode(&raw(22)))]);
+    s.class_agnostic = std::sync::Arc::from([0usize, 1, 2]);
+    let mut data = vec![7u32; 64];
+    for res in 0..3 {
+        put_image_class(&s, res, &s.texture(res).unwrap(), &mut data).unwrap();
+    }
+    let at = |res: usize| 32 + tr::RES_INFO_DWORDS as usize * res + tr::IMAGE_CLASS_INFO as usize;
+    assert_eq!((data[at(0)], data[at(1)], data[at(2)]), (2, 1, 0));
+    // Only the class word is written: the rest of each block is as it was.
+    assert_eq!(data.iter().filter(|&&w| w != 7).count(), 3);
+    // An image the stage's code samples with a filter is not class-agnostic: nothing is written.
+    s.class_agnostic = std::sync::Arc::from([]);
+    let mut other = vec![7u32; 64];
+    put_image_class(&s, 0, &s.texture(0).unwrap(), &mut other).unwrap();
+    assert!(other.iter().all(|&w| w == 7));
 }
 
 #[test]

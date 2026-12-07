@@ -65,9 +65,11 @@
 
 mod active;
 mod alu;
+pub mod export_class;
 pub mod gs;
 mod mem;
 pub mod native;
+pub mod semantic;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -131,6 +133,106 @@ pub enum NumClass {
     Float,
     Sint,
     Uint,
+    /// An unfiltered image resource (a load, store, atomic, size query or plain gather: `MimgFacts::class_agnostic`)
+    /// whose number class only the bound T# names: the MIMG instruction has no number-type field and the type is the
+    /// T#'s format (RDNA 2 ISA, section 8.2.6, Table 45: DATA_FORMAT/NUM_FORMAT, bits 60:52). The shader declares the
+    /// float, sint and uint variables of the image on one binding and picks one by the class dword the draw writes into
+    /// the resource's info block ([`IMAGE_CLASS_INFO`]; 0 float, 1 sint, 2 uint). Vulkan (chapters/interfaces.adoc,
+    /// Shader Interface Matching): "If multiple shader variables are declared with the same set and binding values, and
+    /// with the same underlying descriptor type, they can all be statically used within the same shader"; the format
+    /// against the Sampled Type is checked per access (VUID-vkCmdDraw-viewType-07752 / 07753 family), and only the
+    /// variable of the bound view's class is executed. Only the spec of a graphics image resource names it (never a
+    /// table, never a compute resource, never an image the code samples with a filter or a comparison).
+    Any,
+}
+
+/// Which dword of an image resource's info block holds the class of a [`NumClass::Any`] resource (the block's dword 1 is
+/// a buffer's stride and is not read for an image).
+pub const IMAGE_CLASS_INFO: u32 = 1;
+
+impl NumClass {
+    /// The class the draw writes for a bound T#: 0 float, 1 sint, 2 uint.
+    pub fn code(self) -> u32 {
+        match self {
+            NumClass::Float | NumClass::Any => 0,
+            NumClass::Sint => 1,
+            NumClass::Uint => 2,
+        }
+    }
+}
+
+/// How the MIMG instructions of a program use one image resource (RDNA 2 ISA, section 13.7 "Vector Memory Image Format",
+/// and the MIMG opcode names).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MimgFacts {
+    /// The dimensions the instructions name (the MIMG DIM field).
+    pub dims: std::collections::BTreeSet<u8>,
+    /// A filtered sample (`image_sample*` without a compare): the view's format must be a floating point or normalized one.
+    pub filtered: bool,
+    /// A depth-comparison sample or gather (`_c_`).
+    pub compared: bool,
+}
+
+impl MimgFacts {
+    /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
+    pub fn class_agnostic(&self) -> bool {
+        !self.filtered && !self.compared
+    }
+}
+
+/// The instruction-side facts of every image resource of the plan (kind `Image` or `ImageTable`), by resource index. The one
+/// reading the shader store's enumerator, the translator and the draw share.
+pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usize, MimgFacts> {
+    let mut out: std::collections::BTreeMap<usize, MimgFacts> = plan
+        .resources
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r.kind, ResKind::Image | ResKind::ImageTable))
+        .map(|(i, _)| (i, MimgFacts::default()))
+        .collect();
+    for inst in insts {
+        if inst.enc != Enc::Mimg {
+            continue;
+        }
+        let Some(&(r, _)) = plan.inst_res.get(&inst.pc) else { continue };
+        let Some(facts) = out.get_mut(&r) else { continue };
+        facts.dims.insert(inst.mimg_dim() as u8);
+        let name = inst.name().unwrap_or("");
+        let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
+        if name.starts_with("image_sample") || name.starts_with("image_gather4") {
+            if compare {
+                facts.compared = true;
+            } else if name.starts_with("image_sample") && name != "image_get_lod" {
+                facts.filtered = true;
+            }
+        }
+    }
+    out
+}
+
+/// The resources of a graphics stage whose spec is `NumClass::Any`: the plain images (not tables) the code names a
+/// dimension of and neither samples with a filter nor compares. Ascending resource indices.
+pub fn class_agnostic_images(insts: &[Inst], plan: &Plan) -> Vec<usize> {
+    mimg_facts(insts, plan)
+        .into_iter()
+        .filter(|(i, f)| plan.resources[*i].kind == ResKind::Image && !f.dims.is_empty() && f.class_agnostic())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The image dimensions a MIMG DIM field allows (RDNA 2 ISA, MIMG DIM: "Set to bits [3:1] of the resource type field";
+/// `ImageDim::from_type`): the cube dimension is a cube and a cube array, which only the bound T#'s layer count tells apart.
+pub fn dims_of_mimg(dim: u8) -> Vec<ImageDim> {
+    match dim {
+        0 => vec![ImageDim::D1],
+        1 => vec![ImageDim::D2],
+        2 => vec![ImageDim::D3],
+        3 => vec![ImageDim::Cube, ImageDim::CubeArray],
+        4 => vec![ImageDim::D1Array],
+        5 => vec![ImageDim::D2Array],
+        6 => vec![ImageDim::D2Msaa],
+        _ => vec![ImageDim::D2MsaaArray],
+    }
 }
 
 /// Fragment output / export conversion for one MRT.
@@ -138,8 +240,87 @@ pub enum NumClass {
 pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
-    /// 0 float, 1 sint, 2 uint (render target number type).
+    /// 0 float, 1 sint, 2 uint (render target number type), [`MRT_SPLIT`]: the slot's export format names no type (the
+    /// 32-bit formats 1, 2, 3, 9), so the stage writes the colour as float, sint and uint outputs at three Locations
+    /// (`mrt_locations`) and the draw maps the target's attachment to the Location of the target's own class
+    /// (`vkCmdSetRenderingAttachmentLocations`).
     pub class: u8,
+}
+
+/// `MrtSpec::class` of an untyped export slot whose class the program's own code does not name (`export_class`): float, signed
+/// and unsigned outputs at three Locations.
+pub const MRT_SPLIT: u8 = 3;
+/// `MrtSpec::class` of an untyped export slot the program's code makes both signed and unsigned: two Locations.
+pub const MRT_INTS: u8 = 4;
+/// `MrtSpec::class` of an untyped slot that is float or signed: two Locations.
+pub const MRT_FLOAT_SINT: u8 = 5;
+/// `MrtSpec::class` of an untyped slot that is float or unsigned: two Locations.
+pub const MRT_FLOAT_UINT: u8 = 6;
+
+/// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
+pub fn mrt_untyped(export_format: u8) -> bool {
+    matches!(export_format, 1 | 2 | 3 | 9)
+}
+
+/// Whether a slot's class writes more than one output type (`MRT_SPLIT`, `MRT_INTS`); only an untyped export has one.
+pub fn mrt_multi(m: &MrtSpec) -> bool {
+    m.class >= MRT_SPLIT && mrt_untyped(m.export_format)
+}
+
+/// The output classes (0 float, 1 signed, 2 unsigned: the render target's) a colour slot writes, in Location order.
+pub fn mrt_slot_classes(m: &MrtSpec) -> &'static [u8] {
+    match m.class {
+        MRT_SPLIT if mrt_untyped(m.export_format) => &[0, 1, 2],
+        MRT_INTS if mrt_untyped(m.export_format) => &[1, 2],
+        MRT_FLOAT_SINT if mrt_untyped(m.export_format) => &[0, 1],
+        MRT_FLOAT_UINT if mrt_untyped(m.export_format) => &[0, 2],
+        0 => &[0],
+        1 => &[1],
+        2 => &[2],
+        _ => &[0],
+    }
+}
+
+/// The colour slots (bit each) a program exports (the export target field of EXP, RDNA 2 ISA section 13.8: 0 to 7).
+pub fn mrt_exports(code: &[Inst]) -> u32 {
+    code.iter().filter(|i| i.enc == crate::Enc::Exp && i.exp_target() < 8).fold(0u32, |m, i| m | 1 << i.exp_target())
+}
+
+/// The class of each untyped colour slot of the program, from its own data flow (`export_class`): the `MrtSpec::class` the slot
+/// takes in the one form of the stage. A typed slot (an export format that names its type) keeps `MrtSpec::class` as the
+/// caller has it, so this is for the slots whose `mrt_untyped(export_format)` holds.
+pub fn mrt_export_classes(code: &[Inst]) -> [Option<u8>; 8] {
+    export_class::slot_classes(code).map(|c| c.map(export_class::slot_mrt_class))
+}
+
+/// `mrt_export_classes`, and for each slot the code leaves unknown the opcode that made it so (the dry run counts them).
+pub fn mrt_export_classes_why(code: &[Inst], why: &mut dyn FnMut(usize, &'static str)) -> [Option<u8>; 8] {
+    export_class::slot_classes_causes(code, why).map(|c| c.map(export_class::slot_mrt_class))
+}
+
+/// The first output Location of each colour slot. A pixel stage with no multi-class slot (`mrt_multi`) writes slot n at
+/// Location n. With one, the exported slots take consecutive Locations in slot order, as many as the slot has output
+/// classes (`mrt_slot_classes`); a slot the program does not export has none (`u32::MAX`). The draw's location remap uses
+/// the same function over the same two inputs.
+pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
+    if !mrt.iter().enumerate().any(|(n, m)| mrt_multi(m) && exported >> n & 1 != 0) {
+        return std::array::from_fn(|n| n as u32);
+    }
+    let mut at = 0u32;
+    std::array::from_fn(|n| {
+        if exported >> n & 1 == 0 {
+            return u32::MAX;
+        }
+        let first = at;
+        at += mrt_slot_classes(&mrt[n]).len() as u32;
+        first
+    })
+}
+
+/// How many Locations the stage's colour outputs take (`mrt_locations`): the highest used plus one.
+pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
+    let at = mrt_locations(mrt, exported);
+    (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + mrt_slot_classes(&mrt[n]).len() as u32).max().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -486,6 +667,18 @@ pub struct Spec {
     /// packs as 65504) instead of GLSL's nearest (an infinity from 65520 up); `tune pkrtz_rtz`.
     /// Part of the spec's words and hash, so translations made either way never mix.
     pub pkrtz_rtz: bool,
+    /// Vertex stage: the two Z clip planes are clip distances. The stage writes `ClipDistance[0]` (the near plane, the
+    /// position's z) and `ClipDistance[1]` (the far plane, its w minus z) and the draw says, in the dword at
+    /// [`clip_info_offset`] of the SGPR data (bit 0 the near plane, bit 1 the far plane), which of them clip: the one
+    /// stage serves every combination of PA_CL_CLIP_CNTL's two Z clip disables (a plane that does not clip writes 1.0,
+    /// which no primitive is clipped by). Part of the spec's words and hash only when set.
+    pub clip_planes: bool,
+    /// Vertex stage: the semantic of each parameter the stage exports, `(parameter, semantic)` (`semantic::out_semantics`).
+    /// When it is not empty a parameter is written at the Location of its semantic (`semantic::out_location`) and one with no
+    /// entry is not written: the interface by semantic, which does not depend on the pixel stage the stage is paired with.
+    /// Empty: a parameter is written at the Location of its number (the registers' interface). Part of the spec's words and
+    /// hash only when not empty.
+    pub out_semantics: Vec<(u8, u8)>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -646,6 +839,13 @@ impl std::hash::Hash for Spec {
         }
         if self.pkrtz_rtz {
             0x504B_5254u32.hash(state);
+        }
+        if self.clip_planes {
+            0x434C_4950u32.hash(state);
+        }
+        if !self.out_semantics.is_empty() {
+            0x4F53_454Du32.hash(state);
+            self.out_semantics.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -910,6 +1110,18 @@ pub fn addr_info_offset(plan: &Plan) -> u32 {
     lod_info_offset(plan) + IMAGE_TABLE_LEN * plan.resources.iter().filter(|x| x.kind == ResKind::ImageTable).count() as u32
 }
 
+/// Dword offset of the clip control of a vertex stage translated with `Spec::clip_planes`: one dword after the
+/// SGPR data (bit 0: the near plane clips, bit 1: the far plane clips). The draw sizes the stage's data one dword
+/// longer (`clip_data_dwords`).
+pub fn clip_info_offset(plan: &Plan) -> u32 {
+    sgpr_data_dwords(plan)
+}
+
+/// The dwords of a stage's SGPR data with its clip control (`Spec::clip_planes`) when it has one.
+pub fn clip_data_dwords(plan: &Plan, clip_planes: bool) -> u32 {
+    sgpr_data_dwords(plan) + u32::from(clip_planes)
+}
+
 /// Total dwords of the SGPR data buffer.
 pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
     addr_info_offset(plan) + ADDR_HEADER_DWORDS + ADDR_INFO_DWORDS * plan.resources.len() as u32
@@ -984,6 +1196,9 @@ pub(crate) struct T<'a> {
     /// `ImageDim::D3OrD2` resources' 2D variables (`images` holds the 3D
     /// one).
     pub image_alts: HashMap<usize, ImageRes>,
+    /// `NumClass::Any` resources' sint and uint variables (`images` holds the float one): the same binding, picked by the
+    /// class dword of the resource's info block (`mem::image`).
+    pub image_class_alts: HashMap<usize, [ImageRes; 2]>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -1000,6 +1215,12 @@ pub(crate) struct T<'a> {
     pub out_pos: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
+    /// A split slot's three outputs (float, sint, uint), `MRT_SPLIT`.
+    pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
+    /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
+    pub mrt_at: [u32; 8],
+    /// The stage's ClipDistance output (`Spec::clip_planes`).
+    pub clip_var: Option<Word>,
     pub out_depth: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -2762,6 +2983,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         buffers: HashMap::default(),
         images: HashMap::default(),
         image_alts: HashMap::default(),
+        image_class_alts: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
@@ -2771,6 +2993,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         out_pos: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
+        out_mrt_split: HashMap::default(),
+        mrt_at: mrt_locations(&spec.mrt, mrt_exports(code)),
+        clip_var: None,
         out_depth: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -2856,7 +3081,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = sgpr_data_dwords(plan);
+    let sgpr_dwords = clip_data_dwords(plan, spec.clip_planes);
     let window = spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     let sd = if ubo { tr.sgpr_ubo_var(if window { SGPR_WINDOW_DWORDS } else { sgpr_dwords }) } else { tr.sb_var() };
@@ -2910,6 +3135,12 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         .filter(|i| matches!(i.name(), Some("image_store_mip" | "image_load_mip")))
         .filter_map(|i| plan.inst_res.get(&i.pc).map(|&(ri, _)| ri))
         .collect();
+    // The resources a class-agnostic spec may name (`NumClass::Any`), found only when the spec has one.
+    let agnostic: BTreeSet<usize> = if spec.resources.iter().any(|r| matches!(r, ResSpec::Image { class: NumClass::Any, .. })) {
+        class_agnostic_images(code, plan).into_iter().collect()
+    } else {
+        BTreeSet::new()
+    };
     // Resource bindings in plan order.
     for (i, r) in plan.resources.iter().enumerate() {
         match (r.kind, spec.resources.get(i)) {
@@ -2935,6 +3166,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
+                    NumClass::Any => return Err(format!("image resource {i}: a class-agnostic spec on a run-time dimension")),
                 };
                 for (alt, sd, dim) in [(false, spirv::Dim::Dim3D, ImageDim::D3), (true, spirv::Dim::Dim2D, ImageDim::D2)] {
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None);
@@ -2952,11 +3184,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             }
             (ResKind::Image, Some(ResSpec::Image { dim, class, depth })) => {
                 let (dim, class, depth) = (*dim, *class, *depth);
-                let sampled_ty = match class {
-                    NumClass::Float => tr.t.f32,
-                    NumClass::Sint => tr.t.i32,
-                    NumClass::Uint => tr.t.u32,
-                };
+                let any = class == NumClass::Any;
+                if any && (dim == ImageDim::D3OrD2 || !agnostic.contains(&i)) {
+                    return Err(format!("image resource {i}: a class-agnostic spec on an image the code samples, or a run-time dimension"));
+                }
                 // 1D images are 2D images of height 1 on the host (so they can
                 // alias other images); coordinates get a zero y component.
                 let (sd, arrayed, ms) = match dim {
@@ -2970,28 +3201,49 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                 };
                 let storage = r.written;
                 let mips = storage && spec.mip_views && mip_res.contains(&i);
-                let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
-                let var_ty = if mips {
-                    // Indexed by each lane's mip operand.
-                    tr.b.extension("SPV_EXT_descriptor_indexing");
-                    tr.b.capability(Capability::ShaderNonUniform);
-                    tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
-                    let n = tr.u(MIP_VIEWS);
-                    tr.b.type_array(img_ty, n)
-                } else {
-                    img_ty
-                };
-                let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
-                let v = tr.global_var(pt, StorageClass::UniformConstant);
-                let bnd = tr.alloc_binding(if mips {
-                    BindingKind::StorageImageMips(i)
-                } else if storage {
-                    BindingKind::StorageImage(i)
-                } else {
-                    BindingKind::Image(i)
-                });
-                tr.decorate_binding(v, bnd);
-                tr.images.insert(i, ImageRes { var: v, img_ty, dim, class, storage, depth, mips });
+                // One variable of the resource's class, or (`NumClass::Any`) one of each class on the same binding.
+                let classes: &[NumClass] = if any { &[NumClass::Float, NumClass::Sint, NumClass::Uint] } else { std::slice::from_ref(&class) };
+                let mut made: Vec<ImageRes> = Vec::with_capacity(3);
+                let mut bnd = None;
+                for &class in classes {
+                    let sampled_ty = match class {
+                        NumClass::Float => tr.t.f32,
+                        NumClass::Sint => tr.t.i32,
+                        NumClass::Uint => tr.t.u32,
+                        NumClass::Any => return Err(format!("image resource {i}: no number class")),
+                    };
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                    let var_ty = if mips {
+                        // Indexed by each lane's mip operand.
+                        tr.b.extension("SPV_EXT_descriptor_indexing");
+                        tr.b.capability(Capability::ShaderNonUniform);
+                        tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
+                        let n = tr.u(MIP_VIEWS);
+                        tr.b.type_array(img_ty, n)
+                    } else {
+                        img_ty
+                    };
+                    let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, var_ty);
+                    let v = tr.global_var(pt, StorageClass::UniformConstant);
+                    let b = *bnd.get_or_insert_with(|| {
+                        tr.alloc_binding(if mips {
+                            BindingKind::StorageImageMips(i)
+                        } else if storage {
+                            BindingKind::StorageImage(i)
+                        } else {
+                            BindingKind::Image(i)
+                        })
+                    });
+                    tr.decorate_binding(v, b);
+                    if any {
+                        tr.b.decorate(v, Decoration::Aliased, []);
+                    }
+                    made.push(ImageRes { var: v, img_ty, dim, class, storage, depth, mips });
+                }
+                tr.images.insert(i, made[0]);
+                if any {
+                    tr.image_class_alts.insert(i, [made[1], made[2]]);
+                }
             }
             (ResKind::Sampler, _) => {
                 // Bound at first use (`sampler_var`), plain or comparing.
@@ -3006,6 +3258,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                     NumClass::Float => tr.t.f32,
                     NumClass::Sint => tr.t.i32,
                     NumClass::Uint => tr.t.u32,
+                    NumClass::Any => return Err(format!("image table {i}: a class-agnostic spec on a table")),
                 };
                 let (sd, arrayed) = match dim {
                     ImageDim::D1 | ImageDim::D2 | ImageDim::D2Msaa => (spirv::Dim::Dim2D, 0),
@@ -4564,6 +4817,8 @@ impl Spec {
             pt_linear,
             outlier,
             pkrtz_rtz,
+            clip_planes,
+            out_semantics,
         } = self;
         let flags = [
             *wave64,
@@ -4599,6 +4854,7 @@ impl Spec {
             *marks_held,
             *pt_linear,
             *pkrtz_rtz,
+            *clip_planes,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4649,6 +4905,7 @@ impl Spec {
             NumClass::Float => 0,
             NumClass::Sint => 1,
             NumClass::Uint => 2,
+            NumClass::Any => 3,
         };
         w.push(if resources.is_empty() {
             "-".into()
@@ -4664,6 +4921,9 @@ impl Spec {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        if !out_semantics.is_empty() {
+            w.push(format!("o{}", out_semantics.iter().map(|(p, s)| format!("{p}.{s}")).collect::<Vec<_>>().join(",")));
+        }
         w.join(" ")
     }
 
@@ -4775,6 +5035,7 @@ impl Spec {
                 0 => NumClass::Float,
                 1 => NumClass::Sint,
                 2 => NumClass::Uint,
+                3 => NumClass::Any,
                 _ => return None,
             })
         };
@@ -4803,7 +5064,19 @@ impl Spec {
                 })
                 .collect::<Option<Vec<_>>>()?
         };
-        if t.next().is_some() {
+        let mut out_semantics = Vec::new();
+        let mut rest = t.next();
+        if let Some(list) = rest.and_then(|w| w.strip_prefix('o')) {
+            out_semantics = list
+                .split(',')
+                .map(|w| {
+                    let (p, s) = w.split_once('.')?;
+                    Some((p.parse().ok()?, s.parse().ok()?))
+                })
+                .collect::<Option<Vec<(u8, u8)>>>()?;
+            rest = t.next();
+        }
+        if rest.is_some() {
             return None;
         }
         Some(Spec {
@@ -4859,6 +5132,8 @@ impl Spec {
             pt_linear: f(31),
             outlier,
             pkrtz_rtz: f(32),
+            clip_planes: f(33),
+            out_semantics,
         })
     }
 }
@@ -4866,6 +5141,22 @@ impl Spec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `mrt_locations`: no split slot keeps slot n at Location n; a split slot takes three consecutive Locations and the
+    /// exported slots after it follow; an unexported slot has none.
+    #[test]
+    fn mrt_locations_are_slot_order_with_three_for_a_split_slot() {
+        let typed = MrtSpec { export_format: 4, class: 0 };
+        let split = MrtSpec { export_format: 9, class: MRT_SPLIT };
+        let mut mrt = [typed; 8];
+        assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, 2, 3, 4, 5, 6, 7]);
+        mrt[1] = split;
+        assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, u32::MAX, 4, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(mrt_location_count(&mrt, 0b1011), 5);
+        // A split slot that the program does not export changes nothing.
+        assert_eq!(mrt_locations(&mrt, 0b1001), [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(mrt_untyped(9) && !mrt_untyped(4));
+    }
 
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.
     #[test]
@@ -5088,6 +5379,8 @@ mod tests {
             pt_linear: false,
             outlier: None,
             pkrtz_rtz: false,
+            clip_planes: false,
+            out_semantics: Vec::new(),
         }
     }
 
@@ -5424,6 +5717,79 @@ mod tests {
         }
     }
 
+    /// `NumClass::Any`: an image_load whose class only the bound T# names gets a float, a sint and a uint variable on one
+    /// binding (Aliased) and one switch on the info block's class dword; the same program with a concrete class has one
+    /// variable and no switch, and the same bindings. A sampled image refuses the form.
+    #[test]
+    fn a_class_agnostic_image_has_one_variable_per_class_on_one_binding() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // <name> v[4:7], v[0:1], s[0:7] (, s[8:11]) dmask 0xf dim 2D ; buffer_store_dwordx4 v[4:7], v0, s[12:15] idxen ; s_endpgm
+        let program = |name: &str| {
+            let words = [
+                (0x3C << 26) | (op(MIMG, name) << 18) | (0xF << 8) | (1 << 3),
+                4 << 8 | 2 << 21,
+                (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+                4 << 8 | 3 << 16 | 0x80 << 24,
+                0xBF81_0000,
+            ];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            (code, plan)
+        };
+        let make = |name: &str, class: NumClass| {
+            let (code, plan) = program(name);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class, depth: false },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            translate(&code, &plan, &spec)
+        };
+        let count = |o: &Output, of: Op| rspirv::dr::load_words(&o.spirv).unwrap().functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == of).count();
+        let variables = |o: &Output, deco: Decoration| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate && i.operands[1] == Operand::Decoration(deco)).count()
+        };
+        let any = make("image_load", NumClass::Any).unwrap();
+        let float = make("image_load", NumClass::Float).unwrap();
+        assert!(any.warnings.is_empty(), "{:?}", any.warnings);
+        // The same bindings; three fetches (one per class) behind one switch, and three variables decorated Aliased.
+        assert_eq!(any.bindings.iter().map(|b| b.kind).collect::<Vec<_>>(), float.bindings.iter().map(|b| b.kind).collect::<Vec<_>>());
+        assert_eq!((count(&any, Op::Switch), count(&any, Op::ImageFetch)), (1, 3));
+        assert_eq!((count(&float, Op::Switch), count(&float, Op::ImageFetch)), (0, 1));
+        assert_eq!(variables(&any, Decoration::Aliased), variables(&float, Decoration::Aliased) + 3);
+        // Each image variable of the class-agnostic form has the binding of the image's one descriptor.
+        let m = rspirv::dr::load_words(&any.spirv).unwrap();
+        let image_bindings: std::collections::BTreeSet<u32> = m
+            .annotations
+            .iter()
+            .filter(|i| i.class.opcode == spirv::Op::Decorate && i.operands[1] == Operand::Decoration(Decoration::Binding))
+            .map(|i| (i.operands[0].unwrap_id_ref(), i.operands[2].unwrap_literal_bit32()))
+            .filter(|(id, _)| m.types_global_values.iter().any(|v| v.class.opcode == Op::Variable && v.result_id == Some(*id) && v.operands[0] == Operand::StorageClass(StorageClass::UniformConstant)))
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(image_bindings.len(), 1, "{image_bindings:?}");
+        // The facts the form is made from: a load is class-agnostic, a filtered sample is not.
+        let (code, plan) = program("image_load");
+        assert_eq!(class_agnostic_images(&code, &plan), vec![0]);
+        let (code, plan) = program("image_sample");
+        assert!(class_agnostic_images(&code, &plan).is_empty());
+        assert!(mimg_facts(&code, &plan)[&0].filtered);
+        assert!(make("image_sample", NumClass::Any).is_err());
+        // Its spec survives the words form.
+        let mut s = cs_spec([64, 1, 1]);
+        s.resources = vec![ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }];
+        assert_eq!(Spec::from_words(&s.to_words()).unwrap().resources, s.resources);
+    }
+
     /// Resources of another kind than the instruction names (learned specs):
     /// a 2D-array fetch from a 3D resource keeps its slice as the depth, and a
     /// sample of a multisampled resource becomes a fetch of sample 0 (SPIR-V
@@ -5600,7 +5966,7 @@ mod tests {
         assert_eq!(input_locations(&out.spirv), vec![(0, false, false), flat(1), flat(2), flat(3), flat(4), flat(5), flat(6), (7, false, false), (8, false, false)]);
         assert!(!out.spirv.windows(2).any(|w| w[0] & 0xFFFF == 17 && w[1] == 5284), "no FragmentBarycentricKHR capability");
         // The geometry shader for it, with a vertex stage writing 0..=2.
-        let g = gs::bary_gs(0b111, out.in_mask, &io, false);
+        let g = gs::bary_gs(0b111, out.in_mask, &io, false, false);
         assert_eq!(rspirv::dr::load_words(&g).expect("parses").entry_points[0].operands.len() - 3, 2 + 3 + 1 + 6 + 2);
         // `RDNA_GS_DUMP=<dir>`: both stages written there for spirv-val.
         if let Some(dir) = std::env::var_os("RDNA_GS_DUMP") {
@@ -5710,6 +6076,27 @@ mod tests {
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         let ors = loader.module().functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::GroupNonUniformBitwiseOr).count();
         assert_eq!(ors, 2);
+    }
+
+    /// A vertex stage with `clip_planes` writes a two-element ClipDistance (near: z, far: w - z, each 1.0 when its bit of the clip
+    /// control dword is clear); without it the module has none.
+    #[test]
+    fn clip_planes_write_a_two_plane_clip_distance_only_when_asked() {
+        // exp pos0 v0, v1, v2, v3 done; s_endpgm
+        let words = [0xF800_0000 | (12 << 4) | 0xF | (1 << 11), 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let count = |clip: bool| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.clip_planes = clip;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            loader.module().annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::ClipDistance)))).count()
+        };
+        assert_eq!((count(false), count(true)), (0, 1));
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

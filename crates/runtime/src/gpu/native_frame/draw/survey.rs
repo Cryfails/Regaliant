@@ -113,7 +113,8 @@ impl DrawLane {
                 match shared {
                     None => None,
                     Some(shared) => {
-                        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot: slot, key: shared };
+                        let rt = if slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
+                        let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot: slot, key: shared, rt };
                         match cx.shaders.graphics(&key) {
                             Ok(p) => Some(p),
                             Err(n) => {

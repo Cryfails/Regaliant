@@ -409,11 +409,24 @@ pub(crate) fn shared_key(prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u
 pub(crate) fn shared_key_with(
     push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
 ) -> Result<u64, &'static str> {
+    shared_key_origin(push_fits, prim, vs, ps, ctx, instance_slot, false)
+}
+
+/// `shared_key_with`, for the whole-game set (`game_file`: the origin byte `Origin::GameFile` has) or a saved frame's store.
+pub(crate) fn shared_key_origin(
+    push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, game_file: bool,
+) -> Result<u64, &'static str> {
     let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot).map_err(|_| "store_miss")?;
     let canon = super::tool::canonical_program(program).map_err(|reason| {
-        if reason == super::tool::PIXEL_INPUT_CONTROL { super::tool::PIXEL_INPUT_CONTROL } else { "annotation_differs" }
+        match reason.as_str() {
+            super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,
+            rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
+            rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
+            _ => "annotation_differs",
+        }
     })?;
-    super::shared::SharedKey::of(&canon).map(|key| key.0).map_err(|_| "shader_control_differs")
+    let origin = if game_file { super::shared::Origin::GameFile } else { super::shared::Origin::of(&canon) };
+    super::shared::SharedKey::of_origin(&canon, origin).map(|key| key.0).map_err(|_| "shader_control_differs")
 }
 
 /// The pair record id of two stages the way a draw would give it, for a lookup: the same record

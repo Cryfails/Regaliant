@@ -314,6 +314,16 @@ pub(in crate::gpu) fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<as
     Ok(())
 }
 
+/// The output class of a target of this format: float 0, sint 1, uint 2 (`rdna::translate::mrt_slot_classes`).
+pub(in crate::gpu) fn split_class(format: ash::vk::Format) -> Result<u32, mrt::Refusal> {
+    match target_mrt_class(format) {
+        Some(MrtClass::Float) => Ok(0),
+        Some(MrtClass::Sint) => Ok(1),
+        Some(MrtClass::Uint) => Ok(2),
+        None => Err(mrt::Refusal::TargetClassUnknown { slot: 0 }),
+    }
+}
+
 fn target_mrt_class(format: ash::vk::Format) -> Option<MrtClass> {
     use ash::vk::Format as F;
     Some(match format {

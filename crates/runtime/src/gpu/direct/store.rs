@@ -26,6 +26,8 @@ pub(crate) mod census;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
 pub(crate) mod shared;
+pub(crate) mod wholeset;
+pub(crate) mod wholetool;
 mod sharedtool;
 pub(crate) mod startup;
 pub(crate) mod tool;
@@ -264,6 +266,19 @@ impl Program {
     pub(super) fn from_saved_frame(&self) -> bool {
         use super::store_id::Unformed;
         self.store_ids.len() == 1 && self.store_ids.contains(&native::NativeTag::Unformed(Unformed::SavedFrame))
+    }
+
+    /// The record was made from the game's shader files (`wholeset`): its store ids include `unformed:game_file`.
+    pub(super) fn from_game_file(&self) -> bool {
+        use super::store_id::Unformed;
+        self.store_ids.contains(&native::NativeTag::Unformed(Unformed::GameFile))
+    }
+
+    /// The spec's render target classes are explicit: a saved frame's (read from the draw's own CB_COLORn_INFO) or a
+    /// game file's (enumerated, one record for each class of an export the format leaves untyped). A formed store
+    /// id alone or a legacy record carries none (`MrtClass::of_slot`).
+    pub(super) fn classes_explicit(&self) -> bool {
+        self.from_saved_frame() || self.from_game_file()
     }
 
     pub(super) fn id(&self) -> u64 {

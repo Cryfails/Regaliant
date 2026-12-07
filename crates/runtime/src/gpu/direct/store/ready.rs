@@ -29,7 +29,7 @@ const KEY_FIELDS: [&str; 8] = [
     "pipelineCacheUUID", "shaderBinaryUUID", "shaderBinaryVersion",
 ];
 /// Startup admits this many programs (startup.rs MAX_PROGRAMS); more are not required here.
-pub(super) const ADMISSION_CAP: usize = 512;
+pub(super) const ADMISSION_CAP: usize = super::startup::MAX_PROGRAMS;
 /// The prepare flow never runs the timing nonce pass, so it adds no second set of SPIR-V objects.
 pub(super) const PREPARE_MEASURE: bool = false;
 
@@ -767,7 +767,8 @@ mod tests {
                 let row = PairRow {
                     id: program.id(), vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone(),
                 };
-                ids.push(row.id);
+                // The record names the canonical program (the one form), whose id is not the raw sample's.
+                ids.push(super::super::tool::canonical_program(program.clone()).unwrap().id());
                 manifest.pairs.entry(family).or_default().push(row);
                 program.write(&input).unwrap();
             }
@@ -1049,7 +1050,7 @@ mod tests {
         assert!(has(&outcome, "A7 STORE_READY ready=0 load=1 reason=build_failed"), "{:?}", rows(&outcome));
         assert!(!fx.record().exists());
         // More programs than startup admits.
-        assert_eq!(ADMISSION_CAP, 512);
+        assert_eq!(ADMISSION_CAP, super::super::startup::MAX_PROGRAMS);
     }
 
     #[test]

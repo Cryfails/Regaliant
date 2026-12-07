@@ -250,6 +250,10 @@ impl State {
             }
             if indirect {
                 slot = indirect_slot(es, eh.map(|(h, _)| h))?;
+            } else {
+                // The one form: a direct draw's vertex stage is the base-instance form too, with the slot its header names (the
+                // draw asks for the same: `draw::instance_slot_for`).
+                slot = eh.and_then(|(h, _)| header_instance_slot(h).ok()).flatten();
             }
             let vs: Prepared = match slot {
                 Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&clean)),

@@ -35,11 +35,39 @@ pub(crate) const STORE_KEY_MISMATCH: &str = "store_key_mismatch";
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct SharedKey(pub(crate) u64);
 
+/// Where a record's render target classes come from, as the key holds it (the byte after the pixel stage's fields).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Origin {
+    /// A formed store id or a legacy record: no classes of its own (0).
+    Other,
+    /// A saved frame's draw (`unformed:saved_frame`): its classes read from the draw's registers (1).
+    SavedFrame,
+    /// A record of the game's own shader files (`wholeset`): its classes enumerated (2). Never equal to an entry of
+    /// another origin.
+    GameFile,
+}
+
+impl Origin {
+    pub(super) fn of(canon: &Program) -> Self {
+        if canon.from_game_file() { Self::GameFile } else if canon.from_saved_frame() { Self::SavedFrame } else { Self::Other }
+    }
+
+    fn byte(self) -> u8 {
+        match self { Self::Other => 0, Self::SavedFrame => 1, Self::GameFile => 2 }
+    }
+}
+
 impl SharedKey {
     /// The key of a canonical record (the output of `tool::canonical_program`). The translation reads only
     /// the code and the spec (`translate_code_unkept`); the loader reads the header only for the pixel
     /// stage's shader control word. Nothing else of the header is in the key.
     pub(super) fn of(canon: &Program) -> Result<SharedKey, String> {
+        Self::of_origin(canon, Origin::of(canon))
+    }
+
+    /// `of`, with the origin byte asked for: the key a draw's own record of the same canonical content has
+    /// (`Origin::SavedFrame`), which is how a draw finds its entry in the whole-game set.
+    pub(super) fn of_origin(canon: &Program, origin: Origin) -> Result<SharedKey, String> {
         let control = match &canon.ps {
             Some(ps) => Some(recorded_shader_control(&ps.header).ok_or("shader_control_differs")?),
             None => None,
@@ -64,7 +92,8 @@ impl SharedKey {
                 hash.u64(0);
             }
         }
-        hash.bytes(&[u8::from(canon.from_saved_frame()), u8::from(canon.push), u8::from(canon.sgpr_pc)]);
+        let origin = origin.byte();
+        hash.bytes(&[origin, u8::from(canon.push), u8::from(canon.sgpr_pc)]);
         hash.u32(canon.flags);
         hash.u32(canon.bindings.len() as u32);
         for binding in &canon.bindings {
@@ -585,6 +614,27 @@ mod tests {
         edit(&mut spec);
         ps.spec = spec.to_words();
         program
+    }
+
+    #[test]
+    fn the_origin_byte_keeps_every_existing_key_and_a_game_file_key_is_its_own() {
+        use super::super::super::store_id::Unformed;
+        let base = canon(0x10, &[(0x006, 0x1000)]);
+        // A saved frame's key is what it was (origin byte 1); asking for that origin by name gives the same key.
+        assert_eq!(SharedKey::of(&base), SharedKey::of_origin(&base, Origin::SavedFrame));
+        // A legacy record (no origin tag) keeps byte 0.
+        let mut legacy = base.clone();
+        legacy.store_ids = Default::default();
+        assert_eq!(Origin::of(&legacy), Origin::Other);
+        assert_ne!(SharedKey::of(&legacy), SharedKey::of(&base));
+        // The game file's key is a third, and a record tagged so has it with no ask.
+        let game = SharedKey::of_origin(&base, Origin::GameFile).unwrap();
+        assert_ne!(Some(game), SharedKey::of(&base).ok());
+        assert_ne!(Some(game), SharedKey::of(&legacy).ok());
+        let mut tagged = base.clone();
+        tagged.store_ids = [super::super::NativeTag::Unformed(Unformed::GameFile)].into();
+        assert_eq!(SharedKey::of(&tagged), Ok(game));
+        assert!(tagged.classes_explicit());
     }
 
     #[test]

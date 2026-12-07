@@ -100,6 +100,9 @@ pub(crate) enum Unformed {
     /// A saved frame (no game): the header was relocated before the save, so the registered
     /// bytes the content hash is taken over cannot be read again (lane F1).
     SavedFrame,
+    /// A record made from the game's own shader files (`store::wholeset`): no draw and no saved frame. Its render target
+    /// classes are enumerated explicitly (one record per class of each export the format leaves untyped), not read from a draw.
+    GameFile,
 }
 
 impl RegisteredStage {

@@ -2328,6 +2328,7 @@ fn d16_component(tr: &mut T, vd: u32, k: u32, class: NumClass) -> R<Word> {
     let hi = k % 2 == 1;
     Ok(match class {
         NumClass::Float => super::alu::half_to_f(tr, raw, hi)?,
+        NumClass::Any => unreachable!("an image variable has a concrete class"),
         NumClass::Uint => {
             if hi {
                 let k16 = tr.u(16);
@@ -2450,6 +2451,28 @@ fn cube_dir(tr: &mut T, s: Word, t: Word, face: Word) -> R<Word> {
 }
 
 pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
+    // A `NumClass::Any` resource: the float, sint or uint variable by the class dword the draw wrote into the resource's
+    // info block (0, 1, 2; any other value takes the float one). One uniform switch per instruction; the path that runs is
+    // the instruction translated for that class, as a resource of that class would have it.
+    if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
+        if let Some([sint, uint]) = tr.image_class_alts.get(&ri).copied() {
+            let main = tr.images[&ri];
+            let class = tr.res_info(ri, super::IMAGE_CLASS_INFO)?;
+            let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+            for (block, variant) in [(b_float, main), (b_sint, sint), (b_uint, uint)] {
+                e(tr.b.begin_block(Some(block)))?;
+                tr.images.insert(ri, variant);
+                let r = image_with(tr, ins);
+                tr.images.insert(ri, main);
+                r?;
+                ok(tr.b.branch(merge))?;
+            }
+            e(tr.b.begin_block(Some(merge)))?;
+            return Ok(());
+        }
+    }
     // An `ImageDim::D3OrD2` resource: the 3D variable when the T#'s TYPE
     // (word 3 bits 28-31) is 3D (10), else its 2D one.
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
@@ -2504,11 +2527,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Float => tr.t.v4f,
         NumClass::Sint => tr.t.v4i,
         NumClass::Uint => tr.t.v4u,
+        NumClass::Any => unreachable!("an image variable has a concrete class"),
     };
     let comp_ty = match class {
         NumClass::Float => f,
         NumClass::Sint => tr.t.i32,
         NumClass::Uint => u,
+        NumClass::Any => unreachable!("an image variable has a concrete class"),
     };
     let table = tr.image_tables.get(&ri).copied();
     let image = match table {
@@ -2647,6 +2672,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                             NumClass::Float => tr.f(0.0),
                             NumClass::Sint => tr.i(0),
                             NumClass::Uint => tr.u(0),
+                            NumClass::Any => unreachable!("an image variable has a concrete class"),
                         }
                     };
                     comps.push(v);
@@ -2663,6 +2689,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     NumClass::Float => tr.to_f(v)?,
                     NumClass::Sint => tr.to_i(v)?,
                     NumClass::Uint => v,
+                    NumClass::Any => unreachable!("an image variable has a concrete class"),
                 });
             }
             let texel = e(tr.b.composite_construct(res_ty, None, comps))?;
@@ -3370,6 +3397,39 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
 // ---------------------------------------------------------------------------
 // Exports
 
+/// The two Z clip planes as clip distances (`Spec::clip_planes`): near is the position's z (a primitive is clipped where it
+/// is below 0, the Vulkan clip volume 0 <= z <= w) and far is w - z. The draw's clip control dword (`clip_info_offset`, bit 0
+/// near, bit 1 far) says which plane clips; one that does not writes 1.0, positive everywhere, so no primitive is clipped by
+/// it. Vulkan (chapters/clipping.adoc, Primitive Clipping): a primitive is clipped to the half-space where each clip distance
+/// is not negative, and the interpolated distance is linear in clip space, as the hardware clips against its plane.
+fn clip_distances(tr: &mut T, z: Word, w: Word) -> R<()> {
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let two = tr.u(2);
+    let arr_ty = tr.b.type_array(f, two);
+    let var = match tr.clip_var {
+        Some(v) => v,
+        None => {
+            tr.b.capability(spirv::Capability::ClipDistance);
+            let v = tr.output(arr_ty, Some(BuiltIn::ClipDistance), None);
+            tr.clip_var = Some(v);
+            v
+        }
+    };
+    let info = tr.sgpr_data(super::clip_info_offset(&tr.plan))?;
+    let zero = tr.u(0);
+    let one_f = tr.f(1.0);
+    let far_d = e(tr.b.f_sub(f, None, w, z))?;
+    let mut d = Vec::with_capacity(2);
+    for (bit, plane) in [(1u32, z), (2, far_d)] {
+        let m = tr.u(bit);
+        let on = e(tr.b.bitwise_and(u, None, info, m))?;
+        let clips = e(tr.b.i_not_equal(bt, None, on, zero))?;
+        d.push(e(tr.b.select(f, None, clips, plane, one_f))?);
+    }
+    let v = e(tr.b.composite_construct(arr_ty, None, d))?;
+    ok(tr.b.store(var, v, None, []))
+}
+
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     let tgt = ins.exp_target();
     let en = ins.exp_en();
@@ -3428,46 +3488,63 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 }
                 c
             };
-            let (ty, var) = match tr.out_mrt.get(&tgt) {
-                Some(&x) => x,
-                None => {
-                    let ty = match mrt.class {
-                        1 => tr.t.v4i,
-                        2 => tr.t.v4u,
-                        _ => tr.t.v4f,
-                    };
-                    let v = tr.output(ty, None, Some(tgt));
-                    tr.out_mrt.insert(tgt, (ty, v));
-                    (ty, v)
-                }
-            };
+            // A multi-class slot (`mrt_multi`: an untyped export format whose class the program's code does not fix to one) writes its
+            // colour once per output class it may be bound to (`mrt_slot_classes`: float, sint, uint) at consecutive Locations; the
+            // draw's attachment-location remap picks the one of the bound target's class and the writes to the others are
+            // discarded (Vulkan, interfaces.adoc, Fragment Output Interface: "must be discarded").
+            let classes: &[u8] = super::mrt_slot_classes(&mrt);
+            let multi = super::mrt_multi(&mrt);
+            let base = tr.mrt_at[tgt as usize];
             tr.mrt_mask |= 1 << tgt;
-            let mut cs = Vec::new();
-            for c in comps {
-                cs.push(if ty == tr.t.v4f {
-                    c
-                } else {
-                    let u = tr.to_u(c)?;
-                    if ty == tr.t.v4i { tr.to_i(u)? } else { u }
-                });
-            }
-            while cs.len() < 4 {
-                cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
-            }
-            let mut v = e(tr.b.composite_construct(ty, None, cs))?;
-            if let Some(pv) = tr.probe_var {
-                let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
-                v = if ty == tr.t.v4f {
-                    let pf = tr.to_f(pu)?;
-                    let one = tr.f(1.0);
-                    e(tr.b.composite_construct(ty, None, [pf, pf, pf, one]))?
-                } else {
-                    // Integer targets: the raw bits in every channel.
-                    let pc = if ty == tr.t.v4i { tr.to_i(pu)? } else { pu };
-                    e(tr.b.composite_construct(ty, None, [pc, pc, pc, pc]))?
+            for (k, &class) in classes.iter().enumerate() {
+                let found = if multi { tr.out_mrt_split.get(&tgt).map(|a| a[class as usize]) } else { tr.out_mrt.get(&tgt).copied() };
+                let found = found.filter(|&(_, var)| !(multi && var == 0));
+                let (ty, var) = match found {
+                    Some(x) => x,
+                    None => {
+                        let ty = match class {
+                            1 => tr.t.v4i,
+                            2 => tr.t.v4u,
+                            _ => tr.t.v4f,
+                        };
+                        let v = tr.output(ty, None, Some(base + k as u32));
+                        if multi {
+                            let mut three = tr.out_mrt_split.get(&tgt).copied().unwrap_or([(ty, 0); 3]);
+                            three[class as usize] = (ty, v);
+                            tr.out_mrt_split.insert(tgt, three);
+                        } else {
+                            tr.out_mrt.insert(tgt, (ty, v));
+                        }
+                        (ty, v)
+                    }
                 };
+                let mut cs = Vec::new();
+                for &c in &comps {
+                    cs.push(if ty == tr.t.v4f {
+                        c
+                    } else {
+                        let u = tr.to_u(c)?;
+                        if ty == tr.t.v4i { tr.to_i(u)? } else { u }
+                    });
+                }
+                while cs.len() < 4 {
+                    cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
+                }
+                let mut v = e(tr.b.composite_construct(ty, None, cs))?;
+                if let Some(pv) = tr.probe_var {
+                    let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
+                    v = if ty == tr.t.v4f {
+                        let pf = tr.to_f(pu)?;
+                        let one = tr.f(1.0);
+                        e(tr.b.composite_construct(ty, None, [pf, pf, pf, one]))?
+                    } else {
+                        // Integer targets: the raw bits in every channel.
+                        let pc = if ty == tr.t.v4i { tr.to_i(pu)? } else { pu };
+                        e(tr.b.composite_construct(ty, None, [pc, pc, pc, pc]))?
+                    };
+                }
+                tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
         }
         8 => {
             if en & 1 != 0 {
@@ -3583,16 +3660,25 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 let o = tr.f([0.0, 0.0, -1.0, 1.0][k]);
                 *c = e(tr.b.select(tr.t.f32, None, bad, o, *c))?;
             }
-            let p = e(tr.b.composite_construct(tr.t.v4f, None, cs))?;
+            let p = e(tr.b.composite_construct(tr.t.v4f, None, cs.clone()))?;
             ok(tr.b.store(var, p, None, []))?;
+            if tr.spec.clip_planes {
+                clip_distances(tr, cs[2], cs[3])?;
+            }
         }
         13..=15 => tr.warn(format!("export to pos{} ignored", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
+            // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
+            let location = if tr.spec.out_semantics.is_empty() { Some(p) } else { super::semantic::out_location(&tr.spec.out_semantics, p) };
+            let Some(location) = location else {
+                tr.params = tr.params.max(p + 1);
+                return Ok(());
+            };
             let var = match tr.out_params.get(&p) {
                 Some(&v) => v,
                 None => {
-                    let v = tr.output(tr.t.v4f, None, Some(p));
+                    let v = tr.output(tr.t.v4f, None, Some(location));
                     tr.out_params.insert(p, v);
                     v
                 }

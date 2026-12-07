@@ -1,0 +1,902 @@
+//! The whole-game shader store, built from the game's own shader bundles (lane ss).
+//!
+//! Nothing here reads a draw or a saved frame. The bundles (`.csdr`) hold each program's code and its 0x130-byte
+//! shader object, laid out as the game registers them (`sceAgcCreateShader` relocates the object's pointers; in the
+//! file they are offsets from their own address). `BundleReader` takes the bytes exactly as the file has them, so the
+//! registered content hash (`store_id::content_hash`) is a function of the file alone.
+//!
+//! * `read_bundle`: a bundle's programs, by stage. Every offset is bounds checked; a bundle that does not fit is
+//!   named (`bundle_*`), never guessed.
+//! * `ObjectView`: what a shader object says (its saved header in the form the records carry, the shader store id's
+//!   inputs, the user SGPR count of its RSRC2 pair).
+//! * `Facts`: what a stage's code asks of the variant enumerator (images, formatted buffers, exported slots).
+//! * `enumerate`: the variants of a stage's resource facts (`VariantEnumerator`): one rule per field over the values
+//!   the source defines; a value with no proven route is a named refusal.
+//!
+//! The pairs a draw can name are the neighbour vertex and pixel programs of the bundles (the material bundles list a
+//! vertex program and its pixel program next to each other). That is the game's own data and it does not prove those
+//! are the only pairs the game draws: a draw whose pair is not in the set is a named miss (`pair_not_in_set`).
+
+use super::super::store_id::{
+    HeaderInputs, MrtClass, PixelInputs, RegisteredStage, StoreId, VertexInputs, content_hash, recorded_pixel_inputs,
+    recorded_shader_control,
+};
+use super::normalize_header;
+use crate::gpu::shaders::hash_words;
+use rdna::translate::{ImageDim, NumClass, ResSpec};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Stage numbers of a bundle entry (the second word of its table row): 0 compute, 1 pixel, 2 vertex (the NGG stage).
+pub(super) const BUNDLE_COMPUTE: u32 = 0;
+pub(super) const BUNDLE_PIXEL: u32 = 1;
+pub(super) const BUNDLE_VERTEX: u32 = 2;
+
+/// SPI_SHADER_PGM_LO_ES (the NGG stage) and SPI_SHADER_PGM_LO_PS as the objects' SH pairs name them (the same numbers
+/// `fromsave` and `agc::program_register` have).
+const NGG_PGM_LO: u32 = 0xC8;
+const PS_PGM_LO: u32 = 0x8;
+/// The SH pair of SPI_SHADER_PGM_RSRC2_GS (0x1a2b of `gc_10_3_0_offset.h`) and of SPI_SHADER_PGM_RSRC2_PS (0x19ab), as
+/// SH dword indices: `mm + 0x1260 - 0x2c00` (`stagedecode::sh_index`).
+const GS_RSRC2_PAIR: u32 = 0x8b;
+const PS_RSRC2_PAIR: u32 = 0x0b;
+
+/// One program of a bundle, as the file has it.
+#[derive(Clone)]
+pub(super) struct RawStage {
+    pub kind: u32,
+    /// The registered code bytes (`code_size` of the object), padding after the last instruction included.
+    pub code: Vec<u8>,
+    /// The shader object, exactly `header_size` bytes.
+    pub object: Vec<u8>,
+}
+
+fn rd32(b: &[u8], at: usize) -> Option<u32> {
+    b.get(at..at.checked_add(4)?).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+}
+
+fn rd64(b: &[u8], at: usize) -> Option<u64> {
+    b.get(at..at.checked_add(8)?).map(|x| u64::from_le_bytes(x.try_into().unwrap()))
+}
+
+/// The programs of a bundle: its header (a word, the program count), then five words a program (stage, flag, code bytes,
+/// object bytes, the code's offset from that last word). Each program's code is followed by its object.
+pub(super) fn read_bundle(b: &[u8]) -> Result<Vec<RawStage>, &'static str> {
+    let n = rd32(b, 4).ok_or("bundle_header")?;
+    if n == 0 || n > 64 {
+        return Err("bundle_count");
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for i in 0..n as usize {
+        let e = 8 + 20 * i;
+        let (kind, size, meta, off) = (
+            rd32(b, e).ok_or("bundle_table")?, rd32(b, e + 8).ok_or("bundle_table")?,
+            rd32(b, e + 12).ok_or("bundle_table")?, rd32(b, e + 16).ok_or("bundle_table")?,
+        );
+        let at = e.checked_add(16).and_then(|x| x.checked_add(off as usize)).ok_or("bundle_range")?;
+        let mid = at.checked_add(size as usize).ok_or("bundle_range")?;
+        let end = mid.checked_add(meta as usize).ok_or("bundle_range")?;
+        let (code, object) = (b.get(at..mid).ok_or("bundle_range")?, b.get(mid..end).ok_or("bundle_range")?);
+        out.push(RawStage { kind, code: code.to_vec(), object: object.to_vec() });
+    }
+    Ok(out)
+}
+
+/// What a stage's object says. Every field has a source: the registration reader (`RegisteredStage::read`, the game's own
+/// layout checks) for the shader store id's inputs, the object's own pairs for the rest.
+#[derive(Clone)]
+pub(super) struct ObjectView {
+    /// The header as the records carry it (`capture::Header::read`): the 0x1e prefix, the CX then SH pairs with the
+    /// program address pair cleared, the stage's semantic words.
+    pub header: Vec<u8>,
+    pub registered: RegisteredStage,
+    /// The stage's user data dword count (its RSRC2 pair's USER_SGPR and USER_SGPR_MSB fields, `stagedecode::user_count`).
+    pub user_sgprs: u16,
+}
+
+/// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
+/// `stagedecode::user_count` reads them (a sixth bit above 31 is clamped to the 32 the register file holds).
+fn user_count(rsrc2: u32) -> u16 {
+    (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16
+}
+
+/// A pointer field of the object: the offset it holds is from the field's own address (`agc::relocate`).
+fn section(object: &[u8], field: usize, len: usize) -> Result<std::ops::Range<usize>, &'static str> {
+    let off = rd64(object, field).ok_or("object_pointer")?;
+    if off == 0 {
+        return Err("object_pointer_null");
+    }
+    let at = (field as u64).checked_add(off).ok_or("object_pointer")?;
+    let end = at.checked_add(len as u64).ok_or("object_pointer")?;
+    if at < 0x60 || end > object.len() as u64 {
+        return Err("object_pointer_range");
+    }
+    Ok(at as usize..end as usize)
+}
+
+impl ObjectView {
+    /// `kind` is the bundle's stage number (1 pixel, 2 vertex); the object's own stage byte must agree.
+    pub(super) fn parse(kind: u32, object: &[u8], code: &[u8]) -> Result<Self, &'static str> {
+        let want = match kind {
+            BUNDLE_PIXEL => 1u8,
+            BUNDLE_VERTEX => 2,
+            _ => return Err("stage_not_graphics"),
+        };
+        if object.len() < 0x60 || object[0x5a] != want {
+            return Err("object_stage_kind");
+        }
+        if rd32(object, 0x40) != Some(object.len() as u32) || rd32(object, 0x44) != Some(code.len() as u32) {
+            return Err("object_sizes");
+        }
+        // The registration reader over the file's bytes laid out as the game's memory is: the code, padded to 256, then
+        // the object (`code + round_up(code_size, 256) == header`).
+        const CODE_AT: u64 = 0x100_0000;
+        let padded = (code.len() + 255) & !255;
+        let h = CODE_AT + padded as u64;
+        let mut image = Vec::with_capacity(padded + object.len());
+        image.extend_from_slice(code);
+        image.resize(padded, 0);
+        image.extend_from_slice(object);
+        let registered = RegisteredStage::read(h, CODE_AT, |at, dst| {
+            let from = usize::try_from(at.checked_sub(CODE_AT)?).ok()?;
+            dst.copy_from_slice(image.get(from..from.checked_add(dst.len())?)?);
+            Some(())
+        }).map_err(|_| "object_registration")?;
+        let header = file_header(object, if kind == BUNDLE_VERTEX { NGG_PGM_LO } else { PS_PGM_LO })?;
+        let (pair, rsrc2) = if kind == BUNDLE_VERTEX { ("vs_rsrc2", GS_RSRC2_PAIR) } else { ("ps_rsrc2", PS_RSRC2_PAIR) };
+        let sh = usize::from(object[0x5c]);
+        let sh_at = section(object, 0x20, 8 * sh)?;
+        let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc2)).map(|p| rd32(p, 4).unwrap());
+        let value = match (found.next(), found.next()) {
+            (Some(v), None) => v,
+            _ => return Err(if pair == "vs_rsrc2" { "vs_rsrc2_pair" } else { "ps_rsrc2_pair" }),
+        };
+        Ok(Self { header, registered, user_sgprs: user_count(value) })
+    }
+
+    pub(super) fn vertex(&self) -> Option<VertexInputs> {
+        match self.registered.inputs { HeaderInputs::Vertex(v) => Some(v), _ => None }
+    }
+
+    pub(super) fn pixel(&self) -> Option<PixelInputs> {
+        match self.registered.inputs { HeaderInputs::Pixel(p) => Some(p), _ => None }
+    }
+}
+
+/// The record header of an object (`capture::Header::read`): bytes 0x40 to 0x5e, the CX pairs, the SH pairs (the program
+/// address pair cleared, `normalize_header`), then the stage's semantic words (record P004).
+pub(super) fn file_header(object: &[u8], program_lo: u32) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = object.get(0x40..0x5e).ok_or("object_header")?.to_vec();
+    let (cx, sh) = (usize::from(object[0x5b]), usize::from(object[0x5c]));
+    for (field, count) in [(0x18usize, cx), (0x20, sh)] {
+        if count != 0 {
+            let at = section(object, field, 8 * count)?;
+            bytes.extend_from_slice(&object[at]);
+        }
+    }
+    normalize_header(&mut bytes, cx, program_lo).ok_or("object_program_pair")?;
+    // Record P004: the PS input array (count u32 at 0x50, pointer 0x30) or the VS output array (count u16 at 0x56,
+    // pointer 0x38), inside the header's declared extent.
+    let (count, field) = match object[0x5a] {
+        1 => (rd32(object, 0x50).ok_or("object_header")? as usize, 0x30),
+        2 => (usize::from(u16::from_le_bytes([object[0x56], object[0x57]])), 0x38),
+        _ => return Ok(bytes),
+    };
+    if count != 0 {
+        if count > super::MAX_SEMANTICS {
+            return Err("object_semantics");
+        }
+        let at = section(object, field, 4 * count).map_err(|_| "object_semantics")?;
+        bytes.extend_from_slice(&object[at]);
+    }
+    Ok(bytes)
+}
+
+/// The compute capture a game file's compute program makes (stage 0): what `sceAgcCreateShader` registers and the capture reads
+/// from it (`capture::read_compute_registration`): the header bytes (`file_header`, the program address pair cleared), the
+/// code words, and the specials block's DISPATCH_MODIFIER (the u32 at +0x10 of the block the object's pointer at 0x28 names;
+/// a null pointer is 0, as the capture reads it). Every offset is bounds checked and a failure is named.
+pub(super) fn compute_capture(raw: &RawStage) -> Result<super::compute::ComputeCapture, &'static str> {
+    if raw.kind != BUNDLE_COMPUTE || raw.object.len() < 0x60 || raw.object[0x5a] != 0 {
+        return Err("object_stage_kind");
+    }
+    if rd32(&raw.object, 0x40) != Some(raw.object.len() as u32) || rd32(&raw.object, 0x44) != Some(raw.code.len() as u32) {
+        return Err("object_sizes");
+    }
+    if raw.code.len() % 4 != 0 {
+        return Err("code_size");
+    }
+    let header = file_header(&raw.object, super::compute::REG_PGM_LO)?;
+    let modifier = match rd64(&raw.object, 0x28) {
+        Some(0) => 0,
+        Some(_) => {
+            let at = section(&raw.object, 0x28, 0x14)?;
+            rd32(&raw.object, at.start + 0x10).ok_or("object_pointer_range")?
+        }
+        None => return Err("object_pointer"),
+    };
+    let words: Vec<u32> = raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    super::compute::ComputeCapture::new(header, &words, modifier).map_err(|r| match r.name.as_str() {
+        super::compute::refusal::CODE_UNDECODABLE => "code_undecodable",
+        super::compute::refusal::CODE_TOO_LARGE => "compute_code_too_large",
+        _ => "compute_header_unreadable",
+    })
+}
+
+/// A distinct program of the game's files: the stage's code, the object and what they say.
+pub(super) struct Stage {
+    pub kind: u32,
+    /// The registered content hash (`store_id::content_hash`): what the game's registration hashes.
+    pub content: std::num::NonZeroU64,
+    /// The code words up to the last instruction (what the draw hashes) and their hash.
+    pub code: Vec<u32>,
+    pub code_hash: u64,
+    pub view: ObjectView,
+}
+
+impl Stage {
+    pub(super) fn from_raw(raw: &RawStage) -> Result<Self, &'static str> {
+        let view = ObjectView::parse(raw.kind, &raw.object, &raw.code)?;
+        if raw.code.len() % 4 != 0 {
+            return Err("code_size");
+        }
+        let words: Vec<u32> = raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let insts = rdna::decode_program(&words).map_err(|_| "code_undecodable")?;
+        let last = insts.last().ok_or("code_empty")?;
+        let end = ((last.pc / 4 + u32::from(last.len)) as usize).min(words.len());
+        let code = words[..end].to_vec();
+        let h = raw.object.len() as u64;
+        let content = content_hash(0..h, h..h + raw.code.len() as u64, |at, dst| {
+            let at = at as usize;
+            let n = dst.len();
+            let src = if at < raw.object.len() { raw.object.get(at..at + n) } else { raw.code.get(at - raw.object.len()..at - raw.object.len() + n) };
+            dst.copy_from_slice(src?);
+            Some(())
+        }).ok_or("content_hash")?;
+        Ok(Self { kind: raw.kind, content, code_hash: hash_words(&code), code, view })
+    }
+}
+
+/// The distinct stages of the game's files and the pairs its bundles name.
+#[derive(Default)]
+pub(super) struct GameSet {
+    pub stages: Vec<Arc<Stage>>,
+    /// Content hash to index in `stages`.
+    pub by_content: BTreeMap<u64, usize>,
+    /// (vertex stage, pixel stage), by index. A pair is two neighbour programs of one bundle.
+    pub pairs: BTreeSet<(usize, usize)>,
+    /// A vertex program that has no pixel program next to it (a draw with no pixel stage).
+    pub vertex_only: BTreeSet<usize>,
+    /// Counts by what was found, and refusals by name with their count.
+    pub bundles: u32,
+    pub programs_by_kind: BTreeMap<u32, u32>,
+    pub refused: BTreeMap<&'static str, u32>,
+    /// A pixel program with no vertex program next to it: its partner is not named by the files.
+    pub pixel_unpaired: BTreeSet<usize>,
+    /// Bundles by the folder under the game's root that names their kind.
+    pub by_folder: BTreeMap<String, (u32, u32)>,
+    /// The hash of every bundle's bytes, in the scan's (sorted) order: what the set id is made from.
+    pub files_hash: u64,
+}
+
+impl GameSet {
+    /// Every program a draw can join from the files: the pairs the bundles name, and each vertex stage that stands alone in its
+    /// bundle joined with each pixel stage that stands alone in its bundle (the game's programs take their two stages from
+    /// separate bundles; a pair of the two the files do not name together is still one the game can form, and the draw
+    /// side asks the store for it by the stages' code). A pair the translator cannot build is refused by name at the build.
+    pub(super) fn all_pairs(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = self.pairs.iter().copied().collect();
+        for &v in &self.vertex_only {
+            for &p in &self.pixel_unpaired {
+                if !self.pairs.contains(&(v, p)) {
+                    out.push((v, p));
+                }
+            }
+        }
+        out
+    }
+
+    fn add_stage(&mut self, raw: &RawStage) -> Result<usize, &'static str> {
+        let stage = Stage::from_raw(raw)?;
+        let key = stage.content.get();
+        if let Some(&i) = self.by_content.get(&key) {
+            return Ok(i);
+        }
+        let i = self.stages.len();
+        self.stages.push(Arc::new(stage));
+        self.by_content.insert(key, i);
+        Ok(i)
+    }
+
+    fn note(&mut self, name: &'static str) {
+        *self.refused.entry(name).or_default() += 1;
+    }
+
+    pub(super) fn add_bundle(&mut self, folder: &str, bytes: &[u8]) {
+        self.bundles += 1;
+        self.files_hash = {
+            let mut hash = super::Fnv::new();
+            hash.u64(self.files_hash);
+            hash.u64(bytes.len() as u64);
+            hash.bytes(bytes);
+            hash.finish()
+        };
+        let entry = self.by_folder.entry(folder.to_owned()).or_default();
+        entry.0 += 1;
+        let stages = match read_bundle(bytes) {
+            Ok(s) => s,
+            Err(name) => { self.note(name); return; }
+        };
+        let mut made: Vec<Option<usize>> = Vec::with_capacity(stages.len());
+        for raw in &stages {
+            *self.programs_by_kind.entry(raw.kind).or_default() += 1;
+            if raw.kind == BUNDLE_COMPUTE {
+                made.push(None);
+                continue;
+            }
+            match self.add_stage(raw) {
+                Ok(i) => made.push(Some(i)),
+                Err(name) => { self.note(name); made.push(None) }
+            }
+        }
+        // A vertex program followed by a pixel program is a pair. A vertex program alone is a pair with no pixel stage.
+        let mut taken = vec![false; made.len()];
+        for k in 0..stages.len() {
+            if stages[k].kind != BUNDLE_VERTEX {
+                continue;
+            }
+            let Some(v) = made[k] else { continue };
+            match (stages.get(k + 1), made.get(k + 1).copied().flatten()) {
+                (Some(next), Some(p)) if next.kind == BUNDLE_PIXEL => {
+                    self.pairs.insert((v, p));
+                    taken[k + 1] = true;
+                }
+                _ => { self.vertex_only.insert(v); }
+            }
+        }
+        for k in 0..stages.len() {
+            if stages[k].kind == BUNDLE_PIXEL && !taken[k] {
+                if let Some(p) = made[k] {
+                    self.pixel_unpaired.insert(p);
+                }
+            }
+        }
+    }
+}
+
+/// Every `.csdr` of the game's files under `root` except the console variant's own (`_trinity`), as (folder, bytes).
+/// The folder is the first two path parts under `root` that name what the bundle is for.
+pub(super) fn scan(root: &Path, mut each: impl FnMut(&str, &[u8])) -> Result<u32, String> {
+    let mut stack: Vec<PathBuf> = vec![root.to_owned()];
+    let mut files = 0;
+    while let Some(dir) = stack.pop() {
+        let mut names: Vec<_> = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(Result::ok).collect();
+        names.sort_by_key(|e| e.file_name());
+        for entry in names {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "csdr")
+                && !path.file_stem().is_some_and(|s| s.to_string_lossy().ends_with("_trinity"))
+            {
+                let rel = path.strip_prefix(root).unwrap_or(&path);
+                let parts: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+                let folder = parts.iter().take(2).cloned().collect::<Vec<_>>().join("/");
+                let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                each(&folder, &bytes);
+                files += 1;
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// `scan`, over each program of each bundle (a bundle that does not read is skipped: `GameSet` names it).
+pub(super) fn scan_raw(root: &Path, mut each: impl FnMut(&RawStage)) -> Result<u32, String> {
+    scan(root, |_, bytes| {
+        if let Ok(stages) = read_bundle(bytes) {
+            stages.iter().for_each(&mut each);
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Variants
+// ---------------------------------------------------------------------------------------------------------------
+
+/// How an image resource is used by the code, by instruction family (RDNA 2 ISA, section 13.7 "Vector Memory Image
+/// Format", and the MIMG opcode names).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ImageUse {
+    /// The dimensions the instructions name (the MIMG DIM field).
+    pub dims: BTreeSet<u8>,
+    /// A filtered sample (`image_sample*` without a compare): the image view's format must be a floating point or
+    /// normalized one.
+    pub filtered: bool,
+    /// A depth-comparison sample or gather (`_c_`).
+    pub compared: bool,
+    /// The image is written (a storage image).
+    pub written: bool,
+}
+
+impl ImageUse {
+    /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
+    pub(super) fn class_agnostic(&self) -> bool {
+        !self.filtered && !self.compared
+    }
+}
+
+/// What the enumerator needs of a stage's code.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Facts {
+    /// Per plan resource, its kind: how it is specialized.
+    pub kinds: Vec<rdna::analysis::ResKind>,
+    /// Per plan resource that is an image: its use.
+    pub images: BTreeMap<usize, ImageUse>,
+    /// Buffers whose V# format and swizzle the translation reads (`desc::format_resources`).
+    pub formatted: BTreeSet<usize>,
+    /// The slots (bit per MRT) the code exports a colour to.
+    pub exports: u8,
+    /// The class of each exported colour slot from the code's own data flow (`rdna::translate::mrt_export_classes`).
+    pub classes: [Option<u8>; 8],
+    /// The slots the code leaves unknown (class `MRT_SPLIT`) and the opcode that made each so (the dry run's count).
+    pub causes: Vec<(usize, &'static str)>,
+    pub plan_error: Option<String>,
+}
+
+pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
+    let Ok(insts) = rdna::decode_program(code) else {
+        return Facts { plan_error: Some("code_undecodable".into()), ..Facts::default() };
+    };
+    let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, user_base, false);
+    if !plan.errors.is_empty() {
+        return Facts { plan_error: Some(plan.errors[0].clone()), ..Facts::default() };
+    }
+    let mut f = Facts { kinds: plan.resources.iter().map(|r| r.kind).collect(), ..Facts::default() };
+    let formats = crate::gpu::desc::format_resources(&insts, &plan);
+    for (i, r) in plan.resources.iter().enumerate() {
+        if r.kind == rdna::analysis::ResKind::Buffer && (plan.resources.len() > 64 || formats & (1 << i) != 0) {
+            f.formatted.insert(i);
+        }
+        if matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable) {
+            f.images.insert(i, ImageUse { written: r.written, ..ImageUse::default() });
+        }
+    }
+    for (i, m) in rdna::translate::mimg_facts(&insts, &plan) {
+        if let Some(use_) = f.images.get_mut(&i) {
+            (use_.dims, use_.filtered, use_.compared) = (m.dims, m.filtered, m.compared);
+        }
+    }
+    for inst in &insts {
+        // The export target field of EXP (RDNA 2 ISA, section 13.8 "Export"): 0 to 7 are the colour targets.
+        if inst.enc == rdna::Enc::Exp {
+            let target = inst.exp_target();
+            if target < 8 {
+                f.exports |= 1 << target;
+            }
+        }
+    }
+    let mut causes = Vec::new();
+    f.classes = rdna::translate::mrt_export_classes_why(&insts, &mut |slot, name| causes.push((slot, name)));
+    f.causes = causes;
+    f
+}
+
+/// One axis of a stage's variants, for the report.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Count {
+    /// Variants of the images (the product over the images of their domains), 1 when there are none.
+    pub images: u64,
+    pub buffers_rt: u32,
+    /// The refusal, when the stage's variants cannot all be listed.
+    pub refused: Option<&'static str>,
+}
+
+/// The classes an image can have, by its use. A filtered sample takes a floating point or normalized format (the
+/// image view's format features must include SAMPLED_IMAGE_FILTER_LINEAR, which no integer format has). A comparison
+/// sample reads a depth or colour view (`depth`), always float. Anything else (a load, a store, a point read, a gather,
+/// a size query) takes any of the three classes: the T# format's number kind (`compute::num_class`).
+pub(super) fn image_classes(u: &ImageUse) -> &'static [NumClass] {
+    if u.filtered || u.compared {
+        &[NumClass::Float]
+    } else {
+        &[NumClass::Float, NumClass::Sint, NumClass::Uint]
+    }
+}
+
+/// The dimensions an image can have. The instruction's DIM names the resource type (RDNA 2 ISA, MIMG DIM: "Set to
+/// bits [3:1] of the resource type field"); a cube descriptor with more than 6 faces is a cube array
+/// (`ImageDim::from_type`), which the same CUBE dimension reads.
+pub(super) fn image_dims(u: &ImageUse) -> Vec<ImageDim> {
+    u.dims.iter().flat_map(|&d| rdna::translate::dims_of_mimg(d)).collect()
+}
+
+/// The `ResSpec` choices of one image resource, in a fixed order: one for a plain image, whatever its T# is (the one form,
+/// `stagedecode::one_form_images`), a table keeps its three classes (it is the resource tables' part).
+///
+/// * the dimension is the instruction's DIM, and a cube is always a cube array (a single cube reads layer 0: Vulkan,
+///   textures.adoc, the layer is `clamp(RNE(a), 0, layerCount - 1)`; the draw makes a CUBE_ARRAY view of every cube T#);
+/// * an unfiltered image has the number class its T# names (`NumClass::Any`, the shader picks its variable at run time), a
+///   filtered or compared one is float;
+/// * a compared image is always a depth-comparison sample (`depth`): Vulkan makes a Dref invalid only on a depth or stencil
+///   view without its depth aspect, and the draw refuses a colour format without the depth-comparison feature by name
+///   (`compare_on_color_format`).
+pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
+    let mut out: Vec<ResSpec> = Vec::new();
+    for dim in image_dims(u) {
+        if table {
+            for &class in image_classes(u) {
+                out.push(ResSpec::Image { dim, class, depth: false });
+            }
+            continue;
+        }
+        let dim = if dim == ImageDim::Cube { ImageDim::CubeArray } else { dim };
+        let class = if u.class_agnostic() { NumClass::Any } else { NumClass::Float };
+        let one = ResSpec::Image { dim, class, depth: u.compared };
+        if !out.contains(&one) {
+            out.push(one);
+        }
+    }
+    out
+}
+
+/// The most variants of one stage the enumerator writes out as a list. This is not a game rule and not a budget: it is
+/// what fits in memory as a list of `ResSpec` vectors; a stage over it is the named refusal `variant_product_not_listed`,
+/// counted in the dry run, so a product that is too large is seen and never silently cut.
+pub(super) const VARIANT_LIST_LIMIT: u64 = 1 << 20;
+
+pub(super) fn count(f: &Facts) -> Count {
+    if let Some(error) = &f.plan_error {
+        let _ = error;
+        return Count { images: 0, buffers_rt: 0, refused: Some("stage_plan_errors") };
+    }
+    let mut total = 1u64;
+    for (&i, u) in &f.images {
+        if u.dims.is_empty() {
+            return Count { images: 0, buffers_rt: 0, refused: Some("image_dim_not_named") };
+        }
+        let table = f.kinds[i] == rdna::analysis::ResKind::ImageTable;
+        total = total.saturating_mul(image_choices(u, table).len() as u64);
+    }
+    let refused = (total > VARIANT_LIST_LIMIT).then_some("variant_product_not_listed");
+    Count { images: total, buffers_rt: f.formatted.len() as u32, refused }
+}
+
+/// The MRT class choices of a pixel stage: for each slot the code exports whose export format names no type (the
+/// 32-bit formats 1, 2, 3, 9: `MrtClass::of_slot`), the three classes; every other slot has its one class.
+pub(super) fn mrt_slots(export_formats: u32, exports: u8) -> Vec<usize> {
+    (0..8usize).filter(|&slot| {
+        let format = ((export_formats >> (4 * slot)) & 0xf) as u8;
+        matches!(format, 1 | 2 | 3 | 9) && exports & (1 << slot) != 0
+    }).collect()
+}
+
+pub(super) fn mrt_unexported(export_formats: u32, exports: u8) -> Vec<usize> {
+    (0..8usize).filter(|&slot| {
+        let format = ((export_formats >> (4 * slot)) & 0xf) as u8;
+        matches!(format, 1 | 2 | 3 | 9) && exports & (1 << slot) == 0
+    }).collect()
+}
+
+/// One class choice of a pixel stage: the render target class of each slot in the canonical spec (`tool::canonical_program`):
+/// a typed export format names its own class, the 32-bit ones (1, 2, 3, 9) take the choice, every other slot is 0.
+pub(super) type MrtClasses = [u8; 8];
+
+/// The classes of a pixel stage's render targets in its one form. The slots the code exports with a 32-bit format (1, 2, 3, 9)
+/// name no type: the type is the bound target's CB_COLORn_INFO.NUMBER_TYPE, a value known at draw time only. Vulkan (chapters/
+/// interfaces.adoc, Fragment Output Interface): "If the type of an output does not match the type of the corresponding
+/// attachment's format, the resulting values are poison for those components", and an output with no attachment is discarded.
+/// The stage writes each such slot as the output types its own code gives it (`rdna::translate::mrt_export_classes`: one,
+/// two or three Locations) and the draw maps the attachment to the Location of its target's class, or refuses it as
+/// `mrt_class_mismatch`. A typed slot keeps its export format's class. One form per program.
+pub(super) fn mrt_variants(export_formats: u32, f: &Facts) -> Vec<MrtClasses> {
+    vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8, f.classes[slot]))]
+}
+
+/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`): one per typed
+/// exported slot and per float, signed or unsigned untyped one, two for a signed and unsigned one, three for one the code does
+/// not type. More than the device's fragment outputs is the named refusal `mrt_untyped_over_locations` (the pair is not built;
+/// the draw names the same).
+pub(super) fn output_locations(export_formats: u32, f: &Facts) -> u32 {
+    let class = mrt_variants(export_formats, f)[0];
+    let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    rdna::translate::mrt_location_count(&mrt, u32::from(f.exports))
+}
+
+/// The resource spec vectors of a stage: every combination of its images' choices; a typed buffer is read at run time
+/// (`FORMAT_RT`), any other buffer has no format in its spec. None past `VARIANT_CAP`.
+pub(super) fn resource_variants(f: &Facts) -> Option<Vec<Vec<ResSpec>>> {
+    use rdna::analysis::ResKind;
+    let mut axes: Vec<Vec<ResSpec>> = Vec::with_capacity(f.kinds.len());
+    for (i, kind) in f.kinds.iter().enumerate() {
+        axes.push(match kind {
+            ResKind::Buffer if f.formatted.contains(&i) => vec![ResSpec::Buffer { format: rdna::translate::FORMAT_RT, dst_sel: 0 }],
+            ResKind::Buffer => vec![ResSpec::Buffer { format: 0, dst_sel: 0 }],
+            ResKind::Global => vec![ResSpec::Global],
+            ResKind::Sampler => vec![ResSpec::Sampler],
+            ResKind::Image | ResKind::ImageTable => image_choices(f.images.get(&i)?, *kind == ResKind::ImageTable),
+        });
+    }
+    let mut total = 1u64;
+    for axis in &axes {
+        total = total.saturating_mul(axis.len() as u64);
+        if axis.is_empty() || total > VARIANT_LIST_LIMIT {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(total as usize);
+    let mut at = vec![0usize; axes.len()];
+    loop {
+        out.push(axes.iter().zip(&at).map(|(axis, &k)| axis[k]).collect());
+        let mut i = axes.len();
+        loop {
+            if i == 0 {
+                return Some(out);
+            }
+            i -= 1;
+            at[i] += 1;
+            if at[i] < axes[i].len() {
+                break;
+            }
+            at[i] = 0;
+        }
+    }
+}
+
+/// A stage of the set with what the enumerator found of its code.
+pub(super) struct Entry {
+    pub stage: Arc<Stage>,
+    pub facts: Facts,
+    /// The vertex stage's forms: the plain one, and the base-instance form when its object names a slot.
+    pub forms: Vec<Option<u8>>,
+    pub resources: Option<Vec<Vec<ResSpec>>>,
+}
+
+impl Entry {
+    pub(super) fn of(stage: Arc<Stage>) -> Self {
+        let (base, vertex) = match stage.kind { BUNDLE_VERTEX => (8, true), _ => (0, false) };
+        let facts = facts_of(&stage.code, stage.view.user_sgprs, base);
+        // One form: the base-instance one when the object names a start-instance slot (the draw passes the first instance), else the
+        // plain one.
+        let forms = vec![stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex)];
+        let resources = if facts.plan_error.is_none() { resource_variants(&facts) } else { None };
+        Self { stage, facts, forms, resources }
+    }
+
+    /// Why this stage has no variants, by name.
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        if self.facts.plan_error.is_some() {
+            return Some("stage_plan_errors");
+        }
+        if self.facts.images.values().any(|u| u.dims.is_empty()) {
+            return Some("image_dim_not_named");
+        }
+        self.resources.is_none().then_some("variant_product_not_listed")
+    }
+}
+
+/// The canonical record of one variant of a pair: the stages' specs of the game files, made canonical as a draw's are
+/// (`tool::canonical_program`), then translated for the hashes, write bits and layout the record carries. `Err`: the
+/// refusal's name.
+pub(super) fn build_program(
+    device: &crate::gpu::native_frame::stagedecode::DeviceFacts, push_fits: super::fromsave::PushFits, vs: &Entry, form: Option<u8>,
+    vs_resources: &[ResSpec], ps: Option<(&Entry, &MrtClasses, &[ResSpec])>,
+) -> Result<super::Program, &'static str> {
+    use crate::gpu::native_frame::stagedecode::{file_pixel_spec, file_vertex_spec};
+    use super::super::bindings::ResourceWriteBits;
+    use super::super::store_id::Unformed;
+    use super::{NativeTag, NativeTags, Program, StageRecord};
+    let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
+    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vertex.wave64, form);
+    vspec.clip_planes = true;
+    vspec.resources = vs_resources.to_vec();
+    let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
+        header: stage.view.header.clone(), code: stage.code.clone(), code_hash: stage.code_hash, spec: spec.to_words(),
+        spirv_hash: 0, original_modules: Vec::new(), write_bits: None,
+    };
+    let ps_record = match ps {
+        Some((entry, classes, resources)) => {
+            let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
+            let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
+            spec.resources = resources.to_vec();
+            Some((record(&entry.stage, &spec), entry.stage.clone()))
+        }
+        None => None,
+    };
+    let program = Program {
+        vs: record(&vs.stage, &vspec), ps: ps_record.as_ref().map(|(r, _)| r.clone()), push: false, sgpr_pc: false, flags: 0,
+        bindings: Vec::new(), store_ids: NativeTags::from([NativeTag::Unformed(Unformed::GameFile)]),
+    };
+    let mut canon = super::tool::canonical_program(program).map_err(|reason| {
+        match reason.as_str() {
+            super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,
+            rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
+            rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
+            _ => "annotation_differs",
+        }
+    })?;
+    relayout(&mut canon, push_fits)?;
+    Ok(canon)
+}
+
+/// A canonical program's translation, layout and module made again from its own specs: the push layout, the flags and bindings the
+/// translations give, each stage's module hash, write bits and original module. The whole-game set builds its programs from files and
+/// has no earlier layout; a program recorded from a saved frame has the layout of the spec the capture made it under, and the one
+/// form's spec (clip planes, split colour slots, cube array and depth-comparison images) is another.
+pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::PushFits) -> Result<(), &'static str> {
+    use super::super::bindings::ResourceWriteBits;
+    use super::StageRecord;
+    canon.vs.original_modules.clear();
+    if let Some(ps) = &mut canon.ps {
+        ps.original_modules.clear();
+    }
+    let translate = |stage: &StageRecord| -> Result<crate::gpu::shaders::Translated, &'static str> {
+        crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
+            .map_err(|_| "translate_failed")
+    };
+    let vt = translate(&canon.vs)?;
+    let pt = canon.ps.as_ref().map(translate).transpose()?;
+    let outs: Vec<&rdna::translate::Output> = std::iter::once(&vt.out).chain(pt.as_ref().map(|t| &t.out)).collect();
+    canon.push = push_fits(&outs);
+    (canon.flags, canon.sgpr_pc, canon.bindings) = super::layout::layout(&vt, pt.as_ref(), canon.push);
+    let finish = |stage: &mut StageRecord, t: &crate::gpu::shaders::Translated| {
+        stage.spirv_hash = super::words_hash(&crate::gpu::spirv_code::module_code_for_objects(&t.out.spirv));
+        stage.write_bits = Some(t.plan.resources.iter().map(|resource| ResourceWriteBits {
+            written: resource.written,
+            global: match resource.kind {
+                rdna::analysis::ResKind::Buffer => Some(false),
+                rdna::analysis::ResKind::Global => Some(true),
+                _ => None,
+            },
+        }).collect());
+        stage.original_modules = vec![(stage.spec.clone(), stage.spirv_hash)];
+    };
+    finish(&mut canon.vs, &vt);
+    if let (Some(stage), Some(t)) = (canon.ps.as_mut(), pt.as_ref()) {
+        finish(stage, t);
+    }
+    canon.encode().map_err(|_| "program_record_invalid")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundle(entries: &[(u32, &[u8], &[u8])]) -> Vec<u8> {
+        let mut out = vec![0u8; 8 + 20 * entries.len()];
+        out[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, (kind, code, object)) in entries.iter().enumerate() {
+            let e = 8 + 20 * i;
+            let off = (out.len() - (e + 16)) as u32;
+            out[e..e + 4].copy_from_slice(&kind.to_le_bytes());
+            out[e + 8..e + 12].copy_from_slice(&(code.len() as u32).to_le_bytes());
+            out[e + 12..e + 16].copy_from_slice(&(object.len() as u32).to_le_bytes());
+            out[e + 16..e + 20].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(code);
+            out.extend_from_slice(object);
+        }
+        out
+    }
+
+    #[test]
+    fn a_bundle_gives_back_its_programs_byte_for_byte_and_every_bad_range_is_named() {
+        let b = bundle(&[(2, &[1, 2, 3, 4], &[9; 8]), (1, &[5, 6, 7, 8], &[7; 4])]);
+        let stages = read_bundle(&b).unwrap();
+        assert_eq!(stages.len(), 2);
+        assert_eq!((stages[0].kind, &stages[0].code[..], &stages[0].object[..]), (2, &[1u8, 2, 3, 4][..], &[9u8; 8][..]));
+        assert_eq!(stages[1].kind, 1);
+        // Cut short: the second program's object is past the end.
+        assert_eq!(read_bundle(&b[..b.len() - 1]).err(), Some("bundle_range"));
+        assert_eq!(read_bundle(&b[..6]).err(), Some("bundle_header"));
+        assert_eq!(read_bundle(&[0; 12]).err(), Some("bundle_count"));
+        let mut big = b.clone();
+        big[4..8].copy_from_slice(&65u32.to_le_bytes());
+        assert_eq!(read_bundle(&big).err(), Some("bundle_count"));
+        // An offset that wraps is a range error, not a panic.
+        let mut wrap = b.clone();
+        wrap[8 + 16..8 + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read_bundle(&wrap).err(), Some("bundle_range"));
+    }
+
+    #[test]
+    fn an_object_pointer_is_from_its_own_address_and_out_of_range_is_named() {
+        let mut object = vec![0u8; 0x130];
+        // Field at 0x20 holds 0x100: the section starts at 0x120.
+        object[0x20..0x28].copy_from_slice(&0x100u64.to_le_bytes());
+        assert_eq!(section(&object, 0x20, 8), Ok(0x120..0x128));
+        assert_eq!(section(&object, 0x20, 0x20), Err("object_pointer_range"));
+        assert_eq!(section(&object, 0x18, 8), Err("object_pointer_null"));
+        object[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(section(&object, 0x20, 8), Err("object_pointer"));
+    }
+
+    #[test]
+    fn a_pixel_stage_has_one_render_target_form_whatever_its_slots_and_targets_are() {
+        use rdna::translate::{MRT_INTS, MRT_SPLIT};
+        let facts = |exports: u8, classes: [Option<u8>; 8]| Facts { exports, classes, ..Facts::default() };
+        let mut c = [None; 8];
+        // Slot 0 format 9 (32_ABGR) untyped whose code does not say: all three classes. Slot 1 format 4 (16_ABGR): typed float.
+        c[0] = Some(MRT_SPLIT);
+        let one = mrt_variants(9 | (4 << 4), &facts(0b11, c));
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0][0], one[0][1]), (MRT_SPLIT, 0));
+        // Untyped slots (1, 3) beside a typed uint one: still one form; the typed slot keeps its own class; the untyped ones take
+        // the class their code gives them.
+        c[0] = Some(2);
+        c[2] = Some(MRT_INTS);
+        let mixed = mrt_variants(1 | (7 << 4) | (3 << 8), &facts(0b111, c));
+        assert_eq!(mixed.len(), 1);
+        assert_eq!((mixed[0][0], mixed[0][1], mixed[0][2]), (2, MrtClass::Uint.spec_value(), MRT_INTS));
+        // An untyped slot the code does not export is class 0 (no output is written for it).
+        assert_eq!(mrt_variants(9, &facts(0, [None; 8]))[0][0], 0);
+        assert_eq!(mrt_slots(9, 0b1), vec![0]);
+        assert_eq!(mrt_unexported(9, 0), vec![0]);
+        // Typed uint and sint export formats carry their own class.
+        let classes = mrt_variants(7 | (8 << 4), &facts(0b11, [None; 8]));
+        assert_eq!(classes.len(), 1);
+        assert_eq!((classes[0][0], classes[0][1]), (MrtClass::Uint.spec_value(), MrtClass::Sint.spec_value()));
+        // The Locations: as many as the slot's output classes, one for a typed or a float, signed or unsigned one, in slot order; a stage
+        // with no multi-class slot is slot n at n.
+        let mrt = |formats: u32, exported: u8, classes: [Option<u8>; 8]| {
+            let class = mrt_variants(formats, &facts(exported, classes))[0];
+            let spec: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+            (rdna::translate::mrt_locations(&spec, u32::from(exported)), rdna::translate::mrt_location_count(&spec, u32::from(exported)))
+        };
+        let mut c = [None; 8];
+        c[0] = Some(MRT_SPLIT);
+        c[2] = Some(MRT_INTS);
+        let (at, count) = mrt(9 | (4 << 4) | (9 << 8), 0b111, c);
+        assert_eq!((at[0], at[1], at[2], count), (0, 3, 4, 6));
+        c[0] = Some(1);
+        c[2] = Some(0);
+        let (at, count) = mrt(9 | (4 << 4) | (9 << 8), 0b111, c);
+        assert_eq!((at[0], at[1], at[2], count), (0, 1, 2, 3));
+        let (at, count) = mrt(4 | (4 << 4), 0b11, [None; 8]);
+        assert_eq!((at[0], at[1], count), (0, 1, 2));
+        c[1] = Some(MRT_SPLIT);
+        let (at, _) = mrt(9 | (9 << 4), 0b10, c);
+        assert_eq!((at[0], at[1]), (u32::MAX, 0));
+    }
+
+    #[test]
+    fn a_filtered_or_compared_image_is_float_only_and_a_compared_image_is_always_a_depth_comparison() {
+        let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
+        assert_eq!(image_classes(&filtered), &[NumClass::Float]);
+        let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
+        assert_eq!(image_classes(&load).len(), 3);
+        // One form: a compared image is one depth-comparison form, a table of them one form per class.
+        let compared = ImageUse { dims: [1u8].into(), compared: true, ..ImageUse::default() };
+        assert_eq!(image_choices(&compared, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }]);
+        assert_eq!(image_choices(&compared, true).len(), 1);
+        // A cube dimension is one cube array form; a 3D image one.
+        let cube = ImageUse { dims: [3u8].into(), filtered: true, ..ImageUse::default() };
+        assert_eq!(image_dims(&cube), vec![ImageDim::Cube, ImageDim::CubeArray]);
+        assert_eq!(image_choices(&cube, false), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Float, depth: false }]);
+        assert_eq!(image_dims(&ImageUse { dims: [2u8].into(), ..ImageUse::default() }), vec![ImageDim::D3]);
+    }
+
+    #[test]
+    fn a_plain_image_is_one_class_agnostic_form_and_a_table_keeps_its_classes() {
+        // A load names no number type: one form whatever the T#'s format, and a cube is a cube array.
+        let load = ImageUse { dims: [1u8].into(), ..ImageUse::default() };
+        assert_eq!(image_choices(&load, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: false }]);
+        let cube_store = ImageUse { dims: [3u8].into(), written: true, ..ImageUse::default() };
+        assert_eq!(image_choices(&cube_store, false), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
+        // A filtered or compared image stays float; a table of plain images keeps three classes.
+        let filtered = ImageUse { dims: [1u8].into(), filtered: true, ..ImageUse::default() };
+        assert_eq!(image_choices(&filtered, false), vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }]);
+        assert_eq!(image_choices(&load, true).len(), 3);
+    }
+
+    #[test]
+    fn the_user_data_count_reads_its_two_fields_and_clamps_at_the_register_file() {
+        assert_eq!(user_count(0), 0);
+        assert_eq!(user_count(0x3E), 31);
+        assert_eq!(user_count(0x3E | 0x0800_0000), 32);
+        assert_eq!(user_count(0x08000000 | (4 << 1)), 32.min(4 + 32));
+    }
+}

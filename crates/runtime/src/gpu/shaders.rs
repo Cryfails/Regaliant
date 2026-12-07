@@ -294,6 +294,9 @@ pub struct Translated {
     /// Per-translation constants the draw path derives from `plan`, `out` and `spec` (`tune
     /// draw_snap`): computed on first use.
     pub derived: std::sync::OnceLock<TrDerived>,
+    /// The image resources a draw gives a class dword (`NumClass::Any` forms read it): the plain images no filter or
+    /// comparison samples (`rdna::translate::class_agnostic_images`), ascending; found on first use.
+    pub agnostic: std::sync::OnceLock<Arc<[usize]>>,
 }
 
 /// What `bind_stage` and the draw path recompute from a translation on every call (`tune
@@ -335,6 +338,11 @@ impl Translated {
     #[inline]
     pub fn derived(&self) -> &TrDerived {
         self.derived.get_or_init(|| self.derive())
+    }
+
+    /// The class-agnostic image resources of the program `insts` (once per translation).
+    pub fn class_agnostic(&self, insts: &[rdna::Inst]) -> Arc<[usize]> {
+        self.agnostic.get_or_init(|| rdna::translate::class_agnostic_images(insts, &self.plan).into()).clone()
     }
 }
 
@@ -2694,6 +2702,8 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
+        clip_planes: false,
+        out_semantics: Vec::new(),
         mark_twice: marks_wanted() && super::tune::tr_ballast() & 1 != 0,
         touch_twice: marks_wanted() && super::tune::tr_ballast() & 4 != 0,
         part_twice: marks_wanted() && super::tune::tr_ballast() & 8 != 0,
@@ -3352,6 +3362,8 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
+        clip_planes: false,
+        out_semantics: Vec::new(),
         mark_twice: marks_wanted() && super::tune::tr_ballast() & 1 != 0,
         touch_twice: marks_wanted() && super::tune::tr_ballast() & 4 != 0,
         part_twice: marks_wanted() && super::tune::tr_ballast() & 8 != 0,
@@ -3825,6 +3837,8 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
+        clip_planes: false,
+        out_semantics: Vec::new(),
         mark_twice: marks_wanted() && super::tune::tr_ballast() & 1 != 0,
         touch_twice: marks_wanted() && super::tune::tr_ballast() & 4 != 0,
         part_twice: marks_wanted() && super::tune::tr_ballast() & 8 != 0,
@@ -4414,7 +4428,7 @@ fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64
         .collect();
     atomic_res.sort_unstable();
     atomic_res.dedup();
-    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, derived: std::sync::OnceLock::new() }
+    Translated { out, plan: Arc::clone(plan), key: plan_key ^ spec_hash.rotate_left(1), atomic_res, spec: key_spec, derived: std::sync::OnceLock::new(), agnostic: std::sync::OnceLock::new() }
 }
 
 /// `translate_code_for_spec` keeping neither the translation nor its plan,
@@ -4906,6 +4920,8 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
+        clip_planes: false,
+        out_semantics: Vec::new(),
         mark_twice: marks_wanted() && super::tune::tr_ballast() & 1 != 0,
         touch_twice: marks_wanted() && super::tune::tr_ballast() & 4 != 0,
         part_twice: marks_wanted() && super::tune::tr_ballast() & 8 != 0,
@@ -4968,6 +4984,8 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
+        clip_planes: false,
+        out_semantics: Vec::new(),
         mark_twice: marks_wanted() && super::tune::tr_ballast() & 1 != 0,
         touch_twice: marks_wanted() && super::tune::tr_ballast() & 4 != 0,
         part_twice: marks_wanted() && super::tune::tr_ballast() & 8 != 0,
@@ -5048,6 +5066,8 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         marks_untouched: !super::tune::mark_touch(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
+        clip_planes: false,
+        out_semantics: Vec::new(),
         mark_twice: marks_wanted() && super::tune::tr_ballast() & 1 != 0,
         touch_twice: marks_wanted() && super::tune::tr_ballast() & 4 != 0,
         part_twice: marks_wanted() && super::tune::tr_ballast() & 8 != 0,

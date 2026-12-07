@@ -946,6 +946,9 @@ pub struct GraphicsKey {
     /// The shared store's key of the pair (`store::shared::SharedKey`: what the pair is made of, not where it was
     /// saved), when the replay uses the shared store; the stages' code hashes above must agree with the entry's.
     pub key: Option<u64>,
+    /// The key of the pair with its typed buffers read at run time (the whole-game set's form), when the pair has any and the
+    /// replay uses that set: asked only when `key` has no entry. Err: the refusal the form is given by.
+    pub rt: Option<Result<u64, &'static str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -927,6 +927,16 @@ fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64,
     arena.gpu_image(base).filter(|t| saved_texels_fit(t, format, width, height, layers, depth, levels.saturating_sub(1)))
 }
 
+/// Whether the save names the memory at a texture's base as the contents of a GPU image (`gpu_image_contents`, or
+/// `target_contents` for a render target the GPU wrote): the guest bytes there are not what the game's GPU made (the old core
+/// renders into its own images and never into guest memory), so whether those bytes would have been DCC compressed is moot: the
+/// frame-start contents are the GPU image's, which the save holds as texels (`gpu_image`) or names as the hole it lists
+/// (`hole_name_of_save_kind`, `read_before_write`). `texture_dcc` names bytes of memory that are the game's own and carry DCC
+/// compression that native does not decode; it is not a second name for the same missing GPU contents.
+fn gpu_produced(kind: Option<&str>) -> bool {
+    matches!(kind, Some(GPU_IMAGE_HOLE | "target_contents"))
+}
+
 /// The save hole kinds at a depth target's base that name its frame-start depth as GPU contents the save could not hold
 /// (`save.rs`: `target_depth` for the bound depth target, `gpu_image_contents` for the image the old core holds there).
 fn depth_hole_kind(kind: Option<&str>) -> bool {
@@ -2523,7 +2533,7 @@ impl NativeImages {
             name::IMAGE_CREATE
         })?;
         e.views.insert(key, v);
-        super::bindless::note_view(v, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers });
+        super::bindless::note_view(v, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers, aspect: key.aspect });
         Ok(v)
     }
 
@@ -3466,7 +3476,7 @@ impl NativeImages {
                 made: Made::Texture,
                 layout: s.layout.clone(),
                 slice_extent: slice_extent(&s.layout, &s.desc),
-                start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none()).then_some(name::TEXTURE_DCC),
+                start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
                 view: view_fill(&s),
                 dcc_saved,

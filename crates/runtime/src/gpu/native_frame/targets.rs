@@ -255,9 +255,60 @@ pub struct PassViews {
     pub area: (u32, u32),
     pub colors: Vec<Option<vk::ImageView>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
-    /// The depth attachment is read-only (its image is also sampled by the draws: `DescWrite::DepthRead`): the
-    /// attachment's layout is DEPTH_STENCIL_READ_ONLY_OPTIMAL, the form `depth_ro_probe` measured.
-    pub depth_read_only: bool,
+    /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
+    pub depth_form: DepthForm,
+}
+
+/// How a rendering instance holds its depth and stencil attachment, by the planes the group samples of its own depth target.
+/// Vulkan (Synchronization, "Depth/Stencil and Input Attachments"): "to read from depth while writing stencil, the attachment must
+/// be in VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL (or equivalent), and depth write enable must be VK_FALSE";
+/// to read stencil while writing depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL and a zero stencil write mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DepthForm {
+    /// No plane of the depth target is sampled: the layout every use of a surface leaves it in (GENERAL).
+    Attachment,
+    /// A plane is sampled and the group writes neither plane: DEPTH_STENCIL_READ_ONLY_OPTIMAL, the form `depth_ro_probe` measured.
+    ReadOnly,
+    /// The depth plane is sampled, depth is not written, stencil is: DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL.
+    StencilWritable,
+    /// The stencil plane is sampled, stencil is not written, depth is: DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL.
+    DepthWritable,
+}
+
+impl DepthForm {
+    /// The form a group that samples `sampled` planes of its depth target is begun in, for a first draw writing the planes
+    /// `(depth, stencil)`. A plane both sampled and written is no form (the caller refused it).
+    pub fn of(sampled: vk::ImageAspectFlags, writes: (bool, bool)) -> DepthForm {
+        if sampled.is_empty() {
+            DepthForm::Attachment
+        } else if sampled == vk::ImageAspectFlags::DEPTH && writes.1 {
+            DepthForm::StencilWritable
+        } else if sampled == vk::ImageAspectFlags::STENCIL && writes.0 {
+            DepthForm::DepthWritable
+        } else {
+            DepthForm::ReadOnly
+        }
+    }
+
+    /// Whether a draw writing the planes `(depth, stencil)` may join a group in this form: a plane the layout holds read-only is not written.
+    pub fn admits(self, writes: (bool, bool)) -> bool {
+        match self {
+            DepthForm::Attachment => true,
+            DepthForm::ReadOnly => !(writes.0 || writes.1),
+            DepthForm::StencilWritable => !writes.0,
+            DepthForm::DepthWritable => !writes.1,
+        }
+    }
+
+    /// The layout the attachment info of the rendering instance names (None: GENERAL, as every other attachment).
+    pub fn layout(self) -> Option<vk::ImageLayout> {
+        match self {
+            DepthForm::Attachment => None,
+            DepthForm::ReadOnly => Some(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+            DepthForm::StencilWritable => Some(vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL),
+            DepthForm::DepthWritable => Some(vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL),
+        }
+    }
 }
 
 /// The `VkRenderingAttachmentInfo` of an attachment: contents are loaded and stored (the surface holds the frame's

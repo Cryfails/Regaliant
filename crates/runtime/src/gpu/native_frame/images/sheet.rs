@@ -372,7 +372,7 @@ impl Recorder for Rec {
             Use::Read => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             Use::Write => vk::ImageLayout::GENERAL,
             Use::Color => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            Use::Depth { .. } => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            Use::Depth { .. } | Use::DepthSplit { .. } => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             Use::TransferSrc => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             Use::TransferDst => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             Use::Indirect => vk::ImageLayout::GENERAL,

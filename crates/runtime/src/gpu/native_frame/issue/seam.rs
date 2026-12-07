@@ -358,6 +358,10 @@ pub enum Use {
     Color,
     /// Depth or stencil target; `write` false for a read-only depth test.
     Depth { write: bool },
+    /// Depth or stencil target whose one plane a shader of the draw samples (so it is read-only) while the other plane is written:
+    /// `depth_writes` false is a sampled depth plane with stencil written (DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL), true a
+    /// sampled stencil plane with depth written (DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL).
+    DepthSplit { depth_writes: bool },
     /// Arguments of an indirect draw or dispatch.
     Indirect,
     TransferSrc,

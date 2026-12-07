@@ -75,6 +75,21 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
             tally.have += 1;
             continue;
         }
+        // A pixel stage whose one form needs more fragment output Locations than the device has (`rdna::translate::mrt_location_count`)
+        // is not built: the named refusal `mrt_untyped_over_locations`, as the draw and the whole-game build name it.
+        if output_locations(canon) > c.limits.max_fragment_output_attachments {
+            let reason = crate::gpu::native_frame::draw::refusal::MRT_UNTYPED_OVER_LOCATIONS;
+            match shared::publish_refusal(&shared, k, reason) {
+                Ok(Added::New) => tally.refuse(reason),
+                Ok(Added::Already) => tally.have += 1,
+                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+                Err(e) => {
+                    eprintln!("A7 SHARED_ERROR key={k:016x} {e}");
+                    tally.errors += 1;
+                }
+            }
+            continue;
+        }
         let begun = Instant::now();
         let stage = shared.new_stage(k)?;
         let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
@@ -377,4 +392,12 @@ pub(super) fn run_lax(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, inpu
         return Err(format!("A7 LAX errors={}", tally.errors));
     }
     Ok(())
+}
+
+/// How many fragment output Locations a program's pixel stage takes in its recorded form: the colour slots its code exports, one
+/// each, three for a split one (`rdna::translate::mrt_location_count`). 0 for a program with no pixel stage.
+fn output_locations(program: &super::Program) -> u32 {
+    let Some(ps) = &program.ps else { return 0 };
+    let (Ok(spec), Ok(code)) = (ps.key_spec(), rdna::decode_program(&ps.code)) else { return 0 };
+    rdna::translate::mrt_location_count(&spec.mrt, rdna::translate::mrt_exports(&code))
 }

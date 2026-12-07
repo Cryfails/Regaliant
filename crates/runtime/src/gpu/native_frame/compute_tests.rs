@@ -1724,7 +1724,9 @@ mod seam_consumer {
         let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
         r.set(Space::Sh, REG_RSRC2, rsrc2);
         t.ring = 0xA000_0000;
-        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::IMAGE_TABLE_EXTENT));
+        // The table's pointer is a global base the analysis cannot bound: the strict dispatch names that first (a global base is
+        // never sized by a guess); where a run-every instrument skips that rule, the table's own extent rule names it.
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED_GLOBAL));
         assert!(t.gpu.lock().resolved.is_empty() && t.gpu.lock().runs.is_empty());
     }
 

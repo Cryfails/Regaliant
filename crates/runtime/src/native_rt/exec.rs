@@ -14904,9 +14904,9 @@ impl Run {
                             let te = Instant::now();
                             let (sn, sb) = self.img.evict_slabs(&mut self.ex, keep, 64 << 20, 64);
                             tp[1] += te.elapsed();
-                            if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.img.stats.slab_drained + self.img.stats.slab_moved == sn) {
+                            if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.img.stats.slab_drained == sn) {
                                 let st = &self.img.stats;
-                                crate::info!("native exec: {sn} images moved or given back draining a slab at flip {} ({} MiB; so far {} moved on the GPU, {} MiB, and {} given back; slabs drained {}, given up {}; the slabs {} MiB, {} MiB of it given out)", self.flips, sb >> 20, st.slab_moved, st.slab_moved_bytes >> 20, st.slab_drained, st.slabs_draining, st.drain_gaveup, self.ex.images.slab_bytes >> 20, self.ex.images.slab_used() >> 20);
+                                crate::info!("native exec: {sn} images given back draining a slab at flip {} ({} MiB; {} so far; slabs drained {}, given up {}; the slabs {} MiB, {} MiB of it given out)", self.flips, sb >> 20, st.slab_drained, st.slabs_draining, st.drain_gaveup, self.ex.images.slab_bytes >> 20, self.ex.images.slab_used() >> 20);
                             }
                         }
                     }

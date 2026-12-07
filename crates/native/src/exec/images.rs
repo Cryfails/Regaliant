@@ -118,8 +118,6 @@ const SLAB: u64 = 256 << 20;
 const OWN_MIN: u64 = SLAB / 8;
 /// A slab's bytes, for the registry's draining of the emptiest slabs (`Reg::evict_slabs`).
 pub const SLAB_BYTES: u64 = SLAB;
-/// `ImageArena::place`'s refusal of a move (`Exec::move_image`) no other slab has room for.
-const NO_ROOM: &str = "no other slab has room for it";
 
 /// The levels an image of `d`'s extent has at most (its whole chain down to 1x1): a T#'s MAX_MIP
 /// may name more (a 4x4 texture of 7 levels), levels past the chain the hardware keeps as more
@@ -332,10 +330,6 @@ pub struct ImageArena {
     /// around `make_image` for its dummies, kept for the run: one in a slab kept that slab from
     /// emptying, its draining stuck there, run -203956).
     pub own_next: bool,
-    /// The image made next moves one out of the slab being drained (`Exec::move_image`): placed
-    /// only in a free range of another slab (none made for it), not zeroed (its content is copied
-    /// in).
-    moving: bool,
     /// No slab made ahead (`set_ahead`), and the spares freed unused so far.
     ahead_off: bool,
     pub ahead_freed: u64,
@@ -457,7 +451,6 @@ impl ImageArena {
         }
         let (i, range) = match best.map(|b| (b.0, b.1)) {
             Some(b) => b,
-            None if self.moving => return Err(NO_ROOM.into()),
             None => {
                 let helper = self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
                 let ahead = helper.ready.lock().unwrap_or_else(|e| e.into_inner()).remove(&mt);
@@ -725,14 +718,13 @@ impl Exec {
             use ash::vk::Handle;
             crate::addrbook::name_of(mem, || crate::addrbook::Name::OwnMemory { image: image.as_raw(), bytes: req.size });
         }
-        let aspect = self.made_general(image, d, depth, !block && !self.images.moving)?;
+        let aspect = self.made_general(image, d, depth, block)?;
         Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None, slab, sparse: None })
     }
 
     /// A new image into GENERAL before any use (the barrier recorded in the next work), then
-    /// zeroed with `zero` (`zero_images`; never a block-compressed one, nor one whose content is
-    /// copied in): the aspect its copies and views use.
-    fn made_general(&mut self, image: vk::Image, d: &ImageDesc, depth: bool, zero: bool) -> Result<vk::ImageAspectFlags, String> {
+    /// zeroed (`zero_images`; not block-compressed ones): the aspect its copies and views use.
+    fn made_general(&mut self, image: vk::Image, d: &ImageDesc, depth: bool, block: bool) -> Result<vk::ImageAspectFlags, String> {
         let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let full = if d.format == vk::Format::D32_SFLOAT_S8_UINT || d.format == vk::Format::D24_UNORM_S8_UINT || d.format == vk::Format::D16_UNORM_S8_UINT { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { aspect };
         let range = vk::ImageSubresourceRange { aspect_mask: full, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
@@ -746,7 +738,7 @@ impl Exec {
         unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
         // (Zeroed after the change of layout, before any use: `zero_images`. A sparse texture's
         // clear reaches its bound mip tail only.)
-        if zero_images() && zero {
+        if zero_images() && !block {
             unsafe {
                 if depth {
                     self.rc.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
@@ -812,7 +804,7 @@ impl Exec {
         }
         self.images.bytes += sp.held;
         crate::addrbook::name_of(image, || crate::addrbook::Name::Image { format: d.format, w: d.width, h: d.height, layers: d.layers, levels: d.levels, bytes: req.size, slab: sp.ranges.first().map(|&(i, at, _)| (i, at)) });
-        let aspect = self.made_general(image, d, depth, block_of(d.format).is_none())?;
+        let aspect = self.made_general(image, d, depth, block_of(d.format).is_some())?;
         Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: false, pin: None, slab: None, sparse: Some(Box::new(std::sync::Mutex::new(sp))) })
     }
 
@@ -1335,50 +1327,6 @@ impl Exec {
         self.need_full();
         self.stats.copies += 1;
         Ok(())
-    }
-
-    /// `img`, a whole image in a slab's range, made again in a free range of another slab (the slab
-    /// being drained takes none, `ImageArena::place`) and its every level and layer copied there on
-    /// the GPU after the work recorded so far: the new image (the caller retires `img` with its
-    /// views), or None where no other slab has room for it (no slab is made for a move).
-    pub fn move_image(&mut self, img: &NImage) -> Result<Option<NImage>, String> {
-        if img.sparse.is_some() || img.slab.is_none() || img.shared || img.mem != vk::DeviceMemory::null() {
-            return Ok(None);
-        }
-        self.images.moving = true;
-        let made = self.make_image_as(&img.desc, false);
-        self.images.moving = false;
-        let n = match made {
-            Ok(n) => n,
-            Err(e) if e == NO_ROOM => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let d = img.desc;
-        let aspect = match d.format {
-            vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D16_UNORM_S8_UINT => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-            _ => img.aspect,
-        };
-        let layers = if d.ty3d { 1 } else { d.layers.max(1) };
-        let regions: Vec<vk::ImageCopy> = (0..d.levels.max(1))
-            .map(|k| {
-                let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: k, base_array_layer: 0, layer_count: layers };
-                let depth = if d.ty3d { (d.layers >> k).max(1) } else { 1 };
-                vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: (d.width >> k).max(1), height: (d.height >> k).max(1), depth })
-            })
-            .collect();
-        self.need_full();
-        let cb = match self.cb() {
-            Ok(cb) => cb,
-            Err(e) => {
-                self.retire_image(n, Vec::new());
-                return Err(e);
-            }
-        };
-        unsafe { self.rc.cmd_copy_image(cb, img.image, vk::ImageLayout::GENERAL, n.image, vk::ImageLayout::GENERAL, &regions) };
-        self.need_full();
-        self.stats.moved += 1;
-        self.stats.moved_bytes += n.bytes;
-        Ok(Some(n))
     }
 
     /// Clears layers [first, first + count) of `img` (every level): a depth

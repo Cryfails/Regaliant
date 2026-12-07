@@ -2634,6 +2634,9 @@ impl DrawLane {
         let cb = cx.io.rec.cmd();
         // A draw whose descriptors the device resolves stays in the open instance when its resolve joins the open batch (no
         // dispatch to record); it ends the instance (here or below, if the batch turns out closed) when it must dispatch.
+        // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
+        // (one global barrier, outside the rendering instance), so such a draw does not stay in an instance that began before.
+        let image_jobs = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.table || g.kind == resolve::Kind::Image));
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
@@ -2641,6 +2644,7 @@ impl DrawLane {
         });
         let same = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb
+                && !(image_jobs && cx.io.rec.would_sync_unbounded_images())
                 && g.targets == *tgt
                 // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
                 // depth or stencil opens its own.
@@ -2659,6 +2663,9 @@ impl DrawLane {
             }
         } else {
             self.end_group();
+            if image_jobs {
+                cx.io.rec.sync_unbounded_images();
+            }
             self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
         }
         let reads = reads::reads_of(&state, tgt, sel);

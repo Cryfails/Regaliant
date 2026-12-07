@@ -41,12 +41,27 @@ pub fn writes(u: Use) -> bool {
 pub struct Hazards {
     wrote: Vec<Span>,
     read: Vec<Span>,
+    /// An image was written (attachment, storage or transfer use) since the last global memory barrier: a command that reads an
+    /// image by a descriptor a shader wrote (no use of it is declared) waits for it.
+    image_wrote: bool,
     /// Barriers asked for so far.
     pub barriers: u64,
 }
 
 impl Hazards {
     /// Whether noting this use would need a barrier before it (the pure part of [`Hazards::note`]: nothing changes).
+    /// Notes the use of an image: a write is owed to a later read by a descriptor no command declared.
+    pub fn note_image(&mut self, u: Use) {
+        if writes(u) {
+            self.image_wrote = true;
+        }
+    }
+
+    /// Whether a global memory barrier is owed before a command that reads images no use declares.
+    pub fn image_sync_owed(&self) -> bool {
+        self.image_wrote
+    }
+
     pub fn would(&self, buffer: u64, start: u64, end: u64, u: Use) -> bool {
         let s = (buffer, start, end);
         self.wrote.iter().any(|x| meet(x, &s)) || (writes(u) && self.read.iter().any(|x| meet(x, &s)))
@@ -61,6 +76,7 @@ impl Hazards {
         if hazard {
             self.wrote.clear();
             self.read.clear();
+            self.image_wrote = false;
             self.barriers += 1;
         }
         let list = if w { &mut self.wrote } else { &mut self.read };
@@ -75,6 +91,7 @@ impl Hazards {
     pub fn reset(&mut self) {
         self.wrote.clear();
         self.read.clear();
+        self.image_wrote = false;
     }
 }
 
@@ -439,6 +456,22 @@ impl Recorder for VkRecorder {
         self.unbounded_read = true;
     }
 
+    fn would_sync_unbounded_images(&self) -> bool {
+        self.hazards.image_sync_owed()
+    }
+
+    /// Vulkan, "Memory Dependencies": a write is visible to a later read only through a dependency between them. A command that
+    /// reads an image by a descriptor a shader wrote declares no use of it, so the per-image barriers of `image_use` never
+    /// cover that read; one global barrier (all writes to all reads and writes, the images being in one layout) does, and only
+    /// when an image was written since the last one.
+    fn sync_unbounded_images(&mut self) {
+        if self.hazards.image_sync_owed() {
+            self.begin();
+            self.memory_barrier();
+            self.hazards.reset();
+        }
+    }
+
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
         if self.unbounded_read && writes(u) {
             return true;
@@ -457,6 +490,7 @@ impl Recorder for VkRecorder {
         }
         let (step, after) = image_step(self.images.get(&image).copied(), u, aspect);
         self.images.insert(image, after);
+        self.hazards.note_image(u);
         // The bindless key table tracks each slot's image layout (`layout_ok`), from the order recorded.
         super::super::bindless::note_layout(image, after.layout);
         let Some(s) = step else { return };
@@ -586,6 +620,33 @@ mod tests {
         assert!(!h.would(1, 32, 96, Use::Indirect), "and clears after the barrier");
         // A read noted, then a write of it: write after read.
         assert!(h.would(1, 32, 96, Use::Write));
+    }
+
+    /// A command that reads an image by a descriptor a shader wrote declares no use of it, so only an image write since the last
+    /// global memory barrier is owed a barrier before it (Vulkan, "Memory Dependencies": a write is visible to a later read only
+    /// through a dependency between them).
+    #[test]
+    fn an_image_write_since_the_last_global_barrier_is_owed_one_before_an_undeclared_read() {
+        let mut h = Hazards::default();
+        assert!(!h.image_sync_owed(), "nothing written");
+        h.note_image(Use::Read);
+        h.note_image(Use::TransferSrc);
+        assert!(!h.image_sync_owed(), "reads owe nothing");
+        for u in [Use::Color, Use::Write, Use::Depth { write: true }, Use::TransferDst] {
+            let mut h = Hazards::default();
+            h.note_image(u);
+            assert!(h.image_sync_owed(), "{u:?} writes an image");
+            h.reset();
+            assert!(!h.image_sync_owed(), "a global barrier was recorded: it covers the write");
+        }
+        let mut h = Hazards::default();
+        h.note_image(Use::Color);
+        assert!(!h.note(1, 0, 64, Use::Write));
+        assert!(h.image_sync_owed(), "a buffer use without a hazard records no barrier");
+        assert!(h.note(1, 0, 64, Use::Read), "a buffer hazard records a global barrier");
+        assert!(!h.image_sync_owed(), "which covers the image write too");
+        h.note_image(Use::Depth { write: false });
+        assert!(!h.image_sync_owed(), "a read-only depth use writes nothing");
     }
 
     #[test]

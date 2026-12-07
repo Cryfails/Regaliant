@@ -2236,6 +2236,10 @@ impl SeamCompute {
         if let Some(runs) = &runs {
             let uses = cx.unrun.is_replay();
             let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
+            // An image whose descriptor a shader wrote is read with no use declared: the images written before are made visible.
+            if jobs.iter().any(|j| j.kind == super::resolve::Kind::Image) {
+                cx.io.rec.sync_unbounded_images();
+            }
             self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
             // Memory no range names was read by address: a later write waits for it.
             cx.io.rec.read_unbounded();

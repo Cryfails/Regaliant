@@ -158,10 +158,13 @@ pub mod refusal {
     pub const MULTI_DRAW_INDIRECT_UNAVAILABLE: &str = "multi_draw_indirect_unavailable";
     /// The device lacks `VK_KHR_dynamic_rendering_local_read` (the attachment location remap of an untyped colour output).
     pub const ATTACHMENT_LOCATIONS_UNAVAILABLE: &str = "attachment_locations_unavailable";
-    /// The untyped colour outputs and the typed ones take more Locations than the device has fragment output attachments.
+    /// The colour outputs of the stage's one form, fitted to the device (`rdna::translate::mrt_fit`: the signed class of an untyped
+    /// slot is dropped first, then the unsigned one, until the form fits), still take more Locations than the device has fragment
+    /// output attachments: the stage exports more colour slots than the device has Locations (not on a device with 8).
     pub const MRT_UNTYPED_OVER_LOCATIONS: &str = "mrt_untyped_over_locations";
-    /// An untyped colour output whose class the program's own code fixes (float, signed, unsigned, or signed and unsigned) bound to
-    /// a target of another class (the same name as the store's class check, `store_client::mrt::Refusal::ClassMismatch`).
+    /// An untyped colour output whose class the program's own code fixes (float, signed, unsigned, or signed and unsigned), or the
+    /// classes left to it by the fit to the device's Locations (`rdna::translate::mrt_fit`), bound to a target of a class it has no
+    /// output of (the same name as the store's class check, `store_client::mrt::Refusal::ClassMismatch`).
     pub const MRT_CLASS_MISMATCH: &str = "mrt_class_mismatch";
     /// A depth comparison sampler on an image whose format has no depth-comparison feature (a colour format).
     pub const COMPARE_ON_COLOR_FORMAT: &str = "compare_on_color_format";

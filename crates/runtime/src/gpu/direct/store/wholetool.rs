@@ -216,6 +216,17 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         // The Locations before the code is typed (every untyped exported slot writes three) and after (`mrt_export_classes`), per
         // pixel stage; the class of every untyped exported slot; the opcodes that left a slot unknown.
         let (mut before_over, mut after_over, mut max_before, mut max_after) = (0u32, 0u32, 0u32, 0u32);
+        // The same after the stage's form is fitted to the device's Locations (`rdna::translate::mrt_fit`), and the stages it cut.
+        let (mut fit_over, mut max_fit, mut cut_stages) = (0u32, 0u32, 0u32);
+        let mut cut_slots = [0u32; 3];
+        {
+            let c = crate::gpu::vk::ctx();
+            let l = &c.limits;
+            // (The device is created with dualSrcBlend whenever it supports it: `vk/mod.rs`, the device features.)
+            let dual = unsafe { c.instance.get_physical_device_features(c.pdev) }.dual_src_blend != 0;
+            println!("A7 OUTPUT_LIMITS maxColorAttachments={} maxFragmentOutputAttachments={} maxFragmentDualSrcAttachments={} dualSrcBlend_supported_and_enabled={dual}",
+                l.max_color_attachments, l.max_fragment_output_attachments, l.max_fragment_dual_src_attachments);
+        }
         let mut slots = [0u32; 6];
         let mut dumped = 0u32;
         let mut causes: BTreeMap<&'static str, u32> = BTreeMap::new();
@@ -223,11 +234,25 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         for e in &ps {
             let px = e.stage.view.pixel().unwrap();
             let fmt = |n: usize| ((px.export_formats >> (4 * n)) & 0xf) as u8;
-            let typed: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: wholeset::mrt_variants(px.export_formats, &e.facts)[0][n] });
+            let unfit = wholeset::mrt_unfit(px.export_formats, &e.facts);
+            let typed: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: unfit[n] });
+            let fitted_classes = wholeset::mrt_variants(px.export_formats, &e.facts)[0];
+            let fitted: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: fitted_classes[n] });
             let untyped_all: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: fmt(n), class: rdna::translate::MRT_SPLIT });
             let (before, after) = (rdna::translate::mrt_location_count(&untyped_all, u32::from(e.facts.exports)), rdna::translate::mrt_location_count(&typed, u32::from(e.facts.exports)));
+            let fit = rdna::translate::mrt_location_count(&fitted, u32::from(e.facts.exports));
             before_over += u32::from(before > lim);
             after_over += u32::from(after > lim);
+            fit_over += u32::from(fit > lim);
+            max_fit = max_fit.max(fit);
+            if fit < after {
+                cut_stages += 1;
+                for n in (0..8).filter(|&n| e.facts.exports >> n & 1 != 0) {
+                    for &c in rdna::translate::mrt_slot_classes(&typed[n]).iter().filter(|c| !rdna::translate::mrt_slot_classes(&fitted[n]).contains(c)) {
+                        cut_slots[c as usize] += 1;
+                    }
+                }
+            }
             // The stages the draw cannot map (`mrt_untyped_over_locations`): the code hash, each exported slot's export format,
             // class and the opcode that left it unknown, so the reason is on the line; `DS_OVER_DUMP=1` adds the code.
             if after > lim {
@@ -235,7 +260,22 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                     let cause = e.facts.causes.iter().find(|&&(c, _)| c == n).map_or("-", |&(_, name)| name);
                     format!("{n}:fmt{}:class{}:{cause}", fmt(n), typed[n].class)
                 }).collect();
-                println!("A7 WHOLE_OVER_STAGE ps={:016x} locations={after} slots=[{}]", e.stage.code_hash, slots.join(","));
+                println!("A7 WHOLE_OVER_STAGE ps={:016x} locations={after} fitted_locations={fit} slots=[{}]", e.stage.code_hash, slots.join(","));
+                // The per-stage output map: each exported slot's export format, the classes the code leaves it (before the fit) and the
+                // classes the one form keeps, with the Locations of the unfitted and the fitted layouts (every output a vec4 at
+                // Component 0, Index 0; no output is declared at Index 1: the translator makes no dual-source output).
+                let (at_before, at_after) = (rdna::translate::mrt_locations(&typed, u32::from(e.facts.exports)), rdna::translate::mrt_locations(&fitted, u32::from(e.facts.exports)));
+                let names = |m: &rdna::translate::MrtSpec| -> String {
+                    rdna::translate::mrt_slot_classes(m).iter().map(|&c| ["float", "sint", "uint"][c as usize]).collect::<Vec<_>>().join("+")
+                };
+                let spans = |at: u32, m: &rdna::translate::MrtSpec| -> String {
+                    rdna::translate::mrt_slot_classes(m).iter().enumerate().map(|(k, &c)| format!("{}@L{}", ["float", "sint", "uint"][c as usize], at + k as u32)).collect::<Vec<_>>().join(",")
+                };
+                for n in (0..8).filter(|&n| e.facts.exports >> n & 1 != 0) {
+                    let cause = e.facts.causes.iter().find(|&&(c, _)| c == n).map_or("-", |&(_, name)| name);
+                    println!("A7 OUTPUT_MAP ps={:016x} slot={n} export_format={} classes_by_code={} cause={cause} locations_unfitted=[{}] classes_kept={} locations_fitted=[{}] component=0..3 index=0",
+                        e.stage.code_hash, fmt(n), names(&typed[n]), spans(at_before[n], &typed[n]), names(&fitted[n]), spans(at_after[n], &fitted[n]));
+                }
                 if std::env::var("DS_OVER_DUMP").is_ok() {
                     if let Ok(insts) = rdna::decode_program(&e.stage.code) {
                         for i in &insts {
@@ -276,7 +316,8 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         by.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         println!("A7 WHOLE_AXIS mrt_unknown_causes (the opcode behind the first component of an untyped exported slot that says nothing): {}",
             by.iter().take(40).map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
-        println!("A7 WHOLE_AXIS mrt_untyped_over_locations: pixel_stages_over_the_device_limit_after_typing={after_over} (named hole: the pair is not built and the draw names the same)");
+        println!("A7 WHOLE_AXIS mrt_fit: stages_cut={cut_stages} classes_dropped float={} sint={} uint={} locations_after_fit: max={max_fit} over_device_limit({lim})={fit_over}", cut_slots[0], cut_slots[1], cut_slots[2]);
+        println!("A7 WHOLE_AXIS mrt_untyped_over_locations: pixel_stages_over_the_device_limit_after_typing={after_over} after_fit={fit_over} (named hole where it stays: the pair is not built and the draw names the same)");
         let (mut cube, mut compared, mut agnostic, mut tables, mut images) = (0u32, 0u32, 0u32, 0u32, 0u32);
         for e in vs.iter().chain(ps.iter()) {
             for (&i, u) in &e.facts.images {

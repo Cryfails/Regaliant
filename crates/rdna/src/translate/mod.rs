@@ -339,6 +339,37 @@ pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
     (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + mrt_slot_classes(&mrt[n]).len() as u32).max().unwrap_or(0)
 }
 
+/// Fits a pixel stage's one form into the Locations the device has (`limit`: maxFragmentOutputAttachments). The stage writes
+/// every untyped colour slot as each output class its code allows and the draw maps the attachment to the Location of its target's
+/// class (`mrt_locations`); a stage whose slots need more Locations than the device has cannot be declared at all (Vulkan,
+/// interfaces.adoc, Location and Component Assignment: "Each effective Location must have a value less than the number of Location
+/// slots available"; fragment output: `maxFragmentOutputAttachments`). Two outputs of different numeric types cannot share a
+/// Location ("If two variables are placed within the same Location, they must have the same numeric type") and two attachments
+/// cannot share one (VUID-VkRenderingAttachmentLocationInfo-pColorAttachmentLocations-09513: each location must be unique), so
+/// every (slot, class) pair the form keeps takes a Location of its own. The classes are therefore dropped until the form fits:
+/// the signed class of the highest slot that has more than one class first, then the unsigned class likewise. A slot keeps at
+/// least one class. A draw whose target for a slot is of a dropped class is refused (`mrt_class_mismatch`, as for any class the
+/// slot's set lacks); nothing is ever written as a type its target is not. Whatever the code gives (a typed slot, a slot whose
+/// code names one class) is untouched, and a stage that already fits changes nothing. `exported`: `mrt_exports`.
+/// Per stage, at translation time only; no per-draw work.
+pub fn mrt_fit(mrt: &mut [MrtSpec; 8], exported: u32, limit: u32) {
+    // The class numbers dropped, in order: signed (1), then unsigned (2).
+    for drop in [1u8, 2u8] {
+        for n in (0..8).rev() {
+            if mrt_location_count(mrt, exported) <= limit {
+                return;
+            }
+            if exported >> n & 1 == 0 || !mrt_multi(&mrt[n]) {
+                continue;
+            }
+            let set = mrt_slot_classes(&mrt[n]).iter().fold(0u8, |m, &c| m | 1 << c);
+            if set >> drop & 1 != 0 && set.count_ones() > 1 {
+                mrt[n].class = export_class::slot_mrt_class(set & !(1 << drop));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PsInput {
     /// Vertex parameter index feeding this attribute (SPI_PS_INPUT_CNTL.OFFSET).
@@ -5769,6 +5800,49 @@ mod tests {
         // A split slot that the program does not export changes nothing.
         assert_eq!(mrt_locations(&mrt, 0b1001), [0, 1, 2, 3, 4, 5, 6, 7]);
         assert!(mrt_untyped(9) && !mrt_untyped(4));
+    }
+
+    /// `mrt_fit`: a stage that fits keeps every class; one over the limit loses the signed class of its highest multi-class slot
+    /// first, then the next, then the unsigned class; typed and single-class slots are never touched.
+    #[test]
+    fn mrt_fit_drops_signed_then_unsigned_until_the_form_fits() {
+        let typed = MrtSpec { export_format: 4, class: 0 };
+        let split = MrtSpec { export_format: 1, class: MRT_SPLIT };
+        let uint = MrtSpec { export_format: 1, class: 2 };
+        // The shape of a decal pass: two untyped slots the code does not type, two unsigned, two typed: 3+1+3+1+1+1 = 10.
+        let mrt = [split, uint, split, uint, typed, typed, MrtSpec::default(), MrtSpec::default()];
+        let exported = 0b11_1111;
+        assert_eq!(mrt_location_count(&mrt, exported), 10);
+        let mut fit = mrt;
+        mrt_fit(&mut fit, exported, 8);
+        // Dropping the signed class of slot 2 (9) and of slot 0 (8) makes it fit; slot 0 and 2 are float or unsigned.
+        assert_eq!(mrt_location_count(&fit, exported), 8);
+        assert_eq!((fit[0].class, fit[2].class), (MRT_FLOAT_UINT, MRT_FLOAT_UINT));
+        assert_eq!([fit[1], fit[3], fit[4], fit[5]], [mrt[1], mrt[3], mrt[4], mrt[5]]);
+        // One Location short only: the highest slot loses its signed class and the lower one keeps all three.
+        let mut fit = mrt;
+        mrt_fit(&mut fit, exported, 9);
+        assert_eq!((fit[0].class, fit[2].class), (MRT_SPLIT, MRT_FLOAT_UINT));
+        // A form that fits is untouched.
+        let mut same = mrt;
+        mrt_fit(&mut same, exported, 10);
+        assert_eq!(same, mrt);
+        // Signed and unsigned only: the signed one goes first and leaves the unsigned class alone; then nothing is left to drop
+        // from a slot with one class, so the form stays over the limit (the draw's `mrt_untyped_over_locations`).
+        let ints = MrtSpec { export_format: 9, class: MRT_INTS };
+        let mut many = [ints; 8];
+        mrt_fit(&mut many, 0xff, 8);
+        assert!(many.iter().all(|m| m.class == 2) && mrt_location_count(&many, 0xff) == 8);
+        let mut tiny = [ints; 8];
+        mrt_fit(&mut tiny, 0xff, 4);
+        assert_eq!(mrt_location_count(&tiny, 0xff), 8);
+        // Float or signed loses the signed class and keeps the float.
+        let fs = MrtSpec { export_format: 2, class: MRT_FLOAT_SINT };
+        let mut one = [fs, fs, typed, typed, typed, typed, typed, typed];
+        mrt_fit(&mut one, 0xff, 9);
+        assert_eq!((one[0].class, one[1].class), (MRT_FLOAT_SINT, 0));
+        mrt_fit(&mut one, 0xff, 8);
+        assert_eq!((one[0].class, one[1].class), (0, 0));
     }
 
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.

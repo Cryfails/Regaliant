@@ -61,6 +61,15 @@ pub mod refusal {
     pub const LOGIC_OP_BLEND: &str = "logic_op_with_blend";
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
     pub const BLEND_INTEGER: &str = "blend_integer_target";
+    /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
+    /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
+    /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
+    /// corresponding blending unit") and then limits the whole shader: VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239, "the
+    /// maximum value of Location for any output attachment statically used in the Fragment Execution Model ... must be less than
+    /// maxFragmentDualSrcAttachments" (1 on the RTX 4090). A pixel stage's one form (`stagedecode::one_form_mrt`) declares the
+    /// output of each exported slot at a Location of its own, and a form that declares only Location 0 is another form of the same
+    /// program (the program cannot say which of its draws are dual-source: its export 1 is a second target in the others), so the
+    /// draw is refused here until the game's blend state is part of the form's key. No census frame names it.
     pub const BLEND_DUAL_SOURCE: &str = "blend_dual_source_unsupported";
     pub const DEPTH_BOUNDS_RANGE: &str = "depth_bounds_outside_unit";
     pub const LINE_WIDTH_ZERO: &str = "line_width_zero";

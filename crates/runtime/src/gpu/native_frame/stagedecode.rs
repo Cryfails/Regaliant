@@ -866,8 +866,21 @@ pub(crate) fn one_form_mrt_class(export_format: u8, exported: Option<u8>) -> u8 
     }
 }
 
-/// The one form's classes of every slot of a pixel stage's code, for the export formats the spec holds.
+/// How many fragment output Locations the device has (`maxFragmentOutputAttachments`, the limit a pixel stage's one form is fitted
+/// to: `rdna::translate::mrt_fit`); no limit where no device is up (a unit test, a tool that never opens one).
+pub(crate) fn output_location_limit() -> u32 {
+    crate::gpu::vk::try_ctx().map_or(u32::MAX, |c| c.limits.max_fragment_output_attachments)
+}
+
+/// The one form's classes of every slot of a pixel stage's code, for the export formats the spec holds, fitted to the device's
+/// fragment output Locations (`rdna::translate::mrt_fit`: a stage that already fits is unchanged).
 pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
+    one_form_mrt_unfit(mrt, code);
+    translate::mrt_fit(mrt, translate::mrt_exports(code), output_location_limit());
+}
+
+/// `one_form_mrt` before the fit to the device's Locations: the classes the program's code gives (the dry run's "after typing").
+pub(crate) fn one_form_mrt_unfit(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
     let classes = translate::mrt_export_classes(code);
     for (m, c) in mrt.iter_mut().zip(classes) {
         m.class = one_form_mrt_class(m.export_format, c);

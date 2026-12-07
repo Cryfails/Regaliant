@@ -64,8 +64,6 @@ pub struct Sparse {
     tail_first: u32,
     layers: u32,
     mt: u32,
-    /// The memory type in system memory its parts go to when video memory is at its limit.
-    smt: Option<u32>,
     /// The parts below the tail bound (level * layers + layer).
     bound: Vec<bool>,
     /// Every part bound (`Exec::make_resident`).
@@ -143,8 +141,6 @@ fn slabs_on() -> bool {
 /// bytes given out.
 struct Slab {
     mt: u32,
-    /// In system memory, made as video memory was at its limit (`place`): freed once empty.
-    sys: bool,
     mem: vk::DeviceMemory,
     free: std::collections::BTreeMap<u64, u64>,
     used: u64,
@@ -214,7 +210,7 @@ impl SlabHelper {
                 for job in rx {
                     match job {
                         SlabJob::Make(mt) => {
-                            if r.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&mt) || !crate::gpu::vram_fits(SLAB) {
+                            if r.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&mt) {
                                 continue;
                             }
                             if let Ok(m) = unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(mt), None) } {
@@ -359,37 +355,9 @@ pub struct ImageArena {
     pub retired: u64,
     pub retired_bytes: u64,
     pub bytes: u64,
-    /// The next images made are textures (`Exec::make_texture`): put in system memory when video
-    /// memory is at its limit (`place`), as no image the GPU writes is.
-    spill_ok: bool,
-    /// Slabs made in system memory so far, and the images of memory of their own there now (their
-    /// memory's handle to bytes).
-    pub sys_slabs_made: u64,
-    sys_own: std::collections::HashMap<u64, u64>,
-    pub sys_own_made: u64,
 }
 
 impl ImageArena {
-    /// The slabs in system memory now, their bytes given out, and the images of memory of their
-    /// own there (count, bytes).
-    pub fn sys_census(&self) -> (u64, u64, u64, u64) {
-        let (mut n, mut used) = (0u64, 0u64);
-        for s in self.slabs.iter().flatten().filter(|s| s.sys) {
-            n += 1;
-            used += s.used;
-        }
-        (n, used, self.sys_own.len() as u64, self.sys_own.values().sum())
-    }
-
-    /// Whether image `img`'s memory is in system memory, wholly or in part (`place`).
-    pub fn in_system(&self, img: &NImage) -> bool {
-        use ash::vk::Handle;
-        if img.mem != vk::DeviceMemory::null() && self.sys_own.contains_key(&img.mem.as_raw()) {
-            return true;
-        }
-        img.slab_ranges().iter().any(|&(i, _, _)| self.slabs.get(i as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.sys)))
-    }
-
     /// The blocks' and slabs' memory (bytes) and the imports held (count, bytes), for the memory
     /// line.
     pub fn census(&self) -> (u64, usize, u64) {
@@ -464,33 +432,14 @@ impl ImageArena {
 
     /// A range of `need` bytes at `align` in a slab of memory type `mt` (the smallest free range
     /// it fits), a new slab when none has one: the slab, the offset and its memory.
-    fn place(&mut self, d: &ash::Device, mt: u32, need: u64, align: u64, spill: Option<u32>) -> Result<(u32, u64, vk::DeviceMemory), String> {
-        match self.place_in(d, mt, need, align, false) {
-            Ok(Some(x)) => return Ok(x),
-            Ok(None) => {}
-            Err(e) => return Err(e),
-        }
-        // (Video memory at its limit, `vram_fits`: a slab of system memory where the image allows,
-        // else one of video memory past it all the same.)
-        let fits = crate::gpu::vram_fits(SLAB);
-        if let (false, Some(smt)) = (fits, spill) {
-            if let Some(x) = self.place_in(d, smt, need, align, true)? {
-                return Ok(x);
-            }
-        }
-        self.place_new(d, mt, need, align, fits)
-    }
-
-    /// A range in a slab of memory type `mt` with room (in system memory: `sys`), a new one only
-    /// for `sys`; None when none has room.
-    fn place_in(&mut self, d: &ash::Device, mt: u32, need: u64, align: u64, sys: bool) -> Result<Option<(u32, u64, vk::DeviceMemory)>, String> {
+    fn place(&mut self, d: &ash::Device, mt: u32, need: u64, align: u64) -> Result<(u32, u64, vk::DeviceMemory), String> {
         // (The fullest slab with room first, its smallest fitting range: the emptier slabs then
         // empty as their images are given back, and are freed, `give_back`. By the smallest range
         // alone, a nearly empty slab with a range that fitted kept taking new images.)
         let mut best: Option<(usize, (u64, u64, u64), (std::cmp::Reverse<u64>, u64))> = None;
         for (i, s) in self.slabs.iter().enumerate() {
             let Some(s) = s else { continue };
-            if s.mt != mt || s.sys != sys || SLAB - s.used < need || self.draining == Some(i as u32) {
+            if s.mt != mt || SLAB - s.used < need || self.draining == Some(i as u32) {
                 continue;
             }
             if let Some(f) = fit(&s.free, need, align) {
@@ -502,65 +451,43 @@ impl ImageArena {
         }
         let (i, range) = match best.map(|b| (b.0, b.1)) {
             Some(b) => b,
-            None if !sys => {
-                // (A slab made ahead is video memory held already.)
+            None => {
                 let helper = self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
                 let ahead = helper.ready.lock().unwrap_or_else(|e| e.into_inner()).remove(&mt);
-                let Some(mem) = ahead else { return Ok(None) };
-                self.slab_counts[0] += 1;
+                let mem = match ahead {
+                    Some(m) => {
+                        self.slab_counts[0] += 1;
+                        m
+                    }
+                    None => {
+                        let m = super::vkr(unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(mt), None) }, "an image slab")?;
+                        self.slab_counts[1] += 1;
+                        m
+                    }
+                };
                 if !self.ahead_off {
                     let _ = helper.tx.send(SlabJob::Make(mt));
                 }
-                return Ok(Some(self.slab_made(mt, false, mem, need)?));
-            }
-            None => {
-                // (The helper frees it once empty, `give_back`.)
-                self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
-                let mem = super::vkr(unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(mt), None) }, "an image slab in system memory")?;
-                crate::gpu::vram_note(SLAB, true, false);
-                self.sys_slabs_made += 1;
-                return Ok(Some(self.slab_made(mt, true, mem, need)?));
+                self.slab_bytes += SLAB;
+                let s = Slab { mt, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
+                let i = match self.slabs.iter().position(|s| s.is_none()) {
+                    Some(i) => {
+                        self.slabs[i] = Some(s);
+                        i
+                    }
+                    None => {
+                        self.slabs.push(Some(s));
+                        self.slabs.len() - 1
+                    }
+                };
+                crate::addrbook::name_of(mem, || crate::addrbook::Name::Slab { n: i as u32, mt });
+                (i, (0, SLAB, 0))
             }
         };
         let s = self.slabs[i].as_mut().ok_or("a slab gone")?;
         take_range(&mut s.free, range, need);
         s.used += need;
-        Ok(Some((i as u32, range.2, s.mem)))
-    }
-
-    /// A new slab of video memory of type `mt` for `need` bytes (`fits`: within video memory's
-    /// limit), the next one asked of the helper.
-    fn place_new(&mut self, d: &ash::Device, mt: u32, need: u64, _align: u64, fits: bool) -> Result<(u32, u64, vk::DeviceMemory), String> {
-        let m = super::vkr(unsafe { d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(SLAB).memory_type_index(mt), None) }, "an image slab")?;
-        crate::gpu::vram_note(SLAB, false, !fits);
-        self.slab_counts[1] += 1;
-        if !self.ahead_off {
-            let helper = self.helper.get_or_insert_with(|| SlabHelper::start(d.clone()));
-            let _ = helper.tx.send(SlabJob::Make(mt));
-        }
-        self.slab_made(mt, false, m, need)
-    }
-
-    /// Slab memory `mem` of type `mt` added (`sys`: in system memory), `need` bytes of it given out
-    /// from its start.
-    fn slab_made(&mut self, mt: u32, sys: bool, mem: vk::DeviceMemory, need: u64) -> Result<(u32, u64, vk::DeviceMemory), String> {
-        self.slab_bytes += SLAB;
-        let s = Slab { mt, sys, mem, free: std::collections::BTreeMap::from([(0, SLAB)]), used: 0 };
-        let i = match self.slabs.iter().position(|s| s.is_none()) {
-            Some(i) => {
-                self.slabs[i] = Some(s);
-                i
-            }
-            None => {
-                self.slabs.push(Some(s));
-                self.slabs.len() - 1
-            }
-        };
-        crate::addrbook::name_of(mem, || crate::addrbook::Name::Slab { n: i as u32, mt });
-        let s = self.slabs[i].as_mut().ok_or("a slab gone")?;
-        take_range(&mut s.free, (0, SLAB, 0), need);
-        s.used += need;
-        Ok((i as u32, 0, s.mem))
+        Ok((i as u32, range.2, s.mem))
     }
 
     /// A range a destroyed image held, back to its slab (the GPU done with it): a slab left empty
@@ -569,9 +496,8 @@ impl ImageArena {
         let Some(Some(s)) = self.slabs.get_mut(slab as usize) else { return };
         s.used = s.used.saturating_sub(size);
         join_range(&mut s.free, off, size);
-        let (mt, empty, sys) = (s.mt, s.used == 0, s.sys);
-        // (One in system memory freed once empty: new images go to video memory's while it has room.)
-        if empty && (sys || self.slabs.iter().enumerate().any(|(j, x)| j != slab as usize && x.as_ref().is_some_and(|x| x.mt == mt && !x.sys))) {
+        let (mt, empty) = (s.mt, s.used == 0);
+        if empty && self.slabs.iter().enumerate().any(|(j, x)| j != slab as usize && x.as_ref().is_some_and(|x| x.mt == mt)) {
             if let (Some(s), Some(h)) = (self.slabs[slab as usize].take(), self.helper.as_ref()) {
                 let _ = h.tx.send(SlabJob::Free(s.mem));
                 self.slab_bytes -= SLAB;
@@ -632,13 +558,6 @@ impl Exec {
     /// (`Sparse`) whose parts get video memory only as they are filled (`bind_parts`): the mips
     /// the title has not streamed in take none. Else `make_image`'s.
     pub fn make_texture(&mut self, d: &ImageDesc, sparse: bool) -> Result<NImage, String> {
-        self.images.spill_ok = true;
-        let r = self.make_texture_as(d, sparse);
-        self.images.spill_ok = false;
-        r
-    }
-
-    fn make_texture_as(&mut self, d: &ImageDesc, sparse: bool) -> Result<NImage, String> {
         if sparse && self.gpu.sparse_image && super::submit_thread_on() {
             match self.make_image_as(d, true) {
                 Ok(n) => {
@@ -750,10 +669,8 @@ impl Exec {
         let placed = (|| -> Result<vk::DeviceMemory, String> {
             let mt = self.gpu.device_memory_type(req.memory_type_bits).ok_or("no device memory type for an image")?;
             let need = req.size;
-            // (A texture's memory in system memory when video memory is at its limit, `vram_fits`.)
-            let spill = if self.images.spill_ok { self.gpu.system_memory_type(req.memory_type_bits) } else { None };
             if slabs_on() && need < OWN_MIN && !must_alone && !self.images.own_next {
-                let (i, at, memory) = self.images.place(&self.gpu.device, mt, need, req.alignment, spill)?;
+                let (i, at, memory) = self.images.place(&self.gpu.device, mt, need, req.alignment)?;
                 if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, at) }, "bind image") {
                     self.images.give_back((i, at, need));
                     return Err(e);
@@ -762,19 +679,11 @@ impl Exec {
                 return Ok(vk::DeviceMemory::null());
             }
             if need >= DEDICATED_MIN || slabs_on() {
-                let fits = crate::gpu::vram_fits(need);
-                let to = if fits { None } else { spill };
                 let mut ded = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let m = vkr(unsafe { self.gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(need).memory_type_index(to.unwrap_or(mt)).push_next(&mut ded), None) }, "image memory")?;
+                let m = vkr(unsafe { self.gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(need).memory_type_index(mt).push_next(&mut ded), None) }, "image memory")?;
                 if let Err(e) = vkr(unsafe { self.gpu.device.bind_image_memory(image, m, 0) }, "bind image") {
                     unsafe { self.gpu.device.free_memory(m, None) };
                     return Err(e);
-                }
-                crate::gpu::vram_note(need, to.is_some(), !fits);
-                if to.is_some() {
-                    use ash::vk::Handle;
-                    self.images.sys_own.insert(m.as_raw(), need);
-                    self.images.sys_own_made += 1;
                 }
                 self.images.dedicated += 1;
                 return Ok(m);
@@ -854,7 +763,6 @@ impl Exec {
         let color = sreq.iter().find(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::COLOR)).copied();
         let meta = sreq.iter().any(|r| r.format_properties.aspect_mask.contains(vk::ImageAspectFlags::METADATA));
         let mt = self.gpu.device_memory_type(req.memory_type_bits);
-        let smt = self.gpu.system_memory_type(req.memory_type_bits);
         let (levels, layers) = (d.levels.max(1), d.layers.max(1));
         let page = req.alignment.max(1);
         let why = match (color, mt) {
@@ -873,14 +781,14 @@ impl Exec {
         let (c, mt) = (color.unwrap_or_default(), mt.unwrap_or(0));
         let g = c.format_properties.image_granularity;
         let tail_first = c.image_mip_tail_first_lod.min(levels);
-        let mut sp = Sparse { page, gran: (g.width, g.height), tail_first, layers, mt, smt, bound: vec![false; (tail_first * layers) as usize], whole: false, ranges: Vec::new(), held: 0, full: req.size };
+        let mut sp = Sparse { page, gran: (g.width, g.height), tail_first, layers, mt, bound: vec![false; (tail_first * layers) as usize], whole: false, ranges: Vec::new(), held: 0, full: req.size };
         if tail_first < levels {
             let single = c.format_properties.flags.contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
             let n = if single { 1 } else { layers } as u64;
             let each = c.image_mip_tail_size.next_multiple_of(page);
             let need = each * n;
             let tp = std::time::Instant::now();
-            let placed = if need <= SLAB { self.images.place(&self.gpu.device, mt, need, page, smt) } else { Err(format!("a mip tail of {need} bytes")) };
+            let placed = if need <= SLAB { self.images.place(&self.gpu.device, mt, need, page) } else { Err(format!("a mip tail of {need} bytes")) };
             self.stats.sparse_ns[2] += tp.elapsed().as_nanos() as u64;
             let (slab, at, mem) = match placed {
                 Ok(x) => x,
@@ -934,7 +842,7 @@ impl Exec {
                 j += 1;
             }
             let tp = std::time::Instant::now();
-            let placed = self.images.place(&self.gpu.device, sp.mt, need, sp.page, sp.smt);
+            let placed = self.images.place(&self.gpu.device, sp.mt, need, sp.page);
             self.stats.sparse_ns[2] += tp.elapsed().as_nanos() as u64;
             let (slab, at, mem) = match placed {
                 Ok(x) => x,
@@ -1141,8 +1049,6 @@ impl Exec {
         unsafe {
             self.gpu.device.destroy_image(img.image, None);
             if img.mem != vk::DeviceMemory::null() {
-                use ash::vk::Handle;
-                self.images.sys_own.remove(&img.mem.as_raw());
                 self.gpu.device.free_memory(img.mem, None);
                 self.images.own_freed += 1;
             }

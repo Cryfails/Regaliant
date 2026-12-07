@@ -2439,39 +2439,6 @@ impl Reg {
         self.stats.evicted_bytes += bytes;
         (n, bytes)
     }
-    /// Textures put in system memory as video memory was at its limit (`ImageArena::in_system`)
-    /// given back while video memory has room for them again, at most `max_bytes`, the least
-    /// recently used first: made again at their next use, in video memory (`::native::gpu::
-    /// vram_fits`). Not the GPU's images (their content is their own). Returns the textures and
-    /// bytes given back.
-    pub fn evict_spilled(&mut self, ex: &mut Exec, max_bytes: u64) -> (u64, u64) {
-        let mut victims: Vec<(u64, ImageKey, u64)> = self
-            .images
-            .iter()
-            .filter(|(k, i)| !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k) && !self.gpu_written(k) && ex.images.in_system(&i.n))
-            .map(|(k, i)| (self.last_use(k), *k, i.n.held_bytes()))
-            .collect();
-        victims.sort_unstable_by_key(|v| v.0);
-        let (mut n, mut bytes) = (0u64, 0u64);
-        for (_, k, b) in victims {
-            if bytes + b > max_bytes || !::native::gpu::vram_fits(bytes + b + (256 << 20)) {
-                break;
-            }
-            if let Some(b) = self.retire_one(ex, k, "back to video memory") {
-                self.written.remove(&k);
-                self.drawn.remove(&k);
-                self.fed.remove(&k);
-                self.layout_gen += 1;
-                self.write_gen.remove(&k);
-                self.last_drawn.remove(&k);
-                self.written_at.remove(&k);
-                n += 1;
-                bytes += b;
-            }
-        }
-        (n, bytes)
-    }
-
     /// The executor's flip of image `k`'s last use: a view of it made ready, or a draw to it or a
     /// depth feed into it (0: none).
     fn last_use(&self, k: &ImageKey) -> u64 {

@@ -4837,11 +4837,6 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
 static EXEC_SLABS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// What is in system memory as video memory was at its limit (`::native::gpu::vram_fits`): the
-/// image slabs there and their bytes given out, the images of memory of their own there and their
-/// bytes, the mirror's blocks there and their pages' bytes, the textures given back to be made
-/// again in video memory so far and their bytes.
-static EXEC_SYS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// The image slabs' free bytes (made and not given out): room for the next images, which take
 /// them first, so the room's check (`room_vram_pct`) does not count them as used. Counted, the
 /// holes textures given back left kept a walk past 75% of the budget, and textures kept going
@@ -5341,10 +5336,7 @@ fn memory_line(phys: u64, commit: u64) -> String {
     let win = crate::hostload::ours_vram().map_or("?".to_string(), |b| (b >> 20).to_string());
     if super::own() {
         let rep = ::native::gpu::mem_report_line().map_or(String::new(), |r| format!("; the driver's report: {r}"));
-        let g = |i: usize| ::native::gpu::VRAM_PAST[i].load(Ordering::Relaxed);
-        let x = |i: usize| EXEC_SYS[i].load(Ordering::Relaxed);
-        let gate = format!("; video memory's limit {} MiB (the gate {}): put in system memory {} ({} MiB), made past it all the same {} ({} MiB); in system memory now: image slabs {} ({} MiB given out), images of their own {} ({} MiB), the mirror's blocks {} ({} MiB of pages); textures given back to be made again in video memory {} ({} MiB)", ::native::gpu::vram_limit() >> 20, if ::native::gpu::vram_gate_on() { "on" } else { "off" }, g(0), g(1) >> 20, g(2), g(3) >> 20, x(0), x(1) >> 20, x(2), x(3) >> 20, x(4), x(5) >> 20, x(6), x(7) >> 20);
-        return format!("{}; the process's dedicated video memory as Windows counts it {win} MiB{rep}{gate}", memory_line_own(phys, commit));
+        return format!("{}; the process's dedicated video memory as Windows counts it {win} MiB{rep}", memory_line_own(phys, commit));
     }
     let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
     format!("{}; {main}; main's device allocations so far (frees not counted): {}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit), crate::gpu::vk::alloc_census())
@@ -5419,6 +5411,47 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         snaps >> 20,
         QUEUED_BYTES.load(Ordering::Relaxed) >> 20
     )
+}
+
+/// `DS_NATIVE_READ_IN_PLACE=1` (being measured, NATIVE-DESIGN.md 11): a resource a program only
+/// reads, over guest memory the GPU never wrote, read in place through the import holding it
+/// whole instead of the mirror's copy (`Exec::place_with`, `in_place_at`); the takes as before.
+fn read_in_place_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_READ_IN_PLACE").ok().as_deref() == Some("1"))
+}
+
+/// The device address to read [va, va + n) at in place: an import holding it whole, no block of it
+/// ever written by the GPU (`ever_w`); None for the mirror.
+fn in_place_at(imports: Option<&super::imports::Imports>, ever_w: &[u64], va: u64, n: u64) -> Option<u64> {
+    if !read_in_place_on() || n == 0 || va < SPAN_BASE || va + n > SPAN_END {
+        return None;
+    }
+    let im = imports?;
+    for b in (va - SPAN_BASE) >> 16..=(va + n - 1 - SPAN_BASE) >> 16 {
+        if ever_w.get((b >> 6) as usize).is_some_and(|w| w >> (b & 63) & 1 != 0) {
+            return None;
+        }
+    }
+    im.covering_addr(va, n)
+}
+
+/// The 64 KiB blocks of [a, a + n) marked as written by the GPU (`ever_w`, `in_place_at`), with
+/// read in place on.
+fn mark_ever(ever_w: &mut Vec<u64>, a: u64, n: u64) {
+    if n == 0 || !read_in_place_on() {
+        return;
+    }
+    let (a0, a1) = (a.max(SPAN_BASE), (a + n).min(SPAN_END));
+    if a1 <= a0 {
+        return;
+    }
+    if ever_w.is_empty() {
+        *ever_w = vec![0; ((SPAN_END - SPAN_BASE) >> 16).div_ceil(64) as usize];
+    }
+    for b in (a0 - SPAN_BASE) >> 16..=(a1 - 1 - SPAN_BASE) >> 16 {
+        ever_w[(b >> 6) as usize] |= 1 << (b & 63);
+    }
 }
 
 fn in_span(a: u64, n: u64) -> bool {
@@ -10451,6 +10484,9 @@ struct Run {
     /// The look clock at which the GPU's write-backs last landed in each 64 KiB block of the window
     /// (`stamp_landed`; made at its first use).
     landed_at: Vec<u64>,
+    /// A bit a 64 KiB block of the span: the GPU has written there, ever (stores, the CP's writes,
+    /// fills and copies; `mark_ever`): what is never read in place (`in_place_at`).
+    ever_w: Vec<u64>,
     /// `landed_exact`: the look clock at which a write-back last landed on each page of the window,
     /// in chunks of `COPY_CHUNK` pages made as landings reach them (`landed_at` then holds each
     /// block's latest, checked first, `landed_after`).
@@ -11886,7 +11922,7 @@ impl Run {
                     let m = |k: u64| (k << TOUCH_SHIFT) >> 20;
                     format!("{}, {}, {}, {}, {}, {}", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
-                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.ex.stats.mirror_moved_pages, self.ex.stats.mirror_blocks_freed, self.ex.stats.binds_after_work, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; resources read in place {} ({} MiB of their ranges); the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.ex.stats.mirror_moved_pages, self.ex.stats.mirror_blocks_freed, self.ex.stats.binds_after_work, self.ex.stats.in_place, self.ex.stats.in_place_bytes >> 20, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB", m.bytes >> 20)), self.ex.stats.marks_zeroed >> 20);
             }
         }
         self.last_rep = Some(cur);
@@ -14225,6 +14261,7 @@ impl Run {
             }
             Op::Write { addr, data, wd } => {
                 self.ex.gsync(0, addr);
+                mark_ever(&mut self.ever_w, addr, 4 * data.len() as u64);
                 let lw = label_watch();
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
@@ -14284,6 +14321,7 @@ impl Run {
             }
             Op::Fill { addr, bytes, value } => {
                 self.ex.order_why(1);
+                mark_ever(&mut self.ever_w, addr, bytes);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
@@ -14292,6 +14330,7 @@ impl Run {
             }
             Op::Copy { src, dst, bytes } => {
                 self.ex.order_why(2);
+                mark_ever(&mut self.ever_w, dst, bytes);
                 if alone() && alone_wb_on() {
                     self.wb_pending.push((dst, bytes));
                 }
@@ -14888,23 +14927,6 @@ impl Run {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
-                    {
-                        let (sn, su, on, ob) = self.ex.images.sys_census();
-                        let (mn, mp) = self.ex.mirror.sys_census();
-                        for (i, v) in [sn, su, on, ob, mn, mp * self.ex.mirror.page].into_iter().enumerate() {
-                            EXEC_SYS[i].store(v, Ordering::Relaxed);
-                        }
-                        // (Textures put in system memory as video memory was at its limit given back
-                        // once it has room again, 128 MiB every 4 flips at most, the least recently
-                        // used first: made again at their next use, in video memory.)
-                        if (sn > 0 || on > 0) && self.flips % 4 == 0 && ::native::gpu::vram_fits(512 << 20) {
-                            let te = Instant::now();
-                            let (n, b) = self.img.evict_spilled(&mut self.ex, 128 << 20);
-                            tp[1] += te.elapsed();
-                            EXEC_SYS[6].fetch_add(n, Ordering::Relaxed);
-                            EXEC_SYS[7].fetch_add(b, Ordering::Relaxed);
-                        }
-                    }
                     // (Video memory's peak named as it rises, 128 MiB at a time: what holds it then.)
                     if let Some((now, peak)) = ::native::gpu::mem_report_vram() {
                         if peak >= self.stats.vram_peak_said + (128 << 20) {
@@ -16052,7 +16074,8 @@ impl Run {
             }
         }
         if !m.res.is_empty() {
-            if let Err(e) = self.ex.place_res(d.w, &d.prog.plan, &mut rec, &m.res) {
+            let (imp, ew) = (self.imports.as_ref(), &self.ever_w);
+            if let Err(e) = self.ex.place_res_with(d.w, &d.prog.plan, &mut rec, &m.res, &|va, n| in_place_at(imp, ew, va, n)) {
                 self.rec_bufs[0] = rec;
                 return Ok(Err(e));
             }
@@ -16103,6 +16126,9 @@ impl Run {
                 clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
             }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
+            for &(a, n) in &d.wb {
+                mark_ever(&mut self.ever_w, a, n);
+            }
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
@@ -16408,6 +16434,9 @@ impl Run {
                 clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
             }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
+            for &(a, n) in &d.wb {
+                mark_ever(&mut self.ever_w, a, n);
+            }
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
@@ -16422,7 +16451,8 @@ impl Run {
         }
         let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         let t0 = Tick::now();
-        self.ex.place(d.w, &d.prog.plan, &mut rec)?;
+        let (imp, ew) = (self.imports.as_ref(), &self.ever_w);
+        self.ex.place_with(d.w, &d.prog.plan, &mut rec, &|va, n| in_place_at(imp, ew, va, n))?;
         let t1 = Tick::now();
         self.stats.t_place += t1 - t0;
         if !d.prog.layout.handles.is_empty() {
@@ -16741,6 +16771,9 @@ impl Run {
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
             wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.vs.0.hash, &d.wb);
+            for &(a, n) in &d.wb {
+                mark_ever(&mut self.ever_w, a, n);
+            }
             let marked = self.gfx.get(&key).and_then(|x| x.as_ref()).is_some_and(|g| g.marked);
             let r = exact_split(&d.wb, marked);
             self.wb_pending.extend_from_slice(&r);
@@ -16758,14 +16791,16 @@ impl Run {
         let writes = d.vs.0.plan.resources.iter().any(|r| r.written) || d.ps.as_ref().is_some_and(|x| x.0.plan.resources.iter().any(|r| r.written));
         let t_key = Tick::now();
         let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
-        self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
+        let (imp, ew) = (self.imports.as_ref(), &self.ever_w);
+        self.ex.place_with(d.vs.1, &d.vs.0.plan, &mut vrec, &|va, n| in_place_at(imp, ew, va, n))?;
         if !d.vs.0.layout.handles.is_empty() {
             self.img.prepare(&mut self.ex, &d.vs.0.layout, &vrec, d.vs.0.hash).map_err(|e| format!("vs {:016x}: its images: {e}", d.vs.0.hash))?;
         }
         let prec = match d.ps {
             Some((prog, w, rec)) => {
                 let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]), grave_on().then_some(&mut self.grave));
-                self.ex.place(w, &prog.plan, &mut rec)?;
+                let (imp, ew) = (self.imports.as_ref(), &self.ever_w);
+                self.ex.place_with(w, &prog.plan, &mut rec, &|va, n| in_place_at(imp, ew, va, n))?;
                 if !prog.layout.handles.is_empty() {
                     self.img.prepare(&mut self.ex, &prog.layout, &rec, prog.hash).map_err(|e| format!("ps {:016x}: its images: {e}", prog.hash))?;
                 }
@@ -17690,7 +17725,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ever_w: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -17733,11 +17768,6 @@ fn run(rx: Receiver<Msg>) {
                     g.tick(phys);
                 }
                 let budget = device_budget();
-                // (Video memory's limit for the gate, `::native::gpu::vram_fits`: the budget less a
-                // 32nd of it, at least 128 MiB, for the driver's own allocations between looks.)
-                if let Some((u, b)) = budget.filter(|b| b.1 > 0) {
-                    ::native::gpu::set_vram_limit(b.saturating_sub((b / 32).max(128 << 20)), u);
-                }
                 // (Alone mode: short of commit, the executor's video memory given back sooner
                 // instead of sitting out frames: it is the title's only GPU, and the submissions
                 // dropped while it sat out never wrote the labels the title waits on, which froze

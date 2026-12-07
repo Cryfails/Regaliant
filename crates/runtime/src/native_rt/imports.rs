@@ -394,6 +394,12 @@ impl Imports {
         (n > 0 && addr + n <= *e).then(|| (b.buffer, addr - s))
     }
 
+    /// The device address of `addr` in the import holding [addr, addr + n) whole.
+    pub fn covering_addr(&self, addr: u64, n: u64) -> Option<u64> {
+        let (&s, (e, b)) = self.live.range(..=addr).next_back()?;
+        (n > 0 && addr + n <= *e).then(|| b.address + (addr - s))
+    }
+
     /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
     /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
     /// New imports' table entries wait to be written (`entries`).

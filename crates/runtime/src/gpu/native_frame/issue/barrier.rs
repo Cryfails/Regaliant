@@ -154,6 +154,88 @@ pub fn image_step(state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags)
 // The recorder on the device
 // ---------------------------------------------------------------------------------------------
 
+/// The images the recorder holds in a layout a descriptor a shader wrote may not name, by what they would need.
+///
+/// A descriptor of the bindless table names a layout (`bindless::Table`): a sampled color view `SHADER_READ_ONLY_OPTIMAL` or `GENERAL`,
+/// a storage view `GENERAL`, a depth read view `DEPTH_STENCIL_READ_ONLY_OPTIMAL`. A command that reaches an image through a
+/// descriptor a shader wrote declares no use of it, so the image must already be in a layout such a descriptor names.
+#[derive(Default)]
+pub(crate) struct Watched {
+    /// Color images in an attachment or copy layout: no descriptor names it; `GENERAL` is the layout every kind names.
+    attach: HashMap<vk::Image, vk::ImageAspectFlags>,
+    /// Color images in `SHADER_READ_ONLY_OPTIMAL`: a storage descriptor does not name it.
+    read_only: HashMap<vk::Image, vk::ImageAspectFlags>,
+    /// Depth or stencil images in any layout but `DEPTH_STENCIL_READ_ONLY_OPTIMAL`.
+    depth: HashMap<vk::Image, vk::ImageAspectFlags>,
+}
+
+/// Which watch set an image in `layout` belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Watch {
+    None,
+    Attach,
+    ReadOnly,
+    Depth,
+}
+
+/// The watch set of an image of `aspect` resting in `layout`.
+pub(crate) fn watch_of(aspect: vk::ImageAspectFlags, layout: vk::ImageLayout) -> Watch {
+    if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        return if layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL { Watch::None } else { Watch::Depth };
+    }
+    match layout {
+        vk::ImageLayout::GENERAL => Watch::None,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => Watch::ReadOnly,
+        _ => Watch::Attach,
+    }
+}
+
+impl Watched {
+    /// The image is now in `layout`.
+    fn note(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, layout: vk::ImageLayout) {
+        self.attach.remove(&image);
+        self.read_only.remove(&image);
+        self.depth.remove(&image);
+        match watch_of(aspect, layout) {
+            Watch::None => {}
+            Watch::Attach => {
+                self.attach.insert(image, aspect);
+            }
+            Watch::ReadOnly => {
+                self.read_only.insert(image, aspect);
+            }
+            Watch::Depth => {
+                self.depth.insert(image, aspect);
+            }
+        }
+    }
+
+    /// The images to move before a command that reaches images through descriptors a shader wrote, with their aspect and the layout
+    /// to move them to (see [`VkRecorder::sync_unbounded_images`]). Empty when nothing the table can reach is out of its layout.
+    fn moves(&self, storage: bool) -> Vec<(vk::Image, vk::ImageAspectFlags, vk::ImageLayout)> {
+        use super::super::bindless::{reachable_among, reachable_depth_among, reachable_storage_among};
+        let mut out = Vec::new();
+        if !self.attach.is_empty() {
+            out.extend(reachable_among(self.attach.keys().copied()).into_iter().map(|i| (i, self.attach[&i], vk::ImageLayout::GENERAL)));
+        }
+        if storage && !self.read_only.is_empty() {
+            out.extend(reachable_storage_among(self.read_only.keys().copied()).into_iter().map(|i| (i, self.read_only[&i], vk::ImageLayout::GENERAL)));
+        }
+        if !self.depth.is_empty() {
+            out.extend(reachable_depth_among(self.depth.keys().copied()).into_iter().map(|i| (i, self.depth[&i], vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)));
+        }
+        out
+    }
+
+    fn take_moves(&mut self, storage: bool) -> Vec<(vk::Image, vk::ImageAspectFlags, vk::ImageLayout)> {
+        let moves = self.moves(storage);
+        for &(image, aspect, layout) in &moves {
+            self.note(image, aspect, layout);
+        }
+        moves
+    }
+}
+
 pub struct VkRecorder {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
@@ -163,9 +245,9 @@ pub struct VkRecorder {
     submitted: bool,
     hazards: Hazards,
     images: HashMap<vk::Image, ImgState>,
-    /// The color images now in a layout no read through a descriptor can have (an attachment's or a copy's), and their aspects: the
-    /// ones the bindless table can reach are put in GENERAL before a command that reads through a descriptor a shader wrote.
-    off_layout: HashMap<vk::Image, vk::ImageAspectFlags>,
+    /// The images now in a layout the descriptor a shader wrote may not name (`Watched`): the ones the bindless table can reach are
+    /// moved to the layout their descriptor names before a command that reads or writes through a descriptor a shader wrote.
+    watched: Watched,
     /// (buffer, guest base, length) of each arena run.
     runs: Vec<(vk::Buffer, u64, u64)>,
     written: Arc<Written>,
@@ -224,7 +306,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), off_layout: HashMap::new(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0 })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0 })
         }
     }
 
@@ -506,8 +588,8 @@ impl Recorder for VkRecorder {
         }
     }
 
-    fn would_sync_unbounded_images(&self) -> bool {
-        self.hazards.image_sync_owed() || (!self.off_layout.is_empty() && super::super::bindless::any_reachable(self.off_layout.keys().copied()))
+    fn would_sync_unbounded_images(&self, storage: bool) -> bool {
+        self.hazards.image_sync_owed() || !self.watched.moves(storage).is_empty()
     }
 
     /// Vulkan, "Memory Dependencies": a write is visible to a later read only through a dependency between them. A command that
@@ -515,19 +597,22 @@ impl Recorder for VkRecorder {
     /// cover that read; one global barrier (all writes to all reads and writes, the images being in one layout) does, and only
     /// when an image was written since the last one.
     ///
-    /// The layout of what such a read reaches: the descriptor says the layout (`bindless::Table::image`, one slot for each of
-    /// `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`), and Vulkan requires the image to be in it at the access. A color image the table
-    /// can reach that rests in an attachment or copy layout is moved to GENERAL here, all in one `vkCmdPipelineBarrier2`
-    /// (Vulkan, "Image Layouts": GENERAL supports all types of device access), outside any rendering instance. Cost: one barrier
-    /// per such command with the reachable images in those layouts (none when nothing is: the set is empty), and a layout
-    /// change back at the image's next attachment or copy use, which the walk records as for any change of use.
-    fn sync_unbounded_images(&mut self) {
-        let moved: Vec<(vk::Image, vk::ImageAspectFlags)> = if self.off_layout.is_empty() {
-            Vec::new()
-        } else {
-            let reach = super::super::bindless::reachable_among(self.off_layout.keys().copied());
-            reach.into_iter().filter_map(|i| self.off_layout.remove(&i).map(|a| (i, a))).collect()
-        };
+    /// The layout of what such a descriptor reaches: the descriptor says the layout (`bindless::Table::image`), and Vulkan requires
+    /// the image to be in it at the access. The images the table can reach are moved here, all in one `vkCmdPipelineBarrier2`
+    /// outside any rendering instance, before the command declares its own uses (`Watched::moves`):
+    /// * a color image in an attachment or copy layout, to `GENERAL` (a sampled view has a slot in it and in
+    ///   `SHADER_READ_ONLY_OPTIMAL`; Vulkan, "Image Layouts": `GENERAL` "supports all types of device access");
+    /// * with `storage` (the command stores through such a descriptor), a color image in `SHADER_READ_ONLY_OPTIMAL` that has a
+    ///   storage view, to `GENERAL` (Vulkan, "Storage Image": "The image subresources for a storage image must be in the
+    ///   VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR or VK_IMAGE_LAYOUT_TENSOR_ALIASING_ARM or VK_IMAGE_LAYOUT_GENERAL layout in order to
+    ///   access its data in a shader");
+    /// * a depth or stencil image that has a depth read slot, in any layout but `DEPTH_STENCIL_READ_ONLY_OPTIMAL`, to it (Vulkan,
+    ///   "Image Layouts": that layout allows read only access "in shaders as a sampled image"; the attachment layout allows
+    ///   access "as a depth/stencil attachment" only).
+    /// Cost: one barrier per such command with images to move (none when nothing is: the sets are empty), and a layout change back
+    /// at the image's next use, which the walk records as for any change of use.
+    fn sync_unbounded_images(&mut self, storage: bool) {
+        let moved = self.watched.take_moves(storage);
         if self.hazards.image_sync_owed() || !moved.is_empty() {
             self.begin();
             self.memory_barrier();
@@ -538,7 +623,7 @@ impl Recorder for VkRecorder {
         }
         let ib: Vec<vk::ImageMemoryBarrier2> = moved
             .iter()
-            .map(|&(image, aspect)| {
+            .map(|&(image, aspect, new)| {
                 let old = self.images.get(&image).map_or(vk::ImageLayout::UNDEFINED, |s| s.layout);
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -546,7 +631,7 @@ impl Recorder for VkRecorder {
                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                     .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
                     .old_layout(old)
-                    .new_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(new)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
@@ -554,9 +639,10 @@ impl Recorder for VkRecorder {
             })
             .collect();
         unsafe { ctx().device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
-        for &(image, _) in &moved {
-            self.images.insert(image, ImgState { layout: vk::ImageLayout::GENERAL, last: Some(Use::Write) });
-            super::super::bindless::note_layout(image, vk::ImageLayout::GENERAL);
+        for &(image, aspect, new) in &moved {
+            self.images.insert(image, ImgState { layout: new, last: Some(Use::Write) });
+            self.watched.note(image, aspect, new);
+            super::super::bindless::note_layout(image, new);
         }
     }
 
@@ -582,12 +668,8 @@ impl Recorder for VkRecorder {
         self.hazards.note_image(u);
         // The bindless key table tracks each slot's image layout (`layout_ok`), from the order recorded.
         super::super::bindless::note_layout(image, after.layout);
-        // A color image in a layout no descriptor read can have is watched (see `sync_unbounded_images`).
-        if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) || matches!(after.layout, vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL) {
-            self.off_layout.remove(&image);
-        } else {
-            self.off_layout.insert(image, aspect);
-        }
+        // An image in a layout a descriptor a shader wrote may not name is watched (see `sync_unbounded_images`).
+        self.watched.note(image, aspect, after.layout);
         let Some(s) = step else { return };
         let c = ctx();
         let (src_access, src_stage) = if s.after_write { (vk::AccessFlags2::MEMORY_WRITE, vk::PipelineStageFlags2::ALL_COMMANDS) } else { (vk::AccessFlags2::empty(), vk::PipelineStageFlags2::ALL_COMMANDS) };
@@ -842,6 +924,45 @@ mod tests {
         note_write(&runs, &at(a, 0xff8, 0x10), Use::Write, &mut dirty, &written);
         assert_eq!(dirty.ranges(), vec![(0x10_0100, 0x10_0120), (0x40_0000, 0x40_0010)]);
         assert!(written.overlaps(0x10_0100, 0x10_0120) && !written.overlaps(0x40_0000, 0x40_0010), "only a shader write makes the CPU view stale");
+    }
+
+    /// Which images the recorder watches for a descriptor a shader wrote: a color image in an attachment or copy layout, a color
+    /// image in `SHADER_READ_ONLY_OPTIMAL` (a storage descriptor does not name it), a depth or stencil image in any layout but
+    /// `DEPTH_STENCIL_READ_ONLY_OPTIMAL`; an image in `GENERAL` (every color descriptor names it) or in the depth read layout is not.
+    #[test]
+    fn the_watch_set_of_an_image_follows_the_layouts_its_descriptors_can_name() {
+        use vk::ImageLayout as L;
+        let (color, depth, both) = (vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+        for l in [L::COLOR_ATTACHMENT_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL, L::UNDEFINED] {
+            assert_eq!(watch_of(color, l), Watch::Attach, "{l:?}");
+        }
+        assert_eq!(watch_of(color, L::SHADER_READ_ONLY_OPTIMAL), Watch::ReadOnly);
+        assert_eq!(watch_of(color, L::GENERAL), Watch::None);
+        for aspect in [depth, both] {
+            for l in [L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, L::TRANSFER_DST_OPTIMAL, L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL] {
+                assert_eq!(watch_of(aspect, l), Watch::Depth, "{l:?}");
+            }
+            assert_eq!(watch_of(aspect, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL), Watch::None);
+        }
+        // The layout a recorded use leaves an image in is the one the watch is taken from: a read of a depth image is the read-only
+        // layout (not watched), a depth write the attachment one (watched), a shader write of color GENERAL (not watched).
+        assert_eq!(watch_of(both, layout_of(Use::Read, both)), Watch::None);
+        assert_eq!(watch_of(both, layout_of(Use::Depth { write: true }, both)), Watch::Depth);
+        assert_eq!(watch_of(color, layout_of(Use::Write, color)), Watch::None);
+        assert_eq!(watch_of(color, layout_of(Use::Read, color)), Watch::ReadOnly);
+        // An image is in one set at a time, and a table that reaches nothing moves nothing.
+        let mut w = Watched::default();
+        let (a, b) = (vk::Image::from_raw(1), vk::Image::from_raw(2));
+        w.note(a, color, L::COLOR_ATTACHMENT_OPTIMAL);
+        w.note(b, both, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        assert_eq!((w.attach.len(), w.read_only.len(), w.depth.len()), (1, 0, 1));
+        w.note(a, color, L::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!((w.attach.len(), w.read_only.len(), w.depth.len()), (0, 1, 1));
+        w.note(a, color, L::GENERAL);
+        w.note(b, both, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        assert_eq!((w.attach.len(), w.read_only.len(), w.depth.len()), (0, 0, 0));
+        w.note(a, color, L::SHADER_READ_ONLY_OPTIMAL);
+        assert!(w.moves(true).is_empty() && w.moves(false).is_empty(), "no table: nothing is reachable");
     }
 
     /// Not a check of the suite (needs a device): `cargo test ... recorder_on_the_device -- --ignored`. CP writes, a

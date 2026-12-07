@@ -35,7 +35,7 @@ use std::time::Duration;
 /// What the walk's registers start as: a value no packet wrote.
 pub(super) const UNSET: u32 = 0xDEAD_5E7F;
 
-const MAGIC: u32 = 0x3433_3231;
+pub(super) const MAGIC: u32 = 0x3433_3231;
 
 // ---------------------------------------------------------------------------------------------
 // Guest memory from the save

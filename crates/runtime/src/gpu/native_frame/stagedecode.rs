@@ -132,7 +132,7 @@ fn closed_prefix(insts: &[rdna::Inst]) -> bool {
 /// * A buffer the program reads or writes by format is converted by the card's own units (`FORMAT_NATIVE`): a vertex input
 ///   attribute or a texel buffer view, by what the code does with it (`translate::fmtplan`); the draw gives the unit the V#'s
 ///   format. A formatted access through a V# a shader wrote has no CPU words to give the unit: `desc_gpu_formatted_buffer_written`.
-///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`vertex_attr_class_unknown`, ...).
+///   A program whose formatted accesses no unit takes is the named refusal `fmtplan` gives (`buffer_format_d16_unsupported`, ...).
 /// * An image whose T# a shader of the frame wrote has the dimension its MIMG instructions name (RDNA 2 ISA, MIMG DIM) and the
 ///   class its use gives (`one_form_images`: unfiltered `NumClass::Any`, a filtered sample or a comparison float). A dimension
 ///   that is not one, or a table whose class no T# the CPU read gives, is a named refusal.
@@ -881,10 +881,11 @@ pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
 /// resource, and `type` 9 (2d) is among the 128-bit resources ("1D-tex, 2d-tex, 2d-msaa"). No text of the ISA says what an image
 /// instruction of DIM 2D-array does with a T# of type 2D (whether the slice is clamped to the view's layers, or what a 128-bit
 /// resource holds as its layers); Mesa's resource builder (`si_state.c`, `si_make_texture_descriptor`) fills `depth` with the last
-/// layer for 2D types too but says nothing of the instruction side. Nothing proves what the hardware does with a slice other than 0 of a 2D T#, so a 2D T# read with DIM 2D-array
-/// is the one-layer 2D-array view only where the code proves every slice operand is 0 (`translate::array_view_of_2d`,
-/// `analysis::Plan::slice_zero`: a constant move, `dim_agrees`); the other slices (an interpolated attribute, a loaded value)
-/// and every other pair stay the named refusal, counted here.
+/// layer for 2D types too but says nothing of the instruction side. A 2D T# read only with DIM 2D-array is the one-layer 2D-array
+/// view of its layer (`translate::array_view_of_2d`, `dim_agrees`), whose slice 0 is the texel the console reads (Vulkan,
+/// textures.adoc, layer selection); the translated shader checks every slice the code does not prove is 0 against the view's
+/// layers when it runs and names a lane outside as `image_slice_out_of_range` (`translate::mem::slice_guard`), so nothing is drawn
+/// as a guess unseen. Every other pair stays the named refusal, counted here.
 static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
 fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
@@ -904,14 +905,24 @@ pub fn take_type_dim() -> Vec<String> {
     v.into_iter().map(|(k, n)| format!("{k} n={n}")).collect()
 }
 
-/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where the code proves
-/// a 2D T# is read as the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image
-/// and the draw views the T# as a 2D array of layerCount 1 (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
-fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
+/// Whether the stage's translation in the store has the refusal ring the slice check writes to (`translate::slice_ring`): the stage
+/// is of the fixed layout (the spec says so, or this process reads and builds a store of bindless programs, whose records are all of
+/// it: `tool::set_bindless_records`, decided by the store's folder name) and is not batched. One relaxed atomic load.
+fn store_ring(spec: &Spec) -> bool {
+    !spec.batched && (spec.bindless || crate::gpu::native_pass::direct::store::tool::bindless_records())
+}
+
+/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where a 2D T# is read as
+/// the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image, checks the slices it
+/// cannot prove are 0 when it runs, and the draw views the T# as a 2D array of layerCount 1 (`ImageUses::array_form`). Any other
+/// pair is `image_type_not_dim`.
+fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts, ring: bool) -> bool {
     if f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim)) {
-        return true;
+        // A 2D T# the code also reads with the 2D-array DIM: the translation reads the one layer it is for the 2D-array instruction and
+        // checks the slice it does not prove is 0 as for the array view, so the same two conditions hold (`translate::slice_checked`).
+        return *dim != ImageDim::D2 || !f.dims.contains(&5) || translate::slice_checked(f, ring);
     }
-    if translate::array_view_of_2d(*dim, f) {
+    if translate::array_view_of_2d(*dim, f, ring) {
         *dim = ImageDim::D2Array;
         return true;
     }
@@ -921,13 +932,13 @@ fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
 /// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
-pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64) -> Result<(), &'static str> {
+pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, translate::MimgFacts)], compared: u64, ring: bool) -> Result<(), &'static str> {
     for (i, f) in facts {
         let Some(ResSpec::Image { dim, class, .. }) = resources.get_mut(*i) else { continue };
         if f.dims.is_empty() {
             continue;
         }
-        if !dim_agrees(dim, f) {
+        if !dim_agrees(dim, f, ring) {
             note_type_dim(*dim, &f.dims);
             return Err("image_type_not_dim");
         }
@@ -977,7 +988,8 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
         }
     }
     spec.addresses = addressable(&plan);
-    one_form_images(&mut spec.resources, &images, compared).map_err(str::to_string)
+    let ring = store_ring(spec);
+    one_form_images(&mut spec.resources, &images, compared, ring).map_err(str::to_string)
 }
 
 pub fn set_whole_rt(on: bool) {
@@ -1193,7 +1205,8 @@ impl NativeStages {
             StageKind::Vertex => spec.clip_planes = true,
             _ => one_form_mrt(&mut spec.mrt, &code.insts),
         }
-        one_form_images(&mut spec.resources, &planned.images, planned.compared).map_err(failed)?;
+        let ring = store_ring(&spec);
+        one_form_images(&mut spec.resources, &planned.images, planned.compared, ring).map_err(failed)?;
         Ok(Pre { code, planned, spec, facts })
     }
 
@@ -1394,7 +1407,7 @@ impl NativeStages {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;
-            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::ATTR_CLASS_UNKNOWN, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
+            if let Some(name) = [fr::LDS_TFE, fr::D16, fr::TEXEL_OFFSET_NOT_ELEMENT].into_iter().find(|n| *n == e) {
                 return failed(name);
             }
             static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -1501,13 +1514,14 @@ impl NativeStages {
         }
         if spec.resources.iter().any(|r| matches!(r, ResSpec::Image { .. })) {
             let planned = self.plan(&stage.code, spec.user_sgprs, spec.user_base).map_err(|r| r.name)?;
+            let ring = store_ring(&spec);
             for (i, facts) in &planned.images {
                 let Some(ResSpec::Image { dim, class, .. }) = spec.resources.get_mut(*i) else { continue };
                 if facts.dims.is_empty() {
                     continue;
                 }
                 let before = *dim;
-                if !dim_agrees(dim, facts) {
+                if !dim_agrees(dim, facts, ring) {
                     note_type_dim(*dim, &facts.dims);
                     return Err("image_type_not_dim");
                 }
@@ -1722,28 +1736,45 @@ mod tests {
         }
     }
 
-    /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) only where every slice is proven 0; a slice not
-    /// proven, a mixed DIM and any other pair keep `image_type_not_dim`.
+    /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) where every slice it does not prove is checked: each such
+    /// instruction is a form the translation checks (`slice_unguarded`) and the translation has the refusal ring. A proven slice needs
+    /// neither; any other instruction or layout, a mixed DIM and any other pair keep `image_type_not_dim`.
     #[test]
-    fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_only_with_a_proven_slice() {
-        let facts = |dims: &[u8], unproven: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven };
+    fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_slice_is_checked() {
+        // (unproven, unguarded)
+        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded };
         let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
-        let run = |dim, f| {
+        let run = |dim, f, ring| {
             let mut r = spec(dim);
-            let out = one_form_images(&mut r, &[(0, f)], 0);
+            let out = one_form_images(&mut r, &[(0, f)], 0, ring);
             (out, r)
         };
-        let (out, r) = run(ImageDim::D2, facts(&[5], false));
+        // An unproven slice of a checked form, with the ring: the view.
+        let (out, r) = run(ImageDim::D2, facts(&[5], true, false), true);
         assert_eq!(out, Ok(()));
         assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2Array, .. }));
-        assert_eq!(run(ImageDim::D2, facts(&[5], true)).0, Err("image_type_not_dim"));
-        // Another type with the 2D-array DIM, and a 2D T# read by DIM 1 as always.
-        assert_eq!(run(ImageDim::D3, facts(&[5], false)).0, Err("image_type_not_dim"));
-        let (out, r) = run(ImageDim::D2, facts(&[1], false));
+        // The same without the ring (a layout without one, or a batched translation): the named refusal, the dimension untouched.
+        let (out, r) = run(ImageDim::D2, facts(&[5], true, false), false);
+        assert_eq!(out, Err("image_type_not_dim"));
+        assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
+        // An unproven slice of a form nothing checks (a store, an atomic, any access of a written image), ring or not.
+        assert_eq!(run(ImageDim::D2, facts(&[5], true, true), true).0, Err("image_type_not_dim"));
+        assert_eq!(run(ImageDim::D2, facts(&[5], true, true), false).0, Err("image_type_not_dim"));
+        // A slice the code proves is 0 needs no check, so no ring.
+        assert_eq!(run(ImageDim::D2, facts(&[5], false, false), false).0, Ok(()));
+        // Another type with the 2D-array DIM, a mixed DIM, and a 2D T# read by DIM 1 as always.
+        assert_eq!(run(ImageDim::D3, facts(&[5], false, false), true).0, Err("image_type_not_dim"));
+        // A 2D T# read by DIM 1 and DIM 5 is one 2D image whose 2D-array instructions read its one layer: the slice is checked too.
+        assert_eq!(run(ImageDim::D2, facts(&[1, 5], true, false), true).0, Ok(()));
+        assert_eq!(run(ImageDim::D2, facts(&[1, 5], true, false), false).0, Err("image_type_not_dim"));
+        assert_eq!(run(ImageDim::D2, facts(&[1, 5], true, true), true).0, Err("image_type_not_dim"));
+        assert_eq!(run(ImageDim::D2, facts(&[1, 5], false, false), false).0, Ok(()));
+        assert_eq!(run(ImageDim::D2, facts(&[2, 5], true, false), true).0, Err("image_type_not_dim"));
+        let (out, r) = run(ImageDim::D2, facts(&[1], false, false), false);
         assert_eq!(out, Ok(()));
         assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
         // A 2D-array T# is as before.
-        assert_eq!(run(ImageDim::D2Array, facts(&[5], true)).0, Ok(()));
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, true), false).0, Ok(()));
     }
 
     const NOP: u32 = 0xBF80_0000;

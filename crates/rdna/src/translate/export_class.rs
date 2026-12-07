@@ -33,6 +33,19 @@ use crate::{bits, Enc, Ext, Inst, OP_EXEC_LO, OP_LITERAL};
 pub const IX_OTHER: u8 = 0;
 pub const IX_VERTEX: u8 = 1;
 pub const IX_INSTANCE: u8 = 2;
+/// An id register that also has a user SGPR added (`v_add_u32 vD, sK, vId`, K a user SGPR the program has not written): the register
+/// holds `IX_VERTEX` or `IX_INSTANCE` in its low two bits and, above them, `K - IX_USER_BASE + 1`. Only the SGPRs that fit
+/// (`IX_USER_COUNT`) are tracked; another SGPR's sum is `IX_OTHER`.
+pub const IX_USER_BASE: u16 = 8;
+pub const IX_USER_COUNT: u16 = 62;
+
+/// The id kind (`IX_VERTEX`, `IX_INSTANCE`, or `IX_OTHER`) and the user SGPR added to it, of an `St::ix` value.
+pub fn ix_split(ix: u8) -> (u8, Option<u16>) {
+    match ix >> 2 {
+        0 => (ix, None),
+        k => (ix & 3, Some(IX_USER_BASE + u16::from(k) - 1)),
+    }
+}
 
 /// Render target classes a value is valid for, a bit each.
 pub const F: u8 = 1;
@@ -106,6 +119,11 @@ struct St {
     fx: [u64; 256],
     /// What each VGPR holds when it is a hardware id the vertex stage starts with (`IX_*`).
     ix: [u8; 256],
+    /// The lanes `ix` is valid on (a write under a partial EXEC leaves the others' registers as they were).
+    ixl: [Lanes; 256],
+    /// The user SGPRs (`IX_USER_BASE` and up, a bit each) the program has not written since it started: they hold the words the
+    /// stage's user data gave.
+    su: u128,
     /// The value of each SGPR where the program's own scalar code makes it a constant of the stage's start state (`sk_step`).
     sk: [Option<u32>; 128],
 }
@@ -136,12 +154,16 @@ impl St {
             changed |= *b & !*a != 0;
             *a |= *b;
         }
-        for (a, b) in self.ix.iter_mut().zip(&o.ix) {
-            if *a != *b && *a != IX_OTHER {
-                *a = IX_OTHER;
+        for k in 0..256 {
+            if (self.ix[k] != o.ix[k] || self.ixl[k] != o.ixl[k]) && self.ix[k] != IX_OTHER {
+                self.ix[k] = IX_OTHER;
+            self.ixl[k] = Lanes::Top;
+                self.ixl[k] = Lanes::Top;
                 changed = true;
             }
         }
+        changed |= self.su & !o.su != 0;
+        self.su &= o.su;
         for (a, b) in self.sk.iter_mut().zip(&o.sk) {
             if *a != *b && a.is_some() {
                 *a = None;
@@ -172,6 +194,23 @@ impl St {
     /// The lanes EXEC holds now.
     fn cur_exec(&self) -> Lanes {
         if self.full { Lanes::Full } else { self.exec }
+    }
+
+    /// Sets the id register `d` to `i` after a write (`old`: what it held before and where): whole where the write ran on every lane,
+    /// kept where it held the same, else valid on the lanes the write ran on when they are named.
+    fn set_ix(&mut self, d: usize, i: u8, old: (u8, Lanes), was_full: bool) {
+        let cur = self.cur_exec();
+        (self.ix[d], self.ixl[d]) = if i == IX_OTHER {
+            (IX_OTHER, Lanes::Top)
+        } else if was_full {
+            (i, Lanes::Full)
+        } else if old.0 == i && cur.within(old.1) {
+            (i, old.1)
+        } else if cur != Lanes::Top {
+            (i, cur)
+        } else {
+            (IX_OTHER, Lanes::Top)
+        };
     }
 
     /// Forgets every lane set made by the instruction at `pc`: it is made again.
@@ -333,8 +372,10 @@ fn exec_after(st: &mut St, name: &str, a: u16, b: u16, d: u16, pc: u32) {
     st.exec = lanes;
 }
 
-/// The hardware id a `v_add_u32` (VOP2, no extension) of an id register and a scalar that is the constant 0 leaves in its destination.
-fn zero_add_of_id(st: &St, ins: &Inst, name: &str) -> Option<u8> {
+/// The id register value a `v_add_u32` (VOP2, no extension) of an id register and a scalar leaves in its destination: the id itself
+/// when the scalar is the constant 0, and the id with that user SGPR added (`ix_split`) when the scalar is a user SGPR the program has
+/// not written, so it holds the word the stage's user data gave (a base vertex or base instance the game adds itself).
+fn id_add_of(st: &St, ins: &Inst, name: &str) -> Option<u8> {
     if ins.enc != Enc::Vop2 || !matches!(name, "v_add_u32" | "v_add_nc_u32") || !matches!(ins.ext, Ext::None) {
         return None;
     }
@@ -343,7 +384,37 @@ fn zero_add_of_id(st: &St, ins: &Inst, name: &str) -> Option<u8> {
         return None;
     }
     let ix = st.ix[(b - 256) as usize & 255];
-    (ix != IX_OTHER && sk_value(&st.sk, ins, a) == Some(0)).then_some(ix)
+    if ix == IX_OTHER || ix >> 2 != 0 {
+        return None;
+    }
+    if sk_value(&st.sk, ins, a) == Some(0) {
+        return Some(ix);
+    }
+    (IX_USER_BASE..IX_USER_BASE + IX_USER_COUNT).contains(&a).then(|| ()).filter(|_| st.su >> a & 1 != 0)?;
+    Some(ix | (((a - IX_USER_BASE + 1) as u8) << 2))
+}
+
+/// The user SGPRs the stage starts with (`St::su`).
+fn user_sgprs() -> u128 {
+    ((1u128 << IX_USER_COUNT) - 1) << IX_USER_BASE
+}
+
+/// `St::su` after an instruction: the user SGPRs it may write are no longer the stage's words.
+fn su_step(su: &mut u128, ins: &Inst) {
+    if *su == 0 {
+        return;
+    }
+    let name = ins.base_name().unwrap_or("");
+    let loaded = (ins.enc == Enc::Smem && (name.starts_with("s_load") || name.starts_with("s_buffer_load"))).then(|| (ins.sdst(), ins.sdst() + load_width(name)));
+    for s in IX_USER_BASE..IX_USER_BASE + IX_USER_COUNT {
+        let hit = match loaded {
+            Some((lo, hi)) => (lo..hi).contains(&s),
+            None => super::writes_sgpr(ins, s),
+        };
+        if hit {
+            *su &= !(1u128 << s);
+        }
+    }
 }
 
 /// The value of a scalar source operand where it is a constant: an SGPR the stage's own start state and scalar code made one, an inline
@@ -418,8 +489,9 @@ fn sk_step(sk: &mut [Option<u32>; 128], ins: &Inst) {
 fn step(st: &mut St, ins: &Inst, ids: &[u32]) {
     let name = ins.base_name().unwrap_or("");
     // (The scalar constants before the instruction decide the vector add of a hardware id below.)
-    let zero_add = zero_add_of_id(st, ins, name);
+    let zero_add = id_add_of(st, ins, name);
     sk_step(&mut st.sk, ins);
+    su_step(&mut st.su, ins);
     match ins.enc {
         Enc::Sop2 => {
             let (d, a, b) = (ins.sdst(), ins.ssrc0(), ins.ssrc1());
@@ -505,11 +577,11 @@ fn step(st: &mut St, ins: &Inst, ids: &[u32]) {
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p => {
             let was_full = st.full;
             let d = ins.vdst() as usize & 255;
-            let old_ix = st.ix[d];
+            let old_ix = (st.ix[d], st.ixl[d]);
             valu(st, ins, name);
             // `v_add_u32 vD, 0, vS` (the zero a constant scalar): vD is what vS was, an id still.
             if let Some(i) = zero_add {
-                st.ix[d] = if was_full || old_ix == i { i } else { IX_OTHER };
+                st.set_ix(d, i, old_ix, was_full);
             }
         }
         Enc::Ds => {
@@ -620,7 +692,7 @@ fn valu(st: &mut St, ins: &Inst, name: &'static str) {
             // A DPP result of a lane its masks or an invalid source disable keeps the old value.
             let c = if dpp { meet(c, old) } else { c };
             let d = ins.vdst() as usize & 255;
-            let (old_ix, was_full) = (st.ix[d], st.full);
+            let (old_ix, was_full) = ((st.ix[d], st.ixl[d]), st.full);
             let from = |st: &St, op: u16| if (256..512).contains(&op) { (st.fx[(op - 256) as usize], st.ix[(op - 256) as usize]) } else { (0, IX_OTHER) };
             let (mut f, mut i) = if odd || dpp { (0, IX_OTHER) } else { from(st, src0_of(ins)) };
             if name == "v_cndmask_b32" && !odd && !dpp {
@@ -634,7 +706,7 @@ fn valu(st: &mut St, ins: &Inst, name: &'static str) {
             // The copy of an id or of a load's result is that id or that result.
             st.fx[d] |= f;
             if name == "v_mov_b32" {
-                st.ix[d] = if was_full || old_ix == i { i } else { IX_OTHER };
+                st.set_ix(d, i, old_ix, was_full);
             }
         }
         _ => {
@@ -671,7 +743,7 @@ pub fn slot_classes_causes(code: &[Inst], cause: &mut dyn FnMut(usize, &'static 
     }
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
-    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256], fx: [0; 256], ix: [IX_OTHER; 256], sk: [None; 128] };
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256], fx: [0; 256], ix: [IX_OTHER; 256], ixl: [Lanes::Top; 256], su: 0, sk: [None; 128] };
     let mut entry: Vec<Option<St>> = vec![None; nb];
     entry[0] = Some(start);
     let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
@@ -776,6 +848,8 @@ pub struct Access {
     /// `IX_VERTEX` or `IX_INSTANCE` when the index register (`idxen`) holds that hardware id unchanged on every path, else
     /// `IX_OTHER`.
     pub index: u8,
+    /// With `index`: the user SGPR added to the id (`v_add_u32 vD, sK, vId`; the stage's own user data word, unwritten by the program).
+    pub base: Option<u16>,
     /// The class the data is used as (a load: its consumers; a store: its producers): `F`, `S` or `U`; `ALL` or `I` when the
     /// code does not say or says two.
     pub class: u8,
@@ -866,6 +940,7 @@ pub fn fetch_accesses(code: &[Inst], vertex: bool) -> Vec<Access> {
             tfe: bits(ins.w1, 23, 1) != 0,
             srsrc: ins.buf_srsrc(),
             index: IX_OTHER,
+            base: None,
             class: ALL,
         });
     }
@@ -875,16 +950,19 @@ pub fn fetch_accesses(code: &[Inst], vertex: bool) -> Vec<Access> {
     let cfg = Cfg::new(code);
     let nb = cfg.starts.len();
     let mut ix = [IX_OTHER; 256];
+    let mut ixl = [Lanes::Top; 256];
     if vertex {
         ix[5] = IX_VERTEX;
         ix[8] = IX_INSTANCE;
+        ixl[5] = Lanes::Full;
+        ixl[8] = Lanes::Full;
     }
     let mut sk = [None; 128];
     if vertex {
         // The merged wave info of the stage's one wave (`mem::stage_inputs`).
         sk[3] = Some(super::mem::NGG_WAVE_INFO);
     }
-    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256], fx: [0; 256], ix, sk };
+    let start = St { v: [ALL; 256], s: [ALL; 128], why: [""; 256], full: true, masks: 0, exec: Lanes::Full, sym: [Lanes::Top; 108], fresh: [None; 256], fx: [0; 256], ix, ixl, su: user_sgprs(), sk };
     let mut entry: Vec<Option<St>> = vec![None; nb];
     entry[0] = Some(start);
     let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::from([0]);
@@ -935,7 +1013,11 @@ pub fn fetch_accesses(code: &[Inst], vertex: bool) -> Vec<Access> {
                     accesses[a].class = c;
                 }
                 if accesses[a].idxen {
-                    accesses[a].index = st.ix[ins.buf_vaddr() as usize & 255];
+                    // (An id register holds the id on the lanes its write ran on: the access runs on lanes within them.)
+                    let r = ins.buf_vaddr() as usize & 255;
+                    if st.cur_exec().within(st.ixl[r]) {
+                        (accesses[a].index, accesses[a].base) = ix_split(st.ix[r]);
+                    }
                 }
             }
             step(&mut st, ins, &ids);
@@ -1186,6 +1268,31 @@ mod tests {
         let or0 = sop2(or, 106, 107, 107);
         let ored = program(&[&wave, &[or0], &[sum], &ld, &[END]]);
         assert_eq!(fetch_accesses(&ored, true)[0].index, IX_VERTEX);
+    }
+
+    /// An id plus a user SGPR the program has not written is the id with that base; a written one, a system SGPR (below the user data)
+    /// or a sum of two ids is not.
+    #[test]
+    fn an_id_plus_an_unwritten_user_sgpr_is_the_id_with_that_base() {
+        let load = name_of("buffer_load_format_x", Enc::Mubuf) as u32;
+        let add = name_of("v_add_u32", Enc::Vop2);
+        let movs = name_of("s_mov_b32", Enc::Sop1);
+        let ld = mubuf(load, false, true, 0, 0, 4, 0, 128);
+        let sum = vop2(add, 0, 8, 5);
+        let a = fetch_accesses(&program(&[&[sum], &ld, &[END]]), true);
+        assert_eq!((a[0].index, a[0].base), (IX_VERTEX, Some(8)));
+        // The instance id with s11.
+        let a = fetch_accesses(&program(&[&[vop2(add, 0, 11, 8)], &ld, &[END]]), true);
+        assert_eq!((a[0].index, a[0].base), (IX_INSTANCE, Some(11)));
+        // Written first: the program's own value, not the stage's word.
+        let wr = 0xBE80_0000 | (movs as u32) << 8 | 8 << 16 | 129;
+        let a = fetch_accesses(&program(&[&[wr], &[sum], &ld, &[END]]), true);
+        assert_eq!((a[0].index, a[0].base), (IX_OTHER, None));
+        // A system SGPR (s2 is not user data) and not the vertex stage.
+        let a = fetch_accesses(&program(&[&[vop2(add, 0, 2, 5)], &ld, &[END]]), true);
+        assert_eq!(a[0].index, IX_OTHER);
+        let a = fetch_accesses(&program(&[&[sum], &ld, &[END]]), false);
+        assert_eq!(a[0].index, IX_OTHER);
     }
 
     /// A branch that rewrites the id on one path leaves the index unknown after the join.

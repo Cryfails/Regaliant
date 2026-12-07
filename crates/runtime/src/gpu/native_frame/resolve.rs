@@ -243,11 +243,24 @@ impl Job {
         Job { purposes: [super::bindless::Purpose::Storage as u8, 0, 0], ..Job::image(words, out, binding) }
     }
 
+    /// Whether the job resolves a T# a program stores to (`storage_image`): its descriptor names `GENERAL`.
+    pub fn is_storage_image(&self) -> bool {
+        self.kind == Kind::Image && self.purposes[0] == super::bindless::Purpose::Storage as u8
+    }
+
     /// A T# (8 words) that is one entry of an image table: as `image`, and a T# the device cannot have (no key, or not the stored
     /// program's kind of view) is the null slot with no ring entry. The table has entries no lane picks; the shader's own refusal
     /// names the entry when a lane selects it. The slot index goes to `out`, an entry of the command's table block.
     pub fn table_entry(words: Vec<Src>, out: u32, binding: u32) -> Job {
         Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..Job::image(words, out, binding) }
+    }
+
+    /// An entry of a table of no one class (`translate::TABLE_CLASS_SHIFT`): the device takes the view of the T# in whichever array of
+    /// the program's dimension its class puts it in (`binding` is the program's array of the float class, whose dimension the job
+    /// names in `out2`), and writes the view's index with its class above the class shift.
+    pub fn table_entry_classed(words: Vec<Src>, out: u32, binding: u32) -> Job {
+        let dim = super::bindless::array_dim_class(binding).map_or(u32::MAX, |(d, _)| d);
+        Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY | rdna::kernels::JOB_FLAG_TABLE_CLASSED, out2: dim, ..Job::image(words, out, binding) }
     }
 
     /// An S# (4 words).

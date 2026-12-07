@@ -14,7 +14,7 @@
 
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
-use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
+use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -521,6 +521,17 @@ impl Host for QueueHost {
 // Draws and dispatches reach the consumers
 // ---------------------------------------------------------------------------------------------
 
+/// `--compare-gimg` only: what the consumer said of the command (nothing without the table).
+fn note_verdict(unrun: &mut Unrun, cmd: u64, v: &Verdict, tainted: bool) {
+    if let Some(n) = unrun.notes.as_mut().and_then(|n| n.get_mut(&cmd)) {
+        n.verdict = match v {
+            Verdict::Done if tainted => "tainted".to_string(),
+            Verdict::Done => "done".to_string(),
+            Verdict::Skip(name) | Verdict::SkipDetail(name, _) => (*name).to_string(),
+        };
+    }
+}
+
 fn is_dispatch(opcode: u32) -> bool {
     matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
 }
@@ -554,8 +565,12 @@ impl CommandHook for Hook {
         w.flush_pending();
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
+        if let Some(n) = w.unrun.notes.as_mut() {
+            n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "draw", packet: at.packet, ..CmdNote::default() });
+        }
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
         let tainted = w.unrun.taint.is_tainted(at.cmd());
+        note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));
         }
@@ -580,12 +595,16 @@ impl DispatchSink for DispatchAdapter {
         w.flush_pending();
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
+        if let Some(n) = w.unrun.notes.as_mut() {
+            n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "dispatch", packet: at.packet, program: format!("cs={program:x}"), ..CmdNote::default() });
+        }
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             dispatch.dispatch(at, d, program, regs, cx)
         });
         let tainted = w.unrun.taint.is_tainted(at.cmd());
+        note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
         }

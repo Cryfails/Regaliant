@@ -464,6 +464,24 @@ pub struct Unrun {
     pub ranged_cmds: Vec<u64>,
     /// The taint book of the run (see `taint.rs`).
     pub taint: super::taint::Taint,
+    /// Replay test tool (`--compare-gimg`), None otherwise: what each command the walk met is (`CmdNote`), by command key. Nothing
+    /// reads it but the comparison table; a live engine and a plain replay never set it.
+    pub notes: Option<std::collections::BTreeMap<u64, CmdNote>>,
+}
+
+/// One command of the walk as `--compare-gimg` names it.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct CmdNote {
+    /// The place in the walk's order (0 for the first command met).
+    pub order: u64,
+    /// `draw` or `dispatch`.
+    pub kind: &'static str,
+    /// The packet's guest address.
+    pub packet: u64,
+    /// The program: a draw's pair (code hashes of its stages and the shared store's key), a dispatch's code hash.
+    pub program: String,
+    /// What the consumer said of the command: `done`, `tainted` or the refusal name.
+    pub verdict: String,
 }
 
 impl Unrun {
@@ -614,6 +632,17 @@ impl<'a> UnrunBook<'a> {
     pub fn note_image(&mut self, r: GuestRange) {
         if let Some(u) = self.0.as_deref_mut() {
             u.note_image(r);
+        }
+    }
+
+    /// Names the program of the command the walk is at in the `--compare-gimg` table; nothing without a book or without the table.
+    /// `text` runs only when the table is on.
+    pub fn note_program(&mut self, text: impl FnOnce() -> String) {
+        if let Some(u) = self.0.as_deref_mut() {
+            let cmd = u.cmd;
+            if let Some(n) = u.notes.as_mut().and_then(|n| n.get_mut(&cmd)) {
+                n.program = text();
+            }
         }
     }
 
@@ -823,6 +852,25 @@ pub struct DumpFacts {
     pub start_holes: Vec<String>,
 }
 
+/// What `--compare-gimg` asks of the image store about the image built at a guest base.
+#[derive(Clone, Debug)]
+pub struct CompareFacts {
+    pub image: vk::Image,
+    pub format: vk::Format,
+    /// Every aspect of the image.
+    pub aspect: vk::ImageAspectFlags,
+    /// Size of level 0, mip levels and array layers the image was built with; a volume's depth (0: not a volume).
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+    pub layers: u32,
+    pub volume_depth: u32,
+    /// The commands (`At::cmd` keys; `Unrun::NO_CMD` for none) whose recorded work wrote any level or layer this frame.
+    pub writers: Vec<u64>,
+    /// A refused or skipped writer of some level or layer is not followed by a recorded write.
+    pub refused_writer: bool,
+}
+
 /// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its
 /// guest base, so a texture read after a target or a compute write in this frame is the same image. Contents of
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
@@ -999,6 +1047,17 @@ pub trait ImageStore {
     fn dump_facts(&self, base: u64, level: u32, layer: u32) -> Option<DumpFacts> {
         let _ = (base, level, layer);
         None
+    }
+    /// Replay test tool (`--compare-gimg`): the image built at `base` as a whole, with every command that wrote any of its levels
+    /// and layers this frame. None: no image at `base`, or the store keeps no writer log. None by default.
+    fn compare_facts(&self, base: u64) -> Option<CompareFacts> {
+        let _ = base;
+        None
+    }
+    /// Replay test tool (`--compare-gimg`): the images (by guest base) each command read through a texture this frame, by command
+    /// key. Empty by default and when the writer log is off.
+    fn command_reads(&self) -> std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> {
+        std::collections::BTreeMap::new()
     }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
     /// far as the save does not prove them (unproven contents, DCC, depth, HTILE, stencil), each with the surface's

@@ -2805,6 +2805,7 @@ impl DrawLane {
         };
         let rt = if instance_slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
         let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
+        cx.unrun.note_program(|| format!("vs={:x} ps={} key={}", key.vertex, key.pixel.map_or("-".to_string(), |p| format!("{p:x}")), key.key.map_or("-".to_string(), |k| format!("{k:x}"))));
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
         match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {

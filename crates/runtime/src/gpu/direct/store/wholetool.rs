@@ -216,6 +216,22 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
             let (before, after) = (rdna::translate::mrt_location_count(&untyped_all, u32::from(e.facts.exports)), rdna::translate::mrt_location_count(&typed, u32::from(e.facts.exports)));
             before_over += u32::from(before > lim);
             after_over += u32::from(after > lim);
+            // The stages the draw cannot map (`mrt_untyped_over_locations`): the code hash, each exported slot's export format,
+            // class and the opcode that left it unknown, so the reason is on the line; `DS_OVER_DUMP=1` adds the code.
+            if after > lim {
+                let slots: Vec<String> = (0..8).filter(|&n| e.facts.exports >> n & 1 != 0).map(|n| {
+                    let cause = e.facts.causes.iter().find(|&&(c, _)| c == n).map_or("-", |&(_, name)| name);
+                    format!("{n}:fmt{}:class{}:{cause}", fmt(n), typed[n].class)
+                }).collect();
+                println!("A7 WHOLE_OVER_STAGE ps={:016x} locations={after} slots=[{}]", e.stage.code_hash, slots.join(","));
+                if std::env::var("DS_OVER_DUMP").is_ok() {
+                    if let Ok(insts) = rdna::decode_program(&e.stage.code) {
+                        for i in &insts {
+                            println!("  {:4x}: {}", i.pc, rdna::disasm(i));
+                        }
+                    }
+                }
+            }
             (max_before, max_after) = (max_before.max(before), max_after.max(after));
             *after_hist.entry(after).or_default() += 1;
             for n in (0..8).filter(|&n| e.facts.exports >> n & 1 != 0 && rdna::translate::mrt_untyped(fmt(n))) {
@@ -304,10 +320,13 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
     {
         use rdna::translate::semantic as sem;
         use super::super::store_id::{recorded_semantics, semantic_ps_input_controls};
-        let (mut absent, mut over, mut no_arrays, mut max_sem, mut max_out) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut absent, mut unpadded, mut over, mut no_arrays, mut max_sem, mut max_out) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         let mut before: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut after: BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>> = BTreeMap::new();
         let mut vs_after: BTreeMap<usize, BTreeSet<Vec<(u8, u8)>>> = BTreeMap::new();
+        let mut exported: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut absent_by: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut absent_stage: BTreeMap<(usize, u32), BTreeSet<usize>> = BTreeMap::new();
         for (v, p) in set.all_pairs() {
             let (vh, ph) = (&all[v].stage.view.header, &all[p].stage.view.header);
             let (Some(outputs), Some(inputs)) = (recorded_semantics(vh), recorded_semantics(ph)) else {
@@ -320,18 +339,32 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
                 before.entry(p).or_default().insert(old);
             }
             vs_after.entry(v).or_default().insert(sem::out_semantics(&outputs));
+            exported.insert(v, sem::out_semantics(&outputs).iter().filter(|&&(p, _)| p != sem::ZERO_PARAM).count());
+            if sem::presence(&outputs, &inputs).count_ones() as usize != inputs.len().min(32) {
+                absent += 1;
+                let have: BTreeSet<u32> = outputs.iter().map(|w| w & 0xFF).collect();
+                for &w in inputs.iter().filter(|&&w| !have.contains(&(w & 0xFF))) {
+                    *absent_by.entry((w & 0xFF, (w >> 28) & 3)).or_default() += 1;
+                    absent_stage.entry((v, w & 0xFF)).or_default().insert(p);
+                }
+            }
             match sem::check(&outputs, &inputs).and_then(|()| sem::ps_inputs(&inputs)) {
                 Ok(now) => {
                     after.entry(p).or_default().insert(now);
                 }
-                Err(sem::ABSENT) => absent += 1,
+                Err(sem::ABSENT) => unpadded += 1,
                 Err(sem::OVER_LOCATIONS) => over += 1,
                 Err(_) => {}
             }
         }
+        println!("A7 WHOLE_AXIS semantic_absent_inputs (semantic:DEFAULT_VAL=pairs): {}; vertex_stages_with_an_absent_semantic={} distinct_absent_semantics={}",
+            absent_by.iter().map(|((s, d), n)| format!("{s}:{d}={n}")).collect::<Vec<_>>().join(","),
+            absent_stage.keys().map(|k| k.0).collect::<BTreeSet<_>>().len(), absent_by.keys().map(|k| k.0).collect::<BTreeSet<_>>().len());
+        println!("A7 WHOLE_AXIS semantic_vertex_exports: vertex_stages={} exported_semantics: avg={:.1} max={} written_zero_by_the_interface_each=limit-exported (limit={})",
+            exported.len(), exported.values().sum::<usize>() as f64 / exported.len().max(1) as f64, exported.values().max().copied().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
         let worst = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().map(|s| s.len()).max().unwrap_or(0);
         let more = |m: &BTreeMap<usize, std::collections::HashSet<Vec<rdna::translate::PsInput>>>| m.values().filter(|s| s.len() > 1).count();
-        println!("A7 WHOLE_AXIS semantic_interface: pairs={} pixel_stages_variants_before: stages_with_more_than_one={} max={}; after: stages_with_more_than_one={} max={}; vertex_stages_variants_after: max={};             max_semantic={max_sem} max_output_semantic={max_out} limit={}; pairs_ps_input_semantic_absent={absent} pairs_semantic_over_locations={over} pairs_without_semantic_arrays={no_arrays}",
+        println!("A7 WHOLE_AXIS semantic_interface: pairs={} pixel_stages_variants_before: stages_with_more_than_one={} max={}; after: stages_with_more_than_one={} max={}; vertex_stages_variants_after: max={};             max_semantic={max_sem} max_output_semantic={max_out} limit={}; pairs_with_inputs_the_vertex_stage_lacks(DEFAULT_VAL by the presence word)={absent} pairs_ps_input_semantic_absent={unpadded} pairs_semantic_over_locations={over} pairs_without_semantic_arrays={no_arrays}",
             set.all_pairs().len(), more(&before), worst(&before), more(&after), worst(&after), vs_after.values().map(|s| s.len()).max().unwrap_or(0), sem::SEMANTIC_LOCATIONS);
     }
     let by_cap: Vec<String> = [1u64, 2, 4, 16, 64, 256, 1024, 4096].iter().map(|&cap| {

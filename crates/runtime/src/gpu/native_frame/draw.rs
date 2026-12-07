@@ -288,8 +288,17 @@ pub struct StageIo {
     /// image, whatever form the program is in (a form with a concrete class never reads it).
     pub class_agnostic: std::sync::Arc<[usize]>,
     /// A vertex stage translated with `Spec::clip_planes`: the dword of `sgpr_data` that holds the clip control
-    /// (`rdna::translate::clip_info_offset`), which the draw writes from PA_CL_CLIP_CNTL (`drawstate::clip_plane_bits`).
+    /// (`rdna::translate::clip_info_offset`), which the draw writes from PA_CL_CLIP_CNTL (`drawstate::clip_plane_bits`). This
+    /// is the offset of the plain form (this stage's decode is made in it); the fixed layout holds it at `fixed_end`.
     pub clip_info: Option<usize>,
+    /// The dword after the stage's data, its bind block and its table block (`rdna::translate::sgpr_data_dwords_bindless`):
+    /// where the fixed layout's shader reads the clip control and the presence word (`clip_info_offset`,
+    /// `presence_info_offset` with `bindless`). The stage here is decoded in the plain form, so those two offsets of `StageIo`
+    /// are the plain form's; a draw of the fixed layout writes them at this one.
+    pub fixed_end: usize,
+    /// A pixel stage: the dword of `sgpr_data` that holds the presence word (`rdna::translate::presence_info_offset`), which the
+    /// draw writes from `StagePair::presence`.
+    pub presence_at: Option<usize>,
     /// A pixel stage with colour slots that write more than one output class (`rdna::translate::mrt_multi`, exported): the slots
     /// (bit each), the output classes each writes (a bit per class: 0 float, 1 sint, 2 uint; `mrt_slot_classes`), the first
     /// output Location of every slot (`rdna::translate::mrt_locations`) and how many Locations the stage's colour outputs take.
@@ -343,6 +352,8 @@ impl StageIo {
             ring_global: false,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
+            fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
+            presence_at: None,
             mrt_split: 0,
             mrt_classes: [0; 8],
             mrt_at: [0; 8],
@@ -400,6 +411,8 @@ impl StageIo {
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
+            fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
+            presence_at: (tr.spec.stage == tr::Stage::Fragment).then(|| tr::presence_info_offset(&tr.plan, tr.spec.bindless) as usize),
             mrt_split: (0..8u8).filter(|&n| tr::mrt_multi(&tr.spec.mrt[n as usize]) && tr.out.mrt_mask >> n & 1 != 0).fold(0, |m, n| m | 1 << n),
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
             mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
@@ -450,6 +463,9 @@ pub struct StagePair {
     /// whole-game set, or no stage of the pair has a typed buffer. Err: the name of the buffer the form has none for.
     pub key_rt: Option<Result<u64, &'static str>>,
     pub key_rt_indirect: Option<Result<u64, &'static str>>,
+    /// The pixel stage's presence word (`rdna::translate::semantic::presence`): bit `i` is set when the vertex stage writes the
+    /// semantic of pixel input `i`. The draw writes it at the pixel stage's `StageIo::presence_at`.
+    pub presence: u32,
 }
 
 impl StagePair {
@@ -2879,10 +2895,19 @@ impl DrawLane {
             }
             // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
             if let Some(at) = io.clip_info {
+                let at = if program.bindless { io.fixed_end } else { at };
                 if data.len() <= at {
                     data.resize(at + 1, 0);
                 }
                 data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810));
+            }
+            // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
+            if let Some(at) = io.presence_at {
+                let at = if program.bindless { io.fixed_end } else { at };
+                if data.len() <= at {
+                    data.resize(at + 1, 0);
+                }
+                data[at] = pair.presence;
             }
             // A stage that reads its buffers by address has the zero page's address in the address block's header.
             if io.addressing.on {

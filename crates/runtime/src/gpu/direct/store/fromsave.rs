@@ -407,6 +407,19 @@ fn record_of(
     Ok((program, vs_header, ps_header, controls, push))
 }
 
+/// The presence word of a draw's pair (`rdna::translate::semantic::presence`, written at `presence_info_offset` of the pixel
+/// stage's data): bit `i` is set when the vertex stage's output words have the semantic of pixel input `i`. Read from the two
+/// shader objects' saved headers (the same words the canonical program's semantic interface is made from). All ones when either
+/// stage has no header or no semantic arrays: the registers' interface then holds no input chosen by presence.
+pub(crate) fn semantic_presence(vs_header: Option<u64>, ps_header: Option<u64>) -> u32 {
+    let (Some(vs), Some(ps)) = (vs_header, ps_header) else { return u32::MAX };
+    let (Some(vs), Some(ps)) = (capture::saved_header(vs, NGG_PGM_LO), capture::saved_header(ps, PS_PGM_LO)) else { return u32::MAX };
+    match (super::super::store_id::recorded_semantics(&vs), super::super::store_id::recorded_semantics(&ps)) {
+        (Some(outputs), Some(inputs)) => rdna::translate::semantic::presence(&outputs, &inputs),
+        _ => u32::MAX,
+    }
+}
+
 /// The shared store's key of the pair a draw's stages make (`shared::SharedKey`), for a lookup: the record `add`
 /// makes, made canonical as the build makes it, without keeping anything. Err is the name the lookup answers: a pair
 /// with no record is `store_miss` (as in a store built from the saved frame), a record the build cannot make

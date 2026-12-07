@@ -343,8 +343,33 @@ pub struct PsInput {
     /// Vertex parameter index feeding this attribute (SPI_PS_INPUT_CNTL.OFFSET).
     pub param: u8,
     pub flat: bool,
-    /// Use a constant default instead of a vertex output (0..3 per DEFAULT_VAL).
+    /// Use a constant default instead of a vertex output (0..3 per DEFAULT_VAL). From [`PsInput::BY_PRESENCE`] up (the
+    /// interface by semantic, `semantic::ps_inputs`): the input is the vertex output at its Location when the draw's vertex
+    /// stage writes the semantic and the constant `default - BY_PRESENCE` (DEFAULT_VAL of the input's own word) when it
+    /// does not; the draw says which in the stage's presence dword ([`presence_info_offset`]). Use [`PsInput::constant`]
+    /// and [`PsInput::by_presence`], never the field, to ask which.
     pub default: Option<u8>,
+}
+
+impl PsInput {
+    /// `default` of an input taken from the vertex output when the draw's vertex stage writes its semantic and from the
+    /// constant `default - BY_PRESENCE` when it does not.
+    pub const BY_PRESENCE: u8 = 4;
+
+    /// The input that is the vertex output or, when the draw's vertex stage does not write it, the constant `absent` (0..3).
+    pub fn selected(param: u8, flat: bool, absent: u8) -> PsInput {
+        PsInput { param, flat, default: Some(Self::BY_PRESENCE + (absent & 3)) }
+    }
+
+    /// DEFAULT_VAL of an input that is always the constant.
+    pub fn constant(&self) -> Option<u8> {
+        self.default.filter(|&d| d < Self::BY_PRESENCE)
+    }
+
+    /// DEFAULT_VAL taken when the draw's vertex stage lacks the input's semantic: Some for an input chosen by presence.
+    pub fn by_presence(&self) -> Option<u8> {
+        self.default.and_then(|d| d.checked_sub(Self::BY_PRESENCE))
+    }
 }
 
 /// `ResSpec::Buffer` format: the V#'s FORMAT and DST_SEL are read from its
@@ -1322,6 +1347,19 @@ pub fn unproven_global(r: &crate::analysis::Resource) -> bool {
 /// longer (`clip_data_dwords`).
 pub fn clip_info_offset(plan: &Plan, bindless: bool) -> u32 {
     if bindless { sgpr_data_dwords_bindless(plan) } else { sgpr_data_dwords(plan) }
+}
+
+/// Dword offset of the presence word of a pixel stage with inputs chosen by presence (`PsInput::by_presence`): the dword where
+/// a vertex stage has its clip control (a stage has one of the two), after the SGPR data and, in the fixed layout, after its
+/// bind and table blocks. Bit `i` is set when the draw's vertex stage writes the semantic of input `i`. The draw sizes the
+/// stage's data one dword longer (`ps_data_dwords`).
+pub fn presence_info_offset(plan: &Plan, bindless: bool) -> u32 {
+    clip_info_offset(plan, bindless)
+}
+
+/// The dwords of a pixel stage's SGPR data with its presence word.
+pub fn ps_data_dwords(plan: &Plan, bindless: bool) -> u32 {
+    presence_info_offset(plan, bindless) + 1
 }
 
 /// The dwords of a stage's SGPR data with its clip control (`Spec::clip_planes`) when it has one.
@@ -3080,7 +3118,7 @@ fn per_vertex_attrs(code: &[Inst]) -> BTreeSet<u32> {
 /// flat-shaded; None for an attribute with a constant default.
 pub(crate) fn attr_location(spec: &Spec, attr: u32) -> Option<(u32, bool)> {
     match spec.ps_inputs.get(attr as usize) {
-        Some(pi) if pi.default.is_some() => None,
+        Some(pi) if pi.constant().is_some() => None,
         Some(pi) => Some((pi.param as u32, pi.flat)),
         None => Some((attr, false)),
     }
@@ -3437,7 +3475,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         tr.warn(format!("{pc:#x}: lane-0 election of a wave-aggregated atomic taken by every lane (each appends itself)"));
     }
     // SGPR data buffer (binding base + 0).
-    let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes);
+    let presence = spec.stage == Stage::Fragment && spec.ps_inputs.iter().any(|i| i.by_presence().is_some());
+    let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes) + u32::from(presence);
     let window = !spec.bindless && spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
     let ubo = window || (!spec.bindless && spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
     if spec.bindless {
@@ -3858,7 +3897,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // A batched draw's pixel stage: its SGPR data offset from the
         // vertex stage (not when one of its own inputs is that location:
         // the runtime then prepares the pair unbatched).
-        if spec.ps_inputs.iter().any(|i| i.default.is_none() && i.param as u32 == BATCH_VARYING) {
+        if spec.ps_inputs.iter().any(|i| i.constant().is_none() && i.param as u32 == BATCH_VARYING) {
             return Err(format!("a batched pixel stage reads parameter {BATCH_VARYING}, the batched draw's varying"));
         }
         let v = tr.input(tr.t.u32, None, Some(BATCH_VARYING));
@@ -6504,6 +6543,83 @@ mod tests {
         let mut out: Vec<_> = inputs.iter().filter_map(|v| decs.get(v).and_then(|d| d.0.map(|l| (l, d.1, d.2)))).collect();
         out.sort();
         out
+    }
+
+    /// Variables (Location) of one storage class (1 Input, 3 Output) of a SPIR-V module, and the built-ins it decorates.
+    fn locations_of(spirv: &[u32], class: u32) -> Vec<u32> {
+        let (mut decs, mut vars) = (HashMap::<u32, u32>::default(), Vec::new());
+        let mut i = 5;
+        while i < spirv.len() {
+            let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+            let a = &spirv[i + 1..i + n];
+            match op {
+                71 if a[1] == 30 => { decs.insert(a[0], a[2]); }
+                59 if a[2] == class => vars.push(a[1]),
+                _ => {}
+            }
+            i += n.max(1);
+        }
+        let mut out: Vec<u32> = vars.iter().filter_map(|v| decs.get(v).copied()).collect();
+        out.sort();
+        out
+    }
+
+    /// Whether a module decorates a variable with the built-in `builtin` (OpDecorate BuiltIn).
+    fn has_builtin(spirv: &[u32], builtin: u32) -> bool {
+        let mut i = 5;
+        while i < spirv.len() {
+            let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+            if op == 71 && n >= 4 && spirv[i + 2] == 11 && spirv[i + 3] == builtin {
+                return true;
+            }
+            i += n.max(1);
+        }
+        false
+    }
+
+    /// An input chosen by presence (`PsInput::by_presence`) reads the vertex output at its Location and picks it or the
+    /// constant by the presence dword; a constant input declares no input at all.
+    #[test]
+    fn an_input_chosen_by_presence_is_declared_and_selected() {
+        // v_interp_p1_f32 v10, v0, attr0.z; v_interp_p2_f32 v10, v1, attr0.z; exp mrt0 v10 done vm; s_endpgm
+        let words = [0xc8280200, 0xc8290201, 0xf800180f, 0x0b0b0b0a, 0xbf810000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(3, false)]);
+        spec.ps_inputs = vec![PsInput::selected(3, false, 2)];
+        let by_presence = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(locations_of(&by_presence.spirv, 1), vec![3]);
+        let mut constant = spec.clone();
+        constant.ps_inputs = vec![PsInput { param: 3, flat: false, default: Some(2) }];
+        let constant = translate(&code, &plan, &constant).unwrap();
+        assert!(locations_of(&constant.spirv, 1).is_empty());
+        // The select (OpSelect, 169) is the presence's, and the constant has none.
+        let selects = |w: &[u32]| { let (mut n, mut i) = (0, 5); while i < w.len() { n += usize::from(w[i] & 0xFFFF == 169); i += ((w[i] >> 16) as usize).max(1); } n };
+        assert!(selects(&by_presence.spirv) > selects(&constant.spirv));
+        assert_eq!(spec.ps_inputs[0].by_presence(), Some(2));
+        assert_eq!(constant_of(&spec.ps_inputs[0]), None);
+    }
+
+    fn constant_of(i: &PsInput) -> Option<u8> {
+        i.constant()
+    }
+
+    /// The vertex stage of the interface by semantic declares an output at every Location its list names: the exported
+    /// semantics and, as zero, the others; with the one form's instance index counting from the first instance.
+    #[test]
+    fn a_vertex_stage_by_semantic_writes_every_location_of_its_list() {
+        use super::semantic::ZERO_PARAM;
+        let code = crate::decode_program(&[0xbf810000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.stage = Stage::Vertex;
+        spec.out_semantics = vec![(ZERO_PARAM, 2), (ZERO_PARAM, 5)];
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(locations_of(&out.spirv, 3), vec![2, 5]);
+        // The plain form reads no BaseInstance; the one form (clip planes) does, whatever its start-instance word.
+        assert!(!has_builtin(&out.spirv, 4425));
+        spec.clip_planes = true;
+        assert!(has_builtin(&translate(&code, &plan, &spec).unwrap().spirv, 4425));
     }
 
     /// A 2D-array read of a 2D T# whose slice the code makes 0 (`array_view_of_2d`): the stage translates with the image as the

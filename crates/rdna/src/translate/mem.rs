@@ -27,20 +27,38 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             tr.set_vreg_raw(5, v)?;
             let i = e(tr.b.load(tr.t.i32, None, iid, None, []))?;
             let mut i = tr.to_u(i)?;
-            if let Some(k) = tr.spec.base_instance_sgpr {
+            if tr.spec.base_instance_sgpr.is_some() || tr.spec.clip_planes {
                 // A draw whose arguments the GPU reads: the start instance
                 // reaches the shader as the command processor hands it over
-                // (in a user SGPR), the instance id counts from 0
-                // (DrawParameters is core in SPIR-V 1.3).
+                // (in a user SGPR, when the stage's header names one), the
+                // instance id counts from 0 (DrawParameters is core in
+                // SPIR-V 1.3). Vulkan (interfaces.adoc, InstanceIndex and
+                // BaseInstance): the built-in counts from the first instance, so every vertex stage
+                // of the one form (`Spec::clip_planes`) subtracts it, whether
+                // or not it reads the start instance itself: the draw always
+                // passes its first instance.
                 tr.b.capability(rspirv::spirv::Capability::DrawParameters);
                 let bid = tr.input(tr.t.i32, Some(BuiltIn::BaseInstance), None);
                 let b = e(tr.b.load(tr.t.i32, None, bid, None, []))?;
                 let b = tr.to_u(b)?;
-                tr.set_sreg(k as u32, b)?;
+                if let Some(k) = tr.spec.base_instance_sgpr {
+                    tr.set_sreg(k as u32, b)?;
+                }
                 i = e(tr.b.i_sub(tr.t.u32, None, i, b))?;
             }
             tr.set_vreg_raw(8, i)?;
             tr.vertex_ids = Some((v, i));
+            // The interface by semantic: a Location no exported semantic names is written zero, so every Location a pixel
+            // stage's semantic can name has an output to match (Vulkan, interfaces.adoc, Interface Matching).
+            let zero_locations: Vec<u32> = tr.spec.out_semantics.iter().filter(|&&(p, _)| p == super::semantic::ZERO_PARAM).filter_map(|&(_, s)| super::semantic::semantic_location(s)).collect();
+            if !zero_locations.is_empty() {
+                let z = tr.f(0.0);
+                let zv = e(tr.b.composite_construct(tr.t.v4f, None, [z, z, z, z]))?;
+                for location in zero_locations {
+                    let var = tr.output(tr.t.v4f, None, Some(location));
+                    ok(tr.b.store(var, zv, None, []))?;
+                }
+            }
         }
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
@@ -977,13 +995,31 @@ pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
             e(tr.b.composite_extract(tr.t.f32, None, v, [chan]))?
         }
         None => {
-            let d = tr.spec.ps_inputs[attr as usize].default.unwrap_or(0);
+            let d = tr.spec.ps_inputs[attr as usize].constant().unwrap_or(0);
             let c = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]][d as usize & 3][chan as usize];
             tr.f(c)
         }
     };
+    let val = by_presence(tr, attr, chan, val)?;
     let u = tr.to_u(val)?;
     tr.set_vreg(ins.vdst() as u32, u)
+}
+
+/// The channel of an input chosen by presence (`PsInput::by_presence`): `val`, the vertex output, when the draw's vertex stage
+/// writes the input's semantic (bit `attr` of the presence word, `presence_info_offset`), else the constant DEFAULT_VAL of the
+/// input's own word (one of the four constant vectors of `interp`). Other inputs are `val`. Cost: one uniform dword load, a bit
+/// test and a select for each interpolation of such an input.
+fn by_presence(tr: &mut T, attr: u32, chan: u32, val: Word) -> R<Word> {
+    let Some(d) = tr.spec.ps_inputs.get(attr as usize).and_then(|p| p.by_presence()) else { return Ok(val) };
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let word = tr.sgpr_data(super::presence_info_offset(&tr.plan, tr.spec.bindless))?;
+    let bit = tr.u(1 << attr);
+    let zero = tr.u(0);
+    let on = e(tr.b.bitwise_and(u, None, word, bit))?;
+    let present = e(tr.b.i_not_equal(bt, None, on, zero))?;
+    let c = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]][d as usize & 3][chan as usize];
+    let c = tr.f(c);
+    e(tr.b.select(f, None, present, val, c))
 }
 
 /// Interpolation of an attribute whose location is read per vertex (see
@@ -994,7 +1030,7 @@ pub fn interp(tr: &mut T, ins: &Inst) -> R<()> {
 fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
     let f = tr.t.f32;
     let pi = tr.spec.ps_inputs.get(attr as usize).copied();
-    if let Some(d) = pi.and_then(|p| p.default) {
+    if let Some(d) = pi.and_then(|p| p.constant()) {
         let c = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]][d as usize & 3][chan as usize];
         let v = tr.f(c);
         let u = tr.to_u(v)?;
@@ -1075,6 +1111,7 @@ fn interp_per_vertex(tr: &mut T, ins: &Inst, attr: u32, chan: u32) -> R<()> {
         }
         acc
     };
+    let val = by_presence(tr, attr, chan, val)?;
     let u = tr.to_u(val)?;
     tr.set_vreg(ins.vdst() as u32, u)
 }

@@ -422,7 +422,8 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
     let ps_inputs = program.ps.as_ref().map(|ps| pixel_input_controls(&program.vs.header, &ps.header)).transpose()?;
     // The interface by semantic (`rdna::translate::semantic`): where both stages' saved semantic arrays exist, the vertex stage
     // writes each semantic at its Location and the pixel stage reads its own semantics there, whatever stage it is paired with;
-    // an input no output word names is `ps_input_semantic_absent`. Without the arrays the registers' interface stays.
+    // an input no output word names takes its DEFAULT_VAL by the draw's presence word where the vertex stage writes its Location as
+    // zero (`semantic::PAD_SEMANTICS`) and is `ps_input_semantic_absent` elsewhere. Without the arrays the registers' interface stays.
     let (out_semantics, ps_inputs) = {
         use rdna::translate::semantic as sem;
         let outputs = recorded_semantics(&program.vs.header);
@@ -1463,15 +1464,20 @@ mod tests {
             program
         };
         // Semantic 0x0c: the pixel input is its own semantic's Location (12), flat by its own word, whatever stage it is paired with.
-        let flat = PsInput { param: 12, flat: true, default: None };
+        let flat = PsInput::selected(12, true, 0);
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0040_000c])).unwrap()), [flat]);
         // The vertex stage's hardware slot (the parameter) gives the Location of its semantic: a pair's other outputs change
         // neither stage's spec.
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()), [flat]);
         let vs_out = |program: Program| program.vs.key_spec().unwrap().out_semantics;
-        assert_eq!(vs_out(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()), vec![(1, 9), (3, 12)]);
-        // No producer of the input's semantic: refused by name (the console's register default is not a value of the stage).
+        let out = vs_out(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap());
+        assert_eq!(&out[..2], &[(1, 9), (3, 12)]);
+        assert_eq!(out.len(), 2 + 7);
+        assert!(out[2..].iter().all(|&(p, s)| p == rdna::translate::semantic::ZERO_PARAM && (15..22).contains(&s)));
+        // No producer of the input's semantic: refused by name, except in the semantics the vertex stage writes as zero, where the
+        // pixel input is chosen by presence and takes DEFAULT_VAL 2 of its word.
         assert_eq!(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap_err(), "ps_input_semantic_absent");
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_0010])).unwrap()), [PsInput::selected(16, false, 2)]);
         // A semantic with no Location is refused by name.
         assert_eq!(canonical_program(arrays(&capture, &[0x0000_0040], &[0x0000_0040])).unwrap_err(), "semantic_over_locations");
         // FP16 halves cannot be carried: refused by name.
@@ -1505,7 +1511,7 @@ mod tests {
         let empty = empty.unwrap();
         assert_eq!(empty.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs, []);
         assert_eq!(ps_inputs_text(&[]), "-");
-        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "12:flat:-,4:smooth:1");
+        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "12:flat:4,4:smooth:1");
     }
 
     #[test]

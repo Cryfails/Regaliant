@@ -607,6 +607,8 @@ pub struct Book {
     registered: HashMap<u64, (Instance, Option<(u64, u8)>)>,
     /// The keys made so far, by everything the key is made from.
     keys: HashMap<KeyInputs, Result<u64, &'static str>>,
+    /// The presence word of each pair of shader objects (`fromsave::semantic_presence`) by their header addresses.
+    presence: HashMap<(Option<u64>, Option<u64>), u32>,
     /// The code hash each stage address had when first prepared, and the frame of the session it was.
     seen: HashMap<u64, (u64, u64)>,
     /// The frame of the session (0 for the first).
@@ -672,6 +674,13 @@ impl Book {
         );
         self.keys.insert(inputs, made);
         made
+    }
+
+    /// The presence word of the pair of shader objects (the pixel stage's inputs the vertex stage writes), read once for each
+    /// pair of headers.
+    pub fn presence(&mut self, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>) -> u32 {
+        let key = (vs_header.map(|h| h.0), ps_header.map(|h| h.0));
+        *self.presence.entry(key).or_insert_with(|| fromsave::semantic_presence(key.0, key.1))
     }
 
     pub fn begin_frame(&mut self) {
@@ -1568,7 +1577,8 @@ impl NativeStages {
         } else {
             (None, None)
         };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect, deferred: None };
+        let presence = if ps.is_some() { self.book.presence(vs_header, ps_header) } else { u32::MAX };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
         Ok((pair, Some(vs), ps))
     }
 }

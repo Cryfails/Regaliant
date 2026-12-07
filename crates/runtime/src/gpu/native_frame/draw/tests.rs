@@ -156,7 +156,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX }),
             Err(e) => Err(e),
         }
     }
@@ -556,6 +556,8 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         ring_global: false,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
+        fixed_end: 0,
+        presence_at: None,
         mrt_split: 0,
         mrt_classes: [0; 8],
         mrt_at: [0; 8],
@@ -2878,4 +2880,22 @@ fn a_class_agnostic_image_takes_the_array_of_its_t_sharps_class_and_a_plain_one_
     assert_eq!(bindless_binding_of(&slots, GfxStage::Vertex, 1, Some(2)), Some(f));
     assert_eq!(bindless_binding_of(&slots, GfxStage::Pixel, 0, None), Some(u));
     assert_eq!(bindless_binding_of(&slots, GfxStage::Pixel, 1, Some(0)), None);
+}
+
+/// The clip word of a vertex stage and the presence word of a pixel stage are the one dword after all the stage's blocks: the SGPR
+/// data alone in the plain form, with the bind and table blocks in the fixed layout. A stage is decoded in the plain form, so
+/// `StageIo::clip_info` and `presence_at` are the plain form's; `StageIo::fixed_end` is the fixed layout's, where a draw writes both
+/// (written at the plain form's place they land on the bind block and the shader reads past the data).
+#[test]
+fn the_clip_and_presence_words_of_the_fixed_layout_are_after_every_block() {
+    // v_interp_p1_f32 v10, v0, attr0.z; v_interp_p2_f32 v10, v1, attr0.z; exp mrt0 v10 done vm; s_endpgm
+    let code = rdna::decode_program(&[0xc8280200, 0xc8290201, 0xf800180f, 0x0b0b0b0a, 0xbf810000]).unwrap();
+    let plan = rdna::analysis::analyze(&code, 0, 0);
+    let io = StageIo::of_plan(0, &plan, false);
+    assert_eq!(io.fixed_end as u32, tr::sgpr_data_dwords_bindless(&plan));
+    assert_eq!(tr::presence_info_offset(&plan, true), io.fixed_end as u32);
+    assert_eq!(tr::clip_info_offset(&plan, true), io.fixed_end as u32);
+    assert_eq!(tr::presence_info_offset(&plan, false), tr::sgpr_data_dwords(&plan));
+    assert_eq!(tr::ps_data_dwords(&plan, true), io.fixed_end as u32 + 1);
+    assert!(io.fixed_end as u32 >= tr::sgpr_data_dwords(&plan) + tr::BIND_INFO_DWORDS * plan.resources.len() as u32);
 }

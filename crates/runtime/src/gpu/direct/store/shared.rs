@@ -461,6 +461,23 @@ pub(crate) fn keys_path(root: &Path, name: &str) -> Result<PathBuf, String> {
     child(root, Path::new("saves").join(format!("{name}.keys")))
 }
 
+/// The graphics keys of every save's list in the store (`<root>/saves/*.keys`, the dyn_buffers list included): the pairs any save's
+/// capture made. A draw whose descriptors a shader wrote takes the specs of its resources from a stored pair of the same two programs,
+/// which only another save's capture may have made (`startup::NativeStore::load_shared`).
+pub(crate) fn all_graphics_keys(root: &Path) -> Result<std::collections::BTreeSet<u64>, String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let dir = child(root, Path::new("saves"))?;
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(keys) };
+    let mut names: Vec<String> = entries.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".keys")).map(str::to_owned)).collect();
+    names.sort();
+    for name in names {
+        if keys_path(root, &name).is_ok() {
+            keys.extend(KeyList::read(root, &name)?.graphics);
+        }
+    }
+    Ok(keys)
+}
+
 impl KeyList {
     pub(super) fn parse(text: &str) -> Result<Self, String> {
         let mut list = Self::default();

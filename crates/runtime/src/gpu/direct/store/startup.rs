@@ -735,15 +735,11 @@ impl NativeStore {
         let start = Instant::now();
         let root = SharedRoot::open(shared_root, &Identity::query(c), false)?;
         let mut keys = KeyList::read(shared_root, name)?;
-        // The store's dyn_buffers pairs of every save's capture (`shared::GPU_VARIANTS`): a draw whose V# a shader wrote may need one
-        // that only another save's frames made. Only the pairs of programs this save's own pairs hold are admitted (the pair's two
+        // The store's pairs of every save's capture: a draw whose descriptors a shader wrote takes its resources' specs from a stored pair
+        // of the same programs (a dyn_buffers one when a V# is such a descriptor), which only another save's frames may have made. Only the pairs of programs this save's own pairs hold are admitted (the pair's two
         // code hashes name a program of the save): the startup admits at most `MAX_PROGRAMS` pairs, and a variant of a program the
         // save never draws is no pair a draw of it can need.
-        let extra: Vec<u64> = if name == super::shared::GPU_VARIANTS {
-            Vec::new()
-        } else {
-            KeyList::read(shared_root, super::shared::GPU_VARIANTS)?.graphics.into_iter().filter(|k| !keys.graphics.contains(k)).collect()
-        };
+        let extra: Vec<u64> = super::shared::all_graphics_keys(shared_root)?.into_iter().filter(|k| !keys.graphics.contains(k)).collect();
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err(format!("the shared store has no key list for {name}"));
         }

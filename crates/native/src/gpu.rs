@@ -120,6 +120,12 @@ pub struct Gpu {
     pub pqueue: Option<vk::Queue>,
     /// VK_EXT_memory_budget is enabled (`device_budget`, `host_budget`).
     pub memory_budget: bool,
+    /// Pageable device memory with priorities (VK_EXT_pageable_device_local_memory with
+    /// VK_EXT_memory_priority, where the device offers both; `DS_NATIVE_PAGEABLE=0` off): a full
+    /// card's driver may then move the lowest-priority memory to system memory instead of
+    /// refusing an allocation. The mirror's blocks and the written-bit map's at the top priority
+    /// (`top_priority`), the rest at the default.
+    pub pageable: bool,
     /// VK_KHR_pipeline_binary with VK_KHR_maintenance5 for its capture flag (`DS_NATIVE_PBIN=1`,
     /// where the device offers both): the pipeline store's binaries (NATIVE-DESIGN.md 9 step 3).
     /// `DS_NATIVE_PBIN_INTERNAL=0`: the driver's own cache off for the device.
@@ -185,6 +191,141 @@ impl Budget {
     }
 }
 
+/// What made the video memory a driver refused (`ERROR_OUT_OF_DEVICE_MEMORY`, as a card's
+/// driver does once the card is full, or refused on purpose past `DS_NATIVE_VRAM_REFUSE_MIB`).
+#[derive(Clone, Copy)]
+pub enum Refused {
+    Slab,
+    Own,
+    Mirror,
+    Marks,
+    Buffer,
+}
+
+/// `Refused`'s kinds by name, in its order.
+pub const REFUSED_KINDS: [&str; 5] = ["image slabs", "images' own memory", "the mirror's blocks", "the written-bit map's blocks", "buffers"];
+
+/// By kind (`Refused`, three each): the refusals taken in system memory instead, their bytes (an
+/// image slab's: the images' placed there), and those that failed as before (no memory type of
+/// system memory for the resource, or that refused too: the command that needed it dropped).
+pub static REFUSED: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+
+/// The memory type of system memory the mirror's blocks and the written-bit map's are taken in
+/// when refused (`Mirror::sys_type`, `MarksMap::sys_type`), `u32::MAX` for none (they fail).
+static SPARSE_SYS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; 2];
+
+/// The refusals on purpose so far (`alloc`).
+pub static REFUSED_ON_PURPOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The device-local memory types, a bit each (`alloc`).
+static LOCAL_TYPES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Device-local allocations refused on purpose once this process's use of video memory (the
+/// budget probe) with them would pass `DS_NATIVE_VRAM_REFUSE_MIB`, as a full card's driver refuses
+/// (one without pageable memory, `Gpu::pageable`; refused here with it too): the fallbacks tried
+/// on a card that never refuses. Set with the device, None without it.
+static REFUSE_PAST: std::sync::OnceLock<Option<(Budget, u64)>> = std::sync::OnceLock::new();
+
+/// `DS_NATIVE_VRAM_FALLBACK=0` (diagnosis): a refused allocation fails as it did before, the
+/// command that needed it dropped (`Gpu::system_memory_type` None).
+pub fn fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_VRAM_FALLBACK").ok().as_deref() != Some("0"))
+}
+
+/// `vkAllocateMemory`, refused on purpose past `DS_NATIVE_VRAM_REFUSE_MIB` (`REFUSE_PAST`).
+pub fn alloc(d: &ash::Device, ai: &vk::MemoryAllocateInfo<'_>) -> Result<vk::DeviceMemory, vk::Result> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(Some((b, past))) = REFUSE_PAST.get() {
+        if is_local_type(ai.memory_type_index) && b.device().is_some_and(|(u, _)| u + ai.allocation_size > *past) {
+            REFUSED_ON_PURPOSE.fetch_add(1, Relaxed);
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+    }
+    unsafe { d.allocate_memory(ai, None) }
+}
+
+/// Whether memory type `mt` is device-local (`LOCAL_TYPES`).
+pub fn is_local_type(mt: u32) -> bool {
+    mt < 32 && LOCAL_TYPES.load(std::sync::atomic::Ordering::Relaxed) & (1 << mt) != 0
+}
+
+/// Memory from `make(mt)`, from `make(sys)` instead when the driver refuses it for want of video
+/// memory and the resource can take a type of system memory (the GPU then reads it across the
+/// bus): the memory and whether it is in system memory. A refusal is counted by `kind`.
+pub fn or_system(kind: Refused, bytes: u64, mt: u32, sys: Option<u32>, make: impl Fn(u32) -> Result<vk::DeviceMemory, vk::Result>) -> Result<(vk::DeviceMemory, bool), vk::Result> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = kind as usize * 3;
+    match make(mt) {
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => match sys.filter(|&t| t != mt).map(&make) {
+            Some(Ok(m)) => {
+                REFUSED[k].fetch_add(1, Relaxed);
+                REFUSED[k + 1].fetch_add(bytes, Relaxed);
+                Ok((m, true))
+            }
+            Some(Err(e)) => {
+                REFUSED[k + 2].fetch_add(1, Relaxed);
+                Err(e)
+            }
+            None => {
+                REFUSED[k + 2].fetch_add(1, Relaxed);
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            }
+        },
+        r => r.map(|m| (m, false)),
+    }
+}
+
+/// A refused allocation counted by `kind` (`REFUSED`) where the maker chose its fallback itself:
+/// taken in system memory (`bytes`) or failed.
+pub fn note_refused(kind: Refused, bytes: u64, fell_back: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let k = kind as usize * 3;
+    if fell_back {
+        REFUSED[k].fetch_add(1, Relaxed);
+        REFUSED[k + 1].fetch_add(bytes, Relaxed);
+    } else {
+        REFUSED[k + 2].fetch_add(1, Relaxed);
+    }
+}
+
+/// Every refusal so far, taken in system memory or failed (`REFUSED`).
+pub fn refusals() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    (0..REFUSED_KINDS.len()).map(|k| REFUSED[3 * k].load(Relaxed) + REFUSED[3 * k + 2].load(Relaxed)).sum()
+}
+
+/// The refusals by kind for the memory line: "none", or each kind's taken in system memory (count,
+/// MiB) and failed.
+pub fn refused_line() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: Vec<String> = (0..REFUSED_KINDS.len())
+        .filter_map(|k| {
+            let (n, b, f) = (REFUSED[3 * k].load(Relaxed), REFUSED[3 * k + 1].load(Relaxed), REFUSED[3 * k + 2].load(Relaxed));
+            (n + f > 0).then(|| format!("{} {n} taken in system memory ({} MiB), {f} failed", REFUSED_KINDS[k], b >> 20))
+        })
+        .collect();
+    let purpose = REFUSED_ON_PURPOSE.load(Relaxed);
+    let purpose = if purpose > 0 { format!("; {purpose} refused on purpose") } else { String::new() };
+    let ty = |i: usize| match SPARSE_SYS[i].load(Relaxed) {
+        u32::MAX => "none".to_string(),
+        t => t.to_string(),
+    };
+    if v.is_empty() {
+        "none".to_string()
+    } else {
+        format!("{}{purpose} (system memory's type for the mirror's blocks {}, the map's {})", v.join(", "), ty(0), ty(1))
+    }
+}
+
+/// A memory type of `mem` among `bits` in system memory (not device-local, lazily allocated or
+/// protected), one the CPU does not map first: where a refused allocation is taken instead.
+fn system_type_in(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32) -> Option<u32> {
+    let bad = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED | vk::MemoryPropertyFlags::PROTECTED;
+    let ok = |i: &u32| bits & (1 << i) != 0 && !mem.memory_types[*i as usize].property_flags.intersects(bad);
+    (0..mem.memory_type_count).filter(ok).find(|&i| !mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)).or_else(|| (0..mem.memory_type_count).find(ok))
+}
+
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
 }
@@ -214,6 +355,9 @@ pub struct Mirror {
     /// The sparse page (the memory requirements' alignment).
     pub page: u64,
     mem_type: u32,
+    /// The memory type of system memory a block is taken in when the driver refuses video memory
+    /// (`or_system`), where the sparse buffer takes one.
+    pub sys_type: Option<u32>,
     blocks: Vec<vk::DeviceMemory>,
     /// The next free offset in the last block.
     next: u64,
@@ -249,11 +393,12 @@ pub struct PageMove {
 
 /// A plain buffer over a whole mirror block (`Mirror::block_bufs`), for the GPU's copies between
 /// blocks; null if it cannot be made there.
-fn block_buffer(gpu: &Gpu, m: vk::DeviceMemory) -> vk::Buffer {
+fn block_buffer(gpu: &Gpu, m: vk::DeviceMemory, mt: u32) -> vk::Buffer {
     let ci = vk::BufferCreateInfo::default().size(MIRROR_BLOCK).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE);
     let Ok(b) = (unsafe { gpu.device.create_buffer(&ci, None) }) else { return vk::Buffer::null() };
     let req = unsafe { gpu.device.get_buffer_memory_requirements(b) };
-    if req.size > MIRROR_BLOCK || unsafe { gpu.device.bind_buffer_memory(b, m, 0) }.is_err() {
+    // (A block of system memory's type, `sys_type`, only where a plain buffer takes that type.)
+    if req.size > MIRROR_BLOCK || req.memory_type_bits & (1 << mt) == 0 || unsafe { gpu.device.bind_buffer_memory(b, m, 0) }.is_err() {
         unsafe { gpu.device.destroy_buffer(b, None) };
         return vk::Buffer::null();
     }
@@ -279,6 +424,8 @@ pub struct MarksMap {
     window: u64,
     page: u64,
     mem_type: u32,
+    /// As the mirror's (`Mirror::sys_type`).
+    pub sys_type: Option<u32>,
     blocks: Vec<vk::DeviceMemory>,
     next: u64,
     bound: Vec<u64>,
@@ -315,9 +462,18 @@ impl MarksMap {
                 Some(s) => s,
                 None => {
                     if self.next + self.page > MARKS_BLOCK {
-                        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                        let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "written-bit map block")?;
-                        buf_note(m, false, MARKS_BLOCK, true, Some(std::panic::Location::caller()));
+                        let (m, sys) = vkr(
+                            or_system(Refused::Marks, MARKS_BLOCK, self.mem_type, self.sys_type, |t| {
+                                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                                let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+                                alloc(&gpu.device, &gpu.top_priority(vk::MemoryAllocateInfo::default().allocation_size(MARKS_BLOCK).memory_type_index(t).push_next(&mut flags), &mut prio))
+                            }),
+                            "written-bit map block",
+                        )?;
+                        // (Counted with video memory's buffers when it is there.)
+                        if !sys {
+                            buf_note(m, false, MARKS_BLOCK, true, Some(std::panic::Location::caller()));
+                        }
                         self.blocks.push(m);
                         self.next = 0;
                     }
@@ -462,10 +618,16 @@ impl Mirror {
                 }
             }
         }
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let m = vkr(unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(self.mem_type).push_next(&mut flags), None) }, "mirror block")?;
+        let (m, sys) = vkr(
+            or_system(Refused::Mirror, MIRROR_BLOCK, self.mem_type, self.sys_type, |t| {
+                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                let mut prio = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
+                alloc(&gpu.device, &gpu.top_priority(vk::MemoryAllocateInfo::default().allocation_size(MIRROR_BLOCK).memory_type_index(t).push_next(&mut flags), &mut prio))
+            }),
+            "mirror block",
+        )?;
         self.blocks.push(m);
-        self.block_bufs.push(block_buffer(gpu, m));
+        self.block_bufs.push(block_buffer(gpu, m, if sys { self.sys_type.unwrap_or(self.mem_type) } else { self.mem_type }));
         self.live.push(0);
         self.free_by.push(Vec::new());
         self.next = 0;
@@ -1487,6 +1649,22 @@ impl Gpu {
             LOCAL_HEAPS.store(bits, std::sync::atomic::Ordering::Relaxed);
         }
         let mut report_f = vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT::default().device_memory_report(true);
+        // (Pageable device memory with priorities where the device offers them, `Gpu::pageable`:
+        // a refused mirror block drops the command that asked, and the title then reads what it
+        // never wrote, NATIVE-FINDINGS.md 2026-12-07.)
+        let want_pageable = std::env::var("DS_NATIVE_PAGEABLE").ok().as_deref() != Some("0") && has_ext(ash::ext::pageable_device_local_memory::NAME) && has_ext(ash::ext::memory_priority::NAME) && {
+            let mut q = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+            let mut r = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q).push_next(&mut r);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            q.pageable_device_local_memory == vk::TRUE && r.memory_priority == vk::TRUE
+        };
+        if want_pageable {
+            ext_names.push(ash::ext::pageable_device_local_memory::NAME.as_ptr());
+            ext_names.push(ash::ext::memory_priority::NAME.as_ptr());
+        }
+        let mut pageable_f = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
+        let mut priority_f = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
         let mut report_ci = vk::DeviceDeviceMemoryReportCreateInfoEXT::default().pfn_user_callback(Some(mem_report_cb));
         // (A view's lowest level, VK_EXT_image_view_min_lod, with `exec::tex_less` where the
         // device offers it: textures held without their top level are sampled from their second.)
@@ -1604,6 +1782,9 @@ impl Gpu {
         if want_gpl {
             dinfo = dinfo.push_next(&mut gpl_f);
         }
+        if want_pageable {
+            dinfo = dinfo.push_next(&mut pageable_f).push_next(&mut priority_f);
+        }
         if want_report {
             dinfo = dinfo.push_next(&mut report_f).push_next(&mut report_ci);
         }
@@ -1640,6 +1821,8 @@ impl Gpu {
         let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
         let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
         let mem = unsafe { instance.get_physical_device_memory_properties(pick) };
+        LOCAL_TYPES.store((0..mem.memory_type_count).filter(|&i| mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).fold(0, |m, i| m | 1 << i), std::sync::atomic::Ordering::Relaxed);
+        let _ = REFUSE_PAST.set(std::env::var("DS_NATIVE_VRAM_REFUSE_MIB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| memory_budget).map(|m| (Budget { instance: instance.clone(), pdev: pick, on: true }, m << 20)));
         // The heap.
         let bindings = [
             vk::DescriptorSetLayoutBinding::default().binding(nabi::HEAP_SAMPLED).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(HEAP_SAMPLED_MAX).stage_flags(vk::ShaderStageFlags::ALL),
@@ -1669,7 +1852,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).
@@ -1689,6 +1872,27 @@ impl Gpu {
     /// A device-local memory type among `bits`.
     pub fn device_memory_type(&self, bits: u32) -> Option<u32> {
         self.memory_type(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
+    /// `ai` with `prio` (the top priority) where memory has priorities (`pageable`): what a full
+    /// card's driver moves to system memory last.
+    pub fn top_priority<'a>(&self, ai: vk::MemoryAllocateInfo<'a>, prio: &'a mut vk::MemoryPriorityAllocateInfoEXT<'a>) -> vk::MemoryAllocateInfo<'a> {
+        if self.pageable {
+            ai.push_next(prio)
+        } else {
+            ai
+        }
+    }
+
+    /// A memory type of system memory among `bits`, where an allocation the driver refuses for
+    /// want of video memory is taken instead (`or_system`); None where there is none or the
+    /// fallback is off (`DS_NATIVE_VRAM_FALLBACK=0`).
+    pub fn system_memory_type(&self, bits: u32) -> Option<u32> {
+        if fallback_on() {
+            system_type_in(&self.mem, bits)
+        } else {
+            None
+        }
     }
 
 
@@ -1772,13 +1976,20 @@ impl Gpu {
         let ci = if self.share_families.len() > 1 { ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&self.share_families) } else { ci };
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let mt = (0..self.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want) && !self.mem.memory_types[i as usize].property_flags.intersects(avoid));
-        let Some(mt) = mt else {
+        let pick = |want: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags| (0..self.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(want) && !self.mem.memory_types[i as usize].property_flags.intersects(avoid));
+        let Some(mt) = pick(want, avoid) else {
             unsafe { self.device.destroy_buffer(buffer, None) };
             return Err("no memory type".into());
         };
-        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let memory = match vkr(unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt).push_next(&mut flags), None) }, "memory") {
+        // (Refused for want of video memory, a buffer meant for it is taken in system memory with
+        // the rest of what it wants: `or_system`.)
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let sys = if want.contains(local) && fallback_on() { pick(want & !local, avoid | local | vk::MemoryPropertyFlags::LAZILY_ALLOCATED | vk::MemoryPropertyFlags::PROTECTED) } else { None };
+        let made = or_system(Refused::Buffer, req.size, mt, sys, |t| {
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            alloc(&self.device, &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t).push_next(&mut flags))
+        });
+        let (memory, in_sys) = match vkr(made, "memory") {
             Ok(m) => m,
             Err(e) => {
                 unsafe { self.device.destroy_buffer(buffer, None) };
@@ -1786,9 +1997,12 @@ impl Gpu {
             }
         };
         vkr(unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }, "bind")?;
-        // (Counted for the memory line, the large ones named once each: `BUF_CENSUS`.)
+        // (Counted for the memory line, the large ones named once each: `BUF_CENSUS`. One taken
+        // in system memory, unmapped, is left out of video memory's count.)
         let at = std::panic::Location::caller();
-        buf_note(memory, map, req.size, true, Some(at));
+        if !in_sys || map {
+            buf_note(memory, map, req.size, true, Some(at));
+        }
         crate::addrbook::name_of(buffer, || crate::addrbook::Name::Buffer { bytes: req.size, at });
         crate::addrbook::name_of(memory, || crate::addrbook::Name::Buffer { bytes: req.size, at });
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
@@ -2098,9 +2312,11 @@ impl Gpu {
         let buffer = vkr(unsafe { self.device.create_buffer(&ci, None) }, "mirror buffer")?;
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let mem_type = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no memory type for the mirror")?;
+        let sys_type = self.system_memory_type(req.memory_type_bits);
+        SPARSE_SYS[0].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`
@@ -2122,7 +2338,9 @@ impl Gpu {
             return Ok(None);
         };
         let pages = size.div_ceil(req.alignment);
-        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), fills: Vec::new(), bytes: 0, slot: std::collections::HashMap::new(), free: Vec::new(), tail: dense_from, given_back: 0 };
+        let sys_type = self.system_memory_type(req.memory_type_bits);
+        SPARSE_SYS[1].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
+        let mut m = MarksMap { buffer, size, window, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MARKS_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), fills: Vec::new(), bytes: 0, slot: std::collections::HashMap::new(), free: Vec::new(), tail: dense_from, given_back: 0 };
         m.cover(self, dense_from, size)?;
         Ok(Some(m))
     }

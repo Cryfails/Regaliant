@@ -5080,6 +5080,8 @@ static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// on the executor's thread, freed empty; and the images made with fewer levels than their T#s
 /// name, the uploads and stores past their chain left out (`images::chain_levels`).
 static EXEC_SLABS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// The image slabs in system memory (a refusal's), bytes, and the bytes given out of them.
+static EXEC_SYS_SLABS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The pages' arena (`exec::images::PageArena`): its blocks' bytes, the bytes given out, the
 /// page-outs that waited for a block and those made in a buffer of their own.
 static EXEC_PAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -5611,7 +5613,7 @@ fn device_budget() -> Option<(u64, u64)> {
 /// `DS_NATIVE_VRAM_BUDGET_MIB=<n>` (tests of smaller cards on this one): the device's video memory
 /// budget taken as at most n MiB, so the executor keeps its images and mirror as it would on a
 /// card with that much (an 8 GB card's budget is ~7,300 MiB); the allocations themselves still
-/// succeed past it here.
+/// succeed past it here, unless `DS_NATIVE_VRAM_REFUSE_MIB` refuses them (`::native::gpu::alloc`).
 fn sim_vram_budget() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_VRAM_BUDGET_MIB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(u64::MAX, |m| m << 20))
@@ -5621,7 +5623,11 @@ fn memory_line(phys: u64, commit: u64) -> String {
     let win = crate::hostload::ours_vram().map_or("?".to_string(), |b| (b >> 20).to_string());
     if super::own() {
         let rep = ::native::gpu::mem_report_line().map_or(String::new(), |r| format!("; the driver's report: {r}"));
-        return format!("{}; the process's dedicated video memory as Windows counts it {win} MiB{rep}", memory_line_own(phys, commit));
+        let sys = match EXEC_SYS_SLABS[0].load(Ordering::Relaxed) {
+            0 => String::new(),
+            b => format!(" (image slabs in system memory now {} MiB, {} MiB of it given out)", b >> 20, EXEC_SYS_SLABS[1].load(Ordering::Relaxed) >> 20),
+        };
+        return format!("{}; video memory refused: {}{sys}; the process's dedicated video memory as Windows counts it {win} MiB{rep}", memory_line_own(phys, commit), ::native::gpu::refused_line());
     }
     let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
     format!("{}; {main}; main's device allocations so far (frees not counted): {}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit), crate::gpu::vk::alloc_census())
@@ -15276,6 +15282,8 @@ impl Run {
                     let sc = self.ex.images.slab_counts;
                     let slab_used = self.ex.images.slab_used();
                     EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
+                    EXEC_SYS_SLABS[0].store(self.ex.images.sys_slab_bytes, Ordering::Relaxed);
+                    EXEC_SYS_SLABS[1].store(self.ex.images.sys_slab_used(), Ordering::Relaxed);
                     for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain, self.ex.images.ahead_now(), self.ex.images.ahead_freed].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
@@ -18090,7 +18098,7 @@ fn run(rx: Receiver<Msg>) {
             // needed, in the single cache file's place. `DS_NATIVE_STORE=0`: the file instead.)
             let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
-            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {}); the address book (a lost device's faulting addresses named): {}", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said, if g.book_on() { "on" } else if ::native::addrbook::on() { "off (the driver reports no bindings)" } else { "off (DS_NATIVE_ADDRESS_BOOK=0)" });
+            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {}); the address book (a lost device's faulting addresses named): {}; pageable device memory (a full card's driver pages the lowest priority out instead of refusing): {}", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=0)" } else { "off" }, g.gpl_said, if g.book_on() { "on" } else if ::native::addrbook::on() { "off (the driver reports no bindings)" } else { "off (DS_NATIVE_ADDRESS_BOOK=0)" }, if g.pageable { "on, the mirror's blocks at the top priority" } else if std::env::var("DS_NATIVE_PAGEABLE").ok().as_deref() == Some("0") { "off (DS_NATIVE_PAGEABLE=0)" } else { "off (the device does not offer it)" });
             if ::native::store::device_for_store() {
                 crate::info!(
                     "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",
@@ -18215,6 +18223,7 @@ fn run(rx: Receiver<Msg>) {
             let mut good_since: Option<Instant> = None;
             let mut stuck_said: u64 = 0;
             let mut ticks = 0u64;
+            let (mut refused_seen, mut refused_until) = (0u64, 0u64);
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if EXEC_STOP.load(Ordering::Relaxed) {
@@ -18231,7 +18240,18 @@ fn run(rx: Receiver<Msg>) {
                 // dropped while it sat out never wrote the labels the title waits on, which froze
                 // the game for good, run -213859. The commit fell 6.3 GB as its video memory did.)
                 let commit_short = alone() && commit < LOW_COMMIT_MIB;
-                let vram_hot = commit_short || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
+                // (Video memory the driver refused since the last look (`::native::gpu::refusals`,
+                // taken in system memory instead): under pressure at once and for 2 s more,
+                // whatever the budget says, so that unused textures are given back.)
+                let refused = ::native::gpu::refusals();
+                if refused > refused_seen {
+                    if refused_seen == 0 {
+                        crate::info!("native exec: video memory refused for the first time ({}; video memory {} of budget {} MiB): textures unused for 30 flips given back", ::native::gpu::refused_line(), budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
+                    }
+                    refused_seen = refused;
+                    refused_until = ticks + 4;
+                }
+                let vram_hot = commit_short || ticks <= refused_until && refused_seen > 0 || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
                 VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
                 // (The PC's memory short for us: little of it available, or our working set at

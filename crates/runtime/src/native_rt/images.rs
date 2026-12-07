@@ -2646,7 +2646,8 @@ impl Reg {
                         }
                     }
                 }
-                let pick = per.into_iter().filter(|(s, (_, bad))| !*bad && self.drain_skip.get(s).is_none_or(|&u| u <= now) && !ex.images.slab_alone(*s)).min_by_key(|(_, (used, _))| *used).map(|(s, _)| s);
+                // (Not a slab in system memory, a refusal's: draining it frees no video memory.)
+                let pick = per.into_iter().filter(|(s, (_, bad))| !*bad && self.drain_skip.get(s).is_none_or(|&u| u <= now) && !ex.images.slab_alone(*s) && !ex.images.slab_in_system(*s)).min_by_key(|(_, (used, _))| *used).map(|(s, _)| s);
                 let Some(s) = pick else { return (0, 0) };
                 ex.images.set_draining(Some(s));
                 self.stats.slabs_draining += 1;

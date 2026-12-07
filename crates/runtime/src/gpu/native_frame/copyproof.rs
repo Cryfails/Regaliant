@@ -1,5 +1,5 @@
-//! A proof, once per program, that a dispatch copies dwords from one buffer to another by a rule the CPU can evaluate, and what
-//! one dispatch of such a program copies.
+//! A proof, once per program, that a dispatch copies dwords from memory to memory by a rule the CPU can evaluate, and what one
+//! dispatch of such a program copies.
 //!
 //! A game that builds descriptors on the GPU (a table of T# and S# copied from a staging table the CPU wrote) runs a compute
 //! program that stores into the table. The CPU never decoded those words, so no view or sampler was registered for them. When the
@@ -8,399 +8,821 @@
 //! decoded instructions (no program is named by its address, hash or instruction list), and a program without a rule for every
 //! instruction has no proof and its writes stay what they were (`desc_gpu_written_*`).
 //!
-//! What the dataflow proves: a program whose only memory effects are one typed buffer load and one typed buffer store of the same
-//! components, through two descriptors held in unmodified user SGPRs, at the element index `i = (workgroup id X << shift) + thread id X`
-//! for the store and either `i` or `i mod d` for the load, run only by the lanes with `i < n` when the program guards itself with
-//! `n`; `d` and `n` are dwords of a constant buffer (a descriptor in unmodified user SGPRs read by `s_buffer_load_dword`).
+//! The dataflow keeps, for every register, an expression over the things a dispatch fixes: user data, the workgroup id and the
+//! thread id of each axis, the fields of a descriptor in user data, and dwords of memory the CPU reads (scalar loads). The
+//! expression forms are the exact 32-bit integer operations of the ISA (add, subtract, multiply low and high, shifts, and, or,
+//! xor, min, max) and the exact unsigned remainder and quotient of a divisor the program takes from user data or memory: the
+//! unsigned division sequence the AMDGPU backend of LLVM expands a 32-bit `urem`/`udiv` into (`AMDGPUCodeGenPrepare::
+//! expandDivRem32`: an estimate of 2^32/d from `v_rcp_iflag_f32` scaled by 0x4F7FFFFE and converted, one Newton-Raphson round
+//! with `-d * z` and `mulhi`, the quotient estimate `mulhi(x, z)`, the remainder `x - q * d`, and two conditional corrections
+//! `r >= d ? r - d : r` and `r >= d ? q + 1 : q`). The expansion computes `x mod d` and `x div d` for every `x` and every `d > 0`;
+//! the proof recognises that exact dataflow only, and the dispatch requires `d > 0`. A value any instruction form without a rule
+//! makes is unknown, and a store or an address that depends on it is refused by name (`why::*`, with the instruction form).
 //!
-//! Sources: the AMD RDNA2 ISA (initial SGPR state of a compute shader: user data, then the workgroup id X when tgid_x_en is set;
-//! VGPR0 is the thread id in the group; `V_CMPX_*` writes EXEC; `S_CBRANCH_EXECZ`; typed buffer loads and stores convert per the
-//! descriptor's format and drop an out-of-range store, an out-of-range load returns 0; 8.1 Range Checking, Table 35) and the
-//! unsigned remainder the AMDGPU backend of LLVM expands a 32-bit `urem` into (`AMDGPUCodeGenPrepare::expandDivRem32`: an
-//! estimate of 2^32/d from `v_rcp_iflag_f32` scaled by 0x4F7FFFFE and converted, one Newton-Raphson round with `-d * z` and
-//! `mulhi`, the quotient estimate `mulhi(x, z)`, the remainder `x - q * d`, and two conditional corrections `r >= d ? r - d : r`).
-//! The expansion computes `x mod d` for every `x` and every `d > 0`; the proof here only recognises that exact dataflow and the
-//! dispatch requires `d > 0`.
+//! A copy program is one whose only memory effects are stores, each of dwords loaded by a load (typed or raw buffer loads, global
+//! loads with a scalar base, scalar loads of the dwords themselves), run by the lanes a prefix guard leaves on (`v_cmpx` or
+//! `v_cmp` and `s_and_saveexec`, then `s_cbranch_execz` to the end). The dispatch (`dispatch_copy`) evaluates what the program
+//! took from user data and memory, lays the lanes out by the store addresses (a dense mixed-radix layout of the thread ids and
+//! workgroup ids of every axis), checks every access against its descriptor's range rule (RDNA2 ISA 8.1.5, Table 35) with exact
+//! interval arithmetic over the lanes (an index that could wrap 32 bits is refused), and gives each destination dword the
+//! expression of the source dword it holds (`Copied::source_of`).
+//!
+//! Sources: the AMD RDNA2 ISA (initial SGPR state of a compute shader: user data, then the workgroup ids of the enabled axes,
+//! and VGPR0..2 the thread id in the group, by COMPUTE_PGM_RSRC2; `V_CMPX_*` writes EXEC; `S_AND_SAVEEXEC`; `S_CBRANCH_EXECZ`;
+//! typed buffer loads and stores convert per the descriptor's format; 8.1 Range Checking, Table 35: reads out of range return 0
+//! and writes are dropped) and the LLVM expansion above.
+//!
+//! Not covered, each a named refusal: a loop or any branch but the guard's, a scalar condition code, a float value, a
+//! constant-divisor magic sequence, a divisor the program computes, a store address that is not a dense layout of the lanes, a
+//! 64-bit vector address, flat and scratch memory, LDS, atomics, a partial last group, an index read from memory per lane.
 
 use super::compute::GuestRange;
 use crate::gpu::desc::Vsharp;
 use rdna::{Enc, Ext, Inst};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// A dword of a constant buffer: the buffer is the V# in the four user SGPRs from `vs`, the dword at byte `off`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cb {
-    pub vs: u16,
-    pub off: u32,
+type Id = u32;
+const UNK: Id = 0;
+
+/// The 32-bit integer operations of the ISA a copy's address and guard may be made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Op {
+    Add,
+    Sub,
+    Mul,
+    MulHi,
+    Shl,
+    Shr,
+    And,
+    Or,
+    Xor,
+    Min,
+    Max,
 }
 
-/// What the program does, in terms of user data (every index below is a user SGPR number).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CopyShape {
-    /// The first of the four user SGPRs holding the source descriptor, and the destination descriptor.
-    pub src: u16,
-    pub dst: u16,
-    /// Components each element has (1 to 4): the load and the store move all of them.
-    pub comps: u8,
-    /// The load's element index is the lane's index `i` (None), or `i mod d` for the dword `d` of a constant buffer.
-    pub modulus: Option<Cb>,
-    /// Only the lanes with `i < n` run, for the dword `n` of a constant buffer (None: every lane).
-    pub guard: Option<Cb>,
-    /// The lane index is `(workgroup id X << shift) + thread id X`; the workgroup id X is SGPR `sys`.
-    pub shift: u32,
-    pub sys: u16,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
-/// A value the program can be proved to hold. Every stage of the remainder expansion carries the divisor it is a function of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sym {
+/// The stages of the remainder and quotient expansion, in the order of its instructions (`d`: the divisor, `x`: the lane value).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Stage {
+    /// `f32(d)`, `rcp_iflag`, `* 0x4F7FFFFE`, `u32(...)` (the same in every lane).
+    Cvt,
+    Rcp,
+    Scaled,
+    Z,
+    /// `0 - d`, `z` read by lane 0, `(0 - d) * z`, `mulhi(that, z)`.
+    Neg,
+    Zs,
+    M1,
+    M2,
+    /// `z + m2`.
+    Rp,
+    /// `mulhi(rp, x)` and, after `k` corrections, the quotient.
+    Q,
+    /// `q * d`.
+    Qd,
+    /// `x - q * d` after `k` corrections: k = 0 is the estimate, k = 2 is `x mod d`.
+    R,
+    /// `r - d` for the remainder after `k` corrections.
+    Sub,
+    /// VCC: `d <= r` for the remainder after `k` corrections.
+    Cond,
+    /// `q + 1` for the quotient after `k` corrections.
+    Qp1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Nd {
     Unknown,
-    Const(u32),
+    Const(u64),
     /// The word user SGPR `n` held at the start.
     User(u16),
-    /// A system SGPR after the user data (the workgroup id X when enabled).
+    /// The 64-bit pointer in user SGPRs `n`, `n + 1`.
+    User64(u16),
+    /// A system SGPR after the user data: the workgroup id of the axis it is enabled for (decided by the dispatch's RSRC2).
     Sys(u16),
-    /// The thread id in the group, X dimension.
-    Tid,
-    /// `(Sys(sys) << shift) + Tid`.
-    Lin { shift: u32, sys: u16 },
-    /// A dword of a constant buffer (scalar).
-    Cw(Cb),
-    // The remainder expansion, in the order of its instructions (`d`: the divisor).
-    /// `f32(d)`, `rcp_iflag`, `* 0x4F7FFFFE`, `u32(...)` (vector, the same in every lane).
-    Cvt(Cb),
-    Rcp(Cb),
-    Scaled(Cb),
-    Z(Cb),
-    /// `0 - d`, `z` read by lane 0, `(0 - d) * z`, `mulhi(that, z)` (scalar).
-    Neg(Cb),
-    Zs(Cb),
-    M1(Cb),
-    M2(Cb),
-    /// `z + m2`, `mulhi(.., x)`, `q * d` (vector).
-    Rp(Cb),
-    Q(Cb),
-    Qd(Cb),
-    /// `x - q * d` after `k` corrections: k = 0 is the estimate, k = 2 is `x mod d`.
-    R(Cb, u8),
-    /// `r - d` for the remainder after `k` corrections (vector).
-    Sub(Cb, u8),
-    /// VCC: `d <= r` for the remainder after `k` corrections.
-    Cond(Cb, u8),
-    /// The component `comp` of the element a typed load of the source descriptor read at index `idx`.
-    Loaded { src: u16, idx: Idx, comp: u8 },
+    /// The thread id in the group of an axis (VGPR0 to 2 at the start).
+    Tid(u8),
+    Bin(Op, Id, Id),
+    /// Exact unsigned `x mod d` and `x div d`, `d` the same in every lane.
+    Mod(Id, Id),
+    Div(Id, Id),
+    /// Fields of the V# in the four user SGPRs from `vs`.
+    VBase(u16),
+    VStride(u16),
+    /// Address arithmetic in 64 bits, no wrap.
+    Add64(Id, Id),
+    Mul64(Id, Id),
+    /// The dword of memory at an address the same in every lane, read by the CPU at the dispatch (a scalar load); the access rule.
+    Rd(Id, u16),
+    /// A dword a vector or scalar load read at an address; only a store's data uses it.
+    Ld(Id, u16),
+    St(Stage, Id, Id, u8),
+    /// A comparison of two values, `a op b` (a lane mask).
+    Cmp(CmpOp, Id, Id),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Idx {
-    Lane,
-    Mod(Cb),
+/// The range rule an access carries (RDNA2 ISA 8.1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Req {
+    None,
+    /// A MUBUF access through the V# in user SGPRs from `vs`: `off` is the byte offset from the base (index * stride + offset),
+    /// `inner` the offset inside a record (the offset VGPR and the instruction offset); `dwords` the payload; `idx` whether an
+    /// index VGPR is used; `typed` a `buffer_*_format_*` access (the descriptor's format converts).
+    Buf { vs: u16, off: Id, inner: Id, dwords: u8, idx: bool, typed: bool },
+    /// A scalar buffer load of `dwords` dwords at the byte offset `off` of the V# from `vs`.
+    SBuf { vs: u16, off: u32, dwords: u8 },
 }
 
-const NO_BRANCH: &str = "copy_proof_branch_or_unlisted_scalar_op";
-const UNLISTED: &str = "copy_proof_instruction_without_rule";
-const NO_STORE: &str = "copy_proof_no_store";
-const ONE_STORE: &str = "copy_proof_more_than_one_store";
-const NO_LOAD: &str = "copy_proof_store_data_not_loaded";
-const LOAD_FORM: &str = "copy_proof_load_form";
-const STORE_FORM: &str = "copy_proof_store_form";
-const STORE_INDEX: &str = "copy_proof_store_index_not_lane_index";
-const LOAD_INDEX: &str = "copy_proof_load_index_not_lane_index_or_its_remainder";
-const DESC: &str = "copy_proof_descriptor_not_user_data";
-const MODIFIERS: &str = "copy_proof_instruction_modifiers";
-const GUARD: &str = "copy_proof_guard_form";
-const EXPANSION: &str = "copy_proof_remainder_expansion_differs";
-const CBUF: &str = "copy_proof_constant_buffer_not_user_data";
+/// One store of the program: the address of its first dword, its range rule, and the load each of its dwords holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreRec {
+    addr: Id,
+    req: Req,
+    data: Vec<Id>,
+}
+
+/// What the program does (see the module comment): the expressions of its guards and stores, over its own node table.
+#[derive(Clone, Debug)]
+pub struct CopyShape {
+    nodes: Arc<[Nd]>,
+    /// Per node: whether it reaches a thread id or a workgroup id (its value differs between lanes).
+    dep: Arc<[bool]>,
+    reqs: Arc<[Req]>,
+    /// The lane masks (`Cmp` nodes) the lanes that store satisfy, all of them.
+    guards: Vec<Id>,
+    stores: Vec<StoreRec>,
+}
+
+/// The program's refusals: what stopped the proof, and the form of the instruction (when one did).
+pub mod proof_why {
+    pub const BRANCH: &str = "copy_proof_branch_or_unlisted_scalar_op";
+    pub const UNLISTED: &str = "copy_proof_instruction_without_rule";
+    pub const NO_STORE: &str = "copy_proof_no_store";
+    pub const STORE_FORM: &str = "copy_proof_store_form";
+    pub const LOAD_FORM: &str = "copy_proof_load_form";
+    pub const STORE_DATA: &str = "copy_proof_store_data_not_loaded";
+    pub const STORE_ADDR: &str = "copy_proof_store_address_unknown";
+    pub const LOAD_ADDR: &str = "copy_proof_load_address_unknown";
+    pub const DESC: &str = "copy_proof_descriptor_not_user_data";
+    pub const MODIFIERS: &str = "copy_proof_instruction_modifiers";
+    pub const GUARD: &str = "copy_proof_guard_form";
+    pub const AFTER_GUARD: &str = "copy_proof_work_after_the_guard_ends";
+    pub const CBUF: &str = "copy_proof_scalar_load_form";
+    pub const MEMORY_AFTER_STORE: &str = "copy_proof_load_after_store";
+}
+use proof_why as pw;
+
+/// A refusal's name with the instruction form appended (`why:form`). Interned: a proof runs once per distinct program.
+fn named(why: &'static str, form: &str) -> &'static str {
+    static NAMES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let key = format!("{why}:{form}");
+    let mut m = NAMES.get_or_init(Default::default).lock().unwrap();
+    if let Some(n) = m.get(&key) {
+        return n;
+    }
+    let leaked: &'static str = Box::leak(key.clone().into_boxed_str());
+    m.insert(key, leaked);
+    leaked
+}
 
 /// `0x4F7FFFFE` is 2^32 - 512 as an f32, the scale of the reciprocal in the remainder expansion.
 const RCP_SCALE: u32 = 0x4F7F_FFFE;
 
-fn operand(code: u16, i: &Inst, sgpr: &[Sym], vgpr: &[Sym]) -> Sym {
-    match code {
-        0..=125 => sgpr[code as usize],
-        128..=192 => Sym::Const((code - 128) as u32),
-        193..=208 => Sym::Const((-((code - 192) as i32)) as u32),
-        rdna::OP_LITERAL => i.lit.map_or(Sym::Unknown, Sym::Const),
-        c if c >= rdna::OP_VGPR0 => vgpr[(c - rdna::OP_VGPR0) as usize],
-        _ => Sym::Unknown,
+struct Build {
+    nodes: Vec<Nd>,
+    dep: Vec<bool>,
+    map: HashMap<Nd, Id>,
+    reqs: Vec<Req>,
+}
+
+impl Build {
+    fn new() -> Build {
+        let mut b = Build { nodes: Vec::new(), dep: Vec::new(), map: HashMap::new(), reqs: Vec::new() };
+        b.nodes.push(Nd::Unknown);
+        b.dep.push(false);
+        b
+    }
+
+    fn mk(&mut self, n: Nd) -> Id {
+        if n == Nd::Unknown {
+            return UNK;
+        }
+        if let Some(&i) = self.map.get(&n) {
+            return i;
+        }
+        let d = |b: &Build, i: Id| b.dep[i as usize];
+        let dep = match n {
+            Nd::Tid(_) | Nd::Sys(_) => true,
+            Nd::Bin(_, a, c) | Nd::Add64(a, c) | Nd::Mul64(a, c) | Nd::Mod(a, c) | Nd::Div(a, c) | Nd::Cmp(_, a, c) => d(self, a) || d(self, c),
+            Nd::Ld(a, _) => d(self, a),
+            Nd::St(_, a, c, _) => d(self, a) || d(self, c),
+            _ => false,
+        };
+        let id = self.nodes.len() as Id;
+        self.nodes.push(n);
+        self.dep.push(dep);
+        self.map.insert(n, id);
+        id
+    }
+
+    fn req(&mut self, r: Req) -> u16 {
+        if let Some(p) = self.reqs.iter().position(|&x| x == r) {
+            return p as u16;
+        }
+        self.reqs.push(r);
+        (self.reqs.len() - 1) as u16
+    }
+
+    fn konst(&mut self, c: u64) -> Id {
+        self.mk(Nd::Const(c))
+    }
+
+    fn c(&self, i: Id) -> Option<u64> {
+        match self.nodes[i as usize] {
+            Nd::Const(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// A value as an operand of an integer instruction: a loaded dword the CPU reads at one address in every lane is read at the
+    /// dispatch; a stage that is a finished remainder or quotient is that; any other stage or a per-lane load is unknown.
+    fn arith(&mut self, i: Id) -> Id {
+        match self.nodes[i as usize] {
+            Nd::Ld(a, r) if !self.dep[a as usize] => self.mk(Nd::Rd(a, r)),
+            Nd::Ld(..) => UNK,
+            Nd::St(Stage::R, d, x, 2) => self.mk(Nd::Mod(x, d)),
+            Nd::St(Stage::Q, d, x, 2) => self.mk(Nd::Div(x, d)),
+            Nd::St(Stage::Neg, d, _, _) => {
+                let z = self.konst(0);
+                self.bin(Op::Sub, z, d)
+            }
+            Nd::St(..) | Nd::Cmp(..) => UNK,
+            _ => i,
+        }
+    }
+
+    fn bin(&mut self, op: Op, a: Id, b: Id) -> Id {
+        let (a, b) = (self.arith(a), self.arith(b));
+        if a == UNK || b == UNK {
+            return UNK;
+        }
+        if let (Some(x), Some(y)) = (self.c(a), self.c(b)) {
+            return self.konst(u64::from(alu(op, x as u32, y as u32)));
+        }
+        match (op, self.c(a), self.c(b)) {
+            (Op::Add | Op::Or | Op::Xor, Some(0), _) => b,
+            (Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Shr, _, Some(0)) => a,
+            (Op::Mul, Some(1), _) => b,
+            (Op::Mul, _, Some(1)) => a,
+            _ => self.mk(Nd::Bin(op, a, b)),
+        }
+    }
+}
+
+/// The exact 32-bit result of an ISA integer operation (shift counts use their low five bits).
+fn alu(op: Op, a: u32, b: u32) -> u32 {
+    match op {
+        Op::Add => a.wrapping_add(b),
+        Op::Sub => a.wrapping_sub(b),
+        Op::Mul => a.wrapping_mul(b),
+        Op::MulHi => ((u64::from(a) * u64::from(b)) >> 32) as u32,
+        Op::Shl => a << (b & 31),
+        Op::Shr => a >> (b & 31),
+        Op::And => a & b,
+        Op::Or => a | b,
+        Op::Xor => a ^ b,
+        Op::Min => a.min(b),
+        Op::Max => a.max(b),
     }
 }
 
 /// The proof for a decoded program run with `user_sgprs` words of user data.
 pub fn prove(insts: &[Inst], user_sgprs: u16) -> Result<CopyShape, &'static str> {
-    let mut sgpr = vec![Sym::Unknown; 128];
-    for (n, s) in sgpr.iter_mut().enumerate().take(106) {
-        *s = if (n as u16) < user_sgprs { Sym::User(n as u16) } else { Sym::Sys(n as u16) };
+    let mut b = Build::new();
+    let mut sgpr = vec![UNK; 128];
+    for n in 0..106u16 {
+        sgpr[n as usize] = if n < user_sgprs { b.mk(Nd::User(n)) } else { b.mk(Nd::Sys(n)) };
     }
-    let mut vgpr = vec![Sym::Unknown; 256];
-    vgpr[0] = Sym::Tid;
-    let last_pc = insts.last().map(|i| i.pc).ok_or(NO_STORE)?;
-    let desc_ok = |sgpr: &[Sym], at: u16| at + 4 <= 106 && (0..4).all(|k| sgpr[at as usize + k] == Sym::User(at + k as u16));
-    let mut lin: Option<Sym> = None;
-    let mut guard: Option<Cb> = None;
-    let mut branched = false;
-    let mut shape: Option<CopyShape> = None;
+    let mut vgpr = vec![UNK; 256];
+    for a in 0..3u8 {
+        vgpr[a as usize] = b.mk(Nd::Tid(a));
+    }
+    let mut guards: Vec<Id> = Vec::new();
+    // The instruction (by pc) a taken `s_cbranch_execz` lands on, and the saved exec the guard's `s_and_saveexec` wrote.
+    let mut branch_to: Option<u32> = None;
+    let mut saved_exec: Option<u16> = None;
+    let mut after = false;
+    let mut stores: Vec<StoreRec> = Vec::new();
+    let mut loaded = false;
     let mut ended = false;
     for i in insts {
         if ended {
-            return Err(NO_BRANCH);
+            return Err(pw::BRANCH);
         }
-        let name = i.name().ok_or(UNLISTED)?;
-        let plain = |i: &Inst| i.ext == Ext::None;
-        let vop3_plain = |i: &Inst| i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0;
+        let name = i.base_name().ok_or(pw::UNLISTED)?;
+        let form = |why: &'static str| named(why, name);
+        if branch_to == Some(i.pc) {
+            after = true;
+        }
+        let plain = i.ext == Ext::None && (!matches!(i.enc, Enc::Vop3) || (i.vop3_abs() == 0 && i.vop3_neg() == 0 && !i.vop3_clamp() && i.vop3_omod() == 0 && i.vop3_opsel() == 0));
+        // The raw operand of a scalar or vector source: sgpr, inline constant, literal, vgpr.
+        let raw = |code: u16, b: &mut Build, sgpr: &[Id], vgpr: &[Id]| -> Id {
+            match code {
+                0..=124 => sgpr[code as usize],
+                128..=192 => b.konst(u64::from(code - 128)),
+                193..=208 => b.konst(u64::from((-((code - 192) as i32)) as u32)),
+                rdna::OP_LITERAL => i.lit.map_or(UNK, |l| b.konst(u64::from(l))),
+                c if c >= rdna::OP_VGPR0 => vgpr[(c - rdna::OP_VGPR0) as usize],
+                _ => UNK,
+            }
+        };
+        // After the guard's branch target only the exec restore and the end may run.
+        if after && !matches!((i.enc, name), (Enc::Sopp, "s_endpgm" | "s_nop" | "s_waitcnt") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt")) {
+            let restore = matches!((i.enc, name), (Enc::Sop2, "s_or_b32" | "s_or_b64")) && matches!(i.sdst(), 126 | 127) && Some(i.ssrc1()) == saved_exec;
+            if !restore {
+                return Err(form(pw::AFTER_GUARD));
+            }
+            continue;
+        }
         match (i.enc, name) {
             (Enc::Sopp, "s_endpgm") => ended = true,
-            (Enc::Sopp, "s_nop" | "s_waitcnt" | "s_inst_prefetch") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt") => {}
+            (Enc::Sopp, "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause") | (Enc::Sopk, "s_waitcnt_vscnt" | "s_waitcnt_vmcnt") => {}
             // The lanes the guard turned off skip to the end of the program (RDNA2 ISA: S_CBRANCH_EXECZ branches when EXEC is zero).
             (Enc::Sopp, "s_cbranch_execz") => {
-                if guard.is_none() || branched || i.branch_target() != Some(last_pc) {
-                    return Err(NO_BRANCH);
+                let to = i.branch_target().ok_or_else(|| form(pw::BRANCH))?;
+                if guards.is_empty() || branch_to.is_some() || to <= i.pc {
+                    return Err(form(pw::BRANCH));
                 }
-                branched = true;
+                branch_to = Some(to);
             }
-            (Enc::Sopp, _) => return Err(NO_BRANCH),
-            (Enc::Vop3, "v_lshl_add_u32") => {
-                if !vop3_plain(i) {
-                    return Err(MODIFIERS);
-                }
-                let (a, b, c) = (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr), operand(i.src(2), i, &sgpr, &vgpr));
-                vgpr[i.vdst() as usize] = match (a, b, c) {
-                    (Sym::Sys(sys), Sym::Const(k), Sym::Tid) if k < 32 && lin.is_none() => {
-                        lin = Some(Sym::Lin { shift: k, sys });
-                        Sym::Lin { shift: k, sys }
-                    }
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Smem, "s_buffer_load_dword") => {
-                let at = i.smem_sbase();
-                if !desc_ok(&sgpr, at) || i.smem_offset() < 0 || !matches!(i.smem_soffset(), 128 | rdna::OP_NULL) {
-                    return Err(CBUF);
-                }
+            (Enc::Sopp, _) => return Err(form(pw::BRANCH)),
+            (Enc::Sop1 | Enc::Sop2 | Enc::Sopk, _) => {
+                let s0 = raw(i.ssrc0(), &mut b, &sgpr, &vgpr);
+                let s1 = raw(i.ssrc1(), &mut b, &sgpr, &vgpr);
                 let d = i.sdst() as usize;
-                if d >= 106 + 2 {
-                    return Err(UNLISTED);
+                // A scalar op that writes EXEC changes the lanes that run in a way this proof does not follow (the guard's own
+                // `s_and_saveexec` is the one rule for it; the restore after the branch is allowed above).
+                if matches!(d, 126 | 127) && !matches!(name, "s_and_saveexec_b32" | "s_and_saveexec_b64") {
+                    return Err(form(pw::GUARD));
                 }
-                sgpr[d] = Sym::Cw(Cb { vs: at, off: i.smem_offset() as u32 });
-            }
-            (Enc::Vopc, "v_cmpx_gt_u32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                let (a, b) = (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr));
-                match (a, b, lin) {
-                    // EXEC := n > i: the lanes with i < n stay on. VCC is not written (RDNA2 ISA: V_CMPX writes EXEC).
-                    (Sym::Cw(n), l, Some(lin)) if l == lin && guard.is_none() && !branched => guard = Some(n),
-                    _ => return Err(GUARD),
-                }
-            }
-            (Enc::Vop1, "v_cvt_f32_u32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match operand(i.src(0), i, &sgpr, &vgpr) {
-                    Sym::Cw(d) => Sym::Cvt(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Sop2, "s_sub_i32") => {
-                sgpr[(i.sdst() as usize).min(127)] = match (operand(i.ssrc0(), i, &sgpr, &vgpr), operand(i.ssrc1(), i, &sgpr, &vgpr)) {
-                    (Sym::Const(0), Sym::Cw(d)) => Sym::Neg(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop1, "v_rcp_iflag_f32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match operand(i.src(0), i, &sgpr, &vgpr) {
-                    Sym::Cvt(d) => Sym::Rcp(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop2, "v_mul_f32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr)) {
-                    (Sym::Const(RCP_SCALE), Sym::Rcp(d)) => Sym::Scaled(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop1, "v_cvt_u32_f32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match operand(i.src(0), i, &sgpr, &vgpr) {
-                    Sym::Scaled(d) => Sym::Z(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop1, "v_readfirstlane_b32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                // The destination field names an SGPR. The value is the same in every lane (a function of `d`).
-                sgpr[(i.vdst() as usize).min(127)] = match operand(i.src(0), i, &sgpr, &vgpr) {
-                    Sym::Z(d) => Sym::Zs(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Sop2, "s_mul_i32") => {
-                sgpr[(i.sdst() as usize).min(127)] = match (operand(i.ssrc0(), i, &sgpr, &vgpr), operand(i.ssrc1(), i, &sgpr, &vgpr)) {
-                    (Sym::Neg(d), Sym::Zs(e)) if d == e => Sym::M1(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Sop2, "s_mul_hi_u32") => {
-                sgpr[(i.sdst() as usize).min(127)] = match (operand(i.ssrc0(), i, &sgpr, &vgpr), operand(i.ssrc1(), i, &sgpr, &vgpr)) {
-                    (Sym::M1(d), Sym::Zs(e)) if d == e => Sym::M2(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop2, "v_add_u32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr)) {
-                    (Sym::M2(d), Sym::Z(e)) if d == e => Sym::Rp(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop3, "v_mul_hi_u32") => {
-                if !vop3_plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr), lin) {
-                    (Sym::Rp(d), l, Some(lin)) if l == lin => Sym::Q(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop3, "v_mul_lo_u32") => {
-                if !vop3_plain(i) {
-                    return Err(MODIFIERS);
-                }
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr)) {
-                    (Sym::Cw(d), Sym::Q(e)) if d == e => Sym::Qd(d),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop2, "v_sub_u32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                // D = S0 - S1: the lane index minus `q * d`.
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr), lin) {
-                    (l, Sym::Qd(d), Some(lin)) if l == lin => Sym::R(d, 0),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vopc, "v_cmp_le_u32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                // VCC := S0 <= S1, that is `d <= r`.
-                sgpr[106] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr)) {
-                    (Sym::Cw(d), Sym::R(e, k)) if d == e => Sym::Cond(d, k),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop2, "v_subrev_u32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                // D = S1 - S0: `r - d`.
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr)) {
-                    (Sym::Cw(d), Sym::R(e, k)) if d == e => Sym::Sub(d, k),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Vop2, "v_cndmask_b32") => {
-                if !plain(i) {
-                    return Err(MODIFIERS);
-                }
-                // D = VCC ? S1 : S0.
-                vgpr[i.vdst() as usize] = match (operand(i.src(0), i, &sgpr, &vgpr), operand(i.src(1), i, &sgpr, &vgpr), sgpr[106]) {
-                    (Sym::R(d, k), Sym::Sub(e, j), Sym::Cond(f, m)) if d == e && d == f && k == j && k == m && k < 2 => Sym::R(d, k + 1),
-                    _ => Sym::Unknown,
-                };
-            }
-            (Enc::Mubuf, n) if n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_") => {
-                let store = n.starts_with("buffer_store");
-                let comps = match &n[if store { "buffer_store_format_".len() } else { "buffer_load_format_".len() }..] {
-                    "x" => 1u16,
-                    "xy" => 2,
-                    "xyz" => 3,
-                    "xyzw" => 4,
-                    _ => return Err(if store { STORE_FORM } else { LOAD_FORM }),
-                };
-                let form = if store { STORE_FORM } else { LOAD_FORM };
-                if !i.buf_idxen() || i.buf_offen() || i.buf_offset() != 0 || !matches!(i.buf_soffset(), 128 | rdna::OP_NULL) {
-                    return Err(form);
-                }
-                let desc = i.buf_srsrc();
-                if !desc_ok(&sgpr, desc) {
-                    return Err(DESC);
-                }
-                let at = operand(rdna::OP_VGPR0 + i.buf_vaddr(), i, &sgpr, &vgpr);
-                if !store {
-                    // The load: its data registers hold the components of the element at the index.
-                    let idx = match at {
-                        l if Some(l) == lin => Idx::Lane,
-                        Sym::R(d, 2) => Idx::Mod(d),
-                        _ => return Err(LOAD_INDEX),
-                    };
-                    if i.vdst() as usize + comps as usize > 256 {
-                        return Err(LOAD_FORM);
+                let set = |sgpr: &mut Vec<Id>, v: Id| {
+                    if d < 126 {
+                        sgpr[d] = v;
                     }
-                    for k in 0..comps as usize {
-                        vgpr[i.vdst() as usize + k] = Sym::Loaded { src: desc, idx, comp: k as u8 };
+                };
+                match (i.enc, name) {
+                    (Enc::Sop1, "s_mov_b32") => set(&mut sgpr, s0),
+                    (Enc::Sop1, "s_mov_b64") if d < 105 && i.ssrc0() < 105 => {
+                        let (lo, hi) = (sgpr[i.ssrc0() as usize], sgpr[i.ssrc0() as usize + 1]);
+                        sgpr[d] = lo;
+                        sgpr[d + 1] = hi;
                     }
-                } else {
-                    if shape.is_some() {
-                        return Err(ONE_STORE);
+                    (Enc::Sopk, "s_movk_i32") => {
+                        let v = b.konst(u64::from((i.simm16() as i16 as i32) as u32));
+                        set(&mut sgpr, v)
                     }
-                    if Some(at) != lin {
-                        return Err(STORE_INDEX);
+                    (Enc::Sop1, "s_and_saveexec_b32" | "s_and_saveexec_b64") => {
+                        // EXEC := EXEC & VCC: the lanes the compare left on.
+                        let vcc = sgpr[106];
+                        if i.ssrc0() != rdna::OP_VCC_LO || !matches!(b.nodes[vcc as usize], Nd::Cmp(..)) || !prefix_cmp(&b, vcc) {
+                            return Err(form(pw::GUARD));
+                        }
+                        guards.push(vcc);
+                        saved_exec = Some(i.sdst());
+                        set(&mut sgpr, UNK);
                     }
-                    let mut from: Option<(u16, Idx)> = None;
-                    for k in 0..comps as usize {
-                        match vgpr[(i.vdst() as usize + k).min(255)] {
-                            Sym::Loaded { src, idx, comp } if comp as usize == k && from.is_none_or(|f| f == (src, idx)) => from = Some((src, idx)),
-                            _ => return Err(NO_LOAD),
+                    (Enc::Sop2, "s_add_u32" | "s_add_i32") => {
+                        let v = b.bin(Op::Add, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_sub_u32" | "s_sub_i32") => {
+                        // `0 - d` is the first stage of the unsigned division; read by anything else it is `0 - d`.
+                        let (a, c) = (b.arith(s0), b.arith(s1));
+                        let v = if b.c(a) == Some(0) && c != UNK && !b.dep[c as usize] && b.c(c).is_none() { b.mk(Nd::St(Stage::Neg, c, UNK, 0)) } else { b.bin(Op::Sub, s0, s1) };
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_mul_i32") => {
+                        let v = match (b.nodes[s0 as usize], b.nodes[s1 as usize]) {
+                            (Nd::St(Stage::Neg, d, _, _), Nd::St(Stage::Zs, e, _, _)) | (Nd::St(Stage::Zs, e, _, _), Nd::St(Stage::Neg, d, _, _)) if d == e => b.mk(Nd::St(Stage::M1, d, UNK, 0)),
+                            _ => b.bin(Op::Mul, s0, s1),
+                        };
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_mul_hi_u32") => {
+                        let v = match (b.nodes[s0 as usize], b.nodes[s1 as usize]) {
+                            (Nd::St(Stage::M1, d, _, _), Nd::St(Stage::Zs, e, _, _)) if d == e => b.mk(Nd::St(Stage::M2, d, UNK, 0)),
+                            _ => b.bin(Op::MulHi, s0, s1),
+                        };
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_lshl_b32") => {
+                        let v = b.bin(Op::Shl, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_lshr_b32") => {
+                        let v = b.bin(Op::Shr, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_and_b32") => {
+                        let v = b.bin(Op::And, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_or_b32") => {
+                        let v = b.bin(Op::Or, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_xor_b32") => {
+                        let v = b.bin(Op::Xor, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_min_u32") => {
+                        let v = b.bin(Op::Min, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_max_u32") => {
+                        let v = b.bin(Op::Max, s0, s1);
+                        set(&mut sgpr, v)
+                    }
+                    (Enc::Sop2, "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32") => {
+                        let k = b.konst(u64::from(name.as_bytes()[7] - b'0'));
+                        let sh = b.bin(Op::Shl, s0, k);
+                        let v = b.bin(Op::Add, sh, s1);
+                        set(&mut sgpr, v)
+                    }
+                    // Any other scalar op whose result is written makes it unknown; an op with an effect this proof does not model
+                    // (a condition code a branch could read, a carry) has no rule.
+                    (Enc::Sop1 | Enc::Sop2 | Enc::Sopk, n) if is_plain_salu(n) => {
+                        if d < 126 {
+                            sgpr[d] = UNK;
                         }
                     }
-                    let (src, idx) = from.ok_or(NO_LOAD)?;
-                    let Some(Sym::Lin { shift, sys }) = lin else { return Err(STORE_INDEX) };
-                    shape = Some(CopyShape { src, dst: desc, comps: comps as u8, modulus: if let Idx::Mod(d) = idx { Some(d) } else { None }, guard, shift, sys });
+                    _ => return Err(form(pw::UNLISTED)),
                 }
             }
-            _ => return Err(UNLISTED),
+            (Enc::Smem, n) if n.starts_with("s_load_dword") || n.starts_with("s_buffer_load_dword") => {
+                let buffer = n.starts_with("s_buffer");
+                let words = match n.rsplit("dword").next().unwrap_or("") {
+                    "" => 1u16,
+                    "x2" => 2,
+                    "x4" => 4,
+                    "x8" => 8,
+                    "x16" => 16,
+                    _ => return Err(form(pw::CBUF)),
+                };
+                let at = i.smem_sbase();
+                if i.smem_offset() < 0 || !matches!(i.smem_soffset(), 128 | rdna::OP_NULL) {
+                    return Err(form(pw::CBUF));
+                }
+                let (base, req) = if buffer {
+                    if !(0..4).all(|k| sgpr[at as usize + k] == b.mk(Nd::User(at + k as u16))) || at + 4 > 106 {
+                        return Err(form(pw::CBUF));
+                    }
+                    let base = b.mk(Nd::VBase(at));
+                    let r = b.req(Req::SBuf { vs: at, off: i.smem_offset() as u32, dwords: words as u8 });
+                    (base, r)
+                } else {
+                    let (lo, hi) = (b.mk(Nd::User(at)), b.mk(Nd::User(at + 1)));
+                    if at + 2 > 106 || sgpr[at as usize] != lo || sgpr[at as usize + 1] != hi {
+                        return Err(form(pw::CBUF));
+                    }
+                    (b.mk(Nd::User64(at)), b.req(Req::None))
+                };
+                let d = i.sdst() as usize;
+                if d + words as usize > 124 {
+                    return Err(form(pw::CBUF));
+                }
+                for k in 0..words {
+                    let off = b.konst(u64::from(i.smem_offset() as u32) + 4 * u64::from(k));
+                    let a = b.mk(Nd::Add64(base, off));
+                    sgpr[d + k as usize] = b.mk(Nd::Ld(a, req));
+                }
+                loaded = true;
+            }
+            (Enc::Vopc, _) | (Enc::Vop3, "v_cmp_lt_u32" | "v_cmp_le_u32" | "v_cmp_gt_u32" | "v_cmp_ge_u32") if name.starts_with("v_cmp") => {
+                if !plain {
+                    return Err(form(pw::MODIFIERS));
+                }
+                if i.enc == Enc::Vop3 && i.vop3_sdst() != rdna::OP_VCC_LO {
+                    return Err(form(pw::GUARD));
+                }
+                let (a, c) = (raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr));
+                let exec = name.starts_with("v_cmpx");
+                let op = match name.trim_start_matches("v_cmpx_").trim_start_matches("v_cmp_") {
+                    "lt_u32" => CmpOp::Lt,
+                    "le_u32" => CmpOp::Le,
+                    "gt_u32" => CmpOp::Gt,
+                    "ge_u32" => CmpOp::Ge,
+                    _ => return Err(form(pw::GUARD)),
+                };
+                // `d <= r` of the remainder expansion is a stage of it, not a lane mask.
+                let stage = match (op, b.nodes[a as usize], b.nodes[c as usize]) {
+                    (CmpOp::Le, d, Nd::St(Stage::R, e, x, k)) if k < 2 && !exec && b.arith(a) == e && d != Nd::Unknown => Some(b.mk(Nd::St(Stage::Cond, e, x, k))),
+                    _ => None,
+                };
+                // VCC (SGPRs 106 and 107) is written by the compare: the mask in VCC_LO, nothing known in VCC_HI.
+                if let Some(s) = stage {
+                    sgpr[106] = s;
+                    sgpr[107] = UNK;
+                } else {
+                    let (a, c) = (b.arith(a), b.arith(c));
+                    let m = if a == UNK || c == UNK { UNK } else { b.mk(Nd::Cmp(op, a, c)) };
+                    if exec {
+                        if m == UNK || !prefix_cmp(&b, m) {
+                            return Err(form(pw::GUARD));
+                        }
+                        guards.push(m);
+                    } else {
+                        sgpr[106] = m;
+                        sgpr[107] = UNK;
+                    }
+                }
+            }
+            (Enc::Vop1 | Enc::Vop2 | Enc::Vop3, _) => {
+                if !plain {
+                    return Err(form(pw::MODIFIERS));
+                }
+                let s = [raw(i.src(0), &mut b, &sgpr, &vgpr), raw(i.src(1), &mut b, &sgpr, &vgpr), if i.enc == Enc::Vop3 { raw(i.src(2), &mut b, &sgpr, &vgpr) } else { UNK }];
+                let n = |b: &Build, k: usize| b.nodes[s[k] as usize];
+                let v = match name {
+                    "v_mov_b32" => s[0],
+                    "v_readfirstlane_b32" => match n(&b, 0) {
+                        Nd::St(Stage::Z, d, _, _) => b.mk(Nd::St(Stage::Zs, d, UNK, 0)),
+                        _ => {
+                            let a = b.arith(s[0]);
+                            if a != UNK && !b.dep[a as usize] { a } else { UNK }
+                        }
+                    },
+                    "v_cvt_f32_u32" => {
+                        let d = b.arith(s[0]);
+                        if d != UNK && !b.dep[d as usize] && b.c(d).is_none() { b.mk(Nd::St(Stage::Cvt, d, UNK, 0)) } else { UNK }
+                    }
+                    "v_rcp_iflag_f32" => match n(&b, 0) {
+                        Nd::St(Stage::Cvt, d, _, _) => b.mk(Nd::St(Stage::Rcp, d, UNK, 0)),
+                        _ => UNK,
+                    },
+                    "v_mul_f32" => match (n(&b, 0), n(&b, 1)) {
+                        (Nd::Const(c), Nd::St(Stage::Rcp, d, _, _)) | (Nd::St(Stage::Rcp, d, _, _), Nd::Const(c)) if c == u64::from(RCP_SCALE) => b.mk(Nd::St(Stage::Scaled, d, UNK, 0)),
+                        _ => UNK,
+                    },
+                    "v_cvt_u32_f32" => match n(&b, 0) {
+                        Nd::St(Stage::Scaled, d, _, _) => b.mk(Nd::St(Stage::Z, d, UNK, 0)),
+                        _ => UNK,
+                    },
+                    "v_add_u32" => match (n(&b, 0), n(&b, 1)) {
+                        (Nd::St(Stage::M2, d, _, _), Nd::St(Stage::Z, e, _, _)) | (Nd::St(Stage::Z, e, _, _), Nd::St(Stage::M2, d, _, _)) if d == e => b.mk(Nd::St(Stage::Rp, d, UNK, 0)),
+                        (Nd::Const(1), Nd::St(Stage::Q, d, x, k)) | (Nd::St(Stage::Q, d, x, k), Nd::Const(1)) if k < 2 => b.mk(Nd::St(Stage::Qp1, d, x, k)),
+                        _ => b.bin(Op::Add, s[0], s[1]),
+                    },
+                    "v_mul_hi_u32" => match n(&b, 0) {
+                        Nd::St(Stage::Rp, d, _, _) => {
+                            let x = b.arith(s[1]);
+                            if x == UNK { UNK } else { b.mk(Nd::St(Stage::Q, d, x, 0)) }
+                        }
+                        _ => b.bin(Op::MulHi, s[0], s[1]),
+                    },
+                    "v_mul_lo_u32" => match (n(&b, 0), n(&b, 1)) {
+                        (_, Nd::St(Stage::Q, d, x, 0)) if b.arith(s[0]) == d => b.mk(Nd::St(Stage::Qd, d, x, 0)),
+                        _ => b.bin(Op::Mul, s[0], s[1]),
+                    },
+                    "v_sub_u32" => match n(&b, 1) {
+                        Nd::St(Stage::Qd, d, x, 0) if b.arith(s[0]) == x => b.mk(Nd::St(Stage::R, d, x, 0)),
+                        _ => b.bin(Op::Sub, s[0], s[1]),
+                    },
+                    "v_subrev_u32" => match n(&b, 1) {
+                        // D = S1 - S0: `r - d`.
+                        Nd::St(Stage::R, d, x, k) if b.arith(s[0]) == d && k < 2 => b.mk(Nd::St(Stage::Sub, d, x, k)),
+                        _ => b.bin(Op::Sub, s[1], s[0]),
+                    },
+                    "v_cndmask_b32" => {
+                        // D = VCC ? S1 : S0 (VOP3: the mask is the third source, VCC).
+                        let mask_vcc = i.enc != Enc::Vop3 || s_is_vcc(i.src(2));
+                        match (mask_vcc, n(&b, 0), n(&b, 1), b.nodes[sgpr[106] as usize]) {
+                            (true, Nd::St(Stage::R, d, x, k), Nd::St(Stage::Sub, e, y, j), Nd::St(Stage::Cond, f, z, m)) if k < 2 && d == e && d == f && x == y && x == z && k == j && k == m => b.mk(Nd::St(Stage::R, d, x, k + 1)),
+                            (true, Nd::St(Stage::Q, d, x, k), Nd::St(Stage::Qp1, e, y, j), Nd::St(Stage::Cond, f, z, m)) if k < 2 && d == e && d == f && x == y && x == z && k == j && k == m => b.mk(Nd::St(Stage::Q, d, x, k + 1)),
+                            _ => UNK,
+                        }
+                    }
+                    "v_lshlrev_b32" => b.bin(Op::Shl, s[1], s[0]),
+                    "v_lshrrev_b32" => b.bin(Op::Shr, s[1], s[0]),
+                    "v_and_b32" => b.bin(Op::And, s[0], s[1]),
+                    "v_or_b32" => b.bin(Op::Or, s[0], s[1]),
+                    "v_xor_b32" => b.bin(Op::Xor, s[0], s[1]),
+                    "v_min_u32" => b.bin(Op::Min, s[0], s[1]),
+                    "v_max_u32" => b.bin(Op::Max, s[0], s[1]),
+                    "v_mul_u32_u24" => {
+                        let m = b.konst(0xFF_FFFF);
+                        let (x, y) = (b.bin(Op::And, s[0], m), b.bin(Op::And, s[1], m));
+                        b.bin(Op::Mul, x, y)
+                    }
+                    "v_mad_u32_u24" => {
+                        let m = b.konst(0xFF_FFFF);
+                        let (x, y) = (b.bin(Op::And, s[0], m), b.bin(Op::And, s[1], m));
+                        let p = b.bin(Op::Mul, x, y);
+                        b.bin(Op::Add, p, s[2])
+                    }
+                    "v_lshl_add_u32" => {
+                        let t = b.bin(Op::Shl, s[0], s[1]);
+                        b.bin(Op::Add, t, s[2])
+                    }
+                    "v_lshl_or_b32" => {
+                        let t = b.bin(Op::Shl, s[0], s[1]);
+                        b.bin(Op::Or, t, s[2])
+                    }
+                    "v_add_lshl_u32" => {
+                        let t = b.bin(Op::Add, s[0], s[1]);
+                        b.bin(Op::Shl, t, s[2])
+                    }
+                    "v_add3_u32" => {
+                        let t = b.bin(Op::Add, s[0], s[1]);
+                        b.bin(Op::Add, t, s[2])
+                    }
+                    "v_and_or_b32" => {
+                        let t = b.bin(Op::And, s[0], s[1]);
+                        b.bin(Op::Or, t, s[2])
+                    }
+                    // (S0 >> S1[4:0]) & ((1 << S2[4:0]) - 1) for constant field offset and width (RDNA2 ISA: V_BFE_U32).
+                    "v_bfe_u32" => match (b.c(s[1]), b.c(s[2])) {
+                        (Some(o), Some(w)) if w & 31 != 0 => {
+                            let (o, m) = (b.konst(o & 31), b.konst((1u64 << (w & 31)) - 1));
+                            let t = b.bin(Op::Shr, s[0], o);
+                            b.bin(Op::And, t, m)
+                        }
+                        _ => UNK,
+                    },
+                    _ => return Err(form(pw::UNLISTED)),
+                };
+                let d = i.vdst() as usize;
+                if name == "v_readfirstlane_b32" {
+                    if d < 126 {
+                        sgpr[d] = v;
+                    }
+                } else {
+                    vgpr[d.min(255)] = v;
+                }
+            }
+            (Enc::Mubuf, n) if n.starts_with("buffer_load_") || n.starts_with("buffer_store_") => {
+                let store = n.starts_with("buffer_store");
+                let kind = &n[if store { "buffer_store_".len() } else { "buffer_load_".len() }..];
+                let (dwords, typed) = match kind {
+                    "dword" => (1u8, false),
+                    "dwordx2" => (2, false),
+                    "dwordx3" => (3, false),
+                    "dwordx4" => (4, false),
+                    "format_x" => (1, true),
+                    "format_xy" => (2, true),
+                    "format_xyz" => (3, true),
+                    "format_xyzw" => (4, true),
+                    _ => return Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM })),
+                };
+                let why = if store { pw::STORE_FORM } else { pw::LOAD_FORM };
+                // No LDS destination, no texture-fail dword, no scalar offset (the range rule then reduces NumRecords by it).
+                if bits1(i.w0, 16) || bits1(i.w1, 23) || !matches!(i.buf_soffset(), 128 | rdna::OP_NULL) {
+                    return Err(form(why));
+                }
+                let vs = i.buf_srsrc();
+                if vs + 4 > 106 || !(0..4).all(|k| sgpr[vs as usize + k as usize] == b.mk(Nd::User(vs + k))) {
+                    return Err(form(pw::DESC));
+                }
+                let (idx_en, off_en) = (i.buf_idxen(), i.buf_offen());
+                let va = i.buf_vaddr();
+                let vreg = |k: u16| vgpr.get((va + k) as usize).copied().unwrap_or(UNK);
+                let (idx, voff) = match (idx_en, off_en) {
+                    (true, true) => (vreg(0), vreg(1)),
+                    (true, false) => (vreg(0), UNK),
+                    (false, true) => (UNK, vreg(0)),
+                    (false, false) => (UNK, UNK),
+                };
+                let (idx, voff) = (if idx_en { b.arith(idx) } else { UNK }, if off_en { b.arith(voff) } else { UNK });
+                if (idx_en && idx == UNK) || (off_en && voff == UNK) {
+                    return Err(form(if store { pw::STORE_ADDR } else { pw::LOAD_ADDR }));
+                }
+                let inst_off = b.konst(u64::from(i.buf_offset()));
+                let inner = if off_en { b.bin(Op::Add, voff, inst_off) } else { inst_off };
+                let stride = b.mk(Nd::VStride(vs));
+                let off = if idx_en {
+                    let m = b.mk(Nd::Mul64(idx, stride));
+                    b.mk(Nd::Add64(m, inner))
+                } else {
+                    inner
+                };
+                let base = b.mk(Nd::VBase(vs));
+                let addr = b.mk(Nd::Add64(base, off));
+                let req = Req::Buf { vs, off, inner, dwords, idx: idx_en, typed };
+                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, req, &mut stores, &mut loaded)?;
+            }
+            (Enc::Global, n) if n.starts_with("global_load_dword") || n.starts_with("global_store_dword") => {
+                let store = n.starts_with("global_store");
+                let dwords = match n.rsplit("dword").next().unwrap_or("") {
+                    "" => 1u8,
+                    "x2" => 2,
+                    "x3" => 3,
+                    "x4" => 4,
+                    _ => return Err(form(if store { pw::STORE_FORM } else { pw::LOAD_FORM })),
+                };
+                let why = if store { pw::STORE_FORM } else { pw::LOAD_FORM };
+                // A scalar base (a user pointer) and a 32-bit offset VGPR; an address held in a VGPR pair is not followed.
+                let sa = i.flat_saddr();
+                if sa == 125 || sa + 2 > 106 || !(0..2).all(|k| sgpr[sa as usize + k as usize] == b.mk(Nd::User(sa + k))) {
+                    return Err(form(why));
+                }
+                let voff = {
+                    let v = vgpr[i.flat_addr() as usize];
+                    b.arith(v)
+                };
+                if voff == UNK {
+                    return Err(form(if store { pw::STORE_ADDR } else { pw::LOAD_ADDR }));
+                }
+                let base = b.mk(Nd::User64(sa));
+                let imm = i.flat_offset();
+                let imm = if imm < 0 { None } else { Some(imm as u64) };
+                let Some(imm) = imm else { return Err(form(why)) };
+                let o = b.konst(imm);
+                let a = b.mk(Nd::Add64(base, voff));
+                let addr = b.mk(Nd::Add64(a, o));
+                memory_op(&mut b, &mut vgpr, i, store, dwords, addr, Req::None, &mut stores, &mut loaded)?;
+            }
+            _ => return Err(form(pw::UNLISTED)),
         }
     }
     if !ended {
-        return Err(NO_BRANCH);
+        return Err(pw::BRANCH);
     }
-    // A guard branches around the rest of the program: the branch must have been taken for the lanes it turned off.
-    let s = shape.ok_or(NO_STORE)?;
-    if s.guard.is_some() && !branched {
-        return Err(GUARD);
+    if stores.is_empty() {
+        return Err(pw::NO_STORE);
     }
-    Ok(s)
+    Ok(CopyShape { nodes: b.nodes.into(), dep: b.dep.into(), reqs: b.reqs.into(), guards, stores })
 }
 
-/// What one dispatch of a proved program stores: the destination range, and for each element where its words come from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Copied {
-    /// The destination bytes the dispatch writes (`elements * stride` of them).
-    pub dst: GuestRange,
-    /// Bytes of one element (4 * components).
-    pub elem: u64,
-    /// Destination element `e` holds source element `e` (None), or `e mod m`.
-    pub modulus: Option<u64>,
-    pub src_base: u64,
-    /// The source bytes the dispatch reads.
-    pub src: GuestRange,
+fn bits1(w: u32, at: u32) -> bool {
+    (w >> at) & 1 != 0
 }
+
+fn s_is_vcc(code: u16) -> bool {
+    code == rdna::OP_VCC_LO
+}
+
+/// A lane mask `lane < n` or `lane <= n` (one side the lane value, the other the same in every lane): the lanes it leaves on are a
+/// prefix of the lane order, whichever side the compare names them on.
+fn prefix_cmp(b: &Build, m: Id) -> bool {
+    let Nd::Cmp(op, x, y) = b.nodes[m as usize] else { return false };
+    let (dx, dy) = (b.dep[x as usize], b.dep[y as usize]);
+    matches!((op, dx, dy), (CmpOp::Lt | CmpOp::Le, true, false) | (CmpOp::Gt | CmpOp::Ge, false, true))
+}
+
+/// A scalar op that only writes its destination: the value is unknown after it.
+fn is_plain_salu(n: &str) -> bool {
+    matches!(
+        n,
+        "s_not_b32" | "s_andn2_b32" | "s_orn2_b32" | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" | "s_ashr_i32" | "s_bfe_u32" | "s_bfe_i32" | "s_bfm_b32" | "s_pack_ll_b32_b16" | "s_min_i32" | "s_max_i32" | "s_abs_i32" | "s_ff1_i32_b32" | "s_flbit_i32_b32" | "s_brev_b32" | "s_mul_hi_i32"
+    )
+}
+
+/// The register effects of one load or store of `dwords` dwords at `addr`.
+#[allow(clippy::too_many_arguments)]
+fn memory_op(b: &mut Build, vgpr: &mut [Id], i: &Inst, store: bool, dwords: u8, addr: Id, req: Req, stores: &mut Vec<StoreRec>, loaded: &mut bool) -> Result<(), &'static str> {
+    let r = b.req(req);
+    let name = i.base_name().unwrap_or("");
+    if store {
+        let data0 = if i.enc == Enc::Mubuf { i.vdst() } else { i.flat_data() } as usize;
+        let mut data = Vec::new();
+        for k in 0..dwords as usize {
+            let v = vgpr.get(data0 + k).copied().unwrap_or(UNK);
+            if !matches!(b.nodes[v as usize], Nd::Ld(..)) {
+                return Err(named(pw::STORE_DATA, name));
+            }
+            data.push(v);
+        }
+        let _ = r;
+        stores.push(StoreRec { addr, req, data });
+    } else {
+        if !stores.is_empty() {
+            return Err(named(pw::MEMORY_AFTER_STORE, name));
+        }
+        let d0 = i.vdst() as usize;
+        if d0 + dwords as usize > 256 {
+            return Err(named(pw::LOAD_FORM, name));
+        }
+        for k in 0..dwords as u64 {
+            let off = b.konst(4 * k);
+            let a = b.mk(Nd::Add64(addr, off));
+            vgpr[d0 + k as usize] = b.mk(Nd::Ld(a, r));
+        }
+        *loaded = true;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The dispatch
+// ---------------------------------------------------------------------------------------------
 
 /// The dispatch's refusal names, one each.
 pub mod why {
@@ -408,11 +830,9 @@ pub mod why {
     pub const FORMAT: &str = "copy_format_not_32_bit_integer_components";
     pub const SWIZZLE: &str = "copy_descriptor_swizzled_components";
     pub const ADDRESSING: &str = "copy_descriptor_thread_id_or_swizzled_addressing";
-    pub const UNCHECKED: &str = "copy_descriptor_indices_not_checked";
     pub const STRIDE: &str = "copy_components_do_not_fill_stride";
-    pub const LAUNCH: &str = "copy_launch_not_one_dimensional_whole_groups";
-    pub const GROUP_SIZE: &str = "copy_group_size_not_the_index_shift";
-    pub const WORKGROUP_ID: &str = "copy_workgroup_id_register_differs";
+    pub const LAUNCH: &str = "copy_launch_not_whole_groups";
+    pub const THREAD_ID: &str = "copy_thread_id_or_workgroup_id_not_initialised";
     pub const EMPTY: &str = "copy_empty";
     pub const CONSTANT_BUFFER: &str = "copy_constant_buffer_dword_not_in_range";
     pub const CONSTANT_UNREAD: &str = "copy_constant_buffer_dword_not_known";
@@ -420,25 +840,612 @@ pub mod why {
     pub const SOURCE_RANGE: &str = "copy_source_index_out_of_range";
     pub const OVERLAP: &str = "copy_source_and_destination_overlap";
     pub const TOO_LARGE: &str = "copy_destination_too_large_to_forward";
+    pub const WRAP: &str = "copy_index_may_wrap_32_bits";
+    pub const NOT_UNIFORM: &str = "copy_value_not_the_same_in_every_lane";
+    pub const STORE_LAYOUT: &str = "copy_store_address_not_a_dense_layout_of_the_lanes";
+    pub const STORES_DIFFER: &str = "copy_stores_differ_in_layout";
+    pub const STORES_GAP: &str = "copy_stores_leave_gaps_or_overlap";
+    pub const GUARD_RANK: &str = "copy_guard_not_a_prefix_of_the_lane_layout";
+    pub const STORE_RANGE: &str = "copy_store_out_of_range_for_its_descriptor";
+    pub const EXPANSION: &str = "copy_value_is_a_stage_of_the_division";
+    pub const SHIFT: &str = "copy_shift_count_not_constant";
 }
 
-/// The most destination bytes one forwarded copy may name: a descriptor heap or a table, not a buffer of data. The forward is
-/// evaluated where a word is read, so the size costs nothing per dispatch; the bound only keeps the interval map small.
-pub const FORWARD_BYTES_MAX: u64 = 64 << 20;
+/// The lowered form of an expression: every value the dispatch fixes is a constant, the lane leaves are the thread id of each
+/// axis (0 to 2) and the workgroup id of each (3 to 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fnd {
+    Const(u64),
+    Leaf(u8),
+    Bin(Op, u32, u32),
+    Mod(u32, u32),
+    Div(u32, u32),
+    Add64(u32, u32),
+    Mul64(u32, u32),
+}
 
-/// The destination and source ranges of one dispatch of a proved program. `user`: the dispatch's user data; `rsrc2`: its
+/// One digit of the lane layout: leaf `leaf` counts `extent` values, one step moving the address by `coeff` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Digit {
+    leaf: u8,
+    coeff: u64,
+    extent: u64,
+}
+
+/// What one dispatch of a proved program stores: the destination range, and for each destination dword where its word comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    /// The destination bytes the dispatch writes (`elements * element bytes` of them).
+    pub dst: GuestRange,
+    /// The source bytes the dispatch reads (the hull of every dword it reads).
+    pub src: GuestRange,
+    /// Bytes of one element: the dwords of one lane's stores, tiled exactly.
+    elem: u64,
+    /// The lane layout, the smallest step first.
+    digits: Vec<Digit>,
+    /// Per dword of the element, the source address expression (an index into `nodes`).
+    words: Vec<u32>,
+    nodes: Vec<Fnd>,
+}
+
+impl Copied {
+    /// A copy of `len` bytes (a whole number of dwords) to `dst` from `src`, dword for dword; with `modulus` (in dwords) the source
+    /// dword is `e mod modulus` for destination dword `e`.
+    #[cfg(test)]
+    pub fn plain(dst: u64, src: u64, len: u64, modulus: Option<u64>) -> Copied {
+        let dw = len / 4;
+        let mut nodes = vec![Fnd::Leaf(3), Fnd::Const(4), Fnd::Const(src)];
+        let idx = match modulus {
+            Some(m) => {
+                nodes.push(Fnd::Const(m));
+                nodes.push(Fnd::Mod(0, 3));
+                4
+            }
+            None => 0,
+        };
+        let n = nodes.len() as u32;
+        nodes.push(Fnd::Mul64(idx, 1));
+        nodes.push(Fnd::Add64(2, n));
+        let hi = modulus.map_or(dw, |m| m.min(dw));
+        Copied { dst: GuestRange { base: dst, len }, src: GuestRange { base: src, len: hi * 4 }, elem: 4, digits: vec![Digit { leaf: 3, coeff: 4, extent: dw }], words: vec![n + 1], nodes }
+    }
+
+    /// The address of the source dword the destination dword at `addr` holds, for `addr` in the destination.
+    pub fn source_of(&self, addr: u64) -> u64 {
+        let off = addr - self.dst.base;
+        let (rank, within) = (off / self.elem, off % self.elem);
+        let mut lv = [0u64; 6];
+        let mut rest = rank;
+        for d in &self.digits {
+            lv[d.leaf as usize] = rest % d.extent;
+            rest /= d.extent;
+        }
+        let mut memo = vec![None; self.nodes.len()];
+        self.eval(self.words[(within / 4) as usize], &lv, &mut memo)
+    }
+
+    fn eval(&self, id: u32, lv: &[u64; 6], memo: &mut Vec<Option<u64>>) -> u64 {
+        if let Some(v) = memo[id as usize] {
+            return v;
+        }
+        let v = match self.nodes[id as usize] {
+            Fnd::Const(c) => c,
+            Fnd::Leaf(l) => lv[l as usize],
+            Fnd::Bin(op, a, b) => u64::from(alu(op, self.eval(a, lv, memo) as u32, self.eval(b, lv, memo) as u32)),
+            Fnd::Mod(a, b) => self.eval(a, lv, memo) % self.eval(b, lv, memo).max(1),
+            Fnd::Div(a, b) => self.eval(a, lv, memo) / self.eval(b, lv, memo).max(1),
+            Fnd::Add64(a, b) => self.eval(a, lv, memo).wrapping_add(self.eval(b, lv, memo)),
+            Fnd::Mul64(a, b) => self.eval(a, lv, memo).wrapping_mul(self.eval(b, lv, memo)),
+        };
+        memo[id as usize] = Some(v);
+        v
+    }
+}
+
+/// The values a dispatch fixes, evaluated on demand.
+struct Env<'a> {
+    shape: &'a CopyShape,
+    user: &'a [u32],
+    word: &'a dyn Fn(u64) -> Result<u32, &'static str>,
+    /// System SGPR number -> workgroup id axis; thread id components initialised.
+    sys: [Option<u16>; 3],
+    tid_comps: u8,
+    vals: HashMap<Id, u64>,
+    low: Vec<Fnd>,
+    lowered: HashMap<Id, u32>,
+}
+
+impl<'a> Env<'a> {
+    fn user_v(&self, vs: u16) -> Result<Vsharp, &'static str> {
+        let at = vs as usize;
+        if self.user.len() < at + 4 {
+            return Err(why::USER_SHORT);
+        }
+        Ok(Vsharp::decode(&self.user[at..at + 4]))
+    }
+
+    fn dep(&self, id: Id) -> bool {
+        self.shape.dep[id as usize]
+    }
+
+    /// A value the same in every lane.
+    fn uni(&mut self, id: Id) -> Result<u64, &'static str> {
+        if let Some(&v) = self.vals.get(&id) {
+            return Ok(v);
+        }
+        let v = match self.shape.nodes[id as usize] {
+            Nd::Const(c) => c,
+            Nd::User(n) => u64::from(*self.user.get(n as usize).ok_or(why::USER_SHORT)?),
+            Nd::User64(n) => {
+                let (lo, hi) = (self.user.get(n as usize), self.user.get(n as usize + 1));
+                match (lo, hi) {
+                    (Some(&lo), Some(&hi)) => u64::from(lo) | u64::from(hi) << 32,
+                    _ => return Err(why::USER_SHORT),
+                }
+            }
+            Nd::VBase(vs) => self.user_v(vs)?.base,
+            Nd::VStride(vs) => u64::from(self.user_v(vs)?.stride),
+            Nd::Bin(op, a, c) => {
+                let (a, c) = (self.uni(a)?, self.uni(c)?);
+                u64::from(alu(op, a as u32, c as u32))
+            }
+            Nd::Mod(x, d) => {
+                let (x, d) = (self.uni(x)?, self.uni(d)?);
+                if d == 0 {
+                    return Err(why::MODULUS_ZERO);
+                }
+                x % d
+            }
+            Nd::Div(x, d) => {
+                let (x, d) = (self.uni(x)?, self.uni(d)?);
+                if d == 0 {
+                    return Err(why::MODULUS_ZERO);
+                }
+                x / d
+            }
+            Nd::Add64(a, c) => self.uni(a)?.checked_add(self.uni(c)?).ok_or(why::WRAP)?,
+            Nd::Mul64(a, c) => self.uni(a)?.checked_mul(self.uni(c)?).ok_or(why::WRAP)?,
+            Nd::Rd(a, r) => {
+                let at = self.uni(a)?;
+                if let Req::SBuf { vs, off, dwords } = self.shape.reqs[r as usize] {
+                    let v = self.user_v(vs)?;
+                    if v.add_tid || v.raw[1] >> 30 != 0 {
+                        return Err(why::ADDRESSING);
+                    }
+                    // A scalar buffer load reads inside the descriptor's range (RDNA2 ISA 8.1, Table 35); outside it the load returns 0,
+                    // which no copy is built on.
+                    let bytes = v.isa_bytes().ok_or(why::CONSTANT_BUFFER)?;
+                    if u64::from(off) + 4 * u64::from(dwords) > bytes {
+                        return Err(why::CONSTANT_BUFFER);
+                    }
+                }
+                u64::from((self.word)(at).map_err(|_| why::CONSTANT_UNREAD)?)
+            }
+            Nd::Tid(_) | Nd::Sys(_) => return Err(why::NOT_UNIFORM),
+            Nd::Ld(..) | Nd::Unknown | Nd::St(..) | Nd::Cmp(..) => return Err(why::EXPANSION),
+        };
+        self.vals.insert(id, v);
+        Ok(v)
+    }
+
+    fn add_low(&mut self, f: Fnd) -> u32 {
+        if let Some(p) = self.low.iter().position(|&x| x == f) {
+            return p as u32;
+        }
+        self.low.push(f);
+        (self.low.len() - 1) as u32
+    }
+
+    /// The expression of `id` with every value the dispatch fixes a constant.
+    fn lower(&mut self, id: Id) -> Result<u32, &'static str> {
+        if let Some(&l) = self.lowered.get(&id) {
+            return Ok(l);
+        }
+        let l = if !self.dep(id) {
+            let v = self.uni(id)?;
+            self.add_low(Fnd::Const(v))
+        } else {
+            match self.shape.nodes[id as usize] {
+                Nd::Tid(a) => {
+                    if a >= self.tid_comps {
+                        return Err(why::THREAD_ID);
+                    }
+                    self.add_low(Fnd::Leaf(a))
+                }
+                Nd::Sys(n) => match self.sys.iter().position(|&s| s == Some(n)) {
+                    Some(axis) => self.add_low(Fnd::Leaf(3 + axis as u8)),
+                    None => return Err(why::THREAD_ID),
+                },
+                Nd::Bin(op, a, c) => {
+                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    self.add_low(Fnd::Bin(op, a, c))
+                }
+                Nd::Mod(x, d) => {
+                    let (x, d) = (self.lower(x)?, self.lower(d)?);
+                    match self.low[d as usize] {
+                        Fnd::Const(0) => return Err(why::MODULUS_ZERO),
+                        Fnd::Const(_) => {}
+                        _ => return Err(why::NOT_UNIFORM),
+                    }
+                    self.add_low(Fnd::Mod(x, d))
+                }
+                Nd::Div(x, d) => {
+                    let (x, d) = (self.lower(x)?, self.lower(d)?);
+                    match self.low[d as usize] {
+                        Fnd::Const(0) => return Err(why::MODULUS_ZERO),
+                        Fnd::Const(_) => {}
+                        _ => return Err(why::NOT_UNIFORM),
+                    }
+                    self.add_low(Fnd::Div(x, d))
+                }
+                Nd::Add64(a, c) => {
+                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    self.add_low(Fnd::Add64(a, c))
+                }
+                Nd::Mul64(a, c) => {
+                    let (a, c) = (self.lower(a)?, self.lower(c)?);
+                    self.add_low(Fnd::Mul64(a, c))
+                }
+                _ => return Err(why::EXPANSION),
+            }
+        };
+        self.lowered.insert(id, l);
+        Ok(l)
+    }
+}
+
+/// An exact interval of a lowered expression over the lanes, or the reason it cannot be had: a 32-bit operation whose result may
+/// leave 32 bits (it would wrap, and the interval would not hold), a shift by a count the dispatch does not fix.
+struct Spans<'a> {
+    nodes: &'a [Fnd],
+    ext: [u64; 6],
+    clip: Vec<(u32, u128)>,
+    memo: HashMap<u32, (u128, u128)>,
+}
+
+const U32: u128 = u32::MAX as u128;
+
+impl Spans<'_> {
+    fn iv(&mut self, id: u32) -> Result<(u128, u128), &'static str> {
+        if let Some(&r) = self.memo.get(&id) {
+            return Ok(r);
+        }
+        let mut r = match self.nodes[id as usize] {
+            Fnd::Const(c) => (u128::from(c), u128::from(c)),
+            Fnd::Leaf(l) => (0, u128::from(self.ext[l as usize]) - 1),
+            Fnd::Bin(op, a, b) => {
+                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
+                match op {
+                    Op::Add => wrap32((la + lb, ha + hb))?,
+                    Op::Sub => {
+                        if la < hb {
+                            return Err(why::WRAP);
+                        }
+                        (la - hb, ha - lb)
+                    }
+                    Op::Mul => wrap32((la * lb, ha * hb))?,
+                    Op::MulHi => ((la * lb) >> 32, (ha * hb) >> 32),
+                    Op::Shl => {
+                        if lb != hb {
+                            return Err(why::SHIFT);
+                        }
+                        wrap32((la << (lb & 31), ha << (lb & 31)))?
+                    }
+                    Op::Shr => {
+                        if lb != hb {
+                            return Err(why::SHIFT);
+                        }
+                        (la >> (lb & 31), ha >> (lb & 31))
+                    }
+                    Op::And => (0, ha.min(hb)),
+                    Op::Or | Op::Xor => (0, (1u128 << (128 - ha.max(hb).leading_zeros())) - 1),
+                    Op::Min => (la.min(lb), ha.min(hb)),
+                    Op::Max => (la.max(lb), ha.max(hb)),
+                }
+            }
+            Fnd::Mod(x, d) => {
+                let ((lx, hx), (dv, _)) = (self.iv(x)?, self.iv(d)?);
+                if hx < dv { (lx, hx) } else { (0, dv - 1) }
+            }
+            Fnd::Div(x, d) => {
+                let ((lx, hx), (dv, _)) = (self.iv(x)?, self.iv(d)?);
+                (lx / dv, hx / dv)
+            }
+            Fnd::Add64(a, b) => {
+                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
+                wrap64((la + lb, ha + hb))?
+            }
+            Fnd::Mul64(a, b) => {
+                let ((la, ha), (lb, hb)) = (self.iv(a)?, self.iv(b)?);
+                wrap64((la * lb, ha * hb))?
+            }
+        };
+        for &(n, hi) in &self.clip {
+            if n == id {
+                r.1 = r.1.min(hi);
+                r.0 = r.0.min(r.1);
+            }
+        }
+        self.memo.insert(id, r);
+        Ok(r)
+    }
+}
+
+fn wrap32(r: (u128, u128)) -> Result<(u128, u128), &'static str> {
+    if r.1 > U32 { Err(why::WRAP) } else { Ok(r) }
+}
+
+fn wrap64(r: (u128, u128)) -> Result<(u128, u128), &'static str> {
+    if r.1 > u128::from(u64::MAX) { Err(why::WRAP) } else { Ok(r) }
+}
+
+/// The exact linear form of a lowered expression over the six leaves: `terms[leaf] * leaf + konst`, or None (not affine).
+fn affine(nodes: &[Fnd], id: u32) -> Option<([i128; 6], i128)> {
+    let mut t = [0i128; 6];
+    match nodes[id as usize] {
+        Fnd::Const(c) => return Some((t, i128::from(c))),
+        Fnd::Leaf(l) => {
+            t[l as usize] = 1;
+            return Some((t, 0));
+        }
+        Fnd::Bin(Op::Add, a, b) | Fnd::Add64(a, b) => {
+            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            for k in 0..6 {
+                t[k] = ta[k] + tb[k];
+            }
+            return Some((t, ca + cb));
+        }
+        Fnd::Bin(Op::Sub, a, b) => {
+            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            for k in 0..6 {
+                t[k] = ta[k] - tb[k];
+            }
+            return Some((t, ca - cb));
+        }
+        Fnd::Bin(Op::Mul, a, b) | Fnd::Mul64(a, b) => {
+            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            let (scale, (tt, cc)) = if ta.iter().all(|&x| x == 0) { (ca, (tb, cb)) } else if tb.iter().all(|&x| x == 0) { (cb, (ta, ca)) } else { return None };
+            for k in 0..6 {
+                t[k] = tt[k] * scale;
+            }
+            return Some((t, cc * scale));
+        }
+        Fnd::Bin(Op::Shl, a, b) => {
+            let ((ta, ca), (tb, cb)) = (affine(nodes, a)?, affine(nodes, b)?);
+            if !tb.iter().all(|&x| x == 0) {
+                return None;
+            }
+            let s = 1i128 << (cb & 31);
+            for k in 0..6 {
+                t[k] = ta[k] * s;
+            }
+            return Some((t, ca * s));
+        }
+        _ => {}
+    }
+    None
+}
+
+/// The destination and source of one dispatch of a proved program. `user`: the dispatch's user data; `rsrc2`: its
 /// COMPUTE_PGM_RSRC2; `groups` and `local`: the launch; `whole_groups`: the thread count the launch asked for is a whole number
 /// of groups and no start offset was set. `word`: a dword of memory the walk holds (a constant buffer's), or why it does not.
 pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 3], local: [u32; 3], whole_groups: bool, word: &dyn Fn(u64) -> Result<u32, &'static str>) -> Result<Copied, &'static str> {
-    let (s, d) = (shape.src as usize, shape.dst as usize);
-    if user.len() < s + 4 || user.len() < d + 4 {
-        return Err(why::USER_SHORT);
+    if !whole_groups {
+        return Err(why::LAUNCH);
     }
-    let (sv, dv) = (Vsharp::decode(&user[s..s + 4]), Vsharp::decode(&user[d..d + 4]));
-    let n = shape.comps as u32;
-    for v in [&sv, &dv] {
-        // 32-bit integer components convert to themselves (RDNA2 ISA, typed buffer loads and stores); a float is not proven to
-        // keep every bit (a NaN payload), so it is not a copy.
+    let l = [local[0].max(1), local[1].max(1), local[2].max(1)];
+    // The system SGPRs follow the user data, one per enabled axis (RDNA2 ISA 3.12.2); VGPR0 to 2 hold the thread ids of the first
+    // `TIDIG_COMP_CNT + 1` axes.
+    let mut sys = [None; 3];
+    let mut next = ((rsrc2 >> 1) & 0x1F) as u16;
+    for (axis, s) in sys.iter_mut().enumerate() {
+        if rsrc2 >> (7 + axis) & 1 != 0 {
+            *s = Some(next);
+            next += 1;
+        }
+    }
+    let tid_comps = (((rsrc2 >> 11) & 3) as u8 + 1).min(3);
+    let mut env = Env { shape, user, word, sys, tid_comps, vals: HashMap::new(), low: Vec::new(), lowered: HashMap::new() };
+    let ext = [u64::from(l[0]), u64::from(l[1]), u64::from(l[2]), u64::from(groups[0]), u64::from(groups[1]), u64::from(groups[2])];
+    if ext.iter().any(|&e| e == 0) {
+        return Err(why::EMPTY);
+    }
+
+    // The stores: where each writes, as a linear form of the lanes.
+    struct Shaped {
+        base: u64,
+        terms: [i128; 6],
+        addr: u32,
+        req: Req,
+        data: Vec<Id>,
+    }
+    let mut shaped: Vec<Shaped> = Vec::new();
+    for s in &shape.stores {
+        let a = env.lower(s.addr)?;
+        let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
+        sp.iv(a)?;
+        let (terms, konst) = affine(&env.low, a).ok_or(why::STORE_LAYOUT)?;
+        if konst < 0 {
+            return Err(why::STORE_LAYOUT);
+        }
+        shaped.push(Shaped { base: konst as u64, terms, addr: a, req: s.req, data: s.data.clone() });
+    }
+    // The layout: the steps of the leaves that count more than one value form a dense mixed-radix address, the smallest step first.
+    let first = shaped.first().ok_or(why::STORE_LAYOUT)?;
+    if shaped.iter().any(|s| s.terms != first.terms) {
+        return Err(why::STORES_DIFFER);
+    }
+    let mut digits: Vec<Digit> = Vec::new();
+    for leaf in 0..6usize {
+        if ext[leaf] > 1 {
+            let c = first.terms[leaf];
+            if c <= 0 || c % 4 != 0 {
+                return Err(why::STORE_LAYOUT);
+            }
+            digits.push(Digit { leaf: leaf as u8, coeff: c as u64, extent: ext[leaf] });
+        }
+    }
+    digits.sort_by_key(|d| d.coeff);
+    let lanes: u64 = ext.iter().product();
+    let elem = match digits.first() {
+        Some(d) => d.coeff,
+        // One lane: the element is what its stores write.
+        None => shaped.iter().map(|s| 4 * s.data.len() as u64).sum(),
+    };
+    let mut step = elem;
+    for d in &digits {
+        if d.coeff != step {
+            return Err(why::STORE_LAYOUT);
+        }
+        step = step.checked_mul(d.extent).ok_or(why::WRAP)?;
+    }
+    // The dwords of one element are tiled exactly by the stores' dwords.
+    let dmin = shaped.iter().map(|s| s.base).min().unwrap_or(0);
+    let mut owner: Vec<Option<(usize, usize)>> = vec![None; (elem / 4) as usize];
+    for (si, s) in shaped.iter().enumerate() {
+        for k in 0..s.data.len() {
+            let pos = s.base + 4 * k as u64 - dmin;
+            let slot = owner.get_mut((pos / 4) as usize).ok_or(why::STORES_GAP)?;
+            if pos % 4 != 0 || slot.is_some() {
+                return Err(why::STORES_GAP);
+            }
+            *slot = Some((si, k));
+        }
+    }
+    if owner.iter().any(|o| o.is_none()) {
+        return Err(why::STORES_GAP);
+    }
+    // The rank of a lane in that layout: an expression equal to it (a guard, a buffer index) is the lane's place.
+    let rank_terms: Vec<i128> = (0..6).map(|k| digits.iter().find(|d| d.leaf as usize == k).map_or(0, |d| i128::from(d.coeff / elem))).collect();
+    let is_rank = |nodes: &[Fnd], id: u32| affine(nodes, id).is_some_and(|(t, c)| c == 0 && t.iter().zip(&rank_terms).all(|(a, b)| a == b));
+
+    // The lanes that store: every guard keeps a prefix (`rank < n`), and a buffer store drops what is out of its descriptor's range.
+    let mut elements = lanes;
+    for &g in &shape.guards {
+        let Nd::Cmp(op, x, y) = shape.nodes[g as usize] else { return Err(why::GUARD_RANK) };
+        let (lane, bound, inclusive) = match op {
+            CmpOp::Lt => (x, y, false),
+            CmpOp::Le => (x, y, true),
+            CmpOp::Gt => (y, x, false),
+            CmpOp::Ge => (y, x, true),
+        };
+        let lane = env.lower(lane)?;
+        if !is_rank(&env.low, lane) {
+            return Err(why::GUARD_RANK);
+        }
+        let bound = env.uni(bound)?.checked_add(u64::from(inclusive)).ok_or(why::WRAP)?;
+        elements = elements.min(bound);
+    }
+    for s in &shaped {
+        if let Req::Buf { vs, dwords, typed, .. } = s.req {
+            let v = env.user_v(vs)?;
+            buffer_flags(&v, typed, dwords)?;
+            // The store of rank `r` writes in range when its last byte is inside the descriptor's extent, and (a record-strided access)
+            // its offset in the record fits the stride.
+            let (_, konst) = (0, s.base);
+            let reach = konst.saturating_sub(v.base);
+            if konst < v.base {
+                return Err(why::STORE_RANGE);
+            }
+            let ext_bytes = v.extent();
+            let last_dw = 4 * u64::from(dwords);
+            if reach + last_dw > ext_bytes {
+                elements = 0;
+            } else {
+                elements = elements.min((ext_bytes - reach - last_dw) / elem + 1);
+            }
+            if v.stride != 0 && (matches!(s.req, Req::Buf { idx: true, .. }) || v.oob_select == 0) {
+                let Req::Buf { inner, .. } = s.req else { return Err(why::STORE_RANGE) };
+                let inner = env.lower(inner)?;
+                let mut sp = Spans { nodes: &env.low, ext, clip: Vec::new(), memo: HashMap::new() };
+                if sp.iv(inner)?.1 + u128::from(last_dw) > u128::from(v.stride) {
+                    return Err(why::STORE_RANGE);
+                }
+            }
+        }
+    }
+    if elements == 0 {
+        return Err(why::EMPTY);
+    }
+    let dst = GuestRange { base: dmin, len: elements * elem };
+    if dst.len > FORWARD_BYTES_MAX {
+        return Err(why::TOO_LARGE);
+    }
+    // The lanes that run, as clips on every expression equal to the rank.
+    let mut clips: Vec<(u32, u128)> = Vec::new();
+    // The sources: for each dword of the element, the address of the dword it holds, and the range every lane reads it in.
+    let mut words: Vec<u32> = Vec::new();
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    for slot in &owner {
+        let (si, k) = slot.ok_or(why::STORES_GAP)?;
+        let ld = shaped[si].data[k];
+        let Nd::Ld(addr, r) = shape.nodes[ld as usize] else { return Err(why::EXPANSION) };
+        let a = env.lower(addr)?;
+        // Every expression the dispatch lowered that is the lane's rank is cut to the lanes that run.
+        clips.clear();
+        for id in 0..env.low.len() as u32 {
+            if matches!(env.low[id as usize], Fnd::Const(_)) {
+                continue;
+            }
+            if is_rank(&env.low, id) {
+                clips.push((id, u128::from(elements) - 1));
+            }
+        }
+        let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
+        let (alo, ahi) = sp.iv(a)?;
+        match shape.reqs[r as usize] {
+            Req::None => {}
+            Req::SBuf { vs, off, dwords } => {
+                let v = env.user_v(vs)?;
+                if v.add_tid || v.raw[1] >> 30 != 0 {
+                    return Err(why::ADDRESSING);
+                }
+                let bytes = v.isa_bytes().ok_or(why::CONSTANT_BUFFER)?;
+                if u64::from(off) + 4 * u64::from(dwords) > bytes {
+                    return Err(why::CONSTANT_BUFFER);
+                }
+            }
+            Req::Buf { vs, off, inner, dwords, idx, typed } => {
+                let v = env.user_v(vs)?;
+                buffer_flags(&v, typed, dwords)?;
+                let (off, inner) = (env.lower(off)?, env.lower(inner)?);
+                let mut sp = Spans { nodes: &env.low, ext, clip: clips.clone(), memo: HashMap::new() };
+                let (_, off_hi) = sp.iv(off)?;
+                let (_, inner_hi) = sp.iv(inner)?;
+                // A read in range returns the memory's words, anything else returns zero (RDNA2 ISA 8.1.5, Table 35): every lane's
+                // access must end inside the descriptor, and inside its record when the range rule checks the offset against the stride.
+                if off_hi + 4 * u128::from(dwords) > u128::from(v.extent()) {
+                    return Err(why::SOURCE_RANGE);
+                }
+                if v.stride != 0 && (idx || v.oob_select == 0) && inner_hi + 4 * u128::from(dwords) > u128::from(v.stride) {
+                    return Err(why::SOURCE_RANGE);
+                }
+            }
+        }
+        lo = lo.min(u64::try_from(alo).map_err(|_| why::WRAP)?);
+        hi = hi.max(u64::try_from(ahi).map_err(|_| why::WRAP)? + 4);
+        words.push(a);
+    }
+    if lo >= hi {
+        return Err(why::EMPTY);
+    }
+    let src = GuestRange { base: lo, len: hi - lo };
+    if dst.base < src.base + src.len && src.base < dst.base + dst.len {
+        return Err(why::OVERLAP);
+    }
+    let _ = shaped.iter().map(|s| s.addr).count();
+    Ok(Copied { dst, src, elem, digits, words, nodes: env.low })
+}
+
+/// What a typed or raw buffer access needs of its descriptor to be the plain linear access the proof models.
+fn buffer_flags(v: &Vsharp, typed: bool, dwords: u8) -> Result<(), &'static str> {
+    if v.add_tid || v.raw[1] >> 30 != 0 {
+        return Err(why::ADDRESSING);
+    }
+    if typed {
+        let n = u32::from(dwords);
+        // 32-bit integer components convert to themselves (RDNA2 ISA, typed buffer loads and stores); a float is not proven to keep
+        // every bit (a NaN payload), so it is not a copy.
         let f = rdna::format::gfx10(v.format as u16).ok_or(why::FORMAT)?;
         if f.components() as u32 != n || f.bits.iter().take(n as usize).any(|&b| b != 32) || f.num.is_float() {
             return Err(why::FORMAT);
@@ -447,90 +1454,21 @@ pub fn dispatch_copy(shape: &CopyShape, user: &[u32], rsrc2: u32, groups: [u32; 
         if (0..n).any(|k| (v.dst_sel >> (3 * k)) & 7 != 4 + k as u16) {
             return Err(why::SWIZZLE);
         }
-        if v.add_tid || v.raw[1] >> 30 != 0 {
-            return Err(why::ADDRESSING);
-        }
-        if v.oob_select > 1 {
-            return Err(why::UNCHECKED);
-        }
         if v.stride != 4 * n {
             return Err(why::STRIDE);
         }
     }
-    let lx = local[0].max(1);
-    if !whole_groups || groups[1] > 1 || groups[2] > 1 || local[1] > 1 || local[2] > 1 || !lx.is_power_of_two() {
-        return Err(why::LAUNCH);
-    }
-    if lx.trailing_zeros() != shape.shift {
-        return Err(why::GROUP_SIZE);
-    }
-    if rsrc2 & (1 << 7) == 0 || ((rsrc2 >> 1) & 0x1F) as u16 != shape.sys {
-        return Err(why::WORKGROUP_ID);
-    }
-    let cb = |c: Cb| -> Result<u32, &'static str> {
-        let at = c.vs as usize;
-        if user.len() < at + 4 {
-            return Err(why::USER_SHORT);
-        }
-        let v = Vsharp::decode(&user[at..at + 4]);
-        if v.add_tid || v.raw[1] >> 30 != 0 {
-            return Err(why::ADDRESSING);
-        }
-        // A scalar buffer load reads inside the descriptor's range (RDNA2 ISA 8.1, Table 35); outside it the load returns 0, which no
-        // copy is built on.
-        let bytes = v.isa_bytes().ok_or(why::CONSTANT_BUFFER)?;
-        if u64::from(c.off) + 4 > bytes {
-            return Err(why::CONSTANT_BUFFER);
-        }
-        word(v.base + u64::from(c.off)).map_err(|_| why::CONSTANT_UNREAD)
-    };
-    let threads = u64::from(groups[0]) * u64::from(lx);
-    let mut elements = threads.min(u64::from(dv.num_records));
-    if let Some(g) = shape.guard {
-        elements = elements.min(u64::from(cb(g)?));
-    }
-    if elements == 0 {
-        return Err(why::EMPTY);
-    }
-    let modulus = match shape.modulus {
-        Some(m) => {
-            let m = u64::from(cb(m)?);
-            if m == 0 {
-                return Err(why::MODULUS_ZERO);
-            }
-            Some(m)
-        }
-        None => None,
-    };
-    let last = modulus.map_or(elements, |m| m.min(elements)) - 1;
-    if last >= u64::from(sv.num_records) {
-        return Err(why::SOURCE_RANGE);
-    }
-    let elem = 4 * u64::from(n);
-    let dst = GuestRange { base: dv.base, len: elements * elem };
-    let src = GuestRange { base: sv.base, len: (last + 1) * elem };
-    if dst.len > FORWARD_BYTES_MAX {
-        return Err(why::TOO_LARGE);
-    }
-    if dst.base < src.base + src.len && src.base < dst.base + dst.len {
-        return Err(why::OVERLAP);
-    }
-    Ok(Copied { dst, elem, modulus, src_base: sv.base, src })
+    Ok(())
 }
 
-impl Copied {
-    /// The address of the source dword the destination dword at `addr` holds, for `addr` in the destination.
-    pub fn source_of(&self, addr: u64) -> u64 {
-        let off = addr - self.dst.base;
-        let (e, within) = (off / self.elem, off % self.elem);
-        let j = self.modulus.map_or(e, |m| e % m);
-        self.src_base + j * self.elem + within
-    }
-}
+/// The most destination bytes one forwarded copy may name: a descriptor heap or a table, not a buffer of data. The forward is
+/// evaluated where a word is read, so the size costs nothing per dispatch; the bound only keeps the interval map small.
+pub const FORWARD_BYTES_MAX: u64 = 64 << 20;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdna::tables as t;
 
     /// The game's descriptor copy program as its code holds it (38 dwords): `dst[i] = src[i mod d]` for `i < n`, `n` and `d` the
     /// first two dwords of the constant buffer in user SGPRs 8 to 11, the source V# in 0 to 3, the destination V# in 4 to 7.
@@ -544,10 +1482,52 @@ mod tests {
         rdna::decode_program(w).unwrap()
     }
 
+    // A small assembler for the forms the tests need (encodings: RDNA2 ISA chapter 12).
+    fn op(table: t::Table, name: &str) -> u32 {
+        table.iter().find(|(_, n)| n.split('/').next() == Some(name)).map(|(o, _)| u32::from(*o)).unwrap_or_else(|| panic!("no op {name}"))
+    }
+    fn sop2(name: &str, d: u32, a: u32, b: u32) -> u32 {
+        0x8000_0000 | op(t::SOP2, name) << 23 | d << 16 | b << 8 | a
+    }
+    fn sop1(name: &str, d: u32, a: u32) -> u32 {
+        0xBE80_0000 | d << 16 | op(t::SOP1, name) << 8 | a
+    }
+    fn sopp(name: &str, simm: u32) -> u32 {
+        0xBF80_0000 | op(t::SOPP, name) << 16 | (simm & 0xFFFF)
+    }
+    fn vop2(name: &str, d: u32, s0: u32, v1: u32) -> u32 {
+        op(t::VOP2, name) << 25 | d << 17 | v1 << 9 | s0
+    }
+    fn vop1(name: &str, d: u32, s0: u32) -> u32 {
+        0x7E00_0000 | d << 17 | op(t::VOP1, name) << 9 | s0
+    }
+    fn vopc(name: &str, s0: u32, v1: u32) -> u32 {
+        0x7C00_0000 | op(t::VOPC, name) << 17 | v1 << 9 | s0
+    }
+    fn vop3(name: &str, d: u32, s0: u32, s1: u32, s2: u32) -> [u32; 2] {
+        let code = t::VOP3.iter().find(|(_, n)| n.split('/').next() == Some(name)).map(|(o, _)| u32::from(*o)).or_else(|| t::VOP2.iter().find(|(_, n)| *n == name).map(|(o, _)| 0x100 + u32::from(*o))).unwrap_or_else(|| panic!("no vop3 {name}"));
+        [0xD400_0000 | code << 16 | d, s0 | s1 << 9 | s2 << 18]
+    }
+    fn smem(name: &str, d: u32, base: u32, off: u32) -> [u32; 2] {
+        [0xF400_0000 | op(t::SMEM, name) << 18 | d << 6 | base / 2, off | 125 << 25]
+    }
+    fn mubuf(name: &str, data: u32, vaddr: u32, rsrc: u32, idxen: bool, offen: bool, off: u32) -> [u32; 2] {
+        [0xE000_0000 | op(t::MUBUF, name) << 18 | u32::from(idxen) << 13 | u32::from(offen) << 12 | off, vaddr | data << 8 | (rsrc / 4) << 16 | 128 << 24]
+    }
+    fn global(name: &str, data_or_dst: u32, vaddr: u32, saddr: u32, off: u32) -> [u32; 2] {
+        let store = name.contains("store");
+        [0xDC00_0000 | op(t::GLOBAL, name) << 18 | 2 << 14 | off, vaddr | if store { data_or_dst << 8 } else { 0 } | saddr << 16 | if store { 0 } else { data_or_dst << 24 }]
+    }
+    const V: u32 = 256;
+    fn prog(parts: &[&[u32]]) -> Vec<u32> {
+        parts.iter().flat_map(|p| p.iter().copied()).collect()
+    }
+
     #[test]
     fn the_proof_accepts_the_remainder_copy_kernel() {
         let s = prove(&insts(&KERNEL), 12).unwrap();
-        assert_eq!(s, CopyShape { src: 0, dst: 4, comps: 1, modulus: Some(Cb { vs: 8, off: 4 }), guard: Some(Cb { vs: 8, off: 0 }), shift: 6, sys: 12 });
+        assert_eq!(s.stores.len(), 1);
+        assert_eq!(s.guards.len(), 1);
     }
 
     #[test]
@@ -555,20 +1535,14 @@ mod tests {
         // A different scale in the reciprocal: the expansion is not the one that computes the remainder.
         let mut w = KERNEL;
         w[15] = 0x4f7ffffd;
-        let s = prove(&insts(&w), 12);
-        assert!(s.is_err());
-        // The load index is the lane index (no remainder): a plain copy, still proven, with no modulus.
+        assert!(prove(&insts(&w), 12).is_err());
+        // The load index is the lane index (no remainder): a plain copy, still proven.
         let mut w = KERNEL.to_vec();
-        // load: vaddr v0 instead of v1.
         w[32] = 0xe0002000;
         w[33] = 0x80000100;
-        let s = prove(&insts(&w), 12).unwrap();
-        assert_eq!(s.modulus, None);
-        // The store index is not the lane index.
-        let mut w = KERNEL.to_vec();
-        w[36] = 0x80010101;
-        assert!(prove(&insts(&w), 12).is_err());
-        // The user data count moves the descriptors' registers: the proof needs them unmodified user SGPRs.
+        assert!(prove(&insts(&w), 12).is_ok());
+        // The store index is not the lane index: still an address, but its layout is refused by the dispatch, not the proof; with
+        // the user data count moved, the descriptors are no longer unmodified user SGPRs.
         assert!(prove(&insts(&KERNEL), 8).is_err());
     }
 
@@ -577,11 +1551,13 @@ mod tests {
         [base as u32, ((base >> 32) as u32 & 0xFFF) | (4 << 16), n, 0x004 | (20 << 12)]
     }
 
-    fn user(src: [u32; 4], dst: [u32; 4], cb: [u32; 4]) -> Vec<u32> {
-        let mut u = src.to_vec();
-        u.extend(dst);
-        u.extend(cb);
-        u
+    /// V# of a raw buffer: `stride` bytes a record, `n` bytes (OOB_SELECT 3).
+    fn raw_vs(base: u64, stride: u32, n: u32) -> [u32; 4] {
+        [base as u32, ((base >> 32) as u32 & 0xFFF) | (stride << 16), n, 3 << 28]
+    }
+
+    fn user(parts: &[&[u32]]) -> Vec<u32> {
+        parts.iter().flat_map(|p| p.iter().copied()).collect()
     }
 
     const RSRC2: u32 = (12 << 1) | (1 << 7);
@@ -590,7 +1566,7 @@ mod tests {
     fn a_dispatch_gives_the_copied_range_and_where_each_word_comes_from() {
         let s = prove(&insts(&KERNEL), 12).unwrap();
         let cb = [0x1000, 16 << 16, 1, 0x4dfac];
-        let u = user(vs(0x20_0000, 100), vs(0x10_0000, 180), cb);
+        let u = user(&[&vs(0x20_0000, 100), &vs(0x10_0000, 180), &cb]);
         let mem = |a: u64| -> Result<u32, &'static str> {
             match a {
                 0x1000 => Ok(180),
@@ -600,26 +1576,206 @@ mod tests {
         };
         // 3 groups of 64 lanes: 192 lanes, 180 records, n = 180: 180 elements; the source index is `i mod 72`.
         let c = dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem).unwrap();
-        assert_eq!((c.dst, c.src, c.modulus), (GuestRange { base: 0x10_0000, len: 720 }, GuestRange { base: 0x20_0000, len: 288 }, Some(72)));
+        assert_eq!((c.dst, c.src), (GuestRange { base: 0x10_0000, len: 720 }, GuestRange { base: 0x20_0000, len: 288 }));
         assert_eq!(c.source_of(0x10_0000), 0x20_0000);
         assert_eq!(c.source_of(0x10_0000 + 4 * 73), 0x20_0000 + 4);
+        assert_eq!(c.source_of(0x10_0000 + 4 * 179), 0x20_0000 + 4 * (179 % 72));
         // The guard cuts the copy; a modulus past the source range is refused; a zero modulus is refused.
         let mem2 = |a: u64| -> Result<u32, &'static str> { Ok(if a == 0x1000 { 10 } else { 72 }) };
         assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem2).unwrap().dst.len, 40);
-        let u2 = user(vs(0x20_0000, 50), vs(0x10_0000, 180), cb);
+        let u2 = user(&[&vs(0x20_0000, 50), &vs(0x10_0000, 180), &cb]);
         assert_eq!(dispatch_copy(&s, &u2, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::SOURCE_RANGE);
         let mem3 = |a: u64| -> Result<u32, &'static str> { Ok(if a == 0x1000 { 180 } else { 0 }) };
         assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem3).unwrap_err(), why::MODULUS_ZERO);
         // A word the walk does not hold, an overlap, a float format, another launch.
         let none = |_: u64| -> Result<u32, &'static str> { Err("unknown") };
         assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [64, 1, 1], true, &none).unwrap_err(), why::CONSTANT_UNREAD);
-        let u3 = user(vs(0x10_0100, 100), vs(0x10_0000, 180), cb);
+        let u3 = user(&[&vs(0x10_0100, 100), &vs(0x10_0000, 180), &cb]);
         assert_eq!(dispatch_copy(&s, &u3, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::OVERLAP);
         let mut u4 = u.clone();
         u4[3] = 0x004 | (22 << 12);
         assert_eq!(dispatch_copy(&s, &u4, RSRC2, [3, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::FORMAT);
-        assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [32, 1, 1], true, &mem).unwrap_err(), why::GROUP_SIZE);
-        assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 2, 1], [64, 1, 1], true, &mem).unwrap_err(), why::LAUNCH);
-        assert_eq!(dispatch_copy(&s, &u, (11 << 1) | (1 << 7), [3, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::WORKGROUP_ID);
+        assert!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [32, 1, 1], true, &mem).is_err());
+        assert_eq!(dispatch_copy(&s, &u, RSRC2, [3, 1, 1], [64, 1, 1], false, &mem).unwrap_err(), why::LAUNCH);
+        assert!(dispatch_copy(&s, &u, (11 << 1) | (1 << 7), [3, 1, 1], [64, 1, 1], true, &mem).is_err());
+    }
+
+    /// `s12 = gid x`, `v1 = (s12 << 6) + v0`, the lane index with 64 lanes a group.
+    fn lane_index() -> Vec<u32> {
+        let a = vop3("v_lshl_add_u32", 1, 12, 134, V);
+        vec![a[0], a[1]]
+    }
+
+    #[test]
+    fn a_raw_dwordx4_copy_with_a_guard_through_saveexec_and_a_branch() {
+        // dst[i] = src[i] (16 bytes each) for i < n, `n` the first dword of the constant buffer (SGPRs 8 to 11).
+        let ld = smem("s_buffer_load_dword", 13, 8, 0);
+        let l = mubuf("buffer_load_dwordx4", 2, 1, 0, true, false, 0);
+        let st = mubuf("buffer_store_dwordx4", 2, 1, 4, true, false, 0);
+        // v_cmp_gt_u32 vcc, s13, v1 : n > i; then s_and_saveexec_b32 s14, vcc_lo; s_cbranch_execz to the restore.
+        let p = prog(&[&ld, &[sopp("s_waitcnt", 0)], &lane_index(), &[vopc("v_cmp_gt_u32", 13, 1)], &[sop1("s_and_saveexec_b32", 14, 106)], &[sopp("s_cbranch_execz", 5)], &l, &[sopp("s_waitcnt", 0)], &st, &[sop2("s_or_b32", 126, 126, 14), sopp("s_endpgm", 0)]]);
+        let s = prove(&insts(&p), 12).unwrap();
+        assert_eq!((s.stores.len(), s.stores[0].data.len(), s.guards.len()), (1, 4, 1));
+        let u = user(&[&raw_vs(0x20_0000, 16, 4096), &raw_vs(0x10_0000, 16, 4096), &[0x1000, 16 << 16, 1, 0x4dfac]]);
+        let mem = |a: u64| -> Result<u32, &'static str> { if a == 0x1000 { Ok(100) } else { Err("unknown") } };
+        let c = dispatch_copy(&s, &u, RSRC2, [2, 1, 1], [64, 1, 1], true, &mem).unwrap();
+        assert_eq!(c.dst, GuestRange { base: 0x10_0000, len: 1600 });
+        assert_eq!(c.src, GuestRange { base: 0x20_0000, len: 1600 });
+        for k in [0u64, 1, 5, 399] {
+            assert_eq!(c.source_of(0x10_0000 + 4 * k), 0x20_0000 + 4 * k);
+        }
+        // The load reads past the descriptor (the source has too few bytes for 100 elements): refused, no word is zero-filled.
+        let u2 = user(&[&raw_vs(0x20_0000, 16, 800), &raw_vs(0x10_0000, 16, 4096), &[0x1000, 16 << 16, 1, 0x4dfac]]);
+        assert_eq!(dispatch_copy(&s, &u2, RSRC2, [2, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::SOURCE_RANGE);
+        // A destination with room for fewer elements drops the rest (writes out of range are dropped): the copy is the prefix.
+        let u3 = user(&[&raw_vs(0x20_0000, 16, 4096), &raw_vs(0x10_0000, 16, 160), &[0x1000, 16 << 16, 1, 0x4dfac]]);
+        assert_eq!(dispatch_copy(&s, &u3, RSRC2, [2, 1, 1], [64, 1, 1], true, &mem).unwrap().dst.len, 160);
+    }
+
+    #[test]
+    fn a_global_copy_with_a_scalar_base_and_a_byte_offset() {
+        // s[0:1] source, s[2:3] destination, s4 the workgroup id; no guard: every lane copies one dword.
+        let a = vop3("v_lshl_add_u32", 1, 4, 134, V);
+        let p = prog(&[&a, &[vop2("v_lshlrev_b32", 1, 130, 1)], &global("global_load_dword", 2, 1, 0, 0), &[sopp("s_waitcnt", 0)], &global("global_store_dword", 2, 1, 2, 0), &[sopp("s_endpgm", 0)]]);
+        let s = prove(&insts(&p), 4).unwrap();
+        let u = [0x30_0000, 0, 0x40_0000, 0];
+        let none = |_: u64| -> Result<u32, &'static str> { Err("x") };
+        let c = dispatch_copy(&s, &u, 4 << 1 | 1 << 7, [3, 1, 1], [64, 1, 1], true, &none).unwrap();
+        assert_eq!((c.dst, c.src), (GuestRange { base: 0x40_0000, len: 768 }, GuestRange { base: 0x30_0000, len: 768 }));
+        assert_eq!(c.source_of(0x40_0000 + 4 * 130), 0x30_0000 + 4 * 130);
+        // A load through an address in a VGPR pair is not followed.
+        let p2 = prog(&[&a, &[vop2("v_lshlrev_b32", 1, 130, 1)], &global("global_load_dword", 2, 1, 125, 0), &[sopp("s_waitcnt", 0)], &global("global_store_dword", 2, 1, 2, 0), &[sopp("s_endpgm", 0)]]);
+        assert_eq!(prove(&insts(&p2), 4).unwrap_err(), "copy_proof_load_form:global_load_dword");
+    }
+
+    #[test]
+    fn a_two_dimensional_launch_with_a_pitch_from_user_data() {
+        // user: src V# 0..3, dst V# 4..7, pitch 8; system SGPRs: gid x = s9, gid y = s10. x = gid x * 8 + tid x, y = gid y * 8 + tid y,
+        // index = y * pitch + x; typed one-component copy.
+        let x = vop3("v_lshl_add_u32", 2, 9, 131, V);
+        let y = vop3("v_lshl_add_u32", 3, 10, 131, V + 1);
+        let m = vop3("v_mul_lo_u32", 3, 8, V + 3, 0);
+        let p = prog(&[&x, &y, &m, &[vop2("v_add_u32", 2, V + 2, 3)], &mubuf("buffer_load_format_x", 4, 2, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_format_x", 4, 2, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        let s = prove(&insts(&p), 9).unwrap();
+        let u = user(&[&vs(0x20_0000, 1000), &vs(0x10_0000, 1000), &[16]]);
+        let none = |_: u64| -> Result<u32, &'static str> { Err("x") };
+        let rsrc2 = 9 << 1 | 1 << 7 | 1 << 8 | 1 << 11;
+        // 16 x 24 lanes, a pitch of 16.
+        let c = dispatch_copy(&s, &u, rsrc2, [2, 3, 1], [8, 8, 1], true, &none).unwrap();
+        assert_eq!(c.dst, GuestRange { base: 0x10_0000, len: 4 * 16 * 24 });
+        for e in [0u64, 7, 8, 15, 16, 100, 383] {
+            assert_eq!(c.source_of(0x10_0000 + 4 * e), 0x20_0000 + 4 * e);
+        }
+        // A pitch that is not the width the launch covers leaves a layout that is not dense.
+        let u2 = user(&[&vs(0x20_0000, 1000), &vs(0x10_0000, 1000), &[20]]);
+        assert_eq!(dispatch_copy(&s, &u2, rsrc2, [2, 3, 1], [8, 8, 1], true, &none).unwrap_err(), why::STORE_LAYOUT);
+        // The thread id of Y is not initialised when TIDIG_COMP_CNT is 0.
+        assert_eq!(dispatch_copy(&s, &u, 9 << 1 | 1 << 7 | 1 << 8, [2, 3, 1], [8, 8, 1], true, &none).unwrap_err(), why::THREAD_ID);
+    }
+
+    #[test]
+    fn a_power_of_two_mask_and_a_shift_map_the_index() {
+        // load index = i & 7 (a ring of 8 elements), store index i; typed copy, 64 lanes.
+        let idx = vop2("v_and_b32", 2, 135, 1);
+        let p = prog(&[&lane_index(), &[idx], &mubuf("buffer_load_format_x", 3, 2, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_format_x", 3, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        let s = prove(&insts(&p), 12).unwrap();
+        let u = user(&[&vs(0x20_0000, 8), &vs(0x10_0000, 64), &[0; 4]]);
+        let none = |_: u64| -> Result<u32, &'static str> { Err("x") };
+        let c = dispatch_copy(&s, &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &none).unwrap();
+        assert_eq!(c.src, GuestRange { base: 0x20_0000, len: 32 });
+        assert_eq!(c.source_of(0x10_0000 + 4 * 13), 0x20_0000 + 4 * 5);
+        // The source has 4 records, so index 7 is out of range: refused (a read out of range returns 0).
+        let u2 = user(&[&vs(0x20_0000, 4), &vs(0x10_0000, 64), &[0; 4]]);
+        assert_eq!(dispatch_copy(&s, &u2, RSRC2, [1, 1, 1], [64, 1, 1], true, &none).unwrap_err(), why::SOURCE_RANGE);
+    }
+
+    /// The unsigned division the game's compiler emits, with `d` in `s8`..., `n` not guarded: remainder or quotient of the lane index
+    /// `v1` by the dword at `s12`, as a typed copy index.
+    fn division(quotient: bool) -> Vec<u32> {
+        let ldd = smem("s_buffer_load_dword", 13, 8, 4);
+        let mut w = prog(&[&ldd, &[sopp("s_waitcnt", 0)], &lane_index()]);
+        let mulf = [vop2("v_mul_f32", 2, 255, 2), 0x4f7ffffe];
+        w.extend(prog(&[&[vop1("v_cvt_f32_u32", 2, 13), sop2("s_sub_i32", 14, 128, 13), vop1("v_rcp_iflag_f32", 2, V + 2)], &mulf, &[vop1("v_cvt_u32_f32", 2, V + 2), vop1("v_readfirstlane_b32", 15, V + 2), sop2("s_mul_i32", 14, 14, 15), sop2("s_mul_hi_u32", 14, 14, 15), vop2("v_add_u32", 2, 14, 2)]]));
+        let q0 = vop3("v_mul_hi_u32", 2, V + 2, V + 1, 0);
+        let qd = vop3("v_mul_lo_u32", 3, 13, V + 2, 0);
+        w.extend(prog(&[&q0, &qd, &[vop2("v_sub_u32", 4, V + 1, 3)]]));
+        // v2 = q, v4 = r.
+        for _ in 0..2 {
+            let mut round = vec![vopc("v_cmp_le_u32", 13, 4)];
+            if quotient {
+                round.insert(0, vop2("v_add_u32", 5, 129, 2));
+            }
+            round.push(vop2("v_subrev_u32", 6, 13, 4));
+            round.push(vop2("v_cndmask_b32", 4, V + 4, 6));
+            if quotient {
+                round.push(vop2("v_cndmask_b32", 2, V + 2, 5));
+            }
+            w.extend(round);
+        }
+        let idx = if quotient { 2 } else { 4 };
+        w.extend(prog(&[&mubuf("buffer_load_format_x", 7, idx, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_format_x", 7, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]));
+        w
+    }
+
+    #[test]
+    fn the_division_sequence_is_the_remainder_or_the_quotient_and_nothing_else() {
+        let u = user(&[&vs(0x20_0000, 1000), &vs(0x10_0000, 64), &[0x1000, 16 << 16, 1, 0x4dfac]]);
+        let mem = |a: u64| -> Result<u32, &'static str> { if a == 0x1004 { Ok(5) } else { Err("x") } };
+        for quotient in [false, true] {
+            let s = prove(&insts(&division(quotient)), 12).unwrap_or_else(|e| panic!("{quotient}: {e}"));
+            let c = dispatch_copy(&s, &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &mem).unwrap();
+            for e in [0u64, 4, 5, 6, 63] {
+                let want = if quotient { e / 5 } else { e % 5 };
+                assert_eq!(c.source_of(0x10_0000 + 4 * e), 0x20_0000 + 4 * want, "{quotient} {e}");
+            }
+            // d = 0 is refused.
+            let zero = |_: u64| -> Result<u32, &'static str> { Ok(0) };
+            assert_eq!(dispatch_copy(&s, &u, RSRC2, [1, 1, 1], [64, 1, 1], true, &zero).unwrap_err(), why::MODULUS_ZERO);
+        }
+        // A correction missing: the value is a stage of the division, not the remainder.
+        let mut w = division(false);
+        let at = w.iter().rposition(|&x| x == vop2("v_cndmask_b32", 4, V + 4, 6)).unwrap();
+        w.remove(at);
+        w.remove(at - 1);
+        w.remove(at - 2);
+        assert!(prove(&insts(&w), 12).is_err());
+    }
+
+    #[test]
+    fn what_the_proof_cannot_follow_is_named_with_the_instruction() {
+        // A loop (a branch back).
+        let p = prog(&[&lane_index(), &[sopp("s_branch", 0xFFFF)], &[sopp("s_endpgm", 0)]]);
+        assert!(prove(&insts(&p), 12).unwrap_err().starts_with("copy_proof_branch_or_unlisted_scalar_op"));
+        // A float operation.
+        let p = prog(&[&[vop2("v_add_f32", 1, 128, 1)], &[sopp("s_endpgm", 0)]]);
+        assert!(prove(&insts(&p), 12).unwrap_err().ends_with("v_add_f32"));
+        // A store of data that was not loaded.
+        let p = prog(&[&lane_index(), &mubuf("buffer_store_dword", 2, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        assert!(prove(&insts(&p), 12).unwrap_err().starts_with("copy_proof_store_data_not_loaded"));
+        // A load after the store may read what it wrote.
+        let l = mubuf("buffer_load_dword", 2, 1, 0, true, false, 0);
+        let st = mubuf("buffer_store_dword", 2, 1, 4, true, false, 0);
+        let p = prog(&[&lane_index(), &l, &[sopp("s_waitcnt", 0)], &st, &l, &[sopp("s_endpgm", 0)]]);
+        assert!(prove(&insts(&p), 12).unwrap_err().starts_with("copy_proof_load_after_store"));
+        // A guard that is not a prefix of the lanes.
+        let p = prog(&[&lane_index(), &[vopc("v_cmpx_lt_u32", 130, 1)], &mubuf("buffer_load_dword", 2, 1, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_dword", 2, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        assert!(prove(&insts(&p), 12).unwrap_err().starts_with("copy_proof_guard_form"));
+        // A write of EXEC by anything but the guard.
+        let p = prog(&[&[sop1("s_mov_b32", 126, 128)], &[sopp("s_endpgm", 0)]]);
+        assert!(prove(&insts(&p), 12).unwrap_err().starts_with("copy_proof_guard_form"));
+        // No store at all.
+        assert_eq!(prove(&insts(&prog(&[&[sopp("s_endpgm", 0)]])), 12).unwrap_err(), "copy_proof_no_store");
+    }
+
+    #[test]
+    fn an_index_that_may_wrap_32_bits_is_refused() {
+        // load index = i * 0x10000000 wraps for 64 lanes of 4 groups.
+        let sh = vop2("v_lshlrev_b32", 2, 155, 1);
+        let p = prog(&[&lane_index(), &[sh], &mubuf("buffer_load_dword", 3, 2, 0, true, false, 0), &[sopp("s_waitcnt", 0)], &mubuf("buffer_store_dword", 3, 1, 4, true, false, 0), &[sopp("s_endpgm", 0)]]);
+        let s = prove(&insts(&p), 12).unwrap();
+        let u = user(&[&raw_vs(0x20_0000, 4, 1 << 20), &raw_vs(0x10_0000, 4, 1 << 20), &[0; 4]]);
+        let none = |_: u64| -> Result<u32, &'static str> { Err("x") };
+        // v1 << 27: lanes up to 255 overflow 32 bits.
+        assert_eq!(dispatch_copy(&s, &u, RSRC2, [4, 1, 1], [64, 1, 1], true, &none).unwrap_err(), why::WRAP);
     }
 }

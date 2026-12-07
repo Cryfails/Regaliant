@@ -2323,7 +2323,7 @@ impl SeamCompute {
             match super::copyproof::dispatch_copy(shape, &user, prog.rsrc2, groups, local, whole_groups, &word) {
                 Ok(c) => {
                     cx.io.arena.set_forward(&c);
-                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}{}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len, c.modulus.map_or(String::new(), |m| format!(" mod {m} elements"))));
+                    cx.images.note_fill(format!("copy {:#x}+{:#x} from {:#x}+{:#x}: forwarded", c.dst.base, c.dst.len, c.src.base, c.src.len));
                 }
                 Err(why) => cx.images.note_fill(format!("copy proof refused for cs {code_base:#x}: {why}")),
             }

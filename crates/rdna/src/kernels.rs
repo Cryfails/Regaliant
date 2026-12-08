@@ -493,13 +493,8 @@ pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
 /// Entries of `native_wb_gather`'s landed list, after its ring of records (from dword
 /// WB_GATHER_HEADER_DWORDS + (mask + 1) * WB_GATHER_RECORD_DWORDS): the index of each page whose
 /// marked dwords it stored straight into guest memory, at its head (header dword 7) & (N - 1). The
-/// host's landed stamps read them (2026-12-04): those pages take no record. Each entry's lines
-/// with marked dwords lie `WB_LANDED_N` dwords after it (bit l: the page's 128-byte line l).
+/// host's landed stamps read them (2026-12-04): those pages take no record.
 pub const WB_LANDED_N: u32 = 1 << 21;
-/// The landed list's dwords: its entries, then their lines (`WB_LANDED_N`). The lines told the
-/// host which bytes of a page landed: the written ranges it had are whole buffers, and records'
-/// loads inside them looked overwritten (2026-12-08).
-pub const WB_LANDED_DWORDS: u32 = 2 * WB_LANDED_N;
 
 /// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
 /// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
@@ -522,8 +517,7 @@ pub const WB_LANDED_DWORDS: u32 = 2 * WB_LANDED_N;
 /// guest memory imported (0 none, NATIVE-DESIGN.md 7k's fast form): a page with marked dwords
 /// whose block has one, wanted or not, has them stored straight into guest memory, in the GPU's
 /// order, and takes no record (counted in output dword 5, its index listed after the ring,
-/// `WB_LANDED_N`, output dword 7 the list's head, its lines with marked dwords beside it,
-/// `WB_LANDED_DWORDS`).
+/// `WB_LANDED_N`, output dword 7 the list's head).
 /// Push constants `{mask, mirror (low, high), unused}`.
 pub fn native_wb_gather() -> Vec<u32> {
     build_wb_gather().expect("native write-back gather kernel")
@@ -547,7 +541,6 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let u32t = b.type_int(32, 0);
     let u64t = b.type_int(64, 0);
     let v3 = b.type_vector(u32t, 3);
-    let v4 = b.type_vector(u32t, 4);
     let rta = b.type_runtime_array(u32t);
     b.decorate(rta, Decoration::ArrayStride, [lit(4)]);
     let st = b.type_struct([rta]);
@@ -638,10 +631,6 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     let mw = b.load(u32t, None, pm, None, [])?;
     let nz = b.i_not_equal(bool_, None, mw, c0)?;
     let any = b.group_non_uniform_any(bool_, None, scope_sg, nz)?;
-    // (Its lines with marked dwords, a bit a 128-byte line (lane t's mask word is line t's), listed
-    // beside the page when it lands straight in guest memory, `WB_LANDED_DWORDS`.)
-    let lines_v = b.group_non_uniform_ballot(v4, None, scope_sg, nz)?;
-    let lines = b.composite_extract(u32t, None, lines_v, [0])?;
     // The page's touched bit, cleared (it is listed again at its next store).
     let (l_pb, l_pbd) = (b.id(), b.id());
     b.selection_merge(l_pbd, SelectionControl::NONE)?;
@@ -737,10 +726,6 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         let lat = b.i_add(u32t, None, lbase, lslot)?;
         let ple = b.access_chain(p_u, None, out, [c0, lat])?;
         b.store(ple, page, None, [])?;
-        let nl = c(&mut b, WB_LANDED_N);
-        let lat2 = b.i_add(u32t, None, lat, nl)?;
-        let plm = b.access_chain(p_u, None, out, [c0, lat2])?;
-        b.store(plm, lines, None, [])?;
         b.branch(l_dcd)?;
         b.begin_block(Some(l_dcd))?;
     }

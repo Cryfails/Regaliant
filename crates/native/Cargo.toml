@@ -10,8 +10,6 @@ rust-version.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 rdna = { path = "../rdna" }
 rspirv = "0.13"
-# (A record's load pages kept inline, `record::Sources::load_pages`.)
-smallvec = "1"
 # (The kept translations' modules compressed, `exec::trcache`.)
 zstd = { version = "0.13", default-features = false }
 # (Closing the shared images' handles when the share fails to open, `exec::share`.)

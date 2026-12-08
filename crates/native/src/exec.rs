@@ -1750,9 +1750,6 @@ pub struct Exec {
     /// The next dispatch's written guest ranges (set by the caller): a dispatch whose record loads
     /// words from a range an earlier dispatch of the open run writes begins a new run.
     pub disp_writes: Vec<(u64, u64)>,
-    /// Written guest ranges every run begun meanwhile starts with (set by the caller around a
-    /// fold of a run's members handed their writes at once, `run_writes`).
-    pub run_base: Vec<(u64, u64)>,
     /// Batches' vectors kept for the next batches (`gfx::Batch`: emptied, their room kept; each
     /// rendering instance grew its own from nothing), and a draw's records' copies' scratch.
     batch_spare: Vec<(Vec<vk::BufferCopy>, Vec<guard::GuardJob>, Vec<gfx::BatchDraw>)>,
@@ -1903,7 +1900,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), run_base: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2827,7 +2824,7 @@ impl Exec {
         unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         // The gather: its ring, layout, set and pipeline.
-        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_DWORDS as u64) * 4;
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_N as u64) * 4;
         let (ring, cached) = self.gpu.buffer_cached(ring_bytes)?;
         WB_RING_CACHED.store(cached, std::sync::atomic::Ordering::Relaxed);
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
@@ -2874,7 +2871,7 @@ impl Exec {
         unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         let records = WB_RING_N.load(std::sync::atomic::Ordering::Relaxed).max(1024) as u64;
-        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_DWORDS as u64) * 4;
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_N as u64) * 4;
         let (ring, cached) = self.gpu.buffer_cached(ring_bytes)?;
         WB_RING_CACHED.store(cached, std::sync::atomic::Ordering::Relaxed);
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
@@ -3235,7 +3232,7 @@ impl Exec {
             self.cb_in(false)?;
             let table = self.ring_alloc(4 * (rdna::translate::BATCH_ENTRY_DWORDS * RUN_GROUPS) as u64)?;
             let set = self.lane_set(pipe)?;
-            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: self.run_base.clone(), marker: None, hash: 0 });
+            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0 });
         }
         let item = (at / 4) as u32;
         let r = self.crun.as_mut().unwrap();
@@ -3341,17 +3338,6 @@ impl Exec {
 
     /// A checkpoint after the dispatch or draw just recorded (`Gpu::ckpt`):
     /// its marker the program's place in a ring of the last 65,536.
-    /// Written guest ranges added to the open run's (each once), as a dispatch's `disp_writes` are.
-    pub fn run_writes(&mut self, w: &[(u64, u64)]) {
-        if let Some(r) = self.crun.as_mut() {
-            for x in w {
-                if !r.writes.contains(x) {
-                    r.writes.push(*x);
-                }
-            }
-        }
-    }
-
     pub fn checkpoint(&mut self, hash: u64, draw: bool) {
         const RING: usize = 65536;
         // (The GPU profile's mark: a dispatch's now, a kept draw's or a run's after it is recorded.)

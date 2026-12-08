@@ -1160,7 +1160,7 @@ fn gather_bw(pages: u32, reps: u32) {
     let marks_bytes = k::MARK_TOTAL_WORDS as u64 * 4;
     let marks = gpu.buffer_usage(marks_bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER).expect("marks");
     let records = 1024u32;
-    let ring_bytes = (k::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * k::WB_GATHER_RECORD_DWORDS as u64 + k::WB_LANDED_DWORDS as u64) * 4;
+    let ring_bytes = (k::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * k::WB_GATHER_RECORD_DWORDS as u64 + k::WB_LANDED_N as u64) * 4;
     let (ring, _) = gpu.buffer_cached(ring_bytes).expect("ring");
     let wanted_bytes = k::MARK_SPAN_BYTES / 4096 / 8;
     let wanted = gpu.buffer(wanted_bytes, true).expect("wanted");

@@ -1793,8 +1793,6 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                     l.srcs.ranges.extend_from_slice(&srcs.ranges);
                     l.srcs.loads.clear();
                     l.srcs.loads.extend_from_slice(&srcs.loads);
-                    l.srcs.load_pages.clear();
-                    l.srcs.load_pages.extend_from_slice(&srcs.load_pages);
                     l.srcs.images.clear();
                     l.srcs.images.extend_from_slice(&srcs.images);
                     l.outcome = *o;

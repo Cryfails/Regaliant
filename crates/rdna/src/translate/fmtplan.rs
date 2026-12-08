@@ -118,6 +118,83 @@ pub fn unpack_of(id: u16) -> Option<Unpack> {
     })
 }
 
+/// The number format of the components of a raw texel buffer element (`raw_word`): how a component's bits and its register value
+/// convert (RDNA 2 ISA, buffer format table: NUM_FORMAT; Vulkan, "Conversion from Normalized Fixed-Point to Floating-Point" and
+/// "Conversion from Floating-Point to Normalized Fixed-Point", "Conversion from Integer to Floating-Point").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKind {
+    /// Unsigned normalized: `c / (2^w - 1)`.
+    Unorm = 0,
+    /// Signed normalized: `max(c / (2^(w-1) - 1), -1)`.
+    Snorm = 1,
+    /// Unsigned integer converted to a float.
+    Uscaled = 2,
+    /// Signed integer converted to a float.
+    Sscaled = 3,
+    Uint = 4,
+    Sint = 5,
+    /// 16-bit half (`UnpackHalf2x16`) or 32-bit single float.
+    Float = 6,
+}
+
+impl RawKind {
+    pub fn from_code(c: u32) -> Option<RawKind> {
+        Some(match c {
+            0 => RawKind::Unorm,
+            1 => RawKind::Snorm,
+            2 => RawKind::Uscaled,
+            3 => RawKind::Sscaled,
+            4 => RawKind::Uint,
+            5 => RawKind::Sint,
+            6 => RawKind::Float,
+            _ => return None,
+        })
+    }
+}
+
+/// The layout of a raw texel buffer element as the field of the bind block's dword 1 (`FMT_RAW_SHIFT` and up): bits 0 to 1 the
+/// components less one, bits 2 to 3 the log2 of a component's bytes (0, 1, 2: 8, 16 or 32 bits), bits 4 to 6 the `RawKind`. Equal
+/// components of one size only: the formats whose components are all 8, 16 or 32 bits (a packed format has no such layout).
+pub fn raw_word(comps: u32, comp_bytes: u32, kind: RawKind) -> Option<u32> {
+    if !(1..=4).contains(&comps) {
+        return None;
+    }
+    let log2 = match comp_bytes {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => return None,
+    };
+    Some((comps - 1) | log2 << 2 | (kind as u32) << 4)
+}
+
+/// The raw layout of a unified format id (`rdna::format`): every component 8, 16 or 32 bits and the same size, the number format one
+/// `RawKind` (a float component is 16 or 32 bits). None for any other (packed, sRGB, block compressed, a component size mix).
+pub fn raw_layout_of(id: u16) -> Option<(u32, u32, RawKind)> {
+    use crate::format::Num;
+    let f = crate::format::gfx10(id).filter(|f| !f.block)?;
+    let comps = f.components() as u32;
+    let w = u32::from(f.bits[0]);
+    if comps == 0 || f.bits.iter().take(comps as usize).any(|&b| u32::from(b) != w) || !matches!(w, 8 | 16 | 32) {
+        return None;
+    }
+    let kind = match f.num {
+        Num::Unorm => RawKind::Unorm,
+        Num::Snorm => RawKind::Snorm,
+        Num::Uscaled => RawKind::Uscaled,
+        Num::Sscaled => RawKind::Sscaled,
+        Num::Uint => RawKind::Uint,
+        Num::Sint => RawKind::Sint,
+        Num::Float if w == 16 || w == 32 => RawKind::Float,
+        _ => return None,
+    };
+    // (32-bit components are integers or floats: no format has a normalized or scaled 32-bit component.)
+    if w == 32 && !matches!(kind, RawKind::Uint | RawKind::Sint | RawKind::Float) {
+        return None;
+    }
+    Some((comps, w / 8, kind))
+}
+
 /// One MTBUF load taken as raw dwords and a standard unpack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnpackFetch {

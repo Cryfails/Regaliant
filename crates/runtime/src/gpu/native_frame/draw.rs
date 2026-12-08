@@ -1133,6 +1133,10 @@ impl DrawDevice for VkDraw {
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
         let c = crate::gpu::vk::ctx();
         let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
+        // A texel buffer view has the usage of its buffer unless it names its own (VK_KHR_maintenance5), and the arena's buffers have
+        // both texel usages: without maintenance5 the format must serve both (VUID-VkBufferViewCreateInfo-format-08779, see `bindless::texel`).
+        let both = vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER;
+        let features = if !c.maintenance5 && features.intersects(both) { features | both } else { features };
         p.buffer_features.contains(features)
     }
 
@@ -1712,20 +1716,40 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
 fn texel_index(
     program: &GraphicsProgram, stage: GfxStage, io: &StageIo, res: usize, len: u64, stride: u32, placed: BufRef, limits: &super::fmtbuf::Limits,
     supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool,
-) -> Result<(u32, Option<u32>, super::fmtbuf::TexelInfo), &'static str> {
+) -> Result<(TexelWord, super::fmtbuf::TexelInfo), &'static str> {
     let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
-    let first = bindless_binding_of(&program.bindless_slots, stage, res, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
-    let storage = super::bindless::array_kind(first) == Some(super::bindless::ArrayKind::Storage);
-    let (class, _) = io.fmt.texel_of(res).ok_or(refusal::BINDING_MISMATCH)?;
+    // Storage when the code stores through the resource (the translator's rule, `FormatPlan::texel_of`), not by the first row the
+    // store names for it (that can be its address row).
+    let (class, storage) = io.fmt.texel_of(res).ok_or(refusal::BINDING_MISMATCH)?;
     let mine: Vec<_> = io.fmt.texels.iter().filter(|t| t.res == res).collect();
-    let (format, range, view_class, info) = super::fmtbuf::texel_view(limits, supports, v, &mine, class, storage, stride, len, placed.offset)?;
-    // The array of the view's class (a class the code says is the stored translation's only one).
-    let binding = bindless_binding_of(&program.bindless_slots, stage, res, Some(view_class.code())).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
-    let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
-    // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
-    let slot = table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?;
-    // (A class the code does not say: the translation picks its variable by this word of the bind block.)
-    Ok((slot.index, (class == tr::NumClass::Any).then(|| view_class.code()), info))
+    let (bind, view_class, info) = super::fmtbuf::texel_view(limits, supports, v, &mine, class, storage, stride, len, placed.offset)?;
+    let class_word = (class == tr::NumClass::Any).then(|| view_class.code());
+    match bind {
+        super::fmtbuf::TexelBind::View { format, range } => {
+            // The array of the view's class (a class the code says is the stored translation's only one).
+            let binding = bindless_binding_of(&program.bindless_slots, stage, res, Some(view_class.code())).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+            // (Its kind is the one the view is made for.)
+            if super::bindless::array_kind(binding) != Some(if storage { super::bindless::ArrayKind::Storage } else { super::bindless::ArrayKind::Sampled }) {
+                return Err(refusal::STORE_BINDINGS_DIFFER);
+            }
+            let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
+            // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
+            let slot = table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?;
+            // (A class the code does not say: the translation picks its variable by this word of the bind block.)
+            Ok((TexelWord::View { index: slot.index, class_word }, info))
+        }
+        // No texel buffer of the format for the use: the shader reads the range by its address (`Item::Address`), by the layout word.
+        super::fmtbuf::TexelBind::Raw { layout } => Ok((TexelWord::Raw { layout, class_word }, info)),
+    }
+}
+
+/// What a texel buffer resource's bind block gets (`texel_index`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TexelWord {
+    /// The index of the view in the table and the class word of a class the code did not say.
+    View { index: u32, class_word: Option<u32> },
+    /// A raw texel buffer: the layout field (`fmtplan::raw_word`) and the class word.
+    Raw { layout: u32, class_word: Option<u32> },
 }
 
 /// The push set binding of a buffer resource in a bindless program's stored translation.
@@ -3272,12 +3296,22 @@ impl DrawLane {
                             let (r, stride, limit) = io.buffer(res)?;
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                             let limits = self.dev.fmt_limits();
-                            let (index, class_word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
+                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
+                            // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
+                            if matches!(word, TexelWord::Raw { .. }) && !io.addressing.on {
+                                return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                            }
+                            let (class_word, index) = match word {
+                                TexelWord::View { index, class_word } => (class_word, Some(index)),
+                                TexelWord::Raw { class_word, .. } => (class_word, None),
+                            };
                             let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                             // (A texel buffer's info block: the element size, the count of elements, the index scale: `fmtbuf::TexelInfo`.)
                             let _ = (limit, r);
                             data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, info.count, info.index_scale]);
-                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
+                            if let Some(index) = index {
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
+                            }
                             // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
                             let mut class_word = class_word;
                             if io.fmt.has_form(res, Form::Attribute) {
@@ -3291,7 +3325,10 @@ impl DrawLane {
                                 class_word = class_word.or(attr_class);
                             }
                             // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
-                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead);
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = match word {
+                                TexelWord::View { .. } => super::fmtbuf::bind_word(class_word, info.swizzle, info.lead),
+                                TexelWord::Raw { layout, .. } => super::fmtbuf::bind_word_raw(class_word, info.swizzle, layout),
+                            };
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).

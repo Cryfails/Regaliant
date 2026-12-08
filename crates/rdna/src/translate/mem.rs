@@ -1783,28 +1783,29 @@ fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtpla
 fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     // (A V# can have vertex attribute loads and texel buffer accesses: each access is one or the other, by its own plan row.)
     if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc)) {
-        // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
-        // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
-        // translated for that class, as a resource of that class would have it.
-        if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
-            // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
-            let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
-            let class = tr.sgpr_data(at)?;
-            // (Bits 0 to 3: the class code; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
-            let mask = tr.u(0xF);
-            let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
-            let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        // A format the card offers no texel buffer for, for the use (the draw or dispatch found it: `fmtbuf::texel_view`), is read and
+        // written as a raw buffer by device address, with the format's own unpack and pack (`raw_texel_access`): the bind block's
+        // `FMT_RAW` bit says so. One uniform branch per access; the other side is the access as it was (a view of the table).
+        if tr.spec.addresses && tr.spec.bindless && ir.bind.is_some() {
+            let bind = ir.bind.unwrap();
+            let word = tr.sgpr_data(bind + 1)?;
+            let flag = tr.u(super::FMT_RAW);
+            let raw = e(tr.b.bitwise_and(tr.t.u32, None, word, flag))?;
+            let z = tr.u(0);
+            let is_raw = e(tr.b.i_not_equal(tr.t.bool_, None, raw, z))?;
+            let (merge, b_raw, b_view) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-            ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
-            for (block, variant) in [(b_float, ir), (b_sint, sint), (b_uint, uint)] {
-                e(tr.b.begin_block(Some(block)))?;
-                texel_access(tr, ins, r, variant)?;
-                ok(tr.b.branch(merge))?;
-            }
+            ok(tr.b.branch_conditional(is_raw, b_raw, b_view, []))?;
+            e(tr.b.begin_block(Some(b_raw)))?;
+            raw_texel_access(tr, ins, r, word)?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(b_view)))?;
+            native_texel(tr, ins, r, ir)?;
+            ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(merge)))?;
             return Ok(());
         }
-        return texel_access(tr, ins, r, ir);
+        return native_texel(tr, ins, r, ir);
     }
     if !tr.attr_vars.contains_key(&ins.pc) {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
@@ -1816,7 +1817,7 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     if let Some([sint, uint]) = tr.attr_alts.get(&ins.pc).copied() {
         let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
         let class = tr.sgpr_data(at)?;
-        let mask = tr.u(0xF);
+        let mask = tr.u(0x7);
         let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
         let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
@@ -1830,6 +1831,33 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
         return Ok(());
     }
     attribute_load(tr, ins, r, &acc, var, vty)
+}
+
+/// A formatted access of a texel buffer resource through a view of the bindless table (`texel_access`), in the variable of the
+/// class the resource's bind block names when the code gave none.
+fn native_texel(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+    // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
+    // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
+    // translated for that class, as a resource of that class would have it.
+    if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
+        // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
+        let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
+        let class = tr.sgpr_data(at)?;
+        // (Bits 0 to 2: the class code, bit 3 `FMT_RAW`; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
+        let mask = tr.u(0x7);
+        let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
+        let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+        for (block, variant) in [(b_float, ir), (b_sint, sint), (b_uint, uint)] {
+            e(tr.b.begin_block(Some(block)))?;
+            texel_access(tr, ins, r, variant)?;
+            ok(tr.b.branch(merge))?;
+        }
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
+    }
+    texel_access(tr, ins, r, ir)
 }
 
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
@@ -1913,30 +1941,146 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     Ok(())
 }
 
-/// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
-/// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
-/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
-/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
-/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
-fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+/// A formatted access of a texel buffer resource the card has no texel buffer for (the bind block's `FMT_RAW` bit, `fmtbuf::texel_view`):
+/// the element is read or written as a raw buffer by device address, with the format's own unpack or pack, as a native engine does
+/// for a typed element the card's texel units do not offer. The element's position and range rule are the texel buffer's own
+/// (`texel_position`); the element lies at `at * stride` bytes of the V#'s range. The layout of the format is the bind word's field
+/// (`fmtplan::raw_word`): components (1 to 4), their size (8, 16 or 32 bits) and number format.
+///
+/// * A load takes the four dwords from the element's first dword on (an element of 8 or 16 bit components starts at a multiple of
+///   its component size, so it lies in them), takes component `k` from byte `(address & 3) + k * size` of them and converts it:
+///   unorm `c / (2^w - 1)`, snorm `max(c / (2^(w-1) - 1), -1)`, the scaled ones as the integer converted to a float, the integer ones as
+///   they are (signed ones sign extended), a float one as a half (`UnpackHalf2x16`) or a single (Vulkan, "Conversion from Normalized
+///   Fixed-Point to Floating-Point", "Conversion from Integer to Floating-Point"). A component the format lacks is 0, 0, 0 and 1 (1.0
+///   for a float-valued format), as a texel buffer gives. An element past the range reads 0 in every component.
+/// * A store (the draw or dispatch allows only a format of 32-bit components: `fmtbuf::raw_layout`) writes the components as the
+///   dwords of the element, one dword access each, and nothing for an element past the range.
+///
+/// Cost: the branch on the word per access; on the raw side four dword loads (one 16-byte access when aligned) and about forty
+/// arithmetic instructions per component, or one dword store per component; nothing on the view side.
+fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (res_ty, comp_ty) = match ir.class {
-        NumClass::Float => (tr.t.v4f, tr.t.f32),
-        NumClass::Sint => (tr.t.v4i, tr.t.i32),
-        NumClass::Uint => (tr.t.v4u, u),
-        NumClass::Any => return Err("a texel buffer with no class".into()),
+    let (u, b, f) = (tr.t.u32, tr.t.bool_, tr.t.f32);
+    let var = tr.buffers[&r];
+    let (at, inr, stride) = texel_position(tr, ins, r, &acc)?;
+    let two = tr.u(2);
+    let k3 = tr.u(3);
+    let ea = e(tr.b.i_mul(u, None, at, stride))?;
+    let dw = e(tr.b.shift_right_logical(u, None, ea, two))?;
+    // The layout of the format.
+    let lsh = tr.u(super::FMT_RAW_SHIFT);
+    let lw = e(tr.b.shift_right_logical(u, None, word, lsh))?;
+    let one_u = tr.u(1);
+    let comps_m1 = e(tr.b.bitwise_and(u, None, lw, k3))?;
+    let comps = e(tr.b.i_add(u, None, comps_m1, one_u))?;
+    let l2 = e(tr.b.shift_right_logical(u, None, lw, two))?;
+    let l2 = e(tr.b.bitwise_and(u, None, l2, k3))?;
+    let cb = e(tr.b.shift_left_logical(u, None, one_u, l2))?;
+    let four = tr.u(4);
+    let kind = e(tr.b.shift_right_logical(u, None, lw, four))?;
+    let seven = tr.u(7);
+    let kind = e(tr.b.bitwise_and(u, None, kind, seven))?;
+    let vd = ins.vdst() as u32;
+    if acc.store {
+        // (`fmtbuf::raw_layout` lets only a format of 32-bit components through for a store.)
+        let act = tr.active()?;
+        let go = e(tr.b.logical_and(b, None, act, inr))?;
+        for k in 0..4u32 {
+            if k >= u32::from(acc.comps) {
+                break;
+            }
+            let kk = tr.u(k);
+            let has = e(tr.b.u_less_than(b, None, kk, comps))?;
+            let gok = e(tr.b.logical_and(b, None, go, has))?;
+            let v = tr.store_vreg(vd + k)?;
+            let idx = e(tr.b.i_add(u, None, dw, kk))?;
+            tr.guarded(gok, &mut |tr| store_dword(tr, var, idx, v))?;
+        }
+        return Ok(());
+    }
+    // The four dwords from the element's first.
+    let first = e(tr.b.shift_left_logical(u, None, dw, two))?;
+    let dws = load_dwords(tr, var, first, 4, false)?;
+    let v4 = e(tr.b.composite_construct(tr.t.v4u, None, dws))?;
+    let low = e(tr.b.bitwise_and(u, None, ea, k3))?;
+    let w_bits = e(tr.b.shift_left_logical(u, None, cb, k3))?;
+    let k32 = tr.u(32);
+    let un = e(tr.b.i_sub(u, None, k32, w_bits))?;
+    let all = tr.u(u32::MAX);
+    // 2^w - 1 and 2^(w-1) - 1.
+    let mask = e(tr.b.shift_right_logical(u, None, all, un))?;
+    let smax = e(tr.b.shift_right_logical(u, None, mask, one_u))?;
+    let (maskf, smaxf) = (e(tr.b.convert_u_to_f(f, None, mask))?, e(tr.b.convert_u_to_f(f, None, smax))?);
+    let (zero, one_f, minus_one) = (tr.u(0), tr.f(1.0), tr.f(-1.0));
+    let bits_of = |tr: &mut T, x: Word| tr.to_u(x);
+    // The default of a component the format lacks: 0, 0, 0 and for W 1.0 (a float-valued format: not UINT or SINT) or 1.
+    let (k4, k5) = (tr.u(4), tr.u(5));
+    let is_uint = e(tr.b.i_equal(b, None, kind, k4))?;
+    let is_sint = e(tr.b.i_equal(b, None, kind, k5))?;
+    let integer = e(tr.b.logical_or(b, None, is_uint, is_sint))?;
+    let one_bits = {
+        let fb = bits_of(tr, one_f)?;
+        e(tr.b.select(u, None, integer, one_u, fb))?
     };
+    let mut out = [zero; 4];
+    for k in 0..4u32 {
+        let kk = tr.u(k);
+        let has = e(tr.b.u_less_than(b, None, kk, comps))?;
+        // Byte `(address & 3) + k * size` of the four dwords.
+        let ko = e(tr.b.i_mul(u, None, kk, cb))?;
+        let o = e(tr.b.i_add(u, None, low, ko))?;
+        let j = e(tr.b.shift_right_logical(u, None, o, two))?;
+        let j = tr.glsl2(u, GLOp::UMin, j, k3)?;
+        let dword = e(tr.b.vector_extract_dynamic(u, None, v4, j))?;
+        let sh = e(tr.b.bitwise_and(u, None, o, k3))?;
+        let sh = e(tr.b.shift_left_logical(u, None, sh, k3))?;
+        let raw = e(tr.b.shift_right_logical(u, None, dword, sh))?;
+        let raw = e(tr.b.bitwise_and(u, None, raw, mask))?;
+        // Sign extended (shift left then arithmetic right by 32 - w).
+        let sl = e(tr.b.shift_left_logical(u, None, raw, un))?;
+        let sx = e(tr.b.shift_right_arithmetic(u, None, sl, un))?;
+        let sxi = e(tr.b.bitcast(tr.t.i32, None, sx))?;
+        let (rawf, sxf) = (e(tr.b.convert_u_to_f(f, None, raw))?, e(tr.b.convert_s_to_f(f, None, sxi))?);
+        let unorm = e(tr.b.f_div(f, None, rawf, maskf))?;
+        let snorm = e(tr.b.f_div(f, None, sxf, smaxf))?;
+        let snorm = tr.glsl2(f, GLOp::FMax, snorm, minus_one)?;
+        let half = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, raw)?;
+        let half = e(tr.b.composite_extract(f, None, half, [0]))?;
+        let single = e(tr.b.bitcast(f, None, raw))?;
+        let is32 = e(tr.b.i_equal(b, None, w_bits, k32))?;
+        let float = e(tr.b.select(f, None, is32, single, half))?;
+        let cands = [
+            bits_of(tr, unorm)?,
+            bits_of(tr, snorm)?,
+            bits_of(tr, rawf)?,
+            bits_of(tr, sxf)?,
+            raw,
+            sx,
+            bits_of(tr, float)?,
+        ];
+        let mut v = cands[6];
+        for c in (0..6u32).rev() {
+            let cc = tr.u(c);
+            let is = e(tr.b.i_equal(b, None, kind, cc))?;
+            v = e(tr.b.select(u, None, is, cands[c as usize], v))?;
+        }
+        let dflt = if k == 3 { one_bits } else { zero };
+        let v = e(tr.b.select(u, None, has, v, dflt))?;
+        out[k as usize] = e(tr.b.select(u, None, inr, v, zero))?;
+    }
+    let swz = if acc.own_format.is_none() { Some(swizzle_of_word(tr, word)?) } else { None };
+    set_components(tr, vd, &out, acc.comps as usize, swz, one_bits, Some(inr))
+}
+
+/// The element a texel buffer access reads or writes: its index (`idx * index scale + offset / element size`), whether it lies in the
+/// V#'s range (the count of elements the info block holds; an index at or past it is no element, as an access past NUM_RECORDS is
+/// none, RDNA 2 ISA, Table 35), and the element's size in bytes. The info block is `fmtbuf::TexelInfo`.
+fn texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::TexelAccess) -> R<(Word, Word, Word)> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
     let one = tr.u(1);
-    // The info block: the element's size, the count of elements an access can reach and the index scale (`fmtbuf::TexelInfo`).
     let stride = tr.res_info(r, 1)?;
     let stride = tr.glsl2(u, GLOp::UMax, stride, one)?;
     let count = tr.res_info(r, 2)?;
-    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
-    let bind_word = match ir.bind {
-        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
-        None => None,
-    };
     // The index scale (the info block's fourth word: 1, or 0 for a V# of stride 0, whose address has no index term).
     let idx = if acc.idxen {
         let idx = tr.vreg(ins.buf_vaddr() as u32)?;
@@ -1957,6 +2101,29 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let fits = e(tr.b.u_greater_than(b, None, room, off))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    Ok((at, inr, stride))
+}
+
+/// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
+/// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
+/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
+/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
+/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
+fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let (res_ty, comp_ty) = match ir.class {
+        NumClass::Float => (tr.t.v4f, tr.t.f32),
+        NumClass::Sint => (tr.t.v4i, tr.t.i32),
+        NumClass::Uint => (tr.t.v4u, u),
+        NumClass::Any => return Err("a texel buffer with no class".into()),
+    };
+    let (at, inr, _) = texel_position(tr, ins, r, &acc)?;
+    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
+    let bind_word = match ir.bind {
+        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
+        None => None,
+    };
     let at = match bind_word {
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);

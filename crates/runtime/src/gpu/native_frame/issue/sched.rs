@@ -269,7 +269,6 @@ impl World {
         // A command that ran and wrote where only the device knows (`Unrun::device_ranged`) leaves every fill proof void as an
         // unknown writer does.
         if unrun.unknown != unknown || unrun.ranged != ranged {
-            eprintln!("[mem5t] with_ctx unknown/ranged moved ({}->{} / {}->{}) first {:?} at issue/sched.rs:271", unknown, unrun.unknown, ranged, unrun.ranged, unrun.first);
             images.memory_write_unknown();
         } else {
             for &(base, end, _) in &unrun.log[noted..] {
@@ -642,9 +641,6 @@ impl DispatchSink for DispatchAdapter {
             w.refused_at.push((*at, true, n, hole));
         }
         w.dispatches.note_taint(v, tainted);
-        if (1020..=1060).contains(&at.seq) || (49870..=49930).contains(&at.seq) {
-            eprintln!("[mem5t] dispatch {} seq {} cs {:#x} indirect {:?} groups {:?} verdict {:?} tainted {} tally done {} tainted {} skipped {:?}", super::super::compute::cmd_name(at.cmd()), at.seq, program, d.indirect, d.groups, v, tainted, w.dispatches.done, w.dispatches.tainted, w.dispatches.skipped);
-        }
         v
     }
 
@@ -657,9 +653,6 @@ impl DispatchSink for DispatchAdapter {
             h.at = Some(*at);
             w.holes.hole(h);
             w.dispatches.note(Verdict::Skip(why));
-            if (1020..=1060).contains(&at.seq) || (49870..=49930).contains(&at.seq) {
-                eprintln!("[mem5t] packet_refused {} seq {} why {} tally skipped {:?}", super::super::compute::cmd_name(at.cmd()), at.seq, why, w.dispatches.skipped);
-            }
             if w.unrun.run_all {
                 w.refused_at.push((*at, true, why, why.to_string()));
             }

@@ -963,17 +963,11 @@ pub trait ImageStore {
     /// A recorded command wrote the guest memory `r` through something that is not an image of this store (a buffer
     /// store of a dispatch or draw, a CP write, fill or copy): a fill of that memory proven earlier no longer holds
     /// where `r` lies. Nothing by default.
-    #[track_caller]
     fn memory_written(&mut self, r: GuestRange) {
         let _ = r;
     }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}
-    /// DEBUG (not for merge): the pending meta fills over `lo..hi`.
-    fn trace_meta(&self, lo: u64, hi: u64) -> String {
-        let _ = (lo, hi);
-        String::new()
-    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

@@ -2636,8 +2636,9 @@ impl NativeImages {
                 pushed = true;
             }
         }
-        if pushed {
-            self.ledger.log_removal(base, "unprove (new shape over written memory): pending image_contents_unproven added".to_string());
+        if self.ledger.log_on {
+            let m = self.surfaces.get(&base).map(|e| e.made);
+            self.ledger.log_removal(base, format!("unprove (new shape over written memory): made {m:?} pending image_contents_unproven added {pushed}; created_holes now true"));
         }
     }
 
@@ -3162,8 +3163,10 @@ impl NativeImages {
                 pushed = true;
             }
         }
-        if pushed {
-            self.ledger.log_removal(base, "unprove_shared: pending image_contents_unproven added".to_string());
+        if self.ledger.log_on {
+            let m = self.surfaces.get(&base).map(|e| e.made);
+            let partners: Vec<String> = self.overlap.get(&base).map(|ps| ps.iter().map(|b| format!("{b:#x}(wrote {})", self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))).collect()).unwrap_or_default();
+            self.ledger.log_removal(base, format!("unprove_shared: made {m:?} pending image_contents_unproven added {pushed}; created_holes now true; overlap partners {partners:?}"));
         }
     }
 
@@ -4064,6 +4067,7 @@ impl NativeImages {
         }
         e.pending.push(why.to_string());
         e.created_holes = true;
+        self.ledger.log_removal(base, format!("meta_unresolved {why}: created_holes now true"));
     }
 
     /// A target bound its DCC or HTILE: a fill of exactly that metadata, proven earlier and not yet taken by a target,

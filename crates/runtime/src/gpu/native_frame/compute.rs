@@ -1213,7 +1213,8 @@ enum Bound {
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4] },
+    /// `border`: the border colour mapping the sampler object carries (`images::border_map`).
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)> },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
@@ -1358,7 +1359,9 @@ pub(super) fn table_rows(block: &mut Vec<u32>, plan: &Plan, res: usize, n: usize
     let row = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * res;
     let over = if n > tr::IMAGE_TABLE_LEN as usize {
         let at = block.len();
-        block.resize(at + n - tr::IMAGE_TABLE_LEN as usize, 0);
+        // Column 0 holds the table's entries, then two columns for each sampler pair on the table (`tr::table_pair_over_column`).
+        let columns = tr::table_over_columns(&tr::sampler_pairs(plan), res) as usize;
+        block.resize(at + (n - tr::IMAGE_TABLE_LEN as usize) * columns, 0);
         at as u32
     } else {
         0
@@ -1968,6 +1971,8 @@ impl SeamCompute {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        // The sampler resources the device reads that have pair rows (`sampler_pairs`).
+        let mut gpu_samplers: Vec<usize> = Vec::new();
         // The pages of this submission's version to put on the device before the dispatch reads them (`swap_pages`).
         let mut swaps: Vec<(u64, u32)> = std::mem::take(&mut args_pages);
         let mut grown = cx.images.grown();
@@ -2037,6 +2042,18 @@ impl SeamCompute {
                             return Err(Why::named(refusal::STORAGE_MIPS, "storage_mips_gpu_words", first));
                         }
                         let out = (tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32;
+                        // A sampler the device reads that the program holds per pair: the resolver writes the pair's row too. It makes no border
+                        // mapping, so each image of a pair must be one the CPU shows needs none (checked below); an image table is the refusal.
+                        if res.kind == ResKind::Sampler && bindless {
+                            for (pk, &(img, _)) in tr::sampler_pairs(plan).iter().enumerate().filter(|(_, p)| p.1 == i) {
+                                if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
+                                    return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, first));
+                                }
+                                let pairs = tr::sampler_pairs(plan);
+                                jobs.push(Job::sampler(gpu_words.clone(), tr::pair_row_offset(plan, &pairs, pk), slot.binding));
+                                gpu_samplers.push(i);
+                            }
+                        }
                         jobs.push(match (res.kind, res.written) {
                             (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
                             (ResKind::Image, false) => Job::image(gpu_words, out, slot.binding),
@@ -2218,7 +2235,7 @@ impl SeamCompute {
                         cx.images.sampler(&s)
                     }
                     .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s });
+                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s, border: None });
                 }
                 ResKind::ImageTable => {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
@@ -2283,6 +2300,114 @@ impl SeamCompute {
             }
         }
 
+        // The border colour mapping each sampler needs (`images::border_map`: an opaque black S# under a T# whose DST_SEL is not the
+        // identity), the sampler objects that carry them, and the pair rows of the samplers the program holds per pair
+        // (`rdna::translate::sampler_pairs`). One S# resource with one image resource has its bind row's sampler made with that image's
+        // mapping; a pair's row holds the sampler of its own image (an image table: of each entry's T#). A use whose T# the device
+        // reads is a mapping nothing here can choose: the named refusal when the S# border is opaque black.
+        let pairs = if bindless { tr::sampler_pairs(plan) } else { Vec::new() };
+        let mut pair_samplers: Vec<(u32, vk::Sampler, Key)> = Vec::new();
+        let mut pair_fills: Vec<(usize, usize)> = Vec::new();
+        {
+            let image_t = |bound: &[Bound], res: usize| bound.iter().find_map(|b| match b {
+                Bound::Image { res: r, words, .. } if *r == res => Some(*words),
+                _ => None,
+            });
+            let identity = |t: &[u32; 8]| super::images::border_map(&[0, 0, 0, 1 << 30], t).is_none();
+            for res in gpu_samplers.iter().copied() {
+                for &(img, _) in pairs.iter().filter(|p| p.1 == res) {
+                    if !image_t(&bound, img).is_some_and(|t| identity(&t)) {
+                        return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet));
+                    }
+                }
+            }
+            for k in 0..bound.len() {
+                let (res, words, binding) = match &bound[k] {
+                    Bound::Sampler { res, words, binding, .. } => (*res, *words, *binding),
+                    _ => continue,
+                };
+                let named = |n: &'static str| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet);
+                let unresolved = |m: Option<(u16, bool)>, t_known: bool| -> Result<Option<(u16, bool)>, Why> {
+                    if !t_known && words[3] >> 30 == 1 {
+                        return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet));
+                    }
+                    Ok(m)
+                };
+                if !pairs.iter().any(|p| p.1 == res) {
+                    let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
+                    for &(img, smp) in plan.inst_res.values() {
+                        if smp != Some(res) {
+                            continue;
+                        }
+                        let t = image_t(&bound, img);
+                        let m = unresolved(t.and_then(|t| super::images::border_map(&words, &t)), t.is_some())?;
+                        if !maps.contains(&m) {
+                            maps.push(m);
+                        }
+                    }
+                    let map = match maps.as_slice() {
+                        [] => None,
+                        [m] => *m,
+                        _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
+                    };
+                    if map.is_some() {
+                        let made = cx.images.sampler_compare(&words, false, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: map, ..Default::default() }).map_err(named)?;
+                        if let Bound::Sampler { sampler, border, .. } = &mut bound[k] {
+                            *sampler = made;
+                            *border = map;
+                        }
+                    }
+                    continue;
+                }
+                // The pair rows of this sampler: the sampler objects made once for each distinct mapping.
+                let mut made: Vec<(Option<(u16, bool)>, usize)> = Vec::new();
+                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, m: Option<(u16, bool)>, pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
+                    if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == m) {
+                        return Ok(s);
+                    }
+                    let s = if m.is_some() {
+                        images.sampler_compare(&words, false, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: m, ..Default::default() })
+                    } else {
+                        images.sampler(&words)
+                    }
+                    .map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp(&words, false, m)));
+                    made.push((m, pair_samplers.len() - 1));
+                    Ok(pair_samplers.len() - 1)
+                };
+                for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
+                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize;
+                    if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
+                        // One dword for each entry of the table: the unmapped sampler for an entry with no T# (its image is the null slot),
+                        // the entry's own mapping otherwise. A table the device resolves has no T# the CPU knows: the border must need none.
+                        let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
+                        let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
+                        let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
+                        let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
+                        let entries = bound.iter().find_map(|b| match b {
+                            Bound::Table { res: r, entries, .. } if *r == img => Some(entries),
+                            _ => None,
+                        });
+                        let none = sampler_for(&mut *cx.images, unresolved(None, entries.is_some())?, &mut pair_samplers)?;
+                        for e in 0..n {
+                            pair_fills.push((at_of(e), none));
+                        }
+                        for (e, t, _) in entries.into_iter().flatten() {
+                            let m = super::images::border_map(&words, t);
+                            if m.is_some() {
+                                let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                                pair_fills.push((at_of(*e as usize), s));
+                            }
+                        }
+                    } else {
+                        let t = image_t(&bound, img);
+                        let m = unresolved(t.and_then(|t| super::images::border_map(&words, &t)), t.is_some())?;
+                        let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                        pair_fills.push((row, s));
+                    }
+                }
+            }
+        }
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {
@@ -2385,6 +2510,18 @@ impl SeamCompute {
         // a table is the null slot with that name (the shader's refusal ring names it when a lane selects the entry).
         if bindless {
             let bind_at = tr::bind_info_offset(plan) as usize;
+            // The pair rows: the slot of each sampler object once, written to every dword that takes it.
+            let mut pair_slots = Vec::with_capacity(pair_samplers.len());
+            for (binding, sampler, key) in &pair_samplers {
+                let slot = self.gpu.slot_sampler(*sampler, *key).map_err(Why::new)?;
+                if slot.binding != *binding {
+                    return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                }
+                pair_slots.push(slot.index);
+            }
+            for &(at_dword, s) in &pair_fills {
+                block[at_dword] = pair_slots[s];
+            }
             let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
             let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8]| {
                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
@@ -2399,8 +2536,8 @@ impl SeamCompute {
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false, None)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false, *border)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }

@@ -2012,3 +2012,18 @@ fn a_store_only_view_does_not_own_the_dcc_start_hole_of_the_image_it_makes() {
     assert_eq!(defer_dcc_hole(names(), true), vec![hole::READ_BEFORE_WRITE.to_string()]);
     assert!(defer_dcc_hole(vec![name::TEXTURE_DCC.to_string()], true).is_empty());
 }
+
+/// The border colour mapping of a use (`border_map`): only an opaque black S# border (type 1, S# word 3 bits 31:30) under a T# whose
+/// DST_SEL is not the identity (0xfac) needs one, and it is exactly the view's DST_SEL and sRGB-ness; two views with different DST_SELs
+/// are two mappings (two sampler objects), the same DST_SEL on two formats of different encoding likewise.
+#[test]
+fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
+    let s = |border: u32| [5, 0, 0, border << 30];
+    let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+    assert_eq!(border_map(&s(1), &t(0xfac, 0)), None);
+    assert_eq!(border_map(&s(1), &t(0x1a4, 0)), Some((0x1a4, false)));
+    assert_ne!(border_map(&s(1), &t(0x1a4, 0)), border_map(&s(1), &t(0x5a4, 0)));
+    for border in [0, 2, 3] {
+        assert_eq!(border_map(&s(border), &t(0x1a4, 0)), None, "border {border}");
+    }
+}

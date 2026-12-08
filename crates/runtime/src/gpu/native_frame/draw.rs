@@ -112,6 +112,11 @@ pub mod refusal {
     pub const COMPARE_SAMPLER_NOT_DEPTH: &str = "compare_sampler_not_depth";
     pub const COMPARE_SAMPLER_FORMAT: &str = "compare_sampler_depth_format_unsupported";
     pub const COMPARE_SAMPLER_SWIZZLE: &str = "compare_sampler_swizzle_unsupported";
+    /// An opaque black S# is used with an image whose T# the device reads (or the S# is read by the device and an image needs a border
+    /// mapping): the sampler object the view needs cannot be chosen on the CPU.
+    pub const SAMPLER_BORDER_MAP_GPU_RESOLVED: &str = "sampler_border_map_gpu_resolved";
+    /// A stage without pair rows (the fixed layout: one sampler binding per S#) whose images need different border mappings of one S#.
+    pub const SAMPLER_BORDER_FIXED_LAYOUT: &str = "sampler_border_fixed_layout";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
     /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
@@ -284,6 +289,9 @@ pub struct StageIo {
     pub image_uses: Vec<ImageUses>,
     /// Distinct depth-comparison sampling pairs: (image res, sampler res).
     pub compare_pairs: Vec<(usize, usize)>,
+    /// The (image, sampler) pairs whose sampler index the translation reads from a row of its own (`rdna::translate::sampler_pairs`):
+    /// each use of an S# gets the sampler object its image's view needs (the border colour mapping).
+    pub pairs: Vec<PairRow>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
     /// A global pointer of the stage has no extent the analysis proves, and the translation reads and writes it by address with
@@ -364,6 +372,7 @@ impl StageIo {
             sample_uses: Vec::new(),
             image_uses: Vec::new(),
             compare_pairs: Vec::new(),
+            pairs: Vec::new(),
             unbounded_store: None,
             ring_global: false,
             ring_buffers: false,
@@ -425,6 +434,20 @@ impl StageIo {
             batched: tr.out.batched,
             sample_uses,
             image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
+            pairs: if tr.spec.bindless {
+                let list = tr::sampler_pairs(&tr.plan);
+                let has = |kind: BindingKind| tr.out.bindings.iter().any(|b| b.kind == kind);
+                list.iter().enumerate().map(|(k, &(img, smp))| PairRow {
+                    img,
+                    smp,
+                    at: tr::pair_row_offset(&tr.plan, &list, k) as usize,
+                    table: tr.plan.resources.get(img).is_some_and(|r| r.kind == rdna::analysis::ResKind::ImageTable),
+                    plain: has(BindingKind::Sampler(smp)),
+                    compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
+                }).collect()
+            } else {
+                Vec::new()
+            },
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
@@ -1453,6 +1476,20 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
 // The binding plan of one stage
 // ---------------------------------------------------------------------------------------------
 
+/// A sampler/image pair whose sampler index the translation reads from the pair's row of the stage's SGPR data (`StageIo::pairs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairRow {
+    pub img: usize,
+    pub smp: usize,
+    /// The row's first dword in the stage's data (`rdna::translate::pair_row_offset`): the plain sampler's index, then the comparing
+    /// one's; an image table's row is that many dwords for each kind (the entries' indices of each).
+    pub at: usize,
+    pub table: bool,
+    /// The translation samples the pair without depth comparison / with it.
+    pub plain: bool,
+    pub compare: bool,
+}
+
 /// One thing a stage binds, in the translation's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -1577,63 +1614,106 @@ impl StageIo {
         }
     }
 
-    /// What the stage proved about every instruction that samples with sampler resource `smp`, and the border colour mapping the
-    /// sampler needs. RDNA2 ISA (section 8.2.7, S# BORDER_COLOR_TYPE 1 = opaque black; T# dst_sel x/y/z/w 0 = 0, 1 = 1, 4 to 7 = R, G, B, A):
-    /// the border colour is returned as a texel, through the T#'s DST_SEL. Vulkan (VkPhysicalDeviceBorderColorSwizzleFeaturesEXT, VkSamplerBorderColorComponentMappingCreateInfoEXT):
-    /// a sampler used with an image view whose components are not the identity returns defined border values only with
-    /// `borderColorSwizzle`, the mapping "from components of the border color to components of the vector returned by shader image
-    /// instructions" being the view's own. Only an opaque black border needs it (transparent black and opaque white hold one value in
-    /// every component: a selector of 0 or 1 gives the constant the T# names whatever the border holds).
-    /// One sampler object holds one mapping, and one S# resource is one binding of the stage, so the images that use it must agree on one
-    /// DST_SEL, or at least on the border they give: Vulkan's mapping is a remapping "from components of the border color to components of the vector returned by shader image instructions", so images whose borders come out the same share the one mapping. A COMPARE sampler whose images' borders differ (or whose device lacks the feature) is refused by name, as before. A plain sampler that
-    /// does not agree, or on a device without the feature, is bound as it was before this rule (no mapping, no refusal: a border Vulkan
-    /// leaves undefined for the images whose view is not the identity); one binding per image of the pair is the shader translation's (it
-    /// has one sampler binding per S#).
-    /// Every use is an image of a Resolved::Image T# of this stage (a table's entries have no one T#).
-    fn uses_of(&self, smp: usize, compare: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
-        const IDENTITY_DST_SEL: u16 = 0xfac;
+    /// The border colour mapping sampler resource `smp` needs for the image whose T# is `t` (`images::border_map`: an opaque black S#
+    /// border under a T# whose DST_SEL is not the identity). `t` None is an image the device reads the T# of: its DST_SEL is not
+    /// known here, so an opaque black S# cannot be given the mapping the view needs (`sampler_border_map_gpu_resolved`, never an
+    /// unmapped bind with a border Vulkan leaves undefined); any other border colour needs none. A sampler resource the device
+    /// reads (no `Resolved::Sampler`) is bound by the resolver, which makes no mapping: the same refusal when its image is not the
+    /// identity, and the image's own refusal is the caller's.
+    fn border_for(&self, smp: usize, t: Option<&[u32; 8]>) -> Result<Option<(u16, bool)>, &'static str> {
+        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else { return Ok(None) };
+        match t {
+            Some(t) => Ok(super::images::border_map(s, t)),
+            None if s[3] >> 30 == 1 => Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+            None => Ok(None),
+        }
+    }
+
+    /// Every image use of sampler resource `smp` as the T#s the stage resolved (None: a use whose T# the device reads).
+    fn sampled_with(&self, smp: usize) -> Vec<Option<[u32; 8]>> {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut out = Vec::new();
+        for &(img, _, _, _) in self.sample_uses.iter().filter(|u| u.1 == smp) {
+            if seen.contains(&img) {
+                continue;
+            }
+            seen.push(img);
+            match self.resources.get(img) {
+                Some(Resolved::Image(t)) => out.push(Some(t.raw)),
+                Some(Resolved::ImageTable(e)) => out.extend(e.iter().flatten().map(|t| Some(t.raw))),
+                _ => out.push(None),
+            }
+        }
+        out
+    }
+
+    /// The pair row of sampler resource `smp` with image resource `img`, if the translation holds the sampler per pair
+    /// (`rdna::translate::sampler_pairs`).
+    fn pair_of(&self, img: usize, smp: usize) -> Option<&PairRow> {
+        self.pairs.iter().find(|p| p.img == img && p.smp == smp)
+    }
+
+    /// Whether sampler resource `smp` is held per pair (its S# bind row is not what the shader reads).
+    fn paired(&self, smp: usize) -> bool {
+        self.pairs.iter().any(|p| p.smp == smp)
+    }
+
+    /// What the stage proved about every instruction that samples with sampler resource `smp`, and the border colour mapping its
+    /// sampler object carries when the S# is held in its own bind row (a sampler resource used with one image resource; a sampler
+    /// held per pair gets its mapping per pair, `pair_uses`). RDNA2 ISA (section 8.2.7, S# BORDER_COLOR_TYPE 1 = opaque black; T# dst_sel
+    /// x/y/z/w 0 = 0, 1 = 1, 4 to 7 = R, G, B, A): the border colour is returned as a texel, through the T#'s DST_SEL. Vulkan
+    /// (VkPhysicalDeviceBorderColorSwizzleFeaturesEXT, VkSamplerBorderColorComponentMappingCreateInfoEXT): a sampler used with an image
+    /// view whose components are not the identity returns defined border values only with `borderColorSwizzle`, the mapping "from
+    /// components of the border color to components of the vector returned by shader image instructions" being the view's own. Only an
+    /// opaque black border needs it (transparent black and opaque white hold one value in every component: a selector of 0 or 1 gives
+    /// the constant the T# names whatever the border holds). In the fixed layout (no pair rows) one binding is one sampler object, so
+    /// images that need different mappings of one S# are the named refusal `sampler_border_fixed_layout`.
+    fn uses_of(&self, smp: usize, _compare: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
         let mut any = false;
         let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
         let mut border_dst_sel = None;
-        let opaque_black = matches!(self.resources.get(smp), Some(Resolved::Sampler(s)) if s[3] >> 30 == 1);
-        if opaque_black {
-            // What an opaque black border (0, 0, 0, 1) becomes under a DST_SEL: selector 0 and R, G, B give 0, selector 1 and A give 1
-            // (an unnamed selector is a value of its own). Two views whose borders come out equal share one mapping.
-            let border_of = |dst: u16| -> [u8; 4] {
-                let one = |sel: u16| match sel { 0 | 4 | 5 | 6 => 0, 1 | 7 => 1, _ => 9 };
-                [one(dst & 7), one(dst >> 3 & 7), one(dst >> 6 & 7), one(dst >> 9 & 7)]
-            };
-            let mut seen: Option<[u8; 4]> = None;
-            let mut mapped: Option<u16> = None;
-            let mut mixed = false;
-            let mut srgb = false;
-            for &(img, _, _, _) in self.sample_uses.iter().filter(|u| u.1 == smp) {
-                if let Some(Resolved::Image(t)) = self.resources.get(img) {
-                    let dst = (t.raw[3] & 0xfff) as u16;
-                    let b = border_of(dst);
-                    mixed |= seen.is_some_and(|s| s != b);
-                    seen = Some(b);
-                    if dst != IDENTITY_DST_SEL && mapped.is_none() {
-                        mapped = Some(dst);
-                    }
-                    srgb |= super::images::view_format_is_srgb(&t.raw);
+        if !self.paired(smp) {
+            let mut seen = Vec::new();
+            for t in self.sampled_with(smp) {
+                let b = self.border_for(smp, t.as_ref())?;
+                if !seen.contains(&b) {
+                    seen.push(b);
                 }
             }
-            if mapped.is_some() && (mixed || !crate::gpu::vk::border_color_swizzle()) {
-                if compare {
-                    return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
-                }
-            } else if let Some(dst) = mapped {
-                // `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none.
-                if !crate::gpu::vk::border_color_swizzle_from_image() {
-                    border_dst_sel = Some((dst, srgb));
-                }
+            match seen.as_slice() {
+                [] => {}
+                [b] => border_dst_sel = *b,
+                _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
             }
         }
         Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel })
+    }
+
+    /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the border mapping it carries: for
+    /// an image resource one use; for an image table the distinct mappings its entries need (an entry without a T# needs none).
+    /// Every sampler object the pair needs, for the plain and the comparing form the pair has.
+    fn pair_uses(&self, p: &PairRow) -> Result<Vec<(Option<(u16, bool)>, crate::gpu::native_pass::rres_sampler::SampleUses)>, &'static str> {
+        let base = self.uses_of(p.smp, false)?;
+        let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
+        let mut push = |b: Option<(u16, bool)>| {
+            if !maps.contains(&b) {
+                maps.push(b);
+            }
+        };
+        match self.resources.get(p.img) {
+            Some(Resolved::Image(t)) => push(self.border_for(p.smp, Some(&t.raw))?),
+            Some(Resolved::ImageTable(e)) => {
+                push(None);
+                for t in e.iter().flatten() {
+                    push(self.border_for(p.smp, Some(&t.raw))?);
+                }
+            }
+            _ => push(self.border_for(p.smp, None)?),
+        }
+        Ok(maps.into_iter().map(|b| (b, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: b, ..base })).collect())
     }
 
     /// What the stage's instructions do with image resource `res`.
@@ -3336,6 +3416,10 @@ impl DrawLane {
             if program.bindless {
                 let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
                 data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
+                // The pair rows follow the mip block (`rdna::translate::pair_block_offset`).
+                if !io.pairs.is_empty() {
+                    data.resize(data.len().max(io.fixed_end), 0);
+                }
             }
             // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
             if let Some(at) = io.clip_info {
@@ -3470,7 +3554,12 @@ impl DrawLane {
                         }
                     }
                     Item::Sampler { binding, res } => {
-                        let s = (io.sampler(res)?, io.uses_of(res, false)?);
+                        let words = io.sampler(res)?;
+                        // A sampler held per pair has its rows below.
+                        if io.paired(res) {
+                            continue;
+                        }
+                        let s = (words, io.uses_of(res, false)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false, s.1.border_dst_sel)), None)?;
@@ -3479,10 +3568,15 @@ impl DrawLane {
                         }
                     }
                     Item::CompareSampler { binding, res } => {
-                        let s = (io.sampler(res)?, io.uses_of(res, true)?);
+                        let words = io.sampler(res)?;
+                        if io.paired(res) {
+                            continue;
+                        }
+                        let s = (words, io.uses_of(res, true)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true, s.1.border_dst_sel)), None)?;
+                            // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true, s.1.border_dst_sel)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -3556,6 +3650,53 @@ impl DrawLane {
                     }
                 }
             }
+            // The pair rows (`StageIo::pairs`): each use of an S# takes the sampler object its image's view needs. For an image resource
+            // one dword of each kind the pair has; for an image table, one per entry (the entries' mappings each name their sampler;
+            // an entry with no T# takes the unmapped sampler, its image being the null slot). One slot lookup per distinct mapping.
+            if program.bindless {
+                for p in &io.pairs {
+                    let Ok(words) = io.sampler(p.smp) else { continue };
+                    let uses = io.pair_uses(p)?;
+                    for compare in [false, true] {
+                        if !(if compare { p.compare } else { p.plain }) {
+                            continue;
+                        }
+                        let kind = usize::from(compare);
+                        let mut slot_of = |map: Option<(u16, bool)>| -> Result<u32, &'static str> {
+                            let (_, u) = uses.iter().find(|(m, _)| *m == map).ok_or(refusal::BINDING_MISMATCH)?;
+                            let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
+                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp(&words, compare, map)), None)
+                        };
+                        if p.table {
+                            let at = p.at + kind * tr::IMAGE_TABLE_LEN as usize;
+                            let none = slot_of(None)?;
+                            data.get_mut(at..at + tr::IMAGE_TABLE_LEN as usize).ok_or(refusal::BINDING_MISMATCH)?.fill(none);
+                            if let Some(Resolved::ImageTable(entries)) = io.resources.get(p.img) {
+                                let mut known: Vec<(Option<(u16, bool)>, u32)> = vec![(None, none)];
+                                for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                                    let Some(t) = entry else { continue };
+                                    let map = io.border_for(p.smp, Some(&t.raw))?;
+                                    let slot = match known.iter().find(|(m, _)| *m == map) {
+                                        Some(&(_, s)) => s,
+                                        None => {
+                                            let s = slot_of(map)?;
+                                            known.push((map, s));
+                                            s
+                                        }
+                                    };
+                                    data[at + k] = slot;
+                                }
+                            }
+                        } else {
+                            let map = match io.resources.get(p.img) {
+                                Some(Resolved::Image(t)) => io.border_for(p.smp, Some(&t.raw))?,
+                                _ => io.border_for(p.smp, None)?,
+                            };
+                            data[p.at + kind] = slot_of(map)?;
+                        }
+                    }
+                }
+            }
             // The images, samplers and buffers whose descriptors a shader wrote: the device writes the bindless indices of the first
             // two into the bind block, and a buffer's resource info block and address entry (the V# decoded as the CPU does).
             let mut stage_jobs: Vec<Job> = Vec::with_capacity(io.gpu_res.len());
@@ -3574,6 +3715,24 @@ impl DrawLane {
                     continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
+                // A sampler the device reads that the translation holds per pair: the resolver writes one row dword for each use too. It
+                // makes no border mapping, so every image of a pair must be one the CPU shows needs none (a T# with the identity
+                // DST_SEL); any other, and an image table, is the named refusal.
+                if g.kind == resolve::Kind::Sampler {
+                    let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                    for p in io.pairs.iter().filter(|p| p.smp == g.res) {
+                        let identity = matches!(io.resources.get(p.img), Some(Resolved::Image(t)) if super::images::border_map(&[0, 0, 0, 1 << 30], &t.raw).is_none());
+                        if p.table || !identity {
+                            return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED);
+                        }
+                        if p.compare {
+                            return Err(refusal::BINDING_MISMATCH);
+                        }
+                        if p.plain {
+                            stage_jobs.push(Job::sampler(g.words.clone(), p.at as u32, expect));
+                        }
+                    }
+                }
                 stage_jobs.push(match g.kind {
                     resolve::Kind::Buffer => {
                         // Only the address form of the program reads a buffer whose V# the CPU cannot read.
@@ -3986,7 +4145,12 @@ impl DrawLane {
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
-                        let s = (io.sampler(res)?, io.uses_of(res, compare)?);
+                        let words = io.sampler(res)?;
+                        // A sampler held per pair gets its objects with its pairs (below).
+                        if io.paired(res) {
+                            continue;
+                        }
+                        let s = (words, io.uses_of(res, compare)?);
                         if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
@@ -4019,6 +4183,24 @@ impl DrawLane {
                     Item::Sgpr { .. } | Item::StorageImage { .. } => {}
                     #[cfg(feature = "loop-watchdog")]
                     Item::Watchdog { .. } => {}
+                }
+            }
+            // The sampler objects of the stage's pair rows: one per (S#, border mapping) its images need, made once and shared.
+            // A sampler the device reads gets no object here (the resolver writes its rows, below).
+            for p in &io.pairs {
+                let Ok(words) = io.sampler(p.smp) else { continue };
+                for (_, uses) in io.pair_uses(p)? {
+                    for compare in [false, true] {
+                        if !(if compare { p.compare } else { p.plain }) {
+                            continue;
+                        }
+                        let s = (words, uses);
+                        if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
+                            continue;
+                        }
+                        let smp = cx.images.sampler_compare(&s.0, compare, s.1)?;
+                        g.samplers.push(((s, compare), smp));
+                    }
                 }
             }
         }

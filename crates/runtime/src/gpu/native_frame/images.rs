@@ -456,6 +456,22 @@ pub fn view_format_is_srgb(t: &[u32; 8]) -> bool {
     )
 }
 
+/// The border colour mapping a sampler needs when the S# `s` is used with the image whose T# is `t`: `Some((DST_SEL, sRGB))` when the
+/// S# border is opaque black (BORDER_COLOR_TYPE 1, RDNA2 ISA, S# word 3 bits 31:30) and the view's DST_SEL is not the identity (XYZW,
+/// 0xfac), None otherwise. Vulkan (VkSamplerBorderColorComponentMappingCreateInfoEXT, `borderColorSwizzle`): only an opaque black (or
+/// custom) border colour is remapped to the view's components, and a view of the identity components needs none; a transparent black
+/// or opaque white border holds one value in every component, so a selector of 0 or 1 gives its own constant whatever the border
+/// holds. `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none. The mapping is
+/// exactly the view's: the sampler key is (S# state, DST_SEL, sRGB), so two views share a sampler object only when their mappings are one.
+pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
+    const IDENTITY_DST_SEL: u16 = 0xfac;
+    if s[3] >> 30 != 1 || crate::gpu::vk::border_color_swizzle_from_image() {
+        return None;
+    }
+    let dst = (t[3] & 0xfff) as u16;
+    (dst != IDENTITY_DST_SEL).then(|| (dst, view_format_is_srgb(t)))
+}
+
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
 pub fn swizzle_of(dst_sel: u16) -> Option<vk::ComponentMapping> {
     Some(vk::ComponentMapping {

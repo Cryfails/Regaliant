@@ -273,11 +273,27 @@ impl DrawLane {
                         Err(n) => out.push(Reason::own(n)),
                         Ok(s) => {
                             let compare = matches!(*item, Item::CompareSampler { .. });
-                            match io.uses_of(res, compare) {
-                                Err(n) => out.push(Reason::own(n)),
-                                Ok(uses) => {
-                                    if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
-                                        out.push(Reason::own(n));
+                            if io.paired(res) {
+                                // A sampler held per pair: the object of each mapping its pairs need.
+                                for p in io.pairs.iter().filter(|p| p.smp == res) {
+                                    match io.pair_uses(p) {
+                                        Err(n) => out.push(Reason::own(n)),
+                                        Ok(list) => {
+                                            for (_, uses) in list {
+                                                if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                                    out.push(Reason::own(n));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match io.uses_of(res, compare) {
+                                    Err(n) => out.push(Reason::own(n)),
+                                    Ok(uses) => {
+                                        if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                            out.push(Reason::own(n));
+                                        }
                                     }
                                 }
                             }

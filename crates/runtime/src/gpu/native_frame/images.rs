@@ -143,6 +143,11 @@ pub mod name {
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
+    /// A buffer reader of this frame read memory above the base of a save-named GPU image (`gpu_image_contents`, a target's contents) before the
+    /// store held that image, so no surface said how far the image reaches (the save carries no extent): the arena's bytes it read are the save's
+    /// stale ones of memory the image owns. Named when the image is made and its range shows the read inside it; a surface-level hole
+    /// (the reader had run: its inputs, not its refusal, are what the hole names).
+    pub const IMAGE_GUEST_READ_BEFORE_REGISTERED: &str = "image_guest_read_before_registered";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -1065,6 +1070,18 @@ const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
 /// Round 11 trace lines (DS_DESC11_DIAG), drained into the frame's notes.
 static DIAG11: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// A round 11 trace line (DS_DESC11_DIAG only), once per distinct text, at most 900.
+fn diag11(line: impl FnOnce() -> String) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("DS_DESC11_DIAG").is_some()) {
+        let line = line();
+        let mut d = DIAG11.lock();
+        if d.len() < 900 && !d.contains(&line) {
+            d.push(line);
+        }
+    }
+}
 
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
@@ -2457,11 +2474,14 @@ impl NativeImages {
         if reshaped == Some(true) {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
             self.ledger.take_rows(base);
+            diag11(|| format!("diag11 event {base:#x} reshaped over a preceding shape's writer"));
             self.unprove(base);
         } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them.
+            diag11(|| format!("diag11 event {base:#x} made over bytes of {:x?} that wrote (attempted {:?} recorded {:?} refused {:?})", self.overlap.get(&base), self.overlap.get(&base).map(|v| v.iter().map(|b| any_level(&self.ledger.attempted, *b)).collect::<Vec<_>>()), self.overlap.get(&base).map(|v| v.iter().map(|b| any_layer(&self.ledger.recorded, *b)).collect::<Vec<_>>()), self.overlap.get(&base).map(|v| v.iter().map(|b| any_layer(&self.ledger.refused, *b)).collect::<Vec<_>>())));
             self.unprove_shared(base);
         }
+        self.early_readers_named(io, base);
         Ok(())
     }
 
@@ -2866,6 +2886,7 @@ impl NativeImages {
             // A texture is made by its first read: its holes are named now.
             named_any = !names.is_empty();
             let names = defer_dcc_hole(names, defer_dcc);
+            diag11(|| format!("diag11 event {:#x} texture made, holes named {} {:?}", p.base, name_holes, names));
             if name_holes {
                 if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
                     self.ledger.named.insert(p.base);
@@ -2883,6 +2904,9 @@ impl NativeImages {
             names
         };
         let created_holes = if p.made == Made::Texture { named_any } else { had_holes };
+        if created_holes {
+            diag11(|| format!("diag11 event {:#x} made with holes {:?} {:?} (names {:?}, unnamed {:?})", p.base, p.made, p.format, if p.made == Made::Texture { Vec::new() } else { pending.clone() }, unnamed));
+        }
         Ok((
             Entry {
                 image,
@@ -2969,6 +2993,7 @@ impl NativeImages {
             for k in rows {
                 self.ledger.recorded.remove(&k);
             }
+            diag11(|| format!("diag11 event {b:#x} unproved by a write through {base:#x} (partner recorded rows removed {})", 0));
             self.unprove_shared(b);
         }
     }
@@ -4894,6 +4919,12 @@ impl ImageStore for NativeImages {
         self.fill_lines.clear();
         self.target_lines.clear();
         self.syncs = [0; 3];
+        {
+            let mut h = self.homes.lock();
+            h.readers.clear();
+            h.queries = [0; 3];
+            h.verdicts = [0; 3];
+        }
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

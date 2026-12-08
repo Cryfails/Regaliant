@@ -525,9 +525,6 @@ impl Arena for Tried<'_> {
     fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
         self.inner.gpu_written_newer_pieces(r, stamp)
     }
-    fn gpu_image_reaching(&self, addr: u64) -> Option<u64> {
-        self.inner.gpu_image_reaching(addr)
-    }
     fn forward_source(&self, addr: u64) -> Option<u64> {
         self.note(GuestRange { base: addr, len: 4 });
         self.inner.forward_source(addr)

@@ -252,8 +252,7 @@ impl Session {
         }
         let t0 = std::time::Instant::now();
         let save = host.save().clone();
-        let trace_path = save.trace_path(frame);
-        let records = trace::parse(&std::fs::read(&trace_path).map_err(|e| format!("{}: {e}", trace_path.display()))?)?;
+        let records = save.records(frame)?;
         let seeds = save.regs(frame)?;
         if !first {
             let changed = arena.begin_frame(frame, &self.dirty)?;

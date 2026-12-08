@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 use super::regs::Regs;
-use crate::gpu::native_pass::direct::part::{stencil_consumed, DsFacts, DsRegs};
+use crate::gpu::native_pass::direct::part::{scissor_of, stencil_consumed, DsFacts, DsRegs};
 use crate::gpu::native_pass::tables;
 use ash::vk;
 
@@ -33,8 +33,12 @@ pub mod refusal {
     pub const MSAA_UNSUPPORTED: &str = "msaa_unsupported";
     /// The draw is a depth or stencil clear (DB_RENDER_CONTROL): native has no clear of a region yet.
     pub const DEPTH_CLEAR_UNSUPPORTED: &str = "depth_clear_unsupported";
-    /// No colour slot is written and no depth or stencil aspect is tested.
-    pub const NO_TARGET: &str = "no_target";
+    /// A draw with no attachment whose render area (the game's scissors) is larger than the device's maxFramebufferWidth or
+    /// maxFramebufferHeight (VUID-VkRenderingInfo-renderArea-07815 and -07816).
+    pub const ATTACHLESS_AREA_OVER_DEVICE: &str = "attachless_area_over_device";
+    /// A draw with no attachment has DB_RENDER_CONTROL bits outside 4 to 6 set (a depth or stencil clear, a copy, DECOMPRESS_ENABLE): the
+    /// registers act on a depth or stencil surface, and what they do with none bound is not proven, so the draw is not run as a plain one.
+    pub const ATTACHLESS_DB_RENDER_CONTROL: &str = "attachless_db_render_control";
     /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2), stencil is tested, and the stencil
     /// test or an operation reads a reference value (not both faces ALWAYS with every operation KEEP).
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
@@ -103,6 +107,10 @@ pub struct DepthTarget {
 pub struct Targets {
     pub colors: [Option<ColorTarget>; MAX_COLOR],
     pub depth: Option<DepthTarget>,
+    /// The render area of a draw with no attachment (a rendering instance with no colour, depth or stencil attachment), from the
+    /// game's scissors (`attachless_area`). None for every draw that has an attachment, so those draws' equality, and with it their
+    /// pass identity, is what it was.
+    pub attachless: Option<(u32, u32)>,
 }
 
 impl Targets {
@@ -111,10 +119,11 @@ impl Targets {
         self.colors.iter().rposition(Option::is_some).map_or(0, |i| i + 1)
     }
 
-    /// The render area: the smallest attachment extent (all of a draw's attachments have the pass's size).
+    /// The render area: the smallest attachment extent (all of a draw's attachments have the pass's size), or, for a draw with no
+    /// attachment, the area its scissors give (`attachless_area`).
     pub fn area(&self) -> Option<(u32, u32)> {
         let sizes = self.colors.iter().flatten().map(|c| (c.width, c.height)).chain(self.depth.map(|d| (d.width, d.height)));
-        sizes.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+        sizes.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1))).or(self.attachless)
     }
 
     /// The guest base of the first surface (a hole's `Area::surface`).
@@ -223,7 +232,10 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     if facts.clear_z || facts.clear_s {
         return Err(refusal::DEPTH_CLEAR_UNSUPPORTED);
     }
-    if !(facts.z_test || facts.s_test || facts.z_write || facts.s_write) {
+    // A plane the draw only bounds-tests is still bound: the depth bounds test reads the stored depth (Vulkan, Fragment Operations: it
+    // is skipped only with no depth attachment), and DEPTH_BOUNDS_ENABLE is independent of Z_ENABLE (PAL `SetupDbDepthControl`).
+    let bounds_only = has_depth && ctx(regs, 0x28800) & (1 << 3) != 0;
+    if !(facts.z_test || facts.s_test || facts.z_write || facts.s_write || bounds_only) {
         return Ok((None, facts));
     }
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
@@ -250,7 +262,75 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     ))
 }
 
-/// The attachments of a draw and its depth and stencil decision. Errors are hole names.
+/// The scissor rectangles of a draw as `scissor_of` takes them: the (top-left, bottom-right) words of PA_SC_SCREEN_SCISSOR (0x28030),
+/// the window (0x28204), generic (0x28240) and viewport-0 (0x28250) scissors, and whether the viewport scissor counts
+/// (PA_SC_MODE_CNTL_0 bit 1). The one place a draw's scissor words are read.
+pub(in crate::gpu) fn scissor_words(regs: &Regs) -> ([(u32, u32); 4], bool) {
+    let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
+    let vport = ctx(regs, 0x28A48) & 2 != 0;
+    ([rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250, 0x28254) } else { (0, 0) }], vport)
+}
+
+/// The largest coordinate PA_SC_SCREEN_SCISSOR_BR holds: its X and Y fields are 16 bits wide (PAL, `gfx9_plus_merged_registers.h`
+/// `PA_SC_SCREEN_SCISSOR_BR`, BR_X and BR_Y), the bound the screen scissor starts from when nothing narrower is programmed.
+const SCISSOR_MAX: u32 = 65535;
+
+/// The render area of a draw that has no attachment: Vulkan's `renderArea` is at offset 0 and its extent is the bottom-right of the
+/// intersection of the game's enabled scissors (`scissor_of`, the same rectangles the draw's own scissor state is made from), from the
+/// 16-bit field maximum. Rendering is restricted to the render area (Vulkan, `VkRenderingInfo`), so an area at least the scissor's
+/// bottom-right loses no pixel the scissor would keep, and the draw's own scissor does the clipping inside it. An empty scissor gives a
+/// zero or negative corner: the draw records nothing (`Recorded::Nothing`) and the area is never begun.
+pub(in crate::gpu) fn attachless_area(regs: &Regs) -> (u32, u32) {
+    let (rects, vport) = scissor_words(regs);
+    let s = scissor_of(rects, vport, (SCISSOR_MAX, SCISSOR_MAX));
+    (s.2.max(0) as u32, s.3.max(0) as u32)
+}
+
+/// The depth and stencil tests of a draw that can discard a fragment, for the planes its rendering instance binds
+/// (`Targets::depth`). Vulkan (Fragment Operations): "If the depth bounds test is disabled, or if there is no depth attachment, the
+/// coverage mask is unmodified by this operation"; "If there is no depth attachment then the depth test is skipped"; the stencil test
+/// likewise leaves the coverage mask unmodified with no stencil attachment. A plane that is not bound therefore tests nothing, whatever
+/// DB_DEPTH_CONTROL asks (AMD's own driver programs a null depth view with DB_Z_INFO and DB_STENCIL_INFO invalid and builds
+/// DB_DEPTH_CONTROL from the depth-stencil state alone, PAL `gfx9UniversalCmdBuffer.cpp` `WriteNullDepthTarget` and
+/// `gfx9DepthStencilState.cpp` `SetupDbDepthControl`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rejects {
+    /// The depth test is on and its compare is not ALWAYS.
+    pub depth: bool,
+    /// The depth bounds test is on.
+    pub bounds: bool,
+    /// The stencil test is on and a face's compare is not ALWAYS (or the back face is not known to compare ALWAYS).
+    pub stencil: bool,
+}
+
+impl Rejects {
+    /// Whether any test can discard a fragment.
+    pub fn any(self) -> bool {
+        self.depth || self.bounds || self.stencil
+    }
+}
+
+/// DB_DEPTH_CONTROL (PAL `gfx9_plus_merged_registers.h`, `DB_DEPTH_CONTROL`): STENCIL_ENABLE bit 0, Z_ENABLE bit 1, DEPTH_BOUNDS_ENABLE
+/// bit 3, ZFUNC bits 6:4 (FRAG_ALWAYS = 7), BACKFACE_ENABLE bit 7, STENCILFUNC bits 10:8 and STENCILFUNC_BF bits 22:20 (REF_ALWAYS = 7).
+/// With both stencil functions ALWAYS and BACKFACE_ENABLE set, the stencil compare passes for every face; with BACKFACE_ENABLE clear
+/// the meaning of STENCILFUNC_BF is not proven here (PAL always sets the bit), so the test stays one that may reject. Pure.
+pub fn tests_can_reject_of(dctl: u32, has_depth: bool, has_stencil: bool) -> Rejects {
+    const STENCIL_ALWAYS_BOTH: u32 = 0x0070_0780;
+    Rejects {
+        depth: has_depth && dctl & 2 != 0 && (dctl >> 4) & 7 != 7,
+        bounds: has_depth && dctl & (1 << 3) != 0,
+        stencil: has_stencil && dctl & 1 != 0 && dctl & STENCIL_ALWAYS_BOTH != STENCIL_ALWAYS_BOTH,
+    }
+}
+
+/// `tests_can_reject_of` for the planes the draw's `Targets` binds (none: nothing can reject).
+pub fn tests_can_reject(dctl: u32, t: &Targets) -> Rejects {
+    let (has_depth, has_stencil) = t.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
+    tests_can_reject_of(dctl, has_depth, has_stencil)
+}
+
+/// The attachments of a draw and its depth and stencil decision. Errors are hole names. A draw with no colour slot and no depth or
+/// stencil plane to test or write is no refusal: it renders with no attachment (`Targets::attachless`).
 pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
     // MSAA: PA_SC_AA_CONFIG (0x28BE0) MSAA_NUM_SAMPLES in bits 2:0.
     if ctx(regs, 0x28BE0) & 7 != 0 {
@@ -258,10 +338,22 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
     }
     let colors = colors_of(regs, sel)?;
     let (depth, facts) = depth_of(regs)?;
-    let t = Targets { colors, depth };
-    let Some((w, h)) = t.area() else { return Err(refusal::NO_TARGET) };
-    if w == 0 || h == 0 || w > 16384 || h > 16384 {
-        return Err(refusal::TARGET_SIZE);
+    let mut t = Targets { colors, depth, attachless: None };
+    match t.area() {
+        Some((w, h)) => {
+            if w == 0 || h == 0 || w > 16384 || h > 16384 {
+                return Err(refusal::TARGET_SIZE);
+            }
+        }
+        // (One sample: the MSAA refusal above is the only sample count a draw has, so the instance's is one.)
+        None => {
+            // DB_RENDER_CONTROL (0x28000): only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE, DEPTH_COMPRESS_DISABLE) are
+            // left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD field names, gc_10_1_0_sh_mask.h).
+            if ctx(regs, 0x28000) & !0x70 != 0 {
+                return Err(refusal::ATTACHLESS_DB_RENDER_CONTROL);
+            }
+            t.attachless = Some(attachless_area(regs));
+        }
     }
     Ok((t, facts))
 }
@@ -385,26 +477,185 @@ mod tests {
         assert_eq!(t.first_base(), Some(0x10d0980000));
     }
 
+    /// The game's screen scissor, 0 to `w` by `h`.
+    fn screen_scissor(r: &mut Regs, w: u32, h: u32) {
+        set(r, 0x28030, 0);
+        set(r, 0x28034, (h << 16) | w);
+    }
+
+    /// A draw with no slot written and no plane bound renders with no attachment: no refusal, an area from the scissors.
+    fn attachless(r: &Regs, sel: ColorSelect) -> Targets {
+        let (t, _) = decode(r, sel).unwrap();
+        assert_eq!((t.color_count(), t.depth, t.first_base()), (0, None, None));
+        t
+    }
+
     #[test]
     fn the_old_cores_slot_rule_holds() {
         let mut r = Regs::new();
         color0(&mut r);
-        // The pixel stage exports no MRT 0: no slot.
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::NO_TARGET));
+        screen_scissor(&mut r, 3840, 2160);
+        // The pixel stage exports no MRT 0: no slot, so no attachment.
+        assert_eq!(attachless(&r, ColorSelect::of(&r, 0)).area(), Some((3840, 2160)));
         // SPI_SHADER_COL_FORMAT of slot 0 is zero: no slot.
         set(&mut r, 0x28714, 0);
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::NO_TARGET));
+        assert_eq!(attachless(&r, sel(&r)).attachless, Some((3840, 2160)));
         set(&mut r, 0x28714, 4);
         // The target mask names no channel: no slot.
         set(&mut r, 0x28238, 0);
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::NO_TARGET));
+        attachless(&r, sel(&r));
         set(&mut r, 0x28238, 0xF);
         // Colour disabled by CB_COLOR_CONTROL.MODE 0.
         set(&mut r, 0x28808, 0x00CC0000);
-        assert_eq!(decode(&r, sel(&r)), Err(refusal::NO_TARGET));
+        attachless(&r, sel(&r));
         // A metadata mode is refused by name.
         set(&mut r, 0x28808, 0x00CC0030);
         assert_eq!(decode(&r, sel(&r)), Err(refusal::CB_MODE_UNSUPPORTED));
+        // CB_NORMAL with a written slot has its attachment and no attachless area.
+        set(&mut r, 0x28808, 0x00CC0010);
+        let (t, _) = decode(&r, sel(&r)).unwrap();
+        assert_eq!((t.color_count(), t.attachless), (1, None));
+    }
+
+    #[test]
+    fn a_draw_with_no_attachment_takes_its_area_from_the_scissors() {
+        let mut r = Regs::new();
+        // The title's two draws: DB_DEPTH_CONTROL 0x007007f3 (stencil and Z enabled, every compare ALWAYS), no plane bound, 3840x2160.
+        set(&mut r, 0x28800, 0x007007f3);
+        screen_scissor(&mut r, 3840, 2160);
+        let (t, f) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
+        assert_eq!((t.colors, t.depth, t.attachless, t.area()), ([None; MAX_COLOR], None, Some((3840, 2160)), Some((3840, 2160))));
+        assert!(!(f.has_z || f.has_s || f.z_test || f.s_test));
+        // The bottom-right of the intersection of the enabled scissors: a narrower window scissor, then generic, then viewport 0 (only
+        // with PA_SC_MODE_CNTL_0 bit 1).
+        set(&mut r, 0x28204, 0);
+        set(&mut r, 0x28208, (1000 << 16) | 2000);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.area(), Some((2000, 1000)));
+        set(&mut r, 0x28240, (10 << 16) | 10);
+        set(&mut r, 0x28244, (900 << 16) | 1500);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.area(), Some((1500, 900)));
+        set(&mut r, 0x28250, 0);
+        set(&mut r, 0x28254, (500 << 16) | 600);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.area(), Some((1500, 900)), "viewport 0 scissor counts only with its enable");
+        set(&mut r, 0x28A48, 2);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.area(), Some((600, 500)));
+        // Nothing programmed: the starting bound, the 16-bit field maximum (the device limit refuses it by name where it is over).
+        let r = Regs::new();
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.attachless, Some((65535, 65535)));
+        // Two scissors that do not meet: the corner is the smaller one's and the draw's own scissor is empty (it records nothing).
+        let mut r = Regs::new();
+        set(&mut r, 0x28204, 0);
+        set(&mut r, 0x28208, (1 << 16) | 1);
+        set(&mut r, 0x28240, 0x0003_0003);
+        set(&mut r, 0x28244, 0x0005_0005);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.attachless, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_draw_with_no_attachment_and_db_render_control_effect_bits_refuses_by_name() {
+        let mut r = Regs::new();
+        screen_scissor(&mut r, 3840, 2160);
+        // Bits 4 to 6 only (the title's resummarize word 0x10 among them) leave it a plain draw.
+        for word in [0u32, 0x10, 0x20, 0x40, 0x70] {
+            set(&mut r, 0x28000, word);
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {word:#x}");
+        }
+        // A clear, a copy, a centroid or sample copy, DECOMPRESS_ENABLE: refused by name with no plane bound.
+        for bit in [0x1u32, 0x2, 0x4, 0x8, 0x80, 0x100, 0x1000] {
+            set(&mut r, 0x28000, 0x10 | bit);
+            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+        }
+        // Must change nothing for a draw with an attachment: the word is read as it was (a written colour slot).
+        color0(&mut r);
+        set(&mut r, 0x28000, 0x1000);
+        assert!(decode(&r, sel(&r)).is_ok());
+    }
+
+    #[test]
+    fn two_draws_with_one_attachless_area_are_one_pass_and_another_area_is_another() {
+        let mut r = Regs::new();
+        screen_scissor(&mut r, 3840, 2160);
+        let a = decode(&r, ColorSelect::of(&r, 0)).unwrap().0;
+        assert_eq!(a, decode(&r, ColorSelect::of(&r, 0)).unwrap().0);
+        screen_scissor(&mut r, 1920, 1080);
+        assert_ne!(a, decode(&r, ColorSelect::of(&r, 0)).unwrap().0);
+        // A draw with an attachment never carries one, so the targets of such draws compare as they did.
+        color0(&mut r);
+        assert_eq!(decode(&r, sel(&r)).unwrap().0.attachless, None);
+    }
+
+    /// Every combination of the planes bound and DB_DEPTH_CONTROL: the tests that can reject (`tests_can_reject_of`).
+    #[test]
+    fn the_tests_that_can_reject_follow_the_planes_bound() {
+        let always = |f: u32| (f << 8) | (f << 20);
+        for (has_depth, has_stencil) in [(false, false), (true, false), (false, true), (true, true)] {
+            for stencil_en in [0u32, 1] {
+                for z_en in [0u32, 2] {
+                    for bounds in [0u32, 8] {
+                        for zfunc in 0..8u32 {
+                            for back in [0u32, 0x80] {
+                                for sfunc in [7u32, 3] {
+                                    for sfunc_bf in [7u32, 3] {
+                                        let dctl = stencil_en | z_en | bounds | (zfunc << 4) | back | (sfunc << 8) | (sfunc_bf << 20);
+                                        let got = tests_can_reject_of(dctl, has_depth, has_stencil);
+                                        let want = Rejects {
+                                            depth: has_depth && z_en != 0 && zfunc != 7,
+                                            bounds: has_depth && bounds != 0,
+                                            stencil: has_stencil && stencil_en != 0 && !(back != 0 && sfunc == 7 && sfunc_bf == 7),
+                                        };
+                                        assert_eq!(got, want, "dctl {dctl:#x} depth {has_depth} stencil {has_stencil}");
+                                        if !has_depth && !has_stencil {
+                                            assert!(!got.any(), "no plane bound: nothing can reject, dctl {dctl:#x}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Both stencil functions ALWAYS with the back face on: cannot reject. The back face off: not proven.
+        assert!(!tests_can_reject_of(1 | 0x80 | always(7), false, true).any());
+        assert!(tests_can_reject_of(1 | always(7), false, true).stencil);
+        // The title's two draws: every enable bit set, no plane.
+        assert!(!tests_can_reject_of(0x007007f3, false, false).any());
+        // The same word over bound planes: ZFUNC ALWAYS, bounds off, both stencil functions ALWAYS with the back face on.
+        assert!(!tests_can_reject_of(0x007007f3, true, true).any());
+        // With the depth bounds bit (bit 3) set it can reject through the bounds, whatever the planes.
+        assert_eq!(tests_can_reject_of(0x007007fb, true, true), Rejects { depth: false, bounds: true, stencil: false });
+    }
+
+    #[test]
+    fn the_tests_that_can_reject_read_the_targets_planes() {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (511 << 16) | 1023);
+        set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x28800, 1 | 2 | (3 << 4));
+        let (t, _) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
+        assert_eq!(tests_can_reject(ctx(&r, 0x28800), &t), Rejects { depth: true, bounds: false, stencil: true });
+        // The same register word with no plane bound.
+        let (t, _) = decode(&Regs::new(), ColorSelect::of(&Regs::new(), 0)).unwrap();
+        assert!(!tests_can_reject(1 | 2 | (3 << 4) | 8, &t).any());
+    }
+
+    #[test]
+    fn a_plane_only_bounds_tested_stays_bound() {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x2801C, (511 << 16) | 1023);
+        set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        // Z_ENABLE clear, ZFUNC ALWAYS, depth bounds on: the plane is bound, tested by the bounds only.
+        set(&mut r, 0x28800, 8 | (7 << 4));
+        let (t, f) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
+        assert!(t.depth.is_some() && !f.z_test && !f.z_write, "{t:?} {f:?}");
+        assert_eq!(tests_can_reject(ctx(&r, 0x28800), &t), Rejects { depth: false, bounds: true, stencil: false });
+        // Bounds off: the plane is dropped, as before, and the draw has no attachment.
+        set(&mut r, 0x28800, 7 << 4);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.depth, None);
     }
 
     #[test]
@@ -498,9 +749,11 @@ mod tests {
         assert_eq!(d.format, vk::Format::D32_SFLOAT_S8_UINT);
         assert!(d.has_depth && d.has_stencil && facts.z_test && facts.z_write && !facts.s_test);
         assert_eq!((t.color_count(), t.area()), (0, Some((1024, 512))));
-        // Neither tested nor written: no depth attachment, so no target at all.
+        // Neither tested nor written: no depth attachment, so no attachment at all (an attachless pass).
         set(&mut r, 0x28800, 0);
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::NO_TARGET));
+        set(&mut r, 0x28034, (512 << 16) | 1024);
+        let (t, _) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
+        assert_eq!((t.depth, t.area()), (None, Some((1024, 512))));
         // Z_24 is not admitted.
         set(&mut r, 0x28040, 2);
         set(&mut r, 0x28044, 0);

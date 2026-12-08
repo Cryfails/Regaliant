@@ -288,10 +288,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -1185,7 +1185,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0 }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, prt_zero: false }
 }
 
 #[test]
@@ -1267,6 +1267,67 @@ fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
         assert_eq!(names, vec![name::GPU_IMAGE_SAVED_SPEC_DIFFERS, hole::READ_BEFORE_WRITE], "case {i}");
         assert!(done.is_empty() && regions.is_empty(), "case {i}");
     }
+}
+
+#[test]
+fn a_surface_wholly_outside_the_save_takes_the_saved_record_of_its_spec() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let run = |holes: Vec<(GuestRange, String)>| OneRun { base, bytes: Vec::new(), save_holes: holes };
+    let take = |arena: &WithTexels, p: &Plan| {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let (done, range) = first_upload_range(p, layout, arena, &mut names, &mut staging, &mut regions);
+        (names.into_iter().collect::<Vec<_>>(), done.len(), range, regions.len(), staging.len())
+    };
+    // No hole of the save at the base, every byte of the surface outside the save, the record of its spec: the record is the
+    // start contents, every level and layer, no hole named.
+    let fits = WithTexels { run: run(Vec::new()), texels: vec![saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw())] };
+    let (names, done, range, regions, staged) = take(&fits, &plan_of(&s));
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!((done, range, regions), (3, Some((0, 5)), 18));
+    assert_eq!(staged, fits.texels[0].data.len());
+    // The same for a colour target the save has no DCC name for, and for any plan kind.
+    let color = Plan { made: Made::Color, ..plan_of(&s) };
+    assert_eq!(take(&fits, &color).0, Vec::<String>::new());
+    // A base with no save hole takes the save's record when it is this spec (one gimg list per frame). A record of another spec
+    // is not taken and is named gpu_image_saved_spec_differs beside arena_gap. No record keeps the named hole alone.
+    let none = WithTexels { run: run(Vec::new()), texels: Vec::new() };
+    assert_eq!(take(&none, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string()]);
+    let mut other = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+    other.width = 128;
+    let differs = WithTexels { run: run(Vec::new()), texels: vec![other] };
+    let (names, done, _, regions, _) = take(&differs, &plan_of(&s));
+    assert_eq!((names, done, regions), (vec![hole::ARENA_GAP.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()], 0, 0));
+    // A surface with a hole of the save's own (`texture_unmapped`) or with a start hole of its own (DCC) is not this rule's.
+    let held = WithTexels { run: run(vec![(GuestRange { base, len: 3 * layout.slice_size }, "texture_unmapped".to_string())]), texels: fits.texels.clone() };
+    assert_eq!(take(&held, &plan_of(&s)).0, vec!["texture_unmapped".to_string()]);
+    // A base the save names `target_contents` first and `gpu_image_contents` after (a target bound and read in the frame) is the
+    // same image: the record is taken whichever name is listed first.
+    let named = |kinds: &[&str]| WithTexels { run: run(kinds.iter().map(|k| (GuestRange { base, len: 3 * layout.slice_size }, k.to_string())).collect()), texels: fits.texels.clone() };
+    for kinds in [vec!["target_contents", "gpu_image_contents"], vec!["gpu_image_contents"], vec!["target_contents"]] {
+        let arena = named(&kinds);
+        assert_eq!(take(&arena, &plan_of(&s)).0, Vec::<String>::new(), "{kinds:?}");
+        assert!(saved_whole(&arena, Made::Texture, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_some(), "{kinds:?}");
+    }
+    // A record that fits only a plan of fewer levels than the view needs is not whole for the view.
+    let mut short = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+    short.levels = 5;
+    short.data.truncate(short.data.len() / 2);
+    let short = WithTexels { run: run(Vec::new()), texels: vec![short] };
+    assert_eq!(take(&short, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()]);
+}
+
+#[test]
+fn a_pointer_with_bits_63_to_48_set_is_no_address() {
+    use crate::gpu::native_frame::guest::pointer_address;
+    assert_eq!(pointer_address(0x10_089a_d900).ok(), Some(0x10_089a_d900));
+    assert_eq!(pointer_address(0xFFFF_FFFF_FFFF).ok(), Some(0xFFFF_FFFF_FFFF));
+    // A V# in the pair: base 0x14_f0a0_5390 and stride 4 in bits 61:48 reads as 0x4_0014_f0a0_5390.
+    let why = pointer_address(0x4_0014_f0a0_5390).err().expect("refused");
+    assert_eq!((why.verdict, why.addr), ("pointer_bits_63_48_undefined", Some(0x4_0014_f0a0_5390)));
+    assert!(pointer_address(1 << 48).is_err() && pointer_address(u64::MAX).is_err());
 }
 
 #[test]
@@ -1625,6 +1686,32 @@ fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_descri
     }
 }
 
+/// A fill of this frame over a DCC texture's metadata, whole or partial, is later than the frame start the old core's saved image is
+/// of: `dcc_meta_touched` says so (so the saved record is not taken in its place); no fill, or a fill elsewhere, does not.
+#[test]
+fn a_fill_over_a_dcc_textures_metadata_comes_after_the_saved_image() {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
+    let words = [0x0010_0000, (71 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
+    let s = texture_spec(&words).unwrap();
+    let mut im = NativeImages::new();
+    assert!(!im.dcc_meta_touched(&s), "no fill held");
+    im.meta.add(0x10ea_7000_00, 0x10ea_7100_00, 0);
+    assert!(!im.dcc_meta_touched(&s), "a fill elsewhere");
+    // The whole extent (0x10ea7f8000 + 0x48000) and a part of it.
+    im.meta.add(0x10ea_7f80_00, 0x10ea_7f80_00 + 0x48000, 0);
+    assert!(im.dcc_meta_touched(&s));
+    let mut part = NativeImages::new();
+    part.meta.add(0x10ea_7f80_00 + 0x1000, 0x10ea_7f80_00 + 0x2000, 0);
+    assert!(part.dcc_meta_touched(&s), "a partial fill replaced part of the record too");
+    // A T# without compression names no metadata.
+    let mut plain = words;
+    plain[6] = 0;
+    plain[7] = 0;
+    assert!(!im.dcc_meta_touched(&texture_spec(&plain).unwrap()));
+}
+
 #[test]
 fn a_storage_view_reads_the_base_level_only() {
     // A UAV T# of one level of a four level 8192x128 RGBA16F chain whose LAST_LEVEL (4) is past the chain (MAX_MIP 3): the
@@ -1669,6 +1756,7 @@ fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
         dcc_saved: false,
         dcc_clear: None,
         skip_layers: 0,
+        prt_zero: false,
     };
     // Vulkan: CUBE_COMPATIBLE needs a 2D image, equal width and height, six layers or more.
     assert!(cube_compatible(&plan(1024, 1024, 6, false, 1, false)));
@@ -1917,7 +2005,7 @@ fn a_grown_image_reads_nothing_for_the_layers_a_copy_overwrites() {
     let bytes = vec![0u8; 3 * layout.slice_size as usize];
     let arena = OneRun { base: base + 2 * layout.slice_size, bytes: bytes[..layout.slice_size as usize].to_vec(), save_holes: Vec::new() };
     let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let done = upload_layers_from(2, base, 3, layout, None, &arena, &mut names, &mut staging, &mut regions);
+    let done = upload_layers_from(2, base, 3, layout, None, true, &arena, &mut names, &mut staging, &mut regions);
     assert!(names.is_empty(), "{names:?}");
     assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![0, 1, 2], "the copied layers count as done");
     assert!(regions.iter().all(|r| r.layer == 2), "nothing is detiled for layers 0 and 1");
@@ -2195,4 +2283,97 @@ fn recorded_image_writes_and_buffer_writes_share_one_order() {
     let first = l.latest[&0x2000];
     l.record_levels(0x5000, 0, 2, (0, 1));
     assert!(l.latest[&0x5000] > first && l.latest.len() == 2);
+}
+
+/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (zero under a span).
+struct NonRes {
+    run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
+    nonres: Vec<(u64, u64)>,
+}
+
+impl Arena for NonRes {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.run.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)
+    }
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)?;
+        for &(lo, hi) in &self.nonres {
+            let (lo, hi) = (lo.max(r.base), hi.min(r.base + r.len));
+            if lo < hi {
+                out[(lo - r.base) as usize..(hi - r.base) as usize].fill(0);
+            }
+        }
+        Ok(())
+    }
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.nonres.iter().any(|&(lo, hi)| lo < r.base + r.len && r.base < hi)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.run.save_hole(r)
+    }
+}
+
+#[test]
+fn a_non_resident_span_reads_as_zero_only_where_every_fetch_is_proven_and_else_the_layer_is_named() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 2)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let slice = layout.slice_size;
+    // Two layers of poison; the save names layer 1 non-resident (the whole slice), layer 0 resident.
+    let arena = NonRes { run: OneRun { base, bytes: vec![0xEEu8; 2 * slice as usize], save_holes: Vec::new() }, nonres: vec![(base + slice, base + 2 * slice)] };
+    // Proven: the layer is read, its bytes the zero of the span (nothing of the poison reaches the staging of layer 1).
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers_from(0, base, 2, layout, None, true, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.len(), 2);
+    for r in regions.iter().filter(|r| r.layer == 1) {
+        let end = staging.len().min(r.buffer_offset as usize + (r.width * r.height * 4) as usize);
+        assert!(staging[r.buffer_offset as usize..end].iter().all(|b| *b == 0), "layer 1 mip {} is the zero texel", r.mip);
+    }
+    assert!(regions.iter().any(|r| r.layer == 0), "the resident layer 0 is read");
+    // Not proven (a fetch with the bit clear, a load, TFE): layer 1 is not read and the refusal is named; layer 0 (resident) still is.
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers_from(0, base, 2, layout, None, false, &arena, &mut names, &mut staging, &mut regions);
+    assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), [name::PRT_NONRESIDENT_VALUE_UNPROVEN]);
+    assert_eq!(done.into_iter().collect::<Vec<_>>(), [0]);
+    assert!(regions.iter().all(|r| r.layer == 0));
+}
+
+#[test]
+fn a_texture_with_no_non_resident_span_is_the_same_whatever_the_proof() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 2)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let bytes: Vec<u8> = (0..2 * layout.slice_size as usize).map(|i| (i * 7) as u8).collect();
+    let arena = NonRes { run: OneRun { base, bytes, save_holes: Vec::new() }, nonres: Vec::new() };
+    let run = |zero: bool| {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let done = upload_layers_from(0, base, 2, layout, None, zero, &arena, &mut names, &mut staging, &mut regions);
+        (names, done, staging, regions.iter().map(|r| (r.mip, r.layer, r.buffer_offset)).collect::<Vec<_>>())
+    };
+    let (with, without) = (run(true), run(false));
+    assert!(with.0.is_empty() && with.1.len() == 2);
+    assert_eq!(with, without, "a texture with no non-resident span reads the same bytes with or without the proof");
+}
+
+#[test]
+fn the_zero_texel_is_exact_only_for_an_uncompressed_four_component_format_and_a_view_with_no_constant_one() {
+    use vk::Format as F;
+    for f in [F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, F::B8G8R8A8_UNORM, F::A2B10G10R10_UNORM_PACK32, F::R16G16B16A16_SFLOAT, F::R32G32B32A32_UINT, F::R4G4B4A4_UNORM_PACK16] {
+        assert!(prt_zero_exact(f), "{f:?}");
+    }
+    // A block-compressed zero block decodes to a colour of its own; fewer than four components return a constant alpha; depth is not a texel.
+    for f in [F::BC1_RGBA_UNORM_BLOCK, F::BC3_UNORM_BLOCK, F::BC7_UNORM_BLOCK, F::BC4_UNORM_BLOCK, F::R8_UNORM, F::R8G8_UNORM, F::R16_SFLOAT, F::R5G6B5_UNORM_PACK16, F::B10G11R11_UFLOAT_PACK32, F::D32_SFLOAT, F::UNDEFINED] {
+        assert!(!prt_zero_exact(f), "{f:?}");
+    }
+    let m = |r, g, b, a| vk::ComponentMapping { r, g, b, a };
+    use vk::ComponentSwizzle as C;
+    assert!(prt_view_ok(&m(C::R, C::G, C::B, C::A)));
+    assert!(prt_view_ok(&m(C::A, C::ZERO, C::B, C::R)), "a selector of zero or of an image component keeps the zero");
+    assert!(!prt_view_ok(&m(C::R, C::G, C::B, C::ONE)), "a constant one is 1 whatever the memory holds");
 }

@@ -1071,7 +1071,14 @@ pub fn take_type_dim() -> Vec<String> {
 /// is of the fixed layout (the spec says so, or this process reads and builds a store of bindless programs, whose records are all of
 /// it: `tool::set_bindless_records`, decided by the store's folder name) and is not batched. One relaxed atomic load.
 fn store_ring(spec: &Spec) -> bool {
-    !spec.batched && (spec.bindless || crate::gpu::native_pass::direct::store::tool::bindless_records())
+    store_form_bindless(spec)
+}
+
+/// Whether the translation the store keeps for this stage is of the fixed (bindless) layout (`translate::store_form_bindless`; the
+/// records flag is one relaxed atomic load). The rings a draw binds the run for (`StageIo::ring_global`, `ring_buffer`) are the stored
+/// form's, not the decode's `Spec::bindless`, which the decode never sets.
+pub(super) fn store_form_bindless(spec: &Spec) -> bool {
+    translate::store_form_bindless(spec, crate::gpu::native_pass::direct::store::tool::bindless_records())
 }
 
 /// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where a 2D T# is read as
@@ -1931,6 +1938,47 @@ const _: NumClass = NumClass::Float;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rings a draw binds an arena run for are those of the stored translation (`store_form_bindless`): the fixed layout, which the decode
+    /// never says itself (`Spec::bindless` false), and never a batched stage. A global pointer needs the ring when the analysis proves no
+    /// extent for it; a buffer V# needs it when its word 3 is not a constant that checks the offset (OOB_SELECT 0 or 3); both need address mode.
+    #[test]
+    fn the_rings_follow_the_form_the_store_keeps_not_the_decode_flag() {
+        use rdna::analysis::{Plan, Prov, ResKind, Resource};
+        use translate::{buffer_ring, buffer_ring_of_form, global_ring_of_form, store_form_bindless as rdna_store_form};
+        let res = |kind: ResKind, dwords: Vec<Prov>, proven_extent: Option<u32>| Resource {
+            kind, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent,
+            proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+        };
+        let global = |extent: Option<u32>| Plan { resources: vec![res(ResKind::Global, vec![Prov::Unknown, Prov::Unknown], extent)], ..Plan::default() };
+        let buffer = |w3: Prov| Plan { resources: vec![res(ResKind::Buffer, vec![Prov::Unknown, Prov::Unknown, Prov::Unknown, w3], None)], ..Plan::default() };
+        let w3 = |oob: u32| Prov::Const(0x5004 | oob << 28);
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        for (records, bindless, batched, addresses) in (0..16).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0)) {
+            spec.bindless = bindless;
+            spec.batched = batched;
+            spec.addresses = addresses;
+            let form = rdna_store_form(&spec, records);
+            assert_eq!(form, !batched && (bindless || records), "records {records} bindless {bindless} batched {batched}");
+            let note = format!("records {records} bindless {bindless} batched {batched} addresses {addresses}");
+            // A global with no proven extent: the ring where the form is the fixed layout and the stage reads by address.
+            assert_eq!(global_ring_of_form(&global(None), &spec, form), form && addresses, "{note}");
+            assert!(!global_ring_of_form(&global(Some(64)), &spec, form), "a proven extent needs no ring: {note}");
+            // A buffer V# whose word 3 is not shown to check the offset (not constant, or OOB_SELECT 1 or 2); a constant 0 or 3 checks.
+            for (word, unchecked) in [(Prov::Unknown, true), (w3(1), true), (w3(2), true), (w3(0), false), (w3(3), false)] {
+                assert_eq!(buffer_ring_of_form(&buffer(word.clone()), &spec, form), unchecked && form && addresses && !batched, "{word:?} {note}");
+            }
+        }
+        // The decode's own flag is what `buffer_ring` has always read: unchanged.
+        spec.bindless = true;
+        spec.batched = false;
+        spec.addresses = true;
+        assert!(buffer_ring(&buffer(Prov::Unknown), &spec) && !buffer_ring(&buffer(w3(3)), &spec));
+        spec.bindless = false;
+        assert!(!buffer_ring(&buffer(Prov::Unknown), &spec));
+        // Not a pointer or a V#: never a ring.
+        assert!(!global_ring_of_form(&Plan::default(), &spec, true) && !buffer_ring_of_form(&Plan::default(), &spec, true));
+    }
 
     struct Words(Vec<u32>);
 

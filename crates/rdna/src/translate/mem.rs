@@ -286,16 +286,28 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     };
     // A swizzled instruction's offset is virtual (`Swz`): the byte it names is `p0 + dword * mult` of the range, 64-bit so no sum wraps, and it is
     // inside when its whole access is below the range's end and the lane's own checks held. `off` below is then that byte's low 32 bits.
+    let mut quiet = None;
     let (o, inr, off) = if let Some(sw) = tr.swz.filter(|x| x.r == r) {
-        let two = tr.u(2);
-        let vdw = e(tr.b.shift_right_logical(u, None, off, two))?;
+        // (`SwzUni`: the one body of a buffer access; the shift and the step are the lane's own, 2 and the dword step, or 0 and 1 for a lane
+        // whose offset is the byte itself, so a plain lane's pointer is the byte `off` as it was.)
+        let (vdw, mult64, range64) = match sw.uni {
+            Some(un) => {
+                if tr.vec_probe {
+                    quiet = Some(un.plain);
+                }
+                (e(tr.b.shift_right_logical(u, None, off, un.vsh))?, un.mult64, un.range64)
+            }
+            None => {
+                let two = tr.u(2);
+                let vdw = e(tr.b.shift_right_logical(u, None, off, two))?;
+                (vdw, e(tr.b.u_convert(u64t, None, sw.mult))?, e(tr.b.u_convert(u64t, None, range))?)
+            }
+        };
         let vdw64 = e(tr.b.u_convert(u64t, None, vdw))?;
-        let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
         let step = e(tr.b.i_mul(u64t, None, vdw64, mult64))?;
         let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
         let nb64 = tr.u64c(u64::from(bytes));
         let end = e(tr.b.i_add(u64t, None, ph, nb64))?;
-        let range64 = e(tr.b.u_convert(u64t, None, range))?;
         let fit = e(tr.b.u_less_than_equal(b, None, end, range64))?;
         let inr = e(tr.b.logical_and(b, None, fit, sw.ok))?;
         let off32 = e(tr.b.u_convert(u, None, ph))?;
@@ -328,6 +340,10 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let act = tr.active()?;
         let out = e(tr.b.logical_not(b, None, inr))?;
         let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = match quiet {
+            Some(q) => e(tr.b.logical_and(b, None, out, q))?,
+            None => out,
+        };
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
@@ -344,6 +360,10 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let act = tr.active()?;
         let out = e(tr.b.logical_not(b, None, inr))?;
         let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = match quiet {
+            Some(q) => e(tr.b.logical_and(b, None, out, q))?,
+            None => out,
+        };
         let out = match tr.buf_index_ok {
             Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
             None => out,
@@ -706,13 +726,22 @@ enum VecAccess {
 }
 
 fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>> {
-    // (The dwords of a swizzled instruction are not adjacent: no vector access.)
-    if (n != 2 && n != 4) || tr.swz_side {
+    if n != 2 && n != 4 {
         return Ok(None);
     }
     if let Some(r) = addressed(tr, var) {
         let vt = if n == 2 { tr.t.v2u } else { tr.t.v4u };
-        let (p, inr) = addr_ref(tr, r, addr, vt, 4 * n)?;
+        // (The dwords of a swizzled instruction, or of one that adds the thread id, are not adjacent: only a plain lane makes the vector
+        // access, and a lane that does not names no hole for its pointer.)
+        let plain = tr.swz.filter(|x| x.r == r).and_then(|x| x.uni).map(|un| un.plain);
+        tr.vec_probe = plain.is_some();
+        let got = addr_ref(tr, r, addr, vt, 4 * n);
+        tr.vec_probe = false;
+        let (p, inr) = got?;
+        let inr = match plain {
+            Some(pl) => e(tr.b.logical_and(tr.t.bool_, None, inr, pl))?,
+            None => inr,
+        };
         return Ok(Some(VecAccess::Addr(p, inr)));
     }
     Ok(tr.vec_view(var, n).map(VecAccess::View))
@@ -1779,6 +1808,9 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let sw = test(tr, super::ADDR_SWIZZLED)?;
     let tid = test(tr, super::ADDR_ADD_TID)?;
     let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
+    // The lane's layout is one of the kind word's: swizzled or ADD_TID (the layouts below), or neither (the plain linear address as it was).
+    let any = test(tr, super::ADDR_SWIZZLED | super::ADDR_ADD_TID)?;
+    let plain = e(tr.b.logical_not(b, None, any))?;
     let mut vreg = ins.buf_vaddr() as u32;
     let idx_v = if ins.buf_idxen() {
         let i = tr.vreg(vreg)?;
@@ -1804,7 +1836,14 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let not_oc = e(tr.b.logical_not(b, None, oc))?;
     let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
     let checks = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
-    tr.buf_index_ok = Some(checks);
+    // A plain lane's only check is the structured access's index (`buffer_addr`), none for an access without an index.
+    let ord_ok = if ins.buf_idxen() { Some(idx_ok) } else { None };
+    let tru = tr.bool_c(true);
+    let lane_ok = match ord_ok {
+        Some(ok) => e(tr.b.select(b, None, any, checks, ok))?,
+        None => e(tr.b.select(b, None, any, checks, tru))?,
+    };
+    tr.buf_index_ok = Some(lane_ok);
     // The swizzled layout (64-bit: the sum is not wrapped).
     let k2 = tr.u(2);
     let k3 = tr.u(3);
@@ -1831,6 +1870,16 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let lin = e(tr.b.i_add(u, None, off, m))?;
     let lin = e(tr.b.i_add(u, None, lin, soff))?;
     let lin = e(tr.b.i_add(u, None, lin, bias))?;
+    // A plain lane's structured access past the index limit is beyond every bound range (`buffer_addr`).
+    let lin = match ord_ok {
+        Some(ok) => {
+            let bad = e(tr.b.logical_not(b, None, ok))?;
+            let past = e(tr.b.logical_and(b, None, plain, bad))?;
+            let out = tr.u(0xFFFF_FFF0);
+            e(tr.b.select(u, None, past, out, lin))?
+        }
+        None => lin,
+    };
     let virt = e(tr.b.select(u, None, sw, off, lin))?;
     let z64 = tr.u64c(0);
     let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
@@ -1843,37 +1892,37 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let not_sw = e(tr.b.logical_not(b, None, sw))?;
     let aligned_ = e(tr.b.logical_or(b, None, not_sw, aligned_))?;
     let ok_ = e(tr.b.logical_and(b, None, checks, aligned_))?;
-    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    let ok_ = e(tr.b.select(b, None, any, ok_, tru))?;
+    // The step of one virtual dword in bytes and its shift: the lane's own, or the byte as given for a plain lane.
+    let one64 = tr.u64c(1);
+    let mult64 = e(tr.b.u_convert(u64t, None, mult))?;
+    let mult64 = e(tr.b.select(u64t, None, any, mult64, one64))?;
+    let vsh = e(tr.b.select(u, None, any, k2, z))?;
+    let (_, range) = *tr.addr_vals.get(&r).ok_or("a swizzled access of a resource without its address")?;
+    let range64 = e(tr.b.u_convert(u64t, None, range))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: Some(super::SwzUni { vsh, mult64, range64, plain }) });
     Ok(virt)
 }
 
-/// Emits `body` twice for the instruction of address-mode resource `r`: for the lanes whose V# is swizzled or adds the thread id (the address
-/// entry's kind word has `ADDR_SWIZZLED` or `ADDR_ADD_TID`: the resource's V# is known when the command runs) with `buffer_addr_swz`'s
-/// layout, and for every other lane as it was. One uniform branch on a word loaded once in the entry block; the V# is one value of the
-/// command, so the branch is uniform. A resource not read by address has no word and no second side.
+/// Emits `body` once for the instruction of address-mode resource `r`, with the address of whatever layout the resource's V# has when
+/// the command runs (the address entry's kind word: `ADDR_SWIZZLED`, `ADDR_ADD_TID`, or neither): `buffer_addr_swz` selects the layout
+/// by the word, as the raw formatted route does (`raw_texel_position`), so there is no second copy of the access body for the swizzled
+/// lanes (round 9 had one: about 47,000 sites of 149 words in the vertex stages). A resource not read by address has no word and is
+/// translated as it was. A vector access is made only by the lanes that are plain (`SwzUni::plain`).
+///
+/// Cost per access, for every lane: the kind word's tests and about 40 integer instructions of the two layouts' addresses (one word,
+/// uniform across the command) and, per dword, a shift by the lane's own amount and a 64-bit multiply-add; the plain lane reads where it
+/// read before.
 fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
-    let Some(&kind) = tr.addr_kinds.get(&r) else { return body(tr) };
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let mask = tr.u(super::ADDR_SWIZZLED | super::ADDR_ADD_TID);
-    let x = e(tr.b.bitwise_and(u, None, kind, mask))?;
-    let z = tr.u(0);
-    let any = e(tr.b.i_not_equal(b, None, x, z))?;
-    let (merge, b_sw, b_lin) = (tr.b.id(), tr.b.id(), tr.b.id());
-    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-    ok(tr.b.branch_conditional(any, b_sw, b_lin, []))?;
-    e(tr.b.begin_block(Some(b_sw)))?;
+    if !tr.addr_kinds.contains_key(&r) {
+        return body(tr);
+    }
     tr.swz_side = true;
     let res = body(tr);
     tr.swz_side = false;
     tr.swz = None;
     tr.buf_index_ok = None;
-    res?;
-    ok(tr.b.branch(merge))?;
-    e(tr.b.begin_block(Some(b_lin)))?;
-    body(tr)?;
-    ok(tr.b.branch(merge))?;
-    e(tr.b.begin_block(Some(merge)))?;
-    Ok(())
+    res
 }
 
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
@@ -3218,7 +3267,7 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     let mult = e(tr.b.select(u, None, sw, mult_sw, four))?;
     let tru = tr.bool_c(true);
     let ok_ = e(tr.b.select(b, None, sw, aligned_, tru))?;
-    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: None });
     let inr = e(tr.b.select(b, None, sw, inr_sw, inr))?;
     let below = e(tr.b.select(b, None, sw, below_sw, below_lin))?;
     let at = e(tr.b.select(u, None, sw, off_v, at))?;
@@ -3480,6 +3529,19 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
     // range wrote nothing and marks nothing).
     if let Some(sw) = tr.swz.filter(|x| x.r == r) {
         let (u, u64t) = (tr.t.u32, tr.t.u64);
+        // (One body for every layout, `SwzUni`: a plain lane marks as the linear access does, the others each at their own dword.)
+        let mut ok_lane = sw.ok;
+        if let Some(un) = sw.uni {
+            tr.guarded(un.plain, &mut |tr| {
+                mark_dwords_once(tr, r, d0, n)?;
+                if tr.spec.mark_twice {
+                    mark_dwords_once(tr, r, d0, n)?;
+                }
+                Ok(())
+            })?;
+            let other = e(tr.b.logical_not(tr.t.bool_, None, un.plain))?;
+            ok_lane = e(tr.b.logical_and(tr.t.bool_, None, sw.ok, other))?;
+        }
         let d064 = e(tr.b.u_convert(u64t, None, d0))?;
         let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
         let two = tr.u(2);
@@ -3490,7 +3552,7 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
             let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
             let ph32 = e(tr.b.u_convert(u, None, ph))?;
             let dw = e(tr.b.shift_right_logical(u, None, ph32, two))?;
-            tr.guarded(sw.ok, &mut |tr| {
+            tr.guarded(ok_lane, &mut |tr| {
                 mark_dwords_once(tr, r, dw, 1)?;
                 if tr.spec.mark_twice {
                     mark_dwords_once(tr, r, dw, 1)?;

@@ -269,6 +269,7 @@ impl NativeImages {
                 dcc_saved: false,
                 dcc_clear: None,
                 skip_layers: 0,
+                prt_zero: false,
             };
             let (entry, _, names) = self.build(io, &plan, false)?;
             for n in names {

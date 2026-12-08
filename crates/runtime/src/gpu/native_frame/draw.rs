@@ -123,6 +123,10 @@ pub mod refusal {
     pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded:v_sharp_no_range_check";
     /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
     pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
+    /// A stage the draw bound an arena run for (`StageIo::ring_bound`: its stored translation checks the run) runs in a
+    /// program that is not of the fixed layout (a second form, `forms`, is built without it): no shader in this draw checks the run, so
+    /// the extent would be a guess nothing tests.
+    pub const STAGE_RING_NOT_IN_PROGRAM: &str = "stage_ring_not_in_program";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     /// A stage reads its buffers by device address and the device gives none for the buffer (or no zero page).
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
@@ -336,6 +340,10 @@ pub struct StageIo {
     /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
     /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
     pub unchecked_runs: Vec<(usize, u64)>,
+    /// A resource of the stage is bound by an arena run only its stored translation's refusal ring checks (`global_extent_stand_in`: a
+    /// global pointer's run, or the run of an unchecked V# no proof bounds): a program without that translation refuses the draw
+    /// (`refusal::STAGE_RING_NOT_IN_PROGRAM`).
+    pub ring_bound: bool,
     /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
@@ -466,6 +474,7 @@ impl StageIo {
             ring_global: false,
             ring_buffer: false,
             unchecked_runs: Vec::new(),
+            ring_bound: false,
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: false,
@@ -487,7 +496,7 @@ impl StageIo {
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
         // The native range covers every access the shader analysis can prove.
-        let resources = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
+        let resources: Vec<Resolved> = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
             (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
             (r, _) => r,
         }).collect();
@@ -504,6 +513,9 @@ impl StageIo {
         sample_uses.sort_unstable();
         compare_pairs.sort_unstable();
         compare_pairs.dedup();
+        let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan);
+        prt_zero_uses(insts, &tr.plan, &resources, &mut image_uses);
+        let store_form = super::stagedecode::store_form_bindless(&tr.spec);
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -527,7 +539,7 @@ impl StageIo {
             },
             batched: tr.out.batched,
             sample_uses,
-            image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
+            image_uses,
             fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
             pairs: {
@@ -544,9 +556,12 @@ impl StageIo {
             },
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
-            ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
-            ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
+            // The rings are those of the translation the store keeps for the stage (fixed layout, `store_form_bindless`), not of the decode
+            // (`tr.spec.bindless` is never set by it): a draw that binds an arena run for a pointer the stored shader checks against it.
+            ring_global: tr::global_ring_of_form(&tr.plan, &tr.spec, store_form),
+            ring_buffer: tr::buffer_ring_of_form(&tr.plan, &tr.spec, store_form),
             unchecked_runs: Vec::new(),
+            ring_bound: false,
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: tr.spec.wave64,
@@ -869,6 +884,8 @@ pub enum DescWrite {
 /// The Vulkan side of the lane: every call records into the command buffer `cb` the recorder hands out.
 pub trait DrawDevice {
     fn caps(&self) -> Capabilities;
+    /// The device's maxFramebufferWidth and maxFramebufferHeight: the largest render area of a rendering instance.
+    fn max_framebuffer(&self) -> (u32, u32);
     fn min_storage_alignment(&self) -> u64;
     fn min_uniform_alignment(&self) -> u64;
     /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
@@ -1116,6 +1133,11 @@ fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes:
 impl DrawDevice for VkDraw {
     fn caps(&self) -> Capabilities {
         crate::gpu::vk::ctx().direct.as_ref().map(|d| d.capabilities).unwrap_or_default()
+    }
+
+    fn max_framebuffer(&self) -> (u32, u32) {
+        let l = &crate::gpu::vk::ctx().limits;
+        (l.max_framebuffer_width, l.max_framebuffer_height)
     }
 
     fn min_storage_alignment(&self) -> u64 {
@@ -1434,7 +1456,8 @@ pub(in crate::gpu) fn state_of_any(regs: &Regs, t: &Targets, facts: &DsFacts, se
 pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
-    let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
+    // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
+    let area = t.area().ok_or(targets::refusal::TARGET_SIZE)?;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
     let topology = match ds::primitive(prim)? {
         ds::Prim::Topology(t) => t,
@@ -1447,13 +1470,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
     let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free, negative_one)?;
-    let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
-    let vport = ctx(regs, 0x28A48) & 2 != 0;
-    let s = scissor_of(
-        [rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250, 0x28254) } else { (0, 0) }],
-        vport,
-        area,
-    );
+    let (rects, vport) = targets::scissor_words(regs);
+    let s = scissor_of(rects, vport, area);
     let scissor = vk::Rect2D {
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
@@ -1469,7 +1487,11 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
-    let stencil = ds::stencil(dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
+    // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
+    // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
+    let rejects = targets::tests_can_reject(dctl, t);
+    let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
+    let stencil = ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
     let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
@@ -2129,6 +2151,50 @@ fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analy
         }
     }
     uses
+}
+
+/// The part of `ImageUses` that says whether the zero under a non-resident texture span is the value of every fetch of the image
+/// (`ImageUses::prt_zero_ok`), from the stage's instructions and the S# words it resolved. RDNA 2 ISA (sampler word 2,
+/// `blend_zero_prt`): "For PRT fetches, zero out texel if not resident"; MIMG dword 0 (ISA 13.7.1): bit 16 "Partially resident texture,
+/// texture fail enable" (TFE), bit 17 "LOD Warning Enable" (LWE), both of which return status the engine does not give. A fetch is
+/// proven only when it is a plain sample or a non-compare gather (a fetch with a sampler), its resolved S# has the bit set and TFE and LWE
+/// are clear. `image_get_resinfo` and `image_get_lod` fetch no texel. Every other use (a load, a store, an atomic, a compare, an
+/// unnamed opcode, a sampler the stage cannot read) is `prt_unproven`. Cost: one pass over the stage's image instructions when the stage
+/// is built (`StageIo::build`, once per prepared stage), a bit test per sampling instruction; nothing per draw.
+fn prt_zero_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[Resolved], uses: &mut [ImageUses]) {
+    for i in insts {
+        let Some(&(img, smp)) = plan.inst_res.get(&i.pc) else { continue };
+        let Some(slot) = uses.get_mut(img) else { continue };
+        let bit = smp.and_then(|s| resources.get(s)).is_some_and(|r| matches!(r, Resolved::Sampler(s) if crate::gpu::native_pass::rres_sampler::blend_zero_prt(*s)));
+        match prt_fetch(i.name(), i.w0, bit) {
+            PrtFetch::NoTexel => {}
+            PrtFetch::Proven => slot.prt_proven = true,
+            PrtFetch::Unproven => slot.prt_unproven = true,
+        }
+    }
+}
+
+/// What one image instruction does to the zero under a non-resident texel (`prt_zero_uses`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrtFetch {
+    /// It fetches no texel (`image_get_resinfo`, `image_get_lod`).
+    NoTexel,
+    /// A sampler fetch (a plain sample or a non-compare gather) whose S# has `blend_zero_prt` (`sampler_bit`), with MIMG TFE and LWE
+    /// (`w0` bits 16 and 17) clear.
+    Proven,
+    Unproven,
+}
+
+fn prt_fetch(name: Option<&str>, w0: u32, sampler_bit: bool) -> PrtFetch {
+    if matches!(name, Some("image_get_resinfo" | "image_get_lod")) {
+        return PrtFetch::NoTexel;
+    }
+    let sampler_fetch = name.is_some_and(|n| (n.starts_with("image_sample") || n.starts_with("image_gather4")) && !super::images::is_compare_sample(n));
+    if sampler_fetch && (w0 >> 16) & 3 == 0 && sampler_bit {
+        PrtFetch::Proven
+    } else {
+        PrtFetch::Unproven
+    }
 }
 
 /// What a draw uses that a barrier may be owed for; the group remembers what it declared.
@@ -3469,6 +3535,11 @@ impl DrawLane {
             // Nothing of the draw is inside the scissor: it draws no pixel.
             return Ok(Recorded::Nothing);
         }
+        // A rendering instance with no attachment has the render area of the scissors, which the device bounds
+        // (VUID-VkRenderingInfo-renderArea-07815 and -07816); one compare, for a draw with no attachment only.
+        if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
+            return Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
+        }
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
@@ -3479,6 +3550,11 @@ impl DrawLane {
             }
             None => program,
         };
+        // A stage whose pointers are bound by the arena run its stored translation checks (the refusal ring) is run only by a program
+        // that has that translation: one bool test per stage.
+        if !program.bindless && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.ring_bound) {
+            return Err(refusal::STAGE_RING_NOT_IN_PROGRAM);
+        }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
@@ -3541,8 +3617,7 @@ impl DrawLane {
                 return Err(refusal::PS_EARLY_TESTS_DEPTH_EXPORT);
             }
             let dctl = targets::ctx(regs, 0x28800);
-            let may_reject = dctl & 1 != 0 || dctl & (1 << 3) != 0 || (dctl & 2 != 0 && (dctl >> 4) & 7 != 7);
-            if !early && may_reject {
+            if !early && targets::tests_can_reject(dctl, tgt).any() {
                 return Err(refusal::PS_STORE_TEST_ORDER);
             }
         }
@@ -4670,7 +4745,7 @@ impl DrawLane {
         let g = self.group.as_mut().expect("a group is prepared");
         let tgt = &g.targets;
         let views = PassViews {
-            area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,
+            area: tgt.area().ok_or(targets::refusal::TARGET_SIZE)?,
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
@@ -4759,6 +4834,7 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         {
             let ring = io.ring_buffer && cx.ring != 0;
             let mut runs = Vec::new();
+            let mut ring_bound = false;
             for (i, r) in io.resources.iter().enumerate() {
                 if let Resolved::Buffer(v) = r {
                     if v.isa_bytes().is_none() {
@@ -4766,11 +4842,13 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                             runs.push((i, n));
                         } else if ring && io.names_unchecked(i) {
                             runs.push((i, run_at(cx, v.base, u64::MAX) * 4));
+                            ring_bound = true;
                         }
                     }
                 }
             }
             io.unchecked_runs = runs;
+            io.ring_bound = ring_bound;
         }
         let by_address = io.ring_global && cx.ring != 0;
         if !run_all && !by_address {
@@ -4781,6 +4859,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
             // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
             let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
             let lo = run_at(cx, *base, cap);
+            if by_address {
+                io.ring_bound = true;
+            }
             if lo > 0 {
                 *extent = Some(lo * 4);
                 if !by_address {

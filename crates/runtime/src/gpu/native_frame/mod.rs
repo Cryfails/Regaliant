@@ -274,6 +274,7 @@ fn render_name(n: &str, detail: u32) -> String {
     match detail {
         NO_DETAIL => n.to_string(),
         d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
+        d if n == name::OCCLUSION_EVENT_UNMODELLED => format!("{n}:{d:#04x}"),
         d => format!("{n}{d}"),
     }
 }
@@ -288,6 +289,9 @@ pub mod name {
     pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
     pub const TYPE0_PACKET: &str = "type0_packet";
     pub const SET_CONFIG_REG: &str = "set_config_reg";
+    /// An EVENT_WRITE of an event that counts or dumps occlusion samples or the pixel pipe's statistics (`reader::occlusion_event`): the
+    /// counts are not modelled for any draw; the detail is the event type (`occlusion_event_unmodelled:0x15`).
+    pub const OCCLUSION_EVENT_UNMODELLED: &str = "occlusion_event_unmodelled";
     pub const SET_SH_REG_OFFSET: &str = "set_sh_reg_offset";
     pub const PREDICATION_NOT_APPLIED: &str = "predication_not_applied";
     pub const COND_EXEC_UNREADABLE: &str = "cond_exec_unreadable";
@@ -305,6 +309,20 @@ pub mod name {
     pub const RELEASE_MEM_GDS_DATA: &str = "release_mem_gds_data";
     pub const RELEASE_MEM_OUTSIDE_MEMORY: &str = "release_mem_outside_memory";
     pub const WAIT_REG_UNMATCHED: &str = "wait_reg_unmatched";
+    /// A WAIT_REG_MEM whose memory-space field (control bits 5:4) is neither register (0) nor memory (1): the packet is not
+    /// carried out and the walk goes on. The values 2 and 3 are not defined by a source the port holds.
+    pub const WAIT_SPACE_UNKNOWN: &str = "wait_space_unknown";
+    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is 1, write, wait, write register (`wr_wait_wr_reg`, defined by
+    /// AMD's PM4 headers for the prefetch parser and the compute engine only, with register addresses in dwords 2 and 3):
+    /// the register writes are not carried out because no source the port holds says what is written and when, and a
+    /// memory-space wait cannot carry the operation at all. The packet is refused and the walk goes on.
+    pub const WAIT_OP_WRITE_REG: &str = "wait_op_write_reg";
+    /// A WAIT_REG_MEM whose operation field is 2 (`wait_reg_mem_cond`, defined for the micro engine only): no source the
+    /// port holds says what the conditional form does. The packet is refused and the walk goes on.
+    pub const WAIT_OP_COND: &str = "wait_op_cond";
+    /// A WAIT_REG_MEM whose engine field (control bits 9:8) is not defined for the queue: 2 and 3 are defined by no engine,
+    /// 1 (prefetch parser) is defined for the graphics ring only. The packet is refused and the walk goes on.
+    pub const WAIT_ENGINE_UNKNOWN: &str = "wait_engine_unknown";
     pub const WAIT_LABEL_UNREADABLE: &str = "wait_label_unreadable";
     /// A wait that timed out on a word some reader queue wrote earlier (another queue is late, or the value never comes).
     pub const WAIT_TIMEOUT: &str = "wait_timeout";

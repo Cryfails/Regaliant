@@ -126,6 +126,11 @@ pub mod name {
     pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
     /// bytes the save names non-resident (a partially resident texture's unmapped part reads as zero; the device copy holds other bytes there),
     pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
+    /// a texture over memory the save names non-resident (a PRT aperture's unmapped part) whose fetches are not all proven to read
+    /// the zero (`ImageUses::prt_zero_ok`: every fetch a sampler fetch whose S# has `blend_zero_prt`, TFE and LWE clear), or whose
+    /// format or view does not make the zero a zero texel (`prt_zero_exact`, `prt_view_ok`): what a fetch of a non-resident texel returns
+    /// is not defined by a source the port holds. The image is not made, or a later use of one made with the zero is refused,
+    pub const PRT_NONRESIDENT_VALUE_UNPROVEN: &str = "prt_nonresident_value_unproven";
     /// the device has no buffer device addresses or the kernel's pipeline could not be made,
     pub const IMAGE_GPU_DETILE_UNAVAILABLE: &str = "image_gpu_detile_unavailable";
     /// and memory that has two homes: a recorded storage-image write to the same memory (another image's store) and a recorded buffer
@@ -1155,7 +1160,7 @@ pub fn upload_saved_blocks(t: &SavedTexels, width: u32, height: u32, mips: std::
 #[allow(clippy::too_many_arguments)]
 fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, levels: u32) -> Option<&'a SavedTexels> {
     let kind_ok = match (made, arena.save_hole_at(base)) {
-        (Made::Texture, k) => saved_kind_ok(k, &[]),
+        (Made::Texture, k) => saved_kind_ok(k, &["target_contents"]),
         (Made::Color, k) => color_dcc && saved_kind_ok(k, &["target_contents"]),
         _ => false,
     };
@@ -1168,7 +1173,10 @@ fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64,
 /// Whether the save hole kind at a surface's base (None: no hole) leaves the saved GPU texels at that base as the surface's
 /// frame-start contents: no hole at all (the save tool read the old core's image back and names nothing missing there, as a
 /// save with one `gimg` list per frame does), the save's own `gpu_image_contents`, or one of the `also` kinds that name the
-/// same GPU-written contents for this kind of surface (`target_contents`, `target_depth`). Any other kind is a real hole in
+/// same GPU-written contents for this kind of surface (`target_contents`, `target_depth`). A base the frame both binds as a colour
+/// target and reads as a texture carries two names (`target_contents` for the bind, `gpu_image_contents` for the read): the save
+/// lists them in the order its walk met them, and either one names the one image the old core's record is of, so a texture takes
+/// `target_contents` as well and the first listed does not decide. Any other kind is a real hole in
 /// the bytes (`texture_unmapped`, `cpu_rewrote_between_reads`, ...) and the texels are not taken over it.
 fn saved_kind_ok(kind: Option<&str>, also: &[&str]) -> bool {
     kind.is_none_or(|k| k == GPU_IMAGE_HOLE || also.contains(&k))
@@ -1242,7 +1250,7 @@ fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut 
 fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let kind_ok = match p.made {
-        Made::Texture => saved_kind_ok(kind, &[]),
+        Made::Texture => saved_kind_ok(kind, &["target_contents"]),
         Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
         Made::Depth => p.dcc_saved && saved_kind_ok(kind, &["target_depth"]),
     };
@@ -1260,50 +1268,79 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     // below name it).
     let rewritten = layout.slice_size > 0 && arena.gpu_written(GuestRange { base: p.base + p.skip_layers as u64 * layout.slice_size, len: layout.slice_size * (p.layers - p.skip_layers.min(p.layers)) as u64 });
     let saved = if kind_ok && !rewritten { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
-    match saved {
-        // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
-        Some(t) if p.made == Made::Depth && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
-            upload_saved_layers(t, 0..=0, p.skip_layers..p.layers, staging, regions);
-            ((0..p.layers).collect(), Some((0, 0)))
-        }
-        // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
-        // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
-        // holds them all, else the view's.
-        Some(t) if p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1 && t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
-            let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-            upload_saved(t, range.0..=range.1, staging, regions);
-            ((0..p.layers).collect(), Some(range))
-        }
-        // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
-        Some(t) if p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) => {
-            let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
-            let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-            upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);
-            ((0..p.layers).collect(), Some(range))
-        }
-        Some(t) if p.made != Made::Depth && saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
-            // The saved image holds every level the plan has: upload them all, so no view of this image reads a level
-            // nothing filled.
-            let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
-            let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-            upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
-            ((0..p.layers).collect(), Some(range))
-        }
-        _ => {
-            let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
-            if saved.is_some() {
-                names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
-            }
-            (done, None)
+    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, staging, regions)) {
+        return r;
+    }
+    // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
+    let (staged, planned) = (staging.len(), regions.len());
+    let mut read_names = BTreeSet::new();
+    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), p.prt_zero, arena, &mut read_names, staging, regions);
+    // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
+    // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
+    // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
+    // the save names `gpu_image_contents` is, whatever the kind of the surface (texture, colour or depth target, array, volume,
+    // block compressed). It reads saved files only. The record counts only while no command of an earlier frame wrote the
+    // surface (`Arena::gpu_image_where`) and no buffer write recorded since replaced it (`rewritten`); a surface with a hole of
+    // its own (`start_hole`) is not this rule's.
+    if done.is_empty() && !rewritten && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
+        if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
+            staging.truncate(staged);
+            regions.truncate(planned);
+            upload_record(p, t, first, last, staging, regions)
+        }) {
+            return r;
         }
     }
+    names.extend(read_names);
+    if saved.is_some() {
+        names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
+    }
+    (done, None)
+}
+
+/// A saved record of the old core's image taken as the first contents of the plan's image: the levels and layers it holds, by the
+/// kind of the image. A depth image takes level 0 of every layer of the saved depth plane (it has one level); a block-compressed
+/// image the old core holds as its blocks (`saved_block_fits`) takes every level it has, as does any saved image: when the saved
+/// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
+/// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
+fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+    // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
+    if p.made == Made::Depth {
+        if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
+            return None;
+        }
+        upload_saved_layers(t, 0..=0, p.skip_layers..p.layers, staging, regions);
+        return Some(((0..p.layers).collect(), Some((0, 0))));
+    }
+    // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
+    // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
+    // holds them all, else the view's.
+    if p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1 && t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
+        let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved(t, range.0..=range.1, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
+    if p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
+        let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
+        let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    if saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) {
+        let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
+        let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    None
 }
 
 /// The first contents of a texture's layers: what the save proves, read from the arena and detiled; the holes named.
 /// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
 /// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
 pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
-    upload_layers_from(0, base, layers, layout, view, arena, names, staging, regions)
+    upload_layers_from(0, base, layers, layout, view, true, arena, names, staging, regions)
 }
 
 /// The copies that make the layers of a LINEAR image that `done` lacks from the device's copy of their memory, when the GPU wrote
@@ -1398,7 +1435,7 @@ fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Optio
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
 /// copy of an older image overwrites them, `NativeImages::grow`).
 #[allow(clippy::too_many_arguments)]
-pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, prt_zero: bool, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
     let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
@@ -1416,6 +1453,12 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
         let range = GuestRange { base: start + lo, len: hi - lo };
         if let Some(kind) = arena.save_hole(range) {
             names.insert(hole_name_of_save_kind(kind));
+            continue;
+        }
+        // A span the save names non-resident (a PRT aperture's unmapped memory) reads as zero only where the zero is the value of every
+        // fetch of the image (`Plan::prt_zero`); else the layer is not read and the name says why. Cost: one binary search a layer.
+        if !prt_zero && arena.non_resident(range) {
+            names.insert(name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string());
             continue;
         }
         let mut bytes = vec![0u8; layout.slice_size as usize];
@@ -1769,6 +1812,9 @@ pub struct NativeImages {
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
+    /// The bases of the images made with the zero under a non-resident span of their memory (`Plan::prt_zero`): a later fetch of one
+    /// with a use that is not proven to read that zero is `prt_nonresident_value_unproven`.
+    prt_zero_filled: BTreeSet<u64>,
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
     staging_bytes: u64,
@@ -1883,6 +1929,37 @@ pub fn fill_clear_value(format: vk::Format, byte: u8) -> Result<vk::ClearColorVa
     }
 }
 
+/// Whether an image of `format` holding all-zero bytes gives the zero texel (0, 0, 0, 0) to every fetch, so the zero the upload puts
+/// under a non-resident span is "zero out texel" (RDNA 2 ISA, sampler word 2 `blend_zero_prt`: "For PRT fetches, zero out texel if
+/// not resident"). Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to non-resident regions of resources
+/// will be guaranteed to return values as if the resource was populated with 0", so the engine's own exact fill and a sparse image
+/// give the same value, the format's reading of zero bytes. That is the zero texel only for an uncompressed format of four
+/// components, alpha included: a block-compressed zero block decodes to a colour of its own (BC1 to opaque black), and a format with
+/// fewer than four components returns its missing components as the format's own constants (alpha 1), which no source says the
+/// hardware zero shares. Every other format is `prt_nonresident_value_unproven`.
+fn prt_zero_exact(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R4G4B4A4_UNORM_PACK16 | F::B4G4R4A4_UNORM_PACK16 | F::A4R4G4B4_UNORM_PACK16 | F::A4B4G4R4_UNORM_PACK16
+            | F::R5G5B5A1_UNORM_PACK16 | F::B5G5R5A1_UNORM_PACK16 | F::A1R5G5B5_UNORM_PACK16
+            | F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_USCALED | F::R8G8B8A8_SSCALED | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_UNORM | F::B8G8R8A8_SNORM | F::B8G8R8A8_UINT | F::B8G8R8A8_SINT | F::B8G8R8A8_SRGB
+            | F::A8B8G8R8_UNORM_PACK32 | F::A8B8G8R8_SNORM_PACK32 | F::A8B8G8R8_UINT_PACK32 | F::A8B8G8R8_SINT_PACK32 | F::A8B8G8R8_SRGB_PACK32
+            | F::A2R10G10B10_UNORM_PACK32 | F::A2R10G10B10_SNORM_PACK32 | F::A2R10G10B10_UINT_PACK32 | F::A2R10G10B10_SINT_PACK32
+            | F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_SNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 | F::A2B10G10R10_SINT_PACK32
+            | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R16G16B16A16_SFLOAT
+            | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_SFLOAT
+    )
+}
+
+/// Whether a view's component mapping keeps the zero texel of `prt_zero_exact` a zero texel: no component is the constant one (a T#
+/// DST_SEL of 1 returns 1 whatever the memory holds; no source says whether the hardware zero comes before or after it). A selector of
+/// zero or of a component of the image gives zero.
+fn prt_view_ok(m: &vk::ComponentMapping) -> bool {
+    ![m.r, m.g, m.b, m.a].contains(&vk::ComponentSwizzle::ONE)
+}
+
 fn is_compressed(format: vk::Format) -> bool {
     (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw())
 }
@@ -1955,6 +2032,10 @@ struct Plan {
     /// The first layers of the image that a copy of an older image overwrites after the image is made (`grow`): their first
     /// contents are never read, so neither the save, nor memory, nor a fill is asked for them.
     skip_layers: u32,
+    /// The zero under a non-resident span of the texture's memory (`Arena::read_texture`) is the value of every fetch of the image
+    /// (`prt_zero_ok`, `prt_zero_exact`, `prt_view_ok`): the upload keeps it. False: a layer over such a span is not read
+    /// (`prt_nonresident_value_unproven`).
+    prt_zero: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2309,7 +2390,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -3026,6 +3107,13 @@ impl NativeImages {
             }
             (None, Ok(layout)) => {
                 (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
+                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`).
+                let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
+                if p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
+                    self.prt_zero_filled.insert(p.base);
+                } else {
+                    self.prt_zero_filled.remove(&p.base);
+                }
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
                 // put in the image's order on the device first (`gpudetile.rs`), then copied.
@@ -3392,6 +3480,7 @@ impl NativeImages {
                 dcc_saved,
                 dcc_clear: None,
                 skip_layers: 0,
+                prt_zero: false,
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
@@ -3622,6 +3711,7 @@ impl NativeImages {
                 dcc_saved: false,
                 dcc_clear: Some(zero),
                 skip_layers: 0,
+                prt_zero: false,
             };
             let kept = self.keep_rows(sbase, 1);
             if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -3651,6 +3741,7 @@ impl NativeImages {
             dcc_saved: false,
             dcc_clear: Some(zero),
             skip_layers: 0,
+            prt_zero: false,
         };
         let kept = self.keep_rows(base, layers);
         if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -3827,6 +3918,7 @@ impl NativeImages {
             dcc_saved,
             dcc_clear: None,
             skip_layers: old_layers.min(layers),
+            prt_zero: false,
         };
         if let Err(e) = self.create(io, plan) {
             self.surf_insert(base, old);
@@ -4057,6 +4149,21 @@ impl NativeImages {
         }
     }
 
+    /// Whether a proven fill of this frame touches the metadata a DCC texture's T# names (its extent `texture_dcc_meta`, else the
+    /// first byte the T# names): the fill ran after the frame start, so the old core's saved image of the texture is no longer what
+    /// the memory holds. Cost: a binary search when a fill is held, nothing otherwise.
+    fn dcc_meta_touched(&self, s: &TextureSpec) -> bool {
+        if !s.dcc || self.meta.is_empty() {
+            return false;
+        }
+        let first = ((u64::from(s.t.raw[6] >> 24)) | (u64::from(s.t.raw[7]) << 8)) << 8;
+        if first == 0 {
+            return false;
+        }
+        let hi = texture_dcc_meta(s).map_or(first + 1, |(lo, size)| lo + size);
+        !matches!(self.meta.find(first, hi), metaclear::Found::None)
+    }
+
     /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
     /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
     /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Only code 0x00 is
@@ -4229,6 +4336,10 @@ impl NativeImages {
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
+            // The image was made with the zero under a non-resident span of its memory: only a use proven to read that zero may fetch it.
+            if self.prt_zero_filled.contains(&t.base) && (write || !uses.prt_zero_ok() || !prt_view_ok(&s.swizzle)) {
+                return Err(name::PRT_NONRESIDENT_VALUE_UNPROVEN);
+            }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
@@ -4246,9 +4357,13 @@ impl NativeImages {
             // some levels of a longer chain is no reason to refuse an image whose texels cover those. A later view of a level the
             // image was not filled for is refused by the ledger, `texture_view_unfilled`.)
             let view_levels = view_fill(&s).map_or(s.levels, |v| v.last_level + 1);
-            let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
-            // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
-            let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
+            // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole). The fill ran in
+            // this frame, after the frame start the saved record is of, so it comes first: the record is the image the fill
+            // replaced. A fill of the metadata the clear rule cannot take (a partial one, a code that is not proven) replaced the
+            // record's contents too, so the record is not taken either (`dcc_meta_touched`).
+            let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());
+            let dcc_clear = if no_data_fill { self.texture_dcc_clear(&s) } else { None };
+            let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             let plan = Plan {
                 base: t.base,
                 format: twin.unwrap_or(s.format),
@@ -4270,6 +4385,7 @@ impl NativeImages {
                 dcc_saved,
                 dcc_clear,
                 skip_layers: 0,
+                prt_zero: !write && uses.prt_zero_ok() && prt_zero_exact(twin.unwrap_or(s.format)) && prt_view_ok(&s.swizzle),
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
             self.defer_dcc = write && !reads;

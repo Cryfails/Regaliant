@@ -17,6 +17,7 @@
 use super::compute::{ComputeProgram, ComputeRegs, Refusal};
 use super::wholeset::{self, Entry, GameSet};
 use super::wholetool::{self, ComputeRecord, PairPlan};
+use rdna::translate::ResSpec;
 use super::Program;
 use crate::gpu::native_frame::stagedecode::DeviceFacts;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +65,10 @@ struct Group {
     headers: BTreeMap<(u64, bool), (u32, [u32; 3])>,
     /// Graphics keys that name a refusal and no record, by the name.
     key_refused: BTreeMap<String, u32>,
+    /// The resource specs of every distinct compute dispatch shape of the capture inputs, by compute id (the T# specs the dispatches had).
+    shapes: BTreeMap<(u64, bool), Vec<Vec<ResSpec>>>,
+    /// The refusal names a session log gave each compute id (`store_miss`, `store_resource_spec_ambiguous`, ...).
+    log_names: BTreeMap<(u64, bool), BTreeSet<String>>,
     unreadable: BTreeMap<&'static str, u32>,
 }
 
@@ -190,6 +195,10 @@ fn read_input(group: &mut Group, dir: &Path) {
                 Ok(shape) => {
                     let id = (shape.capture.code_hash, shape.wave64);
                     group.compute.entry(id).or_default().insert(source.clone());
+                    let variants = group.shapes.entry(id).or_default();
+                    if !variants.contains(&shape.resources) {
+                        variants.push(shape.resources.clone());
+                    }
                     if let Ok(regs) = ComputeRegs::read(&shape.capture.header) {
                         group.headers.entry(id).or_insert((regs.rsrc2, regs.num_thread));
                     }
@@ -210,16 +219,73 @@ fn read_input(group: &mut Group, dir: &Path) {
     let _ = seen_programs;
 }
 
+/// A session log's compute ids the store refused: a line `<name> compute id=<hash> wave64=<bool>` where the name is a store refusal
+/// (`store_miss`, `store_resource_spec_ambiguous`, ...).
 fn read_log(group: &mut Group, path: &Path) {
     let source = path.parent().and_then(Path::file_name).map_or(String::new(), |n| format!("log:{}", n.to_string_lossy()));
     let Ok(text) = std::fs::read_to_string(path) else { group.note_unreadable("log"); return };
     for line in text.lines() {
-        let Some(rest) = line.split("store_miss compute id=").nth(1) else { continue };
+        let Some((before, rest)) = line.split_once(" compute id=") else { continue };
+        let Some(name) = before.rsplit(' ').next().filter(|n| n.starts_with("store_")) else { continue };
         let mut f = rest.split_whitespace();
         let (Some(id), Some(w)) = (f.next().and_then(|v| u64::from_str_radix(v, 16).ok()), f.next().and_then(|w| w.strip_prefix("wave64="))) else { continue };
         let wave64 = match w { "true" => true, "false" => false, _ => continue };
         group.compute.entry((id, wave64)).or_default().insert(source.clone());
+        group.log_names.entry((id, wave64)).or_default().insert(name.to_owned());
     }
+}
+
+/// What a captured dispatch shape's image specs (the T#s' own, `image_spec`) are to the whole record of its id under the dispatch's
+/// compare (`compute::plain_image_fit`).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ShapeFit {
+    Fits,
+    ArrayOf2D,
+    Unguarded,
+    /// The record and the shape have another count of resources, or the program's plan does not read.
+    Resources,
+    /// The first image whose spec the record does not take: (record spec, T# spec).
+    Differs(String),
+}
+
+/// What the whole record's code says of its resources: their kinds and the image instructions' facts.
+struct RecordCode {
+    kinds: Vec<rdna::analysis::ResKind>,
+    mimg: BTreeMap<usize, rdna::translate::MimgFacts>,
+}
+
+fn record_code(rec: &ComputeRecord) -> Option<RecordCode> {
+    let regs = ComputeRegs::read(&rec.capture.header).ok()?;
+    let insts = rdna::decode_program(&rec.capture.code).ok()?;
+    let plan = rdna::analysis::analyze_opts(&insts, regs.user_sgprs() as u16, 0, false);
+    plan.errors.is_empty().then(|| RecordCode { kinds: plan.resources.iter().map(|r| r.kind).collect(), mimg: rdna::translate::mimg_facts(&insts, &plan) })
+}
+
+/// The dispatch's compare of every image resource of a captured shape against the whole record's spec (`ring`: the whole set's records
+/// are the bindless form, which has the refusal ring a checked slice writes to). A plain image takes `plain_image_fit`, a table's entry
+/// `spec_fits`; the buffers and samplers are not compared by T# here.
+fn shape_fit(record: &[ResSpec], shape: &[ResSpec], code: &RecordCode) -> ShapeFit {
+    use crate::gpu::native_frame::compute::{plain_image_fit, spec_fits, PlainFit};
+    if record.len() != shape.len() || code.kinds.len() != record.len() {
+        return ShapeFit::Resources;
+    }
+    let mut out = ShapeFit::Fits;
+    for (i, (slot, have)) in record.iter().zip(shape).enumerate() {
+        if !matches!((slot, have), (ResSpec::Image { .. }, ResSpec::Image { .. })) {
+            continue;
+        }
+        let fit = match code.kinds[i] {
+            rdna::analysis::ResKind::ImageTable => if spec_fits(*slot, *have) { PlainFit::Fits } else { PlainFit::No },
+            _ => plain_image_fit(*slot, *have, code.mimg.get(&i), true),
+        };
+        match fit {
+            PlainFit::Fits => {}
+            PlainFit::ArrayOf2D => out = out.max(ShapeFit::ArrayOf2D),
+            PlainFit::Unguarded => out = out.max(ShapeFit::Unguarded),
+            PlainFit::No => return ShapeFit::Differs(format!("{slot:?} vs {have:?}")),
+        }
+    }
+    out
 }
 
 /// The game's own classes of compute ids: the lowering of every record of the files and of the executable.
@@ -369,6 +435,11 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
     for c in game_c.values() {
         *by_class.entry(c.class()).or_default() += 1;
     }
+    let mut record_of: BTreeMap<(u64, bool), &ComputeRecord> = BTreeMap::new();
+    for r in compute.records.iter().chain(compute.eboot.iter()) {
+        record_of.entry((r.capture.code_hash, r.wave64)).or_insert(r);
+    }
+    let mut code_of: BTreeMap<(u64, bool), Option<RecordCode>> = BTreeMap::new();
     let ambiguous = game_headers.values().filter(|h| h.len() > 1).count();
     println!("A7 COVER_GAME_COMPUTE ids={} classes=[{}] ids_with_more_than_one_header={ambiguous} seconds={:.1}", game_c.len(), counts(&by_class), start.elapsed().as_secs_f64());
     let start = Instant::now();
@@ -449,6 +520,34 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
             }
             all_group.compute.entry(id).or_default().extend(sources.iter().cloned());
         }
+        // The captured dispatch shapes against the whole records, under the dispatch's compare (`shape_fit`).
+        if !g.shapes.is_empty() {
+            let (mut tally, mut firsts): (BTreeMap<&str, u32>, Vec<String>) = (BTreeMap::new(), Vec::new());
+            let (mut shapes, mut without_record, mut old_equal) = (0u32, 0u32, 0u32);
+            for (id, variants) in &g.shapes {
+                let Some(rec) = record_of.get(id) else { without_record += 1; continue };
+                let code = code_of.entry(*id).or_insert_with(|| record_code(rec));
+                for shape in variants {
+                    shapes += 1;
+                    old_equal += u32::from(rec.specs == *shape);
+                    let fit = match code { Some(code) => shape_fit(&rec.specs, shape, code), None => ShapeFit::Resources };
+                    *tally.entry(match &fit { ShapeFit::Fits => "fits", ShapeFit::ArrayOf2D => "array_view_of_2d", ShapeFit::Unguarded => "image_type_not_dim", ShapeFit::Resources => "resources_differ", ShapeFit::Differs(_) => "spec_differs" }).or_default() += 1;
+                    if let ShapeFit::Differs(d) = fit {
+                        if firsts.len() < 6 && !firsts.contains(&d) {
+                            firsts.push(d);
+                        }
+                    }
+                }
+            }
+            println!("A7 COVER_SHAPES group={name} shapes={shapes} ids_without_a_record={without_record} equal_to_the_record_exactly(the old compare)={old_equal} {} first_differences=[{}]",
+                tally.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(" "), firsts.join("; "));
+        }
+        // The ids a session log's refusals name: the refusal in the log, and the whole record's class and image specs.
+        for (id, names) in &g.log_names {
+            let class = game_c.get(id).map_or("not_found".to_owned(), GameCompute::class);
+            let specs = record_of.get(id).map(|r| r.specs.iter().filter(|s| matches!(s, ResSpec::Image { .. })).map(|s| format!("{s:?}")).collect::<Vec<_>>().join(","));
+            println!("A7 COVER_LOG_ID group={name} id={:016x} wave64={} in_log=[{}] class={class} record_images=[{}]", id.0, u8::from(id.1), names.iter().cloned().collect::<Vec<_>>().join(","), specs.unwrap_or_default());
+        }
         println!("A7 COVER_CLASS group={name} kind=compute ids={} classes=[{}] build_named_refusals=[{}] header_registers_differ_from_every_record_of_the_files={header_differs}",
             g.compute.len(), counts(&c_tally), counts(&c_named));
         let mut s_tally: BTreeMap<String, u32> = BTreeMap::new();
@@ -498,7 +597,8 @@ mod tests {
             "[ 1.0][gpu-gfx] I: NFRAME LIVE store_refused store_miss compute id=00000000000000ab wave64=true spec_marks=false\nnoise\n[ 2.0] store_miss compute id=00000000000000cd wave64=false\n").unwrap();
         let mut g = Group::default();
         read_log(&mut g, &dir.join("run").join("dsport.log"));
-        assert_eq!(g.compute.keys().copied().collect::<Vec<_>>(), vec![(0xab, true), (0xcd, false)]);
+        assert_eq!(g.compute.keys().copied().collect::<Vec<_>>(), vec![(0xab, true), (0xcd, false), (0xef, true)]);
+        assert_eq!(g.log_names[&(0xef, true)].iter().cloned().collect::<Vec<_>>(), vec!["store_resource_spec_ambiguous".to_owned()]);
         read_log(&mut g, &dir.join("nothing.log"));
         assert_eq!(g.unreadable.get("log"), Some(&1));
         // A store root with no saves folder is counted by name.
@@ -513,5 +613,28 @@ mod tests {
         assert_eq!(GameCompute::Built { eboot: true }.class(), "eboot_built");
         assert_eq!(GameCompute::Refused { name: "cross_lane_unproven".into(), eboot: false }.class(), "file_refused:cross_lane_unproven");
         assert!(GameCompute::Built { eboot: false }.built() && !GameCompute::Refused { name: "x".into(), eboot: true }.built());
+    }
+
+    #[test]
+    fn a_shape_is_judged_by_the_dispatchs_compare_for_each_image_and_nothing_else() {
+        use rdna::translate::{ImageDim, MimgFacts, NumClass};
+        let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+        let kinds = vec![rdna::analysis::ResKind::Buffer, rdna::analysis::ResKind::Image, rdna::analysis::ResKind::ImageTable];
+        let mut mimg = BTreeMap::new();
+        mimg.insert(1, MimgFacts { dims: [5u8].into_iter().collect(), ..Default::default() });
+        let code = RecordCode { kinds, mimg };
+        let buf = ResSpec::Buffer { format: 0, dst_sel: 0 };
+        let record = [buf, img(ImageDim::D2Array, NumClass::Any), img(ImageDim::CubeArray, NumClass::Any)];
+        // The T#'s own specs: a 2D image read as the one-layer array, a cube table entry.
+        let shape = [buf, img(ImageDim::D2, NumClass::Float), img(ImageDim::Cube, NumClass::Float)];
+        assert_eq!(shape_fit(&record, &shape, &code), ShapeFit::ArrayOf2D);
+        // The same spec fits as it did.
+        let shape = [buf, img(ImageDim::D2Array, NumClass::Uint), img(ImageDim::CubeArray, NumClass::Float)];
+        assert_eq!(shape_fit(&record, &shape, &code), ShapeFit::Fits);
+        // A table's entry has no array view of a 2D T#: the entry rule (`spec_fits`) alone.
+        let shape = [buf, img(ImageDim::D2Array, NumClass::Float), img(ImageDim::D2, NumClass::Float)];
+        assert!(matches!(shape_fit(&record, &shape, &code), ShapeFit::Differs(_)));
+        // Another count of resources is named apart.
+        assert_eq!(shape_fit(&record, &shape[..2], &code), ShapeFit::Resources);
     }
 }

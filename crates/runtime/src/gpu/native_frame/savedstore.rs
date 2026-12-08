@@ -295,7 +295,8 @@ fn named_miss(refused: &BTreeMap<(u64, bool), &'static str>, id: &ComputeId, mis
 /// for a spec difference, not a coverage gap. The live store and the live draw lane (`DrawLane::live_shared`) both take their facts
 /// from here, so the live key spec equals the capture's for the same device by construction, and no old switch is read or set.
 pub fn store_key_facts() -> super::stagedecode::DeviceFacts {
-    super::stagedecode::DeviceFacts { marks: false, touch_test: false, marks_part: false, marks_held: false, ..super::stagedecode::DeviceFacts::of_device() }
+    // (The native source wall removed the write-back switches from `DeviceFacts`: there is no field to turn off.)
+    super::stagedecode::DeviceFacts::of_device()
 }
 
 impl SavedStore {
@@ -321,12 +322,12 @@ impl SavedStore {
         // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
         let f = store_key_facts();
         crate::info!(
-            "NFRAME LIVE store key spec: marks={} marks_untouched={} touch_test={} marks_part={} marks_held={} barycentric={} subgroup_partitioned={} max_push={}",
-            f.marks, f.marks_untouched, f.touch_test, f.marks_part, f.marks_held, f.barycentric, f.subgroup_partitioned, f.max_push
+            "NFRAME LIVE store key spec: barycentric={} subgroup_partitioned={} max_push={}",
+            f.barycentric, f.subgroup_partitioned, f.max_push
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: Some(MissLog { marks: f.marks, ..MissLog::default() }), forms: super::forms::FormService::vulkan(false) })
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(false) })
     }
 
     /// The live miss log's counts (None: not a live store).

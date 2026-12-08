@@ -160,7 +160,7 @@ fn stats(ms: &[f64]) -> Option<(f64, f64, f64)> {
 pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRun, String> {
     let save = host.save().clone();
     let path = save.trace_path(i);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let records = trace::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     // Each queue starts from the registers the old core had at the frame's start; an NFSAVE1 save has none (a named hole).
     let seeds = save.regs(i)?;
@@ -237,6 +237,19 @@ fn keep_previous(p: &Path) -> std::io::Result<()> {
     std::fs::rename(p, prev)
 }
 
+/// The save load as one line (like the store's): wall seconds from opening the save to the first frame's issue, split into the
+/// open (meta and indexes), the setup between (Vulkan, the host, the store, the lanes), the first frame's read pass (trace and
+/// registers, the blocks it inflates) and the mapping of its blocks into the process; what the reads cost (files and bytes read,
+/// seconds in them) and what the blocks cost to inflate and hash (count, seconds). Per file and per block, not per command.
+fn save_load_line(total: f64, open: f64, setup: f64, text_pass: f64, map: Option<f64>, save: &Save) -> String {
+    let (files, bytes, read_s, inflate_s) = super::file_host::load::totals();
+    let blocks = save.inflated.load(std::sync::atomic::Ordering::Relaxed);
+    let map = map.map_or("none".to_string(), |m| format!("{m:.1} s"));
+    format!(
+        "save load {total:.1} s: open {open:.1} s, setup {setup:.1} s (Vulkan, host, store, lanes), first frame read pass {text_pass:.1} s, block map {map}; read {files} files and {bytes} bytes in {read_s:.1} s, {blocks} blocks inflated and hashed in {inflate_s:.1} s"
+    )
+}
+
 /// The command line's run. Returns the exit code.
 pub fn replay_main(args: &[String]) -> i32 {
     if let Some(code) = super::images::sheet_hook(args) {
@@ -259,7 +272,10 @@ pub fn replay_main(args: &[String]) -> i32 {
 }
 
 fn replay(a: &ReplayArgs) -> Result<(), String> {
+    // The save load's phases (one line after the first frame's map, `save_load_line`).
+    let load_start = Instant::now();
     let save = Arc::new(Save::open(&a.save)?);
+    let opened = load_start.elapsed().as_secs_f64();
     let frames: Vec<usize> = match a.frame {
         Some(i) if i < save.meta.frames => vec![i],
         Some(i) => return Err(format!("frame {i} is not in this save ({} frames)", save.meta.frames)),
@@ -270,13 +286,6 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
     crate::gpu::native_pass::direct::device::enable_tool();
-    // Stage translations leave out front end 2's written-bit map (`Spec::write_marks`, `BindingKind::Marks`): it is the
-    // emulator's map for writing GPU results back to guest memory, which the PS5 does not have and the replay does not
-    // do. With it the store would refuse the pairs as `binding_marks` and the draw lane as `address_mode`. Read when a
-    // stage is prepared: set before the first one.
-    if !crate::gpu::tune::set("write_marks", 0) {
-        return Err("tune write_marks is not a switch".into());
-    }
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
     // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).
@@ -332,18 +341,32 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
     // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
     let mut map = super::census::FrameMap::new();
+    let before_frames = load_start.elapsed().as_secs_f64();
+    let (mut load_logged, mut mapped) = (false, None);
     for &i in &frames {
         let frame_start = Instant::now();
         // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)
         host.set_mirror(false);
         let run = run_frame(&host, i, a.loops)?;
+        let text_s = frame_start.elapsed().as_secs_f64();
         // Nothing is drawn without a store (census and store input): every command stays `not_drawn_yet`.
         if draws {
+            let map_start = Instant::now();
             let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
+            if mapped.is_none() {
+                mapped = Some(map_start.elapsed().as_secs_f64());
+            }
             if !problems.is_empty() {
                 println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
             }
             host.set_mirror(true);
+        }
+        if !load_logged {
+            load_logged = true;
+            // The first frame's load is over (its trace read, its blocks mapped): the line before the first frame's issue.
+            let line = save_load_line(load_start.elapsed().as_secs_f64(), opened, before_frames - opened, text_s, mapped, &save);
+            println!("frame {i}: {line}");
+            crate::info!("NATIVE SAVE_LOAD {line}");
         }
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);

@@ -839,11 +839,8 @@ fn run_compute_proof(game: &Path, input: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The device the keys are made for: the process's own, with the write-back marks off as the replay has them.
+/// The device the keys are made for: the process's own (a native translation has no write-back marks, as the replay has it).
 fn device_for_keys() -> Result<DeviceFacts, String> {
-    if !crate::gpu::tune::set("write_marks", 0) {
-        return Err("tune write_marks is not a switch".into());
-    }
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
     Ok(DeviceFacts::of_device())
 }

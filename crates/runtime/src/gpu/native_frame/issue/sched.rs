@@ -1272,13 +1272,13 @@ mod tests {
         // The third object names registers outside the frame's blocks (the header itself is inside).
         put_header(&mut mem, OB, OB + 0x900, 2, OB + 0x800, 0x100, OB + 0x2_0000, OB + 0x980, 0);
         // The fourth names another program than the code it follows.
-        put_header(&mut mem, OB, OB + 0xD00, 2, OB + 0xC40, 0x100, OB + 0xD60, 0, 0);
+        put_header(&mut mem, OB, OB + 0xD00, 2, OB + 0xE00, 0x100, OB + 0xD60, 0, 0);
         let dir = temp_dir(tag);
         write(&dir, "objects", &[TestFrame { flip: 1, display: display(), trace: Vec::new(), blocks: vec![(OB, mem.clone())] }], Deflate::Zlib);
         let save = Arc::new(crate::gpu::native_frame::file_host::Save::open(&dir).unwrap());
         let host = Arc::new(FileHost::new(save, 0).unwrap());
-        let table = Arc::new(LiveTable::new(Arc::new(super::arena::RunTable::new(vec![(OB, 0x1_0000)])), {
-            let mut live = super::arena::RangeSet::default();
+        let table = Arc::new(LiveTable::new(Arc::new(super::super::arena::RunTable::new(vec![(OB, 0x1_0000)])), {
+            let mut live = super::super::arena::RangeSet::default();
             live.add(OB, OB + 0x1_0000);
             live
         }));

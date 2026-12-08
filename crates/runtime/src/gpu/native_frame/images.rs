@@ -1063,6 +1063,9 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
 /// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
 const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
+/// Round 11 trace lines (DS_DESC11_DIAG), drained into the frame's notes.
+static DIAG11: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
 /// `depth` is the slice count of a 3D plan (1 for 2D, arrays and cubes): a 3D image fits only a 3D save of that depth, one
@@ -1280,8 +1283,11 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
         }
         _ => {
             let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
-            if saved.is_some() {
+            if let Some(t) = saved {
                 names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
+                if std::env::var_os("DS_DESC11_DIAG").is_some() {
+                    DIAG11.lock().push(format!("diag11 spec_differs {:#x} plan {:?} {}x{} L{} lv{} depth {} made {:?} view_last {} saved vkformat {} {}x{} L{} lv{} depth {} texel {:?} kind {:?}", p.base, p.format, p.width, p.height, p.layers, p.levels, p.depth, p.made, last, t.vkformat, t.width, t.height, t.layers, t.levels, t.depth, t.texel_bytes(), kind));
+                }
             }
             (done, None)
         }
@@ -1480,6 +1486,9 @@ struct WriteLedger {
     /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
     /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
     latest: BTreeMap<u64, u64>,
+    /// The same stamp by (surface, array layer): the latest recorded write that reached the layer. A layer no write of this frame
+    /// reached has none (0: older than every write of the frame). 16 bytes per layer written, one more map insert per layer written.
+    latest_layer: BTreeMap<(u64, u32), u64>,
     /// A (level, layer) a refused or skipped writer would have written since the last recorded write of it (a recorded
     /// write clears it: that command ran, and the contents are what the commands that ran left).
     refused: BTreeSet<(u64, u32, u32)>,
@@ -1527,7 +1536,11 @@ impl WriteLedger {
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
     fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.latest.insert(base, super::issue::arena::write_stamp());
+        let stamp = super::issue::arena::write_stamp();
+        self.latest.insert(base, stamp);
+        for y in layer_span(layers) {
+            self.latest_layer.insert((base, y), stamp);
+        }
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -4620,7 +4633,34 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect()
+        let mut out: Vec<String> = self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect();
+        out.extend(self.diag11_lines());
+        out
+    }
+
+    /// Replay text for the round 11 trace (DS_DESC11_DIAG): the surfaces that carry holes, with the facts the refusals read.
+    fn diag11_lines(&self) -> Vec<String> {
+        if std::env::var_os("DS_DESC11_DIAG").is_none() {
+            return Vec::new();
+        }
+        let mut bases: Vec<&u64> = self.surfaces.keys().collect();
+        bases.sort();
+        let mut out = Vec::new();
+        for b in bases {
+            let e = &self.surfaces[b];
+            if !(e.created_holes || e.incomplete || !e.pending.is_empty() || e.metadata) {
+                continue;
+            }
+            out.push(format!(
+                "diag11 surface {:#x} {:?} {:?} {}x{} L{} lv{} sw{} created_holes {} prior_shape_wrote {} incomplete {} native_made {} saved_gpu {} stale {} metadata {} pending {:?} range {:x?} layout_ok {} recorded {} overlap {:x?}",
+                b, e.made, e.format, e.width, e.height, e.layers, e.levels, e.sw_mode, e.created_holes, e.prior_shape_wrote, e.incomplete, e.native_made, e.saved_gpu, e.stale, e.metadata, e.pending, e.range, e.layout.is_ok(), self.ledger.is_recorded(*b), self.overlap.get(b)
+            ));
+            if out.len() >= 600 {
+                break;
+            }
+        }
+        out.extend(DIAG11.lock().iter().cloned());
+        out
     }
 
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {

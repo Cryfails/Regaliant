@@ -438,6 +438,34 @@ impl Written {
         at >= end
     }
 
+    /// The parts of `start..end` written by recorded work with a stamp above `stamp`, sorted and merged, each cut to the range; None
+    /// when a write of unknown extent (stamp 0) touched the range, since any byte of it may then be newer and no part can be told from
+    /// another. Work: one map walk over the entries inside the range.
+    pub fn newer_pieces(&self, start: u64, end: u64, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        if start >= end || !self.any.load(Ordering::Acquire) {
+            return Some(out);
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        for (&s, &(e, st)) in m.range(from..end) {
+            if e <= start {
+                continue;
+            }
+            if st == 0 {
+                return None;
+            }
+            if st > stamp {
+                let (a, b) = (s.max(start), e.min(end));
+                match out.last_mut() {
+                    Some(l) if l.1 == a => l.1 = b,
+                    _ => out.push((a, b)),
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Whether no byte of `start..end` was written by recorded work with a stamp above `stamp` (a write of unknown extent counts as newer:
     /// its stamp is 0 and it may have written any byte). Every write that touched the range is then older than `stamp`, or none did.
     /// Work: one map walk over the entries inside the range.
@@ -890,6 +918,8 @@ pub struct GpuArena {
     /// The GPU image texels the save holds for the session's first frame (`gimg-<i>.bin`), by base, several images at a base in
     /// the file's order; empty after that frame and for a save with none.
     gpu_images: HashMap<u64, Vec<SavedTexels>>,
+    /// The most bytes any image of `gpu_images` holds: no saved image's memory reaches further than this above its base.
+    gpu_reach_max: u64,
     /// What the frames of the session after the first carry of the texels in `gpu_images` (they are the session's start; the device
     /// holds them from then on, nothing loads them again): a skipped command of an earlier frame that may have written anywhere,
     /// the guest memory refused or skipped commands wrote, the surfaces they named, and the surfaces a command of an earlier
@@ -979,6 +1009,7 @@ impl GpuArena {
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
             gpu_images: HashMap::new(),
+            gpu_reach_max: 0,
             carry: GpuCarry::default(),
             subs: HashMap::new(),
             written: Arc::new(Written::tracked(host.versions())),
@@ -1115,6 +1146,7 @@ impl GpuArena {
             for t in save.gpu_images(frame)?.unwrap_or_default() {
                 self.gpu_images.entry(t.base).or_default().push(t);
             }
+            self.gpu_reach_max = self.gpu_images.values().flatten().map(|t| t.data.len() as u64).max().unwrap_or(0);
         }
         self.subs.clear();
         self.written = Arc::new(Written::tracked(self.vers.clone()));
@@ -1330,6 +1362,10 @@ impl Arena for GpuArena {
         self.written.newer_than(r.base, r.base.saturating_add(r.len), stamp)
     }
 
+    fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        self.written.newer_pieces(r.base, r.base.saturating_add(r.len), stamp)
+    }
+
     fn forward_source(&self, addr: u64) -> Option<u64> {
         self.written.forward_source(addr)
     }
@@ -1374,6 +1410,15 @@ impl Arena for GpuArena {
 
     fn note_synced(&self, base: u64) {
         self.synced.lock().insert(base);
+    }
+
+    fn gpu_image_reaching(&self, addr: u64) -> Option<u64> {
+        let synced = self.synced.lock();
+        let below = self.gpu_hole_bases.partition_point(|b| *b < addr);
+        // (Nearest base first; no base further below than the biggest saved image can reach.)
+        self.gpu_hole_bases[..below].iter().rev().take_while(|b| addr - **b < self.gpu_reach_max).find(|b| {
+            !synced.contains(b) && self.gpu_images.get(b).is_some_and(|v| v.iter().any(|t| **b + t.data.len() as u64 > addr))
+        }).copied()
     }
 
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {

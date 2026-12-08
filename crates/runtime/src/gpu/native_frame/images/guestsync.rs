@@ -29,6 +29,10 @@ pub(super) struct Homes {
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
+    /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
+    queries: [u64; 3],
+    /// The layers asked about, by verdict: the arena's, the image's, refused.
+    verdicts: [u64; 3],
 }
 
 /// Where the newest bytes of one layer of a surface are.
@@ -97,8 +101,28 @@ impl NativeImages {
         out
     }
 
+    /// The stamp of the latest recorded write of layer `layer` of the surface at `base` (0: none this frame; a volume is one layer).
+    fn layer_stamp(&self, base: u64, e: &Entry, layer: u32) -> u64 {
+        if e.volume {
+            self.ledger.latest.get(&base).copied().unwrap_or(0)
+        } else {
+            self.ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0)
+        }
+    }
+
     /// Where the newest bytes of layer `layer` of the surface at `base` are, and whether the image's can be given. See the module doc.
     fn layer_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
+        let v = self.layer_verdict_of(arena, base, e, layer);
+        let mut h = self.homes.lock();
+        h.verdicts[match v {
+            Verdict::Arena => 0,
+            Verdict::Image => 1,
+            Verdict::Refuse(_) => 2,
+        }] += 1;
+        v
+    }
+
+    fn layer_verdict_of(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
         let Some((lo, ss, layers)) = geometry(e) else { return Verdict::Arena };
         if layer >= layers {
             return Verdict::Arena;
@@ -110,11 +134,14 @@ impl NativeImages {
             return Verdict::Arena;
         }
         let lr = GuestRange { base: lo + u64::from(layer) * ss, len: ss };
-        let stamp = self.ledger.latest.get(&base).copied().unwrap_or(0);
+        let stamp = self.layer_stamp(base, e, layer);
         if arena.gpu_written_newer(lr, stamp) {
             return Verdict::Arena;
         }
-        if !arena.gpu_written_none_newer(lr, stamp) {
+        // Buffer writes newer than the layer's image write over only part of it: the image's bytes are the memory's outside those parts
+        // and the buffer's are inside them (`sync_to_arena_of` writes only the first). Writes of unknown extent give no parts: the order
+        // of the two homes cannot be proven.
+        if !arena.gpu_written_none_newer(lr, stamp) && arena.gpu_written_newer_pieces(lr, stamp).is_none() {
             return Verdict::Refuse(name::IMAGE_TWO_HOMES);
         }
         if e.metadata {
@@ -156,25 +183,41 @@ impl NativeImages {
     /// bytes there are not the memory's, and there is no layout to give an image's bytes by.
     fn uncovered_hole(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
         let end = r.base.saturating_add(r.len);
+        // A read that starts above the base of such an image, inside the memory its saved texels fill, meets it as well (the save carries
+        // no extent for it; the texels' tight bytes are a lower bound of its guest bytes).
+        if let Some(b) = arena.gpu_image_reaching(r.base) {
+            if self.over(b, b + 1).is_empty() {
+                return Some(Self::uncovered_name(arena, b));
+            }
+        }
         let mut from = r.base;
         while let Some(b) = arena.gpu_image_from(from) {
             if b >= end {
                 return None;
             }
             if self.over(b, b + 1).is_empty() {
-                return Some(match arena.save_hole_at(b) {
-                    Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
-                    _ => name::IMAGE_GUEST_LAYOUT_UNKNOWN,
-                });
+                return Some(Self::uncovered_name(arena, b));
             }
             from = b.checked_add(1)?;
         }
         None
     }
 
+    /// The refusal for the GPU-image memory at `b` that no surface of the store covers.
+    fn uncovered_name(arena: &dyn Arena, b: u64) -> &'static str {
+        match arena.save_hole_at(b) {
+            Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
+            _ => name::IMAGE_GUEST_LAYOUT_UNKNOWN,
+        }
+    }
+
     /// See [`ImageStore::guest_cut`].
     pub(super) fn guest_cut_of(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
         let end = base.saturating_add(super::super::compute::UNBOUNDED_MAX);
+        // A pointer inside the memory of a saved GPU image no surface of the store covers reads nothing of it (see `uncovered_hole`).
+        if arena.gpu_image_reaching(base).is_some_and(|b| self.over(b, b + 1).is_empty()) {
+            return Some(base);
+        }
         // The surfaces that reach above `base` inside the window a pointer can be bound to: the first of their layers above `base` whose
         // newest bytes are an image's is where the arena's bytes stop being the memory's.
         let mut best: Option<u64> = None;
@@ -223,7 +266,14 @@ impl NativeImages {
             return false;
         }
         let end = r.base.saturating_add(r.len);
-        self.over(r.base, end).into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.uncovered_hole(arena, r).is_some()
+        let over = self.over(r.base, end);
+        let met = !over.is_empty();
+        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.uncovered_hole(arena, r).is_some();
+        let mut h = self.homes.lock();
+        h.queries[0] += 1;
+        h.queries[1] += met as u64;
+        h.queries[2] += owed as u64;
+        owed
     }
 
     /// See [`ImageStore::guest_sync_refusal`].
@@ -289,7 +339,8 @@ impl NativeImages {
             base: u64,
             first_layer: bool,
             /// Per layer: the arena range, its buffer, and per mip the region and the kernel's words.
-            layers: Vec<(GuestRange, BufRef, Vec<(Region, [u32; 28])>)>,
+            /// (A layer whose bytes a newer buffer write holds in places is given in the parts the image owns: one set of words per part.)
+            layers: Vec<(GuestRange, BufRef, Vec<(Region, Vec<[u32; 28]>)>)>,
         }
         let mut copies: Vec<ToSync> = Vec::new();
         let mut staged = 0u64;
@@ -305,13 +356,31 @@ impl NativeImages {
                 }
                 let buf = io.arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
                 let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+                // The parts of the layer the image owns: the layer less what buffer writes newer than the image's own wrote (a layer none
+                // wrote over is one part). Ordered writes only: `layer_verdict` refused the layer otherwise.
+                let stamp = self.layer_stamp(*base, e, l);
+                let theirs = io.arena.gpu_written_newer_pieces(range, stamp).ok_or(name::IMAGE_TWO_HOMES)?;
+                let mut mine: Vec<(u64, u64)> = Vec::new();
+                let mut at = range.base;
+                for (a, b) in theirs {
+                    if a > at {
+                        mine.push((at - range.base, a - range.base));
+                    }
+                    at = at.max(b);
+                }
+                if at < range.base + ss {
+                    mine.push((at - range.base, ss));
+                }
+                if mine.is_empty() {
+                    continue;
+                }
                 let mut each = Vec::new();
                 for mip in 0..mips {
                     let m = &layout.mips[mip];
-                    let words = layout.device_words(mip, l, 0, ss).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+                    let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
                     let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
                     let region = Region { mip: mip as u32, layer: l, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
-                    staged += super::super::gpudetile::slot_bytes(words[7]);
+                    staged += super::super::gpudetile::slot_bytes(words[0][7]);
                     each.push((region, words));
                 }
                 layers.push((range, buf, each));
@@ -351,8 +420,10 @@ impl NativeImages {
             unsafe { c.device.cmd_copy_image_to_buffer(io.rec.cmd(), cp.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
             for (_, buf, each) in &cp.layers {
                 let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
-                for (r, w) in each {
-                    jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset, dst, words: *w });
+                for (r, ws) in each {
+                    for w in ws {
+                        jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset, dst, words: *w });
+                    }
                 }
             }
         }
@@ -375,7 +446,11 @@ impl NativeImages {
 
     /// The frame's sync line for the census (`ImageStore::fill_notes`).
     pub(super) fn sync_line(&self) -> String {
-        format!("guest_syncs: {} images, {} layers, {} guest bytes", self.syncs[0], self.syncs[1], self.syncs[2])
+        let h = self.homes.lock();
+        format!(
+            "guest_syncs: {} images, {} layers, {} guest bytes; buffer readers asked {}, over a registered surface {}, owing {}; layers judged: arena's {}, image's {}, refused {}",
+            self.syncs[0], self.syncs[1], self.syncs[2], h.queries[0], h.queries[1], h.queries[2], h.verdicts[0], h.verdicts[1], h.verdicts[2]
+        )
     }
 }
 

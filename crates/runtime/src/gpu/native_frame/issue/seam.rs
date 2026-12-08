@@ -353,6 +353,20 @@ pub trait Arena {
     fn gpu_written_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
         false
     }
+    /// The parts of `r` written through a buffer by recorded device work with a stamp above `stamp`, sorted and merged: the bytes a
+    /// write recorded after `stamp` left in the buffer's hands. None when a write of unknown extent may have touched `r` (no part can
+    /// be told from another). The default says none (an arena that keeps no stamps).
+    fn gpu_written_newer_pieces(&self, _r: GuestRange, _stamp: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+    /// The base of the GPU-image memory of the save (a save hole of the GPU-image kinds with texels of the old core's image) that lies
+    /// below `addr` and whose texels alone reach past it: `addr` is inside that image's memory. The saved texels are the image's tight rows,
+    /// so the image's guest bytes (padded to its tiles, with the whole mip chain) reach at least that far: this is a lower bound of the
+    /// extent the save carries none of. A base whose guest bytes the device holds as the image's (`note_synced`) is not named. The
+    /// default says none.
+    fn gpu_image_reaching(&self, _addr: u64) -> Option<u64> {
+        None
+    }
     /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
     /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
     fn non_resident(&self, _r: GuestRange) -> bool {

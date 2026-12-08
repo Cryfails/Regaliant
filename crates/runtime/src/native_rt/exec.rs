@@ -1769,7 +1769,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
         "skiploads" => &AB_SKIP_LOADS,
         "skiptakes" => &AB_SKIP_TAKES,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes)")),
+        "nolock" => &AB_NOLOCK,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3306,7 +3307,28 @@ pub static AB_SKIP_TAKES: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 /// counts at the last A/B phase's start.
 static LOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static TAKES_SKIPPED: AtomicU64 = AtomicU64::new(0);
-static BOUNDS_AT_PHASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static BOUNDS_AT_PHASE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `native set nolock 0|1` (a bound, off by default, the picture perhaps wrong while on): the
+/// programs `DS_NATIVE_NOLOCK_PROGS` names (`<hash>+<hash>`; by default the six heaviest of the
+/// frame's last part at the main walk's heaviest spot, NATIVE-FINDINGS.md 2026-12-08) dispatched
+/// through pipelines translated without lockstep mode (`Spec::lockstep_off`), so their GPU time
+/// bounds what a lane model without the workgroup's votes and barriers could give them.
+pub static AB_NOLOCK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The dispatches made through those forms.
+static NOLOCK_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+/// A nolock form's pipeline key: its class key with these bits flipped.
+const NOLOCK_KEY: u64 = 0x6e6f_6c6f_636b_0001;
+
+/// Whether `AB_NOLOCK` takes program `hash` (`DS_NATIVE_NOLOCK_PROGS`).
+fn nolock_for(hash: u64) -> bool {
+    static SET: OnceLock<Vec<u64>> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_NOLOCK_PROGS").unwrap_or_else(|_| "b65ee39a31c6fa92+52d0f685f98e5777+61c638df4c69edb5+923c122b30d4a7d1+7761ec896045ec47+316f99af574ae9c2".into());
+        v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()
+    });
+    set.contains(&hash)
+}
 
 /// `shadow::SKIPPED` at the last A/B phase's start.
 static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -15707,7 +15729,7 @@ impl Run {
                         let now = v.load(Ordering::Relaxed);
                         now.saturating_sub(BOUNDS_AT_PHASE[k].swap(now, Ordering::Relaxed))
                     };
-                    let (lo, ta) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED));
+                    let (lo, ta, nk) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED), bound(2, &NOLOCK_DISPATCHES));
                     if f0 > 0 {
                         let mut more = String::new();
                         if dropped > 0 {
@@ -15718,6 +15740,9 @@ impl Run {
                         }
                         if ta > 0 {
                             more += &format!(", {:.0} takes a flip left out by skiptakes", ta as f64 / n as f64);
+                        }
+                        if nk > 0 {
+                            more += &format!(", {:.1} dispatches a flip without lockstep by nolock", nk as f64 / n as f64);
                         }
                         crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
@@ -17771,7 +17796,12 @@ impl Run {
         let mut classes = std::mem::take(&mut self.cls_bufs[2]);
         self.image_classes_into(&d.prog.layout, d.rec.words(), &mut classes);
         variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
-        let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes));
+        // (`native set nolock`: the listed programs through their forms without lockstep mode.)
+        let nolock = AB_NOLOCK.load(Ordering::Relaxed) == 1 && nolock_for(d.prog.hash);
+        if nolock {
+            NOLOCK_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes) ^ if nolock { NOLOCK_KEY } else { 0 });
         // (Small direct dispatches of a program seen `STREAK_BATCH` times in a row: its batched
         // pipeline, their runs one dispatch each, `Exec::dispatch`; `DS_NATIVE_EXEC_RUNS=0`: none.)
         let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
@@ -17787,7 +17817,7 @@ impl Run {
         } else {
             self.streak.1 = 0;
         }
-        let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
+        let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey) && !nolock;
         // (A batched pipeline not made yet and not done on a worker: begun there, the dispatch made
         // alone through the program's own pipeline meanwhile, the batched one taken at a later
         // dispatch once done. A run only saves work: nothing waits for one (NATIVE-DESIGN.md 9:
@@ -17813,7 +17843,7 @@ impl Run {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
-        if general_on() && !self.pipes.contains_key(&key) {
+        if general_on() && !nolock && !self.pipes.contains_key(&key) {
             let gclasses = general_of(d.prog, &classes);
             if gclasses != classes {
                 let k = PreKey::Cs(key);
@@ -17842,8 +17872,11 @@ impl Run {
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Cs(key));
             // (Kept for the preparation of later runs, `prep`.)
-            super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
-            let spec = self.pipe_spec(&d, &classes, batched);
+            if !nolock {
+                super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
+            }
+            let mut spec = self.pipe_spec(&d, &classes, batched);
+            spec.lockstep_off |= nolock;
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
             let (began, seen) = self.prebuild.as_ref().map_or((None, false), |p| (p.began.get(&PreKey::Cs(key)).copied(), p.seen.contains(&d.prog.id)));

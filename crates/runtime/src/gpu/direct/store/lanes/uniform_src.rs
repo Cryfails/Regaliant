@@ -86,6 +86,11 @@ fn sgpr_def(i: &Inst) -> Option<(u16, u16, bool)> {
             }
             // A compare writes a lane mask (VCC or its SGPR pair), a carry form writes VCC or its SGPR pair, `v_div_scale`
             // writes a mask: none is wave-uniform.
+            // `v_cmpx_*` writes EXEC and no SGPR pair (RDNA2 ISA 6.2.2: "All V_CMPX instructions write the result of their
+            // comparison (one bit per thread) the EXEC mask"; the carry and compare destinations below are VCC or an SGPR pair).
+            if name.starts_with("v_cmpx") {
+                return None;
+            }
             if i.enc == Enc::Vopc {
                 return Some((i.sdwa_sdst().unwrap_or(106), 2, false));
             }

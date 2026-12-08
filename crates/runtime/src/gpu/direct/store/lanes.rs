@@ -328,7 +328,11 @@ fn may_write_sgpr_pair(i: &Inst, x: u16) -> bool {
         Enc::Smem => i.sdst() <= x + 1 && i.sdst() + 15 >= x,
         Enc::Vop1 => name == "v_readfirstlane_b32" && hits(i.vdst()),
         Enc::Vop2 => i.base_name().is_none() || (vcc && (name.contains("_co_") || name.contains("addc") || name.contains("subb"))),
-        Enc::Vopc => vcc || matches!(i.ext, Ext::Sdwa(_)),
+        // An SDWA compare writes the pair its SD field names (SD = 0: VCC, 1: the SDST SGPR; RDNA2 ISA 13.3, Table 89, SDWAB); the others write VCC.
+        Enc::Vopc => match i.ext {
+            Ext::Sdwa(_) => hits(i.sdwa_sdst().unwrap_or(106)),
+            _ => vcc,
+        },
         Enc::Vop3 | Enc::Vop3p => {
             i.base_name().is_none()
                 || ((name.starts_with("v_cmp") || name.starts_with("v_readlane") || name.starts_with("v_readfirstlane")) && hits(i.vdst()))
@@ -949,6 +953,25 @@ mod tests {
     }
 
     #[test]
+    fn an_sdwa_compare_into_another_pair_keeps_the_exec_pair_fact() {
+        // The game's reduction (cs with `s_mov_b64 exec, vcc`, an SDWA compare into s[42:43], readlanes, `s_orn2_saveexec_b64 vcc, vcc`): the
+        // compare's SDST (SD = 1) is s42, so VCC still equals EXEC; with SD = 0 it writes VCC itself and the fact is dropped.
+        let sdwa_cmp = |sd: bool, sdst: u32| {
+            let mut w = asm::vopc("v_cmp_lt_f32", 249, v(6));
+            // SDWAB: SRC0 [7:0], SDST [14:8], SD [15], SRC0_SEL [18:16] (6 = dword), SRC1_SEL [26:24] (6 = dword).
+            w.push(1 | sdst << 8 | u32::from(sd) << 15 | 6 << 16 | 6 << 24);
+            w
+        };
+        let block = |extra: Vec<u32>| {
+            let head = [asm::sop1("s_mov_b64", EXEC, VCC), extra, asm::sop1("s_orn2_saveexec_b64", VCC, VCC)].concat();
+            with(head, reduce())
+        };
+        assert_eq!(refused(&block(sdwa_cmp(true, 42)), true, 64), None);
+        assert_eq!(refused(&block(sdwa_cmp(true, 106)), true, 64).as_deref(), Some(SHR1));
+        assert_eq!(refused(&block(sdwa_cmp(false, 42)), true, 64).as_deref(), Some(SHR1));
+    }
+
+    #[test]
     fn an_addtid_form_takes_any_offset_and_any_known_m0_inside_the_lds() {
         let addtid = |head: Vec<u32>, off0: u32, off1: u32| with(head, asm::ds("ds_write_addtid_b32", 0, 1, 0, off0, off1));
         let m0_is = |value: u32| asm::sopk("s_movk_i32", M0, value);
@@ -1072,6 +1095,11 @@ mod tests {
         let p = with(vec![], [asm::vopc("v_cmpx_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, k(5)), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
         assert_eq!(scan(&decode(&p), true, 64, 0).first_lane_uniform.len(), 1);
         let p = with(vec![], [asm::vopc("v_cmpx_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, k(5)), asm::sop1("s_mov_b64", EXEC, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert!(scan(&decode(&p), true, 64, 0).first_lane_uniform.is_empty());
+        // A v_cmpx writes EXEC and no SGPR pair (RDNA2 ISA 6.2.2): an SGPR (here VCC) that was one value stays one. A v_cmp writes VCC.
+        let p = with(vec![], [asm::vopc("v_cmpx_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
+        assert_eq!(scan(&decode(&p), true, 64, 0).first_lane_uniform.len(), 1);
+        let p = with(vec![], [asm::vopc("v_cmp_lt_u32", ZERO, v(0)), asm::vop1("v_mov_b32", 3, VCC), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());
         assert!(scan(&decode(&p), true, 64, 0).first_lane_uniform.is_empty());
         // A compare of uniform values is one mask: a v_cndmask by it is one value.
         let p = with(vec![], [asm::vopc("v_cmp_lt_u32", k(3), v(5)), asm::vop1("v_mov_b32", 5, k(9)), asm::vopc("v_cmp_lt_u32", k(3), v(5)), asm::vop2("v_cndmask_b32", 3, k(1), v(5)), asm::vop1("v_readfirstlane_b32", 7, v(3))].concat());

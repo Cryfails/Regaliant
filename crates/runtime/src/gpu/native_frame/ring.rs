@@ -4,9 +4,10 @@
 //! Layout (little endian). Header, 16 bytes: `{count, cap, overflow, frame}`. Then `cap` entries of 32 bytes each:
 //! `{seq u32, code u32, addr u64, detail u32, kind u32, extra u64}`. A shader takes a slot with one atomic add on
 //! `count`; a slot at or past `cap` is not written and sets `overflow` instead (to the sequence number of the first command that
-//! found the ring full, plus one). After the entries come the claim table's `CLAIM_SLOTS` words
-//! (`rdna::translate::ring::claim_key`): a shader names a refusal only when it is the first to claim the refusal's key, so the ring holds
-//! one entry for each distinct refusal of a frame, not one for each lane that hit it. The table is zeroed with the header at frame start.
+//! found the ring full, plus one). After the entries come the claim table's `CLAIM_SLOTS` slots of 16 bytes
+//! (`rdna::translate::ring::claim`): a shader names a refusal only when it is the first to claim the refusal's whole tuple (sequence number,
+//! queue, code, detail: every value of each, 32 bits kept in the slot), so the ring holds one entry for each distinct refusal of a frame,
+//! not one for each lane that hit it. The table is zeroed with the header at frame start (`CLAIM_BYTES`: 128 KiB, one fill).
 //!
 //! * `seq` is the command's sequence number (the walk's `At::seq`) and `detail` is its queue (`At::queue`).
 //! * `kind` is [`KIND_HOLE`] or [`KIND_USE`]. A HOLE entry is a refusal and becomes a named hole. A USE entry records
@@ -32,7 +33,7 @@ pub const HEADER_BYTES: usize = rdna::translate::ring::HEADER_BYTES as usize;
 pub const ENTRY_BYTES: usize = rdna::translate::ring::ENTRY_BYTES as usize;
 /// Entries the ring holds (a clean frame has none).
 pub const CAP: u32 = 4096;
-/// Bytes of the claim table that follows the entries (`rdna::translate::ring::CLAIM_BYTES`).
+/// Bytes of the claim table that follows the entries (`rdna::translate::ring::CLAIM_BYTES`: `CLAIM_SLOTS` slots of `CLAIM_SLOT_BYTES`).
 pub const CLAIM_BYTES: usize = rdna::translate::ring::CLAIM_BYTES as usize;
 /// Bytes of the header and the entries: what the host reads (the claim table is the shaders' own).
 pub const READ_BYTES: usize = HEADER_BYTES + CAP as usize * ENTRY_BYTES;
@@ -280,7 +281,7 @@ impl Ring {
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
         unsafe {
             c.device.cmd_update_buffer(cb, self.buffer, 0, &h);
-            // The claim table, after the entries: one fill of CLAIM_BYTES (32 KiB) a frame.
+            // The claim table, after the entries: one fill of CLAIM_BYTES (128 KiB) a frame.
             c.device.cmd_fill_buffer(cb, self.buffer, READ_BYTES as u64, CLAIM_BYTES as u64, 0);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }
@@ -406,7 +407,7 @@ mod tests {
         use rdna::translate::ring as rg;
         let cap = u32_at(ring, 4);
         for _ in 0..lanes {
-            if rg::claim(table, rg::claim_key(seq, Some(queue), code, addr, extra)) {
+            if rg::claim(table, seq, queue, code, rg::claim_detail(code, addr, extra)) {
                 continue;
             }
             let slot = u32_at(ring, 0);
@@ -437,7 +438,7 @@ mod tests {
     /// of one refusal take one slot and no overflow; the entries are the same refusals the reader names, the CPU's notes included.
     #[test]
     fn a_hundred_thousand_lanes_of_one_refusal_take_one_slot() {
-        let mut table = vec![0u32; rdna::translate::ring::CLAIM_SLOTS as usize];
+        let mut table = vec![0u32; (rdna::translate::ring::CLAIM_BYTES / 4) as usize];
         let mut ring = empty_ring(8);
         lanes_name(&mut table, &mut ring, 50006, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4, 100_000);
         assert_eq!(u32_at(&ring, 0), 1);
@@ -461,7 +462,7 @@ mod tests {
     /// that asked for a slot and the first command that found the ring full.
     #[test]
     fn more_distinct_refusals_than_slots_still_overflow_and_say_where() {
-        let mut table = vec![0u32; rdna::translate::ring::CLAIM_SLOTS as usize];
+        let mut table = vec![0u32; (rdna::translate::ring::CLAIM_BYTES / 4) as usize];
         let mut ring = empty_ring(4);
         for entry in 0..6u32 {
             lanes_name(&mut table, &mut ring, 100 + entry, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, entry, 50);
@@ -471,6 +472,37 @@ mod tests {
         assert_eq!(h.len(), 5);
         let over = h.last().unwrap();
         assert_eq!((over.name.as_str(), over.addr, over.detail), (RING_OVERFLOW, 6, Some(104)));
+    }
+
+    /// The refusals the claim's earlier key could not hold (a sequence number past 2^17, a detail of 256 or more, a queue past 6, a code
+    /// with no number) are claimed once like any other: each takes one slot however many lanes hit it, and a ring too small for them says
+    /// `ring_overflow` with the count of the refusals that asked and the first command that found the ring full.
+    #[test]
+    fn refusals_of_every_width_are_claimed_once_and_overflow_keeps_the_count_and_the_first_command() {
+        let mut table = vec![0u32; (rdna::translate::ring::CLAIM_BYTES / 4) as usize];
+        let mut ring = empty_ring(4);
+        let wide: [(u32, u32, u32, u32, u32); 6] = [
+            (1 << 20, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4),
+            (u32::MAX, 0x50, CODE_IMAGE_TABLE_ENTRY, 0, 4),
+            (7, 9, CODE_IMAGE_TABLE_ENTRY, 0, 300),
+            (7, 9, CODE_IMAGE_TABLE_ENTRY, 0, u32::MAX),
+            (8, 9, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 0xFFFF_0000, 0),
+            (9, u32::MAX - 1, CODE_GLOBAL_OUT_OF_EXTENT, 0x40, u32::MAX),
+        ];
+        for &(seq, queue, code, addr, extra) in &wide {
+            lanes_name(&mut table, &mut ring, seq, queue, code, addr, extra, 1000);
+        }
+        // Six distinct refusals, six asks, four entries; the first command that found the ring full is the fifth.
+        assert_eq!((u32_at(&ring, 0), u32_at(&ring, 8)), (6, 9));
+        let h = holes_from_bytes(&ring);
+        assert_eq!(h.len(), 5);
+        let over = h.last().unwrap();
+        assert_eq!((over.name.as_str(), over.addr, over.detail), (RING_OVERFLOW, 6, Some(8)));
+        // The same lanes again name nothing: the count stays.
+        for &(seq, queue, code, addr, extra) in &wide {
+            lanes_name(&mut table, &mut ring, seq, queue, code, addr, extra, 1000);
+        }
+        assert_eq!(u32_at(&ring, 0), 6);
     }
 
     #[test]

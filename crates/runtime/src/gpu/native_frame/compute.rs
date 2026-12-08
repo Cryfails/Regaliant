@@ -1217,7 +1217,7 @@ pub(super) struct Placed {
 enum Bound {
     /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
     /// view's range in bytes); it has no descriptor and no address entry.
-    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(vk::Format, u64, u32)> },
+    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(Option<(vk::Format, u64)>, u32)> },
     Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
@@ -2165,13 +2165,15 @@ impl SeamCompute {
                         (Err(n), _, true) => return Err(Why::at(n, base)),
                         (Ok(f), Some(v), true) if f.has_form(i, rdna::translate::fmtplan::Form::Texel) => {
                             let (class, _) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
-                            let storage = super::bindless::array_kind(slot.binding) == Some(super::bindless::ArrayKind::Storage);
+                            // (Storage when the code stores through the resource: the translator's rule, `fmtplan::FormatPlan::texel_of`; every row
+                            // of the resource is of that kind, which the row of the view's class is checked against below.)
+                            let (_, storage) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
                             // (An empty range has no buffer: no view is made, the table's null slot is bound, `texel_view`.)
                             let buf_offset = placed.buf.map_or(0, |b| b.offset);
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
+                            let (bind, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
                                 // (A texel buffer refusal names its V# and accesses once, where the dispatch is refused: the census gives the name only.)
                                 crate::info!(
                                     "DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {}",
@@ -2189,7 +2191,23 @@ impl SeamCompute {
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
-                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead, v.unchecked())))
+                            match bind {
+                                super::fmtbuf::TexelBind::View { format, range } => {
+                                    // The row of the view's class is of the kind the view is made for (a mismatch is the store's own).
+                                    if texel_binding.is_some_and(|b| super::bindless::array_kind(b) != Some(if storage { super::bindless::ArrayKind::Storage } else { super::bindless::ArrayKind::Sampled })) {
+                                        return Err(Why::at(super::draw::refusal::STORE_BINDINGS_DIFFER, base));
+                                    }
+                                    Some((Some((format, range)), super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead, v.unchecked())))
+                                }
+                                // A raw texel buffer is read by the resource's device address: a program that reads its buffers through
+                                // descriptors has no such access.
+                                super::fmtbuf::TexelBind::Raw { layout } => {
+                                    if !addressed {
+                                        return Err(Why::at(super::fmtbuf::refusal::FORMAT_UNSUPPORTED, base));
+                                    }
+                                    Some((None, super::fmtbuf::bind_word_raw((class == NumClass::Any).then(|| view_class.code()), info.swizzle, layout, v.unchecked())))
+                                }
+                            }
                         }
                         (Ok(_), _, true) => None,
                     };
@@ -2458,20 +2476,23 @@ impl SeamCompute {
                             }
                         }
                     }
-                    Bound::Buffer { res, binding, placed, back, texel: Some((format, range, class_word)), .. } => {
+                    Bound::Buffer { res, binding, placed, back, texel: Some((view, class_word)), .. } => {
                         // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
+                        // A raw texel buffer has none: its bind word says so and the shader reads the range by its address.
                         // (An empty range, `range` 0: slot 0 of the array, the null descriptor: reads 0, stores are dropped.)
-                        let index = if *range == 0 {
-                            0
-                        } else {
-                            let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
-                            let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
-                            if slot.binding != *binding {
-                                return Err(Why::new(super::bindless::BINDING_DIFFERS));
-                            }
-                            slot.index
-                        };
-                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = index;
+                        if let Some((format, range)) = view {
+                            let index = if *range == 0 {
+                                0
+                            } else {
+                                let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
+                                let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
+                                if slot.binding != *binding {
+                                    return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                                }
+                                slot.index
+                            };
+                            block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = index;
+                        }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *class_word;
                     }
                     // A storage image bound per mip level: each level's view is an element of the table's storage array, and the mip block
@@ -3186,7 +3207,12 @@ impl CsGpu for VkGpu {
 
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
         let c = crate::gpu::vk::ctx();
+        super::fmtbuf::log_card_buffer_formats();
         let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
+        // A texel buffer view has the usage of its buffer unless it names its own (VK_KHR_maintenance5), and the arena's buffers have
+        // both texel usages: without maintenance5 the format must serve both (VUID-VkBufferViewCreateInfo-format-08779, see `bindless::texel`).
+        let both = vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER;
+        let features = if !c.maintenance5 && features.intersects(both) { features | both } else { features };
         p.buffer_features.contains(features)
     }
 }

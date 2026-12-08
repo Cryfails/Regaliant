@@ -49,6 +49,13 @@ pub mod refusal {
     pub const TEXEL_UNAVAILABLE: &str = "texel_buffer_unavailable";
     /// A V# range shorter than one element of its format: a view of it has no texel.
     pub const TEXEL_RANGE_EMPTY: &str = "texel_range_empty";
+    /// A store through a raw texel buffer (`texel_view`: the card has no texel buffer of the format for the use) of a scaled format
+    /// (USCALED, SSCALED): the float to integer conversion of a store is defined by no source the translator follows (Vulkan has
+    /// the integer to float conversion of a scaled format only, a vertex input one; the RDNA 2 ISA gives none for a store).
+    pub const TEXEL_SCALED_STORE_UNDEFINED: &str = "texel_scaled_store_undefined";
+    /// A raw texel buffer (`texel_view`) of elements smaller than a dword over a range that is not a whole number of dwords: the last
+    /// element's dword would reach past the V#'s range, which the shader's range check does not allow (a load would read 0 there).
+    pub const TEXEL_RAW_RANGE_NOT_DWORD: &str = "texel_raw_range_not_dword";
 }
 
 /// A V#'s format as the card's unit takes it.
@@ -319,10 +326,47 @@ pub fn view_lead(l: &Limits, storage: bool, element: u32, offset: u64) -> Option
     (1..=a).find(|k| k * bytes <= offset && (offset - k * bytes) % a == 0)
 }
 
+/// Logs once per run which buffer formats of the translator's mapping (`vulkan`, every unified format with a Vulkan format) the card lacks
+/// for each texel buffer use: a line per format that lacks the uniform texel buffer feature, the storage texel buffer feature or both, and
+/// a summary line (Vulkan, `VkFormatProperties::bufferFeatures`, `VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT` and
+/// `VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT`). Cost: one format query per mapped format, once.
+pub fn log_card_buffer_formats() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let c = crate::gpu::vk::ctx();
+        let (mut no_uniform, mut no_storage) = (Vec::new(), Vec::new());
+        for id in 0..=255u16 {
+            let Some(vkf) = vulkan(id) else { continue };
+            let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, vkf) }.buffer_features;
+            let uniform = features.contains(vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER);
+            let storage = features.contains(vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER);
+            let raw = rdna::translate::fmtplan::raw_word_of(id).is_some();
+            if !uniform || !storage {
+                let name = format::gfx10(id).map_or("?", |f| f.name);
+                crate::info!("card buffer formats: unified {id} {name} ({vkf:?}): uniform texel buffer {}, storage texel buffer {}, raw route {}", if uniform { "yes" } else { "NO" }, if storage { "yes" } else { "NO" }, if raw { "yes" } else { "no" });
+            }
+            if !uniform {
+                no_uniform.push(id);
+            }
+            if !storage {
+                no_storage.push(id);
+            }
+        }
+        crate::info!("card buffer formats: lacking the uniform texel buffer {no_uniform:?}; lacking the storage texel buffer {no_storage:?}; maintenance5 {}", c.maintenance5);
+    });
+}
+
 /// The checks of one texel buffer binding: a V# range (`range` bytes at `offset` in its buffer) used by accesses at `offsets`
 /// (their constant byte offsets) with the V#'s `stride`, in a format of `m`. Checked in this order, each its own name. Returns the
 /// elements the view starts before the V#'s range (`view_lead`).
 pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset: u64, range: u64, offsets: &[u32], stored_comps: Option<u8>) -> Result<u64, &'static str> {
+    texel_binding_as(l, storage, m, stride, offset, range, offsets, stored_comps, false)
+}
+
+/// `texel_binding` for a raw texel buffer (`raw`: read and written by device address, no view): no view offset alignment or element
+/// count limit applies, and the range's offset in its buffer is a multiple of 4 (the shader accesses dwords of it).
+#[allow(clippy::too_many_arguments)]
+pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset: u64, range: u64, offsets: &[u32], stored_comps: Option<u8>, raw: bool) -> Result<u64, &'static str> {
     // A stride of 0 adds no index term to the address (RDNA 2 ISA, Table 37, swizzle enable: "else linear (stride * index +
     // offset)") and counts NUM_RECORDS in bytes ("In units of stride if (stride >= 1), else in bytes"): the access is of the element at
     // the constant offset, whatever the index. A stride that is a whole number of elements is an index scale (the record `stride`
@@ -335,8 +379,17 @@ pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset:
     if offsets.iter().any(|o| o % m.bytes != 0) {
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
     }
-    let lead = view_lead(l, storage, m.bytes, offset).ok_or(refusal::TEXEL_OFFSET_ALIGNMENT)?;
-    if (range + lead * u64::from(m.bytes)) / u64::from(m.bytes) > u64::from(l.max_texel_elements) {
+    let lead = if raw {
+        // The shader reads and writes the dwords of the range (an access of a dword is 4-byte aligned, Vulkan, `OpLoad` and `OpStore` with
+        // `Aligned 4` on a `PhysicalStorageBuffer` pointer), so the range starts at a multiple of 4 whatever the component size.
+        if offset % 4 != 0 {
+            return Err(refusal::TEXEL_OFFSET_ALIGNMENT);
+        }
+        0
+    } else {
+        view_lead(l, storage, m.bytes, offset).ok_or(refusal::TEXEL_OFFSET_ALIGNMENT)?
+    };
+    if !raw && (range + lead * u64::from(m.bytes)) / u64::from(m.bytes) > u64::from(l.max_texel_elements) {
         return Err(refusal::TEXEL_RANGE_OVER_LIMIT);
     }
     // The ISA gives a store with fewer data components than the format has no meaning for the rest: not guessed.
@@ -356,16 +409,33 @@ pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtp
     Ok(())
 }
 
+/// How a V#'s texel accesses reach memory (`texel_view`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TexelBind {
+    /// A texel buffer view of the V#'s range (`bytes` from the view's start) in this Vulkan format.
+    View { format: vk::Format, range: u64 },
+    /// No view: the card offers no texel buffer of the V#'s format for the use, so the shader reads and writes the V#'s range as a raw
+    /// buffer by device address with the format's own unpack and pack (`rdna::translate::fmtplan::raw_word`); the layout field.
+    Raw { layout: u32 },
+}
+
 /// The texel buffer view a V# gives the accesses of a resource: its Vulkan format and the view's range in bytes (the whole elements
 /// of the V#'s range). Refused by name before any view is made (`texel_binding`, the format mapping, the class the code uses the value
 /// as against the V#'s format's (`Any`: the V#'s own, returned), the device's format features for a sampled or a storage texel buffer). `mine`: the resource's
 /// accesses; `stride`, `len`, `offset`: the V#'s stride and range and the range's offset in its device buffer. The draw and the
 /// dispatch both make their views here.
+///
+/// A format the device does not offer for the use (`supports`: the format's buffer features hold the sampled or storage texel buffer
+/// bit, and with no maintenance5 both) is not refused when the translator can meet it as a raw buffer (`TexelBind::Raw`): the
+/// native route for a typed element a card's texel units lack, read as the format's dwords and converted by the format's own
+/// rule. A load or a store of any format whose components are 8, 16 or 32 bits of one size or whose layout is a packed one
+/// (`fmtplan::raw_word_of`; a store of a scaled one is `texel_scaled_store_undefined`). The formats the device offers keep their view.
+/// Any other format is `buffer_format_unsupported`.
 #[allow(clippy::too_many_arguments)]
 pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
-) -> Result<(vk::Format, u64, NumClass, TexelInfo), &'static str> {
+) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
     if swizzled(v) {
         return Err(refusal::SWIZZLED_ADDRESSING);
     }
@@ -377,6 +447,7 @@ pub fn texel_view(
     // channels of the MTBUF access too. Any other mix of formats and a non-identity DST_SEL has no one view.
     let all_own = mine.iter().all(|t| t.own_format.is_some());
     let mixed = own.is_some() && !all_own;
+    let unified = own.unwrap_or(u16::from(v.format));
     let m = if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
         if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format))) {
             return Err(refusal::SWIZZLE_UNSUPPORTED);
@@ -386,7 +457,7 @@ pub fn texel_view(
         let word = if by_v.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { by_v.swizzle };
         Mapped { swizzle: word, ..plain }
     } else {
-        map_used(own.unwrap_or(u16::from(v.format)), if all_own { IDENTITY } else { v.dst_sel }, used)?
+        map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?
     };
     let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
     // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
@@ -399,26 +470,43 @@ pub fn texel_view(
         return Err(refusal::TEXEL_CLASS_MISMATCH);
     }
     let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
-    if !supports(m.format, want) {
-        return Err(refusal::FORMAT_UNSUPPORTED);
-    }
+    let raw = if supports(m.format, want) {
+        None
+    } else {
+        // The device has no texel buffer of the format for the use: the raw route, when the translator has the format's layout.
+        let (layout, kind) = rdna::translate::fmtplan::raw_word_of(unified).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+        use rdna::translate::fmtplan::RawKind;
+        if mine.iter().any(|t| t.store) && matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
+            return Err(refusal::TEXEL_SCALED_STORE_UNDEFINED);
+        }
+        Some(layout)
+    };
     let bytes = u64::from(m.bytes);
-    // A V# that does not check the byte offset (`Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound as far as the arena run behind its
-    // base (`len`), which may be more than the device's most texel elements: the view holds the most it may (less the elements a view's
-    // offset alignment may start early, `view_lead`) and a lane past it names itself (`rdna::translate::FMT_UNCHECKED`). Any other V# whose
+    // A V# that does not check the byte offset (`Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound as the bytes the program's own
+    // address math reaches, or the arena run behind its base where that is not proven (`len`, the caller's one rule for every access form).
+    // A view holds at most the device's most texel elements (less the elements a view's offset alignment may start early, `view_lead`), and
+    // a lane past what is held names itself (`rdna::translate::FMT_UNCHECKED`); the raw route has no element limit. Any other V# whose
     // range is over the limit is the named refusal `texel_binding` gives.
-    let len = if v.unchecked() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
+    let len = if v.unchecked() && raw.is_none() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
+    // (An element smaller than a dword is read as part of its dword by the raw route: the range holds whole dwords, or the last one is cut.)
+    if raw.is_some() && m.bytes < 4 && len % 4 != 0 {
+        return Err(refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+    }
     let range = len / bytes * bytes;
     // A range that holds no whole element has no view to make: every access of it is out of range (RDNA 2 ISA, Tables 33 and 35: a load
     // reads 0, 1 where DST_SEL is SEL_1; a store is dropped), which is what the table's null slot gives (Vulkan robustness2
     // `nullDescriptor`: reads return zero, writes are discarded; the shader's count word is 0). The caller binds that slot (`range` 0).
+    // The raw route has no null slot: its empty range is named.
     if range == 0 {
+        if raw.is_some() {
+            return Err(refusal::TEXEL_RANGE_EMPTY);
+        }
         let info = TexelInfo { stride: m.bytes, index_scale: if stride == 0 { 0 } else { stride / m.bytes }, count: 0, bound: 0, swizzle: m.swizzle, lead: 0, back: 0 };
-        return Ok((m.format, 0, m.class, info));
+        return Ok((TexelBind::View { format: m.format, range: 0 }, m.class, info));
     }
     let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
     let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
-    let lead = texel_binding(l, storage, &m, stride, offset, len, &offsets, stored)?;
+    let lead = texel_binding_as(l, storage, &m, stride, offset, len, &offsets, stored, raw.is_some())?;
     // The view starts `lead` elements before the V#'s range when the V#'s offset is not one a view may have (`view_lead`).
     let back = lead * bytes;
     // What the shader's bind block says of the resource: the element's size, the count of valid elements (the V#'s records, each
@@ -430,8 +518,14 @@ pub fn texel_view(
     let records_in = |n: u64| if v.unchecked() { n.min(u64::from(v.index_limit())) } else { n };
     let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, records_in(len / u64::from(stride)) * u64::from(stride / m.bytes)) };
     let bound = if v.unchecked() { (range / bytes).min(u64::from(u32::MAX)) as u32 } else { 0 };
-    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, bound, swizzle: m.swizzle, lead: lead as u32, back };
-    Ok((m.format, range + back, m.class, info))
+    // (A raw route applies the swizzle the unit's own BGRA twin format would have: the data is in the V#'s own component order.)
+    let swizzle = if raw.is_some() && m.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { m.swizzle };
+    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, bound, swizzle, lead: lead as u32, back };
+    let bind = match raw {
+        Some(layout) => TexelBind::Raw { layout },
+        None => TexelBind::View { format: m.format, range: range + back },
+    };
+    Ok((bind, m.class, info))
 }
 
 /// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them).
@@ -490,6 +584,15 @@ pub fn srgb_unorm(f: vk::Format) -> Option<vk::Format> {
 pub fn srgb_word(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch]) -> u32 {
     let srgb = format::gfx10(u16::from(v.format)).is_some_and(|f| f.num == Num::Srgb);
     u32::from(srgb && mine.iter().any(|a| a.own_format.is_none())) << rdna::translate::FMT_SRGB_BIT
+}
+
+/// Dword 1 of the bind block of a raw texel buffer resource (`TexelBind::Raw`): the `FMT_RAW` bit, the swizzle word and the layout field
+/// (`rdna::translate::fmtplan::raw_word`) from `FMT_RAW_SHIFT` up, and `FMT_UNCHECKED` (bit 30, above the layout field) for a V# that does
+/// not check the byte offset: the raw access names a lane outside the range as the view's does.
+pub fn bind_word_raw(class_word: Option<u32>, swizzle: u16, layout: u32, unchecked: bool) -> u32 {
+    debug_assert!(layout >> (30 - rdna::translate::FMT_RAW_SHIFT) == 0, "the raw layout field reaches bit 30");
+    class_word.unwrap_or(0) | rdna::translate::FMT_RAW | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | layout << rdna::translate::FMT_RAW_SHIFT
+        | if unchecked { rdna::translate::FMT_UNCHECKED } else { 0 }
 }
 
 /// The swizzle word of a vertex stage's V# whose accesses are the attributes `mine` (`fmtplan::AttrFetch`), the number of
@@ -732,7 +835,7 @@ mod tests {
         v.format = 56;
         let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
         let l = Limits::GUARANTEED;
-        let view = |v: &crate::gpu::desc::Vsharp, mine: &[&TexelAccess]| texel_view(&l, &supports, v, mine, NumClass::Any, false, 4, 64, 0).map(|(f, _, _, i)| (f, i.swizzle));
+        let view = |v: &crate::gpu::desc::Vsharp, mine: &[&TexelAccess]| texel_view(&l, &supports, v, mine, NumClass::Any, false, 4, 64, 0).map(|(b, _, i)| (if let TexelBind::View { format, .. } = b { format } else { vk::Format::UNDEFINED }, i.swizzle));
         let (own, plain, store) = (access(false, Some(56)), access(false, None), access(true, None));
         // The V#'s B, G, R, A is a word of the loads without a format of their own; the view is the plain format (the MTBUF load reads R, G, B, A).
         v.dst_sel = BGRA;
@@ -820,6 +923,118 @@ mod tests {
         // The component that is taken still has to select itself, or the load applies the word.
         assert_ne!(map_used(20, sel(1), 1).unwrap().swizzle, 0);
     }
+
+    // --- the raw route of a texel buffer the card has no view format for (`texel_view`) ---
+
+    fn vsharp(format: u16) -> crate::gpu::desc::Vsharp {
+        crate::gpu::desc::Vsharp { base: 0x1000, stride: 12, num_records: 1200, dst_sel: IDENTITY, format: format as u8, add_tid: false, oob_select: 3, raw: [0; 4] }
+    }
+
+    fn access(store: bool, comps: u8) -> rdna::translate::fmtplan::TexelAccess {
+        rdna::translate::fmtplan::TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps, idxen: true, offset: 0, own_format: None }
+    }
+
+    #[test]
+    fn a_format_the_card_lacks_for_the_use_is_a_raw_buffer_when_the_translator_has_its_layout() {
+        use rdna::translate::fmtplan::{raw_word, raw_word_packed, RawKind, RawPacked};
+        let l = Limits::GUARANTEED;
+        // The card of the round 6 log: R32G32B32_SFLOAT as a uniform texel buffer only (no storage texel buffer).
+        let card = |_: vk::Format, f: vk::FormatFeatureFlags| f == vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER;
+        let v = vsharp(74);
+        // Stored through (storage): a raw buffer, three components of 4 bytes, float; the element is 12 bytes; no view, no lead.
+        let a = [access(true, 3), access(false, 3)];
+        let mine: Vec<_> = a.iter().collect();
+        let (bind, class, info) = texel_view(&l, &card, &v, &mine, NumClass::Any, true, 12, 1200, 4096).unwrap();
+        assert_eq!(bind, TexelBind::Raw { layout: raw_word(3, 4, RawKind::Float).unwrap() });
+        assert_eq!((class, info.stride, info.index_scale, info.count, info.lead, info.back), (NumClass::Float, 12, 1, 100, 0, 0));
+        // Read only (sampled): the card has the uniform texel buffer: the view, as before.
+        let a = [access(false, 3)];
+        let mine: Vec<_> = a.iter().collect();
+        let (bind, _, _) = texel_view(&l, &card, &v, &mine, NumClass::Any, false, 12, 1200, 4096).unwrap();
+        assert!(matches!(bind, TexelBind::View { format: vk::Format::R32G32B32_SFLOAT, range: 1200 }));
+        // A format the card offers for the use keeps its view (R32G32B32A32_SFLOAT stored: the card says yes).
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let (bind, _, _) = texel_view(&l, &all, &vsharp(77), &[&access(true, 4)], NumClass::Any, true, 16, 1600, 0).unwrap();
+        assert!(matches!(bind, TexelBind::View { .. }));
+        // Raw route rules: a range that does not start on a dword is the alignment refusal; no view limit applies (a range of more
+        // elements than a view may have is fine); a store of narrower components and a load of one are raw.
+        let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
+        assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Any, false, 12, 1200, 4098).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
+        assert_eq!(texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 2).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
+        let (bind, _, _) = texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap();
+        assert_eq!(bind, TexelBind::Raw { layout: raw_word(4, 1, RawKind::Unorm).unwrap() });
+        // 8 and 16-bit stores of every number format but the scaled ones; a scaled one is refused by name (no source defines it).
+        for id in [2u16, 5, 6, 11, 12, 13, 14, 18, 23, 27, 29, 56, 57, 60, 61, 65, 66, 69, 70, 71] {
+            let c = format::gfx10(id).unwrap();
+            let (stride, len) = (c.bytes(), c.bytes() * 100);
+            assert!(matches!(texel_view(&l, &none, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0), Ok((TexelBind::Raw { .. }, ..))), "format {id}");
+        }
+        for id in [3u16, 4, 9, 10, 16, 17, 25, 26, 58, 59, 67, 68] {
+            let c = format::gfx10(id).unwrap();
+            let (stride, len) = (c.bytes(), c.bytes() * 100);
+            assert_eq!(texel_view(&l, &none, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED, "format {id}");
+            // ... and a load of one is raw.
+            assert!(matches!(texel_view(&l, &none, &vsharp(id), &[&access(false, c.components() as u8)], NumClass::Any, false, stride, u64::from(len), 0), Ok((TexelBind::Raw { .. }, ..))), "format {id}");
+        }
+        // An element smaller than a dword over a range that is not whole dwords: refused by name; a dword-sized one is not.
+        assert_eq!(texel_view(&l, &none, &vsharp(1), &[&access(false, 1)], NumClass::Any, false, 1, 101, 0).unwrap_err(), refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        assert_eq!(texel_view(&l, &none, &vsharp(18), &[&access(true, 2)], NumClass::Any, true, 2, 102, 0).unwrap_err(), refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        assert!(texel_view(&l, &none, &vsharp(1), &[&access(true, 1)], NumClass::Any, true, 1, 100, 0).is_ok());
+        assert!(texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 402, 0).is_ok());
+        let (bind, class, _) = texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
+        assert_eq!((bind, class), (TexelBind::Raw { layout: raw_word(4, 1, RawKind::Unorm).unwrap() }, NumClass::Float));
+        // A scaled 16-bit format (vertex formats only on many cards) is a raw load; a packed 2_10_10_10 one has no layout.
+        let (bind, _, _) = texel_view(&l, &none, &vsharp(67), &[&access(false, 4)], NumClass::Any, false, 8, 800, 0).unwrap();
+        assert_eq!(bind, TexelBind::Raw { layout: raw_word(4, 2, RawKind::Uscaled).unwrap() });
+        let (bind, _, _) = texel_view(&l, &none, &vsharp(50), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
+        assert_eq!(bind, TexelBind::Raw { layout: raw_word_packed(RawPacked::A2_10_10_10, RawKind::Unorm) });
+        // The packed layouts, loaded and stored: 10_11_11 unsigned float (36) and 2_10_10_10 of each integer number format (50 to 55).
+        for (id, store) in [(36u16, false), (36, true), (50, false), (50, true), (51, true), (54, true), (55, true)] {
+            let (bind, _, info) = texel_view(&l, &none, &vsharp(id), &[&access(store, if id == 36 { 3 } else { 4 })], NumClass::Any, store, 4, 400, 0).unwrap();
+            assert!(matches!(bind, TexelBind::Raw { .. }), "format {id}");
+            assert_eq!((info.stride, info.count), (4, 100), "format {id}");
+        }
+        // Only a scaled packed format is refused for a store.
+        assert_eq!(texel_view(&l, &none, &vsharp(52), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
+        assert_eq!(texel_view(&l, &none, &vsharp(53), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
+        // A format the translator has no layout for (a packed one with no Vulkan format maps nowhere): refused by name.
+        assert_eq!(texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
+        // The class check stays: a code that uses the value as an integer against a float format is the mismatch.
+        assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+    }
+
+    #[test]
+    fn the_raw_layout_of_every_format_the_translator_maps() {
+        use rdna::translate::fmtplan::{raw_layout_of, raw_word, RawKind};
+        for id in 0..=255u16 {
+            let layout = raw_layout_of(id);
+            let mapped = map(id, IDENTITY);
+            let Some((comps, cb, kind)) = layout else {
+                continue;
+            };
+            // Only a format the V# mapping has (a raw layout of the card's own formats; every one is 8, 16 or 32 bit of one size).
+            // (A layout whose format has no Vulkan format, as 3-component 8 and 16 bit data, is refused before the route is chosen.)
+            let Ok(m) = mapped else { continue };
+            assert_eq!((comps, cb * comps), (u32::from(m.comps), m.bytes), "format {id}");
+            assert!(raw_word(comps, cb, kind).is_some());
+            let float = matches!(kind, RawKind::Float);
+            assert_eq!(float, rdna::format::gfx10(id).unwrap().num == Num::Float, "format {id}");
+        }
+        // The formats of the V# mapping the plain layout does not cover: the packed ones, which have their own (`raw_word_of`).
+        for id in [36u16, 50, 51, 52, 53, 54, 55] {
+            assert!(map(id, IDENTITY).is_ok() && raw_layout_of(id).is_none() && rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+        }
+        // Every format the V# mapping maps has a raw word.
+        for id in 0..=255u16 {
+            if map(id, IDENTITY).is_ok() {
+                assert!(rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+            }
+        }
+        // The formats the round 6 log names: R32G32B32 float, uint and sint, stored through.
+        for (id, kind) in [(74u16, RawKind::Float), (72, RawKind::Uint), (73, RawKind::Sint)] {
+            assert_eq!(raw_layout_of(id), Some((3, 4, kind)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -871,7 +1086,7 @@ mod unchecked_tests {
             v.format = 56;
             v
         };
-        let view = |l: &Limits, oob: u8, len: u64| texel_view(l, &supports, &vsharp(oob), &[&access], NumClass::Any, false, 4, len, 0).map(|(_, range, _, i)| (range, i.count, i.bound));
+        let view = |l: &Limits, oob: u8, len: u64| texel_view(l, &supports, &vsharp(oob), &[&access], NumClass::Any, false, 4, len, 0).map(|(b, _, i)| (if let TexelBind::View { range, .. } = b { range } else { u64::MAX }, i.count, i.bound));
         // Select 1: the index check counts the 4 records; the view holds the 4096-byte run (1024 elements).
         assert_eq!(view(&l, 1, 4096), Ok((4096, 4, 1024)));
         // Select 2: no index check: the run is what is counted and held.
@@ -883,6 +1098,19 @@ mod unchecked_tests {
         let align = view_alignment(&small, false, 4);
         assert_eq!(view(&small, 2, 4096).map(|(r, _, b)| (r, b)), Ok(((100 - align) * 4, (100 - align) as u32)));
         assert_eq!(view(&small, 0, 4096), Err(refusal::TEXEL_RANGE_OVER_LIMIT));
+    }
+
+    /// A raw texel buffer's bind word carries the flag too: the layout field of every raw format ends below bit 30.
+    #[test]
+    fn a_raw_bind_word_carries_the_unchecked_flag_above_its_layout_field() {
+        use rdna::translate::{FMT_RAW, FMT_RAW_SHIFT, FMT_UNCHECKED};
+        for id in 0..=u16::from(u8::MAX) {
+            let Some((layout, _)) = rdna::translate::fmtplan::raw_word_of(id) else { continue };
+            let plain = bind_word_raw(Some(1), 0x123, layout, false);
+            let flagged = bind_word_raw(Some(1), 0x123, layout, true);
+            assert_eq!((plain & FMT_UNCHECKED, flagged), (0, plain | FMT_UNCHECKED), "format {id}");
+            assert_eq!((plain & FMT_RAW != 0, plain >> FMT_RAW_SHIFT), (true, layout), "format {id}");
+        }
     }
 
     /// The bytes of an attribute's element: the V#'s format's, 0 when every load names its own format (the translation knows those).

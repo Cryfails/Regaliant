@@ -95,7 +95,7 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Dwords per entry of `shadow_merge_many`'s table.
@@ -243,7 +243,7 @@ fn build_merge_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The written-bit map's layout (`Spec::write_marks`), in u32 words of its
@@ -465,7 +465,7 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [GATHER_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Counters of `mirror_scatter` (binding 1): pages written back, dwords,
@@ -1253,7 +1253,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SCATTER_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size of `zero_store`: invocation t stores dwords t, t + 256,
@@ -1487,7 +1487,7 @@ fn build_zero_store() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [ZERO_STORE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// A GPU timestamp stored in the title's GPU clock (an end-of-pipe
@@ -1571,7 +1571,7 @@ fn build_timestamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Timestamps `timestamp_store_many` stores per dispatch (its push
@@ -1681,7 +1681,7 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [16, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 #[cfg(test)]
@@ -1888,6 +1888,158 @@ mod tests {
         let w = super::upscale_mask();
         assert_eq!(w[0], 0x0723_0203);
     }
+    /// The SPIR-V logical-instruction type rule the validation layer applies to every module (SPIR-V 1.6, "Logical Instructions":
+    /// OpLogicalOr, OpLogicalAnd, OpLogicalEqual and OpLogicalNotEqual take two operands of the Result Type, a boolean scalar or
+    /// vector; OpLogicalNot one; "Select" and OpBranchConditional take a boolean condition): the type errors found in `w`.
+    fn logic_errors(w: &[u32]) -> Vec<String> {
+        use std::collections::HashMap;
+        let mut bool_types: Vec<u32> = Vec::new();
+        let mut of: HashMap<u32, u32> = HashMap::new();
+        let mut errors = Vec::new();
+        let mut at = 5;
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            let i = &w[at..at + wc];
+            if op == 20 {
+                bool_types.push(i[1]);
+            }
+            if op == 23 && bool_types.contains(&i[2]) {
+                bool_types.push(i[1]);
+            }
+            // Instructions that carry a result type and a result id (not the types, labels, decorations, branches, stores).
+            let typed = !matches!(op, 0 | 2..=8 | 10 | 11 | 14..=17 | 19..=39 | 56 | 62..=64 | 71..=76 | 246..=255);
+            if typed && wc >= 3 {
+                of.insert(i[2], i[1]);
+            }
+            let ty = |id: u32| of.get(&id).copied();
+            match op {
+                164..=167 if wc == 5 && (!bool_types.contains(&i[1]) || ty(i[3]) != Some(i[1]) || ty(i[4]) != Some(i[1])) => {
+                    errors.push(format!("op {op} %{}: operands %{} and %{} are not both of Result Type %{}", i[2], i[3], i[4], i[1]));
+                }
+                168 if wc == 4 && (!bool_types.contains(&i[1]) || ty(i[3]) != Some(i[1])) => {
+                    errors.push(format!("OpLogicalNot %{}: operand %{} is not of Result Type %{}", i[2], i[3], i[1]));
+                }
+                169 if wc == 6 && !ty(i[3]).is_some_and(|t| bool_types.contains(&t)) => {
+                    errors.push(format!("OpSelect %{}: condition %{} is not a boolean", i[2], i[3]));
+                }
+                250 if wc >= 4 && !ty(i[1]).is_some_and(|t| bool_types.contains(&t)) => {
+                    errors.push(format!("OpBranchConditional: condition %{} is not a boolean", i[1]));
+                }
+                _ => {}
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// SPIR-V (spirv-val): inside a function every OpVariable is among the first instructions of the first block, only OpVariable
+    /// before it (after the block's OpLabel). Returns one line per OpVariable that is not.
+    fn variable_errors(w: &[u32]) -> Vec<String> {
+        let (mut errors, mut at) = (Vec::new(), 5);
+        let (mut in_fn, mut first_block, mut head) = (false, false, true);
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            match op {
+                54 => (in_fn, first_block, head) = (true, false, true),
+                56 => in_fn = false,
+                248 if in_fn => {
+                    // The function's first label opens the first block; any later label closes the head.
+                    if !first_block { first_block = true } else { head = false }
+                }
+                59 if in_fn => {
+                    if !(first_block && head) {
+                        errors.push(format!("OpVariable %{} is not at the head of its function's first block", w[at + 2]));
+                    }
+                }
+                55 | 0 => {}
+                _ if in_fn && first_block && op != 248 => head = false,
+                _ => {}
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// SPIR-V (spirv-val): OpLoopMerge and OpSelectionMerge must immediately precede the block's terminating branch ("OpLoopMerge must
+    /// immediately precede either an OpBranch or OpBranchConditional instruction. OpLoopMerge must be the second-to-last instruction
+    /// in its block"). Returns one line per merge instruction followed by anything else.
+    fn merge_errors(w: &[u32]) -> Vec<String> {
+        let (mut errors, mut at) = (Vec::new(), 5);
+        let mut pending: Option<u32> = None;
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            if let Some(m) = pending.take() {
+                // OpBranch, OpBranchConditional, OpSwitch
+                if !matches!(op, 249..=251) {
+                    errors.push(format!("merge op {m} at word {at} is followed by op {op}, not a branch"));
+                }
+            }
+            if op == 246 || op == 247 {
+                pending = Some(op);
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// The checker names the shape that broke: an OpLogicalOr whose operands are integers.
+    #[test]
+    fn the_logic_check_names_a_logical_or_of_integers() {
+        let ins = |op: u32, a: &[u32]| {
+            let mut v = vec![(((a.len() + 1) as u32) << 16) | op];
+            v.extend_from_slice(a);
+            v
+        };
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
+        for i in [ins(20, &[1]), ins(21, &[2, 32, 0]), ins(43, &[2, 3, 1]), ins(43, &[2, 4, 2]), ins(166, &[1, 5, 3, 4])] {
+            m.extend(i);
+        }
+        let errors = logic_errors(&m);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("op 166 %5"), "{errors:?}");
+    }
+
+    /// Every kernel the runtime builds passes the logical-instruction type rules, the descriptor resolver (whose class-tagged slot
+    /// was an OpLogicalOr of two integers) included.
+    #[test]
+    fn every_kernel_passes_the_logical_instruction_type_rules() {
+        let kernels: Vec<(&str, Vec<u32>)> = vec![
+            ("desc_resolve", super::desc_resolve()),
+            ("shadow_merge", super::shadow_merge()),
+            ("shadow_merge_many", super::shadow_merge_many()),
+            ("mirror_gather", super::mirror_gather()),
+            ("mirror_scatter", super::mirror_scatter()),
+            ("mirror_scatter_reset", super::mirror_scatter_reset()),
+            ("mirror_scatter_counting", super::mirror_scatter_counting()),
+            ("mirror_scatter_hold_census", super::mirror_scatter_hold_census()),
+            ("mirror_scatter_same_census", super::mirror_scatter_same_census()),
+            ("mirror_scatter_same_skip", super::mirror_scatter_same_skip()),
+            ("mirror_scatter_split", super::mirror_scatter_split()),
+            ("mirror_scatter_held", super::mirror_scatter_held()),
+            ("zero_store", super::zero_store()),
+            ("timestamp_store", super::timestamp_store()),
+            ("timestamp_store_many", super::timestamp_store_many()),
+            ("detile", super::detile()),
+            ("rgb_merge", super::rgb_merge()),
+            ("rgb_merge_up", super::rgb_merge_up()),
+            ("exposure_copy", super::exposure_copy()),
+            ("upscale_mask", super::upscale_mask()),
+            ("sharpen", super::sharpen()),
+            ("latency_test", super::latency_test(0)),
+        ];
+        for (name, w) in &kernels {
+            let errors = logic_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let errors = variable_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let errors = merge_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
     #[test]
     fn merge_many_kernel_assembles() {
         let w = super::shadow_merge_many();
@@ -2093,7 +2245,7 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [DETILE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size of `latency_test`.
@@ -2158,8 +2310,9 @@ fn build_latency(salt: u32) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.begin_block(Some(l_head))?;
     let i = b.phi(u32t, None, [(c0, l_entry), (i_next, l_cont)])?;
     let x = b.phi(u32t, None, [(x0, l_entry), (x_next, l_cont)])?;
-    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
+    // OpLoopMerge is the second-to-last instruction of its block (spirv-val): the condition comes first.
     let more = b.u_less_than(bool_, None, i, iters)?;
+    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
     b.branch_conditional(more, l_body, l_merge, [])?;
     b.begin_block(Some(l_body))?;
     let m = b.i_mul(u32t, None, x, cm)?;
@@ -2176,7 +2329,7 @@ fn build_latency(salt: u32) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [LATENCY_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size (each axis) of `sharpen`.
@@ -2329,7 +2482,7 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The upscalers' output made ready for the title's composite at the output's size
@@ -2449,7 +2602,7 @@ fn build_rgb_merge_up() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The game's exposure for the upscalers (`gpu::upmerge::exposure`): the first float of binding 0
@@ -2505,7 +2658,7 @@ fn build_exposure_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Push-constant bytes of `upscale_mask` (w, h: u32; gain, cap: f32).
@@ -2603,7 +2756,7 @@ fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 pub fn sharpen() -> Vec<u32> {
@@ -2728,7 +2881,7 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 
@@ -2972,7 +3125,13 @@ impl K {
         let (h, bd, ct, m) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
         self.b.branch(h)?;
         self.b.begin_block(Some(h))?;
+        // SPIR-V: "OpLoopMerge must immediately precede either an OpBranch or OpBranchConditional instruction" (spirv-val; Vulkan
+        // VUID-VkShaderModuleCreateInfo-pCode-08737). The condition is computed in a block of its own, so the header is the merge
+        // and one branch.
+        let cb = self.b.id();
         self.b.loop_merge(m, ct, spirv::LoopControl::NONE, [])?;
+        self.b.branch(cb)?;
+        self.b.begin_block(Some(cb))?;
         let c = cond(self)?;
         self.b.branch_conditional(c, bd, m, [])?;
         self.b.begin_block(Some(bd))?;
@@ -3914,7 +4073,9 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                     let wrong = k.b.select(k.bool_, None, classed, bad_dim, bad_bind)?;
                     let cshift = k.c(30);
                     let cbits = k.b.shift_left_logical(k.u32t, None, vclass, cshift)?;
-                    let tagged = k.or(index, cbits)?;
+                    // The class bits above the index are an integer OR: SPIR-V OpLogicalOr takes boolean operands only
+                    // (VUID-VkShaderModuleCreateInfo-pCode-08737: "Expected both operands to be of Result Type: LogicalOr").
+                    let tagged = k.b.bitwise_or(k.u32t, None, index, cbits)?;
                     let index = k.b.select(k.u32t, None, classed, tagged, index)?;
                     k.if_else(
                         wrong,
@@ -4077,5 +4238,34 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     k.b.end_function()?;
     k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
     k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
-    Ok(k.b.module().assemble())
+    Ok(finish(k.b))
+}
+
+/// The one place every kernel is finished: the module is taken out of the builder, its function-scope variables are placed as the
+/// SPIR-V rule requires, and it is assembled. Every kernel built now or later ends here.
+fn finish(b: Builder) -> Vec<u32> {
+    let mut module = b.module();
+    hoist_function_variables(&mut module);
+    module.assemble()
+}
+
+/// Every function-scope OpVariable of every function goes to the head of its first block, as the SPIR-V rule requires (spirv-val:
+/// "All OpVariable instructions in a function must be the first instructions in the first block", Vulkan
+/// VUID-VkShaderModuleCreateInfo-pCode-08737). `Kern::var32` and `var64` declare a variable where the code needs one, after
+/// stores and loads, so the declarations are gathered here once, when the kernel is finished: a variable has no initializer,
+/// its first value is the store that follows the declaration, which stays where it is, and the storage of a Function variable
+/// is one per invocation wherever the declaration stood. Cost: one pass over the kernel's instructions when it is built once.
+fn hoist_function_variables(module: &mut rspirv::dr::Module) {
+    for f in &mut module.functions {
+        let mut vars = Vec::new();
+        for block in &mut f.blocks {
+            let (v, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut block.instructions).into_iter().partition(|i| i.class.opcode == Op::Variable);
+            vars.extend(v);
+            block.instructions = rest;
+        }
+        if let Some(first) = f.blocks.first_mut() {
+            vars.append(&mut first.instructions);
+            first.instructions = vars;
+        }
+    }
 }

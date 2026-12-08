@@ -605,7 +605,12 @@ mod tests {
         assert_eq!(buffer_name(&vsharp(BASE, 16, 16, 2), Some(&spec), &buffer(), false), BUFFER_UNSIZED);
         // Zero records, and a size over u32::MAX.
         assert_eq!(buffer_name(&vsharp(BASE, 16, 0, 3), Some(&spec), &buffer(), false), BUFFER_UNSIZED);
-        assert_eq!(buffer_name(&vsharp(BASE, 16, 0x1000_0000, 3), Some(&spec), &buffer(), false), BUFFER_UNSIZED);
+        // A size over u32::MAX needs the records count (OOB_SELECT 0 or 1: NumRecords counts records of `stride` bytes,
+        // RDNA2 ISA 8.1.5 tables 33 and 35): 0x1000_0000 records of 16 bytes is 2^32 bytes.
+        assert_eq!(buffer_name(&vsharp(BASE, 16, 0x1000_0000, 0), Some(&spec), &buffer(), false), BUFFER_UNSIZED);
+        // Raw OOB_SELECT 3 on an unswizzled V# counts bytes (the same tables), so 0x1000_0000 is that many bytes: sized, then
+        // over this rig's storage range.
+        assert_eq!(buffer_name(&vsharp(BASE, 16, 0x1000_0000, 3), Some(&spec), &buffer(), false), BUFFER_SHORT);
         // Outside the guest's addresses.
         assert_eq!(buffer_name(&vsharp(0x1000, 16, 16, 3), Some(&spec), &buffer(), false), BUFFER_RANGE);
         // A format that is not the spec's.

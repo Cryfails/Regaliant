@@ -217,6 +217,7 @@ fn graphics_keys(shared: &SharedRoot, input: &Path) -> Result<(Tally, BTreeMap<u
                 tally.refuse(match reason.as_str() {
                     r if r == tool::PIXEL_INPUT_CONTROL => tool::PIXEL_INPUT_CONTROL,
                     "image_type_not_dim" => "image_type_not_dim",
+                    crate::gpu::native_frame::stagedecode::SLICE_UNCHECKED => crate::gpu::native_frame::stagedecode::SLICE_UNCHECKED,
                     rdna::translate::semantic::ABSENT => rdna::translate::semantic::ABSENT,
                     rdna::translate::semantic::OVER_LOCATIONS => rdna::translate::semantic::OVER_LOCATIONS,
                     _ => "annotation_differs",

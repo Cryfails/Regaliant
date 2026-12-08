@@ -216,6 +216,26 @@ pub enum Purpose {
     CompareSampler = 5,
     /// A sampled view in `SHADER_READ_ONLY_OPTIMAL` (a dispatch's read of an image no binding of it writes); `Sampled` is in `GENERAL`.
     SampledReadOnly = 6,
+    /// The same views read as the one-layer 2D array of a 2D T# (`stagedecode::dim_agrees`) in a draw that also binds the T# as a plain 2D
+    /// image: the key of the plain view is the same words and the plain purpose, so the array view has its own purposes ([`Purpose::array_of`]).
+    SampledArray = 7,
+    StorageArray = 8,
+    DepthReadArray = 9,
+    SampledReadOnlyArray = 10,
+}
+
+impl Purpose {
+    /// The purpose of the one-layer 2D-array view of a 2D T# read in the form a draw also reads as a plain 2D image: a view of its own, so
+    /// a key of its own. The GPU resolver asks for the plain purposes only (`resolve::IMAGE_PURPOSES`), so it never takes the array view.
+    pub fn array_of(self) -> Purpose {
+        match self {
+            Purpose::Sampled => Purpose::SampledArray,
+            Purpose::Storage => Purpose::StorageArray,
+            Purpose::DepthRead => Purpose::DepthReadArray,
+            Purpose::SampledReadOnly => Purpose::SampledReadOnlyArray,
+            other => other,
+        }
+    }
 }
 
 /// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.
@@ -1205,6 +1225,23 @@ mod tests {
 
     fn value(n: u32) -> Value {
         Value { index: n, dim: 0, class: 0, binding: 1, layout_ok: 1 }
+    }
+
+    #[test]
+    fn the_array_view_of_a_2d_t_has_a_key_of_its_own() {
+        let mut mem = vec![0u32; 64 * KEY_ENTRY_DWORDS];
+        let mut live = 0;
+        let mut t = KeyIndex { mem: &mut mem };
+        let words = key(5).words;
+        for (plain, array) in [(Purpose::Sampled, Purpose::SampledArray), (Purpose::SampledReadOnly, Purpose::SampledReadOnlyArray), (Purpose::DepthRead, Purpose::DepthReadArray), (Purpose::Storage, Purpose::StorageArray)] {
+            assert_eq!(plain.array_of(), array);
+            t.insert(&Key::tsharp(&words, plain), value(1), &mut live).unwrap();
+            t.insert(&Key::tsharp(&words, array), value(2), &mut live).unwrap();
+            assert_eq!((t.get(&Key::tsharp(&words, plain)), t.get(&Key::tsharp(&words, array))), (Some(value(1)), Some(value(2))));
+            // The GPU resolver asks the plain purposes only.
+            assert!(!super::super::resolve::IMAGE_PURPOSES.contains(&(array as u8)));
+        }
+        assert_eq!(live, 8);
     }
 
     #[test]

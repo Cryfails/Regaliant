@@ -16,6 +16,7 @@
 
 use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, lower, lower_unchecked_lanes, native_spec};
 use crate::gpu::shaders;
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk;
 use rdna::analysis::{Prov, ResKind};
 use rdna::translate::{self as tr, BindingKind, ImageDim, NumClass, ResSpec};
@@ -412,7 +413,7 @@ unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, 
         let bytes: Vec<u8> = lowered.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
         let _ = std::fs::write(std::path::Path::new(&d).join(format!("{:016x}.spv", cap.code_hash)), bytes);
     }
-    let module = ve(ctx.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&lowered.spirv), None), "shader module")?;
+    let module = ve(ctx.dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&lowered.spirv), None, Site::Test), "shader module")?;
     let name = entry_name(&lowered.spirv);
     let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(subgroup.unwrap_or(0));
     let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(&name);
@@ -424,7 +425,7 @@ unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, 
         stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
     }
     let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(pl);
-    let pipe = ctx.dev.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
+    let pipe = ctx.dev.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Test).map_err(|(_, e)| format!("create_compute_pipelines: {e:?}"))?[0];
 
     let cb = ve(ctx.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(ctx.pool).command_buffer_count(1)), "alloc cb")?[0];
     ve(ctx.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)), "begin")?;

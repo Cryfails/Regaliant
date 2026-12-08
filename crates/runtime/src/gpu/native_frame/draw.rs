@@ -1315,7 +1315,10 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
-    let viewport = ds::viewport(ctx(regs, 0x28818), console)?;
+    // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
+    let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+    let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
+    let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free, negative_one)?;
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
     let s = scissor_of(
@@ -1333,7 +1336,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    ds::points(topology, polygon)?;
+    ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
@@ -1356,6 +1359,15 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let (depth_clamp, depth_clip, discard) =
         ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])?;
+    // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
+    // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
+    let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
+    if let Some(r) = clamp_range {
+        let unit = |w: u32| (0.0..=1.0).contains(&f32::from_bits(w));
+        if !range_free && !(unit(r[0]) && unit(r[1])) {
+            return Err(ds::refusal::CLAMP_RANGE);
+        }
+    }
     // The seven fields: what the registers prove, or a refusal.
     let (bounds_on, depth_bounds) = ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
@@ -1377,6 +1389,9 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         samples: vk::SampleCountFlags::TYPE_1,
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
+    state.clip_negative_one = negative_one;
+    state.provoking_last = ds::provoking_last(mode);
+    state.clamp_range = clamp_range;
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
@@ -1392,12 +1407,17 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         if enable {
             let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
             if ds::is_integer(slot.format) {
-                return Err(ds::refusal::BLEND_INTEGER);
+                // Blending is not defined for an integer attachment (`drawstate::integer_blend`): a slot that is not written, or
+                // whose equation passes the source through, is a slot without blending; any other equation is refused.
+                if !ds::integer_blend(sel.mask(i) != 0, (e.src_color, e.dst_color, e.color_op), (e.src_alpha, e.dst_alpha, e.alpha_op)) {
+                    return Err(ds::refusal::BLEND_INTEGER);
+                }
+            } else {
+                // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
+                blend.enable = true;
+                blend.color = (e.src_color, e.dst_color, e.color_op);
+                blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
             }
-            // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
-            blend.enable = true;
-            blend.color = (e.src_color, e.dst_color, e.color_op);
-            blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
         }
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
@@ -2953,10 +2973,9 @@ impl DrawLane {
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
         let mode = targets::ctx(regs, 0x28814);
         let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
-            let float = tgt.depth.is_some_and(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
             let front = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY))?;
             let back = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY))?;
-            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front, float) {
+            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front) {
                 (front, Some(back))
             } else {
                 (state_of(regs, tgt, facts, sel, issue.indexed())?, None)

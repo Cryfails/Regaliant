@@ -2963,6 +2963,27 @@ pub struct Stamps {
     drawn: std::sync::atomic::AtomicU64,
     /// Nonzero once a batch for the compute family's queue bound the image (`upload_xq_wait`).
     xq: std::sync::atomic::AtomicU64,
+    /// Recording only (the save tool's image record, `Image::rec_gen`): the frame the image was made in, the frame of its last
+    /// upload from guest memory and the frame of its last storage binding. Each is one relaxed store at a path that already
+    /// takes the cache's lock (an image's creation, an upload, a storage binding); nothing in the frame path reads them.
+    born: std::sync::atomic::AtomicU64,
+    uploaded: std::sync::atomic::AtomicU64,
+    stored: std::sync::atomic::AtomicU64,
+}
+
+/// What the old core knows of when an image's contents last changed, taken with its record at the save's hold
+/// (`Images::read_back_cached`; the save writer's rule for a base that holds records of several shapes,
+/// `replay::plan_gimg`). Frames are the old core's own flip counts; 0 is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecGen {
+    /// GPU work wrote the image (`Image::gpu_written`).
+    pub gpu_written: bool,
+    /// Blocks GPU work stored through block views are in it (`Image::gpu_parts`): not a plain write generation.
+    pub parts: bool,
+    /// The frame of its last draw or storage binding that wrote it; 0: none seen.
+    pub wrote: u64,
+    /// The newest frame of anything the old core noted of it: made, uploaded, written, used.
+    pub last: u64,
 }
 
 impl UseStamp {
@@ -2971,7 +2992,31 @@ impl UseStamp {
     }
 
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), xq: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), xq: std::sync::atomic::AtomicU64::new(0), born: std::sync::atomic::AtomicU64::new(frame), uploaded: std::sync::atomic::AtomicU64::new(0), stored: std::sync::atomic::AtomicU64::new(0) })))
+    }
+
+    /// Notes (recording only) an upload from guest memory in `frame`.
+    #[inline]
+    fn note_upload(&self, frame: u64) {
+        self.0.uploaded.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Notes (recording only) a storage binding that writes the image in `frame`.
+    #[inline]
+    fn note_stored(&self, frame: u64) {
+        self.0.stored.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The frame of the last draw that wrote the image as an attachment (0: none).
+    fn last_drawn(&self) -> u64 {
+        self.0.drawn.load(std::sync::atomic::Ordering::Relaxed) >> 16
+    }
+
+    /// `RecGen::wrote` and `RecGen::last` of the image's stamps.
+    fn gens(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let wrote = self.0.stored.load(Relaxed).max(self.last_drawn());
+        (wrote, wrote.max(self.0.born.load(Relaxed)).max(self.0.uploaded.load(Relaxed)).max(self.get()))
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -6388,6 +6433,7 @@ impl Images {
             let seq = self.write_seq;
             if let Some(i) = self.map.get_mut(&key) {
                 i.upload_gen = seq;
+                i.used.note_upload(super::frame_now());
             }
         }
         if let Ok((_, n)) = &r {
@@ -8706,6 +8752,7 @@ impl Images {
             let seq = self.write_seq;
             if let Some(i) = self.map.get_mut(&job.key) {
                 i.upload_gen = seq;
+                i.used.note_upload(super::frame_now());
             }
             super::native_pass::report::note_uploads(1);
         } else if !live {
@@ -9888,10 +9935,12 @@ impl Images {
     /// plane's own base (the address of `stencil_of`). Several images at one base are each read (the key tells them apart). Images
     /// are read in base order until `room` bytes are used; what cannot be read is a named refusal `(hole name, base, why)`, never a
     /// guess: a depth format with no plain value layout (`gpu_image_format_not_read_back`), more than `room` bytes
-    /// (`gpu_image_over_cap`). Cost: one read of each image, plus one read of each pending block copy's view and of the tail block's
-    /// view, while the title is held; nothing in the frame path.
+    /// (`gpu_image_over_cap`). The fourth list is one `RecGen` a record (what the old core noted of when the image last changed:
+    /// the writer's rule for a base that holds records of several shapes, `replay::plan_gimg`). Cost: one read of each image,
+    /// plus one read of each pending block copy's view and of the tail block's view, while the title is held; nothing in the
+    /// frame path.
     #[allow(clippy::type_complexity)]
-    pub fn read_back_cached(&mut self, room: u64) -> (Vec<super::native_frame::savefmt::SavedTexels>, Vec<(&'static str, u64, String)>, Vec<Option<u64>>) {
+    pub fn read_back_cached(&mut self, room: u64) -> (Vec<super::native_frame::savefmt::SavedTexels>, Vec<(&'static str, u64, String)>, Vec<Option<u64>>, Vec<RecGen>) {
         use super::native_frame::savefmt::SavedTexels;
         let mut keys: Vec<ImageKey> = self
             .map
@@ -9900,10 +9949,15 @@ impl Images {
             .map(|(k, _)| *k)
             .collect();
         keys.sort_by_key(|k| (k.base, k.format.as_raw(), k.width, k.height, k.layers, k.levels, k.ty3d, k.cube));
-        let (mut out, mut refused, mut out_srcs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut out, mut refused, mut out_srcs, mut out_gens) = (Vec::new(), Vec::new(), Vec::new(), Vec::<RecGen>::new());
         let mut room = room;
         for k in keys {
-            let Some(image) = self.map.get(&k).map(|i| i.image) else { continue };
+            let Some((image, rg)) = self.map.get(&k).map(|i| {
+                let (wrote, last) = i.used.gens();
+                (i.image, RecGen { gpu_written: i.gpu_written, parts: !i.gpu_parts.is_empty(), wrote, last })
+            }) else {
+                continue;
+            };
             let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
             let tex = |base: u64, vkformat: i32, data: Vec<u8>| SavedTexels { base, vkformat, width: k.width, height: k.height, layers, depth, levels: k.levels, data };
             let texels = |tb: u64, b: (u32, u32)| (0..k.levels).map(|l| super::native_frame::savefmt::level_units(k.width, k.height, l, depth, b.0, b.1)).map(|(w, h, d)| w as u64 * h as u64 * d as u64).sum::<u64>() * layers as u64 * tb;
@@ -9926,6 +9980,7 @@ impl Images {
                     Ok(d) => {
                         out.push(tex(k.base, plane_fmt.as_raw(), d));
                         out_srcs.push(None);
+                        out_gens.push(rg);
                     }
                     Err(e) => {
                         refused.push(("gpu_image_read_failed", k.base, e));
@@ -9938,6 +9993,7 @@ impl Images {
                         Ok(d) => {
                             out.push(tex(sb, vk::Format::R8_UINT.as_raw(), d));
                             out_srcs.push(None);
+                            out_gens.push(rg);
                             room -= texels(1, (1, 1));
                         }
                         Err(e) => refused.push(("gpu_image_read_failed", sb, e)),
@@ -9976,11 +10032,12 @@ impl Images {
                     room -= need;
                     out.push(rec);
                     out_srcs.push(srcs);
+                    out_gens.push(rg);
                 }
                 Err(e) => refused.push(("gpu_image_read_failed", k.base, e)),
             }
         }
-        (out, refused, out_srcs)
+        (out, refused, out_srcs, out_gens)
     }
 
     /// The bases where the device holds GPU-written contents: an image GPU work wrote or wrote parts of, or a base GPU work ever
@@ -10627,6 +10684,7 @@ impl Images {
         }
         let Some(img) = self.map.get_mut(&key) else { return };
         img.write_gen = seq;
+        img.used.note_stored(super::frame_now());
         let m = level as usize;
         if img.mip_gens.len() <= m {
             img.mip_gens.resize(m + 1, 0);

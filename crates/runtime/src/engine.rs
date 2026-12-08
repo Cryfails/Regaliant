@@ -682,6 +682,20 @@ static EXT_NEW: AtomicU64 = AtomicU64::new(0);
 /// The pages the extents missed (below their MiB's mark, above it) since the window report,
 /// kept with `DS_ALLOC_CENSUS=1` to name the call sites of the allocations holding them.
 static EXT_MISSED: parking_lot::Mutex<[Vec<u64>; 2]> = parking_lot::Mutex::new([Vec::new(), Vec::new()]);
+/// The pages the executor's own CP writes touched (`extents_on`; never cleared: a check).
+static EXT_OWN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+
+/// The executor's CP write into [a, a+n) (`extents_on`): its pages kept for `extents_census`.
+pub fn extents_own_write(a: u64, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let mut g = EXT_OWN.lock();
+    let s = g.get_or_insert_with(Default::default);
+    for p in a >> 12..=(a + n - 1) >> 12 {
+        s.insert(p);
+    }
+}
 
 /// The extents' missed pages since the last call by the call site of the latest allocation
 /// holding them (`DS_ALLOC_CENSUS`'s log; "" without it).
@@ -740,8 +754,8 @@ fn extents_note() {
 /// copies in the arena; the missed pages below their MiB's allocation mark, those of them whose
 /// MiB's entry is as at the last submission, those above the mark, those of them in a MiB the
 /// frame allocators never allocated in. The marks of the pages it copies are taken.
-pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 8] {
-    let mut out = [0u64; 8];
+pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 10] {
+    let mut out = [0u64; 10];
     let arena = arena_owner();
     if arena == 0 {
         return out;
@@ -760,6 +774,7 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
     let last = EXT_LAST.lock();
     let mut g = EXT_MARKS.lock();
     let m = g.get_or_insert_with(Default::default);
+    let own = EXT_OWN.lock();
     let mut miss: [Vec<u64>; 2] = Default::default();
     let keep = alloc_census_on();
     for p in read {
@@ -774,6 +789,9 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
                     let e = alloc_entry(p >> 8);
                     if keep {
                         miss[usize::from(!arena_allocated(p << 12))].push(p << 12);
+                    }
+                    if own.as_ref().is_some_and(|o| o.contains(&p)) {
+                        out[if arena_allocated(p << 12) { 8 } else { 9 }] += 1;
                     }
                     if arena_allocated(p << 12) {
                         out[4] += 1;

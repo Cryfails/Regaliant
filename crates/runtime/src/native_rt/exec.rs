@@ -10202,6 +10202,9 @@ impl Front {
     fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool) {
         let (first, n) = (data.first().copied(), data.len() as u64);
         mark_touch(addr, addr + 4 * data.len() as u64);
+        if crate::engine::extents_on() {
+            crate::engine::extents_own_write(addr, 4 * n);
+        }
         gc_note(self.queue, "write", 0, &[(addr, 4 * data.len() as u64, true)]);
         if alone() {
             note_writers(&[(addr, 4 * data.len() as u64)], self.queue);
@@ -11133,7 +11136,7 @@ struct XStats {
     /// those they missed, those the takes read and left that the extents marked, first copies,
     /// the missed below their MiB's allocation mark (with its entry as at the last submission)
     /// and above it (in a MiB the frame allocators never allocated in).
-    ext_census: [u64; 8],
+    ext_census: [u64; 10],
     /// The gathers' pages since the last report: summed over the gathers, and each flip's
     /// distinct ones summed.
     gath_sum: u64,
@@ -12882,7 +12885,7 @@ impl Run {
             }
             if crate::engine::extents_on() {
                 let c = std::mem::take(&mut self.stats.ext_census);
-                crate::info!("native exec: the arena's takes against its bytes allocated since each submission, a flip over the last {} flips: pages copied for a write since their last copy {:.0} (the extents marked {:.0}, missed {:.0}: below their MiB's allocation mark {:.0} ({:.0} with its entry as at the last submission), above it {:.0} ({:.0} in a MiB the frame allocators never allocated in)), pages the takes read and left that the extents marked {:.0} (counted at each take), first copies {:.0}; the extents marked {:.0} pages a flip", fl as u64, (c[0] + c[1]) as f64 / fl, c[0] as f64 / fl, c[1] as f64 / fl, c[4] as f64 / fl, c[5] as f64 / fl, c[6] as f64 / fl, c[7] as f64 / fl, c[2] as f64 / fl, c[3] as f64 / fl, crate::engine::extents_marked() as f64 / fl);
+                crate::info!("native exec: the arena's takes against its bytes allocated since each submission, a flip over the last {} flips: pages copied for a write since their last copy {:.0} (the extents marked {:.0}, missed {:.0}: below their MiB's allocation mark {:.0} ({:.0} with its entry as at the last submission), above it {:.0} ({:.0} in a MiB the frame allocators never allocated in)), pages the takes read and left that the extents marked {:.0} (counted at each take), first copies {:.0}; the extents marked {:.0} pages a flip; of the misses below the mark {:.0} and above it {:.0} in pages the executor's own CP writes touched (ever)", fl as u64, (c[0] + c[1]) as f64 / fl, c[0] as f64 / fl, c[1] as f64 / fl, c[4] as f64 / fl, c[5] as f64 / fl, c[6] as f64 / fl, c[7] as f64 / fl, c[2] as f64 / fl, c[3] as f64 / fl, crate::engine::extents_marked() as f64 / fl, c[8] as f64 / fl, c[9] as f64 / fl);
                 let s = crate::engine::extents_missed_by_site();
                 if !s.is_empty() {
                     crate::info!("native exec: the extents' misses over the last {} flips\n{}", fl as u64, s.trim_end());
@@ -13717,7 +13720,7 @@ impl Run {
             written.sort_unstable();
             written.dedup();
             let c = crate::engine::extents_census(&written, &pages, &ranges);
-            for k in 0..8 {
+            for k in 0..10 {
                 self.stats.ext_census[k] += c[k];
             }
         }

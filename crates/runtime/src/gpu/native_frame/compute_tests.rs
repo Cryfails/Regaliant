@@ -2331,6 +2331,24 @@ mod seam_consumer {
     }
 
     #[test]
+    fn a_dispatch_whose_packet_did_not_decode_is_noted_by_its_registered_program() {
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER, 0x40);
+        {
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            t.c.packet_refused_before(&at(), WRITER_AT, hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800), refusal::PACKET_SHORT, &mut cx);
+        }
+        assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
+        assert!(t.unrun.ranges.overlaps(BUFFER, BUFFER + 0x40));
+        // Code that is not the registered program's: the writes are unknown, as for a dispatch the consumer refused.
+        {
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            t.c.packet_refused_before(&at(), WRITER_AT, hash_of(&WRITER) ^ 1, &regs_for(WRITER_AT, TABLE + 0x800), refusal::PACKET_SHORT, &mut cx);
+        }
+        assert_eq!((t.unrun.unknown, t.unrun.why.get(refusal::PGM_HASH_DIFFERS)), (1, Some(&1)));
+    }
+
+    #[test]
     fn indirect_arguments_a_skipped_command_may_have_written_refuse_the_dispatch() {
         let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
         let mut t = rig(vec![]);

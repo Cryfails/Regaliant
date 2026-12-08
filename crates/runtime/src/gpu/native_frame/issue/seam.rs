@@ -1268,6 +1268,11 @@ pub trait DispatchConsumer {
     fn skipped_before(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
         cx.unrun.raise("dispatch_not_identified");
     }
+    /// `skipped_before` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did
+    /// not decode. By default the same as a dispatch not identified.
+    fn packet_refused_before(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str, cx: &mut Ctx<'_>) {
+        self.skipped_before(at, addr, regs, why, cx);
+    }
     /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}

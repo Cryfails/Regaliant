@@ -507,8 +507,9 @@ pub trait DispatchSink: Send {
     /// A dispatch the book skipped before the sink (the program is not identified, or the packet is short): `addr` is
     /// the program's address, `why` the book's name. The sink notes what the dispatch may have written.
     fn skipped(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str) {}
-    /// `skipped` for a dispatch whose program identified and whose packet did not decode: the sink names it (it has no verdict of its own).
-    fn packet_refused(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
+    /// `skipped` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did not
+    /// decode: the sink names it (it has no verdict of its own).
+    fn packet_refused(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str) {
         self.skipped(at, addr, regs, why);
     }
 }
@@ -594,8 +595,8 @@ impl ComputeBook {
                     sink.skipped(at, addr, regs, n);
                     Verdict::Skip(n)
                 }
-                (Ok(_), Err(n)) => {
-                    sink.packet_refused(at, addr, regs, n);
+                (Ok(h), Err(n)) => {
+                    sink.packet_refused(at, addr, h, regs, n);
                     Verdict::Skip(n)
                 }
                 (Ok(h), Ok(d)) => sink.dispatch(at, &d, h, regs),
@@ -2770,6 +2771,13 @@ impl DispatchConsumer for SeamCompute {
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
         self.note_writes(at, addr, 0, regs, cx);
+    }
+
+    /// A dispatch whose program identified and whose packet did not decode writes what that program writes: its plan is the
+    /// registered program's (`program`: the content hash a code read must match), not the shortest prefix of the code at the address
+    /// that decodes (`program` 0, which cuts a longer program at its first end and so notes fewer writes than it makes).
+    fn packet_refused_before(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
+        self.note_writes(at, addr, program, regs, cx);
     }
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the

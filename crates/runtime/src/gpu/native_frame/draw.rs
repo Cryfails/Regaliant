@@ -3492,6 +3492,20 @@ impl DrawLane {
             }
         }
         let group = self.group.as_ref().expect("a group is open");
+        // The vertex input: the vertex stage's attribute loads (`vtxin`), and which of its resources the vertex input unit does not serve
+        // (read as raw buffers: their bind words and info blocks are written below).
+        let vplan = {
+            let first = first_instance_known(issue, pair);
+            let limits = self.dev.fmt_limits();
+            super::vtxin::of_stage(
+                &pair.vertex,
+                &limits,
+                first,
+                &|base, len| group.buffers.iter().find(|(k, _)| *k == (base, len)).map(|(_, b)| *b),
+                &|f| self.dev.buffer_format_supports(f, vk::FormatFeatureFlags::VERTEX_BUFFER),
+                program.bindless && pair.vertex.addressing.on,
+            )?
+        };
         let mut jobs = Vec::with_capacity(job_count);
         let mut writes: Vec<DescWrite> = Vec::new();
         let mut sgpr_pc_used = false;
@@ -3565,13 +3579,16 @@ impl DrawLane {
                         data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);
                     }
                     Item::Formatted { res } => {
-                        // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`); a texel buffer is a view
-                        // in the bindless table whose index the bind block holds.
+                        // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`) unless the unit does not serve
+                        // its resource: that one is a raw buffer by device address (`vplan.raw`), its info block and bind word written
+                        // here as a raw texel buffer's are. A texel buffer is a view in the bindless table whose index the bind block holds.
+                        let raw_attr = if si == 0 { vplan.raw.iter().find(|a| a.res == res).copied() } else { None };
                         if io.fmt.has_form(res, Form::Texel) {
                             let (r, stride, limit) = io.buffer(res)?;
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                             let limits = self.dev.fmt_limits();
-                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
+                            // (A resource whose attributes are raw has one bind word for both forms: its texel accesses are raw too.)
+                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| raw_attr.is_none() && self.dev.buffer_format_supports(f, features))?;
                             // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
                             if let TexelWord::Raw { view_refusal, .. } = word {
                                 if !io.addressing.on {
@@ -3592,7 +3609,16 @@ impl DrawLane {
                             // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
                             let mut class_word = class_word;
                             let mut srgb = 0;
-                            if io.fmt.has_form(res, Form::Attribute) {
+                            if let Some(raw) = raw_attr {
+                                // (One layout word and one swizzle word for the resource: the attributes' must be the texel accesses'.)
+                                match word {
+                                    TexelWord::Raw { layout, .. } if layout == raw.layout => {}
+                                    _ => return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED),
+                                }
+                                if raw.info.swizzle != info.swizzle {
+                                    return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
+                                }
+                            } else if io.fmt.has_form(res, Form::Attribute) {
                                 let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                                 let attrs: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
                                 let (swizzle, _, attr_class) = super::fmtbuf::attribute_swizzle(v, &attrs)?;
@@ -3609,6 +3635,16 @@ impl DrawLane {
                                 TexelWord::View { .. } => super::fmtbuf::bind_word(class_word, info.swizzle, info.lead, unchecked),
                                 TexelWord::Raw { layout, .. } => super::fmtbuf::bind_word_raw(class_word, info.swizzle, layout, unchecked),
                             } | srgb;
+                        } else if let Some(raw) = raw_attr {
+                            // An attribute resource the unit does not serve: the raw texel buffer's info block (`fmtbuf::raw_texel_info`) and
+                            // bind word, as `fmtbuf::bind_word_raw` makes them; the resource's address entry is the `Item::Address` above.
+                            let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                            if !io.addressing.on {
+                                return Err(super::fmtbuf::refusal::VERTEX_INPUT_UNAVAILABLE);
+                            }
+                            let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[raw.info.bound, raw.info.stride, raw.info.count, raw.info.index_scale]);
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word_raw(None, raw.info.swizzle, raw.layout, v.unchecked());
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).
@@ -3991,16 +4027,7 @@ impl DrawLane {
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {
-            let first = first_instance_known(issue, pair);
-            let group = self.group.as_ref().expect("a group is open");
-            let limits = self.dev.fmt_limits();
-            let input = super::vtxin::of_stage(
-                &pair.vertex,
-                &limits,
-                first,
-                &|base, len| group.buffers.iter().find(|(k, _)| *k == (base, len)).map(|(_, b)| *b),
-                &|f| self.dev.buffer_format_supports(f, vk::FormatFeatureFlags::VERTEX_BUFFER),
-            )?;
+            let input = vplan;
             let held = match (&self.vin, had_state) {
                 (Some((c, v)), true) if *c == cb => v.clone(),
                 _ => Default::default(),

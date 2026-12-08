@@ -330,6 +330,10 @@ pub struct TexelAccess {
     pub comps: u8,
     pub idxen: bool,
     pub offset: u32,
+    /// The access's byte offset has a register part: a VGPR offset (OFFEN) or an SGPR offset other than the inline constant 0. The ISA's
+    /// address is `stride * index + (OFFEN ? vgpr offset : 0) + instruction offset`, plus the SGPR offset (RDNA 2 ISA 8.1, Tables 34 and 37):
+    /// only the raw route by byte position serves it (a view's elements cannot show a byte nothing proves a multiple of the element).
+    pub dynamic: bool,
     pub own_format: Option<u16>,
 }
 
@@ -444,13 +448,8 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
             out.forms.push((i, Form::Texel));
             // The class is the V#'s own format's, decided at the draw (`NumClass::Any`): the card's unit gives that class's bits, and the
             // code reads them as it does whatever class it uses them as (a texel buffer array is of one class, so one variable of each).
-            for a in &texel {
-                if a.offen || a.soffset != 128 {
-                    return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
-                }
-            }
             for a in texel {
-                out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class: NumClass::Any, comps: a.comps, idxen: a.idxen, offset: a.offset, own_format: a.own_format });
+                out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class: NumClass::Any, comps: a.comps, idxen: a.idxen, offset: a.offset, dynamic: a.offen || a.soffset != 128, own_format: a.own_format });
             }
         }
     }
@@ -510,9 +509,15 @@ mod tests {
         c.store = true;
         let p = plan_of(&[c], true).unwrap();
         assert_eq!((p.forms.clone(), p.texel_of(0)), (vec![(0, Form::Texel)], Some((NumClass::Any, true))));
+        // A byte offset in a register is a texel access with a dynamic offset (the raw route by byte position serves it, never a view).
         let mut d = access(2, F, IX_VERTEX);
         d.offen = true;
-        assert_eq!(plan_of(&[d], true), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
+        let p = plan_of(&[d], true).unwrap();
+        assert_eq!((p.forms.clone(), p.texels.iter().map(|t| t.dynamic).collect::<Vec<_>>()), (vec![(0, Form::Texel)], vec![true]));
+        let mut d = access(2, F, IX_VERTEX);
+        d.soffset = 8;
+        assert_eq!(plan_of(&[d], true).unwrap().texels.iter().map(|t| t.dynamic).collect::<Vec<_>>(), vec![true]);
+        assert_eq!(plan_of(&[access(2, F, IX_OTHER)], true).unwrap().texels.iter().map(|t| t.dynamic).collect::<Vec<_>>(), vec![false]);
         // One resource with an attribute load and a computed one has both: each access takes its own unit.
         let p = plan_of(&[a, access(4, F, IX_OTHER)], true).unwrap();
         assert_eq!(p.forms, vec![(0, Form::Attribute), (0, Form::Texel)]);
@@ -636,19 +641,23 @@ mod tests {
             }
         }
 
-        /// The load of the element at byte `ea` of `buf` (dwords), as the shader reads it: the four dwords from the element's first.
+        /// The load of the element at byte `ea` of `buf` (dwords), as the shader reads it: the five dwords from the one the element starts in,
+        /// each component's bits taken from the 64-bit word of the two dwords it lies in.
         pub fn load(lw: u32, ea: u32, buf: &[u32], dflt_w_float: bool) -> [u32; 4] {
             let comps = (lw & 3) + 1;
             let kind = lw >> 4 & 7;
             let dw = ea >> 2;
-            let v4: Vec<u32> = (0..4).map(|j| buf.get((dw + j) as usize).copied().unwrap_or(0)).collect();
+            let v5: Vec<u32> = (0..5).map(|j| buf.get((dw + j) as usize).copied().unwrap_or(0)).collect();
             let low_bits = (ea & 3) * 8;
             let mut out = [0u32; 4];
             for k in 0..4u32 {
                 let (off, width) = field(lw, k);
                 let pos = low_bits + off;
-                let j = (pos >> 5).min(3);
-                let raw = (v4[j as usize] >> (pos & 31)) & (u32::MAX >> (32 - width));
+                let j = pos >> 5;
+                let lo = v5[j.min(3) as usize];
+                let hi = if j + 1 == 4 { v5[4] } else { v5[(j + 1).min(3) as usize] };
+                let wide = u64::from(hi) << 32 | u64::from(lo);
+                let raw = ((wide >> (pos & 31)) as u32) & (u32::MAX >> (32 - width));
                 let v = decode(raw, width, kind);
                 let integer = kind == 4 || kind == 5;
                 let dflt = if k == 3 { if integer || !dflt_w_float { 1 } else { 1.0f32.to_bits() } } else { 0 };
@@ -657,7 +666,8 @@ mod tests {
             out
         }
 
-        /// The store of `vals` (the registers' 32 bits) as the element at byte `ea` of `buf`, as the shader writes it.
+        /// The store of `vals` (the registers' 32 bits) as the element at byte `ea` of `buf`, as the shader writes it: the element's bits and
+        /// the mask of them placed at its byte over up to five dwords; a dword it fills is stored, one it shares is an AND and an OR.
         pub fn store(lw: u32, ea: u32, vals: [u32; 4], buf: &mut [u32]) {
             let comps = (lw & 3) + 1;
             let kind = lw >> 4 & 7;
@@ -678,16 +688,28 @@ mod tests {
                 }
             }
             let elem_bits = if packed { 32 } else { comps * plain_bits };
+            let sh = (ea & 3) * 8;
+            let (mut pd, mut pm) = ([0u32; 5], [0u32; 5]);
+            let (mut cd, mut cm) = (0u32, 0u32);
+            for j in 0..4u32 {
+                let n = elem_bits.saturating_sub(32 * j).min(32);
+                let mj = if n == 32 { u32::MAX } else { low_bits(n) };
+                for (v, p, c) in [(d[j as usize], &mut pd, &mut cd), (mj, &mut pm, &mut cm)] {
+                    let moved = u64::from(v) << sh;
+                    p[j as usize] = moved as u32 | *c;
+                    *c = (moved >> 32) as u32;
+                }
+            }
+            pd[4] = cd;
+            pm[4] = cm;
             let dw = (ea >> 2) as usize;
-            if elem_bits < 32 {
-                let mask = low_bits(elem_bits.min(31)) << ((ea & 3) * 8);
-                let vs = (d[0] << ((ea & 3) * 8)) & mask;
-                // The atomic AND then OR of `store_masked`.
-                buf[dw] &= !mask;
-                buf[dw] |= vs;
-            } else {
-                for j in 0..(elem_bits >> 5) {
-                    buf[dw + j as usize] = d[j as usize];
+            for j in 0..5 {
+                if pm[j] == u32::MAX {
+                    buf[dw + j] = pd[j];
+                } else if pm[j] != 0 {
+                    // The atomic AND then OR of `store_masked`.
+                    buf[dw + j] &= !pm[j];
+                    buf[dw + j] |= pd[j] & pm[j];
                 }
             }
         }
@@ -897,6 +919,45 @@ mod tests {
                 for k in 0..4 {
                     // (A float value that is not exactly representable is compared as the format rounds it: the cases are exact ones.)
                     assert_eq!(got[k], want[k], "format {id} slot {slot} component {k}: {:#x} vs {:#x}", got[k], want[k]);
+                }
+            }
+        }
+    }
+
+    /// An element at any byte position (a stride or a constant offset that is not a whole number of elements puts it off a dword boundary,
+    /// across dwords): a store changes only its own bytes and a load gives it back, for every format with a raw layout, at every byte of a
+    /// dword (and a stride of three bytes, so that neighbours share dwords).
+    #[test]
+    fn an_element_at_any_byte_position_is_stored_and_loaded_whole() {
+        let f = |x: f32| x.to_bits();
+        for id in 0..=255u16 {
+            let Some((lw, kind)) = raw_word_of(id) else { continue };
+            if matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
+                continue;
+            }
+            let fm = crate::format::gfx10(id).unwrap();
+            let bytes = fm.bytes();
+            // Integer values that fit every width; floats and normalized values of exact ones.
+            let put: [u32; 4] = match kind {
+                RawKind::Uint => [1, 2, 3, 1],
+                RawKind::Sint => [(-1i32) as u32, 1, (-2i32) as u32, 0],
+                _ => [f(0.0), f(1.0), f(0.0), f(1.0)],
+            };
+            for ea in 0..=11u32 {
+                let mut buf = vec![0xA5A5_A5A5u32; 12];
+                let before = buf.clone();
+                raw::store(lw, ea, put, &mut buf);
+                let bytes_of = |b: &[u32]| b.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+                let (a, b) = (bytes_of(&before), bytes_of(&buf));
+                for i in 0..a.len() {
+                    if (i as u32) < ea || (i as u32) >= ea + bytes {
+                        assert_eq!(a[i], b[i], "format {id} at byte {ea}: byte {i} outside the element changed");
+                    }
+                }
+                let got = raw::load(lw, ea, &buf, !matches!(kind, RawKind::Uint | RawKind::Sint));
+                let comps = (lw & 3) + 1;
+                for k in 0..comps.min(fm.components() as u32) as usize {
+                    assert_eq!(got[k], put[k], "format {id} at byte {ea} component {k}");
                 }
             }
         }

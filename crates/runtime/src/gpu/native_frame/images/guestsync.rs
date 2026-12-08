@@ -29,16 +29,33 @@ pub(super) struct Homes {
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
-    /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
-    pub(super) queries: [u64; 3],
-    /// The layers asked about, by verdict: the arena's, the image's, refused.
-    pub(super) verdicts: [u64; 3],
-    /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
-    pub(super) readers: Vec<(u64, u64)>,
 }
 
-/// The most readers kept (a frame asks about 20 thousand; the rest is not looked at, and the count says so).
-const READERS_KEPT: usize = 1 << 18;
+/// The frame's census counts, bumped on the frame path: one relaxed atomic add each (no lock; read once a frame, by `sync_line`).
+#[derive(Default)]
+pub(super) struct Counts {
+    /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
+    queries: [std::sync::atomic::AtomicU64; 3],
+    /// The layers asked about, by verdict: the arena's, the image's, refused.
+    verdicts: [std::sync::atomic::AtomicU64; 3],
+}
+
+impl Counts {
+    fn bump(c: &[std::sync::atomic::AtomicU64; 3], i: usize) {
+        c[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(c: &[std::sync::atomic::AtomicU64; 3]) -> [u64; 3] {
+        [0, 1, 2].map(|i| c[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// A new frame: the counts start again.
+    pub(super) fn clear(&self) {
+        for c in self.queries.iter().chain(self.verdicts.iter()) {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 /// Where the newest bytes of one layer of a surface are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,12 +152,11 @@ impl NativeImages {
     /// Where the newest bytes of layer `layer` of the surface at `base` are, and whether the image's can be given. See the module doc.
     fn layer_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
         let v = self.layer_verdict_of(arena, base, e, layer);
-        let mut h = self.homes.lock();
-        h.verdicts[match v {
+        Counts::bump(&self.counts.verdicts, match v {
             Verdict::Arena => 0,
             Verdict::Image => 1,
             Verdict::Refuse(_) => 2,
-        }] += 1;
+        });
         v
     }
 
@@ -283,12 +299,17 @@ impl NativeImages {
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
-        let mut h = self.homes.lock();
-        h.queries[0] += 1;
-        h.queries[1] += met as u64;
-        h.queries[2] += owed as u64;
-        if keep && h.readers.len() < READERS_KEPT {
-            h.readers.push((r.base, end));
+        Counts::bump(&self.counts.queries, 0);
+        if met {
+            Counts::bump(&self.counts.queries, 1);
+        }
+        if owed {
+            Counts::bump(&self.counts.queries, 2);
+        }
+        // Kept without a cap: one (u64, u64) per buffer reader of the frame that met no surface and no write, so the list is as long as the
+        // frame's own reader count (about 20 thousand: 320 KiB) and is emptied with the frame's end.
+        if keep {
+            self.readers.lock().push((r.base, end));
         }
         owed
     }
@@ -304,7 +325,7 @@ impl NativeImages {
             return;
         }
         let hi = lo.saturating_add(len);
-        let n = self.homes.lock().readers.iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
+        let n = self.readers.lock().iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
             io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
         }
@@ -470,10 +491,10 @@ impl NativeImages {
 
     /// The frame's sync line for the census (`ImageStore::fill_notes`).
     pub(super) fn sync_line(&self) -> String {
-        let h = self.homes.lock();
+        let (q, v) = (Counts::get(&self.counts.queries), Counts::get(&self.counts.verdicts));
         format!(
             "guest_syncs: {} images, {} layers, {} guest bytes; buffer readers asked {}, over a registered surface {}, owing {}; layers judged: arena's {}, image's {}, refused {}",
-            self.syncs[0], self.syncs[1], self.syncs[2], h.queries[0], h.queries[1], h.queries[2], h.verdicts[0], h.verdicts[1], h.verdicts[2]
+            self.syncs[0], self.syncs[1], self.syncs[2], q[0], q[1], q[2], v[0], v[1], v[2]
         )
     }
 }

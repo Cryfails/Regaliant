@@ -1,0 +1,751 @@
+//! The wave-wide OR reduction of a wave64 pixel shader, run per 32-lane subgroup.
+//!
+//! The game's pixel shaders gather a value over the wave (HLSL `WaveActiveBitOr`, the light and cluster masks they loop over
+//! with `s_ff1`) the way the compiler emits it: the lanes of the wave are all enabled (`s_orn2_saveexec_b64 vcc, exec`
+//! writes EXEC | ~EXEC, every lane), `v_cndmask_b32 v, 0, x, mask` gives each lane its value or 0, four row_shr DPP
+//! `v_or_b32` (1, 2, 4, 8) make each row of 16 lanes a prefix OR, `v_permlanex16_b32` with both selects -1 reads lane 15
+//! of the other row, `v_or_b32` joins the rows, and `v_readlane_b32` of lanes 31 and 63 give the OR of each 32-lane half;
+//! the shader ORs those two scalars.
+//!
+//! A Vulkan fragment stage has 32-lane subgroups, no workgroup memory and no way to require 64 (the device reports sizes
+//! 32 to 32; Vulkan 1.3, 9.27.7: only task, mesh and compute shaders have defined workgroups), so the translation runs
+//! every subgroup as a wave of its own: lanes 0 to 31 launched, lanes 32 to 63 not. RDNA2 ISA 2.1: "Either half of the
+//! execution of a wave64 may be skipped if there is no work to do for that half (i.e. EXEC == 0 for that half)", and
+//! table 6, EXEC at launch is the "workitem valid mask. Indicates which workitems are valid for this wavefront": a wave64
+//! whose upper half holds no pixel is a launch the hardware makes. Which pixels share a wave is the hardware's choice, not
+//! the program's. In that wave the OR over lanes 32 to 63 is the OR of zeros (their mask bits are 0, the mask being a
+//! subset of the lanes launched), so `v_readlane_b32 s, v, 63` is 0 and `v_readlane_b32 s, v, 31` is the OR over the
+//! subgroup: exactly `subgroupOr` of every invocation's final `v` (each lane's final value holds its own contribution and
+//! only contributions of its half, and lane 31's holds all of them).
+//!
+//! This module proves, for each such lane read of a program, the facts that make that translation exact:
+//!  - the five-step chain above reaches the read in one basic block, nothing else writing its registers between;
+//!  - EXEC is every lane at each instruction of the chain (the all-lanes idiom with its source equal to EXEC);
+//!  - the mask of the `v_cndmask_b32` is a subset of the EXEC the all-lanes idiom saved, and that EXEC is a subset of the
+//!    launched lanes (so no lane of the unlaunched half, and no lane that does not run the chain, has a mask bit: the
+//!    lanes that skip the chain contribute 0 on the hardware too).
+//! The mask facts come from a forward analysis over the control flow graph (labels for EXEC values, "subset of" sets for
+//! the mask registers). Anything it cannot follow keeps the lane read's warning.
+
+use super::{block_starts, writes_sgpr as writes_sgpr_wide};
+use crate::{Enc, Ext, Inst, OP_EXEC_LO, OP_VCC_LO, OP_VGPR0};
+use crate::HashMap;
+use std::collections::{BTreeSet, VecDeque};
+
+/// What a lane read of the reduction gives in a subgroup run as a wave of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrRead {
+    /// Lane 31: the OR over the subgroup (`subgroupOr` of each invocation's register).
+    Low,
+    /// Lane 63: the OR over the unlaunched half, 0.
+    High,
+}
+
+type Lab = u32;
+/// The lanes launched, completed to whole quads (the upper half holds none).
+const LAUNCH: Lab = 0;
+/// Every lane (`EXEC | ~EXEC`).
+const ALL: Lab = u32::MAX;
+
+/// A mask register's value: which labels it is known to lie inside (`le`), the label whose value it equals (`eq`), or that
+/// it is 0 (inside everything).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct Val {
+    le: Vec<Lab>,
+    eq: Option<Lab>,
+    zero: bool,
+}
+
+fn union(a: &[Lab], b: &[Lab]) -> Vec<Lab> {
+    let mut v: Vec<Lab> = a.iter().chain(b).copied().collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn inter(a: &[Lab], b: &[Lab]) -> Vec<Lab> {
+    a.iter().filter(|x| b.contains(x)).copied().collect()
+}
+
+impl Val {
+    fn zero() -> Val {
+        Val { le: Vec::new(), eq: None, zero: true }
+    }
+    fn all() -> Val {
+        Val { le: Vec::new(), eq: Some(ALL), zero: false }
+    }
+    /// Inside `l` (0 is inside everything).
+    fn inside(&self, l: Lab) -> bool {
+        self.zero || self.le.contains(&l)
+    }
+    fn and(&self, o: &Val) -> Val {
+        if self.zero || o.zero {
+            return Val::zero();
+        }
+        Val { le: union(&self.le, &o.le), eq: None, zero: false }
+    }
+    /// The OR (also the XOR) of two masks lies inside what both lie inside.
+    fn or(&self, o: &Val) -> Val {
+        if self.zero {
+            return o.clone();
+        }
+        if o.zero {
+            return self.clone();
+        }
+        Val { le: inter(&self.le, &o.le), eq: None, zero: false }
+    }
+    fn join(&self, o: &Val) -> Val {
+        Val { le: inter(&self.le, &o.le), eq: if self.eq == o.eq { self.eq } else { None }, zero: self.zero && o.zero }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct St {
+    /// SGPRs 0-127 (a pair held at its even register; EXEC at 126).
+    r: Vec<Val>,
+    /// EXEC before the all-lanes idiom (its label and what it lies inside), while EXEC is every lane.
+    prev: Option<(Lab, Vec<Lab>)>,
+}
+
+/// Label of the value an instruction made (kind 0: a new mask value, 2: a join, 3: unknown).
+fn label(pc: u32, kind: u32) -> Lab {
+    1 + pc + kind
+}
+
+fn label_pc(l: Lab) -> u32 {
+    (l - 1) & !3
+}
+
+impl St {
+    fn exec(&self) -> &Val {
+        &self.r[OP_EXEC_LO as usize]
+    }
+
+    /// Everything that says something about label `g` is dropped: `g` now names a new value.
+    fn scrub(&mut self, g: Lab) {
+        for v in &mut self.r {
+            v.le.retain(|&x| x != g);
+            if v.eq == Some(g) {
+                v.eq = None;
+            }
+        }
+        if let Some((l, le)) = &mut self.prev {
+            le.retain(|&x| x != g);
+            if *l == g {
+                self.prev = None;
+            }
+        }
+    }
+
+    fn set_exec(&mut self, v: Val, pc: u32, kind: u32) {
+        let lab = match v.eq {
+            Some(h) => h,
+            None => {
+                let g = label(pc, kind);
+                self.scrub(g);
+                g
+            }
+        };
+        let mut le = v.le;
+        if lab != ALL && !le.contains(&lab) {
+            le.push(lab);
+            le.sort_unstable();
+        }
+        self.r[OP_EXEC_LO as usize] = Val { le, eq: Some(lab), zero: v.zero };
+        self.prev = None;
+    }
+
+    fn read(&self, code: u16) -> Val {
+        match code {
+            0..=105 | 106 | 126 if code % 2 == 0 => self.r[code as usize].clone(),
+            128 => Val::zero(),
+            193 => Val::all(),
+            _ => Val::default(),
+        }
+    }
+
+    /// Joins `o` into `self` at the block starting at `pc`; whether it changed.
+    fn join_from(&mut self, o: &St, pc: u32) -> bool {
+        let before = self.clone();
+        for i in 0..self.r.len() {
+            if i == OP_EXEC_LO as usize {
+                continue;
+            }
+            self.r[i] = self.r[i].join(&o.r[i]);
+        }
+        let (a, b) = (self.r[OP_EXEC_LO as usize].clone(), o.r[OP_EXEC_LO as usize].clone());
+        let mut j = a.join(&b);
+        if a.eq != b.eq || a.eq.is_none() {
+            let g = label(pc, 2);
+            j.eq = Some(g);
+            if g != ALL && !j.le.contains(&g) {
+                j.le.push(g);
+                j.le.sort_unstable();
+            }
+        }
+        self.r[OP_EXEC_LO as usize] = j;
+        self.prev = match (&self.prev, &o.prev) {
+            (Some(x), Some(y)) if x.0 == y.0 => Some((x.0, inter(&x.1, &y.1))),
+            _ => None,
+        };
+        *self != before
+    }
+}
+
+/// Whether `ins` may write SGPR `s`. A scalar load writes exactly the registers its width names
+/// (RDNA2 ISA 9.1, SMEM: `s_load_dword` one, `x2` two, `x4` four, `x8` eight, `x16` sixteen), not a fixed span.
+fn writes_sgpr(ins: &Inst, s: u16) -> bool {
+    if ins.enc == Enc::Smem {
+        let name = ins.base_name().unwrap_or("");
+        if let Some(rest) = name.strip_prefix("s_load_dword").or_else(|| name.strip_prefix("s_buffer_load_dword")) {
+            let n: u16 = match rest {
+                "" => 1,
+                "x2" => 2,
+                "x4" => 4,
+                "x8" => 8,
+                "x16" => 16,
+                _ => return writes_sgpr_wide(ins, s),
+            };
+            return ins.sdst() <= s && s < ins.sdst() + n;
+        }
+        if name.starts_with("s_store") || name.starts_with("s_buffer_store") || name.starts_with("s_dcache") {
+            return false;
+        }
+    }
+    writes_sgpr_wide(ins, s)
+}
+
+/// One instruction's effect on the masks. False where the analysis cannot follow the program.
+fn step(st: &mut St, ins: &Inst) -> bool {
+    let name = ins.base_name().unwrap_or("");
+    if name.starts_with("s_movrel") || name.starts_with("s_subvector_loop") || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64" | "s_cbranch_join" | "s_cbranch_g_fork" | "s_cbranch_i_fork") {
+        return false;
+    }
+    let pre = st.clone();
+    let wrote_exec = writes_sgpr(ins, OP_EXEC_LO) || writes_sgpr(ins, OP_EXEC_LO + 1);
+    for s in 0..128u16 {
+        if writes_sgpr(ins, s) {
+            st.r[(s & !1) as usize] = Val::default();
+            st.r[s as usize] = Val::default();
+        }
+    }
+    let wide = name.ends_with("_b64");
+    let d = ins.sdst();
+    let pair_dst = wide && d % 2 == 0 && d < 128;
+    let mut done = false;
+    match ins.enc {
+        Enc::Sop1 if wide => {
+            let s0 = pre.read(ins.ssrc0());
+            if let Some(stem) = name.strip_suffix("_saveexec_b64").map(|s| s.trim_start_matches("s_")) {
+                let old = pre.exec().clone();
+                if pair_dst {
+                    st.r[d as usize] = old.clone();
+                }
+                let same = ins.ssrc0() == OP_EXEC_LO || (s0.eq.is_some() && s0.eq == old.eq);
+                let cur = old.eq;
+                let new = match stem {
+                    // EXEC = S0 | ~EXEC, every lane where S0 holds the lanes EXEC does (RDNA2 ISA 6.1, SOP1).
+                    "orn2" if same || s0.eq == Some(ALL) => Some(Val::all()),
+                    "or" if s0.eq == Some(ALL) => Some(Val::all()),
+                    "or" if same => Some(old.clone()),
+                    "and" => Some(s0.and(&old)),
+                    "andn2" => Some(Val { le: s0.le.clone(), eq: None, zero: s0.zero }),
+                    "or" | "xor" => Some(s0.or(&old)),
+                    _ => None,
+                };
+                match new {
+                    Some(v) if v.eq == Some(ALL) => {
+                        st.set_exec(v, ins.pc, 0);
+                        if let Some(c) = cur {
+                            st.prev = Some((c, old.le.clone()));
+                        }
+                    }
+                    Some(v) => st.set_exec(Val { eq: if v.eq == cur { cur } else { None }, ..v }, ins.pc, 0),
+                    None => st.set_exec(Val::default(), ins.pc, 3),
+                }
+                done = true;
+            } else if pair_dst {
+                match name {
+                    "s_mov_b64" => {
+                        st.r[d as usize] = s0;
+                        done = true;
+                    }
+                    "s_wqm_b64" => {
+                        // The whole quads of the lanes of `s0`: inside the launched quads where `s0` is (quads are launched whole).
+                        st.r[d as usize] = if s0.zero { Val::zero() } else if s0.inside(LAUNCH) { Val { le: vec![LAUNCH], eq: None, zero: false } } else { Val::default() };
+                        done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if done && !wrote_exec {
+                return true;
+            }
+        }
+        Enc::Sop2 if wide => {
+            let (a, b) = (pre.read(ins.ssrc0()), pre.read(ins.ssrc1()));
+            let stem = name.strip_suffix("_b64").map(|s| s.trim_start_matches("s_"));
+            let v = match stem {
+                Some("and") => Some(a.and(&b)),
+                Some("andn2") => Some(Val { le: a.le.clone(), eq: None, zero: a.zero }),
+                Some("or") | Some("xor") => Some(a.or(&b)),
+                Some("cselect") => Some(a.join(&b)).map(|j| Val { eq: None, ..j }),
+                _ => None,
+            };
+            if let Some(v) = v {
+                if pair_dst {
+                    st.r[d as usize] = v;
+                    done = true;
+                }
+            }
+        }
+        Enc::Vopc | Enc::Vop3 if name.starts_with("v_cmp") => {
+            let e = pre.exec().clone();
+            let v = Val { le: e.le.clone(), eq: None, zero: e.zero };
+            if name.starts_with("v_cmpx") {
+                st.set_exec(v, ins.pc, 0);
+            } else {
+                let dst = if ins.enc == Enc::Vop3 { ins.vdst() } else { ins.sdwa_sdst().unwrap_or(OP_VCC_LO) };
+                if dst % 2 == 0 && dst < 128 {
+                    st.r[dst as usize] = v;
+                } else {
+                    st.r[(dst & !1) as usize] = Val::default();
+                }
+            }
+            return true;
+        }
+        _ => {}
+    }
+    if wrote_exec && !done {
+        st.set_exec(Val::default(), ins.pc, 3);
+        return true;
+    }
+    // A move or an and of EXEC: the value written is a new EXEC (or the same one).
+    if wrote_exec && done && pair_dst && d == OP_EXEC_LO {
+        let v = st.r[OP_EXEC_LO as usize].clone();
+        let src_reg = (ins.enc == Enc::Sop1 && name == "s_mov_b64" && ins.ssrc0() < 126 && ins.ssrc0() % 2 == 0).then(|| ins.ssrc0());
+        st.set_exec(v, ins.pc, 0);
+        // The source now equals EXEC.
+        if let Some(sr) = src_reg {
+            let lab = st.exec().eq;
+            if let (Some(l), true) = (lab, st.r[sr as usize].eq.is_none()) {
+                st.r[sr as usize].eq = Some(l);
+                if l != ALL && !st.r[sr as usize].le.contains(&l) {
+                    st.r[sr as usize].le.push(l);
+                    st.r[sr as usize].le.sort_unstable();
+                }
+            }
+        }
+    }
+    true
+}
+
+struct Facts {
+    /// Pcs at whose start EXEC is every lane.
+    exec_all: BTreeSet<u32>,
+    /// At each `v_cndmask_b32`: the mask register's value and the EXEC the all-lanes idiom saved.
+    cnd: HashMap<u32, (Val, Option<(Lab, Vec<Lab>)>)>,
+}
+
+fn analyze(code: &[Inst]) -> Option<Facts> {
+    let starts = block_starts(code);
+    let index: HashMap<u32, usize> = code.iter().enumerate().map(|(i, x)| (x.pc, i)).collect();
+    let st_list: Vec<u32> = starts.iter().copied().collect();
+    let mut blocks: HashMap<u32, (usize, usize)> = HashMap::default();
+    for (n, &s) in st_list.iter().enumerate() {
+        let a = *index.get(&s)?;
+        let b = st_list.get(n + 1).and_then(|e| index.get(e).copied()).unwrap_or(code.len());
+        if a < b {
+            blocks.insert(s, (a, b));
+        }
+    }
+    let mut entry = St { r: vec![Val::default(); 128], prev: None };
+    entry.r[OP_EXEC_LO as usize] = Val { le: vec![LAUNCH], eq: Some(LAUNCH), zero: false };
+    let mut at: HashMap<u32, St> = HashMap::default();
+    at.insert(code[0].pc, entry);
+    let mut work: VecDeque<u32> = VecDeque::from([code[0].pc]);
+    let mut queued: BTreeSet<u32> = BTreeSet::from([code[0].pc]);
+    let mut steps = 0usize;
+    while let Some(b) = work.pop_front() {
+        queued.remove(&b);
+        steps += 1;
+        if steps > 64 * blocks.len() + 64 {
+            return None;
+        }
+        let &(a, e) = blocks.get(&b)?;
+        let mut st = at[&b].clone();
+        let mut edges: Vec<(u32, St, u32)> = Vec::new();
+        let mut falls = true;
+        let mut last_pc = b;
+        for ins in &code[a..e] {
+            last_pc = ins.pc;
+            if ins.is_endpgm() {
+                falls = false;
+                break;
+            }
+            if let Some(t) = ins.branch_target() {
+                if ins.name() == Some("s_branch") {
+                    falls = false;
+                }
+                edges.push((t, st.clone(), ins.pc));
+                continue;
+            }
+            if !step(&mut st, ins) {
+                return None;
+            }
+        }
+        if falls {
+            if let Some(n) = code.get(e) {
+                edges.push((n.pc, st, last_pc));
+            }
+        }
+        for (t, mut s, from) in edges {
+            if !blocks.contains_key(&t) {
+                return None;
+            }
+            if t <= from {
+                // A back edge: what the loop's instructions made is the next iteration's, not this one's.
+                for lab in s.r.iter().flat_map(|v| v.le.iter().copied().chain(v.eq)).chain(s.prev.iter().flat_map(|(l, le)| std::iter::once(*l).chain(le.iter().copied()))).collect::<BTreeSet<Lab>>() {
+                    if lab != ALL && lab != LAUNCH && (t..=from).contains(&label_pc(lab)) {
+                        s.scrub(lab);
+                    }
+                }
+            }
+            let changed = match at.get_mut(&t) {
+                Some(old) => old.join_from(&s, t),
+                None => {
+                    at.insert(t, s);
+                    true
+                }
+            };
+            if changed && queued.insert(t) {
+                work.push_back(t);
+            }
+        }
+    }
+    let mut facts = Facts { exec_all: BTreeSet::new(), cnd: HashMap::default() };
+    for (&b, &(a, e)) in &blocks {
+        let Some(mut st) = at.get(&b).cloned() else { continue };
+        for ins in &code[a..e] {
+            if st.exec().eq == Some(ALL) {
+                facts.exec_all.insert(ins.pc);
+            }
+            if ins.base_name() == Some("v_cndmask_b32") {
+                let m = mask_operand(ins).map(|c| st.read(c)).unwrap_or_default();
+                facts.cnd.insert(ins.pc, (m, st.prev.clone()));
+            }
+            if ins.is_endpgm() || ins.branch_target().is_some() {
+                continue;
+            }
+            if !step(&mut st, ins) {
+                return None;
+            }
+        }
+    }
+    Some(facts)
+}
+
+/// The mask SGPR pair a `v_cndmask_b32` selects by (VOP3 source 2; VOP2: VCC).
+fn mask_operand(ins: &Inst) -> Option<u16> {
+    match ins.enc {
+        Enc::Vop3 => {
+            let m = ins.src(2);
+            (m < 128 && m % 2 == 0).then_some(m)
+        }
+        Enc::Vop2 => Some(OP_VCC_LO),
+        _ => None,
+    }
+}
+
+/// VGPRs an instruction may write.
+enum Writes {
+    None,
+    Range(u16, u16),
+    Unknown,
+}
+
+fn vgpr_writes(ins: &Inst) -> Writes {
+    let Some(name) = ins.base_name() else { return Writes::Unknown };
+    match ins.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc | Enc::Sopp | Enc::Smem | Enc::Exp => Writes::None,
+        Enc::Vopc => Writes::None,
+        Enc::Vop3 if name.starts_with("v_cmp") || matches!(name, "v_readlane_b32" | "v_readfirstlane_b32") => Writes::None,
+        Enc::Vop1 if name == "v_readfirstlane_b32" => Writes::None,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vintrp => {
+            if name.starts_with("v_swap") || name.starts_with("v_movrel") {
+                return Writes::Unknown;
+            }
+            let n = if name.contains("f64") || name.contains("u64") || name.contains("i64") { 2 } else { 1 };
+            Writes::Range(ins.vdst(), n)
+        }
+        Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Global | Enc::Scratch => {
+            if name.contains("_store") {
+                Writes::None
+            } else {
+                Writes::Range(ins.vdst(), 6)
+            }
+        }
+        Enc::Ds => {
+            if (name.contains("write") || name.contains("store")) && !name.contains("rtn") {
+                Writes::None
+            } else {
+                Writes::Range(ins.vdst(), 4)
+            }
+        }
+    }
+}
+
+/// The index in `code[lo..hi]` of the last instruction that may write VGPR `v`, scanning back from `hi` and not past the
+/// block that starts at `lo`. None: no writer in the block, or an instruction that may write anything.
+fn last_write(code: &[Inst], lo: usize, hi: usize, v: u16) -> Option<usize> {
+    for j in (lo..hi).rev() {
+        match vgpr_writes(&code[j]) {
+            Writes::None => {}
+            Writes::Range(d, n) => {
+                if (d..d.saturating_add(n)).contains(&v) {
+                    return Some(j);
+                }
+            }
+            Writes::Unknown => return None,
+        }
+    }
+    None
+}
+
+fn is_vgpr(code: u16) -> Option<u16> {
+    (code >= OP_VGPR0 && code < OP_VGPR0 + 256).then(|| code - OP_VGPR0)
+}
+
+/// The lane reads of `code` (a wave64 pixel shader) that are the high or low half of a proven wave OR reduction, by pc.
+pub fn or_reads(code: &[Inst]) -> HashMap<u32, OrRead> {
+    let mut out = HashMap::default();
+    let sites: Vec<usize> = code.iter().enumerate().filter(|(_, i)| matches!(i.const_lane_op(), Some((false, _, 31 | 63)))).map(|(k, _)| k).collect();
+    if sites.is_empty() {
+        return out;
+    }
+    let Some(facts) = analyze(code) else {
+        if std::env::var("DS_WAVEOR_WHY").is_ok() {
+            eprintln!("waveor: the mask analysis could not follow the program");
+        }
+        return out;
+    };
+    let starts = block_starts(code);
+    for k in sites {
+        let ins = &code[k];
+        let Some((_, v, lane)) = ins.const_lane_op() else { continue };
+        let lo = (0..=k).rev().find(|&j| starts.contains(&code[j].pc)).unwrap_or(0);
+        match chain_why(code, &facts, lo, k, v) {
+            Ok(r) => {
+                out.insert(ins.pc, if lane == 31 { r } else { OrRead::High });
+            }
+            Err(why) => {
+                if std::env::var("DS_WAVEOR_WHY").is_ok() {
+                    eprintln!("waveor: {:#x} lane {lane}: {why}", ins.pc);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn chain(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Option<OrRead> {
+    chain_why(code, facts, lo, site, v).ok()
+}
+
+fn chain_why(code: &[Inst], facts: &Facts, lo: usize, site: usize, v: u16) -> Result<OrRead, &'static str> {
+    let mut used: Vec<usize> = Vec::new();
+    // The join: v_or_b32 v, v, w.
+    let ja = last_write(code, lo, site, v).ok_or("no join writer")?;
+    let a = &code[ja];
+    if a.base_name() != Some("v_or_b32") || a.enc != Enc::Vop2 || a.ext != Ext::None || a.vdst() != v {
+        return Err("join is not v_or");
+    }
+    let (s0, s1) = (is_vgpr(a.src(0)).ok_or("join src0")?, is_vgpr(a.src(1)).ok_or("join src1")?);
+    let w = if s0 == v && s1 != v {
+        s1
+    } else if s1 == v && s0 != v {
+        s0
+    } else {
+        return Err("join operands");
+    };
+    used.push(ja);
+    // The other row: v_permlanex16_b32 w, v, -1, -1 (every lane reads lane 15 of the other row of its half).
+    let jb = last_write(code, lo, ja, w).ok_or("no permlane writer")?;
+    let b = &code[jb];
+    if b.base_name() != Some("v_permlanex16_b32") || b.enc != Enc::Vop3 || b.vdst() != w || is_vgpr(b.src(0)) != Some(v) || b.src(1) != 193 || b.src(2) != 193 {
+        return Err("not permlanex16 -1,-1");
+    }
+    used.push(jb);
+    if let Some(jv) = last_write(code, lo, ja, v) {
+        if jv >= jb {
+            return Err("v rewritten after permlane");
+        }
+    }
+    // The four row_shr steps.
+    let mut cursor = jb;
+    let mut shifts = [false; 4];
+    for _ in 0..4 {
+        let j = last_write(code, lo, cursor, v).ok_or("no dpp writer")?;
+        let d = &code[j];
+        let Ext::Dpp16(dw) = d.ext else { return Err("not dpp") };
+        if d.base_name() != Some("v_or_b32") || d.enc != Enc::Vop2 || d.vdst() != v || crate::bits(dw, 0, 8) as u16 != v || is_vgpr(d.src(1)) != Some(v) {
+            return Err("dpp shape");
+        }
+        // DPP16 control: row_shr 1, 2, 4, 8 are 0x111, 0x112, 0x114, 0x118; every row and bank enabled.
+        let k = match crate::bits(dw, 8, 9) {
+            0x111 => 0,
+            0x112 => 1,
+            0x114 => 2,
+            0x118 => 3,
+            _ => return Err("dpp ctrl"),
+        };
+        if shifts[k] || crate::bits(dw, 28, 4) != 0xF || crate::bits(dw, 24, 4) != 0xF || crate::bits(dw, 20, 4) != 0 {
+            return Err("dpp masks");
+        }
+        shifts[k] = true;
+        used.push(j);
+        cursor = j;
+    }
+    // The lane's value: v_cndmask_b32 v, 0, x, mask.
+    let jd = last_write(code, lo, cursor, v).ok_or("no cndmask writer")?;
+    let c = &code[jd];
+    if c.base_name() != Some("v_cndmask_b32") || c.vdst() != v || c.src(0) != 128 || is_vgpr(c.src(1)).is_none() {
+        return Err("base is not cndmask 0,x");
+    }
+    if c.enc == Enc::Vop3 && (c.vop3_abs() != 0 || c.vop3_neg() != 0 || c.vop3_omod() != 0 || c.vop3_clamp()) {
+        return Err("cndmask modifiers");
+    }
+    if c.enc == Enc::Vop2 && c.ext != Ext::None {
+        return Err("cndmask ext");
+    }
+    let m = mask_operand(c).ok_or("cndmask mask operand")?;
+    used.push(jd);
+    // Every lane enabled at each step, the mask inside the EXEC saved, which lies inside the launched lanes.
+    if !used.iter().all(|&j| facts.exec_all.contains(&code[j].pc)) {
+        return Err("exec not all lanes");
+    }
+    let (mv, prev) = facts.cnd.get(&c.pc).ok_or("no fact")?;
+    let _ = m;
+    let (lab, prev_le) = prev.as_ref().ok_or("no saved exec")?;
+    if !(mv.inside(*lab) && (*lab == LAUNCH || prev_le.contains(&LAUNCH))) {
+        if std::env::var("DS_WAVEOR_WHY").is_ok() {
+            eprintln!("waveor:   cndmask {:#x} mask {m} {mv:?} saved {lab} {prev_le:?}", c.pc);
+        }
+        return Err(if mv.inside(*lab) { "saved exec not in launch" } else { "mask not inside saved exec" });
+    }
+    Ok(OrRead::Low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Diagnosis: `DS_WAVEOR_HEX=<file of `FORM_HEX` lines>` runs the proof over those programs.
+    #[test]
+    #[ignore]
+    fn real_programs() {
+        let Ok(path) = std::env::var("DS_WAVEOR_HEX") else { return };
+        let text = std::fs::read_to_string(path).unwrap();
+        let (mut sites, mut proven) = (0, 0);
+        for line in text.lines().filter(|l| l.starts_with("A7 FORM_HEX")) {
+            let mut it = line.split(' ').skip(2);
+            let code = it.next();
+            let words: Vec<u32> = it.map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+            let insts = crate::decode_program(&words).unwrap();
+            let n = insts.iter().filter(|i| matches!(i.const_lane_op(), Some((false, _, 31 | 63)))).count();
+            let got = or_reads(&insts);
+            eprintln!("{:?}: {} sites, {} proven", code, n, got.len());
+            sites += n;
+            proven += got.len();
+        }
+        eprintln!("total {sites} sites, {proven} proven");
+    }
+
+    /// A pixel shader of the game (the all-lanes OR of the compiler's wave reduction): the proof holds on it,
+    /// and stops holding when the all-lanes instruction is gone.
+    const PS: &[u32] = &[
+        0xbfa00003, 0xbefc0302, 0xbe94047e, 0xbefe0a7e, 0xf4040580, 0xfa000000, 0xc82e1602, 0xc8140400,
+        0xc8180500, 0xc8260c02, 0xc8220d02, 0xd5480007, 0x0209150b, 0xc8150401, 0xc8190501, 0xc8320e02,
+        0xc83a1402, 0xbe82047e, 0x061a1305, 0x06141106, 0x7da40e82, 0xbf8cc07f, 0xf408030b, 0xfa000258,
+        0xbf88003b, 0x342102f9, 0x8603060e, 0x8784147e, 0x7e0e270e, 0x2c1e1c98, 0x7e100280, 0x7e120280,
+        0x7e0e4707, 0xbeea287e, 0xd5010011, 0x00122080, 0x382222fa, 0xff011111, 0x382222fa, 0xff011211,
+        0x382222fa, 0xff011411, 0x382222fa, 0xff011811, 0xd7781010, 0x03058311, 0x38222111, 0xbefe046a,
+        0xd7600004, 0x00013f11, 0xd7600005, 0x00017f11, 0x88120504, 0xbf071280, 0xbf84000d, 0xbeeb1312,
+        0xbe90047e, 0x7da41e6b, 0xbf880006, 0x8f6a856b, 0xf40c010b, 0xd4000158, 0xbf8cc07f, 0xf0800328,
+        0x00610805, 0xbefe0410, 0xbe921b6b, 0xbf82fff1, 0xbf8c3f70, 0xd5410008, 0x03ce10f4, 0xc83e1202,
+        0xd5410009, 0x03ce12f4, 0xc8421302, 0x080e18f2, 0x1010110f, 0x10121310, 0x3e1a1107, 0xd51f0005,
+        0x40021908, 0xd51f0006, 0x40021909, 0x3e141307, 0xbefe0402, 0xd5480007, 0x0221110e, 0x7d8a1cf9,
+        0x01860081, 0x7e10230e, 0x7daa1cf9, 0x01860080, 0xbf880096, 0xbe90246a, 0xbf880081, 0x7d8a0ef9,
+        0x06868883, 0x7d8a0ef9, 0x06868684, 0x7d8a0ef9, 0x06868485, 0x7d8a0e86, 0xbe92047e, 0x7daa0e82,
+        0xbf880064, 0xbe982408, 0xbf88004f, 0xbe9a2406, 0xbf88003a, 0xbe9c2404, 0xbf880025, 0xbeea246a,
+        0xbf880010, 0x7e0e4708, 0xf40c010b, 0xfa000238, 0xbf8cc07f, 0xf080032a, 0x0061090d, 0x0000070a,
+        0xf0800328, 0x00610705, 0xbf8c3f70, 0x08120f09, 0x081c110a, 0xd541000a, 0x041e130c, 0xd541000c,
+        0x04221d0c, 0x8afe7e6a, 0xbf880010, 0x7e0e4708, 0xf40c010b, 0xfa000218, 0xbf8cc07f, 0xf080032a,
+        0x0061090d, 0x0000070a, 0xf0800328, 0x00610705, 0xbf8c3f70, 0x08120f09, 0x081c110a, 0xd541000a,
+        0x041e130c, 0xd541000c, 0x04221d0c, 0xbefe046a, 0x8afe7e1c, 0xbf880010, 0x7e0e4708, 0xf40c010b,
+        0xfa0001f8, 0xbf8cc07f, 0xf080032a, 0x0061090d, 0x0000070a, 0xf0800328, 0x00610705, 0xbf8c3f70,
+        0x08120f09, 0x081c110a, 0xd541000a, 0x041e130c, 0xd541000c, 0x04221d0c, 0xbefe041c, 0x8afe7e1a,
+        0xbf880010, 0x7e0e4708, 0xf40c010b, 0xfa0001d8, 0xbf8cc07f, 0xf080032a, 0x0061090d, 0x0000070a,
+        0xf0800328, 0x00610705, 0xbf8c3f70, 0x08120f09, 0x081c110a, 0xd541000a, 0x041e130c, 0xd541000c,
+        0x04221d0c, 0xbefe041a, 0x8afe7e18, 0xbf880010, 0x7e0e4708, 0xf40c010b, 0xfa0001b8, 0xbf8cc07f,
+        0xf080032a, 0x0061090d, 0x0000070a, 0xf0800328, 0x00610705, 0xbf8c3f70, 0x08120f09, 0x081c110a,
+        0xd541000a, 0x041e130c, 0xd541000c, 0x04221d0c, 0xbefe0418, 0x8afe7e12, 0xbf880010, 0x7e0e4708,
+        0xf40c010b, 0xfa000198, 0xbf8cc07f, 0xf080032a, 0x0061090d, 0x0000070a, 0xf0800328, 0x00610705,
+        0xbf8c3f70, 0x08120f09, 0x081c110a, 0xd541000a, 0x041e130c, 0xd541000c, 0x04221d0c, 0xbefe0412,
+        0x8afe7e10, 0xbf880010, 0x7e0e4708, 0xf40c010b, 0xfa000178, 0xbf8cc07f, 0xf080032a, 0x0061090d,
+        0x0000070a, 0xf0800328, 0x00610705, 0xbf8c3f70, 0x08120f09, 0x081c110a, 0xd541000a, 0x041e130c,
+        0xd541000c, 0x04221d0c, 0xbefe0410, 0x8afe7e02, 0xbf880011, 0x7e124708, 0xf40c010b, 0xfa000158,
+        0xbf8cc07f, 0xf080032a, 0x0061070d, 0x0000090a, 0xf080032a, 0x00610505, 0x00000906, 0xbf8c3f70,
+        0x080e0b07, 0x08100d08, 0xd541000a, 0x04160f0c, 0xd541000c, 0x041a110c, 0xbefe0402, 0xd548000e,
+        0x02091d0b, 0xd548000d, 0x0209190b, 0x7e1002f2, 0x7e1202f2, 0x7d841cf9, 0x06868283, 0x7d841c81,
+        0x88ea026a, 0xbe98246a, 0xbf880045, 0xc8140600, 0xc8180700, 0xbe82047e, 0xc8150601, 0xc8190701,
+        0x7da41a82, 0xbf88000a, 0xc81c0b00, 0xd5410008, 0x03ce18f4, 0xd5410009, 0x03ce14f4, 0xc81d0b01,
+        0xd51f0006, 0x20020f08, 0xd51f0005, 0x20020f09, 0xbefe0402, 0xbeea03ff, 0x3f780000, 0xc8421502,
+        0x4222146a, 0x3c800000, 0x7d841c83, 0x7e100280, 0x7e120280, 0x341f02f9, 0x86010610, 0x7e0e2310,
+        0x87821402, 0x020a2305, 0xd5480010, 0x02211110, 0x7e0e4707, 0xbeea287e, 0xd5010011, 0x000a1e80,
+        0x382222fa, 0xff011111, 0x382222fa, 0xff011211, 0x382222fa, 0xff011411, 0x382222fa, 0xff011811,
+        0xd778100f, 0x03058311, 0x38221f11, 0xbefe046a, 0xd7600002, 0x00013f11, 0xd7600003, 0x00017f11,
+        0x88100302, 0xbf071080, 0xbf84000d, 0xbeeb1310, 0xbe82047e, 0x7da4206b, 0xbf880006, 0x8f6a856b,
+        0xf40c010b, 0xd4000158, 0xbf8cc07f, 0xf0800328, 0x00610805, 0xbefe0402, 0xbe901b6b, 0xbf82fff1,
+        0xbefe0418, 0x360c1688, 0x7e0a02f2, 0x7daa0c80, 0xbf880026, 0xc8140a00, 0xf4041a8b, 0xfa000048,
+        0xbf8cc07f, 0x1020066b, 0x101e046a, 0xf4080200, 0xfa000008, 0xbf8cc07f, 0xf4080405, 0xfa0000a0,
+        0xf40c000b, 0xfa000138, 0xc8150a01, 0xbf8cc07f, 0xf09c0108, 0x0080060f, 0xf40c0204, 0xfa000060,
+        0xc81e1002, 0xc80a1102, 0x08080907, 0x7c1700f9, 0x86060002, 0x10060af9, 0x06262602, 0xbf8c0070,
+        0xd5410005, 0x003c1d06, 0xd5410006, 0x002c1506, 0x7e0a5505, 0x3e080b06, 0x100408f9, 0x06262602,
+        0x080804f2, 0x02040902, 0x100a0702, 0xbefe0418, 0xf408000b, 0xfa000060, 0x7d841c83, 0xc8080300,
+        0xbf8c3f70, 0x10061909, 0x7d841af9, 0x06868482, 0xc8000000, 0x0208190a, 0xc8090301, 0xc8010001,
+        0xd5010001, 0x00121303, 0x10060908, 0x200404f9, 0x06862680, 0xbf8cc07f, 0xd5410001, 0x000e0201,
+        0xd5010003, 0x00121103, 0x10040b02, 0xd5410003, 0x000a0600, 0x10080500, 0x5e000502, 0x10040704,
+        0x10020304, 0x5e020302, 0xbefe0414, 0xf8001c0f, 0x00000001, 0xbf810000,
+    ];
+
+    #[test]
+    fn proves_the_all_lanes_or_of_a_real_shader() {
+        let insts = crate::decode_program(PS).unwrap();
+        let sites = insts.iter().filter(|i| matches!(i.const_lane_op(), Some((false, _, 31 | 63)))).count();
+        assert!(sites > 0);
+        let got = or_reads(&insts);
+        assert_eq!(got.len(), sites);
+        assert!(got.values().any(|r| *r == OrRead::Low) && got.values().any(|r| *r == OrRead::High));
+        let mut cut = insts.clone();
+        cut.retain(|i| i.base_name() != Some("s_orn2_saveexec_b64"));
+        assert!(or_reads(&cut).is_empty());
+    }
+
+    #[test]
+    fn labels_are_distinct_per_instruction() {
+        assert_ne!(label(0, 0), label(4, 0));
+        assert_ne!(label(0, 3), label(4, 0));
+        assert_eq!(label_pc(label(12, 3)), 12);
+    }
+
+    #[test]
+    fn mask_values() {
+        let a = Val { le: vec![1, 2], eq: None, zero: false };
+        let b = Val { le: vec![2, 3], eq: None, zero: false };
+        assert_eq!(a.and(&b).le, vec![1, 2, 3]);
+        assert_eq!(a.or(&b).le, vec![2]);
+        assert!(Val::zero().inside(7));
+        assert!(!a.inside(3));
+    }
+}

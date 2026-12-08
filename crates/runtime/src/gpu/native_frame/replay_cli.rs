@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -77,6 +77,9 @@ pub struct ReplayArgs {
     pub lax_keys: Option<String>,
     /// `--dump-image <what>` (repeatable): the images written after each frame's final submit (`dump.rs`). Test side only.
     pub dump: Vec<super::dump::DumpWhat>,
+    /// `--compare-gimg`: after each frame's final submit, the images of the save's `gimg-<i>.bin` are compared with the native images
+    /// and the table is written (`gimgcmp.rs`). Test side only.
+    pub compare_gimg: bool,
 }
 
 pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
@@ -87,6 +90,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let (mut shared, mut keys) = (None, None);
     let (mut run_all, mut lax_input, mut lax_store, mut lax_keys) = (false, false, None, None);
     let mut dump = Vec::new();
+    let mut compare_gimg = false;
     while let Some(a) = it.next() {
         let mut value = |what: &str| it.next().cloned().ok_or_else(|| format!("{a} needs {what}. {USAGE_REPLAY}"));
         match a.as_str() {
@@ -107,6 +111,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             }
             "--lax-store" => lax_store = Some(PathBuf::from(value("a folder")?)),
             "--lax-keys" => lax_keys = Some(value("a save name")?),
+            "--compare-gimg" => compare_gimg = true,
             "--dump-image" => dump.push(super::dump::DumpWhat::parse(&value("display or a hex guest base")?).map_err(|e| format!("{e}. {USAGE_REPLAY}"))?),
             other => return Err(format!("unknown argument {other}. {USAGE_REPLAY}")),
         }
@@ -134,7 +139,10 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if !dump.is_empty() && (census || store_input.is_some()) {
         return Err(format!("--dump-image goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, lax_input, lax_store, lax_keys, dump })
+    if compare_gimg && (census || store_input.is_some()) {
+        return Err(format!("--compare-gimg goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
+    }
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, lax_input, lax_store, lax_keys, dump, compare_gimg })
 }
 
 /// What one run of a frame made.
@@ -278,6 +286,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         return Err("tune write_marks is not a switch".into());
     }
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
+    super::memstat::start_trace();
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
     // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).
     // (The census and the store input map the frame themselves and need it untouched: they run without draws.)
@@ -312,7 +321,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     let mut consumers = Consumers::not_drawn_yet();
     if draws {
         let mut images = super::images::NativeImages::new();
-        if !a.dump.is_empty() {
+        if !a.dump.is_empty() || a.compare_gimg {
             images.log_writers();
         }
         consumers.images = Box::new(images);
@@ -328,6 +337,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     session.set_run_all(a.run_all);
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
+    }
+    if a.compare_gimg {
+        session.set_compare(super::gimgcmp::ComparePlan { out: a.out.clone() });
     }
     // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
     // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
@@ -352,6 +364,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
+        println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
         let cost = super::resolve::take_stats();
         println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         if a.census {
@@ -401,6 +414,15 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             "frame {i}: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}",
             native.draws.done, native.draws.tainted, native.draws.refused(), native.dispatches.done, native.dispatches.tainted, native.dispatches.refused()
         );
+        if let Some(s) = &shaders {
+            let (built, refused, held) = s.form_counts();
+            println!("frame {i}: second_forms={built} refused={refused} held_draws={held}");
+            #[cfg(feature = "form-probe")]
+            {
+                let (dual, refused) = super::forms::probe::dual_counts();
+                println!("frame {i}: form_probe dual_built={dual} dual_refused={refused:?}");
+            }
+        }
         for l in super::stagedecode::take_type_dim() {
             println!("frame {i}: A7 IMAGE_TYPE_DIM {l}");
         }
@@ -726,13 +748,15 @@ mod tests {
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new() });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false });
         let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
         assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
         assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--dump-image", "nope"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--dump-image", "display", "--census"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--run-all"])).unwrap().run_all);
+        assert!(parse_replay_args(&s(&["save", "--compare-gimg"])).unwrap().compare_gimg);
+        assert!(parse_replay_args(&s(&["save", "--compare-gimg", "--census"])).is_err());
         assert!(parse_replay_args(&s(&["save", "--run-all", "--census"])).is_err());
         let a = parse_replay_args(&s(&["save"])).unwrap();
         assert_eq!((a.frame, a.loops), (None, 0));

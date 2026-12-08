@@ -416,6 +416,9 @@ impl NativeStage {
         let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
+        if self.tr.spec.stage == StageKind::Fragment {
+            io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
+        }
         io
     }
 }
@@ -447,7 +450,7 @@ pub(crate) fn compared_images(insts: &[rdna::Inst], plan: &Plan) -> u64 {
 }
 
 /// The translation's record (output, plan, key, the resources its atomics use, the spec it was made for).
-fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: Spec) -> Translated {
+pub(super) fn translated(insts: &[rdna::Inst], out: Output, plan: &Arc<Plan>, plan_key: u64, spec_hash: u64, spec: Spec) -> Translated {
     let mut atomic_res: Vec<usize> = insts
         .iter()
         .filter(|i| i.name().is_some_and(|n| n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")))
@@ -802,9 +805,10 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
 /// The spec of a vertex stage of the game's own shader file (no draw): the engine's options and the device as a draw's
 /// stage has them, the stage's own user data count and wave size, and its form (`instance_slot`: the plain form, or the
 /// base-instance form of an indirect draw, which takes the start instance from user SGPR `NGG_USER_BASE + slot`).
-pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, wave64: bool, instance_slot: Option<u8>) -> Spec {
+pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool, instance_slot: Option<u8>) -> Spec {
     let mut spec = common_spec_of(device, StageKind::Vertex);
     spec.user_sgprs = user_sgprs;
+    spec.cs_rsrc2 = trap_present;
     spec.user_base = NGG_USER_BASE;
     spec.wave64 = wave64;
     spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + u16::from(k));
@@ -816,11 +820,12 @@ pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, wave64: bo
 /// export format names its own, the 32-bit ones the render target's), the interpolants, the early test bit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn file_pixel_spec(
-    device: &DeviceFacts, user_sgprs: u16, wave64: bool, input_addr: u32, early_tests: bool, export_formats: u32,
+    device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool, input_addr: u32, early_tests: bool, export_formats: u32,
     classes: [u8; 8], ps_inputs: Vec<PsInput>,
 ) -> Spec {
     let mut spec = common_spec_of(device, StageKind::Fragment);
     spec.user_sgprs = user_sgprs;
+    spec.cs_rsrc2 = trap_present;
     spec.user_base = 0;
     spec.wave64 = wave64;
     spec.ps_input_addr = input_addr;
@@ -866,8 +871,54 @@ pub(crate) fn one_form_mrt_class(export_format: u8, exported: Option<u8>) -> u8 
     }
 }
 
-/// The one form's classes of every slot of a pixel stage's code, for the export formats the spec holds.
+/// How many fragment output Locations the device has (`maxFragmentOutputAttachments`, the limit a pixel stage's one form is fitted
+/// to: `rdna::translate::mrt_fit`); no limit where no device is up (a unit test, a tool that never opens one).
+pub(crate) fn output_location_limit() -> u32 {
+    crate::gpu::vk::try_ctx().map_or(u32::MAX, |c| c.limits.max_fragment_output_attachments)
+}
+
+/// The one form's classes of every slot of a pixel stage's code, for the export formats the spec holds, fitted to the device's
+/// fragment output Locations (`rdna::translate::mrt_fit`: a stage that already fits is unchanged).
 pub(crate) fn one_form_mrt(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
+    one_form_mrt_unfit(mrt, code);
+    translate::mrt_fit(mrt, translate::mrt_exports(code), output_location_limit());
+}
+
+/// The spec of a second form of a pixel stage (`forms`): the stored translation's spec with the colour slots the key names. Each
+/// slot the key types (an untyped export format, exported, whose own code allows the class: `mrt_slot_classes` of the unfitted form)
+/// is written as that one class and takes one Location, so a form never needs more Locations than the stored one; a class the code
+/// rules out is `mrt_class_mismatch`, as it is for the stored form. The dual-source form (`key.dual`) writes slot 0 as the key's class and
+/// slot 1 as the second blend source (`translate::MRT_SRC1`) and no other slot; it needs both slots exported and slot 1 able to be a
+/// float (the second source of a blend is never an integer). Translation time only; nothing per draw.
+pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::forms::FormKey) -> Result<Spec, &'static str> {
+    let exported = translate::mrt_exports(code);
+    let mut unfit = stored.mrt;
+    one_form_mrt_unfit(&mut unfit, code);
+    let mut spec = stored.clone();
+    for n in 0..8 {
+        let Some(class) = key.class_of(n) else { continue };
+        if exported >> n & 1 == 0 || !translate::mrt_untyped(unfit[n].export_format) || !translate::mrt_slot_classes(&unfit[n]).contains(&class) {
+            return Err(refusal::MRT_CLASS_MISMATCH);
+        }
+        spec.mrt[n].class = class;
+    }
+    if key.dual {
+        if exported & 3 != 3 || !translate::mrt_slot_classes(&unfit[1]).contains(&0) {
+            return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+        }
+        if translate::mrt_untyped(unfit[0].export_format) && key.class_of(0).is_none() {
+            return Err(refusal::MRT_CLASS_MISMATCH);
+        }
+        spec.mrt[1].class = translate::MRT_SRC1;
+    }
+    if translate::mrt_location_count(&spec.mrt, exported) > output_location_limit() {
+        return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);
+    }
+    Ok(spec)
+}
+
+/// `one_form_mrt` before the fit to the device's Locations: the classes the program's code gives (the dry run's "after typing").
+pub(crate) fn one_form_mrt_unfit(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
     let classes = translate::mrt_export_classes(code);
     for (m, c) in mrt.iter_mut().zip(classes) {
         m.class = one_form_mrt_class(m.export_format, c);
@@ -929,6 +980,27 @@ fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts, ring: bool) -> bool 
     false
 }
 
+/// The refusal of a stage whose 2D-array instruction (DIM 5) has a slice the code does not prove is inside the view's layers and no
+/// check runs: a translation without the GPU refusal ring (a layout without one, or a batched translation, `translate::slice_ring`). RDNA 2
+/// ISA, Table 45, gives the 2D-array type a first and a last slice and nothing in the ISA says what an instruction does with a slice
+/// outside them, and Vulkan's clamp of a layer to the view (textures.adoc, layer selection) is no definition of the console's, so a
+/// stage that cannot name the lane is refused instead of read clamped unseen. The fixed layout (the store's records are all of it) has the check.
+pub const SLICE_UNCHECKED: &str = "image_slice_unchecked";
+
+/// `dim_agrees` and the refusal of an unchecked slice of a 2D-array resource: `image_type_not_dim` (the pair is counted) or
+/// `SLICE_UNCHECKED`.
+fn form_agrees(dim: &mut ImageDim, f: &translate::MimgFacts, ring: bool) -> Result<(), &'static str> {
+    if !dim_agrees(dim, f, ring) {
+        note_type_dim(*dim, &f.dims);
+        return Err("image_type_not_dim");
+    }
+    // (A 2D T# read as the array is agreed only where the check runs, `array_view_of_2d`; this is the 2D-array T#'s own case.)
+    if *dim == ImageDim::D2Array && f.dims.contains(&5) && f.slice_unproven && !ring {
+        return Err(SLICE_UNCHECKED);
+    }
+    Ok(())
+}
+
 /// A stage's image resources in the one form (the one form): an unfiltered image the class its T# names, a cube a cube array, a
 /// compared image a depth-comparison one, and the other images as they are. An image whose T# TYPE is not the dimension the code
 /// names is `image_type_not_dim` (the MIMG DIM, `translate::dims_of_mimg`). `compared`: the images comparisons sample (a bit each).
@@ -938,10 +1010,7 @@ pub(crate) fn one_form_images(resources: &mut [ResSpec], facts: &[(usize, transl
         if f.dims.is_empty() {
             continue;
         }
-        if !dim_agrees(dim, f, ring) {
-            note_type_dim(*dim, &f.dims);
-            return Err("image_type_not_dim");
-        }
+        form_agrees(dim, f, ring)?;
         if f.class_agnostic() {
             *class = NumClass::Any;
         }
@@ -1139,6 +1208,7 @@ impl NativeStages {
         let rsrc2 = sh(regs, GS_RSRC2);
         let mut spec = self.common_spec(StageKind::Vertex);
         spec.user_sgprs = user_count(rsrc2);
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
@@ -1153,6 +1223,7 @@ impl NativeStages {
         let in_control = ctx(SPI_PS_IN_CONTROL);
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
@@ -1523,10 +1594,7 @@ impl NativeStages {
                     continue;
                 }
                 let before = *dim;
-                if !dim_agrees(dim, facts, ring) {
-                    note_type_dim(*dim, &facts.dims);
-                    return Err("image_type_not_dim");
-                }
+                form_agrees(dim, facts, ring)?;
                 changed |= *dim != before;
                 if facts.class_agnostic() && *class != NumClass::Any {
                     *class = NumClass::Any;
@@ -1739,12 +1807,12 @@ mod tests {
     }
 
     /// A 2D T# read by 2D-array instructions is the code's dimension (2D array) where every slice it does not prove is checked: each such
-    /// instruction is a form the translation checks (`slice_unguarded`) and the translation has the refusal ring. A proven slice needs
+    /// instruction is a form the translation checks (`slice_unguarded`: a load, store, sample or gather) and the translation has the refusal ring. A proven slice needs
     /// neither; any other instruction or layout, a mixed DIM and any other pair keep `image_type_not_dim`.
     #[test]
     fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_slice_is_checked() {
         // (unproven, unguarded)
-        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded };
+        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded, atomic: None };
         let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
         let run = |dim, f, ring| {
             let mut r = spec(dim);
@@ -1759,7 +1827,7 @@ mod tests {
         let (out, r) = run(ImageDim::D2, facts(&[5], true, false), false);
         assert_eq!(out, Err("image_type_not_dim"));
         assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
-        // An unproven slice of a form nothing checks (a store, an atomic, any access of a written image), ring or not.
+        // An unproven slice of a form nothing checks (an atomic, a resource info), ring or not.
         assert_eq!(run(ImageDim::D2, facts(&[5], true, true), true).0, Err("image_type_not_dim"));
         assert_eq!(run(ImageDim::D2, facts(&[5], true, true), false).0, Err("image_type_not_dim"));
         // A slice the code proves is 0 needs no check, so no ring.
@@ -1775,8 +1843,11 @@ mod tests {
         let (out, r) = run(ImageDim::D2, facts(&[1], false, false), false);
         assert_eq!(out, Ok(()));
         assert!(matches!(r[0], ResSpec::Image { dim: ImageDim::D2, .. }));
-        // A 2D-array T# is as before.
-        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, true), false).0, Ok(()));
+        // A 2D-array T# with an unproven slice is checked where the ring is, and named where it is not (never read clamped unseen);
+        // a proven slice needs neither.
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, false), true).0, Ok(()));
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], true, false), false).0, Err(SLICE_UNCHECKED));
+        assert_eq!(run(ImageDim::D2Array, facts(&[5], false, false), false).0, Ok(()));
     }
 
     const NOP: u32 = 0xBF80_0000;

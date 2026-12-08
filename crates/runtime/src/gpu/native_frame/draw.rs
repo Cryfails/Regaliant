@@ -47,6 +47,7 @@
 use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
 #[cfg(feature = "loop-watchdog")]
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
+use super::forms::{self, FormKey, FormRequest};
 use super::issue::taint;
 use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey, GraphicsProgram, Hole, ImageUses, Surface, Use, hole};
 use super::reader::CommandCtx;
@@ -54,6 +55,7 @@ use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
 use super::targets::{self, ColorSelect, PassViews, Targets};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
 use crate::gpu::native_pass::direct::part::{
     DsFacts, EmitState, RasterEmission, RasterFacts, Seven, scissor_of,
@@ -158,10 +160,13 @@ pub mod refusal {
     pub const MULTI_DRAW_INDIRECT_UNAVAILABLE: &str = "multi_draw_indirect_unavailable";
     /// The device lacks `VK_KHR_dynamic_rendering_local_read` (the attachment location remap of an untyped colour output).
     pub const ATTACHMENT_LOCATIONS_UNAVAILABLE: &str = "attachment_locations_unavailable";
-    /// The untyped colour outputs and the typed ones take more Locations than the device has fragment output attachments.
+    /// The colour outputs of the stage's one form, fitted to the device (`rdna::translate::mrt_fit`: the signed class of an untyped
+    /// slot is dropped first, then the unsigned one, until the form fits), still take more Locations than the device has fragment
+    /// output attachments: the stage exports more colour slots than the device has Locations (not on a device with 8).
     pub const MRT_UNTYPED_OVER_LOCATIONS: &str = "mrt_untyped_over_locations";
-    /// An untyped colour output whose class the program's own code fixes (float, signed, unsigned, or signed and unsigned) bound to
-    /// a target of another class (the same name as the store's class check, `store_client::mrt::Refusal::ClassMismatch`).
+    /// An untyped colour output whose class the program's own code fixes (float, signed, unsigned, or signed and unsigned), or the
+    /// classes left to it by the fit to the device's Locations (`rdna::translate::mrt_fit`), bound to a target of a class it has no
+    /// output of (the same name as the store's class check, `store_client::mrt::Refusal::ClassMismatch`).
     pub const MRT_CLASS_MISMATCH: &str = "mrt_class_mismatch";
     /// A depth comparison sampler on an image whose format has no depth-comparison feature (a colour format).
     pub const COMPARE_ON_COLOR_FORMAT: &str = "compare_on_color_format";
@@ -313,6 +318,8 @@ pub struct StageIo {
     pub mrt_classes: [u8; 8],
     pub mrt_at: [u32; 8],
     pub mrt_count: u32,
+    /// A pixel stage: what a second form of it is made from (`forms`).
+    pub form: Option<super::forms::FormSource>,
     /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
     /// and texel buffer accesses.
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
@@ -368,6 +375,7 @@ impl StageIo {
             mrt_classes: [0; 8],
             mrt_at: [0; 8],
             mrt_count: 0,
+            form: None,
             fmt: Default::default(),
         }
     }
@@ -429,6 +437,7 @@ impl StageIo {
             mrt_classes: std::array::from_fn(|n| tr::mrt_slot_classes(&tr.spec.mrt[n]).iter().fold(0, |m, &c| m | 1 << c)),
             mrt_at: tr::mrt_locations(&tr.spec.mrt, tr.out.mrt_mask),
             mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
+            form: None,
             fmt: tr.format_plan(insts),
         }
     }
@@ -560,23 +569,79 @@ fn first_instance_of(issue: &Issue, pair: &StagePair) -> u32 {
 /// whose type does not match its attachment's format poison, so it is never drawn. A fragment output Location with no attachment
 /// mapped to it is discarded. Per draw (when the stage or the targets change): one pass over at most 8 slots.
 fn attachment_locations(p: &StageIo, tgt: &Targets) -> Result<Vec<u32>, &'static str> {
+    attachment_locations_of(p.mrt_mask, p.mrt_split, &p.mrt_classes, &p.mrt_at, false, tgt)
+}
+
+/// `attachment_locations` for any map of colour outputs: a stage's (`StageIo::mrt_*`) or a second form's (`forms::MrtMap`). In the
+/// dual-source form (`dual`) only attachment 0 is read, at Location 0 (Index 0, and its second source is the Index 1 output); every
+/// other attachment is unwritten (`u32::MAX`), as the console's blender leaves the target of the second source alone.
+fn attachment_locations_of(mask: u32, split: u8, classes: &[u8; 8], at: &[u32; 8], dual: bool, tgt: &Targets) -> Result<Vec<u32>, &'static str> {
     (0..tgt.color_count())
         .map(|slot| {
             let Some(target) = tgt.colors[slot] else { return Ok(u32::MAX) };
-            if p.mrt_mask >> slot & 1 == 0 {
+            if mask >> slot & 1 == 0 || (dual && slot != 0) {
                 return Ok(u32::MAX);
             }
-            if p.mrt_split >> slot & 1 == 0 {
-                return Ok(p.mrt_at[slot]);
+            if split >> slot & 1 == 0 {
+                return Ok(at[slot]);
             }
             let class = crate::gpu::native_pass::direct::store_client::split_class(target.format).map_err(|r| r.name())?;
-            let classes = u32::from(p.mrt_classes[slot]);
+            let classes = u32::from(classes[slot]);
             if classes >> class & 1 == 0 {
                 return Err(refusal::MRT_CLASS_MISMATCH);
             }
-            Ok(p.mrt_at[slot] + (classes & ((1 << class) - 1)).count_ones())
+            Ok(at[slot] + (classes & ((1 << class) - 1)).count_ones())
         })
         .collect()
+}
+
+/// Whether a draw needs a second form of its pixel program (`forms`), and which: the classes the draw's targets give the slots whose
+/// stored class set lacks them (`FormKey::classes`), and whether the blend of attachment 0 reads the second source (`SRC1_*`).
+/// None: the stored form serves the draw. Refusals: the second source on an attachment after the first
+/// (`blend_dual_source_not_target0`), a program that exports no slot 1 (`blend_dual_source_no_second_export`), a later target the draw
+/// writes (`blend_dual_source_other_target_written`). Per draw: one pass over at most 8 slots, no allocation.
+fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<(u16, bool)>, &'static str> {
+    let reads_second = |i: usize| {
+        let b = &state.colors[i];
+        tgt.colors[i].is_some() && b.enable && [b.color.0, b.color.1, b.alpha.0, b.alpha.1].into_iter().any(super::drawstate::dual_source)
+    };
+    let class_of = |slot: usize| -> Result<u32, &'static str> {
+        let target = tgt.colors[slot].ok_or(refusal::MRT_CLASS_MISMATCH)?;
+        crate::gpu::native_pass::direct::store_client::split_class(target.format).map_err(|r| r.name())
+    };
+    let count = tgt.color_count();
+    let mut dual = false;
+    for i in 0..count {
+        if reads_second(i) {
+            if i != 0 {
+                return Err(super::drawstate::refusal::BLEND_DUAL_NOT_TARGET0);
+            }
+            dual = true;
+        }
+    }
+    if dual {
+        if p.mrt_mask & 3 != 3 {
+            return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+        }
+        for slot in 2..count {
+            if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
+                return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
+            }
+        }
+        let typed = if p.mrt_split & 1 != 0 { FormKey::pack([(0, class_of(0)? as u8)]) } else { 0 };
+        return Ok(Some((typed, true)));
+    }
+    let mut classes = 0u16;
+    for slot in 0..count {
+        if tgt.colors[slot].is_none() || p.mrt_mask >> slot & 1 == 0 || p.mrt_split >> slot & 1 == 0 {
+            continue;
+        }
+        let class = class_of(slot)?;
+        if u32::from(p.mrt_classes[slot]) >> class & 1 == 0 {
+            classes |= FormKey::pack([(slot, class as u8)]);
+        }
+    }
+    Ok((classes != 0).then_some((classes, false)))
 }
 
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
@@ -765,6 +830,11 @@ pub trait DrawDevice {
     /// Whether the device can map `count` Locations (`mrt_untyped_over_locations` when its fragment outputs are fewer,
     /// `attachment_locations_unavailable` without the extension).
     fn locations_ok(&self, _count: u32) -> Result<(), &'static str> {
+        Ok(())
+    }
+    /// Whether the device can take a dual-source blend: `maxFragmentDualSrcAttachments` of at least 1 (`dualSrcBlend` is a required
+    /// device feature, `vk/mod.rs`).
+    fn dual_source_ok(&self) -> Result<(), &'static str> {
         Ok(())
     }
     /// `count` records of 20 bytes `stride` apart from `buffer` at `offset`.
@@ -1143,6 +1213,13 @@ impl DrawDevice for VkDraw {
         }
     }
 
+    fn dual_source_ok(&self) -> Result<(), &'static str> {
+        if crate::gpu::vk::ctx().limits.max_fragment_dual_src_attachments < 1 {
+            return Err(super::drawstate::refusal::BLEND_DUAL_SOURCE);
+        }
+        Ok(())
+    }
+
     fn locations_ok(&self, count: u32) -> Result<(), &'static str> {
         if crate::gpu::vk::local_read().is_none() {
             return Err(refusal::ATTACHMENT_LOCATIONS_UNAVAILABLE);
@@ -1244,7 +1321,10 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
-    let viewport = ds::viewport(ctx(regs, 0x28818), console)?;
+    // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
+    let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+    let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
+    let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free, negative_one)?;
     let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
     let vport = ctx(regs, 0x28A48) & 2 != 0;
     let s = scissor_of(
@@ -1262,7 +1342,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let polygon = ds::polygon_mode(mode, false)?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
-    ds::points(topology, polygon)?;
+    ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
@@ -1285,6 +1365,15 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     };
     let (depth_clamp, depth_clip, discard) =
         ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])?;
+    // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
+    // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
+    let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
+    if let Some(r) = clamp_range {
+        let unit = |w: u32| (0.0..=1.0).contains(&f32::from_bits(w));
+        if !range_free && !(unit(r[0]) && unit(r[1])) {
+            return Err(ds::refusal::CLAMP_RANGE);
+        }
+    }
     // The seven fields: what the registers prove, or a refusal.
     let (bounds_on, depth_bounds) = ds::depth_bounds(dctl, ctx(regs, 0x28020), ctx(regs, 0x28024))?;
     let rop3 = (ctx(regs, 0x28808) >> 16) & 0xFF;
@@ -1306,6 +1395,9 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         samples: vk::SampleCountFlags::TYPE_1,
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
+    state.clip_negative_one = negative_one;
+    state.provoking_last = ds::provoking_last(mode);
+    state.clamp_range = clamp_range;
     let count = t.color_count();
     state.color_count = count as u8;
     // The logic op (one for the draw in Vulkan) applies to the slots whose CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) is clear:
@@ -1321,14 +1413,17 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
         if enable {
             let e = tables::blend_equation(control).map_err(|_| refusal::BLEND_UNSUPPORTED)?;
             if ds::is_integer(slot.format) {
-                return Err(ds::refusal::BLEND_INTEGER);
+                // Blending is not defined for an integer attachment (`drawstate::integer_blend`): a slot that is not written, or
+                // whose equation passes the source through, is a slot without blending; any other equation is refused.
+                if !ds::integer_blend(sel.mask(i) != 0, (e.src_color, e.dst_color, e.color_op), (e.src_alpha, e.dst_alpha, e.alpha_op)) {
+                    return Err(ds::refusal::BLEND_INTEGER);
+                }
+            } else {
+                // A factor that reads the second source (`SRC1_*`) is served by the program's dual-source form (`form_need`).
+                blend.enable = true;
+                blend.color = (e.src_color, e.dst_color, e.color_op);
+                blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
             }
-            if [e.src_color, e.dst_color, e.src_alpha, e.dst_alpha].into_iter().any(ds::dual_source) {
-                return Err(ds::refusal::BLEND_DUAL_SOURCE);
-            }
-            blend.enable = true;
-            blend.color = (e.src_color, e.dst_color, e.color_op);
-            blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
         }
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
@@ -1733,19 +1828,20 @@ enum UseKey {
 #[allow(clippy::too_many_arguments)]
 fn bind_texture(
     cx: &mut Ctx<'_>, g: &mut Group, grown: &mut u64, facts: &DsFacts, pair: &StagePair, v_items: &[Item], p_items: &[Item],
-    t: [u32; 8], table_uses: ImageUses,
+    t: [u32; 8], array: bool, table_uses: ImageUses,
 ) -> Result<(), &'static str> {
-    if g.textures.iter().any(|(k, _)| *k == t) {
+    if g.textures.iter().any(|(k, _)| *k == (t, array)) {
         return Ok(());
     }
-    // Every operation of both stages on this T# (a T# bound in two stages is made once).
+    // Every operation of both stages on this T# in this form (a T# bound in two stages is made once; one read in both forms, as a
+    // plain 2D image and as the one-layer 2D array, has a view of each: `Group::textures`).
     let mut uses = table_uses;
     for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
         let Some(o) = o else { continue };
         for it in its {
             match *it {
-                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) => uses = uses.merge(o.image_uses_of(res)),
-                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) => uses = uses.merge(o.image_uses_of(res)),
+                Item::Image { res, .. } if o.texture(res).is_ok_and(|w| w == t) && o.image_uses_of(res).array_form == array => uses = uses.merge(o.image_uses_of(res)),
+                Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) && o.image_uses_of(res).array_form == array => uses = uses.merge(o.image_uses_of(res)),
                 _ => {}
             }
         }
@@ -1763,7 +1859,7 @@ fn bind_texture(
     let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && (facts.z_write || facts.s_write || facts.clear_z || facts.clear_s));
     if into_target && cx.unrun.run_all() {
         let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
-        g.textures.push((t, c));
+        g.textures.push(((t, array), c));
         return Ok(());
     }
     if g.colors.iter().flatten().any(|a| a.image == s.image) {
@@ -1784,7 +1880,7 @@ fn bind_texture(
     if g.storage.iter().any(|(_, w)| w.image == s.image) {
         return Err(refusal::STORAGE_IMAGE_ALIASED);
     }
-    g.textures.push((t, s));
+    g.textures.push(((t, array), s));
     Ok(())
 }
 
@@ -1795,11 +1891,13 @@ struct Group {
     targets: Targets,
     colors: Vec<Option<Surface>>,
     depth: Option<Surface>,
-    textures: Vec<([u32; 8], Surface)>,
+    /// By the T# and whether it is read as the one-layer 2D array of a 2D T# (`ImageUses::array_form`): a draw that reads one T# in both forms
+    /// has a view of each of the one image (the two views are told apart in the bindless table by `bindless::Purpose::array_of`).
+    textures: Vec<(([u32; 8], bool), Surface)>,
     /// The `textures` that are the depth target's own image, read while the depth attachment is read-only.
     depth_read: Vec<[u32; 8]>,
     /// The T#s the pixel stage stores to, resolved for writing.
-    storage: Vec<([u32; 8], Surface)>,
+    storage: Vec<(([u32; 8], bool), Surface)>,
     /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
     samplers: Vec<((([u32; 4], crate::gpu::native_pass::rres_sampler::SampleUses), bool), vk::Sampler)>,
     buffers: Vec<((u64, u64), BufRef)>,
@@ -2820,9 +2918,10 @@ impl DrawLane {
         };
         let rt = if instance_slot.is_some() { pair.key_rt_indirect } else { pair.key_rt };
         let key = GraphicsKey { vertex: pair.vertex.code_hash, pixel: pair.pixel.as_ref().map(|p| p.code_hash), instance_slot, key: shared, rt };
+        cx.unrun.note_program(|| format!("vs={:x} ps={} key={}", key.vertex, key.pixel.map_or("-".to_string(), |p| format!("{p:x}")), key.key.map_or("-".to_string(), |k| format!("{k:x}"))));
         let program = cx.shaders.graphics(&key)?;
         let (tgt, facts) = targets::decode(regs, sel)?;
-        match self.draw_checked(at, c, cx, pair, &program, &tgt, &facts, sel, &issue) {
+        match self.draw_checked(at, c, cx, pair, &program, &key, &tgt, &facts, sel, &issue) {
             Err(e) => Err(Skip { area: area_of(regs, &tgt, &facts, sel, indexed), ..Skip::of(e) }),
             Ok(Recorded::Nothing) => {
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
@@ -2848,11 +2947,35 @@ impl DrawLane {
         }
     }
 
+    /// The second form of the program a draw needs, if it needs one (`form_need`): ready (a replay waits for it), refused by name, or
+    /// still being built (live play: `form_pending`, the draw is held back). A store with no forms refuses it by the name the draw had
+    /// before forms existed.
+    #[allow(clippy::too_many_arguments)]
+    fn second_form(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
+        let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
+        let need = form_need(p, tgt, state, sel)?;
+        #[cfg(feature = "form-probe")]
+        let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
+        let Some((classes, dual)) = need else { return Ok(None) };
+        if dual {
+            self.dev.dual_source_ok()?;
+        }
+        let Some(src) = p.form.as_ref() else {
+            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
+        };
+        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
+        match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
+            forms::Form::Ready(f) => Ok(Some(f)),
+            forms::Form::Pending => Err(forms::refusal::PENDING),
+            forms::Form::Refused(name) => Err(name),
+        }
+    }
+
     /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn draw_checked(
-        &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &GraphicsProgram, tgt: &Targets, facts: &DsFacts,
+        &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey, tgt: &Targets, facts: &DsFacts,
         sel: ColorSelect, issue: &Issue,
     ) -> Result<Recorded, &'static str> {
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
@@ -2865,10 +2988,9 @@ impl DrawLane {
         // one draw with the front face's state and its named hole (the polygon types: the refusal).
         let mode = targets::ctx(regs, 0x28814);
         let (state, back) = if super::drawstate::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
-            let float = tgt.depth.is_some_and(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
             let front = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::FRONT_FACES_ONLY))?;
             let back = state_of_faces(regs, tgt, facts, sel, issue.indexed(), Some(super::drawstate::BACK_FACES_ONLY))?;
-            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front, float) {
+            if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && super::drawstate::faces_commute(&front) {
                 (front, Some(back))
             } else {
                 (state_of(regs, tgt, facts, sel, issue.indexed())?, None)
@@ -2880,12 +3002,27 @@ impl DrawLane {
             // Nothing of the draw is inside the scissor: it draws no pixel.
             return Ok(Recorded::Nothing);
         }
+        // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
+        // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
+        let formed: Arc<GraphicsProgram>;
+        let program: &GraphicsProgram = match self.second_form(cx, pair, program, key, tgt, &state, sel)? {
+            Some(f) => {
+                formed = f;
+                &formed
+            }
+            None => program,
+        };
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
         // Untyped colour outputs (`MRT_SPLIT`): the attachment of each is mapped to the Location of its target's class.
-        let locations = match pair.pixel.as_ref() {
-            Some(p) if p.mrt_split != 0 => {
+        let locations = match (pair.pixel.as_ref(), program.form.as_ref()) {
+            // A second form maps the attachments by its own outputs.
+            (Some(p), Some(m)) => {
+                self.dev.locations_ok(m.count)?;
+                Some(attachment_locations_of(p.mrt_mask, m.split, &m.classes, &m.at, m.dual, tgt)?)
+            }
+            (Some(p), None) if p.mrt_split != 0 => {
                 self.dev.locations_ok(p.mrt_count)?;
                 Some(attachment_locations(p, tgt)?)
             }
@@ -3224,12 +3361,15 @@ impl DrawLane {
                     Item::Image { binding, res } => {
                         let t = io.texture(res)?;
                         put_image_class(io, res, &t, &mut data)?;
-                        let (_, s) = group.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                        let array = io.image_uses_of(res).array_form;
+                        let (_, s) = group.textures.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
                         // A plane of a depth or stencil image is in DEPTH_STENCIL_READ_ONLY_OPTIMAL when read (`barrier.rs`
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                         let depth = group.depth_read.contains(&t) || depth_image;
                         let (layout, purpose) = sampled_layout(depth);
+                        // The array form of a T# the draw also reads as a plain image: a key of its own.
+                        let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t, false)) { purpose.array_of() } else { purpose };
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
@@ -3257,9 +3397,11 @@ impl DrawLane {
                     Item::StorageImage { binding, res } => {
                         let t = io.storage_texture(res)?;
                         put_image_class(io, res, &t, &mut data)?;
-                        let (_, s) = group.storage.iter().find(|(k, _)| *k == t).ok_or(refusal::BINDING_MISMATCH)?;
+                        let array = io.image_uses_of(res).array_form;
+                        let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
+                        let purpose = if array && group.storage.iter().any(|(k, _)| *k == (t, false)) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, super::bindless::Purpose::Storage)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::num_class(Tsharp::decode(&t).format).code()))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                         }
@@ -3286,6 +3428,7 @@ impl DrawLane {
                         let binding = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                         let mut failed: Vec<(u32, String, u64)> = Vec::new();
                         let mut known = Vec::new();
+                        let array = io.image_uses_of(res).array_form;
                         for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
                             let Some(t) = entry else {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
@@ -3293,9 +3436,10 @@ impl DrawLane {
                             };
                             if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
                                 failed.push((k as u32, name.to_string(), t.base));
-                            } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == t.raw) {
+                            } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth);
+                                let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
@@ -3557,7 +3701,7 @@ impl DrawLane {
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
-                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == t) {
+                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
                         cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
                     }
                 }
@@ -3710,14 +3854,19 @@ impl DrawLane {
             for item in items {
                 if let Item::StorageImage { res, .. } = *item {
                     let t = io.storage_texture(res)?;
-                    if g.storage.iter().any(|(k, _)| *k == t) {
+                    // The form the binding reads the T# in (`ImageUses::array_form`, `plain_form`): a written 2D T# its stage reads as a
+                    // 2D array is the one-layer 2D-array storage view, as a sampled one is. A T# two bindings read in both forms has a
+                    // view of each (`Group::storage`).
+                    let u = io.image_uses_of(res);
+                    if g.storage.iter().any(|(k, _)| *k == (t, u.array_form)) {
                         continue;
                     }
-                    let s = cx.images.texture(&mut cx.io, &t, true)?;
+                    let forms = ImageUses { array_form: u.array_form, plain_form: u.plain_form, ..ImageUses::default() };
+                    let s = cx.images.texture_used(&mut cx.io, &t, true, forms)?;
                     if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                         return Err(refusal::STORAGE_IMAGE_ALIASED);
                     }
-                    g.storage.push((t, s));
+                    g.storage.push(((t, u.array_form), s));
                 }
             }
         }
@@ -3740,7 +3889,7 @@ impl DrawLane {
                     }
                     Item::Image { res, .. } => {
                         let t = io.texture(res)?;
-                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, ImageUses::default())?;
+                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, io.image_uses_of(res).array_form, ImageUses::default())?;
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
@@ -3754,7 +3903,8 @@ impl DrawLane {
                     Item::ImageTable { res, .. } => {
                         // An entry that cannot be bound is the null slot with its reason (`table_failed`), not a refusal of the draw.
                         for t in io.table(res)?.iter().flatten().map(|t| t.raw) {
-                            if g.textures.iter().any(|(k, _)| *k == t) || g.table_failed.iter().any(|(k, _)| *k == t) {
+                            let array = io.image_uses_of(res).array_form;
+                            if g.textures.iter().any(|(k, _)| *k == (t, array)) || g.table_failed.iter().any(|(k, _)| *k == t) {
                                 continue;
                             }
                             let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
@@ -3762,7 +3912,7 @@ impl DrawLane {
                                 if aliased { Err(refusal::TEXTURE_IS_TARGET) } else { Ok(s) }
                             });
                             match resolved {
-                                Ok(s) => g.textures.push((t, s)),
+                                Ok(s) => g.textures.push(((t, array), s)),
                                 Err(name) => g.table_failed.push((t, name)),
                             }
                         }
@@ -3782,7 +3932,7 @@ impl DrawLane {
                     continue;
                 }
                 let t = io.texture(img)?;
-                let (_, surface) = g.textures.iter().find(|(k, _)| *k == t).ok_or(refusal::COMPARE_SAMPLER)?;
+                let (_, surface) = g.textures.iter().find(|(k, _)| *k == (t, io.image_uses_of(img).array_form)).ok_or(refusal::COMPARE_SAMPLER)?;
                 if !compare_view_type(t[3] >> 28) {
                     return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
                 }
@@ -3817,14 +3967,14 @@ impl DrawLane {
                 UseKey::Texture(t) => {
                     // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                     // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
-                    if let Some((_, s)) = g.textures.iter().find(|(k, _)| *k == t).filter(|_| !g.depth_read.contains(&t)) {
+                    for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
                         cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
                     }
                 }
                 // The draw's own ranges are in `uses`.
                 UseKey::Index { .. } | UseKey::Args { .. } => {}
                 UseKey::StorageTexture(t) => {
-                    if let Some((_, s)) = g.storage.iter().find(|(k, _)| *k == t) {
+                    for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
                         cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
                     }
                 }

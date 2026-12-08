@@ -338,6 +338,17 @@ fn one(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _imag
             txt.push_str(&format!("  {r}\n"));
         }
     }
+    if f.checks.is_empty() {
+        txt.push_str("reads that named the image's contents unproven this frame: none
+");
+    } else {
+        txt.push_str(&format!("reads that named the image's contents unproven this frame: {} (first 24)
+", f.checks.len()));
+        for r in &f.checks {
+            txt.push_str(&format!("  {r}
+"));
+        }
+    }
     txt.push_str(&format!("frame-start holes not yet named: {}\n", if f.start_holes.is_empty() { "none".to_string() } else { f.start_holes.join(" ") }));
     if unrun.run_all {
         let tainted: Vec<String> = f.writers.iter().filter(|&&c| unrun.taint.is_tainted(c)).map(|c| super::compute::cmd_name(*c)).collect();

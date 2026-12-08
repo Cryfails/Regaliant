@@ -1552,6 +1552,8 @@ struct WriteLedger {
     first_refused: BTreeMap<(u64, u32, u32), u64>,
     /// With `log_on`: what took the ledger rows of a base away (alias write, park, same-base reshape), in order, by base.
     removals: BTreeMap<u64, Vec<String>>,
+    /// With `log_on`: the reads (`unproven_contents`) of a base that named its contents unproven, by base, with the rows they met.
+    checks: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
     /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
     reads: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -1622,6 +1624,24 @@ impl WriteLedger {
 
     fn is_recorded(&self, base: u64) -> bool {
         any_layer(&self.recorded, base)
+    }
+
+    /// Replay test tool (`--dump-image`), off otherwise: a read of `base` (levels `lo..=hi`, `layers`) that was named unproven by
+    /// `res` (the name, the level, and whether a refused writer is the reason), with the rows, the holes and the image's own facts.
+    fn log_check(&self, image: u64, base: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool, res: Option<(&'static str, u32, bool)>) {
+        let Some((name, level, refused)) = res else { return };
+        if !self.log_on {
+            return;
+        }
+        let rows = |it: Vec<(u64, u32, u32)>| it.iter().take(8).map(|k| format!("L{}A{}", k.1, k.2)).collect::<Vec<_>>().join(",");
+        let rec: Vec<(u64, u32, u32)> = self.recorded.range((image, 0, 0)..=(image, u32::MAX, u32::MAX)).copied().collect();
+        let refu: Vec<(u64, u32, u32)> = self.refused.range((image, 0, 0)..=(image, u32::MAX, u32::MAX)).copied().collect();
+        let c = if self.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.cmd) };
+        let mut m = self.checks.borrow_mut();
+        let v = m.entry(image).or_default();
+        if v.len() < 24 {
+            v.push(format!("{c}: read of {base:#x} levels {lo}..{hi} layers ({},{}) named {name} at level {level} (refused writer {refused}); recorded rows [{}] refused rows [{}] created_holes {created_holes} incomplete {incomplete} named {} attempted {}", layers.0, layers.1, rows(rec), rows(refu), self.named.contains(&base), any_level(&self.attempted, image)));
+        }
     }
 
     /// Replay test tool (`--dump-image`), off otherwise: notes that `what` took the rows of `base` away (or left them), with the
@@ -4860,6 +4880,7 @@ impl ImageStore for NativeImages {
             first_refused: self.ledger.first_refused.get(&key).copied(),
             first_refused_any: self.ledger.first_refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).next().map(|(k, c)| (*k, *c)),
             removals: self.ledger.removals.get(&base).cloned().unwrap_or_default(),
+            checks: self.ledger.checks.borrow().get(&base).cloned().unwrap_or_default(),
             start_holes: e.pending.clone(),
         })
     }
@@ -4889,13 +4910,19 @@ impl ImageStore for NativeImages {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
+        if self.ledger.log_on {
+            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete);
+            self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.incomplete, r);
+        }
         self.ledger.unproven_of(image, base, lo, hi, layers, e.created_holes, e.incomplete)
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete);
+        self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.incomplete, r);
+        r
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {

@@ -937,6 +937,8 @@ pub struct DumpFacts {
     pub first_refused_any: Option<((u64, u32, u32), u64)>,
     /// What took the ledger rows of the base away this frame (alias write, park, same-base reshape), in order, with the command.
     pub removals: Vec<String>,
+    /// The reads of the image this frame that named its contents unproven, with the ledger rows each met.
+    pub checks: Vec<String>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }

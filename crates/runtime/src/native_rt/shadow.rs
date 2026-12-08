@@ -763,7 +763,7 @@ fn rec_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Ve
 }
 
 /// The records' thread's busy time (ns) and its id (the guest profiler's `DS_PROFILE_EXEC=1`).
-static REC_THREAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static REC_THREAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static REC_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The records' thread (`rec_thread_on`): each chunk's records written in order, each submission's
@@ -920,6 +920,12 @@ fn rec_thread() {
                 PreCmd::Flip { .. } => {
                     flip = true;
                     ps.flips += 1;
+                    // (The kept item records unused for `KEPT_UNUSED` flips dropped.)
+                    if ps.flips % KEPT_UNUSED == 0 && !ps.kept.is_empty() {
+                        let (f, before) = (ps.flips, ps.kept.len());
+                        ps.kept.retain(|_, e| f.saturating_sub(e.used) < KEPT_UNUSED);
+                        KEPT_STATS[6].fetch_add((before - ps.kept.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if census {
                         let f = ps.flips;
                         pending.retain(|_, pd| {
@@ -2054,6 +2060,180 @@ impl Memory for Logged<'_> {
     }
 }
 
+/// Guest memory read in place, each read's address and words kept (`KeptItem`): what a kept item
+/// record was written from.
+struct Captured<'a> {
+    reads: &'a mut Vec<(u64, u32)>,
+    words: &'a mut Vec<u32>,
+    /// A read not readable: the record not kept (one given out again would not ask it again).
+    failed: &'a mut bool,
+}
+impl Memory for Captured<'_> {
+    fn read_site(&mut self, addr: u64, out: &mut [u32], site: u8) -> bool {
+        let ok = Guest.read_site(addr, out, site);
+        if ok {
+            self.reads.push((addr, out.len() as u32));
+            self.words.extend_from_slice(out);
+        } else {
+            *self.failed = true;
+        }
+        ok
+    }
+
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        let ok = Guest.read(addr, out);
+        if ok {
+            self.reads.push((addr, out.len() as u32));
+            self.words.extend_from_slice(out);
+        } else {
+            *self.failed = true;
+        }
+        ok
+    }
+}
+
+/// Core system 3's item draws on the records' thread (NATIVE-DESIGN.md 10 step 3 (a3)): a draw
+/// stage's record of a program whose chains are read on the GPU (`gpu_chains_for`), that binds only
+/// buffers (V#s) and writes no memory, kept by its user words with the guest words its writing read
+/// (`Captured`) and given out again while guest memory holds those words: the record the writer
+/// would write again, without the writing, its allocations or its lookups. Exact: such a record
+/// is made from its program, address, user words and the words it reads alone (a buffer's place is
+/// its guest address, `reg_address`; no image, sampler or global extent asked of the registry or
+/// the engine), and the reads it makes follow from the words read before them. The shadow pass's
+/// item draws come again every frame with the same user words, their chains' words changed at 0-3%
+/// of their sightings (the item census, NATIVE-FINDINGS.md 2026-12-07 night).
+struct KeptItem {
+    prog: u64,
+    pre: std::sync::Arc<PreRec>,
+    reads: Vec<(u64, u32)>,
+    words: Vec<u32>,
+    /// The records' thread's flip it was last given out or written at (`KEPT_UNUSED`).
+    used: u64,
+}
+
+/// A kept item record's reads at most (`KeptItem`).
+const KEPT_READS_MAX: usize = 32;
+/// Flips a kept item record stays unused before it is dropped.
+const KEPT_UNUSED: u64 = 8;
+
+/// The kept item records' counts: given out again, written and kept, no record kept under the
+/// words, a kept one whose words changed, one with a read no longer readable, written and not kept
+/// (its program or record not an item's), dropped unused, checked (`=check`), unlike the writer's.
+pub(super) static KEPT_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// `DS_NATIVE_KEPT_ITEMS=1` or `check` (`native set keptitems 0|1` live): the item draws' records
+/// kept (`KeptItem`); with `check` each one given out again is written as well and the two
+/// compared (`KEPT_STATS`).
+fn kept_items_on() -> bool {
+    ::native::exec::ab(&super::exec::AB_KEPT_ITEMS, || kept_items_mode() != 0)
+}
+
+fn kept_items_mode() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_NATIVE_KEPT_ITEMS").ok().as_deref() {
+        Some("1") => 1,
+        Some("check") => 2,
+        _ => 0,
+    })
+}
+
+/// A program's item record's key: its program, address and user words.
+fn kept_key(hash: u64, addr: u64, user: &[u32]) -> u64 {
+    let mut h = hash ^ addr.rotate_left(17);
+    for &w in user {
+        h = (h.rotate_left(5) ^ w as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
+}
+
+/// The record kept under `key` for these words, its reads read again where they were and alike.
+fn kept_find(ps: &mut PreState, hash: u64, key: u64, addr: u64, user: &[u32], n: usize) -> Option<std::sync::Arc<PreRec>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let flips = ps.flips;
+    let Some(e) = ps.kept.get_mut(&key).filter(|e| e.prog == hash && e.pre.addr == addr && e.pre.user == user && e.pre.rec.len() == n) else {
+        KEPT_STATS[2].fetch_add(1, Relaxed);
+        return None;
+    };
+    // (Read as the writer reads, `Guest::read`, the clear hold's watch of the front's reads
+    // with it.)
+    let mut at = 0usize;
+    let mut now = [0u32; 16];
+    for &(a, len) in &e.reads {
+        let len = len as usize;
+        let mut k = 0;
+        while k < len {
+            let m = (len - k).min(16);
+            if !Guest.read(a + 4 * k as u64, &mut now[..m]) {
+                KEPT_STATS[4].fetch_add(1, Relaxed);
+                return None;
+            }
+            if now[..m] != e.words[at + k..at + k + m] {
+                KEPT_STATS[3].fetch_add(1, Relaxed);
+                return None;
+            }
+            k += m;
+        }
+        at += len;
+    }
+    e.used = flips;
+    KEPT_STATS[0].fetch_add(1, Relaxed);
+    Some(e.pre.clone())
+}
+
+/// A record just written kept under `key` where it is an item's (`KeptItem`).
+fn kept_keep(ps: &mut PreState, prog: &Prog, key: u64, p: &std::sync::Arc<PreRec>, reads: Vec<(u64, u32)>, words: Vec<u32>, failed: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let o = &p.outcome;
+    let why = if prog.writes {
+        "it writes memory"
+    } else if !prog.plan.resources.iter().all(|r| r.kind == rdna::analysis::ResKind::Buffer) {
+        "it binds more than buffers"
+    } else if failed || o.unread != 0 || o.unresolved != 0 || o.unplaced != 0 {
+        "a read or a resource unresolved"
+    } else if !p.srcs.images.is_empty() {
+        "it binds images"
+    } else if reads.len() > KEPT_READS_MAX {
+        "too many reads"
+    } else {
+        ""
+    };
+    if !why.is_empty() {
+        KEPT_STATS[5].fetch_add(1, Relaxed);
+        static SAID: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+        let mut said = SAID.lock();
+        if said.len() < 24 && !said.contains(&prog.hash) {
+            said.push(prog.hash);
+            crate::info!("native shadow: the item records of {:016x} not kept: {why} ({} reads)", prog.hash, reads.len());
+        }
+        return;
+    }
+    ps.kept.insert(key, KeptItem { prog: prog.hash, pre: p.clone(), reads, words, used: ps.flips });
+    KEPT_STATS[1].fetch_add(1, Relaxed);
+}
+
+/// `DS_NATIVE_KEPT_ITEMS=check`: a kept record given out again written as well, the two compared
+/// (the first 12 unlike logged).
+fn kept_check(prog: &'static Prog, w: &'static Writer<'static>, addr: u64, p: &PreRec) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut buf = vec![0u32; w.dwords()];
+    let mut srcs = ::native::record::Sources::default();
+    let (r, owners) = {
+        let mut g = reg();
+        g.cmd_owners.clear();
+        g.cur_code = addr;
+        g.cur_prog = prog.hash;
+        let r = w.write_ex(&p.user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+        (r, g.cmd_owners.clone())
+    };
+    KEPT_STATS[7].fetch_add(1, Relaxed);
+    let s = &p.srcs;
+    let same = r.as_ref().is_ok_and(|o| *o == p.outcome) && buf == p.rec && srcs.ranges == s.ranges && srcs.loads == s.loads && srcs.gpu == s.gpu && srcs.images == s.images && srcs.formats == s.formats && srcs.lod_counted == s.lod_counted && owners == p.owners;
+    if !same && KEPT_STATS[8].fetch_add(1, Relaxed) < 12 {
+        let differ: Vec<String> = buf.iter().zip(&p.rec).enumerate().filter(|(_, (a, b))| a != b).take(6).map(|(i, (a, b))| format!("@{i} {b:#x} (written {a:#x})")).collect();
+        crate::info!("native shadow: a kept item record of {:016x} unlike the writer's: words [{}], ranges {}, loads {}, GPU loads {}, images {}, formats {}, outcome {}, owners {}", prog.hash, differ.join(", "), srcs.ranges == s.ranges, srcs.loads == s.loads, srcs.gpu == s.gpu, srcs.images == s.images, srcs.formats == s.formats, r.as_ref().is_ok_and(|o| *o == p.outcome), owners == p.owners);
+    }
+}
+
 /// The live check's copy of a dispatch's inputs (its program's first
 /// `livecheck::PER_PROGRAM` dispatches that bind buffers only).
 fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, user: &[u32], record: &[u32]) {
@@ -2693,6 +2873,8 @@ struct PreState {
     /// made, and found unlike one made again (`check`).
     plan_memo: Option<(PlanKey, Result<std::sync::Arc<super::draws::PlanState>, &'static str>)>,
     plan_stats: [u64; 3],
+    /// The item draws' kept records by `kept_key` (`KeptItem`, the records' thread's).
+    kept: crate::gpu::fx::Map<u64, KeptItem>,
 }
 
 /// What a draw's state is made from (`plan_keep`): the register file and its context's version,
@@ -3438,9 +3620,23 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
         }
         return Ok(l.clone());
     }
+    // (An item draw's record kept by its user words, given out again while guest memory holds the
+    // words it was written from: `KeptItem`.)
+    let tm = super::exec::Tick::now();
+    let kept = kind != 0 && prog.spec.gpu_res != 0 && ps.census.is_none() && item_census_progs().is_empty() && !::native::exec::clear_reads_on() && kept_items_on();
+    let key = if kept { kept_key(prog.hash, addr, &user) } else { 0 };
+    if kept {
+        if let Some(p) = kept_find(ps, prog.hash, key, addr, &user, n) {
+            if kept_items_mode() == 2 {
+                kept_check(prog, w, addr, &p);
+            }
+            ps.last[k] = Some(p.clone());
+            super::exec::member_cost(6, tm);
+            return Ok(p);
+        }
+    }
     // (A member of the run at hand, `item_runs`; else this record begins a run.)
     let runs = item_runs() > 0 && kind == 0;
-    let tm = super::exec::Tick::now();
     let user = if runs {
         match member_rec(ps, prog, w, k, addr, user, n) {
             Ok(p) => {
@@ -3458,6 +3654,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     let mut log: Vec<(u64, u64)> = Vec::new();
     let items = !item_census_progs().is_empty();
     let logged = ps.census.is_some() && rec_sources_on() || items && item_census_progs().contains(&prog.hash);
+    let (mut reads, mut words, mut failed) = (Vec::new(), Vec::new(), false);
     let (r, owners) = {
         let mut g = reg();
         g.cmd_owners.clear();
@@ -3467,6 +3664,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
             (true, true) => w.write_tpl(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
             (true, false) => w.write_ex(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, Some(&mut srcs)),
             (false, true) => w.write_tpl(&user, addr, &mut Guest, &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
+            (false, false) if kept => w.write_ex(&user, addr, &mut Captured { reads: &mut reads, words: &mut words, failed: &mut failed }, &mut *g, &mut buf, Some(&mut srcs)),
             (false, false) => w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs)),
         };
         (r, g.cmd_owners.clone())
@@ -3484,6 +3682,10 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     // (A record the walk runs begins a run: one it leaves out, none.)
     let run = if runs && outcome.unread == 0 && outcome.unresolved == 0 && outcome.unplaced == 0 { RUN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 0 };
     let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run, member: None });
+    if kept {
+        kept_keep(ps, prog, key, &p, reads, words, failed);
+        super::exec::member_cost(7, tm);
+    }
     if runs {
         let old = ps.run[k].take();
         if run != 0 {

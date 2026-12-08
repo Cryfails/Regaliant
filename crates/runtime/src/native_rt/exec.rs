@@ -1763,7 +1763,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu)")),
+        "keptitems" => &AB_KEPT_ITEMS,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, keptitems)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3277,6 +3278,9 @@ const LANDED_SHIFT: u64 = 4;
 /// the landings stamped a 64 KiB block at a time (`stamp_landed`) the picture is right and the
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+/// `native set keptitems 0|1`: the records' thread's kept item records (`shadow::KeptItem`, 2 as
+/// `DS_NATIVE_KEPT_ITEMS` says).
+pub static AB_KEPT_ITEMS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 fn load_filter() -> bool {
     ::native::exec::ab(&AB_LOAD_FILTER, || std::env::var("DS_NATIVE_EXEC_LOAD_FILTER").ok().as_deref() == Some("1"))
@@ -6635,11 +6639,13 @@ fn thread_groups(hash: u64, groups: Groups, local: [u32; 3], initiator: u32) -> 
 /// What the item runs' members cost against whole dispatches, by stage (nanoseconds and counts):
 /// the records' thread's member and whole dispatch records, the walk's members and whole
 /// dispatches, the executor's (an op from its start, its snapshot's part with it).
-static MEMBER_COST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-static MEMBER_COST_PREV: parking_lot::Mutex<[u64; 12]> = parking_lot::Mutex::new([0; 12]);
+static MEMBER_COST: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static MEMBER_COST_PREV: parking_lot::Mutex<[u64; 16]> = parking_lot::Mutex::new([0; 16]);
+static KEPT_PREV: parking_lot::Mutex<[u64; 9]> = parking_lot::Mutex::new([0; 9]);
 
-/// One of `MEMBER_COST`'s six: 0 the records' members, 1 their whole dispatches, 2 the walk's
-/// members, 3 its whole dispatches, 4 the executor's members, 5 its whole dispatches.
+/// One of `MEMBER_COST`'s eight: 0 the records' members, 1 their whole dispatches, 2 the walk's
+/// members, 3 its whole dispatches, 4 the executor's members, 5 its whole dispatches, 6 the
+/// records' kept item records given out again, 7 the item records they wrote (`shadow::KeptItem`).
 pub(super) fn member_cost(k: usize, t: Tick) {
     MEMBER_COST[2 * k].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     MEMBER_COST[2 * k + 1].fetch_add(1, Ordering::Relaxed);
@@ -6682,14 +6688,22 @@ fn item_runs_report(fl: f64) {
         crate::info!("native exec: item runs: the walk's members with a written buffer of their own {k:.1} a flip");
     }
     {
-        let now: [u64; 12] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
+        let now: [u64; 16] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
         let mut pv = MEMBER_COST_PREV.lock();
-        let d: [u64; 12] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]));
+        let d: [u64; 16] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]));
         *pv = now;
         let us = |k: usize| d[2 * k] as f64 / 1e3 / (d[2 * k + 1].max(1)) as f64;
         let ms = |k: usize| d[2 * k] as f64 / 1e6 / fl.max(1.0);
         let n = |k: usize| d[2 * k + 1] as f64 / fl.max(1.0);
         crate::info!("native exec: item runs' cost, a flip in the last {fl:.0} flips: the records' thread {:.2} us a member ({:.0}, {:.2} ms) and {:.2} us a whole dispatch ({:.0}, {:.2} ms); the walk {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms); the executor {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms), each from its op's start (its snapshot's part with it)", us(0), n(0), ms(0), us(1), n(1), ms(1), us(2), n(2), ms(2), us(3), n(3), ms(3), us(4), n(4), ms(4), us(5), n(5), ms(5));
+        // (The kept item records, `shadow::KeptItem`.)
+        let k: [u64; 9] = std::array::from_fn(|i| super::shadow::KEPT_STATS[i].load(Ordering::Relaxed));
+        let mut kp = KEPT_PREV.lock();
+        let kd: [f64; 9] = std::array::from_fn(|i| k[i].saturating_sub(kp[i]) as f64 / fl.max(1.0));
+        *kp = k;
+        if kd.iter().any(|&x| x > 0.0) || n(6) + n(7) > 0.0 {
+            crate::info!("native exec: kept item records, a flip in the last {fl:.0} flips: {:.0} given out again, {:.0} written and kept, {:.0} with none kept under their words, {:.1} whose words changed, {:.1} with a read no longer readable, {:.1} written and not kept; {:.0} dropped unused; checked {:.0}, {:.2} unlike the writer's; the records' thread {:.2} us a record given out ({:.2} ms) and {:.2} us one written ({:.2} ms)", kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], kd[8], us(6), ms(6), us(7), ms(7));
+        }
     }
     let mb = MEMBERS_BATCHED.load(Ordering::Relaxed);
     let mb = mb.saturating_sub(MEMBERS_BATCHED_PREV.swap(mb, Ordering::Relaxed)) as f64 / fl.max(1.0);
@@ -11410,7 +11424,7 @@ struct Run {
     ranges_pending: VecDeque<(u64, Pages)>,
     /// The A/B phase under way: the switch changes seen, and the flip, the GPU's busy time and the
     /// executor's at its start.
-    ab_phase: (u64, u64, u64, Duration),
+    ab_phase: (u64, u64, u64, Duration, u64),
     /// `chunk_us`: when the command buffer being recorded was first seen by the op loop.
     chunk_t: Option<Tick>,
     /// Each queued op's arrival order (the walk's, across queues), parallel
@@ -15632,16 +15646,17 @@ impl Run {
                 }
                 // (The hitch census's totals, `explain_frame`.)
                 self.publish();
-                // (An A/B phase ended by a switch change: its flips, the GPU's busy time and the
-                // executor's a flip.)
+                // (An A/B phase ended by a switch change: its flips, the GPU's busy time, the
+                // executor's and the records' thread's a flip.)
                 let g = SWITCH_GEN.load(Ordering::Relaxed);
                 if g != self.ab_phase.0 {
-                    let (_, f0, gpu0, busy0) = self.ab_phase;
+                    let (_, f0, gpu0, busy0, rec0) = self.ab_phase;
                     let n = self.flips.saturating_sub(f0).max(1);
+                    let rec = super::shadow::REC_THREAD_NS.load(Ordering::Relaxed);
                     if f0 > 0 {
-                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64);
+                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
-                    self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy);
+                    self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy, rec);
                 }
                 // (The arms and the private pages timed apart: flip ops of 50-90 ms at loads and
                 // arrivals had their time in neither named part, 2026-12-05.)
@@ -19143,7 +19158,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

@@ -723,10 +723,11 @@ fn extents_note() {
 /// A take against the extents (`extents_on`; pages by number): of the arena's pages it copies for
 /// a write since their last copy (`written`, sorted), those the extents marked and those they
 /// missed; of the arena's pages its ranges read and it leaves, those the extents marked; its first
-/// copies in the arena; the missed pages below their MiB's allocation mark and above it. The
-/// marks of the pages it copies are taken.
-pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 6] {
-    let mut out = [0u64; 6];
+/// copies in the arena; the missed pages below their MiB's allocation mark, those of them whose
+/// MiB's entry is as at the last submission, those above the mark, those of them in a MiB the
+/// frame allocators never allocated in. The marks of the pages it copies are taken.
+pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 8] {
+    let mut out = [0u64; 8];
     let arena = arena_owner();
     if arena == 0 {
         return out;
@@ -740,6 +741,9 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
     }
     read.sort_unstable();
     read.dedup();
+    // (The table's entries at the last submission locked before the marks, as `extents_note`
+    // takes them: the other order deadlocked the title's submission against a take.)
+    let last = EXT_LAST.lock();
     let mut g = EXT_MARKS.lock();
     let m = g.get_or_insert_with(Default::default);
     for p in read {
@@ -751,7 +755,18 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
             if written.binary_search(&p).is_ok() {
                 out[if marked { 0 } else { 1 }] += 1;
                 if !marked {
-                    out[if arena_allocated(p << 12) { 4 } else { 5 }] += 1;
+                    let e = alloc_entry(p >> 8);
+                    if arena_allocated(p << 12) {
+                        out[4] += 1;
+                        if last.as_ref().and_then(|l| l.get(&(p >> 8)).copied()) == Some(e) {
+                            out[5] += 1;
+                        }
+                    } else {
+                        out[6] += 1;
+                        if e == 0 {
+                            out[7] += 1;
+                        }
+                    }
                 }
             } else {
                 out[3] += 1;

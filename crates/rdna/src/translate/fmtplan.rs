@@ -118,6 +118,168 @@ pub fn unpack_of(id: u16) -> Option<Unpack> {
     })
 }
 
+/// The number format of the components of a raw texel buffer element (`raw_word`): how a component's bits and its register value
+/// convert (RDNA 2 ISA, buffer format table: NUM_FORMAT; Vulkan, "Conversion from Normalized Fixed-Point to Floating-Point" and
+/// "Conversion from Floating-Point to Normalized Fixed-Point", "Conversion from Integer to Floating-Point").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKind {
+    /// Unsigned normalized: `c / (2^w - 1)`.
+    Unorm = 0,
+    /// Signed normalized: `max(c / (2^(w-1) - 1), -1)`.
+    Snorm = 1,
+    /// Unsigned integer converted to a float.
+    Uscaled = 2,
+    /// Signed integer converted to a float.
+    Sscaled = 3,
+    Uint = 4,
+    Sint = 5,
+    /// 16-bit half (`UnpackHalf2x16`) or 32-bit single float.
+    Float = 6,
+}
+
+impl RawKind {
+    pub fn from_code(c: u32) -> Option<RawKind> {
+        Some(match c {
+            0 => RawKind::Unorm,
+            1 => RawKind::Snorm,
+            2 => RawKind::Uscaled,
+            3 => RawKind::Sscaled,
+            4 => RawKind::Uint,
+            5 => RawKind::Sint,
+            6 => RawKind::Float,
+            _ => return None,
+        })
+    }
+}
+
+/// The layout of a raw texel buffer element as the field of the bind block's dword 1 (`FMT_RAW_SHIFT` and up): bits 0 to 1 the
+/// components less one, bits 2 to 3 the log2 of a component's bytes (0, 1, 2: 8, 16 or 32 bits), bits 4 to 6 the `RawKind`. Equal
+/// components of one size only: the formats whose components are all 8, 16 or 32 bits (a packed format has no such layout).
+pub fn raw_word(comps: u32, comp_bytes: u32, kind: RawKind) -> Option<u32> {
+    if !(1..=4).contains(&comps) {
+        return None;
+    }
+    let log2 = match comp_bytes {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => return None,
+    };
+    Some((comps - 1) | log2 << 2 | (kind as u32) << 4)
+}
+
+/// The raw layout of a unified format id (`rdna::format`): every component 8, 16 or 32 bits and the same size, the number format one
+/// `RawKind` (a float component is 16 or 32 bits). None for any other (packed, sRGB, block compressed, a component size mix).
+pub fn raw_layout_of(id: u16) -> Option<(u32, u32, RawKind)> {
+    use crate::format::Num;
+    let f = crate::format::gfx10(id).filter(|f| !f.block)?;
+    let comps = f.components() as u32;
+    let w = u32::from(f.bits[0]);
+    if comps == 0 || f.bits.iter().take(comps as usize).any(|&b| u32::from(b) != w) || !matches!(w, 8 | 16 | 32) {
+        return None;
+    }
+    let kind = match f.num {
+        Num::Unorm => RawKind::Unorm,
+        Num::Snorm => RawKind::Snorm,
+        Num::Uscaled => RawKind::Uscaled,
+        Num::Sscaled => RawKind::Sscaled,
+        Num::Uint => RawKind::Uint,
+        Num::Sint => RawKind::Sint,
+        Num::Float if w == 16 || w == 32 => RawKind::Float,
+        _ => return None,
+    };
+    // (32-bit components are integers or floats: no format has a normalized or scaled 32-bit component.)
+    if w == 32 && !matches!(kind, RawKind::Uint | RawKind::Sint | RawKind::Float) {
+        return None;
+    }
+    Some((comps, w / 8, kind))
+}
+
+/// The packed formats of a raw texel buffer element (`raw_word_of`): the whole element is one dword and its components are bit fields
+/// of it, X from the least significant bit (`rdna::format`: `bits`, X first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawPacked {
+    /// X 11 bits, Y 11 bits, Z 10 bits: unsigned floats (Khronos Data Format Specification, "Unsigned 11-bit floating-point numbers"
+    /// and "Unsigned 10-bit floating-point numbers"); Vulkan `B10G11R11_UFLOAT_PACK32`.
+    F10_11_11 = 1,
+    /// X, Y, Z 10 bits, W the top 2 bits, one `RawKind` number format; Vulkan `A2B10G10R10_*_PACK32`.
+    A2_10_10_10 = 2,
+}
+
+impl RawPacked {
+    pub fn from_code(c: u32) -> Option<RawPacked> {
+        match c {
+            1 => Some(RawPacked::F10_11_11),
+            2 => Some(RawPacked::A2_10_10_10),
+            _ => None,
+        }
+    }
+
+    /// The `(bit offset, width)` of component `k` (X, Y, Z, W) in the dword, none for a component the layout lacks.
+    pub fn field(self, k: usize) -> Option<(u32, u32)> {
+        match (self, k) {
+            (RawPacked::F10_11_11, 0) => Some((0, 11)),
+            (RawPacked::F10_11_11, 1) => Some((11, 11)),
+            (RawPacked::F10_11_11, 2) => Some((22, 10)),
+            (RawPacked::A2_10_10_10, 0) => Some((0, 10)),
+            (RawPacked::A2_10_10_10, 1) => Some((10, 10)),
+            (RawPacked::A2_10_10_10, 2) => Some((20, 10)),
+            (RawPacked::A2_10_10_10, 3) => Some((30, 2)),
+            _ => None,
+        }
+    }
+
+    pub fn comps(self) -> u32 {
+        match self {
+            RawPacked::F10_11_11 => 3,
+            RawPacked::A2_10_10_10 => 4,
+        }
+    }
+}
+
+/// The value of the log2 field of the raw word (`raw_word`) that says the layout is a packed one (bits 7 and 8 name which).
+pub const RAW_PACKED_LOG2: u32 = 3;
+/// Where the packed layout code (`RawPacked`) sits in the raw word.
+pub const RAW_PACKED_SHIFT: u32 = 7;
+
+/// The raw word of a packed layout (`raw_word_of`): bits 0 to 1 the components less one, bits 2 to 3 `RAW_PACKED_LOG2`, bits 4 to 6
+/// the `RawKind`, bits 7 and up the `RawPacked` code.
+pub fn raw_word_packed(p: RawPacked, kind: RawKind) -> u32 {
+    (p.comps() - 1) | RAW_PACKED_LOG2 << 2 | (kind as u32) << 4 | (p as u32) << RAW_PACKED_SHIFT
+}
+
+/// The packed layout of a unified format id: 10_11_11 with unsigned float components and 2_10_10_10 with any one of the six integer
+/// number formats (the formats of `rdna::format` whose Vulkan counterparts are the `*_PACK32` ones). None for any other.
+pub fn raw_packed_of(id: u16) -> Option<(RawPacked, RawKind)> {
+    use crate::format::Num;
+    let f = crate::format::gfx10(id).filter(|f| !f.block)?;
+    match (f.bits, f.num) {
+        ([11, 11, 10, 0], Num::Float) => Some((RawPacked::F10_11_11, RawKind::Float)),
+        ([10, 10, 10, 2], num) => {
+            let kind = match num {
+                Num::Unorm => RawKind::Unorm,
+                Num::Snorm => RawKind::Snorm,
+                Num::Uscaled => RawKind::Uscaled,
+                Num::Sscaled => RawKind::Sscaled,
+                Num::Uint => RawKind::Uint,
+                Num::Sint => RawKind::Sint,
+                _ => return None,
+            };
+            Some((RawPacked::A2_10_10_10, kind))
+        }
+        _ => None,
+    }
+}
+
+/// The raw word of any unified format id the raw route covers, and its number format: the plain layouts (`raw_layout_of`) and the
+/// packed ones (`raw_packed_of`). None: a format with no layout the shader unpacks (a refusal by name for the caller).
+pub fn raw_word_of(id: u16) -> Option<(u32, RawKind)> {
+    if let Some((comps, comp_bytes, kind)) = raw_layout_of(id) {
+        return raw_word(comps, comp_bytes, kind).map(|w| (w, kind));
+    }
+    raw_packed_of(id).map(|(p, kind)| (raw_word_packed(p, kind), kind))
+}
+
 /// One MTBUF load taken as raw dwords and a standard unpack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnpackFetch {
@@ -445,5 +607,330 @@ mod tests {
         let mut a = access(2, F, IX_VERTEX);
         a.d16 = true;
         assert_eq!(plan_of(&[a], true), Err(refusal::D16));
+    }
+
+    // --- the raw texel buffer's pack and unpack, as a model of what `mem::raw_texel_access` emits (each function follows the shader's
+    // operations, in its order) checked against the specifications' own formulas ---
+
+    mod raw {
+        use super::super::*;
+
+        /// `r_low_bits`.
+        fn low_bits(n: u32) -> u32 {
+            (1u32 << n) - 1
+        }
+
+        // The conversions are the shader's own bodies (`mem::raw_decode`, `raw_encode`, `small_float_decode`, `small_float_encode`)
+        // evaluated on Rust values (`mem::eval`).
+        pub use crate::translate::mem::eval::{decode, encode, half_decode_ref as half_decode, small_decode, small_encode};
+
+        /// The `(offset, width)` of component `k` (`mem::raw_field`) of the layout word `lw` (the bind word's field).
+        pub fn field(lw: u32, k: u32) -> (u32, u32) {
+            let l2 = lw >> 2 & 3;
+            let plain = 8 << (if l2 == 3 { 0 } else { l2 });
+            if l2 == 3 {
+                let p = RawPacked::from_code(lw >> RAW_PACKED_SHIFT & 3).unwrap();
+                p.field(k as usize).unwrap_or(RawPacked::A2_10_10_10.field(k as usize).unwrap())
+            } else {
+                (k * plain, plain)
+            }
+        }
+
+        /// The load of the element at byte `ea` of `buf` (dwords), as the shader reads it: the four dwords from the element's first.
+        pub fn load(lw: u32, ea: u32, buf: &[u32], dflt_w_float: bool) -> [u32; 4] {
+            let comps = (lw & 3) + 1;
+            let kind = lw >> 4 & 7;
+            let dw = ea >> 2;
+            let v4: Vec<u32> = (0..4).map(|j| buf.get((dw + j) as usize).copied().unwrap_or(0)).collect();
+            let low_bits = (ea & 3) * 8;
+            let mut out = [0u32; 4];
+            for k in 0..4u32 {
+                let (off, width) = field(lw, k);
+                let pos = low_bits + off;
+                let j = (pos >> 5).min(3);
+                let raw = (v4[j as usize] >> (pos & 31)) & (u32::MAX >> (32 - width));
+                let v = decode(raw, width, kind);
+                let integer = kind == 4 || kind == 5;
+                let dflt = if k == 3 { if integer || !dflt_w_float { 1 } else { 1.0f32.to_bits() } } else { 0 };
+                out[k as usize] = if k < comps { v } else { dflt };
+            }
+            out
+        }
+
+        /// The store of `vals` (the registers' 32 bits) as the element at byte `ea` of `buf`, as the shader writes it.
+        pub fn store(lw: u32, ea: u32, vals: [u32; 4], buf: &mut [u32]) {
+            let comps = (lw & 3) + 1;
+            let kind = lw >> 4 & 7;
+            let l2 = lw >> 2 & 3;
+            let packed = l2 == 3;
+            let plain_bits = 8u32 << if packed { 0 } else { l2 };
+            let mut d = [0u32; 4];
+            for k in 0..4u32 {
+                let has = k < comps;
+                let (off, width) = field(lw, k);
+                let f = encode(vals[k as usize], width, kind);
+                let (j, s) = (off >> 5, off & 31);
+                let placed = f << s;
+                for jj in 0..=k {
+                    if has && j == jj {
+                        d[jj as usize] |= placed;
+                    }
+                }
+            }
+            let elem_bits = if packed { 32 } else { comps * plain_bits };
+            let dw = (ea >> 2) as usize;
+            if elem_bits < 32 {
+                let mask = low_bits(elem_bits.min(31)) << ((ea & 3) * 8);
+                let vs = (d[0] << ((ea & 3) * 8)) & mask;
+                // The atomic AND then OR of `store_masked`.
+                buf[dw] &= !mask;
+                buf[dw] |= vs;
+            } else {
+                for j in 0..(elem_bits >> 5) {
+                    buf[dw + j as usize] = d[j as usize];
+                }
+            }
+        }
+    }
+
+    fn word_of(id: u16) -> u32 {
+        raw_word_of(id).unwrap().0
+    }
+
+    #[test]
+    fn every_mapped_format_has_a_raw_word_and_a_packed_one_names_its_fields() {
+        // The formats `fmtbuf::vulkan` maps: 1 to 29, 36, 50 to 77.
+        for id in (1..=29u16).chain([36]).chain(50..=77) {
+            let (w, kind) = raw_word_of(id).unwrap_or_else(|| panic!("format {id}"));
+            assert_eq!(w >> 4 & 7, kind as u32, "format {id}");
+            let f = crate::format::gfx10(id).unwrap();
+            assert_eq!((w & 3) + 1, f.components() as u32, "format {id}");
+            let packed = w >> 2 & 3 == RAW_PACKED_LOG2;
+            assert_eq!(packed, matches!(id, 36 | 50..=55), "format {id}");
+            // The fields of every component the format has are the table's, in order from bit 0, without a gap.
+            let mut at = 0;
+            for k in 0..f.components() {
+                let (off, width) = raw::field(w, k as u32);
+                assert_eq!((off, width), (at, u32::from(f.bits[k])), "format {id} component {k}");
+                at += width;
+            }
+        }
+        // No other format has one: the unmapped packed formats and the sRGB, block and depth ones.
+        for id in [30u16, 31, 35, 37, 42, 43, 44, 49, 78, 128, 130, 131, 132, 133, 169] {
+            assert_eq!(raw_word_of(id), None, "format {id}");
+        }
+        assert_eq!(raw_packed_of(36), Some((RawPacked::F10_11_11, RawKind::Float)));
+        assert_eq!(raw_packed_of(54), Some((RawPacked::A2_10_10_10, RawKind::Uint)));
+    }
+
+    #[test]
+    fn the_unsigned_small_floats_are_the_data_format_specifications() {
+        // Data Format Specification, 10.2 and 10.3: V = 0, 2^-14 * M / 2^mb, 2^(E - 15) * (1 + M / 2^mb), Inf, NaN.
+        for mb in [6u32, 5] {
+            for n in 0..(1u32 << (mb + 5)) {
+                let (ex, m) = (n >> mb, n & ((1 << mb) - 1));
+                let d = raw::small_decode(n, mb);
+                let want = match ex {
+                    0 => 2f64.powi(-14) * f64::from(m) / f64::from(1 << mb),
+                    31 if m == 0 => f64::INFINITY,
+                    31 => f64::NAN,
+                    _ => 2f64.powi(ex as i32 - 15) * (1.0 + f64::from(m) / f64::from(1 << mb)),
+                };
+                assert!(if want.is_nan() { d.is_nan() } else { f64::from(d) == want }, "mb {mb} n {n}: {d} vs {want}");
+                // Every representable value comes back as itself (a NaN as a NaN).
+                let back = raw::small_encode(d.to_bits(), mb);
+                if want.is_nan() {
+                    assert!(back >> mb == 31 && back & ((1 << mb) - 1) != 0, "NaN {n}");
+                } else {
+                    assert_eq!(back, n, "mb {mb} n {n}");
+                }
+            }
+            // Vulkan, "Floating-Point Format Conversions": a negative value, and negative infinity, is converted to zero in an unsigned
+            // format; positive infinity stays; a NaN stays a NaN; a value larger than any representable one is the largest finite one.
+            for v in [-0.0f32, -1.0, -1e-30, f32::NEG_INFINITY, -65504.0] {
+                assert_eq!(raw::small_encode(v.to_bits(), mb), 0, "{v}");
+            }
+            assert_eq!(raw::small_encode(f32::INFINITY.to_bits(), mb), 31 << mb);
+            let nan = raw::small_encode(f32::NAN.to_bits(), mb);
+            assert!(nan >> mb == 31 && nan & ((1 << mb) - 1) != 0);
+            let maxfin = 30 << mb | ((1 << mb) - 1);
+            assert_eq!(raw::small_encode(1e30f32.to_bits(), mb), maxfin);
+            assert_eq!(raw::small_encode(f32::MAX.to_bits(), mb), maxfin);
+            // Between two representable values: the nearer; a tie to the even one. 1 + 0.5 ulp (M = 0 and 1): even is M = 0.
+            let ulp = 2f32.powi(-(mb as i32));
+            assert_eq!(raw::small_encode((1.0 + ulp * 0.5).to_bits(), mb), 15 << mb);
+            assert_eq!(raw::small_encode((1.0 + ulp * 0.5001).to_bits(), mb), 15 << mb | 1);
+            assert_eq!(raw::small_encode((1.0 + ulp * 1.5).to_bits(), mb), 15 << mb | 2);
+            // The denormal range: the smallest step is 2^-14 / 2^mb; half of it is a tie to 0; a bit more is 1; 2^-14 is the smallest normal.
+            let step = 2f32.powi(-14 - mb as i32);
+            assert_eq!(raw::small_encode((step * 0.5).to_bits(), mb), 0);
+            assert_eq!(raw::small_encode((step * 0.51).to_bits(), mb), 1);
+            assert_eq!(raw::small_encode((step * 1.5).to_bits(), mb), 2);
+            assert_eq!(raw::small_encode(2f32.powi(-14).to_bits(), mb), 1 << mb);
+            assert_eq!(raw::small_encode((2f32.powi(-14) - step * 0.4).to_bits(), mb), 1 << mb);
+            assert_eq!(raw::small_encode(1e-40f32.to_bits(), mb), 0);
+        }
+    }
+
+    #[test]
+    fn the_normalized_integer_and_half_conversions_are_vulkans() {
+        // Vulkan, "Conversion from Normalized Fixed-Point to Floating-Point" and back, for every code of every width the layouts have.
+        for w in [2u32, 8, 10, 16] {
+            let max = (1u64 << w) - 1;
+            let codes: Vec<u32> = if w == 16 { (0..=max as u32).step_by(7).chain([0, 1, 32767, 32768, 65535]).collect() } else { (0..=max as u32).collect() };
+            for c in codes {
+                let un = f32::from_bits(raw::decode(c, w, 0));
+                assert_eq!(un, c as f32 / max as f32, "unorm {w} {c}");
+                assert_eq!(raw::encode(un.to_bits(), w, 0), c, "unorm {w} {c}");
+                let sx = (c << (32 - w)) as i32 >> (32 - w);
+                let sn = f32::from_bits(raw::decode(c, w, 1));
+                let smax = (1i64 << (w - 1)) - 1;
+                assert_eq!(sn, (sx as f32 / smax as f32).max(-1.0), "snorm {w} {c}");
+                // The one code outside the range (-2^(w-1)) is -1.0, and stores back as -(2^(w-1) - 1).
+                let back = raw::encode(sn.to_bits(), w, 1);
+                let want = if sx as i64 == -(smax + 1) { (-smax) as i32 } else { sx };
+                assert_eq!(back, want as u32 & (u32::MAX >> (32 - w)), "snorm {w} {c}");
+                assert_eq!(raw::decode(c, w, 2), (c as f32).to_bits());
+                assert_eq!(raw::decode(c, w, 3), (sx as f32).to_bits());
+                assert_eq!(raw::decode(c, w, 4), c);
+                assert_eq!(raw::decode(c, w, 5), sx as u32);
+                // An integer stores as its low bits.
+                assert_eq!(raw::encode(c, w, 4), c);
+                assert_eq!(raw::encode(sx as u32, w, 5), c);
+            }
+            // Out of range: clamped, a NaN is 0.
+            assert_eq!(raw::encode(2.0f32.to_bits(), w, 0), max as u32);
+            assert_eq!(raw::encode((-1.0f32).to_bits(), w, 0), 0);
+            assert_eq!(raw::encode(f32::NAN.to_bits(), w, 0), 0);
+            assert_eq!(raw::encode(5.0f32.to_bits(), w, 1), (max >> 1) as u32);
+            assert_eq!(raw::encode((-5.0f32).to_bits(), w, 1), (1u32 << (w - 1)) + 1);
+            // Rounded to nearest, a tie to even.
+            if w == 8 {
+                assert_eq!(raw::encode((0.5f32 / 255.0).to_bits(), w, 0), 0);
+                assert_eq!(raw::encode((1.5f32 / 255.0).to_bits(), w, 0), 2);
+                assert_eq!(raw::encode((0.51f32 / 255.0).to_bits(), w, 0), 1);
+            }
+        }
+        // Half (Data Format Specification, 10.1): every pattern decodes to the formula and the finite ones store back as themselves.
+        for n in 0..=0xFFFFu32 {
+            let (s, e, m) = (n >> 15, n >> 10 & 31, n & 1023);
+            let d = raw::half_decode(n);
+            let mag = match e {
+                0 => 2f64.powi(-14) * f64::from(m) / 1024.0,
+                31 => f64::NAN,
+                _ => 2f64.powi(e as i32 - 15) * (1.0 + f64::from(m) / 1024.0),
+            };
+            let want = if s == 1 { -mag } else { mag };
+            if e == 31 && m != 0 {
+                assert!(d.is_nan());
+                continue;
+            }
+            if e == 31 {
+                assert!(d.is_infinite() && d.is_sign_negative() == (s == 1));
+            } else {
+                assert_eq!(f64::from(d), want, "half {n:#x}");
+            }
+            assert_eq!(raw::encode(d.to_bits(), 16, 6), n, "half {n:#x}");
+            assert_eq!(raw::decode(n, 16, 6), d.to_bits());
+        }
+        // A single is its own bits.
+        for v in [0.0f32, -0.0, 1.5, -3.25e20, f32::INFINITY] {
+            assert_eq!(raw::decode(v.to_bits(), 32, 6), v.to_bits());
+            assert_eq!(raw::encode(v.to_bits(), 32, 6), v.to_bits());
+        }
+        // Integers of 32 bits are as they are.
+        assert_eq!(raw::decode(0x8000_0000, 32, 5), 0x8000_0000);
+        assert_eq!(raw::encode(0xDEAD_BEEF, 32, 4), 0xDEAD_BEEF);
+    }
+
+    /// A load and a store per format family, through the element glue of the shader (position, fields, defaults, the dword or masked write)
+    /// over a buffer whose other bytes must stay as they are.
+    #[test]
+    fn a_load_and_a_store_of_each_format_family_round_trip_and_leave_the_neighbours_alone() {
+        let f = |x: f32| x.to_bits();
+        let cases: Vec<(u16, [u32; 4], [u32; 4])> = vec![
+            // 8-bit: R8 UNORM (1), R8G8 SNORM (15), R8G8B8A8 UNORM (56), SNORM (57), UINT (60), SINT (61).
+            (1, [f(1.0), 0, 0, 0], [f(1.0), 0, 0, f(1.0)]),
+            (15, [f(-1.0), f(1.0), 0, 0], [f(-1.0), f(1.0), 0, f(1.0)]),
+            (56, [f(0.0), f(1.0), f(0.5019608), f(1.0)], [f(0.0), f(1.0), f(0.5019608), f(1.0)]),
+            (57, [f(-1.0), f(0.0), f(1.0), f(-1.0)], [f(-1.0), f(0.0), f(1.0), f(-1.0)]),
+            (60, [0, 7, 200, 255], [0, 7, 200, 255]),
+            (61, [(-128i32) as u32, 5, (-1i32) as u32, 127], [(-128i32) as u32, 5, (-1i32) as u32, 127]),
+            // 16-bit: R16 SINT (12), R16 FLOAT (13), R16G16 UNORM (23), R16G16B16A16 FLOAT (71), UINT (69).
+            (12, [(-300i32) as u32, 0, 0, 0], [(-300i32) as u32, 0, 0, 1]),
+            (13, [f(-2.5), 0, 0, 0], [f(-2.5), 0, 0, f(1.0)]),
+            (23, [f(1.0), f(0.0), 0, 0], [f(1.0), f(0.0), 0, f(1.0)]),
+            (71, [f(1.0), f(-0.5), f(65504.0), f(0.25)], [f(1.0), f(-0.5), f(65504.0), f(0.25)]),
+            (69, [1, 65535, 300, 0], [1, 65535, 300, 0]),
+            // 32-bit: R32_FLOAT (22), R32G32B32_FLOAT (74), R32G32_UINT (62), R32G32B32A32_SINT (76).
+            (22, [f(3.5), 0, 0, 0], [f(3.5), 0, 0, f(1.0)]),
+            (74, [f(1.0), f(2.0), f(3.0), 0], [f(1.0), f(2.0), f(3.0), f(1.0)]),
+            (62, [u32::MAX, 4, 0, 0], [u32::MAX, 4, 0, 1]),
+            (76, [(-5i32) as u32, 6, (-7i32) as u32, 8], [(-5i32) as u32, 6, (-7i32) as u32, 8]),
+            // Packed: 10_11_11_FLOAT (36); 2_10_10_10 UNORM (50), SNORM (51), UINT (54), SINT (55).
+            (36, [f(1.0), f(0.5), f(2.0), 0], [f(1.0), f(0.5), f(2.0), f(1.0)]),
+            (50, [f(1.0), f(0.0), f(1.0), f(1.0)], [f(1.0), f(0.0), f(1.0), f(1.0)]),
+            (51, [f(-1.0), f(1.0), f(0.0), f(-1.0)], [f(-1.0), f(1.0), f(0.0), f(-1.0)]),
+            (54, [1023, 0, 512, 3], [1023, 0, 512, 3]),
+            (55, [(-512i32) as u32, 511, (-1i32) as u32, (-2i32) as u32], [(-512i32) as u32, 511, (-1i32) as u32, (-2i32) as u32]),
+        ];
+        for (id, put, want) in cases {
+            let (lw, kind) = raw_word_of(id).unwrap();
+            let fm = crate::format::gfx10(id).unwrap();
+            let bytes = fm.bytes();
+            let float_valued = !matches!(kind, RawKind::Uint | RawKind::Sint);
+            // Three elements in a row; the middle one is written; the others keep the marker bytes.
+            for slot in 0..3u32 {
+                let ea = slot * bytes;
+                let mut buf = vec![0xA5A5_A5A5u32; 16];
+                let before = buf.clone();
+                raw::store(lw, ea, put, &mut buf);
+                // Only the element's own bytes changed.
+                let bytes_of = |b: &[u32]| b.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+                let (a, b) = (bytes_of(&before), bytes_of(&buf));
+                for i in 0..a.len() {
+                    if (i as u32) < ea || (i as u32) >= ea + bytes {
+                        assert_eq!(a[i], b[i], "format {id} slot {slot}: byte {i} outside the element changed");
+                    }
+                }
+                let got = raw::load(lw, ea, &buf, float_valued);
+                for k in 0..4 {
+                    // (A float value that is not exactly representable is compared as the format rounds it: the cases are exact ones.)
+                    assert_eq!(got[k], want[k], "format {id} slot {slot} component {k}: {:#x} vs {:#x}", got[k], want[k]);
+                }
+            }
+        }
+    }
+
+    /// Two invocations writing the two halves of one dword (R8, R16, R8G8 elements) in either order never tear each other.
+    #[test]
+    fn elements_that_share_a_dword_are_written_without_tearing_each_other() {
+        for (id, put_a, put_b) in [(5u16, 0x11u32, 0x22u32), (6, 0x81, 0xEE), (12, 0x1234, 0x5678), (11, 0x8001, 0xFFEE), (19, 0x77, 0x99), (18, 0x03, 0xF0)] {
+            let (lw, _) = raw_word_of(id).unwrap();
+            let bytes = crate::format::gfx10(id).unwrap().bytes();
+            let per_dword = 4 / bytes;
+            // (Integer formats: the registers are the integer's bits.) Each element of the dword gets its own value.
+            let vals = |e: u32| [put_a.wrapping_add(e * (put_b - put_a)) & if bytes == 1 { 0xFF } else { 0xFFFF }, put_b & 0x7F, 0, 0];
+            let comps = (lw & 3) + 1;
+            let mask = if bytes == 1 { 0xFF } else { 0xFFFF };
+            for order in [(0..per_dword).collect::<Vec<_>>(), (0..per_dword).rev().collect()] {
+                let mut buf = vec![0u32; 2];
+                for &e in &order {
+                    raw::store(lw, e * bytes, vals(e), &mut buf);
+                }
+                for e in 0..per_dword {
+                    let got = raw::load(lw, e * bytes, &buf, true);
+                    let want = vals(e);
+                    for k in 0..comps as usize {
+                        let w = crate::format::gfx10(id).unwrap().bits[k] as u32;
+                        let m = u32::MAX >> (32 - w);
+                        let sext = |x: u32| ((x << (32 - w)) as i32 >> (32 - w)) as u32;
+                        let kind = lw >> 4 & 7;
+                        assert_eq!(got[k], if kind == 5 { sext(want[k] & m) } else { want[k] & m & mask }, "format {id} element {e} component {k}");
+                    }
+                }
+                assert_eq!(buf[1], 0, "the next dword is not touched");
+            }
+        }
     }
 }

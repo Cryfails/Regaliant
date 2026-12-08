@@ -50,6 +50,8 @@ pub const KIND_UNSUPPORTED: &str = "bindless_kind_unsupported";
 /// A resource's view is of another array than the stored translation declared (dimension or numeric class).
 pub const BINDING_DIFFERS: &str = "bindless_binding_differs";
 pub const WRITE_FAILED: &str = "bindless_write_failed";
+/// A texel buffer view's format does not support the texel buffer usage of the binding it is made for (`Table::texel`).
+pub const TEXEL_FORMAT_UNSUPPORTED: &str = "bindless_texel_format_unsupported";
 
 /// The fixed push constant range every program's layout has, vertex, fragment and compute stages alike:
 /// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, queue u32, ring address u64, device address of
@@ -502,6 +504,8 @@ pub struct Table {
     views: HashMap<(vk::ImageView, vk::ImageLayout), Slot>,
     /// The texel buffer views made (`texel`): by (buffer, offset, range, format, array binding) to the view and its slot.
     texels: HashMap<(vk::Buffer, u64, u64, vk::Format, u32), (vk::BufferView, Slot)>,
+    /// The buffer features of the formats a texel view was asked for (the card's answer, asked once per format).
+    texel_features: HashMap<vk::Format, vk::FormatFeatureFlags>,
     samplers: HashMap<vk::Sampler, Slot>,
     /// The frame being recorded (the number `frame_start` was given).
     frame: u64,
@@ -804,6 +808,7 @@ impl Table {
                 null_sampler,
                 views: HashMap::new(),
                 texels: HashMap::new(),
+                texel_features: HashMap::new(),
                 samplers: HashMap::new(),
                 frame: 0,
                 key_buffer,
@@ -1023,7 +1028,34 @@ impl Table {
             return Ok(s);
         }
         let c = ctx();
-        let view = unsafe { c.device.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range), None) }.map_err(|_| WRITE_FAILED)?;
+        // The view serves one binding kind: a sampled texel array reads it as a uniform texel buffer, a storage one as a storage
+        // texel buffer. The arena's buffers have both usages, and a view takes the buffer's usage unless it names its own:
+        // VUID-VkBufferViewCreateInfo-format-08779 "If the buffer view usage contains VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+        // then format features of format must contain VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT" (and the uniform one the same),
+        // so the view names the one usage it is used for (`VkBufferUsageFlags2CreateInfo`, VK_KHR_maintenance5), and a format that
+        // does not support that usage is refused by name (Vulkan, "Format Features": bufferFeatures).
+        let sampled = array_kind(binding) == Some(ArrayKind::Sampled);
+        let (usage, feature) = if sampled {
+            (vk::BufferUsageFlags2KHR::UNIFORM_TEXEL_BUFFER, vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER)
+        } else {
+            (vk::BufferUsageFlags2KHR::STORAGE_TEXEL_BUFFER, vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER)
+        };
+        let features = self.texel_features.entry(format).or_insert_with(|| unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.buffer_features);
+        if !features.contains(feature) {
+            crate::info!("bindless texel view refused: {format:?} binding {binding} (sampled {sampled}) needs {feature:?}, the card's buffer features {features:?}");
+            return Err(TEXEL_FORMAT_UNSUPPORTED);
+        }
+        // Without maintenance5 the view has the buffer's usage (both): refused unless the format serves both.
+        if !c.maintenance5 && !features.contains(vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER) {
+            crate::info!("bindless texel view refused: {format:?} binding {binding}: no maintenance5 and the card's buffer features {features:?} lack one of the two texel usages");
+            return Err(TEXEL_FORMAT_UNSUPPORTED);
+        }
+        let mut view_usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage);
+        let mut info = vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range);
+        if c.maintenance5 {
+            info = info.push_next(&mut view_usage);
+        }
+        let view = unsafe { c.device.create_buffer_view(&info, None) }.map_err(|_| WRITE_FAILED)?;
         let index = match self.slots[binding as usize].alloc(frame) {
             Some(i) => i,
             None => {

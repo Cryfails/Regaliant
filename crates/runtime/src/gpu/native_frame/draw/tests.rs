@@ -3301,6 +3301,38 @@ fn an_unchecked_v_sharp_is_bound_by_its_stated_bytes_in_every_access_form_that_n
     assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
 }
 
+/// VUID-vkCmdDraw-None-08687: a draw binds the geometry stage too (null: the programs have none) when the device enables
+/// geometryShader, and binds two stages when it does not.
+#[test]
+fn a_draw_binds_the_geometry_stage_empty_when_the_device_has_it() {
+    let (vs, ps) = (vk::ShaderEXT::from_raw(1), vk::ShaderEXT::from_raw(2));
+    let (stages, shaders, len) = graphics_binds(vs, Some(ps), true);
+    assert_eq!(len, 3);
+    assert_eq!(&stages[..len], &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY]);
+    assert_eq!(&shaders[..len], &[vs, ps, vk::ShaderEXT::null()]);
+    let (_, shaders, len) = graphics_binds(vs, None, false);
+    assert_eq!((len, shaders[1]), (2, vk::ShaderEXT::null()));
+}
+
+/// VUID-vkCmdBeginRendering-pRenderingInfo-09592 (and 09588, 09590): the rendering info's layouts are the recorder's own for the
+/// uses the instance declares, never another value.
+#[test]
+fn the_rendering_layouts_are_the_recorders_layouts() {
+    use crate::gpu::native_frame::issue::barrier::layout_of;
+    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    let color = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+    assert_eq!(rendering_layouts(DepthForm::Attachment), (color, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+    assert_eq!(rendering_layouts(DepthForm::ReadOnly), (color, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+    assert_eq!(rendering_layouts(DepthForm::StencilWritable), (color, vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL));
+    assert_eq!(rendering_layouts(DepthForm::DepthWritable), (color, vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL));
+    for form in [DepthForm::Attachment, DepthForm::ReadOnly, DepthForm::StencilWritable, DepthForm::DepthWritable] {
+        assert_eq!(rendering_layouts(form).0, layout_of(Use::Color, vk::ImageAspectFlags::COLOR));
+        assert_eq!(rendering_layouts(form).1, layout_of(depth_use(form), both));
+        // The form's own layout (`DepthForm::layout`, None: the plain attachment) is the one the rendering info names.
+        assert_eq!(form.layout().unwrap_or(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL), rendering_layouts(form).1);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Second forms of the pixel program (`forms`)
 // ---------------------------------------------------------------------------------------------

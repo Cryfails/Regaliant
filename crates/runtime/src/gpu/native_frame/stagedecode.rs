@@ -71,6 +71,21 @@ fn user_count(rsrc2: u32) -> u16 {
     (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16
 }
 
+/// The address of the draw's vertex (NGG) program from the registers (`ES_PGM_LO`/`HI`), 0 when none is set.
+pub(crate) fn vertex_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI))
+}
+
+/// The address of the draw's pixel program from the registers (`PS_PGM_LO`/`HI`), 0 when none is set.
+pub(crate) fn pixel_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI))
+}
+
+/// The address of the dispatch's compute program from the registers (`COMPUTE_PGM_LO`/`HI`), 0 when none is set.
+pub(crate) fn compute_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, compute::REG_PGM_LO), sh(regs, compute::REG_PGM_LO + 1))
+}
+
 /// The user SGPRs of an NGG (merged ES+GS) wave start after the eight system SGPRs: AMD's RDNA 2 instruction set manual,
 /// section 3.12.2 "SGPR Initialization", Geometry Shader (ES+GS): SGPR 0 to 7 are fixed, then the user data registers.
 /// The pixel stage's user data starts at s0 (same section, Pixel Shader).
@@ -222,40 +237,22 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
-    /// The engine's write-back switches (`DS_RESIDENT=2` or front end 2, `tune write_marks`, `mark_touch`, `DS_C5`,
-    /// `DS_MARKS_PART`): the process's own configuration, the same the game's translations follow.
-    pub marks: bool,
-    pub marks_untouched: bool,
-    pub touch_test: bool,
-    pub marks_part: bool,
-    pub marks_held: bool,
 }
 
 impl DeviceFacts {
     /// From the process's Vulkan context (all off before it exists).
     pub fn of_device() -> DeviceFacts {
-        let marks = (crate::gpu::resident::mirror_wanted() || crate::gpu::fe2::wanted()) && crate::gpu::tune::write_marks();
-        let part_off = std::env::var("DS_MARKS_PART").ok().as_deref() == Some("0");
-        let partitioned = crate::gpu::vk::subgroup_partitioned();
-        let marks_part = marks && partitioned && !part_off;
-        let engine = DeviceFacts {
-            marks,
-            marks_untouched: !crate::gpu::tune::mark_touch(),
-            touch_test: marks && crate::gpu::fe2::wanted(),
-            marks_part,
-            marks_held: marks && crate::gpu::fe2::c5_wanted(),
-            ..DeviceFacts::default()
-        };
+        // (No write-back switch of the old front end is read: a native stage translation has no written-bit map, by
+        // construction, see `common_spec_of`.)
         match crate::gpu::vk::try_ctx() {
             Some(c) => DeviceFacts {
                 barycentric: c.barycentric,
                 bary_gs: c.bary_gs,
                 robust2_null: c.robust2_null,
-                subgroup_partitioned: partitioned,
+                subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
-                ..engine
             },
-            None => engine,
+            None => DeviceFacts::default(),
         }
     }
 }
@@ -383,6 +380,16 @@ impl StageView for NativeStage {
     }
 }
 
+/// A dispatch's program and the descriptors its plan names (`NativeStages::dispatch_stage`).
+pub struct DispatchStage {
+    pub code: Arc<Code>,
+    pub plan: Arc<Plan>,
+    /// One per resource of the program's plan, in the plan's order.
+    pub resources: Vec<Resolved>,
+    /// The ranges (address, bytes) the descriptors and loads were read from.
+    pub reads: Vec<(u64, u64)>,
+}
+
 /// A stage as the whole-game set's key sees it: the program and a translation (the key reads no descriptor and no data).
 #[derive(Clone)]
 pub(crate) struct KeyStage {
@@ -412,6 +419,12 @@ impl StageView for KeyStage {
 }
 
 impl NativeStage {
+    /// Whether anything of the stage resolved on the CPU (descriptors, scalar loads and their pointers) depends on user-data word
+    /// `slot`: then its value must be known when the draw is recorded. Read from the translation's plan (cached with the translation).
+    pub fn uses_user_word(&self, slot: u16) -> bool {
+        self.tr.derived().user_deps & (1u32 << slot.min(31)) != 0
+    }
+
     pub fn io(&self) -> StageIo {
         let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
         io.gpu_loads.clone_from(&self.loads);
@@ -741,7 +754,6 @@ pub struct NativeStages {
 /// The fields every graphics stage's spec has from the engine's options and the device alone.
 pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
     let o = &OPTIONS;
-    let marks = device.marks;
     Spec {
         stage,
         user_sgprs: 0,
@@ -780,17 +792,19 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         sgpr_pc: None,
         addresses: false,
         batched: false,
-        write_marks: marks,
-        marks_untouched: device.marks_untouched,
-        touch_test: device.touch_test,
+        // A native translation never writes the old front end's written-bit map (the emulator's way of writing GPU results
+        // back to guest memory; the PS5 has none and a native engine needs none): no marks and none of their variants.
+        write_marks: false,
+        marks_untouched: false,
+        touch_test: false,
         pkrtz_rtz: o.pkrtz_rtz,
         bindless: false,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
         dep_loads: false,
-        marks_part: device.marks_part,
-        marks_held: device.marks_held,
+        marks_part: false,
+        marks_held: false,
         sgpr_ubo: o.sgpr_ubo,
         gpu_loads: 0,
         gpu_res: 0,
@@ -1041,6 +1055,9 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     } else {
         Vec::new()
     };
+    // No write-back marks, by construction: a record made by any capture (the old core's stage preparation among them) is of the
+    // one native form, so the store's translations never refuse a written buffer as `layout_fixed_unsupported:marks`.
+    spec.clear_marks();
     if vertex {
         spec.clip_planes = true;
     }
@@ -1300,6 +1317,45 @@ impl NativeStages {
             None => None,
         };
         Ok((vs, ps))
+    }
+
+    /// The draw's vertex stage in the vertex form `slot` (None: the plain form; Some: the base-instance form, user SGPR
+    /// `NGG_USER_BASE + slot` takes the start instance), as `prepare_stages` makes it, for a tool that decides the form from the
+    /// shader objects' headers itself (the store-input capture).
+    pub fn vertex_stage(&mut self, regs: &Regs, mem: &StageMem<'_>, slot: Option<u8>) -> Result<NativeStage, Refuse> {
+        let pre = self.stage_pre(StageKind::Vertex, regs, mem, vertex_addr(regs), slot.map(u16::from))?;
+        self.stage_post(pre)
+    }
+
+    /// The draw's pixel stage as `prepare_stages` makes it (None: the draw has no pixel program).
+    pub fn pixel_stage(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<Option<NativeStage>, Refuse> {
+        let addr = pixel_addr(regs);
+        if addr == 0 {
+            return Ok(None);
+        }
+        let pre = self.stage_pre(StageKind::Fragment, regs, mem, addr, None)?;
+        self.stage_post(pre).map(Some)
+    }
+
+    /// A dispatch's program and the descriptors its plan names, read as the dispatch lane reads them: the program through the
+    /// registration and the arena, the plan from `rdna::analysis`, the user data from `COMPUTE_USER_DATA_0` (the first
+    /// `COMPUTE_PGM_RSRC2.USER_SGPR` dwords), the descriptors through [`Guest`]. No translation is made (a compute shape's spec is the
+    /// store's own, `direct::store::compute::native_spec`). A descriptor a shader of the frame wrote has no words to give: refused.
+    pub fn dispatch_stage(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<DispatchStage, Refuse> {
+        let addr = compute_addr(regs);
+        // `COMPUTE_PGM_RSRC2__USER_SGPR_MASK` 0x3E (bits 5:1); the dispatch lane takes at most `MAX_USER_SGPRS`.
+        let user_sgprs = (sh(regs, compute::REG_RSRC2) >> 1) & 0x1F;
+        if user_sgprs > compute::MAX_USER_SGPRS {
+            return Err(failed("dispatch_user_sgprs"));
+        }
+        let code = self.program(mem, addr)?;
+        let planned = self.plan(&code, user_sgprs as u16, 0)?;
+        let user: [u32; 32] = std::array::from_fn(|i| if (i as u32) < user_sgprs { sh(regs, compute::REG_USER_DATA + i as u32) } else { 0 });
+        let facts = self.facts(mem, &code, &planned, &user, addr, (user_sgprs as u16, 0))?;
+        if !facts.gpu.is_empty() {
+            return Err(failed("desc_gpu_written"));
+        }
+        Ok(DispatchStage { code, plan: planned.plan.clone(), resources: facts.resources.clone(), reads: facts.reads.clone() })
     }
 
     /// The descriptors, the scalar loads and the ranges read for a stage of this program and user data: found by
@@ -1871,6 +1927,26 @@ mod tests {
     }
 
     /// The draw lane's stage decode reads no process memory and calls none of the old core's preparation.
+    /// A recorded spec with write-back marks (an old-core capture's) is made mark-free by the one form: the store's translations
+    /// of a written buffer never refuse it as `layout_fixed_unsupported:marks`.
+    #[test]
+    fn the_one_form_of_a_recorded_spec_has_no_marks() {
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        spec.write_marks = true;
+        spec.marks_untouched = true;
+        spec.touch_test = true;
+        spec.mark_twice = true;
+        spec.touch_twice = true;
+        spec.part_twice = true;
+        spec.marks_part = true;
+        spec.marks_held = true;
+        assert!(spec.has_marks());
+        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true).unwrap();
+        assert!(!spec.has_marks());
+        // And the bindless refusal that followed from them is gone: a spec as clear_marks leaves it has none.
+        assert!(!common_spec_of(&DeviceFacts::default(), StageKind::Fragment).has_marks());
+    }
+
     #[test]
     fn the_draw_lane_has_no_old_core_calls() {
         let production = |src: &'static str| src.split("#[cfg(test)]").next().unwrap().to_string();
@@ -2306,5 +2382,54 @@ mod tests {
         v.changed_all();
         assert!(!v.unchanged(&[], s2), "a new frame");
         assert!(v.unchanged(&[(0x2000, 4)], v.stamp()));
+    }
+
+    /// The capture tools' stage decode (the store input, the census, the sheet) has no write-back marks in any stage form, with no
+    /// device: a graphics stage in the plain form and in the base-instance form of a slot, and the stage's user-word dependence
+    /// the capture asks of it. The draw has no pixel program (`None`).
+    #[test]
+    fn the_capture_decode_of_a_graphics_stage_has_no_marks_and_needs_no_device() {
+        let (mem, registry) = (Mem::new(false), Arc::new(registered()));
+        let regs = draw_regs(TABLE);
+        let mem = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let mut lane = lane(&registry);
+        let plain = lane.vertex_stage(&regs, &mem, None).unwrap_or_else(|e| panic!("{e:?}"));
+        let slotted = lane.vertex_stage(&regs, &mem, Some(2)).unwrap_or_else(|e| panic!("{e:?}"));
+        for stage in [&plain, &slotted] {
+            assert!(!stage.tr.spec.has_marks(), "the stage's spec carries a marks field");
+            assert_eq!(stage.tr.spec.stage, StageKind::Vertex);
+        }
+        assert_eq!(plain.tr.spec.base_instance_sgpr, None);
+        assert_eq!(slotted.tr.spec.base_instance_sgpr, Some(NGG_USER_BASE + 2));
+        // The reader loads through the pointer in user words 0 and 1 (s8, s9 of the NGG stage): the CPU needs them, not word 5.
+        assert!(plain.uses_user_word(0) && plain.uses_user_word(1) && !plain.uses_user_word(5));
+        assert!(lane.pixel_stage(&regs, &mem).unwrap().is_none());
+    }
+
+    /// A dispatch's program and descriptors are decoded natively too (no translation, no device): the same table the draw reads,
+    /// through the dispatch's own user data, one resource a V#.
+    #[test]
+    fn the_capture_decode_of_a_dispatch_reads_the_program_and_its_descriptors() {
+        // s_load_dwordx4 s[4:7], s[0:1], 0; s_load_dword s2, s[0:1], 0x10; buffer_load_dword v1, v0, s[4:7]; v_mov_b32 v2, s2; s_endpgm
+        // (a compute wave's user data starts at s0).
+        const COMPUTE: [u32; 9] = [0xf4080100, 0xfa000000, 0xf4000080, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040202, END_PGM];
+        let (mem, registry) = (Mem::new(false), Arc::new(registered()));
+        mem.put(PROGRAM, &COMPUTE);
+        let mut regs = Regs::new();
+        regs.sh[compute::REG_PGM_LO as usize] = (PROGRAM >> 8) as u32;
+        regs.sh[compute::REG_RSRC2 as usize] = 2 << 1;
+        regs.sh[compute::REG_USER_DATA as usize] = TABLE as u32;
+        regs.sh[compute::REG_USER_DATA as usize + 1] = (TABLE >> 32) as u32;
+        assert_eq!(compute_addr(&regs), PROGRAM);
+        let mem = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+        let mut lane = lane(&registry);
+        let d = lane.dispatch_stage(&regs, &mem).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(d.code.words, COMPUTE);
+        assert_eq!(d.resources.len(), d.plan.resources.len());
+        assert!(matches!(d.resources.as_slice(), [Resolved::Buffer(v)] if v.base == BUFFER), "{:?}", d.resources.len());
+        assert!(!d.reads.is_empty());
+        // More user data than the dispatch lane takes is its refusal, as it is there.
+        regs.sh[compute::REG_RSRC2 as usize] = 17 << 1;
+        assert_eq!(lane.dispatch_stage(&regs, &mem).err().map(|e| e.detail), Some("dispatch_user_sgprs"));
     }
 }

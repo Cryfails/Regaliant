@@ -1274,7 +1274,14 @@ fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)])
     unsafe {
         let pool = c
             .device
-            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None)
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(c.queue_family)
+                    // VUID-vkResetCommandBuffer-commandBuffer-00046: a command buffer reset on its own (the loop below resets
+                    // it once per staging chunk) must come from a pool created with RESET_COMMAND_BUFFER.
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
             .map_err(|e| format!("upload command pool: {e}"))?;
         let cmd = c
             .device

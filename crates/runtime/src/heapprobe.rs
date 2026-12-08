@@ -1501,6 +1501,24 @@ fn ring_evidence_of(out: &mut String, rp: &RingProbe, lo: u64, hi: u64, what: &s
     }
 }
 
+/// The ring-only mode's records over guest [lo, hi) (an alloc, free or deleter free whose block span meets it), oldest first, each as
+/// (rdtsc, text without a time), for the write watch's fault report (`heapwatch`: its hits and these records in one time order). The
+/// newest `RING_SHOW` are held; None when the ring-only mode is off. Reads only the ring.
+pub(crate) fn ring_records_over(lo: u64, hi: u64) -> Option<Vec<(u64, String)>> {
+    let rp = RING_PROBE.get().filter(|_| ring_on())?;
+    let mut over: Vec<[u64; 8]> = Vec::new();
+    for r in rp.ev.newest() {
+        if ring_span(&r).is_some_and(|(s, e)| s < hi && lo < e) {
+            over.push(r);
+            if over.len() == RING_SHOW {
+                break;
+            }
+        }
+    }
+    over.reverse();
+    Some(over.iter().map(|r| (r[0], ring_event_text(r, &|_| String::new()))).collect())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The fault report
 // ---------------------------------------------------------------------------------------------
@@ -1707,22 +1725,81 @@ fn trail_block(out: &mut String, lo: u64, hi: u64, what: &str) {
     }
 }
 
+/// The tag bits of a tree node's up link `[node+0x20]`, from the game's own tree code: the red-black tree helper at eboot+0x8034b0
+/// (the one the free calls to take a node out, `call 0x8034b0` at 0x8032ed) keeps flag bits in the low two bits of the up link word and
+/// strips them with `and rdx,0xfffffffffffffffc` at eboot+0x8034f7 and 0x803544 before it uses the word as the parent's address; the
+/// best-fit search does the same, `and r11,0xfffffffffffffffc` at eboot+0x802d3d and `and r8,0xfffffffffffffffc` at 0x802d77, and tests
+/// bit 1 (`test bl,0x2` at 0x802d63, `test r11b,0x2` at 0x802d7b); bit 0 is the colour, kept by `and r8d,0x1` at 0x8034fb and 0x803554.
+/// So the parent is `[node+0x20] & !0x3`. (Boot 11's walk[1..5] carried tags 2, 1, 2, 2, 3 on a parent address with them cleared.)
+const UP_TAG_MASK: u64 = 0x3;
+
 /// The free tree's per-node checks: what a node reached by a path must satisfy. Seen on the boot-7 walk, not defined by any
-/// source: the word at `+0x20` of each tree node held its parent's user pointer on every node above the corrupt one; the size
+/// source: the word at `+0x20` of each tree node held its parent's user pointer, with the tree's tag bits (`UP_TAG_MASK`, from the
+/// game's own code) cleared, on every node above the corrupt one; the size
 /// (`& !7`) of a node lies between the bounds the path gives (a child below a node whose size was searched under is no larger than
 /// it, one above no smaller; inclusive, so that a bound the code does not define strictly is never judged against it). `parent` is
-/// None for the root (its up link is not judged). Returns the reasons, empty when the node passes.
+/// None for the root (its up link is not judged). Returns the reasons, empty when the node passes. The size word's own rule (a block
+/// size at all) is `size_word_fault`.
 fn node_faults(parent: Option<u64>, lo: u64, hi: u64, hdr: u64, up: u64) -> Vec<String> {
     let mut v = Vec::new();
     if let Some(par) = parent
-        && up != par
+        && up & !UP_TAG_MASK != par
     {
-        v.push(format!("up link [node+0x20] = {up:#x} is not the parent {par:#x}"));
+        v.push(format!("up link [node+0x20] = {up:#x} is not the parent {par:#x} (tag bits {:#x} cleared)", up & UP_TAG_MASK));
     }
     let size = hdr & !7;
     if size < lo || size > hi {
         v.push(format!("size word {hdr:#x} is outside the bounds the path implies ({lo:#x}..={hi:#x})"));
     }
+    v
+}
+
+/// Whether guest [a, a+n) is committed readable memory, region after region (a block may span several regions of the same mapping;
+/// every region queried must be committed and not no-access or guard).
+fn span_committed(a: u64, n: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let Some(end) = a.checked_add(n) else { return false };
+    let mut p = a;
+    for _ in 0..4096 {
+        if p >= end {
+            return true;
+        }
+        // SAFETY: VirtualQuery on any address.
+        let (ok, next) = unsafe {
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let got = VirtualQuery(p as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0;
+            (got && mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0, mbi.BaseAddress as u64 + mbi.RegionSize as u64)
+        };
+        if !ok || next <= p {
+            return false;
+        }
+        p = next;
+    }
+    true
+}
+
+/// The size rule of a free block: the size word `hdr` (`& !7`, the flags in bits 0-2) of the node `node` (the user pointer) must be a
+/// block size at all. From the game's own layout (see `MIN_BLOCK` and `block_extent`): the size is at least `MIN_BLOCK` (0x28, the
+/// smallest request the allocate takes, eboot+0x8026df), a multiple of 8 (the flags take bits 0-2, so `& !7` always is) and the block
+/// (header 0x10 before the user pointer, then the size) must lie inside one run of committed readable memory, the chunk the heap was
+/// given. A pointer as a size word, like boot 11's 0x1008b69380, ends far past any mapping. None: the size word is a block size.
+fn size_word_fault(node: u64, hdr: u64) -> Option<String> {
+    let size = hdr & !7;
+    if size < MIN_BLOCK {
+        return Some(format!("size word {hdr:#x} is below the smallest block {MIN_BLOCK:#x}"));
+    }
+    let lo = node.wrapping_sub(0x10);
+    match node.checked_add(size) {
+        Some(end) if span_committed(lo, end - lo) => None,
+        Some(end) => Some(format!("size word {hdr:#x} is not a block size: the block {lo:#x}..{end:#x} is not inside committed readable memory (a chunk)")),
+        None => Some(format!("size word {hdr:#x} is not a block size: the block runs past the end of the address space")),
+    }
+}
+
+/// `node_faults` and `size_word_fault` together, for the node `node`.
+fn all_node_faults(parent: Option<u64>, lo: u64, hi: u64, node: u64, hdr: u64, up: u64) -> Vec<String> {
+    let mut v = node_faults(parent, lo, hi, hdr, up);
+    v.extend(size_word_fault(node, hdr));
     v
 }
 
@@ -1769,10 +1846,10 @@ fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad:
         let size = hdr & !7;
         let _ = writeln!(out, "  walk[{depth}] node {node:#x} size {size:#x} flags {:#x} child0 {:#x} child1 {:#x} equal {:#x} {:#x} up {:#x} mapping {}", hdr & 7, g(0), g(8), g(0x10), g(0x18), g(0x20), map_range(node).map_or("none".to_string(), |(s, n)| format!("{s:#x}+{n:#x}")));
         if first_bad.is_none() {
-            let why = node_faults(parent.map(|(p, _)| p), lo, hi, hdr, g(0x20));
+            let why = all_node_faults(parent.map(|(p, _)| p), lo, hi, node, hdr, g(0x20));
             if !why.is_empty() {
                 first_bad = Some(node);
-                first_bad_block(out, p, node, depth, &why, hdr, lo, hi);
+                first_bad_block(out, p, node, parent.map(|(q, _)| q), depth, &why, hdr, lo, hi);
             }
         }
         let dir = if key < size {
@@ -1796,11 +1873,11 @@ fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad:
 /// evidence (an extent of the header and links only when its size word fails: no clamp; the fault's own parent keeps the size word
 /// when no node above failed).
 #[allow(clippy::too_many_arguments)]
-fn first_bad_block(out: &mut String, p: Option<&Probe>, node: u64, depth: usize, why: &[String], hdr: u64, lo: u64, hi: u64) {
+fn first_bad_block(out: &mut String, p: Option<&Probe>, node: u64, parent: Option<u64>, depth: usize, why: &[String], hdr: u64, lo: u64, hi: u64) {
     let size = hdr & !7;
     let g = |o: u64| rd(node.wrapping_add(o)).unwrap_or(0);
     let _ = writeln!(out, "  FIRST BAD NODE: walk[{depth}] node {node:#x}: {} (the walk below it follows this node's own words)", why.join("; "));
-    let ext = if node_faults(None, lo, hi, hdr, 0).is_empty() { size.saturating_add(0x10).max(0x40) } else { 0x40 };
+    let ext = if node_faults(None, lo, hi, hdr, 0).is_empty() && size_word_fault(node, hdr).is_none() { size.saturating_add(0x10).max(0x40) } else { 0x40 };
     let _ = writeln!(out, "    64 bytes from {:#x} (header, size word, links); the six words after the size word as addresses:", node - 0x10);
     dump64(out, node - 0x10);
     for k in 0..6u64 {
@@ -1818,6 +1895,19 @@ fn first_bad_block(out: &mut String, p: Option<&Probe>, node: u64, depth: usize,
         }
     }
     block_ev(out, p, node - 0x10, node - 0x10 + ext, "bad block");
+    // The block above it in the tree, which passed every check (else it would be the first bad node): its size word is a block size, so
+    // its records are looked up over its whole block.
+    match parent.filter(|&par| par >= 0x1_0000 && page_ok(par - 0x10, 0x40)) {
+        Some(par) => {
+            let psize = rd(par - 8).map_or(0, |h| h & !7);
+            let pext = if size_word_fault(par, psize).is_none() { (psize + 0x10).max(0x40) } else { 0x40 };
+            let _ = writeln!(out, "    the bad node's parent in the tree: node {par:#x}, size word {:#x}", psize);
+            block_ev(out, p, par - 0x10, par - 0x10 + pext, "bad node's parent block");
+        }
+        None => {
+            let _ = writeln!(out, "    the bad node has no parent (the root, or its parent is not readable)");
+        }
+    }
     block_below(out, p, node);
 }
 
@@ -1901,13 +1991,13 @@ fn walk_all(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, count: u64
         }
         let g = |o: u64| rd(node.wrapping_add(o)).unwrap_or(0);
         let hdr = g(0u64.wrapping_sub(8));
-        let mut why = node_faults(it.parent.map(|(q, _)| q), it.lo, it.hi, hdr, g(0x20));
+        let mut why = all_node_faults(it.parent.map(|(q, _)| q), it.lo, it.hi, node, hdr, g(0x20));
         if !seen.insert(node) {
             why.push("the node is reached twice (the tree is not a tree)".to_string());
         }
         if !why.is_empty() {
             let _ = writeln!(out, "  whole-tree walk: {} nodes visited before this one", visited - 1);
-            first_bad_block(out, p, node, it.depth, &why, hdr, it.lo, it.hi);
+            first_bad_block(out, p, node, it.parent.map(|(q, _)| q), it.depth, &why, hdr, it.lo, it.hi);
             return true;
         }
         let size = hdr & !7;
@@ -1924,7 +2014,7 @@ fn map_range(a: u64) -> Option<(u64, u64)> {
 }
 
 /// A code address as `eboot+off` (the main module) or hex; no lock beyond the module list's try-read.
-fn code_at(a: u64) -> String {
+pub(crate) fn code_at(a: u64) -> String {
     eboot_offset(a).map_or(format!("{a:#x}"), |o| format!("eboot+{o:#x}"))
 }
 
@@ -2953,5 +3043,106 @@ mod tests {
         report_at(0x801a10, &regs, &mut out);
         assert!(out.is_empty(), "{out}");
         RING_ON.store(false, Ordering::SeqCst);
+    }
+
+    /// Boot 11's eight walk records (crash.txt of the live host's boot 11), rebased into a test buffer with their size words, tag bits
+    /// and link words kept as they were: walk[1] to walk[5] carry tag bits 2, 1, 2, 2, 3 in their up links and pass (the false first bad
+    /// node of boot 11 was walk[1]); walk[6], whose size word is a pointer, is the first bad node; the report then prints the ring
+    /// records over its block, its parent's block, the block below it by the prev link and the bad link's parent block.
+    #[test]
+    fn boot_11_walk_names_walk_6_and_prints_the_records_of_the_four_blocks() {
+        let _m = MODE_LOCK.lock();
+        const WALK: [&str; 8] = [
+            "walk[0] node 0x1009337810 size 0x7e0 flags 0x0 child0 0x1008a2fd10 child1 0x100abfe910 equal 0x100b5f0110 0x100b5f0110 up 0x102097fe88",
+            "walk[1] node 0x100abfe910 size 0x16e0 flags 0x0 child0 0x100b53f310 child1 0x10099dde10 equal 0x100c9e6810 0x10096ae910 up 0x1009337812",
+            "walk[2] node 0x100b53f310 size 0xce0 flags 0x0 child0 0x100880f610 child1 0x100b4d0010 equal 0x100c81f310 0x100943f310 up 0x100abfe911",
+            "walk[3] node 0x100b4d0010 size 0xfe0 flags 0x0 child0 0x100952f210 child1 0x100884ed10 equal 0x1311dcc010 0x100b530010 up 0x100b53f312",
+            "walk[4] node 0x100884ed10 size 0x12e0 flags 0x0 child0 0x1008ca2310 child1 0x10091aeb10 equal 0x1311b6ed10 0x100991ed10 up 0x100b4d0012",
+            "walk[5] node 0x10091aeb10 size 0x14e0 flags 0x0 child0 0x1008bfec10 child1 0x100964ea10 equal 0x1009dfeb10 0x100982eb10 up 0x100884ed13",
+            "walk[6] node 0x1008bfec10 size 0x1008b69380 flags 0x0 child0 0x100ed7fcb0 child1 0x13d16ab4b0 equal 0x1477404400 0x100817bd80 up 0x1008b693a0",
+            "walk[7] node 0x100ed7fcb0 size 0x23f800000 flags 0x0 child0 0x40e00000beaaaaab child1 0x4285555600000007 equal 0x3f800000435d8e04 0x10000000040000 up 0x150000000500000",
+        ];
+        let num = |t: &[&str], key: &str, at: usize| -> u64 {
+            let i = t.iter().position(|x| *x == key).unwrap() + 1 + at;
+            u64::from_str_radix(t[i].trim_start_matches("0x"), 16).unwrap()
+        };
+        let recs: Vec<[u64; 8]> = WALK
+            .iter()
+            .map(|l| {
+                let t: Vec<&str> = l.split_whitespace().collect();
+                [num(&t, "node", 0), num(&t, "size", 0) | num(&t, "flags", 0), num(&t, "child0", 0), num(&t, "child1", 0), num(&t, "equal", 0), num(&t, "equal", 1), num(&t, "up", 0), 0]
+            })
+            .collect();
+        let mut mem = vec![0u64; 0x4c00];
+        let base = mem.as_mut_ptr() as u64;
+        let heap = base;
+        let nil = heap + ROOT;
+        let tr = |real: u64| recs.iter().position(|r| r[0] == real).map(|k| base + 0x1000 + 0x4000 * k as u64);
+        let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
+        put(&mut mem, nil, tr(recs[0][0]).unwrap());
+        for (k, r) in recs.iter().enumerate() {
+            let n = tr(r[0]).unwrap();
+            put(&mut mem, n - 8, r[1]);
+            // The links: a node of the walk is rebased, the bad link of the last node stays as it was, any other link is the empty marker.
+            let link = |w: u64| tr(w).unwrap_or(if k == 7 { w } else { nil });
+            put(&mut mem, n, link(r[2]));
+            put(&mut mem, n + 8, link(r[3]));
+            put(&mut mem, n + 0x10, r[4]);
+            put(&mut mem, n + 0x18, r[5]);
+            // The up link: the parent rebased with the tag bits kept (the root's is the empty marker).
+            put(&mut mem, n + 0x20, if k == 0 { nil } else { tr(r[6] & !3).unwrap_or(r[6]) | (r[6] & 3) });
+        }
+        let (n5, n6, n7) = (tr(recs[5][0]).unwrap(), tr(recs[6][0]).unwrap(), tr(recs[7][0]).unwrap());
+        // The block below walk[6]'s: its prev link, and a size word that ends at this header.
+        let below = n6 - 0x200;
+        put(&mut mem, n6 - 0x10, below);
+        put(&mut mem, below + 8, 0x1e1);
+        let rp = RING_PROBE.get_or_init(|| RingProbe { ev: Ring::new(8, 1 << 10), tsc0: tsc(), at0: std::time::Instant::now() });
+        HEAP.store(heap, Ordering::SeqCst);
+        RING_ON.store(true, Ordering::SeqCst);
+        // walk[5]'s block: allocated, freed; walk[6]'s block: allocated (a live block with its tree node overwritten); the block below:
+        // allocated; walk[7]'s range: inside a larger block the deleter freed.
+        rp.ev.put(&[tsc(), EV_ALLOC | 5 << 8 | 700 << 32, n5, 0x14e1, 0xa51, 0xa52, 0xa53, 3]);
+        rp.ev.put(&[tsc(), EV_FREE | 6 << 8 | 710 << 32, n5, 0x14e1, 0xf51, 0xf52, 0xf53, 4]);
+        rp.ev.put(&[tsc(), EV_ALLOC | 7 << 8 | 720 << 32, n6, 0x14c1, 0xa61, 0xa62, 0xa63, 5]);
+        rp.ev.put(&[tsc(), EV_ALLOC | 8 << 8 | 730 << 32, below + 0x10, 0x1e1, 0xb11, 0xb12, 0xb13, 6]);
+        rp.ev.put(&[tsc(), EV_FLUSH | 9 << 8 | 905 << 32, 0x104175da70, 0x382, 0x382, 0, 0x7700, 900 | 1 << 32]);
+        rp.ev.put(&[tsc(), EV_DELETER | 27 << 8 | 905 << 32, n7 - 0x1000, 0x800001, 0, 0x382, 0x382, 900]);
+        let mut regs = [0u64; 16];
+        regs[crate::heapcode::RDI] = heap;
+        regs[crate::heapcode::RSI] = 0x14c0;
+        regs[crate::heapcode::R9] = recs[7][2];
+        let mut out = String::new();
+        report_at(0x802cb0, &regs, &mut out);
+        RING_ON.store(false, Ordering::SeqCst);
+        assert!(!out.contains("FIRST BAD NODE: walk[1]") && !out.contains("FIRST BAD NODE: walk[2]") && !out.contains("FIRST BAD NODE: walk[5]"), "the tagged up links pass: {out}");
+        for d in 1..=6 {
+            assert!(out.contains(&format!("walk[{d}] node {:#x}", tr(recs[d][0]).unwrap())), "{out}");
+        }
+        assert!(out.contains(&format!("FIRST BAD NODE: walk[6] node {n6:#x}")), "{out}");
+        assert!(out.contains("size word 0x1008b69380 is outside the bounds the path implies (0x12e0..=0x14e0)"), "{out}");
+        assert!(out.contains("size word 0x1008b69380 is not a block size"), "{out}");
+        // The records of the four blocks, oldest first, each with its callers, thread and flip; the deleter's flush and its frame-done word.
+        let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("no '{needle}' in {out}"));
+        let bad = at("records over the bad block");
+        let par = at("records over the bad node's parent block");
+        let blw = at("records over the block below by its prev link");
+        let lnk = at("records over the parent block");
+        assert!(bad < par && par < blw && blw < lnk, "{out}");
+        assert!(out[bad..par].contains("alloc  user pointer") && out[bad..par].contains("thread 7 flip 720"), "{out}");
+        let (a, f) = (out[par..blw].find("alloc  user pointer").unwrap(), out[par..blw].find("free   user pointer").unwrap());
+        assert!(a < f && out[par..blw].contains("callers 0xf51 <- 0xf52 <- 0xf53"), "alloc before free: {out}");
+        assert!(out[blw..lnk].contains("the two blocks meet") || out[par..lnk].contains("the two blocks meet"), "{out}");
+        assert!(out[lnk..].contains("deleter free of") && out[lnk..].contains("thread 27 flip 905 in flush 900 (frame-done word slot 0 value 0x382 expected 0x382)"), "{out}");
+        assert!(out[lnk..].contains("the flush that did it: flush 900 site 1 thread 9 flip 905: frame-done word [0x104175da70]"), "{out}");
+        // The tree's tag bits: bits 0 and 1 are cleared before the parent is compared, bit 2 is not a tag.
+        assert!(node_faults(Some(0x1000), 0, u64::MAX, 0x100, 0x1003).is_empty());
+        assert!(node_faults(Some(0x1000), 0, u64::MAX, 0x100, 0x1000).is_empty());
+        assert_eq!(node_faults(Some(0x1000), 0, u64::MAX, 0x100, 0x1004).len(), 1);
+        // The size rule: below the smallest block, a pointer, and a block that runs past committed memory are no block sizes.
+        assert!(size_word_fault(base + 0x1000, 0x20).is_some());
+        assert!(size_word_fault(base + 0x1000, 0x1008b69380).is_some());
+        assert!(size_word_fault(base + 0x1000, 0x1e1).is_none());
+        assert!(size_word_fault(u64::MAX - 8, 0x100).is_some());
     }
 }

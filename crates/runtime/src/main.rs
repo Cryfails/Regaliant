@@ -19,6 +19,7 @@ mod heap;
 mod heapcode;
 mod heapprobe;
 mod heapsites;
+mod heapwatch;
 mod hosted;
 mod hostcensus;
 mod placement;

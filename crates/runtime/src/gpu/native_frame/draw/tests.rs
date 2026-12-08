@@ -56,6 +56,9 @@ impl DrawDevice for FakeDev {
     fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
         0x1000_0000 * (buffer.as_raw() + 1)
     }
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        Ok(0x0F00_0000)
+    }
     fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indexed_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
     }
@@ -597,6 +600,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         ring_global: false,
         ring_buffer: false,
         unchecked_runs: Vec::new(),
+        ring_bound: false,
         reach: Vec::new(),
         swz_use: Vec::new(),
         wave64: false,
@@ -1357,6 +1361,58 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
+}
+
+/// A global pointer with no proven extent, in a stage whose stored translation has the extent ring (`StageIo::ring_global`), is bound as far as
+/// the arena run behind its base: the draw is done, with no stand-in taint and no hole, and the extent is the run (empty with no arena behind
+/// the base: every lane names itself). It keeps `buffer_unbounded:global_extent_unknown` where the stage has no ring or the walk has no ring
+/// address, and a program that is not of the fixed layout (a second form) refuses by `stage_ring_not_in_program`: no shader of it checks the run.
+#[test]
+fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_translation_checks_it() {
+    let regs = regs_with(0x10d0980000);
+    let global = |base: u64, ring_global: bool| {
+        // The stage reads by address (`Addressing`), as the fixed layout's translation does.
+        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![Resolved::Global(base, None)]);
+        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Global], formatted: vec![false] };
+        vs.ring_global = ring_global;
+        (vs, Some(io(0xbb, vec![], vec![])))
+    };
+    // (the stage's global, its ring, the walk's ring address, the stored program is of the fixed layout) -> the verdict.
+    let run = |base: u64, ring_global: bool, walk_ring: u64, bindless: bool| {
+        let mut r = rig();
+        r.ring = walk_ring;
+        *r.script.borrow_mut() = Some(Ok(global(base, ring_global)));
+        let mut p = if bindless { bindless_program(Vec::new(), Vec::new(), Vec::new()) } else { program(Vec::new(), true) };
+        Arc::get_mut(&mut p).expect("one owner").addressed = vec![(GfxStage::Vertex, 0)];
+        r.store = Store(Ok(p));
+        let v = r.auto(&regs);
+        (v, r.holes.0.is_empty(), r.unrun.unknown, r.take())
+    };
+    // The run behind 0x10_0100 is the rig's arena to its end (0x10_4000): bound, done, nothing noted.
+    let (v, no_holes, unknown, log) = run(0x10_0100, true, 1, true);
+    assert_eq!((v, no_holes, unknown), (Verdict::Done, true, 0), "{log:#?}");
+    // No memory behind the base: still bound (the null descriptor, every lane named by the shader), never the stand-in's refusal.
+    let (v, _, _, log) = run(0x20_0000, true, 1, true);
+    assert_eq!(v, Verdict::Done, "{log:#?}");
+    // No ring in the stage, or no ring address in the walk: the old refusal.
+    assert_eq!(run(0x10_0100, false, 1, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    assert_eq!(run(0x10_0100, true, 0, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    // The ring is in the stage but not in the program the draw runs: refused by name, the run never a guess nothing checks.
+    assert_eq!(run(0x10_0100, true, 1, false).0, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM));
+    // A stage that needs no run (its V# checks the offset) is the same draw in a program of either form.
+    for bindless in [false, true] {
+        let mut r = rig();
+        r.ring = 1;
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+        vs.ring_buffer = true;
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(if bindless { bindless_program(named, Vec::new(), vec![(GfxStage::Vertex, 0, 1)]) } else { program(named, true) }));
+        let v = r.auto(&regs);
+        assert_ne!(v, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM), "bindless {bindless}");
+        if !bindless {
+            assert_eq!(v, Verdict::Done);
+        }
+    }
 }
 
 #[test]

@@ -274,7 +274,11 @@ fn render_name(n: &str, detail: u32) -> String {
     match detail {
         NO_DETAIL => n.to_string(),
         d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
-        d if n == name::OCCLUSION_EVENT_UNMODELLED || n == name::OCCLUSION_EVENT_NO_ADDRESS || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
+        d if n == name::OCCLUSION_EVENT_UNMODELLED
+            || n == name::OCCLUSION_EVENT_NO_ADDRESS
+            || n == name::EVENT_ADDRESS_HIGH_BITS
+            || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
+            || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
         d if n == name::PREDICATION_FIELD_UNMODELLED => format!("{n}:{d}"),
         d => format!("{n}{d}"),
     }

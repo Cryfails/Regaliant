@@ -1487,7 +1487,8 @@ pub struct NativeImages {
     fills: Vec<(u64, u64, u8)>,
     /// What the frame's fills did (for the frame's text), without repeats.
     fill_lines: Vec<String>,
-    /// Why a target with DCC or HTILE metadata kept its start hole (`target_meta_why`), one line each, for the frame's text.
+    /// Replay text of `--run-all` only: why a target with DCC or HTILE metadata kept its start hole (`target_meta_why`) and what a DCC
+    /// storage view's program uses, one line each.
     target_lines: Vec<String>,
     /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
     /// pending at a frame's end carries over to the next frame.
@@ -2890,11 +2891,10 @@ impl NativeImages {
             // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
             let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
             let dcc_saved = no_fill && if depth { saved_depth(io.arena, t.base, t.format, t.width, t.height, layers).is_some() } else { t.compressed && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some() };
-            if t.compressed && !dcc_saved {
+            // Replay text only (`--run-all`): the live game builds no line.
+            if self.stand.on && t.compressed && !dcc_saved && self.target_lines.len() < 96 {
                 let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);
-                if self.target_lines.len() < 96 {
-                    self.target_lines.push(why);
-                }
+                self.target_lines.push(why);
             }
             let plan = Plan {
                 base: t.base,
@@ -3787,7 +3787,7 @@ impl NativeImages {
             let made = self.create_reshaped(io, plan, unproven);
             self.defer_dcc = false;
             made?;
-            if write && s.dcc && self.target_lines.len() < 96 {
+            if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {
                 // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
                 self.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));
             }

@@ -123,6 +123,10 @@ pub mod refusal {
     pub const BUFFER_UNBOUNDED: &str = "buffer_unbounded:v_sharp_no_range_check";
     /// A global (pointer) resource whose extent the program's own code does not give (`Resolved::Global`'s size).
     pub const BUFFER_UNBOUNDED_GLOBAL: &str = "buffer_unbounded:global_extent_unknown";
+    /// A stage the draw bound an arena run for (`StageIo::ring_bound`: its stored translation checks the run) runs in a
+    /// program that is not of the fixed layout (a second form, `forms`, is built without it): no shader in this draw checks the run, so
+    /// the extent would be a guess nothing tests.
+    pub const STAGE_RING_NOT_IN_PROGRAM: &str = "stage_ring_not_in_program";
     pub const BUFFER_EMPTY: &str = "buffer_empty";
     /// A stage reads its buffers by device address and the device gives none for the buffer (or no zero page).
     pub const BUFFER_UNRESOLVED: &str = "buffer_unresolved";
@@ -321,6 +325,10 @@ pub struct StageIo {
     /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
     /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
     pub unchecked_runs: Vec<(usize, u64)>,
+    /// A resource of the stage is bound by an arena run only its stored translation's refusal ring checks (`global_extent_stand_in`: a
+    /// global pointer's run, or the run of an unchecked V# no proof bounds): a program without that translation refuses the draw
+    /// (`refusal::STAGE_RING_NOT_IN_PROGRAM`).
+    pub ring_bound: bool,
     /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
@@ -406,6 +414,7 @@ impl StageIo {
             ring_global: false,
             ring_buffer: false,
             unchecked_runs: Vec::new(),
+            ring_bound: false,
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: false,
@@ -427,7 +436,7 @@ impl StageIo {
     pub fn build(insts: &[rdna::Inst], tr: &Translated, code_hash: u64, resources: Vec<Resolved>, reads: Vec<(u64, u64)>, sgpr_data: Vec<u32>) -> StageIo {
         let d = tr.derived();
         // The native range covers every access the shader analysis can prove.
-        let resources = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
+        let resources: Vec<Resolved> = resources.into_iter().enumerate().map(|(i, r)| match (r, tr.plan.resources.get(i)) {
             (Resolved::Global(base, _), Some(res)) if res.kind == rdna::analysis::ResKind::Global => Resolved::Global(base, res.proven_extent.map(u64::from)),
             (r, _) => r,
         }).collect();
@@ -444,6 +453,9 @@ impl StageIo {
         sample_uses.sort_unstable();
         compare_pairs.sort_unstable();
         compare_pairs.dedup();
+        let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan);
+        prt_zero_uses(insts, &tr.plan, &resources, &mut image_uses);
+        let store_form = super::stagedecode::store_form_bindless(&tr.spec);
         StageIo {
             code_hash,
             bindings: tr.out.bindings.clone(),
@@ -467,7 +479,7 @@ impl StageIo {
             },
             batched: tr.out.batched,
             sample_uses,
-            image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
+            image_uses,
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
             pairs: {
                 let list = tr::sampler_pairs(&tr.plan);
@@ -483,9 +495,12 @@ impl StageIo {
             },
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
-            ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
-            ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
+            // The rings are those of the translation the store keeps for the stage (fixed layout, `store_form_bindless`), not of the decode
+            // (`tr.spec.bindless` is never set by it): a draw that binds an arena run for a pointer the stored shader checks against it.
+            ring_global: tr::global_ring_of_form(&tr.plan, &tr.spec, store_form),
+            ring_buffer: tr::buffer_ring_of_form(&tr.plan, &tr.spec, store_form),
             unchecked_runs: Vec::new(),
+            ring_bound: false,
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: tr.spec.wave64,
@@ -2059,6 +2074,50 @@ fn form_uses(mut uses: Vec<ImageUses>, specs: &[tr::ResSpec], plan: &rdna::analy
     uses
 }
 
+/// The part of `ImageUses` that says whether the zero under a non-resident texture span is the value of every fetch of the image
+/// (`ImageUses::prt_zero_ok`), from the stage's instructions and the S# words it resolved. RDNA 2 ISA (sampler word 2,
+/// `blend_zero_prt`): "For PRT fetches, zero out texel if not resident"; MIMG dword 0 (ISA 13.7.1): bit 16 "Partially resident texture,
+/// texture fail enable" (TFE), bit 17 "LOD Warning Enable" (LWE), both of which return status the engine does not give. A fetch is
+/// proven only when it is a plain sample or a non-compare gather (a fetch with a sampler), its resolved S# has the bit set and TFE and LWE
+/// are clear. `image_get_resinfo` and `image_get_lod` fetch no texel. Every other use (a load, a store, an atomic, a compare, an
+/// unnamed opcode, a sampler the stage cannot read) is `prt_unproven`. Cost: one pass over the stage's image instructions when the stage
+/// is built (`StageIo::build`, once per prepared stage), a bit test per sampling instruction; nothing per draw.
+fn prt_zero_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[Resolved], uses: &mut [ImageUses]) {
+    for i in insts {
+        let Some(&(img, smp)) = plan.inst_res.get(&i.pc) else { continue };
+        let Some(slot) = uses.get_mut(img) else { continue };
+        let bit = smp.and_then(|s| resources.get(s)).is_some_and(|r| matches!(r, Resolved::Sampler(s) if crate::gpu::native_pass::rres_sampler::blend_zero_prt(*s)));
+        match prt_fetch(i.name(), i.w0, bit) {
+            PrtFetch::NoTexel => {}
+            PrtFetch::Proven => slot.prt_proven = true,
+            PrtFetch::Unproven => slot.prt_unproven = true,
+        }
+    }
+}
+
+/// What one image instruction does to the zero under a non-resident texel (`prt_zero_uses`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrtFetch {
+    /// It fetches no texel (`image_get_resinfo`, `image_get_lod`).
+    NoTexel,
+    /// A sampler fetch (a plain sample or a non-compare gather) whose S# has `blend_zero_prt` (`sampler_bit`), with MIMG TFE and LWE
+    /// (`w0` bits 16 and 17) clear.
+    Proven,
+    Unproven,
+}
+
+fn prt_fetch(name: Option<&str>, w0: u32, sampler_bit: bool) -> PrtFetch {
+    if matches!(name, Some("image_get_resinfo" | "image_get_lod")) {
+        return PrtFetch::NoTexel;
+    }
+    let sampler_fetch = name.is_some_and(|n| (n.starts_with("image_sample") || n.starts_with("image_gather4")) && !super::images::is_compare_sample(n));
+    if sampler_fetch && (w0 >> 16) & 3 == 0 && sampler_bit {
+        PrtFetch::Proven
+    } else {
+        PrtFetch::Unproven
+    }
+}
+
 /// What a draw uses that a barrier may be owed for; the group remembers what it declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UseKey {
@@ -3338,6 +3397,11 @@ impl DrawLane {
             }
             None => program,
         };
+        // A stage whose pointers are bound by the arena run its stored translation checks (the refusal ring) is run only by a program
+        // that has that translation: one bool test per stage.
+        if !program.bindless && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.ring_bound) {
+            return Err(refusal::STAGE_RING_NOT_IN_PROGRAM);
+        }
         // The class of each exported slot against the bound target's (a store record made from a saved frame knows it).
         let bound: [Option<vk::Format>; 8] = std::array::from_fn(|i| tgt.colors[i].map(|c| c.format));
         crate::gpu::native_pass::direct::store_client::check_mrt_classes(&program.mrt, &bound).map_err(|r| r.name())?;
@@ -4614,6 +4678,7 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         {
             let ring = io.ring_buffer && cx.ring != 0;
             let mut runs = Vec::new();
+            let mut ring_bound = false;
             for (i, r) in io.resources.iter().enumerate() {
                 if let Resolved::Buffer(v) = r {
                     if v.isa_bytes().is_none() {
@@ -4621,11 +4686,13 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                             runs.push((i, n));
                         } else if ring && io.names_unchecked(i) {
                             runs.push((i, run_at(cx, v.base, u64::MAX) * 4));
+                            ring_bound = true;
                         }
                     }
                 }
             }
             io.unchecked_runs = runs;
+            io.ring_bound = ring_bound;
         }
         let by_address = io.ring_global && cx.ring != 0;
         if !run_all && !by_address {
@@ -4636,6 +4703,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
             // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
             let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
             let lo = run_at(cx, *base, cap);
+            if by_address {
+                io.ring_bound = true;
+            }
             if lo > 0 {
                 *extent = Some(lo * 4);
                 if !by_address {

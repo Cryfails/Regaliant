@@ -1620,7 +1620,28 @@ pub fn maybe_unchecked_buffer(r: &crate::analysis::Resource) -> bool {
 
 /// Whether the translation of `plan` under `spec` carries the refusal ring for buffers that may not check their offset.
 pub fn buffer_ring(plan: &crate::analysis::Plan, spec: &Spec) -> bool {
-    spec.bindless && spec.addresses && !spec.batched && plan.resources.iter().any(maybe_unchecked_buffer)
+    buffer_ring_of_form(plan, spec, spec.bindless)
+}
+
+/// `buffer_ring` for the translation of the same stage in the fixed (bindless) layout when `bindless` says it is of that form, whatever
+/// `spec.bindless` of the decode says (see `store_form_bindless`).
+pub fn buffer_ring_of_form(plan: &crate::analysis::Plan, spec: &Spec, bindless: bool) -> bool {
+    bindless && spec.addresses && !spec.batched && plan.resources.iter().any(maybe_unchecked_buffer)
+}
+
+/// Whether a stage translated in the fixed layout takes the extent ring for its global pointers (`mem.rs`, `CODE_GLOBAL_OUT_OF_EXTENT`: a lane past the
+/// extent the CPU binds appends `CODE_GLOBAL_OUT_OF_EXTENT`): it reads and writes by address and has a global pointer the analysis could not
+/// bound (`unproven_global`). `bindless` is whether the translation is of the fixed layout (`store_form_bindless`).
+pub fn global_ring_of_form(plan: &crate::analysis::Plan, spec: &Spec, bindless: bool) -> bool {
+    bindless && spec.addresses && plan.resources.iter().any(unproven_global)
+}
+
+/// Whether the translation a store keeps for a stage decoded under `spec` is of the fixed (bindless) layout, which alone has the refusal
+/// ring (`slice_ring`): the decode spec says so, or the store holds bindless programs only (`records`: every canonical record is made of
+/// that form, `Spec::bindless` set), and the stage is not batched (a batched translation is never of that layout). The decode of a stage
+/// never sets `Spec::bindless` itself, so the rings a draw takes the extent for are decided from this, not from the decode's own flag.
+pub fn store_form_bindless(spec: &Spec, records: bool) -> bool {
+    !spec.batched && (spec.bindless || records)
 }
 
 /// A global pointer whose accesses the analysis could not bound (`Resource::proven_extent`).
@@ -1907,9 +1928,11 @@ pub(crate) struct T<'a> {
     /// The swizzled layout of the buffer instruction being translated (`mem::buffer_addr_swz`, `mem::raw_swizzle`): where dword `j` of the
     /// instruction's offset space lies in the resource's bound range. None: the linear layout (the access is as it was).
     pub swz: Option<Swz>,
-    /// The instruction is being translated for the lanes whose V# is swizzled or adds the thread id (`mem::swz_branch`): `buffer_addr` makes
-    /// the virtual offset and sets `swz`, and no access is made as a vector (its dwords are not adjacent).
+    /// The instruction is an access of an address-mode resource, one body for every layout (`mem::swz_unified`): `buffer_addr` makes the
+    /// virtual offset and sets `swz`, and the vector access is made by the lanes whose dwords are adjacent (`SwzUni::plain`) only.
     pub swz_side: bool,
+    /// `mem::vec_access` is asking `addr_ref` for the pointer of a vector access: a lane that makes none (`SwzUni::plain` false) names no hole for it.
+    pub vec_probe: bool,
     /// Each address-mode resource's address entry kind word, loaded once in the entry block.
     pub addr_kinds: HashMap<usize, Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
@@ -1975,6 +1998,20 @@ pub struct Swz {
     pub p0: Word,
     pub mult: Word,
     pub ok: Word,
+    /// Set by the buffer accesses of address-mode resources (`mem::buffer_addr_swz`), whose one body serves every layout.
+    pub uni: Option<SwzUni>,
+}
+
+/// What the one body of a buffer access needs beyond `Swz`, for the lanes of every layout (`mem::buffer_addr_swz`): the byte of virtual
+/// offset `off` is `p0 + (off >> vsh) * mult64`, with `vsh` 2 and `mult64` the dword step for a lane that is swizzled or adds the thread id,
+/// and `vsh` 0 and `mult64` 1 (the byte as given) for every other lane. `range64`: the bound range as u64. `plain`: neither swizzled nor
+/// ADD_TID (the lane that may make a vector access: its dwords are adjacent).
+#[derive(Clone, Copy)]
+pub struct SwzUni {
+    pub vsh: Word,
+    pub mult64: Word,
+    pub range64: Word,
+    pub plain: Word,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.
@@ -3768,6 +3805,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         buf_index_ok: None,
         swz: None,
         swz_side: false,
+        vec_probe: false,
         addr_kinds: HashMap::default(),
         vote: None,
         vote_ctr: None,

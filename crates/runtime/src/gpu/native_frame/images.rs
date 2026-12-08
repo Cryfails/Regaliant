@@ -132,6 +132,11 @@ pub mod name {
     pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
     /// bytes the save names non-resident (a partially resident texture's unmapped part reads as zero; the device copy holds other bytes there),
     pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
+    /// a texture over memory the save names non-resident (a PRT aperture's unmapped part) whose fetches are not all proven to read
+    /// the zero (`ImageUses::prt_zero_ok`: every fetch a sampler fetch whose S# has `blend_zero_prt`, TFE and LWE clear), or whose
+    /// format or view does not make the zero a zero texel (`prt_zero_exact`, `prt_view_ok`): what a fetch of a non-resident texel returns
+    /// is not defined by a source the port holds. The image is not made, or a later use of one made with the zero is refused,
+    pub const PRT_NONRESIDENT_VALUE_UNPROVEN: &str = "prt_nonresident_value_unproven";
     /// the device has no buffer device addresses or the kernel's pipeline could not be made,
     pub const IMAGE_GPU_DETILE_UNAVAILABLE: &str = "image_gpu_detile_unavailable";
     /// and memory that has two homes: a recorded storage-image write to the same memory (another image's store) and a recorded buffer
@@ -1292,7 +1297,7 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
     let (staged, planned) = (staging.len(), regions.len());
     let mut read_names = BTreeSet::new();
-    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, &mut read_names, staging, regions);
+    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), p.prt_zero, arena, &mut read_names, staging, regions);
     // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
     // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
     // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
@@ -1358,7 +1363,7 @@ fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, staging: &mut
 /// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
 /// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
 pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
-    upload_layers_from(0, base, layers, layout, view, arena, names, staging, regions)
+    upload_layers_from(0, base, layers, layout, view, true, arena, names, staging, regions)
 }
 
 /// The copies that make the layers of a LINEAR image that `done` lacks from the device's copy of their memory, when the GPU wrote
@@ -1453,7 +1458,7 @@ fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Optio
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
 /// copy of an older image overwrites them, `NativeImages::grow`).
 #[allow(clippy::too_many_arguments)]
-pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, prt_zero: bool, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
     let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
@@ -1471,6 +1476,12 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
         let range = GuestRange { base: start + lo, len: hi - lo };
         if let Some(kind) = arena.save_hole(range) {
             names.insert(hole_name_of_save_kind(kind));
+            continue;
+        }
+        // A span the save names non-resident (a PRT aperture's unmapped memory) reads as zero only where the zero is the value of every
+        // fetch of the image (`Plan::prt_zero`); else the layer is not read and the name says why. Cost: one binary search a layer.
+        if !prt_zero && arena.non_resident(range) {
+            names.insert(name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string());
             continue;
         }
         let mut bytes = vec![0u8; layout.slice_size as usize];
@@ -1889,6 +1900,9 @@ pub struct NativeImages {
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
+    /// The bases of the images made with the zero under a non-resident span of their memory (`Plan::prt_zero`): a later fetch of one
+    /// with a use that is not proven to read that zero is `prt_nonresident_value_unproven`.
+    prt_zero_filled: BTreeSet<u64>,
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
     staging_bytes: u64,
@@ -2003,6 +2017,37 @@ pub fn fill_clear_value(format: vk::Format, byte: u8) -> Result<vk::ClearColorVa
     }
 }
 
+/// Whether an image of `format` holding all-zero bytes gives the zero texel (0, 0, 0, 0) to every fetch, so the zero the upload puts
+/// under a non-resident span is "zero out texel" (RDNA 2 ISA, sampler word 2 `blend_zero_prt`: "For PRT fetches, zero out texel if
+/// not resident"). Vulkan, `VkPhysicalDeviceSparseProperties::residencyNonResidentStrict`: "access to non-resident regions of resources
+/// will be guaranteed to return values as if the resource was populated with 0", so the engine's own exact fill and a sparse image
+/// give the same value, the format's reading of zero bytes. That is the zero texel only for an uncompressed format of four
+/// components, alpha included: a block-compressed zero block decodes to a colour of its own (BC1 to opaque black), and a format with
+/// fewer than four components returns its missing components as the format's own constants (alpha 1), which no source says the
+/// hardware zero shares. Every other format is `prt_nonresident_value_unproven`.
+fn prt_zero_exact(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R4G4B4A4_UNORM_PACK16 | F::B4G4R4A4_UNORM_PACK16 | F::A4R4G4B4_UNORM_PACK16 | F::A4B4G4R4_UNORM_PACK16
+            | F::R5G5B5A1_UNORM_PACK16 | F::B5G5R5A1_UNORM_PACK16 | F::A1R5G5B5_UNORM_PACK16
+            | F::R8G8B8A8_UNORM | F::R8G8B8A8_SNORM | F::R8G8B8A8_USCALED | F::R8G8B8A8_SSCALED | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT | F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_UNORM | F::B8G8R8A8_SNORM | F::B8G8R8A8_UINT | F::B8G8R8A8_SINT | F::B8G8R8A8_SRGB
+            | F::A8B8G8R8_UNORM_PACK32 | F::A8B8G8R8_SNORM_PACK32 | F::A8B8G8R8_UINT_PACK32 | F::A8B8G8R8_SINT_PACK32 | F::A8B8G8R8_SRGB_PACK32
+            | F::A2R10G10B10_UNORM_PACK32 | F::A2R10G10B10_SNORM_PACK32 | F::A2R10G10B10_UINT_PACK32 | F::A2R10G10B10_SINT_PACK32
+            | F::A2B10G10R10_UNORM_PACK32 | F::A2B10G10R10_SNORM_PACK32 | F::A2B10G10R10_UINT_PACK32 | F::A2B10G10R10_SINT_PACK32
+            | F::R16G16B16A16_UNORM | F::R16G16B16A16_SNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT | F::R16G16B16A16_SFLOAT
+            | F::R32G32B32A32_UINT | F::R32G32B32A32_SINT | F::R32G32B32A32_SFLOAT
+    )
+}
+
+/// Whether a view's component mapping keeps the zero texel of `prt_zero_exact` a zero texel: no component is the constant one (a T#
+/// DST_SEL of 1 returns 1 whatever the memory holds; no source says whether the hardware zero comes before or after it). A selector of
+/// zero or of a component of the image gives zero.
+fn prt_view_ok(m: &vk::ComponentMapping) -> bool {
+    ![m.r, m.g, m.b, m.a].contains(&vk::ComponentSwizzle::ONE)
+}
+
 fn is_compressed(format: vk::Format) -> bool {
     (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw())
 }
@@ -2075,6 +2120,10 @@ struct Plan {
     /// The first layers of the image that a copy of an older image overwrites after the image is made (`grow`): their first
     /// contents are never read, so neither the save, nor memory, nor a fill is asked for them.
     skip_layers: u32,
+    /// The zero under a non-resident span of the texture's memory (`Arena::read_texture`) is the value of every fetch of the image
+    /// (`prt_zero_ok`, `prt_zero_exact`, `prt_view_ok`): the upload keeps it. False: a layer over such a span is not read
+    /// (`prt_nonresident_value_unproven`).
+    prt_zero: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2429,7 +2478,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -3178,6 +3227,13 @@ impl NativeImages {
             }
             (None, Ok(layout)) => {
                 (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
+                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`).
+                let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
+                if p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
+                    self.prt_zero_filled.insert(p.base);
+                } else {
+                    self.prt_zero_filled.remove(&p.base);
+                }
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
                 // put in the image's order on the device first (`gpudetile.rs`), then copied.
@@ -3544,6 +3600,7 @@ impl NativeImages {
                 dcc_saved,
                 dcc_clear: None,
                 skip_layers: 0,
+                prt_zero: false,
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
@@ -3775,6 +3832,7 @@ impl NativeImages {
                 dcc_saved: false,
                 dcc_clear: Some(zero),
                 skip_layers: 0,
+                prt_zero: false,
             };
             let kept = self.keep_rows(sbase, 1);
             if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -3804,6 +3862,7 @@ impl NativeImages {
             dcc_saved: false,
             dcc_clear: Some(zero),
             skip_layers: 0,
+            prt_zero: false,
         };
         let kept = self.keep_rows(base, layers);
         if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -3980,6 +4039,7 @@ impl NativeImages {
             dcc_saved,
             dcc_clear: None,
             skip_layers: old_layers.min(layers),
+            prt_zero: false,
         };
         if let Err(e) = self.create(io, plan) {
             self.surf_insert(base, old);
@@ -4406,6 +4466,10 @@ impl NativeImages {
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
             }
+            // The image was made with the zero under a non-resident span of its memory: only a use proven to read that zero may fetch it.
+            if self.prt_zero_filled.contains(&t.base) && (write || !uses.prt_zero_ok() || !prt_view_ok(&s.swizzle)) {
+                return Err(name::PRT_NONRESIDENT_VALUE_UNPROVEN);
+            }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
@@ -4451,6 +4515,7 @@ impl NativeImages {
                 dcc_saved,
                 dcc_clear,
                 skip_layers: 0,
+                prt_zero: !write && uses.prt_zero_ok() && prt_zero_exact(twin.unwrap_or(s.format)) && prt_view_ok(&s.swizzle),
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
             self.store_only_maker = write && !reads;

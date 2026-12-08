@@ -878,9 +878,22 @@ pub struct ImageUses {
     /// The stage samples or gathers the resource with depth comparison (`images::is_compare_sample`): the image's home is a depth
     /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
     pub compared: bool,
+    /// Every texel fetch of the resource the stage's program makes is a sampler fetch whose resolved S# has `blend_zero_prt` set and
+    /// whose MIMG word has TFE and LWE clear (`images/envelope.rs` `prt_zero_uses`), and at least one such fetch exists. RDNA 2 ISA
+    /// (sampler word 2, `blend_zero_prt`): "For PRT fetches, zero out texel if not resident". False: no proof (a compute program's
+    /// analysis, which holds no S#, never has one).
+    pub prt_proven: bool,
+    /// Some use of the resource is not that fetch (a load, a store, an atomic, a compare, a sampler with the bit clear or one the stage
+    /// cannot read, TFE or LWE set): what a non-resident texel gives it is not defined by a source the port holds.
+    pub prt_unproven: bool,
 }
 
 impl ImageUses {
+    /// Every fetch of the resource has the proof (`prt_proven`, no `prt_unproven`).
+    pub fn prt_zero_ok(&self) -> bool {
+        self.prt_proven && !self.prt_unproven
+    }
+
     pub fn merge(self, o: ImageUses) -> ImageUses {
         ImageUses {
             sample: self.sample || o.sample,
@@ -892,6 +905,8 @@ impl ImageUses {
             array_form: self.array_form || o.array_form,
             plain_form: self.plain_form || o.plain_form,
             compared: self.compared || o.compared,
+            prt_proven: self.prt_proven || o.prt_proven,
+            prt_unproven: self.prt_unproven || o.prt_unproven,
         }
     }
 }

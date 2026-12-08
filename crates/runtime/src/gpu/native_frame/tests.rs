@@ -123,6 +123,35 @@ fn set_base_of_index_1_sets_the_graphics_or_the_compute_base_by_the_shader_type_
     }
 }
 
+/// An EVENT_WRITE of an event that counts or dumps the samples that pass the depth tests or the pixel pipe's statistics (PAL `VGT_EVENT_TYPE`:
+/// ZPASS_DONE 0x15 on gfx10, PIXEL_PIPE_STAT_CONTROL 0x38, _DUMP 0x39, _RESET 0x3a) is named once, with its type; every other event type
+/// (the flushes, the end-of-pipe and timestamp events) is only counted, as before. The event type is bits 5:0 of the first payload dword
+/// (PAL `PM4_ME_EVENT_WRITE`), the index bits above it do not change it.
+#[test]
+fn an_event_that_counts_occlusion_samples_is_named_with_its_type_and_every_other_event_is_not() {
+    let mut rig = Rig::new();
+    let dummy = BASE + 0x8_0000;
+    for (event, index) in [(0x15u32, 1u32), (0x38, 0), (0x39, 0), (0x3a, 0)] {
+        let words = if event & 0x3E == 0x38 { pkt(op::EVENT_WRITE, &[event | index << 8, lo(dummy), hi(dummy)]) } else { pkt(op::EVENT_WRITE, &[event | index << 8]) };
+        rig.run(&words);
+    }
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    let names: Vec<(&str, u64)> = named.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    assert_eq!(
+        names,
+        vec![("occlusion_event_unmodelled:0x15", 1), ("occlusion_event_unmodelled:0x38", 1), ("occlusion_event_unmodelled:0x39", 1), ("occlusion_event_unmodelled:0x3a", 1)]
+    );
+    assert_eq!(rig.counts().events, 4);
+    // The types the walk crosses or times, and the types either side of the named ones.
+    let mut other = Rig::new();
+    for event in [0x04u32, 0x07, 0x0F, 0x10, 0x14, 0x16, 0x1E, 0x28, 0x2F, 0x30, 0x37, 0x3B] {
+        other.run(&pkt(op::EVENT_WRITE, &[event | 4 << 8]));
+    }
+    assert!(other.reader.skips.is_empty(), "{:?}", other.reader.skips);
+    assert_eq!(other.counts().events, 12);
+}
+
 #[test]
 fn native_frame_every_opcode_class_is_counted() {
     let mut rig = Rig::new();

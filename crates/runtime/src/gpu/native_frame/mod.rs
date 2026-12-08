@@ -275,6 +275,7 @@ fn render_name(n: &str, detail: u32) -> String {
     match detail {
         NO_DETAIL => n.to_string(),
         d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
+        d if n == name::OCCLUSION_EVENT_UNMODELLED => format!("{n}:{d:#04x}"),
         d => format!("{n}{d}"),
     }
 }
@@ -289,6 +290,9 @@ pub mod name {
     pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
     pub const TYPE0_PACKET: &str = "type0_packet";
     pub const SET_CONFIG_REG: &str = "set_config_reg";
+    /// An EVENT_WRITE of an event that counts or dumps occlusion samples or the pixel pipe's statistics (`reader::occlusion_event`): the
+    /// counts are not modelled for any draw; the detail is the event type (`occlusion_event_unmodelled:0x15`).
+    pub const OCCLUSION_EVENT_UNMODELLED: &str = "occlusion_event_unmodelled";
     pub const SET_SH_REG_OFFSET: &str = "set_sh_reg_offset";
     pub const PREDICATION_NOT_APPLIED: &str = "predication_not_applied";
     pub const COND_EXEC_UNREADABLE: &str = "cond_exec_unreadable";

@@ -931,6 +931,12 @@ pub struct DumpFacts {
     pub writers: Vec<u64>,
     /// A refused or skipped writer of the level and layer is not followed by a recorded write.
     pub refused_writer: bool,
+    /// The command (`At::seq`) of the first refused or skipped writer of the level and layer since its last recorded write.
+    pub first_refused: Option<u64>,
+    /// The same for any level and layer of the base: ((base, level, layer), command) of the first such row.
+    pub first_refused_any: Option<((u64, u32, u32), u64)>,
+    /// What took the ledger rows of the base away this frame (alias write, park, same-base reshape), in order, with the command.
+    pub removals: Vec<String>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }

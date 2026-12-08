@@ -327,6 +327,17 @@ fn one(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _imag
         txt.push_str(&format!("written this frame by commands: {}\n", list.join(" ")));
     }
     txt.push_str(&format!("refused or skipped writer since the last recorded write: {}\n", if f.refused_writer { "yes" } else { "no" }));
+    let cn = |c: u64| if c == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(c) };
+    txt.push_str(&format!("first refused or skipped writer since the last recorded write (this level and layer): {}\n", f.first_refused.map_or("none".to_string(), cn)));
+    txt.push_str(&format!("first refused or skipped writer of any level and layer of the base: {}\n", f.first_refused_any.map_or("none".to_string(), |((_, l, y), c)| format!("{} (level {l} layer {y})", cn(c)))));
+    if f.removals.is_empty() {
+        txt.push_str("ledger rows removed this frame by alias_write, park (take_rows) or reshape: none\n");
+    } else {
+        txt.push_str(&format!("ledger rows removed this frame by alias_write, park (take_rows) or reshape: {} events\n", f.removals.len()));
+        for r in &f.removals {
+            txt.push_str(&format!("  {r}\n"));
+        }
+    }
     txt.push_str(&format!("frame-start holes not yet named: {}\n", if f.start_holes.is_empty() { "none".to_string() } else { f.start_holes.join(" ") }));
     if unrun.run_all {
         let tainted: Vec<String> = f.writers.iter().filter(|&&c| unrun.taint.is_tainted(c)).map(|c| super::compute::cmd_name(*c)).collect();

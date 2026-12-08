@@ -1547,6 +1547,11 @@ struct WriteLedger {
     log_on: bool,
     cmd: u64,
     writers: BTreeMap<(u64, u32, u32), BTreeSet<u64>>,
+    /// With `log_on`: the command (`cmd`) of the first refused or skipped writer of each (base, level, layer) since its last
+    /// recorded write (a recorded write clears it).
+    first_refused: BTreeMap<(u64, u32, u32), u64>,
+    /// With `log_on`: what took the ledger rows of a base away (alias write, park, same-base reshape), in order, by base.
+    removals: BTreeMap<u64, Vec<String>>,
     /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
     reads: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -1596,6 +1601,7 @@ impl WriteLedger {
                 self.refused.remove(&(base, l, y));
                 if self.log_on {
                     self.writers.entry((base, l, y)).or_default().insert(self.cmd);
+                    self.first_refused.remove(&(base, l, y));
                 }
             }
         }
@@ -1607,12 +1613,30 @@ impl WriteLedger {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
                 self.refused.insert((base, l, y));
+                if self.log_on {
+                    self.first_refused.entry((base, l, y)).or_insert(self.cmd);
+                }
             }
         }
     }
 
     fn is_recorded(&self, base: u64) -> bool {
         any_layer(&self.recorded, base)
+    }
+
+    /// Replay test tool (`--dump-image`), off otherwise: notes that `what` took the rows of `base` away (or left them), with the
+    /// command the walk is at and the rows held now.
+    fn log_removal(&mut self, base: u64, what: String) {
+        if !self.log_on {
+            return;
+        }
+        let rec = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).count();
+        let refu = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).count();
+        let v = self.removals.entry(base).or_default();
+        if v.len() < 64 {
+            let c = if self.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.cmd) };
+            v.push(format!("{c}: {what}; rows before: {rec} recorded, {refu} refused"));
+        }
     }
 
     /// Takes every row of `base` out (the image at `base` is being parked).
@@ -2515,6 +2539,7 @@ impl NativeImages {
             }
             Reshape::Restore(i) => {
                 let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
+                self.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());
                 self.park_current(base);
                 self.ledger.put_rows(base, p.rows);
                 self.surf_insert(base, p.e);
@@ -2524,10 +2549,12 @@ impl NativeImages {
                 if let Some(p) = self.parked.get_mut(&base).map(|v| v.remove(i)) {
                     self.bury(p.e);
                 }
+                self.ledger.log_removal(base, "reshape Replace: park_current took the held image's rows (the new image is unproven)".to_string());
                 self.park_current(base);
                 Ok(Some(true))
             }
             Reshape::New { unproven } => {
+                self.ledger.log_removal(base, format!("reshape New (unproven {unproven}): park_current took the held image's rows"));
                 self.park_current(base);
                 Ok(Some(unproven))
             }
@@ -2548,6 +2575,7 @@ impl NativeImages {
         }
         if reshaped == Some(true) {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
+            self.ledger.log_removal(base, "create_reshaped(Replace): take_rows after the creation, the new image unproven".to_string());
             self.ledger.take_rows(base);
             self.unprove(base);
         } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
@@ -3059,6 +3087,9 @@ impl NativeImages {
                 continue;
             }
             let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
+            if self.ledger.log_on && (!rows.is_empty() || self.surfaces.get(&b).is_some_and(|e| !e.created_holes)) {
+                self.ledger.log_removal(b, format!("alias_write by a write of {base:#x} (overlapping surface) dropped {} recorded rows and marked the image created_holes", rows.len()));
+            }
             for k in rows {
                 self.ledger.recorded.remove(&k);
             }
@@ -4826,6 +4857,9 @@ impl ImageStore for NativeImages {
             unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.created_holes, e.incomplete).map(|(n, _, refused)| (n, refused)),
             writers: self.ledger.writers.get(&key).map(|w| w.iter().copied().collect()).unwrap_or_default(),
             refused_writer: self.ledger.refused.contains(&key),
+            first_refused: self.ledger.first_refused.get(&key).copied(),
+            first_refused_any: self.ledger.first_refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).next().map(|(k, c)| (*k, *c)),
+            removals: self.ledger.removals.get(&base).cloned().unwrap_or_default(),
             start_holes: e.pending.clone(),
         })
     }

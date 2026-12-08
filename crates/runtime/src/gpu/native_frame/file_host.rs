@@ -494,7 +494,8 @@ impl FileHost {
     }
 
     /// Tells the host which blocks the process has mapped from the save (`census::FrameMap::blocks`), or None when no copy is mapped.
-    /// A reset forgets it: the next map update tells it again.
+    /// The replay sets it after the frame is mapped (no walk write has reached the mapped copy yet) and clears it when the frame is
+    /// done; a reset keeps it (the session resets the host once, after the map, before the walk).
     pub fn set_mapped_blocks(&self, m: Option<Arc<HashMap<u64, (u64, u64)>>>) {
         *self.mapped_src.lock() = m;
     }
@@ -543,7 +544,6 @@ impl FileHost {
         } else {
             self.mem.clear();
         }
-        *self.mapped_src.lock() = None;
         st.frame = frame;
         st.list = list;
         st.holes.clear();

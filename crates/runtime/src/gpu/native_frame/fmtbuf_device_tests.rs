@@ -76,9 +76,10 @@ fn device() -> Option<&'static gvk::Ctx> {
     Some(gvk::ctx())
 }
 
-/// `MUBUF` word pair: opcode, address VGPR, data VGPR, resource SGPR (a multiple of 4), IDXEN, constant offset, soffset the inline 0.
-fn mubuf(opc: u32, vaddr: u32, vdata: u32, srsrc: u32, offset: u32) -> [u32; 2] {
-    [(0x38 << 26) | (opc << 18) | (1 << 13) | offset, vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24]
+/// `MUBUF` word pair: opcode, address VGPR, data VGPR, resource SGPR (a multiple of 4), IDXEN, the VGPR offset flag, the constant offset and the
+/// SOFFSET operand (128: the inline 0).
+fn mubuf(opc: u32, vaddr: u32, vdata: u32, srsrc: u32, offset: u32, offen: bool, soffset: u32) -> [u32; 2] {
+    [(0x38 << 26) | (opc << 18) | (1 << 13) | u32::from(offen) << 12 | offset, vaddr | vdata << 8 | (srsrc / 4) << 16 | soffset << 24]
 }
 
 fn op(name: &str) -> u32 {
@@ -94,25 +95,32 @@ struct Prog {
     plain: usize,
 }
 
-/// The program of one formatted access at constant `offset`: a load puts v[4:7] of the formatted buffer's element `v0` into the plain
-/// buffer at `v0`; a store takes v[4:7] from the plain buffer at `v0` into the formatted buffer's element `v0`.
-fn program(store: bool, offset: u32) -> Prog {
+/// The program of one formatted access at constant `offset` (and, when the case has them, a VGPR offset of `voff` bytes, v1, and the SGPR
+/// offset s8): a load puts v[4:7] of the formatted buffer's element `v0` into the plain buffer at `v0`; a store takes v[4:7] from the plain
+/// buffer at `v0` into the formatted buffer's element `v0`.
+fn program(store: bool, case: &Case) -> Prog {
     let mut words = Vec::new();
+    let (offset, offen) = (case.offset, case.voff > 0);
+    let soffset = if case.soff.is_some() { 8 } else { 128 };
+    if offen {
+        // v_mov_b32 v1, <inline constant voff> (VOP1: op 1, vdst 1, src0 128 + the constant)
+        words.push(0x7E00_0000 | 1 << 17 | 1 << 9 | (128 + case.voff));
+    }
     if store {
-        words.extend(mubuf(op("buffer_load_dwordx4"), 0, 4, 4, 0));
-        words.extend(mubuf(op("buffer_store_format_xyzw"), 0, 4, 0, offset));
+        words.extend(mubuf(op("buffer_load_dwordx4"), 0, 4, 4, 0, false, 128));
+        words.extend(mubuf(op("buffer_store_format_xyzw"), 0, 4, 0, offset, offen, soffset));
     } else {
-        words.extend(mubuf(op("buffer_load_format_xyzw"), 0, 4, 0, offset));
-        words.extend(mubuf(op("buffer_store_dwordx4"), 0, 4, 4, 0));
+        words.extend(mubuf(op("buffer_load_format_xyzw"), 0, 4, 0, offset, offen, soffset));
+        words.extend(mubuf(op("buffer_store_dwordx4"), 0, 4, 4, 0, false, 128));
     }
     words.push(0xBF81_0000);
     let code = rdna::decode_program(&words).expect("program decodes");
-    let plan = analysis::analyze(&code, 8, 0);
+    let plan = analysis::analyze(&code, 10, 0);
     let fmt = plan.resources.iter().position(|r| r.formatted).expect("a formatted resource");
     let plain = plan.resources.iter().position(|r| r.kind == ResKind::Buffer && !r.formatted).expect("a plain buffer");
     let spec = Spec {
         stage: Stage::Compute,
-        user_sgprs: 8,
+        user_sgprs: 10,
         user_base: 0,
         code_base: 0x1000,
         wave64: false,
@@ -192,6 +200,8 @@ struct Run<'a> {
     /// The info words (`fmtbuf::TexelInfo`: bound, stride, count, index_scale) and the formatted resource's bind word.
     info: [u32; 4],
     bind_word: u32,
+    /// The value of user SGPR 8 (the SOFFSET of a case that has one).
+    soff: u32,
 }
 
 /// Runs 32 lanes of the program once.
@@ -200,6 +210,7 @@ fn dispatch(c: &gvk::Ctx, r: &Run) {
     // The SGPR data: the user SGPRs (unused by the formatted access), the resources' info blocks, the address block, the bind block.
     let dwords = tr::sgpr_data_dwords_bindless(plan) as usize + 64;
     let mut d = vec![0u32; dwords];
+    d[tr::SGPR_DATA_USER as usize + 8] = r.soff;
     let zero = Buf::new(4096);
     let ri = |res: usize| (tr::res_info_offset(plan) + tr::RES_INFO_DWORDS * res as u32) as usize;
     d[ri(r.prog.fmt)..ri(r.prog.fmt) + 4].copy_from_slice(&r.info);
@@ -300,7 +311,7 @@ fn decode(id: u16, bits: u128) -> [u32; 4] {
             Num::Sint => (((raw << (32 - w)) as i32) >> (32 - w)) as u32,
             Num::Unorm => (raw as f32 / ((1u64 << w) - 1) as f32).to_bits(),
             Num::Float if w == 32 => raw,
-            n => panic!("the test does not use {n:?}"),
+            _ => panic!("the test does not use this number format"),
         };
     }
     out
@@ -321,7 +332,7 @@ fn encode(id: u16, regs: [u32; 4]) -> u128 {
             Num::Uint | Num::Sint => u128::from(regs[k]) & mask,
             Num::Unorm => (f32::from_bits(regs[k]).clamp(0.0, 1.0) * ((1u64 << w) - 1) as f32).round() as u128,
             Num::Float if w == 32 => u128::from(regs[k]),
-            n => panic!("the test does not use {n:?}"),
+            _ => panic!("the test does not use this number format"),
         };
         bits |= field << at;
         at += w;
@@ -339,11 +350,20 @@ struct Case {
     records: u32,
     /// The class the code uses the value as.
     class: NumClass,
+    /// A VGPR offset of this many bytes (0: none) and an SGPR offset of this many bytes (None: the inline 0).
+    voff: u32,
+    soff: Option<u32>,
 }
 
 impl Case {
     fn new(id: u16, stride: u32, offset: u32, base: u64, records: u32) -> Case {
-        Case { id, stride, offset, base, records, class: NumClass::Any }
+        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None }
+    }
+
+    fn with_regs(mut self, voff: u32, soff: Option<u32>) -> Case {
+        self.voff = voff;
+        self.soff = soff;
+        self
     }
 
     fn vsharp(&self) -> Vsharp {
@@ -360,7 +380,7 @@ impl Case {
     /// in range only entirely: the V#'s index check (`index >= NumRecords` is out) and the whole element inside the V#'s bytes).
     fn in_range(&self, idx: u32) -> Option<usize> {
         let len = self.vsharp().extent();
-        let pos = u64::from(self.stride) * u64::from(idx) + u64::from(self.offset);
+        let pos = u64::from(self.stride) * u64::from(idx) + u64::from(self.offset) + u64::from(self.voff) + u64::from(self.soff.unwrap_or(0));
         let index_ok = self.stride == 0 || idx < self.records;
         (index_ok && pos + u64::from(self.bytes()) <= len).then_some(pos as usize)
     }
@@ -371,11 +391,13 @@ struct Chosen {
     bind: TexelBind,
     info: [u32; 4],
     bind_word: u32,
+    /// The value of user SGPR 8 (the SOFFSET of a case that has one).
+    soff: u32,
 }
 
 fn choose(case: &Case, store: bool, l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool) -> Result<Chosen, &'static str> {
     let v = case.vsharp();
-    let access = TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: case.offset, own_format: None };
+    let access = TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: case.offset, dynamic: case.voff > 0 || case.soff.is_some(), own_format: None };
     let (bind, view_class, info) = fmtbuf::texel_view(l, supports, &v, &[&access], case.class, store, case.stride, v.extent(), case.base)?;
     let class_word = (case.class == NumClass::Any).then(|| view_class.code());
     let bind_word = match bind {
@@ -391,13 +413,13 @@ fn check_load(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Format
     if let (TexelBind::Raw { view_refusal, .. }, Some(w)) = (ch.bind, why) {
         assert_eq!(view_refusal, w, "the view's reason");
     }
-    let prog = program(false, case.offset);
+    let prog = program(false, &case);
     let data = Buf::new(4096);
     let bytes = pattern(4096, 0x9E37_79B9 ^ u64::from(case.id) ^ u64::from(case.stride) << 8 ^ u64::from(case.offset) << 20);
     data.write(&bytes);
     let plain = Buf::new(32 * 16);
     plain.write(&vec![0xEEu8; 32 * 16]);
-    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.vsharp().extent(), plain: &plain, info: ch.info, bind_word: ch.bind_word });
+    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.vsharp().extent(), plain: &plain, info: ch.info, bind_word: ch.bind_word, soff: case.soff.unwrap_or(0) });
     let got = plain.read();
     let n = case.bytes() as usize;
     for lane in 0..32u32 {
@@ -407,7 +429,12 @@ fn check_load(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Format
         };
         let at = lane as usize * 16;
         let regs: Vec<u32> = (0..4).map(|k| u32::from_le_bytes(got[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect();
-        assert_eq!(regs, want, "load: format {} stride {} offset {} base {} lane {lane}", case.id, case.stride, case.offset, case.base);
+        // (A normalized value is an integer over the maximum: the card's division may differ from the CPU's in the last bit.)
+        let unorm = format::gfx10(case.id).is_some_and(|f| f.num == Num::Unorm);
+        for k in 0..4 {
+            let same = regs[k] == want[k] || (unorm && (f32::from_bits(regs[k]) - f32::from_bits(want[k])).abs() <= 1e-6);
+            assert!(same, "load: format {} stride {} offset {} base {} lane {lane} component {k}: {:?} against {:?}", case.id, case.stride, case.offset, case.base, regs, want);
+        }
     }
 }
 
@@ -418,7 +445,7 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
     if let (TexelBind::Raw { view_refusal, .. }, Some(w)) = (ch.bind, why) {
         assert_eq!(view_refusal, w, "the view's reason");
     }
-    let prog = program(true, case.offset);
+    let prog = program(true, &case);
     let data = Buf::new(4096);
     let before = pattern(4096, 0xC2B2_AE35 ^ u64::from(case.id) ^ u64::from(case.stride) << 8 ^ u64::from(case.offset) << 20);
     data.write(&before);
@@ -439,7 +466,7 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
     // (A normalized value is `v` over the maximum only when `v` is below it: `min` above keeps it so.)
     let plain = Buf::new(32 * 16);
     plain.write(&regs.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
-    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.vsharp().extent(), plain: &plain, info: ch.info, bind_word: ch.bind_word });
+    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.vsharp().extent(), plain: &plain, info: ch.info, bind_word: ch.bind_word, soff: case.soff.unwrap_or(0) });
     let mut want = before.clone();
     let n = case.bytes() as usize;
     for lane in 0..32u32 {
@@ -482,6 +509,10 @@ fn a_load_by_byte_position_reads_the_element_the_address_math_names() {
         Case::new(5, 3, 1, 0, 20),       // R8 UINT
         Case::new(54, 7, 1, 0, 20),      // 2_10_10_10 UINT at an odd byte
         Case::new(62, 12, 2, 0, 10),     // R32G32 UINT, 8 bytes at offset 2
+        // a byte offset with a register part: a VGPR offset (OFFEN), an SGPR offset, both, with the instruction's own
+        Case::new(60, 8, 1, 0, 16).with_regs(3, None),
+        Case::new(75, 20, 0, 0, 10).with_regs(0, Some(6)),
+        Case::new(69, 12, 2, 4, 16).with_regs(5, Some(1)),
         // a stride of 0: every lane reads the element at the constant offset, whatever the index
         Case::new(60, 0, 2, 0, 16),
         // all or nothing: the element at index 5 starts inside the V#'s 36 bytes and ends outside them (30 + 3 + 4 > 36)
@@ -512,6 +543,9 @@ fn a_store_by_byte_position_writes_only_the_element_the_address_math_names() {
         Case::new(54, 7, 1, 0, 20),
         Case::new(60, 6, 3, 0, 6),
         Case::new(60, 6, 2, 0, 6),
+        Case::new(60, 8, 1, 0, 16).with_regs(3, None),
+        Case::new(75, 20, 0, 0, 10).with_regs(0, Some(6)),
+        Case::new(69, 12, 2, 4, 16).with_regs(5, Some(1)),
     ];
     for case in cases {
         check_store(c, case, &l, &no_view, None);
@@ -532,7 +566,7 @@ fn an_aligned_access_is_the_same_by_byte_position() {
     // The access a view serves is a view (nothing raw): the route is the card's, as before.
     let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
     let v = Case::new(60, 4, 0, 64, 32);
-    let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, own_format: None };
+    let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None };
     let (bind, _, info) = fmtbuf::texel_view(&l, &supports, &v.vsharp(), &[&access], NumClass::Any, false, 4, v.vsharp().extent(), 64).unwrap();
     assert!(matches!(bind, TexelBind::View { range: 128, .. }), "{bind:?}");
     assert_eq!((info.stride, info.index_scale, info.count), (4, 1, 32));

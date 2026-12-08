@@ -543,7 +543,8 @@ pub fn texel_view(
     // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear
     // layout "else linear (stride * index + offset)") between two of the view's.
     let stride_split = stride != 0 && stride % m.bytes != 0;
-    let offset_split = mine.iter().any(|t| t.offset % m.bytes != 0);
+    let dynamic = mine.iter().any(|t| t.dynamic);
+    let offset_split = dynamic || mine.iter().any(|t| t.offset % m.bytes != 0);
     let view_refusal = if class_mismatch {
         Some(refusal::TEXEL_CLASS_MISMATCH)
     } else if unsupported {
@@ -576,6 +577,10 @@ pub fn texel_view(
             None => None,
         },
     };
+    // (A byte offset with a register part has no view to be shown in: a format with no raw layout keeps the name.)
+    if raw.is_none() && dynamic {
+        return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
+    }
     let bytes = u64::from(m.bytes);
     // A V# that does not check the byte offset (`Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound as the bytes the program's own
     // address math reaches, or the arena run behind its base where that is not proven (`len`, the caller's one rule for every access form).
@@ -585,7 +590,7 @@ pub fn texel_view(
     let len = if v.unchecked() && raw.is_none() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
     // (An element smaller than a dword is read as part of its dword by the raw route: the range holds whole dwords, or the last one is cut. So
     // is an element that a stride or a constant offset puts at a byte that is not a dword boundary: its last dword is the range's last, cut.)
-    let dword_aligned = m.bytes % 4 == 0 && (stride == 0 || stride % 4 == 0) && mine.iter().all(|t| t.offset % 4 == 0);
+    let dword_aligned = m.bytes % 4 == 0 && (stride == 0 || stride % 4 == 0) && mine.iter().all(|t| t.offset % 4 == 0 && !t.dynamic);
     if raw.is_some() && !dword_aligned && len % 4 != 0 {
         return Err(refusal::TEXEL_RAW_RANGE_NOT_DWORD);
     }
@@ -949,7 +954,7 @@ mod tests {
     #[test]
     fn a_v_sharp_read_with_and_without_its_own_format_is_one_view_when_the_formats_agree() {
         use rdna::translate::fmtplan::TexelAccess;
-        let access = |store: bool, own_format: Option<u16>| TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: 0, own_format };
+        let access = |store: bool, own_format: Option<u16>| TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format };
         let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
         v.format = 56;
         let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
@@ -1054,7 +1059,7 @@ mod tests {
     }
 
     fn access(store: bool, comps: u8) -> rdna::translate::fmtplan::TexelAccess {
-        rdna::translate::fmtplan::TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps, idxen: true, offset: 0, own_format: None }
+        rdna::translate::fmtplan::TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps, idxen: true, offset: 0, dynamic: false, own_format: None }
     }
 
     #[test]
@@ -1165,51 +1170,6 @@ mod tests {
             assert_eq!(raw_layout_of(id), Some((3, 4, kind)));
         }
     }
-    /// What a view of the card cannot serve is the raw route by rule, per resource (`texel_view`): a class the code uses the value as
-    /// that is not the format's, a range over `maxTexelBufferElements`, an offset no whole number of elements before the range aligns.
-    /// Each is the same access the card's own view gives where the view can serve it (a fitting access is a view, unchanged).
-    #[test]
-    fn what_a_view_cannot_serve_is_the_raw_route_by_rule() {
-        use rdna::translate::fmtplan::{raw_word, RawKind};
-        let l = Limits { max_texel_elements: 1000, uniform_align: 16, uniform_single: false, storage_align: 16, storage_single: false, ..Limits::GUARANTEED };
-        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
-        let rgba = raw_word(4, 1, RawKind::Unorm).unwrap();
-        let why = |b: &TexelBind| if let TexelBind::Raw { view_refusal, .. } = b { Some(*view_refusal) } else { None };
-        // Fits: the view, nothing raw.
-        let (bind, _, _) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Float, false, 4, 400, 64).unwrap();
-        assert!(matches!(bind, TexelBind::View { .. }));
-        // A class that is not the format's (a float format the code uses as an unsigned integer, load and store): the raw route moves the
-        // converted bits untyped; the name stands for a format with no raw layout (the sRGB ones).
-        for store in [false, true] {
-            let (bind, class, _) = texel_view(&l, &all, &vsharp(56), &[&access(store, 4)], NumClass::Uint, store, 4, 400, 64).unwrap();
-            assert_eq!((raw_layout(&bind), why(&bind), class), (Some(rgba), Some(refusal::TEXEL_CLASS_MISMATCH), NumClass::Float));
-        }
-        assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Uint, false, 4, 400, 64).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
-        // A range of more elements than a view may have: raw (a V# that checks the offset, and one that does not: the whole run, uncut).
-        let (bind, _, info) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
-        assert_eq!((raw_layout(&bind), why(&bind), info.count), (Some(rgba), Some(refusal::TEXEL_RANGE_OVER_LIMIT), 2000));
-        let mut v = vsharp(56);
-        v.oob_select = 2;
-        let (bind, _, info) = texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
-        assert_eq!((raw_layout(&bind), info.bound, info.count), (Some(rgba), 8000, 2000));
-        assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap_err(), refusal::TEXEL_RANGE_OVER_LIMIT);
-        // An offset no whole number of elements before the range aligns inside the buffer (12-byte elements, offset 4 of a 16-byte
-        // alignment: 12 * k = 4 mod 16 has k = 3 but 36 bytes do not fit before offset 4): raw, which needs only a dword-aligned start.
-        let (bind, _, info) = texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 4).unwrap();
-        assert_eq!((raw_layout(&bind), why(&bind), info.lead), (Some(raw_word(3, 4, RawKind::Float).unwrap()), Some(refusal::TEXEL_OFFSET_ALIGNMENT), 0));
-        // ... and an offset that is not a dword multiple is the named refusal either way.
-        assert_eq!(texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 6).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
-    }
-
-}
-
-#[cfg(test)]
-mod unchecked_tests {
-    use super::*;
-
-    /// The bind word's fields never share a bit (RDNA-independent engine layout, `rdna::translate::FMT_*`): class bits 0 to 3, swizzle bits 4 to
-    /// 15, lead bits 16 to 29, bit 30 flags a V# that does not check the byte offset (`FMT_UNCHECKED`), bit 31 an sRGB vertex attribute
-    /// (`FMT_SRGB_BIT`). A lead past its field is cut, never let into a flag, and each flag moves nothing else.
     /// A stride or a constant offset that is not a whole number of elements is the raw route by byte position (`texel_view`): the ISA's
     /// address `stride * index + offset` names the byte, so the view's elements cannot show it. The raw route's info is the byte-position one
     /// (`raw_texel_info`). A format with no raw layout keeps the names; a view-able access is a view, unchanged.
@@ -1272,6 +1232,51 @@ mod unchecked_tests {
         assert_eq!((raw_layout(&bind), info.stride, info.index_scale, info.bound), (Some(raw_word(4, 4, RawKind::Float).unwrap()), 20, 16, 200));
     }
 
+    /// What a view of the card cannot serve is the raw route by rule, per resource (`texel_view`): a class the code uses the value as
+    /// that is not the format's, a range over `maxTexelBufferElements`, an offset no whole number of elements before the range aligns.
+    /// Each is the same access the card's own view gives where the view can serve it (a fitting access is a view, unchanged).
+    #[test]
+    fn what_a_view_cannot_serve_is_the_raw_route_by_rule() {
+        use rdna::translate::fmtplan::{raw_word, RawKind};
+        let l = Limits { max_texel_elements: 1000, uniform_align: 16, uniform_single: false, storage_align: 16, storage_single: false, ..Limits::GUARANTEED };
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let rgba = raw_word(4, 1, RawKind::Unorm).unwrap();
+        let why = |b: &TexelBind| if let TexelBind::Raw { view_refusal, .. } = b { Some(*view_refusal) } else { None };
+        // Fits: the view, nothing raw.
+        let (bind, _, _) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Float, false, 4, 400, 64).unwrap();
+        assert!(matches!(bind, TexelBind::View { .. }));
+        // A class that is not the format's (a float format the code uses as an unsigned integer, load and store): the raw route moves the
+        // converted bits untyped; the name stands for a format with no raw layout (the sRGB ones).
+        for store in [false, true] {
+            let (bind, class, _) = texel_view(&l, &all, &vsharp(56), &[&access(store, 4)], NumClass::Uint, store, 4, 400, 64).unwrap();
+            assert_eq!((raw_layout(&bind), why(&bind), class), (Some(rgba), Some(refusal::TEXEL_CLASS_MISMATCH), NumClass::Float));
+        }
+        assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Uint, false, 4, 400, 64).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+        // A range of more elements than a view may have: raw (a V# that checks the offset, and one that does not: the whole run, uncut).
+        let (bind, _, info) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind), info.count), (Some(rgba), Some(refusal::TEXEL_RANGE_OVER_LIMIT), 2000));
+        let mut v = vsharp(56);
+        v.oob_select = 2;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
+        assert_eq!((raw_layout(&bind), info.bound, info.count), (Some(rgba), 8000, 2000));
+        assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap_err(), refusal::TEXEL_RANGE_OVER_LIMIT);
+        // An offset no whole number of elements before the range aligns inside the buffer (12-byte elements, offset 4 of a 16-byte
+        // alignment: 12 * k = 4 mod 16 has k = 3 but 36 bytes do not fit before offset 4): raw, which needs only a dword-aligned start.
+        let (bind, _, info) = texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 4).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind), info.lead), (Some(raw_word(3, 4, RawKind::Float).unwrap()), Some(refusal::TEXEL_OFFSET_ALIGNMENT), 0));
+        // ... and an offset that is not a dword multiple is the named refusal either way.
+        assert_eq!(texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 6).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
+    }
+
+}
+
+#[cfg(test)]
+mod unchecked_tests {
+    use super::*;
+
+    /// The bind word's fields never share a bit (RDNA-independent engine layout, `rdna::translate::FMT_*`): class bits 0 to 3, swizzle bits 4 to
+    /// 15, lead bits 16 to 29, bit 30 flags a V# that does not check the byte offset (`FMT_UNCHECKED`), bit 31 an sRGB vertex attribute
+    /// (`FMT_SRGB_BIT`). A lead past its field is cut, never let into a flag, and each flag moves nothing else.
     #[test]
     fn the_bind_words_fields_are_disjoint_and_the_unchecked_flag_is_bit_30() {
         use rdna::translate::{FMT_LEAD_MASK, FMT_LEAD_SHIFT, FMT_SRGB_BIT, FMT_SWIZZLE_MASK, FMT_SWIZZLE_SHIFT, FMT_UNCHECKED};
@@ -1305,7 +1310,7 @@ mod unchecked_tests {
     #[test]
     fn an_unchecked_v_sharps_texel_view_holds_the_run_and_counts_its_own_records() {
         use rdna::translate::fmtplan::TexelAccess;
-        let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, own_format: None };
+        let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None };
         let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
         let l = Limits::GUARANTEED;
         let vsharp = |oob: u8| {

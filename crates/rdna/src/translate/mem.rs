@@ -2818,7 +2818,8 @@ fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
 
 /// The element of a raw texel buffer access (`raw_texel_access`) by byte position: the ISA's own linear address, `stride * index + offset`
 /// in bytes (RDNA 2 ISA 8.1, Table 37: the V# "stride" and, with the swizzle off, "else linear (stride * index + offset)"; the offset is the
-/// instruction's constant), whatever the stride and the offset are to the element's size. Returns the byte position of the element's first
+/// instruction's constant, plus a VGPR offset and an SGPR offset when it has them: Table 34), whatever the stride and the offset are to the
+/// element's size. Returns the byte position of the element's first
 /// byte in the V#'s range (32 bits: only meaningful where the access is in), whether it is in range, and whether its index passes the V#'s
 /// own index check. The element is in range when it is entirely inside the bytes the engine bound ("Load/store-format-* instruction and
 /// atomics are range-checked "all or nothing" - either entirely in or out": Table 35, note 3), so an element that straddles the end of the
@@ -2841,7 +2842,21 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::Te
     let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
     let start = e(tr.b.i_mul(u64t, None, idx64, stride64))?;
     let k = tr.u64c(u64::from(acc.offset));
-    let start = e(tr.b.i_add(u64t, None, start, k))?;
+    let mut start = e(tr.b.i_add(u64t, None, start, k))?;
+    // The register parts of the offset (RDNA 2 ISA 8.1, Table 34: the SGPR offset, and the VGPR offset after the index's register).
+    if acc.dynamic {
+        if ins.buf_offen() {
+            let at = ins.buf_vaddr() as u32 + u32::from(acc.idxen);
+            let v = tr.vreg(at)?;
+            let v = e(tr.b.u_convert(u64t, None, v))?;
+            start = e(tr.b.i_add(u64t, None, start, v))?;
+        }
+        if ins.buf_soffset() != 128 {
+            let so = tr.operand(ins, ins.buf_soffset())?;
+            let so = e(tr.b.u_convert(u64t, None, so))?;
+            start = e(tr.b.i_add(u64t, None, start, so))?;
+        }
+    }
     let element64 = e(tr.b.u_convert(u64t, None, element))?;
     let end = e(tr.b.i_add(u64t, None, start, element64))?;
     let held64 = e(tr.b.u_convert(u64t, None, held))?;

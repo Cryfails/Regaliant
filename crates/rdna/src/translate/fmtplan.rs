@@ -330,6 +330,10 @@ pub struct TexelAccess {
     pub comps: u8,
     pub idxen: bool,
     pub offset: u32,
+    /// The access's byte offset has a register part: a VGPR offset (OFFEN) or an SGPR offset other than the inline constant 0. The ISA's
+    /// address is `stride * index + (OFFEN ? vgpr offset : 0) + instruction offset`, plus the SGPR offset (RDNA 2 ISA 8.1, Tables 34 and 37):
+    /// only the raw route by byte position serves it (a view's elements cannot show a byte nothing proves a multiple of the element).
+    pub dynamic: bool,
     pub own_format: Option<u16>,
 }
 
@@ -444,13 +448,8 @@ fn decide(accesses: &[Access], formatted: &[usize], res_of: &dyn Fn(u32) -> Opti
             out.forms.push((i, Form::Texel));
             // The class is the V#'s own format's, decided at the draw (`NumClass::Any`): the card's unit gives that class's bits, and the
             // code reads them as it does whatever class it uses them as (a texel buffer array is of one class, so one variable of each).
-            for a in &texel {
-                if a.offen || a.soffset != 128 {
-                    return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
-                }
-            }
             for a in texel {
-                out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class: NumClass::Any, comps: a.comps, idxen: a.idxen, offset: a.offset, own_format: a.own_format });
+                out.texels.push(TexelAccess { pc: a.pc, res: i, store: a.store, class: NumClass::Any, comps: a.comps, idxen: a.idxen, offset: a.offset, dynamic: a.offen || a.soffset != 128, own_format: a.own_format });
             }
         }
     }
@@ -510,9 +509,15 @@ mod tests {
         c.store = true;
         let p = plan_of(&[c], true).unwrap();
         assert_eq!((p.forms.clone(), p.texel_of(0)), (vec![(0, Form::Texel)], Some((NumClass::Any, true))));
+        // A byte offset in a register is a texel access with a dynamic offset (the raw route by byte position serves it, never a view).
         let mut d = access(2, F, IX_VERTEX);
         d.offen = true;
-        assert_eq!(plan_of(&[d], true), Err(refusal::TEXEL_OFFSET_NOT_ELEMENT));
+        let p = plan_of(&[d], true).unwrap();
+        assert_eq!((p.forms.clone(), p.texels.iter().map(|t| t.dynamic).collect::<Vec<_>>()), (vec![(0, Form::Texel)], vec![true]));
+        let mut d = access(2, F, IX_VERTEX);
+        d.soffset = 8;
+        assert_eq!(plan_of(&[d], true).unwrap().texels.iter().map(|t| t.dynamic).collect::<Vec<_>>(), vec![true]);
+        assert_eq!(plan_of(&[access(2, F, IX_OTHER)], true).unwrap().texels.iter().map(|t| t.dynamic).collect::<Vec<_>>(), vec![false]);
         // One resource with an attribute load and a computed one has both: each access takes its own unit.
         let p = plan_of(&[a, access(4, F, IX_OTHER)], true).unwrap();
         assert_eq!(p.forms, vec![(0, Form::Attribute), (0, Form::Texel)]);

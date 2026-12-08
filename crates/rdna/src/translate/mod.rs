@@ -4166,6 +4166,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
+        // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
+        // translation with no address block has no form for it (the view side cannot show it).
+        if fp.texels.iter().any(|t| t.dynamic) && !(tr.spec.bindless && tr.spec.addresses) {
+            return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
+        }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {

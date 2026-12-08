@@ -479,9 +479,8 @@ mod tests {
         assert!(crate::gpu::tune::set("write_marks", 1));
         assert_eq!(live, capture);
         assert_eq!(store_key_facts(), capture, "the live spec does not depend on the switch");
-        assert!(!live.marks && !live.touch_test && !live.marks_part && !live.marks_held, "no write-back marks in a native key spec");
-        // The fields the switch does not touch are the process's own, as in the capture.
-        assert_eq!((live.barycentric, live.max_push, live.marks_untouched), (on.barycentric, on.max_push, on.marks_untouched));
+        // The fields are the process's own, as in the capture (the source wall left no write-back field in the spec).
+        assert_eq!((live.barycentric, live.max_push), (on.barycentric, on.max_push));
     }
 
     #[test]

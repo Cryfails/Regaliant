@@ -866,10 +866,12 @@ impl LiveShared {
     }
 
     /// What the unrun book says of the word at `addr`: `refused_writer=` the command (seq) a skipped or refused command noted a
-    /// write over it, `unknown_writers=` how many skipped commands since the last flip may have written anywhere. A try-lock:
-    /// a report must not wait for the world.
+    /// write over it, `unknown_writers=` how many skipped commands since the last flip may have written anywhere. A report waits for
+    /// the world a short while, not for ever: the first live boot with a level load answered "busy" to 176 of 178 reports (the other
+    /// queues' consumers hold the world nearly all the time then), which hid exactly the facts a stuck wait needs. The waiting queue
+    /// holds no lock and is stalled anyway; a report comes at most every few seconds per waiting queue.
     fn wait_note(&self, addr: u64) -> String {
-        let Some(g) = self.inner.try_lock() else { return "unrun_book=busy".into() };
+        let Some(g) = self.inner.try_lock_for(std::time::Duration::from_millis(400)) else { return "unrun_book=busy".into() };
         let u = &g.0.unrun;
         let cover = u.log.iter().rev().find(|&&(s, e, _)| s <= addr && addr < e).map(|&(_, _, c)| c);
         format!(

@@ -1236,11 +1236,11 @@ mod tests {
         let after = &records[0].words;
         assert_eq!(after.len(), before.len());
         let at = 5; // the first wait follows the 5-dword WRITE_DATA
-        assert_eq!(after[at + 1], 0x153);
-        assert_eq!(after[at + 7 + 1], 0x155);
+        assert_eq!(after[at + 1], 0x113, "operation 1 cleared, engine 1: the port's writer's argument 1");
+        assert_eq!(after[at + 7 + 1], 0x115);
         let mut expect = before.clone();
-        expect[at + 1] = 0x153;
-        expect[at + 7 + 1] = 0x155;
+        expect[at + 1] = 0x113;
+        expect[at + 7 + 1] = 0x115;
         assert_eq!(after, &expect, "every other dword stays");
         // Running it again finds nothing: the result is the port's own writer's form.
         assert_eq!(convert_old_writer_waits(&mut records), 0);
@@ -1251,7 +1251,7 @@ mod tests {
         let wide = vec![0xC007_9300, 0x55 | 1 << 25, 0x4175_7E08, 0x10, 1, 0, 0xFFFF_FFFF, 0, 0x190];
         let mut records = vec![rec(crate::gpu::GFX, wide.clone())];
         assert_eq!(convert_old_writer_waits(&mut records), 1);
-        assert_eq!(records[0].words[1], 0x155 | 1 << 25, "the cache policy stays");
+        assert_eq!(records[0].words[1], 0x115 | 1 << 25, "the cache policy stays");
         assert_eq!(&records[0].words[2..], &wide[2..]);
         // An address the wide writer would have aligned to 8 is not this packet.
         let mut odd = vec![rec(crate::gpu::GFX, vec![0xC007_9300, 0x55, 0x4175_7E04, 0x10, 1, 0, 0xFFFF_FFFF, 0, 0x190])];

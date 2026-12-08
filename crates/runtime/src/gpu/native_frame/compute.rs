@@ -976,6 +976,16 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
 
+/// The bytes an unbounded pointer at `base` may be bound to: up to the lowest base at or above it of memory that holds a GPU image
+/// (`Arena::gpu_image_from`), rounded down to whole dwords; `u64::MAX` when the arena names none. Zero: the pointer is at the base
+/// of such memory. One binary search per unbounded global of a dispatch or draw.
+pub(super) fn unbounded_cap(arena: &dyn Arena, base: u64) -> u64 {
+    match arena.gpu_image_from(base) {
+        Some(h) => (h - base) & !3,
+        None => u64::MAX,
+    }
+}
+
 /// The span from the global base that contains every access of it.
 pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
@@ -1649,6 +1659,12 @@ impl SeamCompute {
     /// The bytes behind `base` as the arena holds them: `size` of them, or (unbounded) as many as it holds up to
     /// `UNBOUNDED_MAX`.
     pub(super) fn place(&self, arena: &dyn Arena, base: u64, size: Option<u64>) -> Result<Placed, Why> {
+        self.place_capped(arena, base, size, u64::MAX)
+    }
+
+    /// [`Self::place`] with a bound: an unbounded range (`size` None) is at most `cap` bytes (the guess of the span ends where the
+    /// arena stops holding the memory's contents, `unbounded_cap`).
+    pub(super) fn place_capped(&self, arena: &dyn Arena, base: u64, size: Option<u64>, cap: u64) -> Result<Placed, Why> {
         let max = self.gpu.max_range();
         let len = match size {
             Some(0) => {
@@ -1657,7 +1673,7 @@ impl SeamCompute {
             Some(n) if n <= max => n,
             Some(_) => return Err(Why::named(refusal::BUFFER_UNRESOLVED, "buffer_over_device_range", base)),
             None => {
-                let mut n = UNBOUNDED_MAX.min(max);
+                let mut n = UNBOUNDED_MAX.min(max).min(cap);
                 loop {
                     if arena.locate(GuestRange { base, len: n }).is_ok() {
                         break n;
@@ -2106,11 +2122,16 @@ impl SeamCompute {
                     // zero, every lane that reaches through it names itself to the ring (`global_out_of_extent`) and reads 0, and the range is
                     // the zero page's (as an empty V#'s is). Nothing is guessed about what the console has there.
                     let size = if by_address && cx.io.arena.locate(GuestRange { base, len: 4 }).is_err() { Some(0) } else { size };
+                    // The guess of the span stops where the memory stops being the arena's (a GPU image's base the save names): a lane
+                    // past it names itself to the ring and reads 0, as past the run's end (`unbounded_cap`). Nothing before it is a
+                    // read of an image.
+                    let cap = if by_address && size.is_none() { unbounded_cap(cx.io.arena, base) } else { u64::MAX };
+                    let size = if cap == 0 { Some(0) } else { size };
                     if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));
                     }
-                    let placed = self.place(cx.io.arena, base, size)?;
+                    let placed = self.place_capped(cx.io.arena, base, size, cap)?;
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     // Read by address, the range starts at the address itself: no bias.
                     block[info] = if addressed { 0 } else { placed.bias as u32 };

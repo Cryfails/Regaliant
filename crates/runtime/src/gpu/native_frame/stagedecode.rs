@@ -539,6 +539,9 @@ impl Arena for Tried<'_> {
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
         self.inner.save_hole_besides(r, kind)
     }
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        self.inner.gpu_image_from(base)
+    }
     fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
         self.inner.submission(queue, submit)
     }

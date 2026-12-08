@@ -711,6 +711,19 @@ fn hole_overlaps(name: &str, a: u64, r: GuestRange) -> bool {
     }
 }
 
+/// The sorted, distinct bases of the save holes that name GPU-image memory (`images::is_gpu_kind`).
+pub fn gpu_hole_bases_of(holes: &[(String, u64)]) -> Vec<u64> {
+    let mut v: Vec<u64> = holes.iter().filter(|(n, _)| super::super::images::is_gpu_kind(n)).map(|(_, a)| *a).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The least base of `sorted` that is `base` or above (one binary search).
+pub fn first_at_or_above(sorted: &[u64], base: u64) -> Option<u64> {
+    sorted.get(sorted.partition_point(|b| *b < base)).copied()
+}
+
 /// The first save hole that overlaps the range.
 pub fn save_hole_of<'a>(holes: &'a [(String, u64)], r: GuestRange) -> Option<&'a str> {
     holes.iter().find(|(n, a)| hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
@@ -843,6 +856,9 @@ pub struct GpuArena {
     /// frame space and the frame's own load).
     vers: Arc<PageVersions>,
     save_holes: Vec<(String, u64)>,
+    /// The bases of the save holes that name GPU-image memory (`images::is_gpu_kind`), sorted: where the arena's bytes stop being the
+    /// memory's contents (`Arena::gpu_image_from`).
+    gpu_hole_bases: Vec<u64>,
     /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero.
     nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
@@ -936,6 +952,7 @@ impl GpuArena {
             host: host.clone(),
             vers: host.versions(),
             save_holes: Vec::new(),
+            gpu_hole_bases: Vec::new(),
             nonres: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
@@ -1012,6 +1029,7 @@ impl GpuArena {
         self.table = Arc::new(LiveTable::new(self.runs_table.clone(), live));
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
+        self.gpu_hole_bases = gpu_hole_bases_of(&self.save_holes);
         self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
         self.nonres.sort_unstable();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
@@ -1294,6 +1312,10 @@ impl Arena for GpuArena {
 
     fn save_hole_at(&self, base: u64) -> Option<&str> {
         self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base).map(|(n, _)| n.as_str())
+    }
+
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        first_at_or_above(&self.gpu_hole_bases, base)
     }
 
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
@@ -1748,6 +1770,24 @@ mod tests {
         let list: HashMap<u64, u64> = [(1 * B, 10), (2 * B, 21), (4 * B, 40)].into_iter().collect();
         assert_eq!(changed_blocks(&prev, &list).into_iter().collect::<Vec<_>>(), vec![2 * B, 3 * B, 4 * B]);
         assert!(changed_blocks(&list, &list).is_empty());
+    }
+
+    #[test]
+    fn the_gpu_image_bases_are_sorted_and_found_from_a_base() {
+        let holes: Vec<(String, u64)> = vec![
+            ("gpu_image_contents".into(), 0x3000),
+            ("cpu_write_during_frame".into(), 0x1000),
+            ("target_contents".into(), 0x2000),
+            ("gpu_image_contents".into(), 0x3000),
+            ("target_htile".into(), 0x5000),
+        ];
+        let b = gpu_hole_bases_of(&holes);
+        assert_eq!(b, vec![0x2000, 0x3000, 0x5000]);
+        assert_eq!(first_at_or_above(&b, 0), Some(0x2000));
+        assert_eq!(first_at_or_above(&b, 0x2000), Some(0x2000));
+        assert_eq!(first_at_or_above(&b, 0x2001), Some(0x3000));
+        assert_eq!(first_at_or_above(&b, 0x5001), None);
+        assert_eq!(first_at_or_above(&[], 7), None);
     }
 
     #[test]

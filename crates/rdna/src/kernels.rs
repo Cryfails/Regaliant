@@ -1707,6 +1707,16 @@ mod tests {
     }
 
     #[test]
+    fn tile_native_kernel_assembles() {
+        let w = super::tile_native();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("tile_native.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
     fn detile_kernel_assembles() {
         let w = super::detile();
         assert_eq!(w[0], 0x0723_0203);
@@ -2287,10 +2297,24 @@ pub static DETILE_NATIVE_THICK: u32 = 1 << 31;
 /// dwords, slice word (the pattern's slice bits XORed into every offset), lo, hi, slab_bytes, then per address bit i < 16 one mask
 /// word: x | y << 16 (a volume: x | y << 8 | z << 16)}. `src` is a multiple of 4.
 pub fn detile_native() -> Vec<u32> {
-    build_detile_native().expect("native detile kernel")
+    build_native(false).expect("native detile kernel")
 }
 
-fn build_detile_native() -> Result<Vec<u32>, rspirv::dr::Error> {
+/// The inverse of [`detile_native`]: one (mip, layer) of tightly packed rows (volume: slices one after another) written into the
+/// console's address order, at the same addresses `detile_native` reads them from. It takes the same 32 push-constant words with the
+/// two addresses exchanged: `src` is the tight rows, `dst` is byte 0 of the layer; `count` is the tight rows' dwords, `lo`, `hi` the
+/// bytes of the layer it may write. The address rule is one function of the element's coordinates and is injective over the elements
+/// (a block swizzle is a bijection, the mip tails' coordinates are distinct, the slice XOR is one constant of the layer), so every
+/// element's bytes are written by exactly one invocation: the scatter is the exact inverse of the gather. Bytes of the layer that
+/// are no element's (padding, the other mips) and bytes outside [lo, hi) are never written. Elements of 4, 8 or 16 bytes are stored a
+/// dword at a time when the dword is aligned and inside [lo, hi), else byte by byte; elements of 1 or 2 bytes are stored byte by byte
+/// (8-bit storage through a physical storage buffer pointer: a memory location is 8 bits in the Vulkan memory model, so two
+/// invocations that write neighbouring bytes of a dword do not race). Bytes are moved, never converted.
+pub fn tile_native() -> Vec<u32> {
+    build_native(true).expect("native tile kernel")
+}
+
+fn build_native(tile: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let lit = Operand::LiteralBit32;
     let mut b = Builder::new();
     b.set_version(1, 3);
@@ -2298,6 +2322,11 @@ fn build_detile_native() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.capability(Capability::Int64);
     b.capability(Capability::PhysicalStorageBufferAddresses);
     b.extension("SPV_KHR_physical_storage_buffer");
+    if tile {
+        b.capability(Capability::Int8);
+        b.capability(Capability::StorageBuffer8BitAccess);
+        b.extension("SPV_KHR_8bit_storage");
+    }
     b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
     let void = b.type_void();
     let bool_ = b.type_bool();
@@ -2305,6 +2334,12 @@ fn build_detile_native() -> Result<Vec<u32>, rspirv::dr::Error> {
     let u64t = b.type_int(64, 0);
     let v3 = b.type_vector(u32t, 3);
     let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let (u8t, p_dev8) = if tile {
+        let t = b.type_int(8, 0);
+        (t, b.type_pointer(None, StorageClass::PhysicalStorageBuffer, t))
+    } else {
+        (0, 0)
+    };
     let p_fn = b.type_pointer(None, StorageClass::Function, u32t);
     let pc = b.type_struct(vec![u32t; DETILE_NATIVE_PC_WORDS]);
     b.decorate(pc, Decoration::Block, []);
@@ -2467,6 +2502,116 @@ fn build_detile_native() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.begin_block(Some(l_m))?;
         b.load(u32t, None, res, None, [])
     };
+    if tile {
+        // The tight dword `o`, and where each of its elements goes.
+        let o64 = b.u_convert(u64t, None, o)?;
+        let o4 = b.shift_left_logical(u64t, None, o64, k2_64)?;
+        let at = b.i_add(u64t, None, src, o4)?;
+        let p = b.convert_u_to_ptr(p_dev, None, at)?;
+        let tv = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        // One byte `val` (low 8 bits) of the layer at byte `off`, when `cond`.
+        let store_byte = |b: &mut Builder, off: Word, val: Word, cond: Word| -> Result<(), rspirv::dr::Error> {
+            let (l_t, l_m) = (b.id(), b.id());
+            b.selection_merge(l_m, SelectionControl::NONE)?;
+            b.branch_conditional(cond, l_t, l_m, [])?;
+            b.begin_block(Some(l_t))?;
+            let off64 = b.u_convert(u64t, None, off)?;
+            let at = b.i_add(u64t, None, dst, off64)?;
+            let p = b.convert_u_to_ptr(p_dev8, None, at)?;
+            let v8 = b.u_convert(u8t, None, val)?;
+            b.store(p, v8, Some(spirv::MemoryAccess::ALIGNED), [lit(1)])?;
+            b.branch(l_m)?;
+            b.begin_block(Some(l_m))?;
+            Ok(())
+        };
+        // Whether byte `off` of the layer is inside [lo, hi).
+        let in_range = |b: &mut Builder, off: Word| -> Result<Word, rspirv::dr::Error> {
+            let a = b.u_greater_than_equal(bool_, None, off, lo_b)?;
+            let c = b.u_less_than(bool_, None, off, hi_b)?;
+            b.logical_and(bool_, None, a, c)
+        };
+        let wide = b.u_greater_than_equal(bool_, None, e, k[2])?;
+        let (l_wide, l_narrow, l_join) = (b.id(), b.id(), b.id());
+        b.selection_merge(l_join, SelectionControl::NONE)?;
+        b.branch_conditional(wide, l_wide, l_narrow, [])?;
+        // Elements of 4, 8 or 16 bytes: dword (o mod n) of element o / n goes to the element's address plus 4 * (o mod n).
+        b.begin_block(Some(l_wide))?;
+        {
+            let q = b.i_sub(u32t, None, e, k[2])?;
+            let el = b.shift_right_logical(u32t, None, o, q)?;
+            let n = b.shift_left_logical(u32t, None, k[1], q)?;
+            let nm = b.i_sub(u32t, None, n, k[1])?;
+            let kd = b.bitwise_and(u32t, None, o, nm)?;
+            let kb = b.shift_left_logical(u32t, None, kd, k[2])?;
+            let base = offset(&mut b, el)?;
+            let off = b.i_add(u32t, None, base, kb)?;
+            let ok = b.u_less_than(bool_, None, el, total)?;
+            // A whole dword: aligned, and [off, off + 4) inside [lo, hi).
+            let low2 = b.bitwise_and(u32t, None, off, k[3])?;
+            let aligned = b.i_equal(bool_, None, low2, k[0])?;
+            let end = b.i_add(u32t, None, off, k[4])?;
+            let a = b.u_greater_than_equal(bool_, None, off, lo_b)?;
+            let c = b.u_less_than_equal(bool_, None, end, hi_b)?;
+            let inside = b.logical_and(bool_, None, a, c)?;
+            let whole = b.logical_and(bool_, None, aligned, inside)?;
+            let whole = b.logical_and(bool_, None, whole, ok)?;
+            let (l_fast, l_slow, l_done) = (b.id(), b.id(), b.id());
+            b.selection_merge(l_done, SelectionControl::NONE)?;
+            b.branch_conditional(whole, l_fast, l_slow, [])?;
+            b.begin_block(Some(l_fast))?;
+            let off64 = b.u_convert(u64t, None, off)?;
+            let at = b.i_add(u64t, None, dst, off64)?;
+            let p = b.convert_u_to_ptr(p_dev, None, at)?;
+            b.store(p, tv, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.branch(l_done)?;
+            b.begin_block(Some(l_slow))?;
+            for j in 0..4 {
+                let a = b.i_add(u32t, None, off, k[j])?;
+                let inr = in_range(&mut b, a)?;
+                let cond = b.logical_and(bool_, None, inr, ok)?;
+                let sh = b.shift_right_logical(u32t, None, tv, k[8 * j])?;
+                store_byte(&mut b, a, sh, cond)?;
+            }
+            b.branch(l_done)?;
+            b.begin_block(Some(l_done))?;
+        }
+        b.branch(l_join)?;
+        // Elements of 1 or 2 bytes: the 4 >> e elements of dword o, each stored byte by byte.
+        b.begin_block(Some(l_narrow))?;
+        {
+            let per = b.shift_right_logical(u32t, None, k[4], e)?;
+            let sh = b.i_sub(u32t, None, k[2], e)?;
+            let first = b.shift_left_logical(u32t, None, o, sh)?;
+            let bits = b.shift_left_logical(u32t, None, k[8], e)?;
+            let one_bits = b.shift_left_logical(u32t, None, k[1], bits)?;
+            let emask = b.i_sub(u32t, None, one_bits, k[1])?;
+            let e3 = b.i_add(u32t, None, e, k[3])?;
+            let esz = b.shift_left_logical(u32t, None, k[1], e)?;
+            for j in 0..4 {
+                let el = b.i_add(u32t, None, first, k[j])?;
+                let in_word = b.u_less_than(bool_, None, k[j], per)?;
+                let in_part = b.u_less_than(bool_, None, el, total)?;
+                let ok = b.logical_and(bool_, None, in_word, in_part)?;
+                let off = offset(&mut b, el)?;
+                let at = b.shift_left_logical(u32t, None, k[j], e3)?;
+                let at = b.select(u32t, None, in_word, at, k[0])?;
+                let v = b.shift_right_logical(u32t, None, tv, at)?;
+                let v = b.bitwise_and(u32t, None, v, emask)?;
+                for bi in 0..2 {
+                    let in_el = b.u_less_than(bool_, None, k[bi], esz)?;
+                    let a = b.i_add(u32t, None, off, k[bi])?;
+                    let inr = in_range(&mut b, a)?;
+                    let cond = b.logical_and(bool_, None, inr, ok)?;
+                    let cond = b.logical_and(bool_, None, cond, in_el)?;
+                    let byte = b.shift_right_logical(u32t, None, v, k[8 * bi])?;
+                    store_byte(&mut b, a, byte, cond)?;
+                }
+            }
+        }
+        b.branch(l_join)?;
+        b.begin_block(Some(l_join))?;
+        b.branch(l_end)?;
+    } else {
     let out = b.variable(p_fn, None, StorageClass::Function, None);
     b.store(out, k[0], None, [])?;
     let wide = b.u_greater_than_equal(bool_, None, e, k[2])?;
@@ -2527,6 +2672,7 @@ fn build_detile_native() -> Result<Vec<u32>, rspirv::dr::Error> {
     let p = b.convert_u_to_ptr(p_dev, None, at)?;
     b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
     b.branch(l_end)?;
+    }
     b.begin_block(Some(l_end))?;
     b.ret()?;
     b.end_function()?;

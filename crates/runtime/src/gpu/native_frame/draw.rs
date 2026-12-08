@@ -4410,7 +4410,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
             // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
-            let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
+            // A pointer read by address stops where the memory stops being the arena's (a GPU image's base the save names, `unbounded_cap`).
+            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, *base) } else { u64::MAX };
+            let (mut lo, mut hi) = (0u64, (STAND_IN_EXTENT_MAX / 4).min(cap / 4));
             while lo < hi {
                 let mid = (lo + hi).div_ceil(2);
                 if cx.io.arena.locate(GuestRange { base: *base, len: mid * 4 }).is_ok() {

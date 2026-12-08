@@ -2201,6 +2201,29 @@ mod seam_consumer {
         let _ = a.save_hole(GuestRange { base: 0, len: 1 });
     }
 
+    /// A pointer the program does not bound is bound where the memory stops being the arena's (a GPU image's base the save names): the
+    /// bytes before are the arena's and are bound whole, a pointer at the base is bound to nothing, a pointer above is not cut.
+    #[test]
+    fn an_unbounded_pointer_stops_where_a_gpu_images_memory_begins() {
+        let a = memory(vec![(GuestRange { base: BUFFER + 0x800, len: 0x10 }, "gpu_image_contents".into()), (GuestRange { base: BUFFER + 0x400, len: 0x10 }, "cpu_write_during_frame".into())]);
+        let c = SeamCompute::new(Arc::new(Slots::default()), Box::new(FakeGpu(Default::default())));
+        assert_eq!(unbounded_cap(&a, BUFFER), 0x800);
+        let p = c.place_capped(&a, BUFFER, None, unbounded_cap(&a, BUFFER)).ok().unwrap();
+        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x800 });
+        // A cut that is not a whole dword is rounded down.
+        assert_eq!(unbounded_cap(&a, BUFFER + 3), 0x800 - 4);
+        // At the base: nothing before it.
+        assert_eq!(unbounded_cap(&a, BUFFER + 0x800), 0);
+        // Above it: no cut (the run's end bounds it).
+        assert_eq!(unbounded_cap(&a, BUFFER + 0x801), u64::MAX);
+        // A hole of a block kind is no image: no cut.
+        let b = memory(vec![(GuestRange { base: BUFFER + 0x400, len: 0x10 }, "cpu_write_during_frame".into())]);
+        assert_eq!(unbounded_cap(&b, BUFFER), u64::MAX);
+        // The run's end still bounds a pointer the image does not cut.
+        let p = c.place_capped(&b, BUFFER, None, unbounded_cap(&b, BUFFER)).ok().unwrap();
+        assert_eq!(p.range, GuestRange { base: BUFFER, len: 0x2000 });
+    }
+
     /// Atomic program: s_load_dwordx4 s[4:7], s[0:1], 0; buffer_atomic_<op> v1, v0, s[4:7] (OFFEN; GLC returns the old value).
     fn atomic_words(op: u32, glc: bool) -> [u32; 6] {
         [0xf4080100, 0xfa000000, 0xbf8cc07f, 0xe0001000 | op << 18 | u32::from(glc) << 14, 0x80010100, 0xbf810000]

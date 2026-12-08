@@ -57,31 +57,38 @@ struct Pipe {
     layout: vk::PipelineLayout,
 }
 
+/// The kernel of a direction: the gather (`detile_native`) or the scatter (`tile_native`), each its own module and pipeline over one layout.
+fn pipe_of(tile: bool) -> Result<&'static Pipe, &'static str> {
+    static GATHER: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    static SCATTER: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    (if tile { &SCATTER } else { &GATHER })
+        .get_or_init(|| {
+            let c = ctx();
+            if !c.device_addresses {
+                return Err("no buffer device addresses".to_string());
+            }
+            unsafe {
+                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_NATIVE_PC_WORDS as u32 }];
+                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("device detile layout: {e}"))?;
+                let code = if tile { rdna::kernels::tile_native() } else { rdna::kernels::detile_native() };
+                let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("device detile module: {e}"))?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                // The engine's own fixed pipeline, made once (as the resolver's): no pipeline cache file of the old front end.
+                let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("device detile pipeline: {e}"));
+                c.device.destroy_shader_module(module, None);
+                Ok(Pipe { pipeline: pipeline?[0], layout })
+            }
+        })
+        .as_ref()
+        .map_err(|e| {
+            crate::warn!("native_frame: the device {} kernel is unavailable: {e}", if tile { "tile" } else { "detile" });
+            super::images::name::IMAGE_GPU_DETILE_UNAVAILABLE
+        })
+}
+
 fn pipe() -> Result<&'static Pipe, &'static str> {
-    static PIPE: OnceLock<Result<Pipe, String>> = OnceLock::new();
-    PIPE.get_or_init(|| {
-        let c = ctx();
-        if !c.device_addresses {
-            return Err("no buffer device addresses".to_string());
-        }
-        unsafe {
-            let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_NATIVE_PC_WORDS as u32 }];
-            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("device detile layout: {e}"))?;
-            let code = rdna::kernels::detile_native();
-            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("device detile module: {e}"))?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            // The engine's own fixed pipeline, made once (as the resolver's): no pipeline cache file of the old front end.
-            let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("device detile pipeline: {e}"));
-            c.device.destroy_shader_module(module, None);
-            Ok(Pipe { pipeline: pipeline?[0], layout })
-        }
-    })
-    .as_ref()
-    .map_err(|e| {
-        crate::warn!("native_frame: the device detile kernel is unavailable: {e}");
-        super::images::name::IMAGE_GPU_DETILE_UNAVAILABLE
-    })
+    pipe_of(false)
 }
 
 /// Whether the device detiler can run (buffer addresses and its pipeline).
@@ -89,13 +96,28 @@ pub fn available() -> bool {
     pipe().is_ok()
 }
 
+/// Whether the device tiler (the scatter into guest layout) can run: buffer addresses and 8-bit storage through them.
+pub fn tile_available() -> bool {
+    pipe_of(true).is_ok()
+}
+
 /// Records the dispatches of `jobs` into `cb`: one global barrier before (every earlier write is visible to the kernel), one dispatch
 /// each, one barrier after (the kernel's writes are visible to the transfer that copies them, and to everything later).
 pub fn record(cb: vk::CommandBuffer, jobs: &[Job]) -> Result<(), &'static str> {
+    record_dir(cb, jobs, false)
+}
+
+/// [`record`] for the scatter: each job's `src` is the tight rows and its `dst` byte 0 of the layer (`rdna::kernels::tile_native`).
+/// The barriers are the same: everything before is visible to the kernel, and the kernel's writes to every later reader.
+pub fn record_tile(cb: vk::CommandBuffer, jobs: &[Job]) -> Result<(), &'static str> {
+    record_dir(cb, jobs, true)
+}
+
+fn record_dir(cb: vk::CommandBuffer, jobs: &[Job], tile: bool) -> Result<(), &'static str> {
     if jobs.is_empty() {
         return Ok(());
     }
-    let pipe = pipe()?;
+    let pipe = pipe_of(tile)?;
     let c = ctx();
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -294,5 +316,194 @@ mod tests {
             }
         }
         assert!(compared > 1_000_000, "compared {compared}");
+    }
+
+    /// The scatter kernel's per-invocation work on the CPU, from the same words: invocation `o` takes tight dword `o` and stores the bytes
+    /// of its elements (`rdna::kernels::tile_native`: elements of 4 bytes and up a dword at a time when aligned and inside [lo, hi), else
+    /// byte by byte; 1 and 2 byte elements byte by byte). `writes` counts the stores to each byte of the layer.
+    fn emulate_tile(w: &[u32; 28], tight: &[u8], guest: &mut [u8], writes: &mut [u8]) {
+        let (ww, hh, depth_w, shifts, count, lo, hi) = (w[1], w[2], w[3], w[6], w[7], w[9], w[10]);
+        let thick = shifts >> 31 != 0;
+        let e = (shifts >> 24) & 7;
+        let total = ww * hh * if thick { depth_w } else { 1 };
+        let mut put = |a: u32, v: u8| {
+            if a >= lo && a < hi {
+                guest[a as usize] = v;
+                writes[a as usize] += 1;
+            }
+        };
+        for o in 0..count {
+            let tv = u32::from_le_bytes(tight[4 * o as usize..4 * o as usize + 4].try_into().unwrap());
+            if e >= 2 {
+                let q = e - 2;
+                let (el, kb) = (o >> q, (o & ((1 << q) - 1)) << 2);
+                if el >= total {
+                    continue;
+                }
+                let off = emulate(w, el) + kb;
+                for j in 0..4 {
+                    put(off + j, (tv >> (8 * j)) as u8);
+                }
+            } else {
+                for j in 0..(4u32 >> e) {
+                    let el = (o << (2 - e)) + j;
+                    if el >= total {
+                        continue;
+                    }
+                    let off = emulate(w, el);
+                    let v = (tv >> (j << (e + 3))) & ((1u32 << (8 << e)) - 1);
+                    for bi in 0..(1u32 << e) {
+                        put(off + bi, (v >> (8 * bi)) as u8);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tight rows (or volume) of (mip, layer) in `layout`: random bytes, and the layer's size.
+    fn tight_rows(layout: &NativeLayout, mip: usize, seed: u64) -> Vec<u8> {
+        let m = &layout.mips[mip];
+        let n = match &layout.thick {
+            Some(t) => m.texel_w as usize * m.texel_h as usize * t.depth as usize,
+            None => m.width as usize * m.height as usize,
+        };
+        noise(n << layout.elem_log2, seed)
+    }
+
+    /// The scatter writes exactly the bytes of the elements inside [lo, hi), each once (the address rule is injective over the elements),
+    /// leaves every other byte alone, and equals `tile_mip` of the CPU path; the gather of what it wrote gives the rows back.
+    #[test]
+    fn the_tile_kernel_is_the_exact_inverse_of_the_detile_kernel() {
+        let (mut compared, mut layouts_n) = (0u64, 0);
+        let mut all: Vec<(String, NativeLayout, u32)> = layouts();
+        for (e, fmt) in FMT_BY_LOG2.iter().enumerate() {
+            let d = SurfaceDesc { sw_mode: 9, format: *fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
+            all.push((format!("volume {}B", 1 << e), NativeLayout::for_game_3d(&d).unwrap(), 1));
+        }
+        for (name, layout, slices) in all {
+            layouts_n += 1;
+            for z in 0..slices {
+                let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+                for mip in 0..mips {
+                    let ss = layout.slice_size as usize;
+                    for (lo, hi) in [(0, layout.slice_size), (layout.slice_size / 3 + 1, layout.slice_size * 2 / 3 + 3)] {
+                        let words = layout.device_words(mip, z, lo, hi).expect("words");
+                        let tight = tight_rows(&layout, mip, (z as u64 + 1) * 31 + mip as u64 * 7 + lo);
+                        let mut padded = tight.clone();
+                        padded.resize((words[7] as usize) * 4, 0);
+                        let pattern: Vec<u8> = noise(ss * slices as usize, 99 + lo);
+                        let mut guest = pattern.clone();
+                        let mut writes = vec![0u8; ss];
+                        emulate_tile(&words, &padded, &mut guest[z as usize * ss..(z as usize + 1) * ss], &mut writes);
+                        assert!(writes.iter().all(|c| *c <= 1), "{name} mip {mip} layer {z}: a byte is written twice");
+                        let written: usize = writes.iter().map(|c| *c as usize).sum();
+                        let in_range = ((hi - lo) as usize).min(ss);
+                        assert!(written <= tight.len() && written <= in_range, "{name} mip {mip}: wrote {written} of {} tight bytes", tight.len());
+                        if layout.thick.is_none() {
+                            // The CPU path's inverse on the same pattern, outside [lo, hi) restored.
+                            let mut want = pattern.clone();
+                            layout.tile_mip(&tight, mip, z, &mut want[..(z as usize + 1) * ss]).expect("tile_mip");
+                            for i in 0..ss {
+                                if (i as u64) < lo || (i as u64) >= hi {
+                                    want[z as usize * ss + i] = pattern[z as usize * ss + i];
+                                }
+                            }
+                            assert!(want == guest, "{name} mip {mip} layer {z} [{lo}, {hi}): differs from tile_mip at {:?}", want.iter().zip(&guest).position(|(a, b)| a != b));
+                        }
+                        if lo == 0 && hi == layout.slice_size {
+                            // The whole layer: every tight byte landed once, and the gather of the layer gives the rows back.
+                            assert_eq!(written, tight.len(), "{name} mip {mip} layer {z}");
+                            let layer = &guest[z as usize * ss..(z as usize + 1) * ss];
+                            let mut back = vec![0u8; tight.len()];
+                            if layout.thick.is_some() {
+                                layout.detile_volume_into(layer, &mut back);
+                            } else {
+                                layout.detile_mip_of_slice_into(layer, mip, z, &mut back);
+                            }
+                            assert!(back == tight, "{name} mip {mip} layer {z}: round trip");
+                        }
+                        compared += tight.len() as u64;
+                    }
+                }
+            }
+        }
+        assert!(layouts_n > 40 && compared > 1_000_000, "layouts {layouts_n}, compared {compared}");
+    }
+
+    /// Needs a device: `cargo test ... the_tile_on_the_device_equals_the_cpu -- --ignored`. Random rows scattered into a patterned buffer
+    /// by `tile_native`: byte for byte what `tile_mip` makes of the same pattern (padding and the bytes outside [lo, hi) untouched), for
+    /// every layout of `layouts` and a volume of each element size, every (mip, layer); then `detile_native` over the result gives the
+    /// rows back (the round trip on the device).
+    #[test]
+    #[ignore]
+    fn the_tile_on_the_device_equals_the_cpu() {
+        use super::super::issue::seam::Recorder;
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        let c = ctx();
+        assert!(tile_available() && available());
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let mut all: Vec<(String, NativeLayout, u32)> = layouts();
+        for (e, fmt) in [1u16, 14, 56, 64, 77].iter().enumerate() {
+            let d = SurfaceDesc { sw_mode: 9, format: *fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
+            all.push((format!("volume {}B", 1 << e), NativeLayout::for_game_3d(&d).unwrap(), 1));
+        }
+        let mut compared = 0u64;
+        for (name, layout, slices) in all {
+            let ss = layout.slice_size as usize;
+            for (lo, hi) in [(0, layout.slice_size), (layout.slice_size / 3 + 1, layout.slice_size * 2 / 3 + 3)] {
+                let (gbuf, _, gp) = c.host_buffer((ss * slices as usize) as u64 + 64, usage).unwrap();
+                let (tbuf, _, tp) = c.host_buffer((ss * slices as usize * 2 + 4096) as u64, usage).unwrap();
+                let (rbuf, _, rp) = c.host_buffer((ss * slices as usize * 2 + 4096) as u64, usage).unwrap();
+                let (gaddr, taddr, raddr) = (c.buffer_address(gbuf), c.buffer_address(tbuf), c.buffer_address(rbuf));
+                let pattern = noise(ss * slices as usize, name.len() as u64 * 131 + lo);
+                unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), gp, pattern.len()) };
+                unsafe { std::ptr::write_bytes(rp, 0xEE, ss * slices as usize * 2 + 4096) };
+                let mut want = pattern.clone();
+                let (mut jobs, mut back_jobs) = (Vec::new(), Vec::new());
+                let mut tights: Vec<(u64, Vec<u8>)> = Vec::new();
+                let mut at = 0u64;
+                let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+                for z in 0..slices {
+                    for mip in 0..mips {
+                        let words = layout.device_words(mip, z, lo, hi).expect("words");
+                        let tight = tight_rows(&layout, mip, (z as u64 + 1) * 17 + mip as u64 * 5 + lo);
+                        unsafe { std::ptr::copy_nonoverlapping(tight.as_ptr(), tp.add(at as usize), tight.len()) };
+                        if layout.thick.is_none() {
+                            let before = want.clone();
+                            layout.tile_mip(&tight, mip, z, &mut want[..(z as usize + 1) * ss]).expect("tile_mip");
+                            for i in 0..ss {
+                                if (i as u64) < lo || (i as u64) >= hi {
+                                    want[z as usize * ss + i] = before[z as usize * ss + i];
+                                }
+                            }
+                        }
+                        jobs.push(Job { src: taddr + at, dst: gaddr + (z as usize * ss) as u64, words });
+                        back_jobs.push(Job { src: gaddr + (z as usize * ss) as u64, dst: raddr + at, words });
+                        tights.push((at, tight));
+                        at += slot_bytes(words[7]);
+                    }
+                }
+                let cb = rec.cmd();
+                record_tile(cb, &jobs).unwrap();
+                rec.submit_wait().unwrap();
+                if layout.thick.is_none() {
+                    let got = unsafe { std::slice::from_raw_parts(gp, pattern.len()) };
+                    assert!(got == &want[..], "{name} [{lo}, {hi}): the scatter differs from tile_mip at byte {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
+                }
+                if lo == 0 && hi == layout.slice_size {
+                    let cb = rec.cmd();
+                    record(cb, &back_jobs).unwrap();
+                    rec.submit_wait().unwrap();
+                    for (at, tight) in &tights {
+                        let got = unsafe { std::slice::from_raw_parts(rp.add(*at as usize), tight.len()) };
+                        assert!(got == &tight[..], "{name}: round trip differs at byte {:?}", got.iter().zip(tight).position(|(a, b)| a != b));
+                        compared += tight.len() as u64;
+                    }
+                }
+            }
+        }
+        assert!(compared > 500_000, "compared {compared}");
     }
 }

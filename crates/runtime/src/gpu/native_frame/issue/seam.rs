@@ -277,6 +277,14 @@ pub trait Arena {
     fn save_hole_at(&self, base: u64) -> Option<&str> {
         self.save_hole(GuestRange { base, len: 1 })
     }
+    /// The lowest base at or above `base` of a save hole that names GPU-image memory (`gpu_image_contents`, a target's contents, DCC,
+    /// HTILE, depth or stencil): the first guest address from `base` whose bytes the arena does not hold as the memory's contents. A
+    /// pointer the program does not bound (a global read by address with the refusal ring) is bound where this ends: the device names
+    /// a lane that goes past it (`global_out_of_extent`) and reads 0, instead of reading the arena's stale bytes of an image. None
+    /// (the default: an arena that names none): no cut.
+    fn gpu_image_from(&self, _base: u64) -> Option<u64> {
+        None
+    }
     /// The first save hole that overlaps the range and is not of kind `kind`. The default is the strict one: any hole.
     fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
         self.save_hole(r)
@@ -1390,6 +1398,10 @@ pub(crate) mod fakes {
 
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.save_holes.iter().find(|(h, _)| h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+        }
+
+        fn gpu_image_from(&self, base: u64) -> Option<u64> {
+            self.save_holes.iter().filter(|(h, n)| h.base >= base && crate::gpu::native_frame::images::is_gpu_kind(n)).map(|(h, _)| h.base).min()
         }
 
         /// A run table with no run (the fake has no device memory): a resolver job can be recorded, and finds nothing.

@@ -2027,3 +2027,23 @@ fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
         assert_eq!(border_map(&s(border), &t(0x1a4, 0)), None, "border {border}");
     }
 }
+
+/// An image over memory the GPU wrote as a buffer that no copy takes is named by the layout (`gpu_written_case`), one name for each case,
+/// never by the CPU read of the bytes that are on the device only.
+#[test]
+fn an_image_no_device_copy_takes_is_named_by_its_layout() {
+    use crate::gpu::native_frame::detile::Pipes;
+    let pipes = Pipes::NonRbPlus { pipes_log2: 4 };
+    let layout = |sw_mode: u32, levels: u32| NativeLayout::new(&SurfaceDesc { sw_mode, format: 56, width: 256, height: 256, levels, slices: 1, linear_pitch: (sw_mode == 0).then_some(256) }, pipes).unwrap();
+    let plan = |format: vk::Format, depth: u32, made: Made| Plan {
+        base: 0x1000_0000, format, width: 256, height: 256, levels: 1, layers: 1, sw_mode: 0, cube: false, volume: depth > 1, depth, made,
+        layout: Err(Refusal::ThickUnmodeled), slice_extent: None, start_hole: None, stencil_hole: false, stencil_base: 0, view: None, dcc_saved: false, dcc_clear: None, skip_layers: 0,
+    };
+    let rgba = vk::Format::R8G8B8A8_UNORM;
+    assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(27, 1)), name::IMAGE_GPU_WRITTEN_TILED);
+    assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(0, 3)), name::IMAGE_GPU_WRITTEN_LINEAR_MIPS);
+    assert_eq!(gpu_written_case(&plan(rgba, 8, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_VOLUME);
+    assert_eq!(gpu_written_case(&plan(vk::Format::BC7_UNORM_BLOCK, 1, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_COMPRESSED);
+    assert_eq!(gpu_written_case(&plan(vk::Format::D32_SFLOAT, 1, Made::Depth), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_DEPTH);
+    assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_RANGE);
+}

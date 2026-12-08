@@ -115,6 +115,23 @@ pub mod name {
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
     /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
     pub const BORDER_SWIZZLE_UNSUPPORTED: &str = "sampler_border_swizzle_unsupported";
+    /// An image made over memory the GPU wrote as a buffer (`desc_gpu_written_load` when the CPU reads it) whose first contents cannot come
+    /// from the device's copy of that memory, by the layout it is read as. A `vkCmdCopyBufferToImage` from the arena's buffer takes a
+    /// LINEAR layout of one level of an uncompressed 2D colour image (`linear_copies`); each other layout needs its bytes put in the
+    /// image's order on the device first (a compute pass over the layout's tables, which the engine has not got yet), and is named:
+    /// a tiled (swizzled) layout,
+    pub const IMAGE_GPU_WRITTEN_TILED: &str = "image_gpu_written_tiled";
+    /// a linear layout of more than one level,
+    pub const IMAGE_GPU_WRITTEN_LINEAR_MIPS: &str = "image_gpu_written_linear_mips";
+    /// a volume,
+    pub const IMAGE_GPU_WRITTEN_VOLUME: &str = "image_gpu_written_volume";
+    /// a block-compressed format,
+    pub const IMAGE_GPU_WRITTEN_COMPRESSED: &str = "image_gpu_written_compressed";
+    /// a depth image,
+    pub const IMAGE_GPU_WRITTEN_DEPTH: &str = "image_gpu_written_depth";
+    /// and a linear layer whose memory the copy cannot address (a save hole in it, memory only partly written by the GPU, a buffer offset
+    /// that is not a multiple of the texel size and of 4, or memory no buffer holds).
+    pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -1255,6 +1272,24 @@ fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, 
         out.push((layer, b, copy));
     }
     Some(out)
+}
+
+/// Why [`linear_device_copies`] has no copies for an image over memory the GPU wrote as a buffer: the first of the `name::IMAGE_GPU_WRITTEN_*`
+/// cases that holds (every image the copies do not take is named by exactly one, never by the CPU read that cannot see the bytes).
+fn gpu_written_case(p: &Plan, layout: &NativeLayout) -> &'static str {
+    if !layout.linear {
+        name::IMAGE_GPU_WRITTEN_TILED
+    } else if layout.mips.len() != 1 {
+        name::IMAGE_GPU_WRITTEN_LINEAR_MIPS
+    } else if layout.thick.is_some() || p.depth > 1 {
+        name::IMAGE_GPU_WRITTEN_VOLUME
+    } else if is_compressed(p.format) {
+        name::IMAGE_GPU_WRITTEN_COMPRESSED
+    } else if p.made == Made::Depth {
+        name::IMAGE_GPU_WRITTEN_DEPTH
+    } else {
+        name::IMAGE_GPU_WRITTEN_RANGE
+    }
 }
 
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
@@ -2853,11 +2888,17 @@ impl NativeImages {
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
                 // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU.
                 if names.contains(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) {
-                    if let Some(copies) = linear_device_copies(io.arena, p, layout, &done) {
-                        names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
-                        for (layer, b, copy) in copies {
-                            done.insert(layer);
-                            device_copies.push((b, copy));
+                    names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
+                    match linear_device_copies(io.arena, p, layout, &done) {
+                        Some(copies) => {
+                            for (layer, b, copy) in copies {
+                                done.insert(layer);
+                                device_copies.push((b, copy));
+                            }
+                        }
+                        // The bytes are on the device only and no copy takes them: named by the layout, not by the CPU read.
+                        None => {
+                            names.insert(gpu_written_case(p, layout).to_string());
                         }
                     }
                 }

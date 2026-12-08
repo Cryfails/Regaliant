@@ -104,7 +104,14 @@ fn set_base_of_index_1_sets_the_graphics_or_the_compute_base_by_the_shader_type_
     assert_eq!((s.draw_indirect_base, s.dispatch_indirect_base), (draw, dispatch));
     assert_eq!(rig.reader.bases_unknown, 0);
     assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
-    // Index 2 (the old core's reading), the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
+    // The port's own command library writes the dispatch base of the graphics ring as index 2 with the compute shader type
+    // (`sceAgcDcbSetBaseIndirectArgs`): that pair sets the dispatch base, and the draw base stays.
+    let mut rig2 = Rig::new();
+    rig2.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), compute(pkt(op::SET_BASE, &[2, lo(dispatch), hi(dispatch)]))]));
+    let s2 = rig2.reader.state();
+    assert_eq!((s2.draw_indirect_base, s2.dispatch_indirect_base, rig2.reader.bases_unknown), (draw, dispatch, 0));
+    assert!(rig2.reader.skips.is_empty(), "{:?}", rig2.reader.skips);
+    // Index 2 of the graphics shader type, the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
     for words in [[2, lo(draw + 0x100), hi(draw)], [5, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
         let mut rig = Rig::new();
         rig.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), pkt(op::SET_BASE, &words)]));
@@ -231,6 +238,30 @@ fn native_frame_wait_on_a_label_written_earlier_in_the_stream_passes() {
     rig.run(&cat(&[release(l2, 0x1234, 2, 0, 0), wide]));
     assert_eq!(rig.counts().waits, 2);
     assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_WORD_NO_WRITER), 0);
+}
+
+#[test]
+fn native_frame_wait_does_not_pass_on_a_word_the_cpu_rewrote_until_the_walk_writes_it() {
+    let mut rig = Rig::new();
+    let (stale, plain) = (BASE + 0x8_0200, BASE + 0x8_0300);
+    rig.host.set_wait_budget(std::time::Duration::from_millis(50));
+    // Both labels hold 1 from the frame's start; the first lies on a page the CPU rewrote (its reset is not in the save).
+    rig.host.put(stale, &[1]);
+    rig.host.put(plain, &[1]);
+    rig.host.mark_stale(stale);
+    // A word nothing in the frame writes is skipped by its own name (the CPU's value is not known); the other word is as saved.
+    rig.run(&cat(&[wait_eq(stale, 1), wait_eq(plain, 1), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(rig.skip(name::WAIT_WORD_CPU_REWRITTEN), 1);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_WORD_NO_WRITER), 0);
+    assert_eq!(rig.counts().draws, 1, "the walk went on past the wait");
+    // The walk's own write of the word is what the wait passes on.
+    let mut rig = Rig::new();
+    rig.host.set_wait_budget(std::time::Duration::from_millis(50));
+    rig.host.put(stale, &[1]);
+    rig.host.mark_stale(stale);
+    rig.run(&cat(&[write_label(stale, 1), wait_eq(stale, 1), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(rig.skip(name::WAIT_WORD_CPU_REWRITTEN), 0);
+    assert_eq!(rig.counts().draws, 1);
 }
 
 #[test]
@@ -514,6 +545,20 @@ fn native_frame_predicated_draws_are_counted_and_named() {
     rig.run(&cat(&[draw.clone(), pkt(op::SET_PREDICATION, &[1 << 16, lo(BASE), hi(BASE), 4]), draw]));
     assert_eq!(rig.counts().draws, 2);
     assert_eq!(rig.skip(name::PREDICATION_NOT_APPLIED), 1, "only the draw after SET_PREDICATION");
+}
+
+#[test]
+fn a_proven_fill_dispatch_wrote_its_filled_range_not_the_whole_binding() {
+    use super::compute::{GuestRange, bytes_written};
+    let r = |base, len| GuestRange { base, len };
+    let placed = r(0x1000, 0x900);
+    // Not a proven fill, or a fill that does not start where the binding does or reaches past it: the whole binding.
+    assert_eq!(bytes_written(placed, None), placed);
+    assert_eq!(bytes_written(placed, Some(r(0x1100, 0x100))), placed);
+    assert_eq!(bytes_written(placed, Some(r(0x1000, 0xA00))), placed);
+    // A proven fill of the start of the binding: its range alone (an earlier proven fill of the rest stands).
+    assert_eq!(bytes_written(placed, Some(r(0x1000, 0x100))), r(0x1000, 0x100));
+    assert_eq!(bytes_written(placed, Some(placed)), placed);
 }
 
 #[test]

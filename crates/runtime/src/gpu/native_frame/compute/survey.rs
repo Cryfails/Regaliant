@@ -275,9 +275,10 @@ impl SeamCompute {
                         (u64::from(w[0]) | (u64::from(w[1]) << 32), res.proven_extent.map(u64::from))
                     } else {
                         let v = Vsharp::decode(&w);
-                        (v.base, v.byte_size())
+                        (v.base, super::table_vsharp_bytes(&v))
                     };
                     match super::table_entries(res.dwords.len() == 2, res.written, bytes) {
+                        Err(super::refusal::IMAGE_TABLE_EXTENT) if res.dwords.len() == 2 => {}
                         Err(n) => out.push(Reason::own(n)),
                         Ok(n) => {
                             let uses = image_uses.get(i).copied().unwrap_or_default();

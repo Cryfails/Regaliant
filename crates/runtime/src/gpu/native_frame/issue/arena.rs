@@ -770,14 +770,16 @@ pub struct GpuArena {
     /// frame space and the frame's own load).
     vers: Arc<PageVersions>,
     save_holes: Vec<(String, u64)>,
+    /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero.
+    nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
     cpu_vers: Arc<Vec<CpuVer>>,
     /// The version (`cpu_vers` index) each page holds on the device after a replay swap (`cpu_page`); a page absent holds the
     /// bytes the frame loaded. The blocks of these pages are sent again when the next frame loads.
     cpu_dev: std::sync::Mutex<HashMap<u64, u32>>,
-    /// The GPU image texels the save holds for the frame (`gimg-<i>.bin`), by base: only for saved frame 0 as the first
-    /// frame of the arena (the session's start), else empty.
-    gpu_images: HashMap<u64, SavedTexels>,
+    /// The GPU image texels the save holds for the session's first frame (`gimg-<i>.bin`), by base, several images at a base in
+    /// the file's order; empty after that frame and for a save with none.
+    gpu_images: HashMap<u64, Vec<SavedTexels>>,
     /// What the frames of the session after the first carry of the texels in `gpu_images` (they are the session's start; the device
     /// holds them from then on, nothing loads them again): a skipped command of an earlier frame that may have written anywhere,
     /// the guest memory refused or skipped commands wrote, the surfaces they named, and the surfaces a command of an earlier
@@ -861,6 +863,7 @@ impl GpuArena {
             host: host.clone(),
             vers: host.versions(),
             save_holes: Vec::new(),
+            nonres: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
             gpu_images: HashMap::new(),
@@ -952,6 +955,8 @@ impl GpuArena {
         self.table = Arc::new(LiveTable::new(self.runs_table.clone(), live));
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
+        self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
+        self.nonres.sort_unstable();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
         // What wrote guest memory since the session started, besides the commands the image store records (`GpuCarry::memory`):
         // the frame before's device writes (`dirty`, which holds a write of unknown extent as the whole arena), the blocks whose
@@ -986,11 +991,15 @@ impl GpuArena {
             Ok(None) => self.carry.cpu_unknown = true,
             Err(e) => return Err(e),
         }
-        // The images were read at the hold that starts saved frame 0: they are the contents of a session that starts there. The
-        // device holds them from then on and they are loaded once (a frame after the first keeps the texels in memory, and
-        // `gpu_image` hands one out only for a surface nothing wrote since: `carry_frame`).
-        if let (0, true) = (frame, first_load) {
-            self.gpu_images = save.gpu_images(0)?.unwrap_or_default().into_iter().map(|t| (t.base, t)).collect();
+        // The images were read at the hold that starts each saved frame: they are the contents of a session that starts there (the
+        // first frame the arena loads: frame 0 of a run of every frame, or the one frame a run of one names). The device holds
+        // them from then on and they are loaded once (a frame after the first keeps the texels in memory, and `gpu_image` hands
+        // one out only for a surface nothing wrote since: `carry_frame`).
+        if first_load {
+            self.gpu_images.clear();
+            for t in save.gpu_images(frame)?.unwrap_or_default() {
+                self.gpu_images.entry(t.base).or_default().push(t);
+            }
         }
         self.subs.clear();
         self.written = Arc::new(Written::tracked(self.vers.clone()));
@@ -1151,6 +1160,27 @@ impl Arena for GpuArena {
         Ok(())
     }
 
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if out.len() as u64 != r.len {
+            return Err("arena_read_length");
+        }
+        let end = r.base.saturating_add(r.len);
+        let first = self.nonres.partition_point(|s| s.1 <= r.base);
+        let mut at = r.base;
+        for &(lo, hi) in self.nonres[first..].iter().take_while(|s| s.0 < end) {
+            let (lo, hi) = (lo.max(r.base), hi.min(end));
+            if at < lo {
+                self.read(GuestRange { base: at, len: lo - at }, &mut out[(at - r.base) as usize..(lo - r.base) as usize])?;
+            }
+            out[(lo - r.base) as usize..(hi - r.base) as usize].fill(0);
+            at = hi;
+        }
+        if at < end {
+            self.read(GuestRange { base: at, len: end - at }, &mut out[(at - r.base) as usize..])?;
+        }
+        Ok(())
+    }
+
     fn read_stand_in(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != r.len {
             return Err("arena_read_length");
@@ -1201,7 +1231,14 @@ impl Arena for GpuArena {
         if self.carry.written.contains(&base) {
             return None;
         }
-        self.gpu_images.get(&base)
+        self.gpu_images.get(&base).and_then(|v| v.first())
+    }
+
+    fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        if self.carry.written.contains(&base) {
+            return None;
+        }
+        self.gpu_images.get(&base).and_then(|v| v.iter().find(|t| fits(t)))
     }
 
     fn gpu_image_dirty(&self, r: GuestRange) -> bool {

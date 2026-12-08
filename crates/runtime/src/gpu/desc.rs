@@ -102,6 +102,13 @@ impl Vsharp {
         Some(self.extent())
     }
 
+    /// Whether the V# does not check the byte offset of an access although it holds records: RDNA2 ISA 8.1, Table 35, OOB_SELECT 1
+    /// (`index >= NumRecords` only) and 2 (`NumRecords == 0` only). An access at any byte offset is in range on the hardware then
+    /// (the engine binds the bytes the V# states and a lane outside them names itself, `ADDR_RANGE_UNCHECKED`).
+    pub fn unchecked(&self) -> bool {
+        self.num_records != 0 && (self.oob_select == 1 || self.oob_select == 2)
+    }
+
     /// Bytes the descriptor describes (whatever its range check).
     pub fn extent(&self) -> u64 {
         if self.counts_records() { self.num_records as u64 * self.stride as u64 } else { self.num_records as u64 }
@@ -193,6 +200,19 @@ mod tests {
         }
         // No records: out of bounds everywhere under every check.
         assert_eq!(Vsharp::decode(&[0, 0, 0, 2 << 28]).byte_size(), Some(0));
+    }
+
+    /// RDNA2 ISA 8.1 Table 35: OOB_SELECT 1 and 2 do not check the byte offset of an access, so a V# with records and one of those
+    /// selects is `unchecked`; 0 and 3 check it, and a V# with no records is out of range for every access (checked, not unchecked).
+    #[test]
+    fn only_selects_one_and_two_with_records_leave_the_byte_offset_unchecked() {
+        let v = |oob: u32, records: u32| Vsharp::decode(&[0, 16 << 16, records, oob << 28]);
+        for (oob, records, unchecked) in [(0, 8, false), (1, 8, true), (2, 8, true), (3, 8, false), (1, 0, false), (2, 0, false), (3, 0, false)] {
+            assert_eq!(v(oob, records).unchecked(), unchecked, "oob {oob} records {records}");
+        }
+        // The extent the engine binds for it is the bytes the V# states (records of the stride for select 1, bytes for select 2).
+        assert_eq!(v(1, 8).extent(), 128);
+        assert_eq!(v(2, 8).extent(), 8);
     }
 }
 

@@ -29,16 +29,52 @@ pub(super) struct Homes {
     spans: Vec<(u64, u64, u64)>,
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
-    /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
-    pub(super) queries: [u64; 3],
-    /// The layers asked about, by verdict: the arena's, the image's, refused.
-    pub(super) verdicts: [u64; 3],
-    /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
-    pub(super) readers: Vec<(u64, u64)>,
 }
 
-/// The most readers kept (a frame asks about 20 thousand; the rest is not looked at, and the count says so).
-const READERS_KEPT: usize = 1 << 18;
+/// Whether the census tool asked for the frame's counts (`--native-replay`: `images::census_counts_on`). The game never sets it. Read once a
+/// frame, at its start (`Counts::new_frame`), never per query.
+static CENSUS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The census tool asks for the counts of every frame from now on (the sync line of `ImageStore::fill_notes`).
+pub(super) fn ask_for_counts() {
+    CENSUS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The frame's census counts of the buffer readers' queries, for the census tool only (`sync_line`). A native engine does not count its
+/// own queries: when the tool has not asked (`on` false, fixed for the frame), a query reads this one plain field and writes nothing. When
+/// it has, each count is one plain add: the store is used by one queue thread at a time (the walk's baton), so nothing is shared.
+#[derive(Default)]
+pub(super) struct Counts {
+    /// The tool asked for this frame's counts.
+    on: bool,
+    /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
+    queries: [std::cell::Cell<u64>; 3],
+    /// The layers asked about, by verdict: the arena's, the image's, refused.
+    verdicts: [std::cell::Cell<u64>; 3],
+}
+
+impl Counts {
+    fn bump(c: &[std::cell::Cell<u64>; 3], i: usize) {
+        c[i].set(c[i].get() + 1);
+    }
+
+    fn get(c: &[std::cell::Cell<u64>; 3]) -> [u64; 3] {
+        [0, 1, 2].map(|i| c[i].get())
+    }
+
+    /// A new frame: the counts start again, and whether they are kept is read once (one relaxed load a frame).
+    pub(super) fn new_frame(&mut self) {
+        self.on = CENSUS.load(std::sync::atomic::Ordering::Relaxed);
+        for c in self.queries.iter().chain(self.verdicts.iter()) {
+            c.set(0);
+        }
+    }
+
+    /// Whether the counts are kept this frame.
+    pub(super) fn on(&self) -> bool {
+        self.on
+    }
+}
 
 /// Where the newest bytes of one layer of a surface are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,12 +171,13 @@ impl NativeImages {
     /// Where the newest bytes of layer `layer` of the surface at `base` are, and whether the image's can be given. See the module doc.
     fn layer_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
         let v = self.layer_verdict_of(arena, base, e, layer);
-        let mut h = self.homes.lock();
-        h.verdicts[match v {
-            Verdict::Arena => 0,
-            Verdict::Image => 1,
-            Verdict::Refuse(_) => 2,
-        }] += 1;
+        if self.counts.on {
+            Counts::bump(&self.counts.verdicts, match v {
+                Verdict::Arena => 0,
+                Verdict::Image => 1,
+                Verdict::Refuse(_) => 2,
+            });
+        }
         v
     }
 
@@ -283,12 +320,20 @@ impl NativeImages {
         // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
         // hold yet may own: kept for when one is made (`early_readers_named`).
         let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
-        let mut h = self.homes.lock();
-        h.queries[0] += 1;
-        h.queries[1] += met as u64;
-        h.queries[2] += owed as u64;
-        if keep && h.readers.len() < READERS_KEPT {
-            h.readers.push((r.base, end));
+        if self.counts.on {
+            Counts::bump(&self.counts.queries, 0);
+            if met {
+                Counts::bump(&self.counts.queries, 1);
+            }
+            if owed {
+                Counts::bump(&self.counts.queries, 2);
+            }
+        }
+        // Kept without a cap: one (u64, u64) per buffer reader of the frame that met no surface and no write, so the list is as long as the
+        // frame's own reader count (about 20 thousand: 320 KiB) and is emptied with the frame's end. One owner at a time (the store is used by
+        // one queue thread at a time, the walk's baton): a plain push, no lock.
+        if keep {
+            self.readers.borrow_mut().push((r.base, end));
         }
         owed
     }
@@ -304,7 +349,7 @@ impl NativeImages {
             return;
         }
         let hi = lo.saturating_add(len);
-        let n = self.homes.lock().readers.iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
+        let n = self.readers.borrow().iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
             io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
         }
@@ -470,10 +515,10 @@ impl NativeImages {
 
     /// The frame's sync line for the census (`ImageStore::fill_notes`).
     pub(super) fn sync_line(&self) -> String {
-        let h = self.homes.lock();
+        let (q, v) = (Counts::get(&self.counts.queries), Counts::get(&self.counts.verdicts));
         format!(
             "guest_syncs: {} images, {} layers, {} guest bytes; buffer readers asked {}, over a registered surface {}, owing {}; layers judged: arena's {}, image's {}, refused {}",
-            self.syncs[0], self.syncs[1], self.syncs[2], h.queries[0], h.queries[1], h.queries[2], h.verdicts[0], h.verdicts[1], h.verdicts[2]
+            self.syncs[0], self.syncs[1], self.syncs[2], q[0], q[1], q[2], v[0], v[1], v[2]
         )
     }
 }
@@ -624,6 +669,93 @@ mod tests {
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
         assert_eq!(s.sync_to_arena_of(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, all), Ok(0));
         assert!(rec.0.is_empty(), "{:?}", rec.0);
+        done(s);
+    }
+
+    /// The census counts are the census tool's: with no ask the queries and layer verdicts write no count (the sync line is not even made),
+    /// with it they count as before (queries asked, over a surface, owing; layers judged by verdict); the kept readers are kept either way.
+    #[test]
+    fn the_census_counts_only_when_asked() {
+        let (mut s, a, ss) = store(|_| {});
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        let over = GuestRange { base: BASE, len: 2 * ss };
+        let off = GuestRange { base: 0x4000_0000, len: 64 };
+        s.counts.on = false; // (a test of the replay tool in this process may have asked)
+        assert!(!s.counts.on() && s.fill_notes().iter().all(|l| !l.starts_with("guest_syncs")), "off by default: no sync line");
+        assert!(s.guest_sync_owed_of(&a, over) && !s.guest_sync_owed_of(&a, off));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        assert_eq!((Counts::get(&s.counts.queries), Counts::get(&s.counts.verdicts)), ([0; 3], [0; 3]), "nothing counted when not asked");
+        assert_eq!(s.readers.borrow().as_slice(), &[(off.base, off.base + 64)], "the unmet reader is kept all the same");
+        s.counts.on = true;
+        assert!(s.guest_sync_owed_of(&a, over) && !s.guest_sync_owed_of(&a, off));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        assert_eq!(Counts::get(&s.counts.queries), [2, 1, 1]);
+        // Two layers judged by `verdicts`, and the owed query judged its layers too.
+        assert!(Counts::get(&s.counts.verdicts)[1] >= 2 && Counts::get(&s.counts.verdicts)[0] == 0);
+        let line = s.fill_notes().pop().unwrap();
+        assert!(line.contains("buffer readers asked 2, over a registered surface 1, owing 1;"), "{line}");
+        s.counts.new_frame();
+        assert_eq!(Counts::get(&s.counts.queries), [0; 3]);
+        done(s);
+    }
+
+    /// Needs nothing but the CPU: `cargo test ... the_query_path_costs -- --ignored --nocapture`. The reader query path at 20 thousand queries
+    /// a frame (a debug build: read the ratios, not the nanoseconds): counts off against on, and the kept list's push without a lock against
+    /// the lock round 12 took per kept reader.
+    #[test]
+    #[ignore]
+    fn the_query_path_costs() {
+        use std::time::Instant;
+        const N: u64 = 20_000;
+        const ROUNDS: u32 = 50;
+        let (mut s, a, ss) = store(|_| {});
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        // Half the queries over the surface (owing), half over nothing (kept).
+        let qs: Vec<GuestRange> = (0..N).map(|i| if i % 2 == 0 { GuestRange { base: BASE + (i % 64) * 16, len: 16 } } else { GuestRange { base: 0x4000_0000 + i * 64, len: 64 } }).collect();
+        let run = |s: &mut NativeImages, on: bool| {
+            let mut best = f64::MAX;
+            for _ in 0..ROUNDS {
+                s.counts.on = on;
+                s.readers.get_mut().clear();
+                let t = Instant::now();
+                let mut owed = 0u64;
+                for q in &qs {
+                    owed += u64::from(s.guest_sync_owed_of(&a, *q));
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e9 / N as f64);
+                assert_eq!(owed, N / 2);
+            }
+            best
+        };
+        let (off, on) = (run(&mut s, false), run(&mut s, true));
+        // The kept list alone: a lock and a push (round 12) against a push.
+        let m = parking_lot::Mutex::new(Vec::<(u64, u64)>::with_capacity(N as usize));
+        let r = std::cell::RefCell::new(Vec::<(u64, u64)>::with_capacity(N as usize));
+        let atomics = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+        let (mut locked, mut plain, mut atomic) = (f64::MAX, f64::MAX, f64::MAX);
+        for _ in 0..ROUNDS {
+            m.lock().clear();
+            let t = Instant::now();
+            for i in 0..N {
+                m.lock().push((i, i + 1));
+            }
+            locked = locked.min(t.elapsed().as_secs_f64() * 1e9 / N as f64);
+            r.borrow_mut().clear();
+            let t = Instant::now();
+            for i in 0..N {
+                r.borrow_mut().push((i, i + 1));
+            }
+            plain = plain.min(t.elapsed().as_secs_f64() * 1e9 / N as f64);
+            let t = Instant::now();
+            for i in 0..N {
+                for c in &atomics {
+                    c.fetch_add(i & 1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            atomic = atomic.min(t.elapsed().as_secs_f64() * 1e9 / N as f64);
+        }
+        println!("QUERY PATH (debug build, best of {ROUNDS} rounds of {N}): counts off {off:.1} ns/query, counts on {on:.1} ns/query");
+        println!("KEPT LIST per reader: lock+push {locked:.1} ns, push {plain:.1} ns; three relaxed atomic adds {atomic:.1} ns");
         done(s);
     }
 
@@ -1007,7 +1139,7 @@ mod tests {
                 assert_eq!(s.syncs, [1, u64::from(layers), total]);
                 s.surfaces.clear();
                 unsafe {
-                    c.device.device_wait_idle().ok();
+                    c.wait_idle();
                     c.device.destroy_image(image, None);
                     c.device.free_memory(memory, None);
                 }

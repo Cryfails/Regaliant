@@ -2723,6 +2723,22 @@ impl Ctx {
         unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }
     }
 
+    /// `vkDeviceWaitIdle` with every queue held. The Vulkan specification, vkDeviceWaitIdle, "Host Synchronization": "Host access to all
+    /// VkQueue objects created from device that are not created with VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR must be
+    /// externally synchronized" (and vkQueueSubmit / vkQueueSubmit2: "Host access to queue must be externally synchronized if it was not
+    /// created with VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR"). Source: the Vulkan reference pages vkDeviceWaitIdle(3) and
+    /// vkQueueSubmit2(3), registry.khronos.org/vulkan/specs/latest/man/html/ (fetched 2026-12-08). The port creates no queue with that bit, so a
+    /// thread that waits for the whole device cannot do it while another thread submits (a submit and a wait for idle at once lost the device,
+    /// or returned work that was not done). Queue locks are taken in the order main, present, compute, copy; no other path holds two. Cost:
+    /// none on a frame path (teardown and tests only).
+    pub fn wait_idle(&self) {
+        let _main = self.queue.lock();
+        let _present = self.present_queue.as_ref().map(|q| q.lock());
+        let _compute = self.compute.as_ref().map(|q| q.queue.lock());
+        let _copy = self.copy.as_ref().map(|q| q.queue.lock());
+        unsafe { self.device.device_wait_idle().ok() };
+    }
+
     /// Submits command buffers that execute in order (binary semaphores).
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();

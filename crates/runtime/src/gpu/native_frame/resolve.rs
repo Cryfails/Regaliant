@@ -1166,6 +1166,7 @@ mod tests {
     fn the_resolve_on_the_device() {
         use super::super::bindless::{Key, Purpose, Value};
         use super::super::issue::seam::Recorder;
+        let _one_stream = super::super::bindless::one_stream();
         crate::gpu::vk::init().unwrap();
         let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
         let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
@@ -1260,6 +1261,7 @@ mod tests {
         use super::super::bindless::{Key, Value, border_word};
         use super::super::images::BORDER_INT;
         use super::super::issue::seam::Recorder;
+        let _one_stream = super::super::bindless::one_stream();
         crate::gpu::vk::init().unwrap();
         let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
         let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
@@ -1347,6 +1349,7 @@ mod tests {
     fn the_args_job_on_the_device() {
         use super::super::issue::seam::Recorder;
         use rdna::kernels as k;
+        let _one_stream = super::super::bindless::one_stream();
         crate::gpu::vk::init().unwrap();
         let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
         let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();

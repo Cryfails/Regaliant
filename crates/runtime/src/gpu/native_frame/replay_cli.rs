@@ -301,6 +301,8 @@ pub fn replay_main(args: &[String]) -> i32 {
 }
 
 fn replay(a: &ReplayArgs) -> Result<(), String> {
+    // The census tool: the image stores count the frame's guest-sync queries for its text (the game never asks, and then they count nothing).
+    super::images::census_counts_on();
     // The save load's phases (one line after the first frame's map, `save_load_line`).
     let mut laps = Laps::new();
     let save = Arc::new(Save::open(&a.save)?);

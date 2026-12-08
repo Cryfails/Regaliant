@@ -167,9 +167,7 @@ fn stats(ms: &[f64]) -> Option<(f64, f64, f64)> {
 /// here), then `loops` timed runs.
 pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRun, String> {
     let save = host.save().clone();
-    let path = save.trace_path(i);
-    let bytes = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let records = trace::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let records = save.records(i)?;
     // Each queue starts from the registers the old core had at the frame's start; an NFSAVE1 save has none (a named hole).
     let seeds = save.regs(i)?;
     let one = |host: &Arc<FileHost>| -> Result<trace::ReplayReport, String> {
@@ -257,7 +255,8 @@ fn save_load_line(laps: &Laps, save: &Save) -> String {
     let phases = laps.0.iter().map(|(n, s)| format!("{n} {s:.1} s")).collect::<Vec<_>>().join(", ");
     let total: f64 = laps.0.iter().map(|(_, s)| s).sum();
     format!(
-        "save load {total:.1} s: {phases}; read {files} files and {bytes} bytes in {read_s:.1} s (summed over threads), {blocks} blocks inflated and hashed in {inflate_s:.1} s (summed)"
+        "save load {total:.1} s: {phases}; read {files} files and {bytes} bytes in {read_s:.1} s (summed over threads), {blocks} blocks inflated and hashed in {inflate_s:.1} s (summed); {}",
+        save.converted_waits_text()
     )
 }
 

@@ -861,8 +861,7 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, a7: Option<&Pat
     let map_ms = t0.elapsed().as_secs_f64() * 1e3;
     let gpu_holes: BTreeSet<u64> = save.meta.holes[frame].iter().filter(|(n, _)| n == "gpu_image_contents").map(|(_, a)| *a).collect();
     let shared = Arc::new(Mutex::new(Census { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), cmds: Vec::new(), headers: HashMap::new(), gpu_holes }));
-    let bytes_trace = std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?;
-    let records = trace::parse(&bytes_trace)?;
+    let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
     host.reset(frame)?;
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
@@ -872,6 +871,7 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, a7: Option<&Pat
     let census = Arc::try_unwrap(shared).map_err(|_| "census still shared".to_string())?.into_inner();
     let index = a7.map(StoreIndex::load);
     let mut head = format!("# census frame {frame} of {} (screen {}); {} blocks, {:.1} MiB mapped from the save in {map_ms:.0} ms\n", save.dir.display().to_string().rsplit(['/', '\\']).next().unwrap_or(""), save.meta.screen, blocks, bytes as f64 / 1048576.0);
+    let _ = writeln!(head, "{}", save.converted_waits_text());
     match &seeds {
         Some(q) => {
             let _ = writeln!(head, "registers seeded from regs-{frame}.bin ({} queues); reg_not_in_frame = neither seeded nor written", q.len());

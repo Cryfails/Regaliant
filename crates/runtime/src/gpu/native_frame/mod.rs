@@ -321,6 +321,20 @@ pub mod name {
     pub const RELEASE_MEM_GDS_DATA: &str = "release_mem_gds_data";
     pub const RELEASE_MEM_OUTSIDE_MEMORY: &str = "release_mem_outside_memory";
     pub const WAIT_REG_UNMATCHED: &str = "wait_reg_unmatched";
+    /// A WAIT_REG_MEM whose memory-space field (control bits 5:4) is neither register (0) nor memory (1): the packet is not
+    /// carried out and the walk goes on. The values 2 and 3 are not defined by a source the port holds.
+    pub const WAIT_SPACE_UNKNOWN: &str = "wait_space_unknown";
+    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is 1, write, wait, write register (`wr_wait_wr_reg`, defined by
+    /// AMD's PM4 headers for the prefetch parser and the compute engine only, with register addresses in dwords 2 and 3):
+    /// the register writes are not carried out because no source the port holds says what is written and when, and a
+    /// memory-space wait cannot carry the operation at all. The packet is refused and the walk goes on.
+    pub const WAIT_OP_WRITE_REG: &str = "wait_op_write_reg";
+    /// A WAIT_REG_MEM whose operation field is 2 (`wait_reg_mem_cond`, defined for the micro engine only): no source the
+    /// port holds says what the conditional form does. The packet is refused and the walk goes on.
+    pub const WAIT_OP_COND: &str = "wait_op_cond";
+    /// A WAIT_REG_MEM whose engine field (control bits 9:8) is not defined for the queue: 2 and 3 are defined by no engine,
+    /// 1 (prefetch parser) is defined for the graphics ring only. The packet is refused and the walk goes on.
+    pub const WAIT_ENGINE_UNKNOWN: &str = "wait_engine_unknown";
     pub const WAIT_LABEL_UNREADABLE: &str = "wait_label_unreadable";
     /// A wait that timed out on a word some reader queue wrote earlier (another queue is late, or the value never comes).
     pub const WAIT_TIMEOUT: &str = "wait_timeout";

@@ -119,6 +119,10 @@ pub mod refusal {
     pub const SPEC_DIFFERS: &str = "resource_spec_differs";
     /// A resource or scalar load whose descriptor dwords the plan cannot name (a run-time table entry).
     pub const DESC_UNRESOLVED: &str = "descriptor_unresolved";
+    /// A pointer a command reads or fetches through whose bits 63:48 are not zero (a V# in the user data where the program's
+    /// load expects a pointer, its stride and swizzle fields lie there): the RDNA 2 ISA defines no address for `s_load` there
+    /// (`Guest::ptr_addr`), so nothing is read and nothing is masked.
+    pub const POINTER_HIGH_BITS: &str = "pointer_bits_63_48_undefined";
     /// A descriptor or scalar-load word lies in guest memory the save does not prove (the hole's name is the save kind).
     pub const DESC_NOT_PROVEN: &str = "desc_not_proven";
     /// An image table's length is not proven: a V# with no range check, or a pointer the analysis saw no entry loaded through.
@@ -2163,7 +2167,7 @@ impl SeamCompute {
                         };
                         (v.base, size, v.stride, v.index_limit())
                     } else {
-                        (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
+                        (super::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32)?, global_extent(res), 0, u32::MAX)
                     };
                     // A global pointer the analysis does not bound is read and written by address (`Spec::addresses`): the program is
                     // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound
@@ -3024,7 +3028,7 @@ impl SeamCompute {
                     },
                     ResKind::Global => {
                         let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
-                        match global_extent(res).filter(|len| base.checked_add(*len).is_some()) {
+                        match global_extent(res).filter(|len| base.checked_add(*len).is_some() && base >> 48 == 0) {
                             Some(len) => Store::Buffer(GuestRange { base, len }),
                             None => Store::Unknown("dispatch_store_pointer"),
                         }

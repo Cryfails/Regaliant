@@ -1928,9 +1928,11 @@ pub(crate) struct T<'a> {
     /// The swizzled layout of the buffer instruction being translated (`mem::buffer_addr_swz`, `mem::raw_swizzle`): where dword `j` of the
     /// instruction's offset space lies in the resource's bound range. None: the linear layout (the access is as it was).
     pub swz: Option<Swz>,
-    /// The instruction is being translated for the lanes whose V# is swizzled or adds the thread id (`mem::swz_branch`): `buffer_addr` makes
-    /// the virtual offset and sets `swz`, and no access is made as a vector (its dwords are not adjacent).
+    /// The instruction is an access of an address-mode resource, one body for every layout (`mem::swz_unified`): `buffer_addr` makes the
+    /// virtual offset and sets `swz`, and the vector access is made by the lanes whose dwords are adjacent (`SwzUni::plain`) only.
     pub swz_side: bool,
+    /// `mem::vec_access` is asking `addr_ref` for the pointer of a vector access: a lane that makes none (`SwzUni::plain` false) names no hole for it.
+    pub vec_probe: bool,
     /// Each address-mode resource's address entry kind word, loaded once in the entry block.
     pub addr_kinds: HashMap<usize, Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
@@ -1996,6 +1998,20 @@ pub struct Swz {
     pub p0: Word,
     pub mult: Word,
     pub ok: Word,
+    /// Set by the buffer accesses of address-mode resources (`mem::buffer_addr_swz`), whose one body serves every layout.
+    pub uni: Option<SwzUni>,
+}
+
+/// What the one body of a buffer access needs beyond `Swz`, for the lanes of every layout (`mem::buffer_addr_swz`): the byte of virtual
+/// offset `off` is `p0 + (off >> vsh) * mult64`, with `vsh` 2 and `mult64` the dword step for a lane that is swizzled or adds the thread id,
+/// and `vsh` 0 and `mult64` 1 (the byte as given) for every other lane. `range64`: the bound range as u64. `plain`: neither swizzled nor
+/// ADD_TID (the lane that may make a vector access: its dwords are adjacent).
+#[derive(Clone, Copy)]
+pub struct SwzUni {
+    pub vsh: Word,
+    pub mult64: Word,
+    pub range64: Word,
+    pub plain: Word,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.
@@ -3789,6 +3805,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         buf_index_ok: None,
         swz: None,
         swz_side: false,
+        vec_probe: false,
         addr_kinds: HashMap::default(),
         vote: None,
         vote_ctr: None,

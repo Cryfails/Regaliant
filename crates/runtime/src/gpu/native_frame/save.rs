@@ -1095,8 +1095,10 @@ impl Collector {
 
     /// The unmapped spans of a texture: those inside a PRT aperture are non-resident pages, whose reads return zero (the
     /// title's `sceKernelSetPrtAperture`; RDNA 2 ISA, sampler word `blend_zero_prt`: "For PRT fetches, zero out texel if not
-    /// resident"; the same as a Vulkan sparse image's non-resident reads, `residencyNonResidentStrict`). They are recorded as
-    /// such (`Touch::nonresident`) and are no hole. Returns the first byte of the first span outside every aperture: that is
+    /// resident"; a Vulkan sparse image's non-resident reads are "as if the resource was populated with 0",
+    /// `residencyNonResidentStrict`). They are recorded as such (`Touch::nonresident`) and are no hole of the save; the replay keeps the
+    /// zero only where every fetch of the image has the proof (`ImageUses::prt_zero_ok`, `prt_zero_exact`) and names
+    /// `prt_nonresident_value_unproven` elsewhere. Returns the first byte of the first span outside every aperture: that is
     /// `texture_unmapped` (what the GPU returns there is not known).
     fn unresolved(&self, t: &mut Touch, gaps: &[(u64, u64)]) -> Option<u64> {
         let mut first = None;

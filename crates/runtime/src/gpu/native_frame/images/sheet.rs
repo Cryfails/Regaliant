@@ -424,7 +424,7 @@ fn run(dir: &Path, frame: usize, out: &Path) -> Result<(), String> {
     let host = Arc::new(FileHost::new(save.clone(), frame)?);
     let (blocks, bytes, problems) = map_frame(&save, frame)?;
     let shared = Arc::new(Mutex::new(Found::default()));
-    let records = trace::parse(&std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?)?;
+    let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
     host.reset(frame)?;
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();

@@ -1125,7 +1125,7 @@ fn work_list(src: &dsconfig::zar::Source, threads: usize) -> (Vec<Prog>, Vec<(us
 }
 
 /// The process's committed private bytes.
-fn private_bytes() -> u64 {
+pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };

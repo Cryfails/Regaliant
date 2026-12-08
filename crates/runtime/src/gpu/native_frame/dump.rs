@@ -120,7 +120,7 @@ pub struct Converted {
 }
 
 /// Vulkan spec, 16-bit floating-point numbers: 1 sign bit, 5 exponent bits (bias 15), 10 mantissa bits.
-fn half(b: u16) -> f32 {
+pub(super) fn half(b: u16) -> f32 {
     let (s, e, m) = ((b >> 15) & 1, ((b >> 10) & 31) as i32, (b & 1023) as f32);
     let v = match e {
         0 => m * 2f32.powi(-24),
@@ -137,7 +137,7 @@ fn half(b: u16) -> f32 {
 }
 
 /// Vulkan spec, unsigned 11-bit (6 mantissa bits) and 10-bit (5 mantissa bits) floating-point numbers: 5 exponent bits.
-fn ufloat(bits: u32, mant_bits: u32) -> f32 {
+pub(super) fn ufloat(bits: u32, mant_bits: u32) -> f32 {
     let (e, m) = (((bits >> mant_bits) & 31) as i32, (bits & ((1 << mant_bits) - 1)) as f32);
     let scale = (1u32 << mant_bits) as f32;
     match e {

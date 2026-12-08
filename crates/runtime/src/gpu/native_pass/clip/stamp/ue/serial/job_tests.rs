@@ -506,8 +506,12 @@ fn a_busy_slot_refuses_and_nothing_waits() {
 fn a_slot_read_while_it_is_written_is_never_torn() {
     guest(|_| {
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // Records stored so far. A writer thread can start late on a loaded machine; the reader's pass count must not
+        // run out before there is anything to read.
+        let stored = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let writers: Vec<_> = (0..2u64).map(|which| {
             let stop = stop.clone();
+            let stored = stored.clone();
             std::thread::spawn(move || {
                 let mut n = 1u64;
                 while !stop.load(Relaxed) {
@@ -518,13 +522,17 @@ fn a_slot_read_while_it_is_written_is_never_torn() {
                     };
                     let Ok(ring) = scan(E) else { continue };
                     let at = which as usize * 3;
-                    let _ = store(E, at, ring[at].0, &record);
+                    if store(E, at, ring[at].0, &record).is_ok() { stored.fetch_add(1, Relaxed); }
                     n += 1;
                 }
             })
         }).collect();
         let mut seen = 0;
-        for _ in 0..200_000 {
+        let started = std::time::Instant::now();
+        let mut passes = 0u64;
+        // At least 200_000 passes, and on until a record has been read (or ten seconds).
+        while passes < 200_000 || (seen == 0 && started.elapsed() < Duration::from_secs(10)) {
+            passes += 1;
             let Ok(ring) = scan(E) else { continue };
             for (_, kick) in ring.iter() {
                 let Some(kick) = kick else { continue };
@@ -535,7 +543,7 @@ fn a_slot_read_while_it_is_written_is_never_torn() {
         }
         stop.store(true, Relaxed);
         for writer in writers { writer.join().unwrap(); }
-        assert!(seen > 0, "the reader never saw a record");
+        assert!(seen > 0, "the reader never saw a record: {passes} passes, {} records stored", stored.load(Relaxed));
     });
 }
 

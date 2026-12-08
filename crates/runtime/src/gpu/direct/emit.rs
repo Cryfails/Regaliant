@@ -65,6 +65,12 @@ pub(crate) struct State {
     pub depth_bounds: [u32; 2],
     pub depth_clamp: bool,
     pub depth_clip: bool,
+    /// The clip volume is -w <= z <= w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF clear), not 0 <= z <= w.
+    pub clip_negative_one: bool,
+    /// The provoking vertex of a primitive is its last (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST), not its first.
+    pub provoking_last: bool,
+    /// The depth clamp range when it is not the viewport's (PA_SC_VPORT_ZMIN_0 and ZMAX_0 as f32 bits).
+    pub clamp_range: Option<[u32; 2]>,
     pub stencil_test: bool,
     /// Front, then back.
     pub stencil: [StencilFace; 2],
@@ -137,7 +143,7 @@ impl State {
             line_width: state.line_width, depth_bias_enable: state.depth_bias_enable, depth_bias: state.depth_bias,
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip,
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, clamp_range: None,
             stencil_test: state.stencil_test, stencil: state.stencil,
             samples: state.samples, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
@@ -161,7 +167,7 @@ impl State {
             line_width: emission.line_width, depth_bias_enable: raster.bias_on, depth_bias: raster.bias.unwrap_or([0; 3]),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip,
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, clamp_range: None,
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
@@ -185,9 +191,22 @@ impl State {
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
         let vp = self.viewport.0.map(f32::from_bits);
         if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0
-            || !(0.0..=1.0).contains(&vp[4]) || !(0.0..=1.0).contains(&vp[5])
         {
             return Err("dynamic.state.viewport");
+        }
+        // Valid usage of vkCmdSetViewport and vkCmdSetDepthBounds: the depth ranges are within [0, 1] unless
+        // VK_EXT_depth_range_unrestricted is enabled.
+        let unit = |v: f32| (0.0..=1.0).contains(&v);
+        if !caps.depth_range_unrestricted {
+            if !unit(vp[4]) || !unit(vp[5]) {
+                return Err("dynamic.state.viewport");
+            }
+            if self.depth_bounds_test && !self.depth_bounds.iter().all(|&b| unit(f32::from_bits(b))) {
+                return Err("dynamic.state.depth_bounds");
+            }
+            if self.clamp_range.is_some_and(|r| !r.iter().all(|&b| unit(f32::from_bits(b)))) {
+                return Err("dynamic.state.depth_clamp_range");
+            }
         }
         let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
         if !fits(self.scissor.offset.x, self.scissor.extent.width) || !fits(self.scissor.offset.y, self.scissor.extent.height) {
@@ -207,6 +226,9 @@ impl State {
         if (!caps.depth_bounds && self.depth_bounds_test)
             || (!caps.depth_clamp && self.depth_clamp)
             || (!caps.depth_clip && self.depth_clip == self.depth_clamp)
+            || (!caps.depth_clip_control && self.clip_negative_one)
+            || (!caps.provoking_last && self.provoking_last)
+            || (!caps.depth_clamp_control && self.clamp_range.is_some())
             || (!caps.alpha_to_one && self.alpha_to_one)
             || (!caps.logic_op && self.logic_enable)
             || (!caps.fill_mode_non_solid && self.polygon_mode != vk::PolygonMode::FILL)
@@ -269,6 +291,15 @@ impl State {
         }
         if caps.depth_clip {
             change!(depth_clip => C::Extension(S::DepthClip(self.depth_clip.into())));
+        }
+        if caps.depth_clip_control {
+            change!(clip_negative_one => C::Extension(S::DepthClipNegativeOneToOne(self.clip_negative_one.into())));
+        }
+        if caps.provoking_last {
+            change!(provoking_last => C::Extension(S::ProvokingVertex(if self.provoking_last { vk::ProvokingVertexModeEXT::LAST_VERTEX } else { vk::ProvokingVertexModeEXT::FIRST_VERTEX })));
+        }
+        if caps.depth_clamp_control {
+            change!(clamp_range => C::Extension(S::DepthClampRange(self.clamp_range)));
         }
         change!(stencil_test => C::StencilTest(self.stencil_test));
         for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {

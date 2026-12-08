@@ -7,6 +7,7 @@
 //! port. Run: `cargo test --release -p dsport rl_probe -- --ignored --nocapture`.
 #![allow(clippy::all)]
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
@@ -1163,10 +1164,10 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
                 println!("spirv-val shader {i}: {:?}", o.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string())));
             }
         }
-        let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
+        let sm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Test), "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main");
         let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
-        let p = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines {i}: {e:?}"))?;
+        let p = dev.work_compute_pipelines(vk::PipelineCache::null(), &ci, None, Site::Test).map_err(|(_, e)| format!("create_compute_pipelines {i}: {e:?}"))?;
         pipes.push(p[0]);
         dev.destroy_shader_module(sm, None);
     }
@@ -1523,8 +1524,8 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
         const TITLE_DCC: [u32; 8] = [0x10c1_2500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0010_ea7f];
         const TITLE_NODCC: [u32; 8] = [0x1102_c700, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0, 0];
         const DCC_EN: u32 = 1 << 21;
-        let vsm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&build_rt_vs()), None), "rt vs")?;
-        let fsm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&build_rt_fs()), None), "rt fs")?;
+        let vsm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&build_rt_vs()), None, Site::Test), "rt vs")?;
+        let fsm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&build_rt_fs()), None, Site::Test), "rt fs")?;
         let rt_pl = ve(dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None), "rt pipeline layout")?;
         let gstages = [
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vsm).name(c"main"),
@@ -1542,7 +1543,7 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
         let cfmts = [vk::Format::R16G16B16A16_SFLOAT];
         let mut prc = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmts);
         let gci = [vk::GraphicsPipelineCreateInfo::default().stages(&gstages).vertex_input_state(&vin).input_assembly_state(&ia).viewport_state(&vps).rasterization_state(&rs).multisample_state(&ms).color_blend_state(&cbs).dynamic_state(&dst).layout(rt_pl).push_next(&mut prc)];
-        let gp = dev.create_graphics_pipelines(vk::PipelineCache::null(), &gci, None).map_err(|(_, e)| format!("create_graphics_pipelines: {e:?}"))?[0];
+        let gp = dev.work_graphics_pipelines(vk::PipelineCache::null(), &gci, None, Site::Test).map_err(|(_, e)| format!("create_graphics_pipelines: {e:?}"))?[0];
         let run_vars = |var: &[[u32; 8]; NV], w: u32, h: u32| -> R<()> {
             let mut written = vec![0u8; size0 as usize];
             std::ptr::copy_nonoverlapping(res_buf.ptr, written.as_mut_ptr(), size0 as usize);

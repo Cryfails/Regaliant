@@ -402,6 +402,12 @@ pub trait Recorder {
     /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
     /// (wait words, the display buffer). Costs one submit and one wait each call.
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+    /// Submits everything recorded and waits for it, so that memory the recorded work only needed until the GPU had read it can
+    /// be freed (`ImageStore::settled`). Called by the walk between two commands, outside a rendering instance, when the image
+    /// store holds more than its budget (`sched.rs` `HELD_BUDGET`). A recorder that never submits does nothing.
+    fn settle(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}
@@ -464,6 +470,24 @@ pub struct Unrun {
     pub ranged_cmds: Vec<u64>,
     /// The taint book of the run (see `taint.rs`).
     pub taint: super::taint::Taint,
+    /// Replay test tool (`--compare-gimg`), None otherwise: what each command the walk met is (`CmdNote`), by command key. Nothing
+    /// reads it but the comparison table; a live engine and a plain replay never set it.
+    pub notes: Option<std::collections::BTreeMap<u64, CmdNote>>,
+}
+
+/// One command of the walk as `--compare-gimg` names it.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct CmdNote {
+    /// The place in the walk's order (0 for the first command met).
+    pub order: u64,
+    /// `draw` or `dispatch`.
+    pub kind: &'static str,
+    /// The packet's guest address.
+    pub packet: u64,
+    /// The program: a draw's pair (code hashes of its stages and the shared store's key), a dispatch's code hash.
+    pub program: String,
+    /// What the consumer said of the command: `done`, `tainted` or the refusal name.
+    pub verdict: String,
 }
 
 impl Unrun {
@@ -614,6 +638,17 @@ impl<'a> UnrunBook<'a> {
     pub fn note_image(&mut self, r: GuestRange) {
         if let Some(u) = self.0.as_deref_mut() {
             u.note_image(r);
+        }
+    }
+
+    /// Names the program of the command the walk is at in the `--compare-gimg` table; nothing without a book or without the table.
+    /// `text` runs only when the table is on.
+    pub fn note_program(&mut self, text: impl FnOnce() -> String) {
+        if let Some(u) = self.0.as_deref_mut() {
+            let cmd = u.cmd;
+            if let Some(n) = u.notes.as_mut().and_then(|n| n.get_mut(&cmd)) {
+                n.program = text();
+            }
         }
     }
 
@@ -823,6 +858,27 @@ pub struct DumpFacts {
     pub start_holes: Vec<String>,
 }
 
+/// What `--compare-gimg` asks of the image store about the image built at a guest base.
+#[derive(Clone, Debug)]
+pub struct CompareFacts {
+    pub image: vk::Image,
+    pub format: vk::Format,
+    /// Every aspect of the image.
+    pub aspect: vk::ImageAspectFlags,
+    /// Size of level 0, mip levels and array layers the image was built with; a volume's depth (0: not a volume).
+    pub width: u32,
+    pub height: u32,
+    pub levels: u32,
+    pub layers: u32,
+    pub volume_depth: u32,
+    /// The commands (`At::cmd` keys; `Unrun::NO_CMD` for none) whose recorded work wrote any level or layer this frame.
+    pub writers: Vec<u64>,
+    /// A refused or skipped writer of some level or layer is not followed by a recorded write.
+    pub refused_writer: bool,
+    /// The surface's guest range (base, bytes) as the image store built it; None when `detile.rs` has no layout for it.
+    pub guest_range: Option<(u64, u64)>,
+}
+
 /// Lane D: surfaces from saved memory and registers. A surface is created at its first use and found again by its
 /// guest base, so a texture read after a target or a compute write in this frame is the same image. Contents of
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
@@ -1000,6 +1056,17 @@ pub trait ImageStore {
         let _ = (base, level, layer);
         None
     }
+    /// Replay test tool (`--compare-gimg`): the image built at `base` as a whole, with every command that wrote any of its levels
+    /// and layers this frame. None: no image at `base`, or the store keeps no writer log. None by default.
+    fn compare_facts(&self, base: u64) -> Option<CompareFacts> {
+        let _ = base;
+        None
+    }
+    /// Replay test tool (`--compare-gimg`): the images (by guest base) each command read through a texture this frame, by command
+    /// key. Empty by default and when the writer log is off.
+    fn command_reads(&self) -> std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> {
+        std::collections::BTreeMap::new()
+    }
     /// The frame-start holes of the target at `base` that are not named yet: its contents at the start of the frame, as
     /// far as the save does not prove them (unproven contents, DCC, depth, HTILE, stencil), each with the surface's
     /// whole area. A draw that reads the target's old contents names them. None by default.
@@ -1017,6 +1084,12 @@ pub trait ImageStore {
     fn carry_note(&self) -> Option<String> {
         None
     }
+    /// Bytes the store holds only until a submit has completed (host staging of uploads, a replaced plane scratch buffer): the walk settles when this passes its budget. 0 for a store that holds none.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+    /// A [`Recorder::settle`] completed: everything recorded so far has run, so what [`ImageStore::held_bytes`] counts is freed.
+    fn settled(&mut self, _rec: &mut dyn Recorder) {}
     /// The next frame of a session starts (every earlier frame was submitted and waited for): what was written is
     /// remembered, the frame's own record starts empty. Nothing by default.
     fn begin_frame(&mut self, f: &FrameStart) {
@@ -1100,6 +1173,12 @@ pub struct GraphicsProgram {
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
     /// refuses a target of another class (`mrt_class_mismatch`).
     pub mrt: MrtClasses,
+    /// The program's own objects (set layouts, push ranges): what a second form's fragment object is created against
+    /// (`forms`). None in a program a test built.
+    pub objects: Option<crate::gpu::native_pass::direct::store::PreparedObjects>,
+    /// Set on a second form (`forms::FormService`): the form's colour outputs, which the draw maps its attachments by instead of
+    /// the stage's stored form's (`StageIo::mrt_*`).
+    pub form: Option<super::super::forms::MrtMap>,
 }
 
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing
@@ -1107,6 +1186,12 @@ pub struct GraphicsProgram {
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
+    /// The second form of a pixel program a draw needs (`forms`): the same program with its colour outputs typed by the draw's
+    /// targets, or as the dual-source form. It is translated and created on first use, in the background, and kept for the
+    /// session only. A store with no service refuses by the name the draw had before forms existed.
+    fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
+        super::super::forms::Form::Refused(if req.key.dual { super::super::drawstate::refusal::BLEND_DUAL_SOURCE } else { super::super::draw::refusal::MRT_CLASS_MISMATCH })
+    }
     /// The content hashes of compute programs the store built with no shader object next to their code, from the
     /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an
     /// address no header names only if its code hashes to one of these.

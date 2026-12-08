@@ -120,6 +120,9 @@ impl DrawDevice for FakeDev {
     fn push_sgpr_bases(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, bases: [u32; 2]) {
         self.log.borrow_mut().push(format!("sgpr_pc {bases:?}"));
     }
+    fn set_attachment_locations(&mut self, _cb: vk::CommandBuffer, locations: &[u32]) {
+        self.log.borrow_mut().push(format!("locations {locations:?}"));
+    }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32) {
         let x = if instances == 1 { String::new() } else { format!(" x{instances}") };
         self.log.borrow_mut().push(format!("draw cb{} {vertices}{x}", cb.as_raw()));
@@ -331,7 +334,17 @@ thread_local! {
     static ASKED_SLOTS: RefCell<Vec<Option<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// The answer of the test store's `second_form`, and the keys it was asked for.
+    static FORM_ANSWER: RefCell<Option<super::super::forms::Form>> = const { RefCell::new(None) };
+    static ASKED_FORMS: RefCell<Vec<super::super::forms::FormKey>> = const { RefCell::new(Vec::new()) };
+}
+
 impl ShaderStore for Store {
+    fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
+        ASKED_FORMS.with(|a| a.borrow_mut().push(req.key));
+        FORM_ANSWER.with(|a| a.borrow().clone()).unwrap_or(super::super::forms::Form::Refused(refusal::MRT_CLASS_MISMATCH))
+    }
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         ASKED_SLOTS.with(|a| a.borrow_mut().push(key.instance_slot));
         self.0.clone()
@@ -356,6 +369,8 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         ps_early_tests: false,
         push: true,
         mrt: [None; 8],
+        objects: None,
+        form: None,
     })
 }
 
@@ -560,6 +575,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         fixed_end: 0,
         presence_at: None,
         mrt_split: 0,
+        form: None,
         mrt_classes: [0; 8],
         mrt_at: [0; 8],
         mrt_count: 0,
@@ -1422,12 +1438,56 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     // A raster op the register database does not name.
     expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
-    expect(&|r| set(r, 0x28810, 0), ds::refusal::CLIP_SPACE);
+    expect(&|r| set(r, 0x28810, 1 << 26), ds::refusal::CLIP_SPACE);
     expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
     // Stream output.
     expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
     // A render target index output.
     expect(&|r| set(r, 0x2881C, 1 << 18), ds::refusal::VS_OUT_LAYER);
+}
+
+#[test]
+fn the_clip_space_and_the_provoking_vertex_are_states_of_the_draw() {
+    let base = regs_with(0x10d0980000);
+    // The rig's viewport: z scale 1.0, offset 0.0, clip word with DX_CLIP_SPACE_DEF set.
+    let plain = state(&base, 1).unwrap();
+    assert!(!plain.clip_negative_one && !plain.provoking_last);
+    assert_eq!(plain.viewport.0.map(f32::from_bits)[4..], [0.0, 1.0]);
+    // DX_CLIP_SPACE_DEF clear: the clip volume is -w <= z <= w, and the transform is z = scale * z + offset with scale and
+    // offset the halves of the depth range: scale 0.5, offset 0.5 is the range [0, 1].
+    let mut neg = base.clone();
+    set(&mut neg, 0x28810, 0);
+    set(&mut neg, 0x2844C, 0.5f32.to_bits());
+    set(&mut neg, 0x28450, 0.5f32.to_bits());
+    let s = state(&neg, 1).unwrap();
+    assert!(s.clip_negative_one);
+    assert_eq!(s.viewport.0.map(f32::from_bits)[4..], [0.0, 1.0]);
+    // The provoking vertex.
+    let mut last = base.clone();
+    set(&mut last, 0x28814, targets::ctx(&base, 0x28814) | (1 << 19));
+    assert!(state(&last, 1).unwrap().provoking_last);
+}
+
+#[test]
+fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
+    let base = regs_with(0x10d0980000);
+    // Both Z clip disables: the clamp is on. PA_SC_VPORT_ZMIN_0 and ZMAX_0 as the rig's viewport range [0, 1]: the viewport's.
+    let mut clamp = base.clone();
+    set(&mut clamp, 0x28810, (1 << 19) | (3 << 26));
+    set(&mut clamp, 0x282D0, 0f32.to_bits());
+    set(&mut clamp, 0x282D4, 1f32.to_bits());
+    let s = state(&clamp, 1).unwrap();
+    assert!(s.depth_clamp && s.clamp_range.is_none());
+    // Another range: the draw's own, in the units of the registers.
+    set(&mut clamp, 0x282D0, 0.25f32.to_bits());
+    let s = state(&clamp, 1).unwrap();
+    assert_eq!(s.clamp_range.map(|r| r.map(f32::from_bits)), Some([0.25, 1.0]));
+    // An unordered range is not one; the clamp off in DB_RENDER_OVERRIDE is still refused.
+    set(&mut clamp, 0x282D0, 2f32.to_bits());
+    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_RANGE));
+    set(&mut clamp, 0x282D0, 0f32.to_bits());
+    set(&mut clamp, 0x2800C, 1 << 16);
+    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_OFF));
 }
 
 #[test]
@@ -2953,7 +3013,7 @@ fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragm
     // The slope factor is the scale / 16 of each face; the constant factor is the offset word.
     assert_eq!(front.depth_bias.map(f32::from_bits), [-1.1, 0.0, -2.0]);
     assert_eq!(back.depth_bias.map(f32::from_bits), [-1.1, 0.0, -1.1]);
-    assert!(ds::faces_commute(&front, true) && ds::faces_commute(&back, true));
+    assert!(ds::faces_commute(&front) && ds::faces_commute(&back));
     // The one-state forms still refuse or approximate: the draw's own state is the front face's bias, and the dual types differ.
     assert_eq!(state(&regs, 0).map(|s| s.cull), Ok(vk::CullModeFlags::NONE));
     let mut lines = regs.clone();
@@ -2977,21 +3037,28 @@ fn a_draw_whose_faces_have_other_state_is_two_draws_when_no_order_of_their_fragm
 
 #[test]
 fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
-    let commute = |regs: &Regs, float: bool| {
+    let commute = |regs: &Regs| {
         let sel = ColorSelect::of(regs, 0);
         let (t, facts) = targets::decode(regs, sel).unwrap();
-        ds::faces_commute(&state_of_faces(regs, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap(), float)
+        ds::faces_commute(&state_of_faces(regs, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap())
     };
     // The depth compare: the four ordered ones, EQUAL and NEVER leave the same depth whatever the order; ALWAYS and NOT_EQUAL do not.
     for (zfunc, ok) in [(0, true), (1, true), (2, true), (3, true), (4, true), (5, false), (6, true), (7, false)] {
-        assert_eq!(commute(&two_face_regs(zfunc), true), ok, "zfunc {zfunc}");
+        assert_eq!(commute(&two_face_regs(zfunc)), ok, "zfunc {zfunc}");
     }
-    // A fixed-point depth format rounds: not proven.
-    assert!(!commute(&two_face_regs(6), false));
+    // A fixed-point depth format (D16): the stored value is the format's conversion of the fragment's, which is non-decreasing and
+    // leaves the format's own values alone, so the same compares leave the same value whatever the order.
+    for (zfunc, ok) in [(0, true), (1, true), (2, true), (3, true), (4, true), (5, false), (6, true), (7, false)] {
+        let mut d16 = two_face_regs(zfunc);
+        set(&mut d16, 0x28040, 1);
+        set(&mut d16, 0x28B78, 0xF0);
+        assert!(ds::faces_differ(&d16, targets::ctx(&d16, 0x28814), Some(vk::Format::D16_UNORM)));
+        assert_eq!(commute(&d16), ok, "D16 zfunc {zfunc}");
+    }
     // A depth that is tested and not written changes nothing at all.
     let mut no_write = two_face_regs(7);
     set(&mut no_write, 0x28800, 2 | (7 << 4));
-    assert!(commute(&no_write, true));
+    assert!(commute(&no_write));
     // A colour written: the last fragment's, or a blend in order.
     let mut colour = two_face_regs(6);
     set(&mut colour, 0x28238, 0xF);
@@ -2999,21 +3066,44 @@ fn the_faces_of_a_draw_commute_only_when_the_state_cannot_show_their_order() {
     set(&mut colour, 0x28714, 0x4);
     let sel = ColorSelect::of(&colour, 1);
     let (t, facts) = targets::decode(&colour, sel).unwrap();
-    assert!(!ds::faces_commute(&state_of_faces(&colour, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap(), true));
+    assert!(!ds::faces_commute(&state_of_faces(&colour, &t, &facts, sel, false, Some(ds::FRONT_FACES_ONLY)).unwrap()));
     // The depth bounds test reads the depth the draw changes.
     let mut bounds = two_face_regs(6);
     set(&mut bounds, 0x28800, 2 | 4 | (6 << 4) | (1 << 3));
     set(&mut bounds, 0x28020, 0f32.to_bits());
     set(&mut bounds, 0x28024, 1f32.to_bits());
-    assert!(!commute(&bounds, true));
+    assert!(!commute(&bounds));
     // The stencil: a draw that changes it does not commute (the rig's stencil operations are not KEEP), one that cannot does.
     let mut stencil = regs_with_depth(0x10d0980000, 1 | 2 | 4 | (6 << 4), true);
     for (a, v) in [(0x28238, 0), (0x28814, (1 << 3) | (2 << 5) | (2 << 8) | (3 << 11)), (0x28B78, 0xE9 | (1 << 8)), (0x28B80, 32f32.to_bits()), (0x28B88, 16f32.to_bits())] {
         set(&mut stencil, a, v);
     }
-    assert!(!commute(&stencil, true));
+    assert!(!commute(&stencil));
     set(&mut stencil, 0x2842C, 0);
-    assert!(commute(&stencil, true), "all KEEP");
+    assert!(commute(&stencil), "all KEEP");
+    // A stencil that changes commutes only when the depth is not written, the compares read no stencil, and the operations are
+    // of one commuting class: wrapping increments and decrements, inverts, or sets of one value.
+    let ops = |front: u32, back: u32, dctl: u32, refm: u32| {
+        let mut r = stencil.clone();
+        set(&mut r, 0x28800, dctl);
+        set(&mut r, 0x2842C, front | (back << 12));
+        set(&mut r, 0x28430, refm);
+        set(&mut r, 0x28434, refm);
+        commute(&r)
+    };
+    // STENCIL_ENABLE, Z_ENABLE with ZFUNC GREATER_OR_EQUAL, no depth write, back face enabled, both compares ALWAYS.
+    let always = 1 | 2 | (6 << 4) | (1 << 7) | (7 << 8) | (7 << 20);
+    let (keep, inc_wrap, dec_wrap, inc_clamp, invert, zero, replace) = (0x000, 0x080, 0x090, 0x050, 0x070, 0x010, 0x030);
+    assert!(ops(inc_wrap, dec_wrap, always, 0x00FF_00FF), "wrapping add commutes");
+    assert!(ops(inc_wrap, keep, always, 0x00FF_00FF));
+    assert!(!ops(inc_clamp, dec_wrap, always, 0x00FF_00FF), "a clamp saturates");
+    assert!(!ops(inc_wrap, dec_wrap, always, 0x000F_00FF), "a partial write mask: the add carries through bits the mask leaves alone");
+    assert!(ops(invert, invert, always, 0x00FF_00FF));
+    assert!(!ops(invert, inc_wrap, always, 0x00FF_00FF));
+    assert!(!ops(inc_wrap, dec_wrap, always | (1 << 2), 0x00FF_00FF), "the depth is written: which fragments pass depends on the order");
+    assert!(!ops(inc_wrap, dec_wrap, (always & !(7 << 8)) | (1 << 8), 0x00FF_00FF), "a LESS compare reads the stencil the draw changes");
+    assert!(ops(zero, replace, always, 0x00FF_0000), "ZERO and REPLACE of 0 write the same value");
+    assert!(!ops(zero, replace, always, 0x00FF_00FF), "ZERO and REPLACE of 0xFF write different values");
 }
 
 #[test]
@@ -3072,4 +3162,143 @@ fn the_rendering_layouts_are_the_recorders_layouts() {
         assert_eq!(rendering_layouts(read_only).0, layout_of(Use::Color, vk::ImageAspectFlags::COLOR));
         assert_eq!(rendering_layouts(read_only).1, layout_of(depth_use(read_only), both));
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Second forms of the pixel program (`forms`)
+// ---------------------------------------------------------------------------------------------
+
+/// A pixel stage that exports slots 0 and 1, with slot 0 written by the stored form as float or unsigned only (the signed class
+/// was dropped to fit the device's Locations, `rdna::translate::mrt_fit`), and the source a second form is made from.
+fn splitting_stage(dual_slot1: bool) -> StageIo {
+    let mut ps = io(0xbb, Vec::new(), Vec::new());
+    ps.mrt_mask = if dual_slot1 { 0b11 } else { 0b1 };
+    ps.mrt_split = 1;
+    ps.mrt_classes[0] = 0b101;
+    ps.mrt_at = [0, 2, 3, 4, 5, 6, 7, 8];
+    ps.mrt_count = 2;
+    ps.form = Some(super::super::forms::tests::exporting([rdna::translate::MrtSpec::default(); 8]));
+    ps
+}
+
+fn script_form(r: &mut Rig, ps: StageIo) {
+    let vs = io(0xaa, Vec::new(), Vec::new());
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(program(Vec::new(), true)));
+    ASKED_FORMS.with(|a| a.borrow_mut().clear());
+}
+
+fn a_form(pixel: u64, map: super::super::forms::MrtMap, mrt: crate::gpu::native_pass::direct::store_id::MrtClasses) -> super::super::forms::Form {
+    let mut p = (*program(Vec::new(), true)).clone();
+    p.pixel = Some(vk::ShaderEXT::from_raw(pixel));
+    p.form = Some(map);
+    p.mrt = mrt;
+    super::super::forms::Form::Ready(Arc::new(p))
+}
+
+#[test]
+fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form() {
+    use super::super::forms::{FormKey, MrtMap};
+    use crate::gpu::native_pass::direct::store_id::MrtClass;
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    let mut regs = regs_with(0x10d0980000);
+    // CB_COLOR0_INFO: FORMAT 4 (32 bit), NUMBER_TYPE 5 (SINT).
+    set(&mut regs, 0x28C70, (4 << 2) | (5 << 8));
+    // The form writes slot 0 as the one signed output at Location 0.
+    let map = MrtMap { split: 0, classes: [0b010, 0, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 1, dual: false };
+    FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(77, map, [Some(MrtClass::Sint), None, None, None, None, None, None, None])));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == "shaders 11 Some(77)"), "the form's pixel object is bound: {log:#?}");
+    assert!(log.iter().any(|l| l == "locations [0]"), "{log:#?}");
+    let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].classes, asked[0].dual, asked[0].pixel), (FormKey::pack([(0, 1)]), false, 0xbb));
+    // A form still being built holds the draw back by name; a refused one is refused by its name; neither records anything.
+    for (answer, name) in [(super::super::forms::Form::Pending, "form_pending"), (super::super::forms::Form::Refused("second_form_translate_failed"), "second_form_translate_failed")] {
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(false));
+        FORM_ANSWER.with(|a| *a.borrow_mut() = Some(answer));
+        assert_eq!(r.auto(&regs), Verdict::Skip(name));
+        assert!(r.take().iter().all(|l| !l.starts_with("shaders") && !l.starts_with("draw")));
+    }
+    // A target of a class the stored form kept (float, unsigned) asks for no form and uses the stored objects with its Location map.
+    for info in [(5 << 2) | (7 << 8), (4 << 2) | (4 << 8)] {
+        let mut regs = regs.clone();
+        set(&mut regs, 0x28C70, info);
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(false));
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        r.close();
+        let log = r.take();
+        assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{info:#x}: {log:#?}");
+        assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+    }
+}
+
+/// The CB_BLEND0_CONTROL of a draw whose blend is `ONE` over `SRC1_COLOR` (selector 15), enabled.
+const DUAL_BLEND: u32 = 1 | (15 << 8) | (1 << 30);
+
+#[test]
+fn a_blend_that_reads_the_second_source_draws_through_the_dual_source_form() {
+    use super::super::forms::MrtMap;
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(true));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28780, DUAL_BLEND);
+    let map = MrtMap { split: 0, classes: [1, 1, 0, 0, 0, 0, 0, 0], at: [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], count: 1, dual: true };
+    FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(78, map, [None; 8])));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == "shaders 11 Some(78)"), "{log:#?}");
+    // Only attachment 0 is read, at Location 0.
+    assert!(log.iter().any(|l| l == "locations [0]"), "{log:#?}");
+    let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+    // Slot 0 of the stored form is a split slot: the draw's target class (float) types it.
+    assert_eq!((asked.len(), asked[0].dual, asked[0].class_of(0)), (1, true, Some(0)));
+}
+
+/// Binds `n` colour targets: slot 0's registers copied to the slots after it, each with a base of its own, every slot drawn to.
+fn bind_slots(regs: &mut Regs, n: u32) {
+    for slot in 1..n {
+        for k in (0..0x3C).step_by(4) {
+            let v = targets::ctx(regs, 0x28C60 + k) + if k == 0 { 0x1000 * slot } else { 0 };
+            set(regs, 0x28C60 + 0x3C * slot + k, v);
+        }
+        let ext = targets::ctx(regs, 0x28E40);
+        set(regs, 0x28E40 + 4 * slot, ext);
+    }
+    set(regs, 0x28238, (1 << (4 * n)) - 1);
+    set(regs, 0x2823C, (1 << (4 * n)) - 1);
+    set(regs, 0x28714, 0x4444 & ((1 << (4 * n)) - 1));
+}
+
+#[test]
+fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
+    // The program exports no slot 1.
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28780, DUAL_BLEND);
+    assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_no_second_export"));
+    // The second source on the blend of attachment 1: two targets bound, the second one blending with it.
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(true));
+    let mut regs = regs_with(0x10d0980000);
+    bind_slots(&mut regs, 2);
+    set(&mut regs, 0x28784, DUAL_BLEND);
+    assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_not_target0"));
+    // A later target is bound, exported and written.
+    let mut r = rig();
+    let mut ps = splitting_stage(true);
+    ps.mrt_mask = 0b111;
+    script_form(&mut r, ps);
+    let mut regs = regs_with(0x10d0980000);
+    bind_slots(&mut regs, 3);
+    set(&mut regs, 0x28780, DUAL_BLEND);
+    assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_other_target_written"));
+    assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
 }

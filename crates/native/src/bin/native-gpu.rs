@@ -50,13 +50,16 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,smemwide] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
-//!   subgroup; a comma list combines them, `+` between forms), each pipeline made with the
+//!   subgroup, `smemwide`: scalar buffer loads read whole; a comma list combines them, `+`
+//!   between forms), each pipeline made with the
 //!   driver's statistics captured
 //!   (VK_KHR_pipeline_executable_properties): its registers, instructions and memory as the driver
 //!   reports them, beside the module's words. The translator's forms judged without the game.
+//!   `--ir`: the driver's internal representations of each pipeline too, as it gives them (on
+//!   NVIDIA's driver its machine code), written to local-data/native/<hash>-<form>-ir<k>.txt.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -718,17 +721,49 @@ fn translate_prog(args: Vec<String>) {
     }
 }
 
+/// `pipe-stats --ir`: executable `index` of `pipe`'s internal representations, each written to
+/// `<stem><k>.txt` (text as the driver gives it, else its bytes).
+fn internal_reps(ep: &ash::khr::pipeline_executable_properties::Device, pipe: ash::vk::Pipeline, index: u32, stem: &std::path::Path, form: &str) {
+    use ash::vk;
+    let info = vk::PipelineExecutableInfoKHR::default().pipeline(pipe).executable_index(index);
+    let get = ep.fp().get_pipeline_executable_internal_representations_khr;
+    let mut n = 0u32;
+    // SAFETY: a pipeline made with its internal representations captured; the counts' query.
+    if unsafe { get(ep.device(), &info, &mut n, std::ptr::null_mut()) } != vk::Result::SUCCESS || n == 0 {
+        println!("  [{form}] no internal representations");
+        return;
+    }
+    let mut reps = vec![vk::PipelineExecutableInternalRepresentationKHR::default(); n as usize];
+    // SAFETY: n entries; their sizes asked first (no data pointers).
+    unsafe { get(ep.device(), &info, &mut n, reps.as_mut_ptr()) };
+    let mut bufs: Vec<Vec<u8>> = reps.iter().map(|r| vec![0u8; r.data_size]).collect();
+    for (r, b) in reps.iter_mut().zip(bufs.iter_mut()) {
+        r.p_data = b.as_mut_ptr().cast();
+    }
+    // SAFETY: each entry's buffer of its size.
+    unsafe { get(ep.device(), &info, &mut n, reps.as_mut_ptr()) };
+    for (k, (r, b)) in reps.iter().zip(&bufs).enumerate() {
+        let name = r.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let data: &[u8] = if r.is_text != 0 { &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())] } else { b };
+        let path = std::path::PathBuf::from(format!("{}{index}_{k}.txt", stem.display()));
+        let ok = std::fs::write(&path, data).is_ok();
+        println!("  [{form}] internal representation {index}.{k}: {name} ({} bytes{}){}", data.len(), if r.is_text != 0 { ", text" } else { "" }, if ok { format!(" -> {}", path.display()) } else { String::new() });
+    }
+}
+
 /// `pipe-stats` (see the module documentation).
 fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
     use ash::vk;
     let mut hashes: Vec<u64> = Vec::new();
     let mut forms: Vec<String> = vec!["plain".to_string()];
     let mut root = None;
+    let mut ir = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hash" => hashes = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
             "--forms" => forms = it.next().unwrap_or_default().split('+').map(|s| s.trim().to_string()).collect(),
+            "--ir" => ir = true,
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -786,6 +821,9 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     if has("wavesg") {
                         q.spec.wave_sg = true;
                     }
+                    if has("smemwide") {
+                        q.spec.smem_wide = true;
+                    }
                     let (out, _) = match native::compile::compile(&q) {
                         Ok(x) => x,
                         Err(e) => {
@@ -804,7 +842,8 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                         continue;
                     };
                     let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
-                    let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR)];
+                    let flags = if ir { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR } else { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR };
+                    let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(flags)];
                     let t0 = std::time::Instant::now();
                     let r = unsafe { gpu.device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
                     let dt = t0.elapsed();
@@ -831,6 +870,11 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                                 }
                             }
                             println!("  [{f}] {}", parts.join(", "));
+                            if ir {
+                                for i in 0..execs.len() {
+                                    internal_reps(ep, pipe, i as u32, &cwd.join("local-data").join("native").join(format!("{want:016x}-{}-ir", f.replace([',', ' '], "_"))), f);
+                                }
+                            }
                             unsafe { gpu.device.destroy_pipeline(pipe, None) };
                         }
                         Err(e) => println!("  [{f}] no pipeline: {e:?}"),

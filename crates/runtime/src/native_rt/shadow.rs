@@ -1209,6 +1209,14 @@ fn user_count(kind: u8, rsrc2: u32) -> u16 {
     if kind == 0 { ((rsrc2 >> 1) & 0x1F).min(16) as u16 } else { (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16 }
 }
 
+/// Scalar buffer loads of two or more dwords read whole, one check for the load where it lies
+/// inside its records (`rdna::translate::Spec::smem_wide`, NATIVE-DESIGN.md 10 step 6), with
+/// `DS_NATIVE_SMEMWIDE=1` while measured.
+pub(super) fn smem_wide_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SMEMWIDE").ok().as_deref() == Some("1"))
+}
+
 /// Programs read their data-only scalar loads on the GPU, from the mirror (`make_prog`;
 /// NATIVE-DESIGN.md 8.2), on by default since 2026-12-02 (the black fault it brought was the boot's
 /// first commands walked before the executor's start, `exec::EXEC_READY`); `DS_NATIVE_GPU_LOADS=0`
@@ -1344,6 +1352,9 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
             spec.sg_appends = false;
         }
     }
+    // (Scalar buffer loads of two or more dwords read whole where they lie inside their records,
+    // `smem_wide_on`.)
+    spec.smem_wide = smem_wide_on();
     // (`DS_NATIVE_GPU_LOADS=1`: its data-only scalar loads read on the GPU from the mirror, where the
     // takes put the CPU's words and the GPU's own already are, instead of copied into each
     // command's record by the walk and read again by the executor, NATIVE-DESIGN.md 8.2.)

@@ -6,7 +6,8 @@
 //! `--write` also keeps the modules there. `--dyn`: the dynamic forms (`Spec::dyn_classes`) of
 //! the programs with images they never sample, the others counted as not compiled.
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
-//! runtime's default where every compute subgroup of the device is 32 wide).
+//! runtime's default where every compute subgroup of the device is 32 wide). `--smemwide`: every
+//! program's scalar buffer loads read whole where they can (`Spec::smem_wide`).
 //! `--inspect <hash> [--dis] [--lines]`: one program's translation (with `--dis` its instructions
 //! too, with `--lines` its module's operations after `OpLine`s naming their instruction).
 
@@ -44,6 +45,8 @@ fn main() {
     let mut dynamic = false;
     // (`--wavesg`: every program translated with the wave as one subgroup, `Spec::wave_sg`.)
     let mut wavesg = false;
+    // (`--smemwide`: scalar buffer loads read whole where they can, `Spec::smem_wide`.)
+    let mut smemwide = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
@@ -51,6 +54,7 @@ fn main() {
             "--only" => only = args.next(),
             "--dyn" => dynamic = true,
             "--wavesg" => wavesg = true,
+            "--smemwide" => smemwide = true,
             // (`--inspect` with `--dis`: the program's instructions too.)
             "--dis" => {}
             // (`--inspect` with `--lines`: the module's operations after `OpLine`s naming their
@@ -86,6 +90,7 @@ fn main() {
                     }
                 };
                 pp.spec.wave_sg |= wavesg;
+                pp.spec.smem_wide |= smemwide;
                 // (`--probe <pc>:<register>[:s]`: the translator's probe, as the executor's
                 // `DS_NATIVE_EXEC_PROBE` gives it.)
                 if let Some(pr) = std::env::args().skip_while(|a| a != "--probe").nth(1) {
@@ -166,6 +171,7 @@ fn main() {
                     let key = (origin.to_string(), kind.clone());
                     let res = native::compile::prepare(p).and_then(|mut pp| {
                         pp.spec.wave_sg |= wavesg;
+                        pp.spec.smem_wide |= smemwide;
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
                             if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {

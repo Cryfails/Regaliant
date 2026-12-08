@@ -257,15 +257,7 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     if let Some(v) = tr.rt_vsharp.filter(|v| v.r == r) {
         return rt_ref(tr, v, off, ty, bytes);
     }
-    let (base, range) = match tr.addr_vals.get(&r) {
-        Some(&v) => v,
-        None => {
-            let lo = tr.addr_info(r, 0)?;
-            let hi = tr.addr_info(r, 1)?;
-            let range = tr.addr_info(r, 2)?;
-            (u64_of(tr, lo, hi)?, range)
-        }
-    };
+    let (base, range) = addr_base_range(tr, r)?;
     // off + bytes <= range without wrapping: range >= bytes, off <= range - bytes.
     let nb = tr.u(bytes);
     let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
@@ -286,6 +278,18 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
     let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
     Ok((p, inr))
+}
+
+/// The device address and the range of address-mode resource `r`'s binding (loaded once in the
+/// entry block where the program reads it often, `addr_vals`).
+fn addr_base_range(tr: &mut T, r: usize) -> R<(Word, Word)> {
+    if let Some(&v) = tr.addr_vals.get(&r) {
+        return Ok(v);
+    }
+    let lo = tr.addr_info(r, 0)?;
+    let hi = tr.addr_info(r, 1)?;
+    let range = tr.addr_info(r, 2)?;
+    Ok((u64_of(tr, lo, hi)?, range))
 }
 
 /// The zero page's device address (loaded once in the entry block).
@@ -846,6 +850,124 @@ fn smem_dwords(name: &str) -> u32 {
     1
 }
 
+/// A scalar buffer load's `n` dwords one by one, from byte `addr` of its binding (`off` into its
+/// records): each read through `load_dword` (in address mode with its own check of the binding's
+/// range) and, unless unchecked (`size` none), read as 0 from `off + 4j` past the records.
+fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n: u32) -> R<Vec<Word>> {
+    let u = tr.t.u32;
+    let two = tr.u(2);
+    let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
+    let mut out = Vec::new();
+    for j in 0..n {
+        let kj = tr.u(j);
+        let idx = e(tr.b.i_add(u, None, idx0, kj))?;
+        let v = load_dword(tr, var, idx)?;
+        out.push(match size {
+            Some(size) => {
+                let kb = tr.u(4 * j);
+                let o = e(tr.b.i_add(u, None, off, kb))?;
+                let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
+                let z = tr.u(0);
+                e(tr.b.select(u, None, inr, v, z))?
+            }
+            None => v,
+        });
+    }
+    Ok(out)
+}
+
+/// A scalar buffer load of `n` >= 2 dwords read whole (`Spec::smem_wide`): where all of it lies
+/// inside the records (`off + 4n <= size`) and, in address mode, the binding's range, and its
+/// address is aligned to the vector (8 bytes for two dwords, else 16), one 8/16-byte read for
+/// every two or four dwords and no check of each; otherwise `smem_each`, so every dword reads
+/// what it did. The condition is the wave's scalar registers' (uniform: no lane diverges).
+fn smem_wide(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32) -> R<Vec<Word>> {
+    let (u, b, u64t) = (tr.t.u32, tr.t.bool_, tr.t.u64);
+    let w = if n >= 4 { 4 } else { 2 };
+    let vt = if w == 4 { tr.t.v4u } else { tr.t.v2u };
+    // How the vectors are read: (address mode) from the binding's device address, its range
+    // checked here, or through a vector view of the binding.
+    let mut base_range = None;
+    let mut view = None;
+    match addressed(tr, var) {
+        Some(r) if tr.rt_vsharp.is_some_and(|v| v.r == r) => return smem_each(tr, var, off, addr, Some(size), n),
+        Some(r) => base_range = Some(addr_base_range(tr, r)?),
+        None => match tr.vec_view(var, w) {
+            Some(v) => view = Some(v),
+            None => return smem_each(tr, var, off, addr, Some(size), n),
+        },
+    }
+    // off + 4n <= size without wrapping: size >= 4n and off <= size - 4n (each dword's own
+    // check, off + 4j < size, holds then).
+    let nb = tr.u(4 * n);
+    let fits = e(tr.b.u_greater_than_equal(b, None, size, nb))?;
+    let lim = e(tr.b.i_sub(u, None, size, nb))?;
+    let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
+    let mut whole = e(tr.b.logical_and(b, None, fits, le))?;
+    let mask = tr.u(4 * w - 1);
+    let low = e(tr.b.bitwise_and(u, None, addr, mask))?;
+    let z = tr.u(0);
+    let al = e(tr.b.i_equal(b, None, low, z))?;
+    whole = e(tr.b.logical_and(b, None, whole, al))?;
+    if let Some((_, range)) = base_range {
+        // addr + 4n <= range likewise (the binding's check of each dword, `addr_ref`).
+        let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
+        let lim = e(tr.b.i_sub(u, None, range, nb))?;
+        let le = e(tr.b.u_less_than_equal(b, None, addr, lim))?;
+        let inb = e(tr.b.logical_and(b, None, fits, le))?;
+        whole = e(tr.b.logical_and(b, None, whole, inb))?;
+    }
+    let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(whole, then_b, else_b, []))?;
+    e(tr.b.begin_block(Some(then_b)))?;
+    let mut va = Vec::new();
+    let i0 = match view {
+        Some(_) => {
+            let sh = tr.u(if w == 2 { 3 } else { 4 });
+            Some(e(tr.b.shift_right_logical(u, None, addr, sh))?)
+        }
+        None => None,
+    };
+    for k in 0..n / w {
+        let vv = match (base_range, view, i0) {
+            (Some((base, _)), _, _) => {
+                let kb = tr.u(4 * w * k);
+                let o = e(tr.b.i_add(u, None, addr, kb))?;
+                let o = e(tr.b.u_convert(u64t, None, o))?;
+                let a = e(tr.b.i_add(u64t, None, base, o))?;
+                let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, vt);
+                let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+                let (ma, ops) = aligned(4 * w);
+                e(tr.b.load(vt, None, p, ma, ops))?
+            }
+            (None, Some(view), Some(i0)) => {
+                let kk = tr.u(k);
+                let i = e(tr.b.i_add(u, None, i0, kk))?;
+                let pt = tr.b.type_pointer(None, StorageClass::StorageBuffer, vt);
+                let p = e(tr.b.access_chain(pt, None, view, [z, i]))?;
+                e(tr.b.load(vt, None, p, None, []))?
+            }
+            _ => return Err("smem_wide: no access".into()),
+        };
+        for c in 0..w {
+            va.push(e(tr.b.composite_extract(u, None, vv, [c]))?);
+        }
+    }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(else_b)))?;
+    let vs = smem_each(tr, var, off, addr, Some(size), n)?;
+    // (The phi names the block the dword-by-dword path ends in, as `load_dwords`'s does.)
+    let else_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let mut out = Vec::new();
+    for j in 0..n as usize {
+        out.push(e(tr.b.phi(u, None, [(va[j], then_b), (vs[j], else_end)]))?);
+    }
+    Ok(out)
+}
+
 pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let u = tr.t.u32;
@@ -926,22 +1048,12 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         }
         let size = if unchecked { None } else { Some(tr.res_info(r, 2)?) };
         let addr = e(tr.b.i_add(u, None, off, bias))?;
-        let two = tr.u(2);
-        let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
-        for j in 0..n {
-            let kj = tr.u(j);
-            let idx = e(tr.b.i_add(u, None, idx0, kj))?;
-            let v = load_dword(tr, var, idx)?;
-            let v = match size {
-                Some(size) => {
-                    let kb = tr.u(4 * j);
-                    let o = e(tr.b.i_add(u, None, off, kb))?;
-                    let inr = e(tr.b.u_less_than(tr.t.bool_, None, o, size))?;
-                    let z = tr.u(0);
-                    e(tr.b.select(u, None, inr, v, z))?
-                }
-                None => v,
-            };
+        // (Every dword read before any is written: the instruction's operands are read first.)
+        let vals = match size {
+            Some(size) if tr.spec.smem_wide && n >= 2 => smem_wide(tr, var, off, addr, size, n)?,
+            _ => smem_each(tr, var, off, addr, size, n)?,
+        };
+        for (j, v) in (0..n).zip(vals) {
             tr.set_sreg(d + j, v)?;
         }
         return Ok(());

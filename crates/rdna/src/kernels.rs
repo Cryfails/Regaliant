@@ -1888,6 +1888,101 @@ mod tests {
         let w = super::upscale_mask();
         assert_eq!(w[0], 0x0723_0203);
     }
+    /// The SPIR-V logical-instruction type rule the validation layer applies to every module (SPIR-V 1.6, "Logical Instructions":
+    /// OpLogicalOr, OpLogicalAnd, OpLogicalEqual and OpLogicalNotEqual take two operands of the Result Type, a boolean scalar or
+    /// vector; OpLogicalNot one; "Select" and OpBranchConditional take a boolean condition): the type errors found in `w`.
+    fn logic_errors(w: &[u32]) -> Vec<String> {
+        use std::collections::HashMap;
+        let mut bool_types: Vec<u32> = Vec::new();
+        let mut of: HashMap<u32, u32> = HashMap::new();
+        let mut errors = Vec::new();
+        let mut at = 5;
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            let i = &w[at..at + wc];
+            if op == 20 {
+                bool_types.push(i[1]);
+            }
+            if op == 23 && bool_types.contains(&i[2]) {
+                bool_types.push(i[1]);
+            }
+            // Instructions that carry a result type and a result id (not the types, labels, decorations, branches, stores).
+            let typed = !matches!(op, 0 | 2..=8 | 10 | 11 | 14..=17 | 19..=39 | 56 | 62..=64 | 71..=76 | 246..=255);
+            if typed && wc >= 3 {
+                of.insert(i[2], i[1]);
+            }
+            let ty = |id: u32| of.get(&id).copied();
+            match op {
+                164..=167 if wc == 5 && (!bool_types.contains(&i[1]) || ty(i[3]) != Some(i[1]) || ty(i[4]) != Some(i[1])) => {
+                    errors.push(format!("op {op} %{}: operands %{} and %{} are not both of Result Type %{}", i[2], i[3], i[4], i[1]));
+                }
+                168 if wc == 4 && (!bool_types.contains(&i[1]) || ty(i[3]) != Some(i[1])) => {
+                    errors.push(format!("OpLogicalNot %{}: operand %{} is not of Result Type %{}", i[2], i[3], i[1]));
+                }
+                169 if wc == 6 && !ty(i[3]).is_some_and(|t| bool_types.contains(&t)) => {
+                    errors.push(format!("OpSelect %{}: condition %{} is not a boolean", i[2], i[3]));
+                }
+                250 if wc >= 4 && !ty(i[1]).is_some_and(|t| bool_types.contains(&t)) => {
+                    errors.push(format!("OpBranchConditional: condition %{} is not a boolean", i[1]));
+                }
+                _ => {}
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// The checker names the shape that broke: an OpLogicalOr whose operands are integers.
+    #[test]
+    fn the_logic_check_names_a_logical_or_of_integers() {
+        let ins = |op: u32, a: &[u32]| {
+            let mut v = vec![(((a.len() + 1) as u32) << 16) | op];
+            v.extend_from_slice(a);
+            v
+        };
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
+        for i in [ins(20, &[1]), ins(21, &[2, 32, 0]), ins(43, &[2, 3, 1]), ins(43, &[2, 4, 2]), ins(166, &[1, 5, 3, 4])] {
+            m.extend(i);
+        }
+        let errors = logic_errors(&m);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("op 166 %5"), "{errors:?}");
+    }
+
+    /// Every kernel the runtime builds passes the logical-instruction type rules, the descriptor resolver (whose class-tagged slot
+    /// was an OpLogicalOr of two integers) included.
+    #[test]
+    fn every_kernel_passes_the_logical_instruction_type_rules() {
+        let kernels: Vec<(&str, Vec<u32>)> = vec![
+            ("desc_resolve", super::desc_resolve()),
+            ("shadow_merge", super::shadow_merge()),
+            ("shadow_merge_many", super::shadow_merge_many()),
+            ("mirror_gather", super::mirror_gather()),
+            ("mirror_scatter", super::mirror_scatter()),
+            ("mirror_scatter_reset", super::mirror_scatter_reset()),
+            ("mirror_scatter_counting", super::mirror_scatter_counting()),
+            ("mirror_scatter_hold_census", super::mirror_scatter_hold_census()),
+            ("mirror_scatter_same_census", super::mirror_scatter_same_census()),
+            ("mirror_scatter_same_skip", super::mirror_scatter_same_skip()),
+            ("mirror_scatter_split", super::mirror_scatter_split()),
+            ("mirror_scatter_held", super::mirror_scatter_held()),
+            ("zero_store", super::zero_store()),
+            ("timestamp_store", super::timestamp_store()),
+            ("timestamp_store_many", super::timestamp_store_many()),
+            ("detile", super::detile()),
+            ("rgb_merge", super::rgb_merge()),
+            ("rgb_merge_up", super::rgb_merge_up()),
+            ("exposure_copy", super::exposure_copy()),
+            ("upscale_mask", super::upscale_mask()),
+            ("sharpen", super::sharpen()),
+        ];
+        for (name, w) in &kernels {
+            let errors = logic_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
     #[test]
     fn merge_many_kernel_assembles() {
         let w = super::shadow_merge_many();
@@ -3910,7 +4005,9 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                     let wrong = k.b.select(k.bool_, None, classed, bad_dim, bad_bind)?;
                     let cshift = k.c(30);
                     let cbits = k.b.shift_left_logical(k.u32t, None, vclass, cshift)?;
-                    let tagged = k.or(index, cbits)?;
+                    // The class bits above the index are an integer OR: SPIR-V OpLogicalOr takes boolean operands only
+                    // (VUID-VkShaderModuleCreateInfo-pCode-08737: "Expected both operands to be of Result Type: LogicalOr").
+                    let tagged = k.b.bitwise_or(k.u32t, None, index, cbits)?;
                     let index = k.b.select(k.u32t, None, classed, tagged, index)?;
                     k.if_else(
                         wrong,

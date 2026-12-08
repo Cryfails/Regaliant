@@ -2378,11 +2378,23 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             if sel.mask(i) == 0 {
                 continue;
             }
-            cx.images.unrun_target_write(regs, Some(i as u32));
+            {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::TImages);
+                cx.images.unrun_target_write(regs, Some(i as u32));
+            }
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
-                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    {
+                        #[cfg(feature = "live5-timing")]
+                        let _t = super::live5time::part(super::live5time::Part::TImages);
+                        cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    }
+                    #[cfg(feature = "live5-timing")]
+                    let _t = super::live5time::part(super::live5time::Part::TTaint);
                     cx.unrun.taint_image(spec.base, rect);
+                    #[cfg(feature = "live5-timing")]
+                    drop(_t);
                     match super::images::target_bytes(&spec, false) {
                         Ok(_) if msaa => { unknown.get_or_insert("target_msaa_extent"); },
                         Ok(r) => cx.unrun.note_image(r),

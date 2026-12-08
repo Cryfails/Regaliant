@@ -3317,7 +3317,7 @@ mod tests {
         assert_eq!(w.stop_name(), Some("cpu_read_of_unrun_output"));
         let line = stop_line(0xad91de, a, 0x40, &w, &r.queue.shared.ring.lock(), 3);
         assert!(line.contains(&format!("detail unknown_writer writer q{} #7 program d07cc984c3426d63 refusal ", crate::gpu::GFX)), "{line}");
-        let refusal = r.queue.shared.ring.lock().get(rseq).map(|x| x.name.clone()).unwrap();
+        let refusal = r.queue.shared.ring.lock().get(rseq).map(|x| x.name).unwrap();
         assert!(!refusal.is_empty() && !line.contains("refusal none"), "{line}");
         // A flip forgets the unknown writer (the book's own horizon): the same read is then clean again.
         r.arena.words.flip();

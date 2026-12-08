@@ -6,14 +6,15 @@
 //!
 //! What a block knows, byte by byte:
 //! - the saved bytes at its start (`len` of them), once its saved data is merged in (`resolve`: the first read that
-//!   needs a saved byte it does not have yet inflates the block, as the old host did; a write alone does not);
-//! - the bytes the replay wrote (`bits`, one bit per byte): known, whatever the saved data says.
+//!   needs a saved byte it does not have yet inflates the block, as the old host did; a write alone does not). The block
+//!   memory is the only copy of them in the process: the inflated bytes are not kept, and `restore` takes the saved bytes
+//!   of a block a write touched from the save again;
+//! - the bytes the replay wrote (`bits`, one bit per byte, made with the first write): known, whatever the saved data says.
 //! Every other byte is unknown: a read of it returns zero and is a named hole (the file host does that, in `gather`).
 //! `restore` puts a block back as it was at the start of the frame (only the 4 KiB pages a write touched).
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub const BLOCK: usize = 65536;
@@ -25,8 +26,6 @@ const L2_N: usize = 65536;
 
 /// What a block's saved data turned out to be (set once, by `resolve`).
 pub(super) struct Info {
-    /// The inflated bytes (kept to put the block back at a reset); None: the block has none.
-    pub saved: Option<Arc<Vec<u8>>>,
     /// Why the bytes the block does not know are unknown (the hole's name) and the detail the hole line carries.
     pub kind: &'static str,
     pub detail: String,
@@ -34,8 +33,8 @@ pub(super) struct Info {
 
 pub(super) struct Blk {
     mem: *mut u8,
-    /// One bit per byte: written by the replay.
-    bits: Box<[AtomicU64]>,
+    /// One bit per byte: written by the replay. Made by the first write: a block the replay only reads holds none.
+    bits: std::sync::OnceLock<Box<[AtomicU64]>>,
     /// The saved bytes in `mem` (0 until merged).
     len: AtomicU32,
     /// 0: the saved data is not merged yet (a listed block only written so far), 1: resolved.
@@ -60,7 +59,7 @@ impl Blk {
         assert!(!mem.is_null(), "out of memory for a saved block");
         let b = Box::new(Blk {
             mem,
-            bits: (0..BLOCK / 64).map(|_| AtomicU64::new(0)).collect(),
+            bits: std::sync::OnceLock::new(),
             len: AtomicU32::new(0),
             state: AtomicU8::new(0),
             hash,
@@ -69,7 +68,7 @@ impl Blk {
         });
         if hash.is_none() {
             // Nothing to merge: resolved from the start.
-            let _ = b.info.set(Info { saved: None, kind: unsaved, detail: String::new() });
+            let _ = b.info.set(Info { kind: unsaved, detail: String::new() });
             b.state.store(1, Ordering::Release);
         }
         b
@@ -96,12 +95,18 @@ impl Blk {
 
     /// Bytes `off..off + n` all written by the replay.
     pub fn bits_all(&self, off: usize, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let Some(bits) = self.bits.get() else {
+            return false;
+        };
         let (mut i, end) = (off, off + n);
         while i < end {
             let (w, b0) = (i >> 6, i & 63);
             let take = (64 - b0).min(end - i);
             let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << b0 };
-            if self.bits[w].load(Ordering::Acquire) & mask != mask {
+            if bits[w].load(Ordering::Acquire) & mask != mask {
                 return false;
             }
             i += take;
@@ -111,16 +116,17 @@ impl Blk {
 
     #[inline]
     pub fn bit(&self, i: usize) -> bool {
-        self.bits[i >> 6].load(Ordering::Acquire) >> (i & 63) & 1 != 0
+        self.bits.get().is_some_and(|b| b[i >> 6].load(Ordering::Acquire) >> (i & 63) & 1 != 0)
     }
 
     fn set_bits(&self, off: usize, n: usize) {
+        let bits = self.bits.get_or_init(|| (0..BLOCK / 64).map(|_| AtomicU64::new(0)).collect());
         let (mut i, end) = (off, off + n);
         while i < end {
             let (w, b0) = (i >> 6, i & 63);
             let take = (64 - b0).min(end - i);
             let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << b0 };
-            self.bits[w].fetch_or(mask, Ordering::Release);
+            bits[w].fetch_or(mask, Ordering::Release);
             i += take;
         }
     }
@@ -169,9 +175,9 @@ impl Blk {
         }
     }
 
-    /// Merges the saved bytes in (never over a byte the replay wrote) and records what the block is. Under the
-    /// host's lock only.
-    pub fn resolve(&self, got: Result<Arc<Vec<u8>>, (&'static str, String)>, unsaved: &'static str) {
+    /// Merges the saved bytes in (never over a byte the replay wrote) and records what the block is. The bytes are copied
+    /// into the block's own memory and not kept. Under the host's lock only.
+    pub fn resolve(&self, got: Result<Vec<u8>, (&'static str, String)>, unsaved: &'static str) {
         if self.resolved() {
             return;
         }
@@ -187,25 +193,31 @@ impl Blk {
                         }
                     }
                 }
-                let _ = self.info.set(Info { saved: Some(d), kind: unsaved, detail: String::new() });
+                let _ = self.info.set(Info { kind: unsaved, detail: String::new() });
                 self.len.store(n as u32, Ordering::Release);
             }
             Err((kind, why)) => {
-                let _ = self.info.set(Info { saved: None, kind, detail: why });
+                let _ = self.info.set(Info { kind, detail: why });
             }
         }
         self.state.store(1, Ordering::Release);
     }
 
-    /// Puts the pages a write touched back as the frame started.
-    fn restore(&self) {
+    /// Puts the pages a write touched back as the frame started. `saved` gives the block's saved bytes again (from the save
+    /// by the hash the frame lists for it), asked for only when a page of a block with saved bytes was touched.
+    fn restore(&self, saved: &dyn Fn(u64) -> Option<Vec<u8>>) {
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty == 0 {
             return;
         }
-        let saved: &[u8] = match self.info.get().and_then(|i| i.saved.as_ref()) {
-            Some(d) => d.as_slice(),
-            None => &[],
+        let have_len = self.len();
+        let again;
+        let saved: &[u8] = match self.hash {
+            Some(h) if have_len > 0 => {
+                again = saved(h).expect("a saved block that inflated once inflates again");
+                again.as_slice()
+            }
+            _ => &[],
         };
         for p in 0..16usize {
             if dirty >> p & 1 == 0 {
@@ -217,8 +229,10 @@ impl Blk {
                 std::ptr::copy_nonoverlapping(saved.as_ptr().add(lo.min(saved.len())), self.mem.add(lo), have);
                 std::ptr::write_bytes(self.mem.add(lo + have), 0, PAGE - have);
             }
-            for w in &self.bits[lo / 64..hi / 64] {
-                w.store(0, Ordering::Release);
+            if let Some(bits) = self.bits.get() {
+                for w in &bits[lo / 64..hi / 64] {
+                    w.store(0, Ordering::Release);
+                }
             }
         }
     }
@@ -298,10 +312,10 @@ impl SavedMem {
     }
 
     /// Every block back as the frame started.
-    pub fn restore(&self) {
+    pub fn restore(&self, saved: &dyn Fn(u64) -> Option<Vec<u8>>) {
         let g = self.own.lock();
         for b in g.blocks.iter().chain(g.side.values()) {
-            b.restore();
+            b.restore(saved);
         }
     }
 

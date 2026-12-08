@@ -243,8 +243,9 @@ pub struct World {
     pub arena: GpuArena,
 }
 
-/// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 1 GiB.
-pub const HELD_BUDGET: u64 = 1 << 30;
+/// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 256 MiB, a staging ring's size (the frames that upload more settle every 256 MiB, as a streaming engine's
+/// upload ring waits for the GPU to be done with its oldest part). It was 1 GiB: a replay held up to that much host memory for nothing.
+pub const HELD_BUDGET: u64 = 256 << 20;
 
 /// `DS_HELD_BUDGET_MIB=<n>` (a test: a small budget makes the walk settle often, a huge one never): the budget in MiB.
 fn held_budget() -> u64 {
@@ -282,7 +283,7 @@ impl World {
     /// of image uploads, a replaced plane scratch buffer), submits what is recorded, waits for it and lets the store
     /// free them. A frame is one command buffer and its uploads are all in it, so without this a frame holds every upload and every
     /// replaced image until its end. Cost: one load per command; a submit and a wait each time the budget is passed (about every
-    /// GiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
+    /// 256 MiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
     /// (`Recorder::recording`).
     pub fn settle_over_budget(&mut self, at: &At) {
         if self.images.held_bytes() <= held_budget() {

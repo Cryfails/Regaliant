@@ -826,9 +826,9 @@ impl GpuArena {
         let mut longest: BTreeMap<u64, u64> = BTreeMap::new();
         for &f in frames {
             for (&addr, &hash) in save.frame_blocks(f)?.iter() {
-                if let Ok(d) = save.raw_block(hash) {
+                if let Ok(len) = save.block_len(hash) {
                     let e = longest.entry(addr).or_default();
-                    *e = (*e).max(d.len() as u64);
+                    *e = (*e).max(len as u64);
                 }
             }
         }
@@ -897,36 +897,52 @@ impl GpuArena {
         }
         let list = save.frame_blocks(frame)?;
         let mut stats = ArenaStats { runs: self.runs_table.len(), ..ArenaStats::default() };
-        // The blocks the save can give, and where this frame's live ones lie.
-        let mut live = RangeSet::default();
-        let mut data: HashMap<u64, Arc<Vec<u8>>> = HashMap::with_capacity(list.len());
+        // The blocks the save can give (the index has them: no byte of a block is inflated for this), and where this frame's live
+        // ones lie. A block that is in the index but does not inflate is found when it is sent, and then is not live.
+        let mut known: HashMap<u64, u32> = HashMap::with_capacity(list.len());
         let mut listed: Vec<(u64, u64)> = list.iter().map(|(&a, &h)| (a, h)).collect();
         listed.sort_unstable();
         for (addr, hash) in listed {
-            match save.raw_block(hash) {
-                Ok(d) => {
+            match save.block_len(hash) {
+                Ok(len) => {
                     if !self.places.contains_key(&addr) {
                         return Err(format!("frame {frame} lists block {addr:#x}, which is not in this arena's frames"));
                     }
-                    live.add(addr, addr + d.len() as u64);
-                    stats.blocks += 1;
-                    stats.bytes += d.len() as u64;
-                    data.insert(addr, d);
+                    known.insert(addr, len);
                 }
                 Err((kind, why)) => stats.problems.push((kind.to_string(), addr, why)),
             }
         }
-        let send: Vec<u64> = upload_plan(&self.uploaded, &list, dirty).into_iter().filter(|a| data.contains_key(a)).collect();
+        let send: Vec<u64> = upload_plan(&self.uploaded, &list, dirty).into_iter().filter(|a| known.contains_key(a)).collect();
         // A block device work wrote no longer holds what was uploaded, whether or not this frame lists it.
         self.uploaded.retain(|a, _| !dirty.overlaps(*a, *a + BLOCK_BYTES));
-        let blocks: Vec<(u64, Arc<Vec<u8>>)> = send.iter().map(|a| (*a, data[a].clone())).collect();
-        let places: Vec<(usize, u64)> = send.iter().map(|a| self.places[a]).collect();
-        upload(&self.runs, &blocks, &places)?;
-        for a in &send {
-            self.uploaded.insert(*a, list[a]);
+        let jobs: Vec<SendJob> = send.iter().map(|a| SendJob { addr: *a, hash: list[a], len: known[a], place: self.places[a] }).collect();
+        // The blocks are inflated into the staging buffer a chunk at a time (nothing of the frame's saved memory is held
+        // on the host for the upload).
+        let failed = upload(&self.runs, &jobs, &save)?;
+        let mut sent = jobs.len() as u64;
+        let mut sent_bytes = jobs.iter().map(|j| j.len as u64).sum::<u64>();
+        for (k, kind, why) in &failed {
+            let j = &jobs[*k];
+            known.remove(&j.addr);
+            stats.problems.push((kind.to_string(), j.addr, why.clone()));
+            sent -= 1;
+            sent_bytes -= j.len as u64;
         }
-        stats.uploaded_blocks = send.len() as u64;
-        stats.uploaded_bytes = blocks.iter().map(|b| b.1.len() as u64).sum();
+        let failed_at: std::collections::HashSet<usize> = failed.iter().map(|f| f.0).collect();
+        for (k, j) in jobs.iter().enumerate() {
+            if !failed_at.contains(&k) {
+                self.uploaded.insert(j.addr, j.hash);
+            }
+        }
+        stats.uploaded_blocks = sent;
+        stats.uploaded_bytes = sent_bytes;
+        let mut live = RangeSet::default();
+        for (&addr, &len) in &known {
+            live.add(addr, addr + len as u64);
+            stats.blocks += 1;
+            stats.bytes += len as u64;
+        }
         // (The first frame an arena loads starts the session.)
         let first_load = self.prev_list.is_none();
         let changed = match &self.prev_list {
@@ -1221,13 +1237,36 @@ impl Arena for GpuArena {
     }
 }
 
-/// Copies the blocks into their runs through one staging buffer, `CHUNK` bytes per submission.
-fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)]) -> Result<(), String> {
-    if blocks.is_empty() {
-        return Ok(());
+/// One block to send to the device: where it goes (`place`: run and offset) and what the index says of it.
+struct SendJob {
+    addr: u64,
+    hash: u64,
+    len: u32,
+    place: (usize, u64),
+}
+
+/// A write-once view of the staging buffer for the threads that inflate blocks into it (each block has its own bytes).
+struct StageBytes(*mut u8);
+unsafe impl Send for StageBytes {}
+unsafe impl Sync for StageBytes {}
+
+impl StageBytes {
+    fn at(&self, off: u64) -> *mut u8 {
+        unsafe { self.0.add(off as usize) }
+    }
+}
+
+/// Sends the blocks to the device in submissions of at most [`CHUNK`] bytes of staging. The blocks of a chunk are inflated
+/// straight into the staging buffer, by as many threads as the machine has up to 8, and nothing of them is kept. Returns the
+/// blocks that did not inflate (their index in `jobs`, the hole's name, why): they are not copied.
+fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) -> Result<Vec<(usize, &'static str, String)>, String> {
+    let mut failed: Vec<(usize, &'static str, String)> = Vec::new();
+    if jobs.is_empty() {
+        return Ok(failed);
     }
     let c = ctx();
     let (staging, staging_mem, ptr) = c.host_buffer(CHUNK, vk::BufferUsageFlags::TRANSFER_SRC)?;
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
     unsafe {
         let pool = c
             .device
@@ -1240,24 +1279,69 @@ fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)])
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("upload fence: {e}"))?;
         let result = (|| -> Result<(), String> {
             let mut i = 0usize;
-            while i < blocks.len() {
-                // (staging offset, run, run offset, length), merged while the next block follows the last.
-                let mut regions: Vec<(u64, usize, u64, u64)> = Vec::new();
+            while i < jobs.len() {
+                // The chunk: the blocks from `i` that fit the staging buffer, each at its offset in it.
+                let mut offsets: Vec<u64> = Vec::new();
                 let mut fill = 0u64;
-                while i < blocks.len() {
-                    let data = &blocks[i].1;
-                    let n = data.len() as u64;
+                let mut j = i;
+                while j < jobs.len() {
+                    let n = jobs[j].len as u64;
                     if fill + n > CHUNK {
                         break;
                     }
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(fill as usize), data.len());
-                    let (run, off) = places[i];
-                    match regions.last_mut() {
-                        Some(r) if r.1 == run && r.2 + r.3 == off && r.0 + r.3 == fill => r.3 += n,
-                        _ => regions.push((fill, run, off, n)),
-                    }
+                    offsets.push(fill);
                     fill += n;
-                    i += 1;
+                    j += 1;
+                }
+                if j == i {
+                    return Err(format!("upload: block {:#x} of {} bytes does not fit the {CHUNK}-byte staging buffer", jobs[i].addr, jobs[i].len));
+                }
+                let stage = StageBytes(ptr);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let bad: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
+                let work = || {
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= j - i {
+                            break;
+                        }
+                        let job = &jobs[i + k];
+                        match save.inflate_block(job.hash) {
+                            Ok(d) if d.len() == job.len as usize => unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len()) },
+                            Ok(d) => bad.lock().push((i + k, super::super::file_host::HOLE_BLOCK_UNREADABLE, format!("hash {:016x}: inflated to {} bytes, the index says {}", job.hash, d.len(), job.len))),
+                            Err((kind, why)) => bad.lock().push((i + k, kind, why)),
+                        }
+                    }
+                };
+                if threads > 1 && j - i > 1 {
+                    std::thread::scope(|sc| {
+                        for _ in 0..threads.min(j - i) {
+                            sc.spawn(work);
+                        }
+                    });
+                } else {
+                    work();
+                }
+                let mut lost = bad.into_inner();
+                lost.sort_by_key(|b| b.0);
+                let lost_at: std::collections::HashSet<usize> = lost.iter().map(|b| b.0).collect();
+                failed.extend(lost);
+                // (staging offset, run, run offset, length), merged while the next block follows the last.
+                let mut regions: Vec<(u64, usize, u64, u64)> = Vec::new();
+                for k in i..j {
+                    if lost_at.contains(&k) {
+                        continue;
+                    }
+                    let (run, off) = jobs[k].place;
+                    let (at, n) = (offsets[k - i], jobs[k].len as u64);
+                    match regions.last_mut() {
+                        Some(r) if r.1 == run && r.2 + r.3 == off && r.0 + r.3 == at => r.3 += n,
+                        _ => regions.push((at, run, off, n)),
+                    }
+                }
+                i = j;
+                if regions.is_empty() {
+                    continue;
                 }
                 c.device.reset_fences(&[fence]).map_err(|e| format!("upload fence: {e}"))?;
                 c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("upload reset: {e}"))?;
@@ -1284,7 +1368,7 @@ fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)])
         c.device.destroy_command_pool(pool, None);
         c.device.destroy_buffer(staging, None);
         c.device.free_memory(staging_mem, None);
-        result
+        result.map(|_| failed)
     }
 }
 

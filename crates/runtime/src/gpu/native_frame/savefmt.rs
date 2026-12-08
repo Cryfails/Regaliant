@@ -423,15 +423,21 @@ pub fn write_gimg(dir: &Path, i: usize, imgs: &[SavedTexels]) -> std::io::Result
 /// Reads `gimg-<i>.bin` as `meta` describes it. A cut file, a record outside the file, a byte count that is not a whole
 /// number of texels or an `fnv` that does not match is an error, never an empty or short image.
 pub fn read_gimg(dir: &Path, i: usize, meta: &GimgMeta) -> Result<Vec<SavedTexels>, String> {
+    use std::io::{Read, Seek, SeekFrom};
     let path = dir.join(format!("gimg-{i}.bin"));
-    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if raw.len() as u64 != meta.bytes {
-        return Err(format!("{}: {} bytes, meta.txt says {}", path.display(), raw.len(), meta.bytes));
+    // One image at a time from the file: the whole file is never held beside the images cut from it (a frame's texels are
+    // gigabytes, so a copy of the file and a copy of each image in it doubled the memory the images take).
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if len != meta.bytes {
+        return Err(format!("{}: {len} bytes, meta.txt says {}", path.display(), meta.bytes));
     }
     let mut out = Vec::with_capacity(meta.recs.len());
     for (k, r) in meta.recs.iter().enumerate() {
-        let end = r.offset.checked_add(r.bytes).filter(|&e| e <= raw.len() as u64).ok_or_else(|| format!("{}: image {k} lies outside the file", path.display()))?;
-        let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, depth: r.depth, levels: r.levels, data: raw[r.offset as usize..end as usize].to_vec() };
+        r.offset.checked_add(r.bytes).filter(|&e| e <= len).ok_or_else(|| format!("{}: image {k} lies outside the file", path.display()))?;
+        let mut data = vec![0u8; r.bytes as usize];
+        f.seek(SeekFrom::Start(r.offset)).and_then(|_| f.read_exact(&mut data)).map_err(|e| format!("{}: image {k}: {e}", path.display()))?;
+        let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, depth: r.depth, levels: r.levels, data };
         if t.texel_bytes().is_none() {
             return Err(format!("{}: image {k} ({:x}) holds {} bytes, not a whole number of texels of {}x{} x{} layers x{} levels", path.display(), r.base, r.bytes, r.width, r.height, r.layers, r.levels));
         }

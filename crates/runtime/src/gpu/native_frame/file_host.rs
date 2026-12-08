@@ -186,8 +186,9 @@ pub struct Save {
     bin_len: u64,
     /// Per frame: its block list (address of the block to the block's hash), read when first asked for.
     frames: Mutex<HashMap<usize, Arc<HashMap<u64, u64>>>>,
-    /// Inflated blocks by hash (Err: why the block is unreadable). Kept for the life of the save.
-    raw: Mutex<HashMap<u64, Result<Arc<Vec<u8>>, String>>>,
+    /// Inflated blocks by hash (Err: the hole's name and why the block is unreadable), for the test tools' `raw_block` only: the
+    /// replay's own reads go through `inflate_block` and keep nothing here.
+    raw: Mutex<HashMap<u64, Result<Arc<Vec<u8>>, (&'static str, String)>>>,
     /// Blocks inflated so far (a run that touches no new block adds none).
     pub inflated: AtomicU64,
 }
@@ -284,22 +285,49 @@ impl Save {
         Ok(m)
     }
 
-    /// The raw bytes of the block with this hash, inflated on first use. A block is accepted only when it inflates
-    /// (zlib or raw deflate) to exactly its recorded length and its hash checks.
+    /// The raw bytes of the block with this hash, inflated on first use and kept for the life of the save (the test tools
+    /// that walk every block of a frame, `census.rs`; the replay itself holds no copy: `inflate_block`). A block is accepted
+    /// only when it inflates (zlib or raw deflate) to exactly its recorded length and its hash checks.
     pub(super) fn raw_block(&self, hash: u64) -> Result<Arc<Vec<u8>>, (&'static str, String)> {
         if let Some(r) = self.raw.lock().get(&hash) {
-            return r.clone().map_err(|e| (HOLE_BLOCK_UNREADABLE, e));
+            return r.clone();
         }
+        let r = self.inflate_block(hash).map(Arc::new);
+        self.raw.lock().insert(hash, r.clone());
+        r
+    }
+
+    /// The length of the block with this hash, from `blocks.idx`: no byte of `blocks.bin` is read (the arena sizes its runs
+    /// and the host knows how much a block holds before either inflates it).
+    pub(super) fn block_len(&self, hash: u64) -> Result<u32, (&'static str, String)> {
+        let Some(e) = self.idx.get(&hash) else {
+            return Err((HOLE_BLOCK_MISSING, format!("hash {hash:016x} is not in blocks.idx")));
+        };
+        if e.len == 0 || e.len as u64 > BLOCK_BYTES {
+            return Err((HOLE_BLOCK_UNREADABLE, format!("hash {hash:016x}: block length {} is outside 1..={BLOCK_BYTES}", e.len)));
+        }
+        Ok(e.len)
+    }
+
+    /// The block with this hash inflated and checked, owned by the caller: nothing of it stays here. The replay takes a
+    /// block's bytes into the place that uses them (the host's block memory, the arena's staging) and goes back to the file
+    /// for them when it needs them again (`reset`), so the save holds no second copy of the saved memory.
+    pub(super) fn inflate_block(&self, hash: u64) -> Result<Vec<u8>, (&'static str, String)> {
         let Some(e) = self.idx.get(&hash).copied() else {
             return Err((HOLE_BLOCK_MISSING, format!("hash {hash:016x} is not in blocks.idx")));
         };
         let r = self.inflate(hash, e);
         self.inflated.fetch_add(1, Ordering::Relaxed);
-        self.raw.lock().insert(hash, r.clone());
         r.map_err(|e| (HOLE_BLOCK_UNREADABLE, e))
     }
 
-    fn inflate(&self, hash: u64, e: IdxEntry) -> Result<Arc<Vec<u8>>, String> {
+    /// `inflate_block` for a block already counted (a reset puts the pages a write touched back from the file).
+    pub(super) fn reinflate_block(&self, hash: u64) -> Option<Vec<u8>> {
+        let e = self.idx.get(&hash).copied()?;
+        self.inflate(hash, e).ok()
+    }
+
+    fn inflate(&self, hash: u64, e: IdxEntry) -> Result<Vec<u8>, String> {
         if e.len == 0 || e.len as u64 > BLOCK_BYTES {
             return Err(format!("hash {hash:016x}: block length {} is outside 1..={BLOCK_BYTES}", e.len));
         }
@@ -321,7 +349,7 @@ impl Save {
         if got != hash {
             return Err(format!("hash {hash:016x}: the inflated bytes hash to {got:016x}"));
         }
-        Ok(Arc::new(raw))
+        Ok(raw)
     }
 }
 
@@ -430,7 +458,7 @@ impl FileHost {
         let mut st = self.st.lock();
         // The same frame: its blocks are put back (the pages a write touched). Another frame: another list, so none stay.
         if Arc::ptr_eq(&st.list, &list) {
-            self.mem.restore();
+            self.mem.restore(&|hash| self.save.reinflate_block(hash));
         } else {
             self.mem.clear();
         }
@@ -500,7 +528,7 @@ impl FileHost {
         };
         if !b.resolved() {
             let got = match b.hash {
-                Some(h) => self.save.raw_block(h),
+                Some(h) => self.save.inflate_block(h),
                 None => Err((HOLE_UNSAVED_READ, String::new())),
             };
             b.resolve(got, HOLE_UNSAVED_READ);

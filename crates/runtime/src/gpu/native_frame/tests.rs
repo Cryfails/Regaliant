@@ -716,7 +716,7 @@ fn every_event_type_that_carries_an_address_is_checked_by_one_rule() {
     for event in [0x01u32, 0x02, 0x03, 0x20] {
         let mut rig = Rig::new();
         rig.run(&pkt(op::EVENT_WRITE, &[event | 3 << 8, lo(at), hi(at)]));
-        assert_eq!(named_skips(&rig), vec![(format!("streamout_stat_event_unmodelled:{event:#x}"), 1)]);
+        assert_eq!(named_skips(&rig), vec![(format!("streamout_stat_event_unmodelled:{event:#04x}"), 1)]);
     }
     // PIXEL_PIPE_STAT_CONTROL carries control words in ordinal3 and ordinal4 (no address, so no high dword to name); RESET has no rule.
     for event in [0x38u32, 0x3A] {

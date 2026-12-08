@@ -1003,6 +1003,11 @@ pub fn barrier_sites() -> Vec<(&'static str, u32, u64)> {
 /// read from the environment.
 pub static AB_STRETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// `native set slowgpu 0|1` (a diagnosis, off by default: how much of the flip a ms of the GPU's
+/// work at the write-backs costs at a spot): each gather recorded after a fill of
+/// `DS_NATIVE_SLOW_GPU_MIB` (16) MiB of a scratch buffer of its own, the gather waiting for it.
+pub static AB_SLOW_GPU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// A switch's state (`AB_*`), from the environment the first time.
 pub fn ab(v: &std::sync::atomic::AtomicU8, env: impl Fn() -> bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1165,6 +1170,8 @@ pub struct Stats {
     pub marks_zeroed: u64,
     /// Exact write-backs: gathers recorded (`wb_gather`).
     pub wb_gathers: u64,
+    /// `AB_SLOW_GPU`'s fills recorded.
+    pub slow_fills: u64,
     /// Copies into the mirror from imported guest memory (`copy_imports`) and their bytes.
     pub import_copies: u64,
     pub import_bytes: u64,
@@ -1712,6 +1719,8 @@ pub struct Exec {
     /// `rdna::kernels::MARK_*`), made by `enable_marks`.
     pub wmarks: Option<Buffer>,
     pub wbg: Option<WbGather>,
+    /// `AB_SLOW_GPU`'s scratch buffer, made at its first use.
+    slow_fill: Option<Buffer>,
     wb_head: u64,
     wb_inflight: VecDeque<(u64, u64, u64)>,
     wb_released: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1902,7 +1911,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2947,6 +2956,9 @@ impl Exec {
         let list = rdna::kernels::MARK_LIST_AT as u64 * 4;
         self.order_why(5);
         let cb = self.cb()?;
+        if AB_SLOW_GPU.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+            self.slow_gpu_fill(cb)?;
+        }
         if self.wbc_on && self.lane == 0 {
             self.wbc_copy(cb, marks, list, window)?;
         }
@@ -2982,6 +2994,22 @@ impl Exec {
         }
         self.stats.wb_gathers += 1;
         Ok(k)
+    }
+
+    /// `AB_SLOW_GPU`: the scratch buffer filled between two full barriers, so the work after it
+    /// waits for the fill.
+    fn slow_gpu_fill(&mut self, cb: vk::CommandBuffer) -> Result<(), String> {
+        static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let mib = *MIB.get_or_init(|| std::env::var("DS_NATIVE_SLOW_GPU_MIB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16));
+        if self.slow_fill.is_none() {
+            self.slow_fill = Some(self.gpu.buffer(mib.max(1) << 20, false)?);
+        }
+        let (b, n) = self.slow_fill.as_ref().map(|b| (b.buffer, b.size)).ok_or("no scratch")?;
+        self.full_barrier(cb);
+        unsafe { self.rc.cmd_fill_buffer(cb, b, 0, n, 0) };
+        self.full_barrier(cb);
+        self.stats.slow_fills += 1;
+        Ok(())
     }
 
     /// `DS_NATIVE_GPU_PRIVATE`: words [first, first + n) of the written-bit map's held region (C5,

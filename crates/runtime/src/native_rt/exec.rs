@@ -1766,7 +1766,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "slowexec" => &AB_SLOW_EXEC,
         "slowrec" => &AB_SLOW_REC,
         "skipprogs" => &AB_SKIP_PROGS,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs)")),
+        "slowgpu" => &::native::exec::AB_SLOW_GPU,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);

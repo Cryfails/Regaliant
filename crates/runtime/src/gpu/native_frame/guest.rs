@@ -38,6 +38,15 @@ impl Why {
     }
 }
 
+/// A pointer's value as an address to read or fetch through: bits 63:48 set is the named refusal [`refusal::POINTER_HIGH_BITS`]
+/// (the address of the value is its detail), never a read at a masked or an out of range address. See [`Guest::ptr_addr`].
+pub(super) fn pointer_address(value: u64) -> Result<u64, Why> {
+    if value >> 48 != 0 {
+        return Err(Why::at(refusal::POINTER_HIGH_BITS, value));
+    }
+    Ok(value)
+}
+
 /// Guest words as the walk may use them: proven by the save, and not written by a skipped command. A word a shader of
 /// the frame wrote is the device's, not the CPU's: `word` refuses it by name and reads nothing, and a descriptor or scalar
 /// load that stands on one is followed on the device (`chain`, `resolve.rs`).
@@ -254,6 +263,8 @@ impl Guest<'_> {
         }
     }
 
+    /// The 64-bit value a pointer is made of: two dwords read as one number (the arithmetic of a pointer, `s_add_u32` and
+    /// `s_addc_u32` on the pair, is defined on every bit). To read or fetch through it, use [`Guest::ptr_addr`].
     pub(super) fn ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
         match p {
             Ptr::User(i) => match (user.get(*i as usize), user.get(*i as usize + 1)) {
@@ -261,18 +272,27 @@ impl Guest<'_> {
                 _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
             },
             Ptr::Mem(inner, off) => {
-                let at = self.ptr(inner, user, code_base)? + *off as u64;
+                let at = self.ptr_addr(inner, user, code_base)? + *off as u64;
                 Ok(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32)
             }
             Ptr::Pc(o) => Ok(code_base + *o),
         }
     }
 
+    /// The address a pointer names, for a read or a fetch through it (a scalar load, a descriptor word in memory, a table's
+    /// base). The RDNA 2 ISA gives bits 47:0 of a V# base and the 48-bit PC, and says nothing of bits 63:48 of the 64-bit
+    /// address of `s_load` ("ADDR = SGPR[base] + inst_offset + ...", the SMEM chapter): what the hardware does with them is not
+    /// defined there, so a pair with any of them set (the stride and swizzle fields of a V# lie in them) is refused by name and
+    /// never read as an address or masked. Cost: one shift and compare per pointer read, at the walk.
+    pub(super) fn ptr_addr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<u64, Why> {
+        pointer_address(self.ptr(p, user, code_base)?)
+    }
+
     pub(super) fn prov(&self, p: &Prov, user: &[u32], code_base: u64) -> Result<u32, Why> {
         match p {
             Prov::User(i) => user.get(*i as usize).copied().ok_or_else(|| Why::new(refusal::DESC_UNRESOLVED)),
             Prov::Const(c) => Ok(*c),
-            Prov::Mem(ptr, off) => self.word(self.ptr(ptr, user, code_base)? + *off as u64),
+            Prov::Mem(ptr, off) => self.word(self.ptr_addr(ptr, user, code_base)? + *off as u64),
             Prov::PtrLo(ptr, b) => Ok((self.ptr(ptr, user, code_base)? + *b as u64) as u32),
             Prov::PtrHi(ptr, b) => Ok(((self.ptr(ptr, user, code_base)? + *b as u64) >> 32) as u32),
             Prov::Unknown | Prov::Table(..) => Err(Why::new(refusal::DESC_UNRESOLVED)),
@@ -283,14 +303,14 @@ impl Guest<'_> {
     /// prefix is read through the arena as ever (`word`); from the first GPU-written pointer on nothing is read.
     pub(super) fn chain_ptr(&self, p: &Ptr, user: &[u32], code_base: u64) -> Result<Addr, Why> {
         match p {
-            Ptr::User(_) | Ptr::Pc(_) => self.ptr(p, user, code_base).map(Addr::Known),
+            Ptr::User(_) | Ptr::Pc(_) => self.ptr_addr(p, user, code_base).map(Addr::Known),
             Ptr::Mem(inner, off) => match self.chain_ptr(inner, user, code_base)? {
                 Addr::Known(a) => {
                     let at = a + *off as u64;
                     if self.gpu_written(at, 8) {
                         return Ok(Addr::Gpu(Chain { base: a, ops: vec![Op::Deref64(*off)] }));
                     }
-                    Ok(Addr::Known(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32))
+                    pointer_address(self.word(at)? as u64 | (self.word(at + 4)? as u64) << 32).map(Addr::Known)
                 }
                 Addr::Gpu(mut c) => {
                     c.ops.push(Op::Deref64(*off));
@@ -319,7 +339,7 @@ impl Guest<'_> {
                 Ok((self.chain_ptr(&Ptr::Mem(Box::new(p0.clone()), *o0), user, code_base)?, 0))
             }
             [lo, hi] => match (self.chain_prov(lo, user, code_base)?, self.chain_prov(hi, user, code_base)?) {
-                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(u64::from(l) | u64::from(h) << 32), 0)),
+                (Val::Known(l), Val::Known(h)) => Ok((Addr::Known(pointer_address(u64::from(l) | u64::from(h) << 32)?), 0)),
                 _ => Err(Why::new(refusal::DESC_UNRESOLVED)),
             },
             _ => Err(Why::new(refusal::DESC_UNRESOLVED)),

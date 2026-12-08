@@ -11,6 +11,10 @@
 //!    and a status: `match`; `differs` with the share of differing texels, the share beyond the tolerance, the largest
 //!    difference, the first differing texel and the zero shares; `no_native_image`; `native_other_format`;
 //!    `native_other_extent`; `format_not_compared` (a format this tool has no numeric reading of); `volume_not_compared`.
+//!    `close` is a `differs` with no texel beyond the tolerance (the same picture to the eye; read as `match` by the frontier).
+//!    A `differs` row also names the first texel beyond the tolerance, the bounding box of those texels and, for an image of
+//!    several layers or levels, the first six that carry them; `refused_writer yes` says a refused or skipped writer of the
+//!    image is not followed by a recorded write.
 //!    The row ends with the old core's own change of that image from `gimg-<N>` to `gimg-<N+1>` (share of differing texels,
 //!    same tolerance) and, for an image the frame did not write, whether the CPU wrote pages of its guest range in between.
 //! 2. the walk back from the display image: the display's writers, and for each writer the images it read (through a
@@ -181,10 +185,14 @@ struct Stat {
     differing: u64,
     beyond: u64,
     max: f64,
-    /// The first differing texel: (level, layer, x, y), saved and native components.
-    first: Option<(u32, u32, u32, u32, Vec<f64>, Vec<f64>)>,
     saved_zero: u64,
     native_zero: u64,
+    /// The first texel beyond the tolerance: (level, layer, x, y), saved and native components.
+    first_beyond: Option<(u32, u32, u32, u32, Vec<f64>, Vec<f64>)>,
+    /// Per (level, layer) of a multi-layer or multi-level image: (texels beyond the tolerance, texels).
+    per_sub: BTreeMap<(u32, u32), (u64, u64)>,
+    /// Bounding box (x0, y0, x1, y1) of the texels beyond the tolerance, level 0 only.
+    bbox: Option<(u32, u32, u32, u32)>,
 }
 
 /// Compares one level and layer (`w` x `h` texels, rows tightly packed).
@@ -192,9 +200,11 @@ struct Stat {
 fn compare_sub(el: El, tb: usize, comps: usize, saved: &[u8], native: &[u8], w: u32, level: u32, layer: u32, st: &mut Stat) {
     let n = saved.len().min(native.len()) / tb;
     let float = is_float(el);
+    let (mut sub_beyond, mut sub_texels) = (0u64, 0u64);
     for i in 0..n {
         let (a, b) = (&saved[i * tb..(i + 1) * tb], &native[i * tb..(i + 1) * tb]);
         st.texels += 1;
+        sub_texels += 1;
         let (za, zb) = (a.iter().all(|&x| x == 0), b.iter().all(|&x| x == 0));
         st.saved_zero += za as u64;
         st.native_zero += zb as u64;
@@ -224,13 +234,23 @@ fn compare_sub(el: El, tb: usize, comps: usize, saved: &[u8], native: &[u8], w: 
             st.differing += 1;
             if texel_beyond {
                 st.beyond += 1;
-            }
-            if st.first.is_none() {
+                sub_beyond += 1;
                 let (px, py) = (i as u32 % w.max(1), i as u32 / w.max(1));
-                st.first = Some((level, layer, px, py, (0..comps).map(|c| read_f(el, a, c)).collect(), (0..comps).map(|c| read_f(el, b, c)).collect()));
+                if level == 0 {
+                    st.bbox = Some(match st.bbox {
+                        None => (px, py, px, py),
+                        Some((x0, y0, x1, y1)) => (x0.min(px), y0.min(py), x1.max(px), y1.max(py)),
+                    });
+                }
+                if st.first_beyond.is_none() {
+                    st.first_beyond = Some((level, layer, px, py, (0..comps).map(|c| read_f(el, a, c)).collect(), (0..comps).map(|c| read_f(el, b, c)).collect()));
+                }
             }
         }
     }
+    let e = st.per_sub.entry((level, layer)).or_default();
+    e.0 += sub_beyond;
+    e.1 += sub_texels;
 }
 
 /// One row of the table.
@@ -246,6 +266,8 @@ struct Row {
     short: String,
     /// Which saved frame the native image was compared with.
     refer: String,
+    /// A refused or skipped writer of the image is not followed by a recorded write (the walk's own ledger).
+    refused: bool,
     /// The old core's own change of the image between the two saved frames, and what the CPU did in between.
     change: String,
 }
@@ -356,7 +378,7 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
         let saved_format = vk::Format::from_raw(r.vkformat);
         let facts = images.compare_facts(r.base);
         let extent = format!("{}x{} l{} a{}{}", r.width, r.height, r.levels, r.layers, if r.depth > 1 { format!(" d{}", r.depth) } else { String::new() });
-        let mut row = Row { base: r.base, saved_format, native_format: facts.as_ref().map(|f| f.format), extent, writers: facts.as_ref().map(|f| f.writers.clone()).unwrap_or_default(), last: None, status: String::new(), short: String::new(), refer: String::new(), change: String::new() };
+        let mut row = Row { base: r.base, saved_format, native_format: facts.as_ref().map(|f| f.format), extent, writers: facts.as_ref().map(|f| f.writers.clone()).unwrap_or_default(), last: None, status: String::new(), short: String::new(), refer: String::new(), refused: facts.as_ref().is_some_and(|f| f.refused_writer), change: String::new() };
         row.last = last_writer(&row.writers, notes);
         let written = !row.writers.is_empty();
         // The pairing: the next frame's record of a written image; the frame's own start otherwise (and for a written image with no next record, as a hint).
@@ -443,10 +465,22 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
             let part = if levels < r.levels || layers < r.layers { format!(" (only {levels} of {} levels and {layers} of {} layers compared)", r.levels, r.layers) } else { String::new() };
             Ok(if st.differing == 0 {
                 format!("match{note}{part} saved_zero {:.1}% native_zero {:.1}%", pct(st.saved_zero, st.texels), pct(st.native_zero, st.texels))
+            } else if st.beyond == 0 {
+                // Every differing texel is inside the tolerance (one stored unit, or 1% / 1/255 of a float): the same picture to the eye.
+                format!("close{note}{part} {:.2}% of {} texels differ, none beyond the tolerance, largest {:.6}; saved_zero {:.1}% native_zero {:.1}%", pct(st.differing, st.texels), st.texels, st.max, pct(st.saved_zero, st.texels), pct(st.native_zero, st.texels))
             } else {
-                let first = st.first.as_ref().map_or(String::new(), |(l, y, x, yy, a, b)| format!(" first l{l} a{y} ({x},{yy}) saved {} native {}", fmt_v(a), fmt_v(b)));
+                let first = st.first_beyond.as_ref().map_or(String::new(), |(l, y, x, yy, a, b)| format!(" first beyond l{l} a{y} ({x},{yy}) saved {} native {}", fmt_v(a), fmt_v(b)));
+                let bbox = st.bbox.map_or(String::new(), |(x0, y0, x1, y1)| format!("; beyond box l0 ({x0},{y0})-({x1},{y1})"));
+                // Which layers or levels carry the difference (an image of many layers: the first six that differ beyond the tolerance).
+                let subs: Vec<String> = if st.per_sub.len() > 1 {
+                    st.per_sub.iter().filter(|(_, v)| v.0 > 0).take(6).map(|((l, y), v)| format!("l{l}a{y}:{:.0}%", pct(v.0, v.1))).collect()
+                } else {
+                    Vec::new()
+                };
+                let nsubs = st.per_sub.values().filter(|v| v.0 > 0).count();
+                let subs = if subs.is_empty() { String::new() } else { format!("; {nsubs} of {} subimages beyond: {}", st.per_sub.len(), subs.join(" ")) };
                 format!(
-                    "differs{note}{part} {:.2}% of {} texels differ, {:.2}% beyond tolerance, largest {:.6}; saved_zero {:.1}% native_zero {:.1}%;{first}",
+                    "differs{note}{part} {:.2}% of {} texels differ, {:.2}% beyond tolerance, largest {:.6}; saved_zero {:.1}% native_zero {:.1}%;{first}{bbox}{subs}",
                     pct(st.differing, st.texels),
                     st.texels,
                     pct(st.beyond, st.texels),
@@ -486,7 +520,8 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
             None => "writers none".to_string(),
             Some(c) => format!("writers {} last {}", r.writers.len(), cmd_text(c, notes)),
         };
-        let _ = writeln!(txt, "{:#x} | {:?} | {} | {} | {} | {} | {} | {}", r.base, r.saved_format, r.native_format.map_or("-".to_string(), |f| format!("{f:?}")), r.extent, w, r.refer, r.status, r.change);
+        let refused = if r.refused { " | refused_writer yes (a refused or skipped writer is not followed by a recorded write)" } else { "" };
+        let _ = writeln!(txt, "{:#x} | {:?} | {} | {} | {} | {} | {}{} | {}", r.base, r.saved_format, r.native_format.map_or("-".to_string(), |f| format!("{f:?}")), r.extent, w, r.refer, r.status, refused, r.change);
     }
     // The walk back from the display image.
     let reads = images.command_reads();
@@ -535,6 +570,40 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
                 }
             }
         }
+    }
+    // The frontier: in walk order, each checked image (written, with a next-frame reference) whose contents differ, with the images its
+    // last writer read and whether each of them matches (an image the frame did not write and the save has no row for is a texture
+    // from memory). A row whose reads all match is where the first wrong output starts: the cause is that command.
+    txt.push_str("
+# frontier: checked written images that differ, in walk order, with the last writer's reads (ok = matches the saved reference or a texture from memory; BAD = differs, hint only, or no native image)
+");
+    let ok_read = |base: u64| -> (bool, String) {
+        if let Some(s) = by_base.get(&base) {
+            return (s.ends_with(" match") || s.ends_with(" close"), format!("{base:#x} {s}"));
+        }
+        match images.compare_facts(base) {
+            None => (false, format!("{base:#x} no native image")),
+            Some(f) if f.writers.is_empty() => (true, format!("{base:#x} texture from memory")),
+            Some(f) => (false, format!("{base:#x} transient (written by {}, no reference)", f.writers.len())),
+        }
+    };
+    for r in &rows {
+        if r.writers.is_empty() || r.short != "differs" {
+            continue;
+        }
+        let Some(c) = r.last else { continue };
+        let mut bad = Vec::new();
+        let mut ok = 0usize;
+        for b in reads.get(&c).into_iter().flatten() {
+            let (good, text) = ok_read(*b);
+            if good { ok += 1 } else { bad.push(text) }
+        }
+        let verdict = match (bad.is_empty(), r.refused) {
+            (true, false) => "INPUTS_OK: first wrong output",
+            (true, true) => "INPUTS_OK, but a refused or skipped writer follows: the refusal explains it",
+            (false, _) => "inputs not all ok",
+        };
+        let _ = writeln!(txt, "{:#x} {:?} {} | {} | {verdict} | reads ok {ok}, not ok {}: {}", r.base, r.saved_format, r.extent, cmd_text(c, notes), bad.len(), bad.join("; "));
     }
     std::fs::write(&path, &txt).map_err(|e| format!("{}: {e}", path.display()))?;
     let summary = counts.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");

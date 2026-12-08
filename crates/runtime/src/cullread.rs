@@ -132,7 +132,7 @@ extern "sysv64" fn read_wait_observed(r10: u64, observed: &mut DepthObservation)
 
 #[inline(always)]
 fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
-    if let Some(result) = live_wait(r10, ARRAY_BYTES) {
+    if let Some(result) = live_wait(vis::DEPTH, r10, ARRAY_BYTES, true) {
         if let Some(o) = observed {
             o.result = result;
         }
@@ -180,12 +180,14 @@ fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
 /// With the native frame's live engine installed, the wait for the native writers of [start, start+len) (the live write
 /// table, then the writers' batches on their timelines): the walk's result code, None when no live engine is installed
 /// (the walk then does what it always did).
-fn live_wait(start: u64, len: u64) -> Option<u64> {
-    use crate::gpu::native_frame::live::Wait;
-    match crate::gpu::native_frame::live::wait_for_writers(start, len) {
+fn live_wait(site: u64, start: u64, len: u64, cached: bool) -> Option<u64> {
+    use crate::gpu::native_frame::live::{self, Wait};
+    let w = if cached { live::wait_for_writers_cached(start, len) } else { live::wait_for_writers(start, len) };
+    match w {
         Some(Wait::NoWriter) => Some(vis::NO_PENDING),
         Some(Wait::Done) => Some(vis::WAITED),
-        Some(Wait::TimedOut) => Some(vis::TIMED_OUT),
+        // The rule for a CPU read of GPU output (`live::Hooks::wait_for_writers`): any other outcome is a STOP, the game gets no value.
+        Some(stop) => live::refuse_cpu_read(site, start, len, stop),
         // A native boot without live consumers runs no GPU work, so no writer is pending, and the old executor's table
         // (`exec::pending_writes`, which a native boot never fills) is not asked.
         None if crate::gpu::native_frame::selected() => Some(vis::NO_PENDING),
@@ -413,7 +415,7 @@ fn wait_masks(masks: &[(u64, u64)], walk: &WalkObservation) {
         // (The live engine's writers are waited for on their own timelines, each mask on its own.)
         let mut live = None;
         for &(m, n) in masks {
-            if let Some(r) = live_wait(m, n) {
+            if let Some(r) = live_wait(walk.site, m, n, false) {
                 live = Some(match (live, r) {
                     (Some(vis::TIMED_OUT), _) | (_, vis::TIMED_OUT) => vis::TIMED_OUT,
                     (Some(vis::WAITED), _) | (_, vis::WAITED) => vis::WAITED,
@@ -585,7 +587,7 @@ pub extern "sysv64" fn decal_mask_wait(regs: *const u64, _arg: u32) {
     let bytes = (count as u64).div_ceil(32) * 4;
     let masks = [(mask, bytes)];
     walk.extents(&masks);
-    if let Some(r) = live_wait(mask, bytes) {
+    if let Some(r) = live_wait(walk.site, mask, bytes, false) {
         walk.wait(&masks, vis::WRITER, U, 0, r);
         return;
     }
@@ -1021,6 +1023,11 @@ extern "sysv64" fn record_depth(o: &DepthObservation, effective: u64, zero: u64)
     obs::words(id, vis::DEPTH_COST, &[obs::now().saturating_sub(start)]);
 }
 
+/// Whether the inline read inserts hold a zero read for a record read non-zero lately (the old core's boot): not in a native boot.
+fn holds() -> bool {
+    !crate::gpu::native_frame::selected()
+}
+
 /// With an observation frame, the caller already stepped over the red zone.
 fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>) -> Result<(), IcedError> {
     use iced_x86::code_asm::*;
@@ -1081,59 +1088,63 @@ fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option
         a.pop(r)?;
     }
     a.set_label(&mut hold)?;
-    a.cmp(rbx, HOLD_LEN as i32)?;
-    a.jae(done_l)?;
-    // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
-    a.mov(rax, HASH)?;
-    a.imul_2(rax, r10)?;
-    a.shr(rax, 64 - SLOT_BITS)?;
-    a.shl(rax, HOLD_BITS)?;
-    a.add(rax, rbx)?;
-    a.mov(rdx, tab)?;
-    a.lea(rdx, ptr(rdx + rax * 8))?;
-    a.mov(rcx, flip)?;
-    a.mov(ecx, dword_ptr(rcx))?;
-    a.mov(eax, dword_ptr(r10 + rbx * 4))?;
-    if observed {
-        a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 1)?;
+    // The hold hands the title a static 1 for a read of 0: a default for output the GPU has not written. A native engine hands the game
+    // what the GPU wrote or nothing (`live::Hooks`): no hold in a native boot.
+    if holds() {
+        a.cmp(rbx, HOLD_LEN as i32)?;
+        a.jae(done_l)?;
+        // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
+        a.mov(rax, HASH)?;
+        a.imul_2(rax, r10)?;
+        a.shr(rax, 64 - SLOT_BITS)?;
+        a.shl(rax, HOLD_BITS)?;
+        a.add(rax, rbx)?;
+        a.mov(rdx, tab)?;
+        a.lea(rdx, ptr(rdx + rax * 8))?;
+        a.mov(rcx, flip)?;
+        a.mov(ecx, dword_ptr(rcx))?;
+        a.mov(eax, dword_ptr(r10 + rbx * 4))?;
+        if observed {
+            a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 1)?;
+        }
+        a.test(eax, eax)?;
+        a.jz(zero)?;
+        // Seen: (flip << 32) | r10's low half.
+        a.shl(rcx, 32)?;
+        a.mov(eax, r10d)?;
+        a.or(rax, rcx)?;
+        a.mov(qword_ptr(rdx), rax)?;
+        a.jmp(done_l)?;
+        a.set_label(&mut zero)?;
+        // Only a blank record (the clear's state; a culled object's record keeps its other
+        // words) ...
+        a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
+        a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
+        a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
+        a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
+        if observed {
+            a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 5)?;
+        }
+        a.jnz(done_l)?;
+        // ... read non-zero lately in the same array.
+        a.mov(rax, qword_ptr(rdx))?;
+        a.test(rax, rax)?;
+        a.jz(done_l)?;
+        a.cmp(eax, r10d)?;
+        a.jne(done_l)?;
+        a.shr(rax, 32)?;
+        a.sub(ecx, eax)?;
+        a.cmp(ecx, HOLD_FLIPS as i32)?;
+        a.ja(done_l)?;
+        a.mov(rax, counter)?;
+        a.lock().inc(qword_ptr(rax))?;
+        if observed {
+            a.mov(qword_ptr(rsp + 24 + HELD), 1)?;
+        }
+        a.mov(r10, one)?;
+        a.lea(rax, ptr(rbx * 4))?;
+        a.sub(r10, rax)?;
     }
-    a.test(eax, eax)?;
-    a.jz(zero)?;
-    // Seen: (flip << 32) | r10's low half.
-    a.shl(rcx, 32)?;
-    a.mov(eax, r10d)?;
-    a.or(rax, rcx)?;
-    a.mov(qword_ptr(rdx), rax)?;
-    a.jmp(done_l)?;
-    a.set_label(&mut zero)?;
-    // Only a blank record (the clear's state; a culled object's record keeps its other
-    // words) ...
-    a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
-    a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
-    a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
-    a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
-    if observed {
-        a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 5)?;
-    }
-    a.jnz(done_l)?;
-    // ... read non-zero lately in the same array.
-    a.mov(rax, qword_ptr(rdx))?;
-    a.test(rax, rax)?;
-    a.jz(done_l)?;
-    a.cmp(eax, r10d)?;
-    a.jne(done_l)?;
-    a.shr(rax, 32)?;
-    a.sub(ecx, eax)?;
-    a.cmp(ecx, HOLD_FLIPS as i32)?;
-    a.ja(done_l)?;
-    a.mov(rax, counter)?;
-    a.lock().inc(qword_ptr(rax))?;
-    if observed {
-        a.mov(qword_ptr(rsp + 24 + HELD), 1)?;
-    }
-    a.mov(r10, one)?;
-    a.lea(rax, ptr(rbx * 4))?;
-    a.sub(r10, rax)?;
     a.set_label(&mut done_l)?;
     a.pop(rdx)?;
     a.pop(rcx)?;

@@ -803,6 +803,8 @@ pub enum DescWrite {
 /// The Vulkan side of the lane: every call records into the command buffer `cb` the recorder hands out.
 pub trait DrawDevice {
     fn caps(&self) -> Capabilities;
+    /// The device's maxFramebufferWidth and maxFramebufferHeight: the largest render area of a rendering instance.
+    fn max_framebuffer(&self) -> (u32, u32);
     fn min_storage_alignment(&self) -> u64;
     fn min_uniform_alignment(&self) -> u64;
     /// A host-written block of dwords the draw reads (SGPR data). Never reused within the frame.
@@ -1050,6 +1052,11 @@ fn push_set(cb: vk::CommandBuffer, layout: vk::PipelineLayout, set: u32, writes:
 impl DrawDevice for VkDraw {
     fn caps(&self) -> Capabilities {
         crate::gpu::vk::ctx().direct.as_ref().map(|d| d.capabilities).unwrap_or_default()
+    }
+
+    fn max_framebuffer(&self) -> (u32, u32) {
+        let l = &crate::gpu::vk::ctx().limits;
+        (l.max_framebuffer_width, l.max_framebuffer_height)
     }
 
     fn min_storage_alignment(&self) -> u64 {
@@ -1368,7 +1375,8 @@ pub(in crate::gpu) fn state_of_any(regs: &Regs, t: &Targets, facts: &DsFacts, se
 pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, sel: ColorSelect, indexed: bool, faces: Option<u32>) -> Result<EmitState, &'static str> {
     use super::drawstate as ds;
     use targets::ctx;
-    let area = t.area().ok_or(targets::refusal::NO_TARGET)?;
+    // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
+    let area = t.area().ok_or(targets::refusal::TARGET_SIZE)?;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
     let topology = match ds::primitive(prim)? {
         ds::Prim::Topology(t) => t,
@@ -1381,13 +1389,8 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
     let viewport = ds::viewport(ctx(regs, 0x28818), console, range_free, negative_one)?;
-    let rect_of = |tl: u32, br: u32| (ctx(regs, tl), ctx(regs, br));
-    let vport = ctx(regs, 0x28A48) & 2 != 0;
-    let s = scissor_of(
-        [rect_of(0x28030, 0x28034), rect_of(0x28204, 0x28208), rect_of(0x28240, 0x28244), if vport { rect_of(0x28250, 0x28254) } else { (0, 0) }],
-        vport,
-        area,
-    );
+    let (rects, vport) = targets::scissor_words(regs);
+    let s = scissor_of(rects, vport, area);
     let scissor = vk::Rect2D {
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
@@ -1403,7 +1406,11 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
-    let stencil = ds::stencil(dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
+    // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
+    // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
+    let rejects = targets::tests_can_reject(dctl, t);
+    let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(rejects.bounds) << 3);
+    let stencil = ds::stencil(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
     let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
@@ -3308,6 +3315,11 @@ impl DrawLane {
             // Nothing of the draw is inside the scissor: it draws no pixel.
             return Ok(Recorded::Nothing);
         }
+        // A rendering instance with no attachment has the render area of the scissors, which the device bounds
+        // (VUID-VkRenderingInfo-renderArea-07815 and -07816); one compare, for a draw with no attachment only.
+        if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
+            return Err(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE);
+        }
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
@@ -3380,8 +3392,7 @@ impl DrawLane {
                 return Err(refusal::PS_EARLY_TESTS_DEPTH_EXPORT);
             }
             let dctl = targets::ctx(regs, 0x28800);
-            let may_reject = dctl & 1 != 0 || dctl & (1 << 3) != 0 || (dctl & 2 != 0 && (dctl >> 4) & 7 != 7);
-            if !early && may_reject {
+            if !early && targets::tests_can_reject(dctl, tgt).any() {
                 return Err(refusal::PS_STORE_TEST_ORDER);
             }
         }
@@ -4503,7 +4514,7 @@ impl DrawLane {
         let g = self.group.as_mut().expect("a group is prepared");
         let tgt = &g.targets;
         let views = PassViews {
-            area: tgt.area().ok_or(targets::refusal::NO_TARGET)?,
+            area: tgt.area().ok_or(targets::refusal::TARGET_SIZE)?,
             colors: g.colors.iter().map(|s| s.map(|s| s.view)).collect(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),

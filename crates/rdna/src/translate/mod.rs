@@ -1865,6 +1865,9 @@ pub(crate) struct T<'a> {
     /// `FORMAT_NATIVE`: the program's formatted accesses by unit (`fmtplan::format_plan`), and each vertex attribute load's
     /// input variable and vector type.
     pub fmt_plan: Option<fmtplan::FormatPlan>,
+    /// The module's one function that converts a raw formatted element (`mem::raw_load_function`), made before the program's own function
+    /// when the program has formatted buffers and the raw side (bindless, addresses).
+    pub raw_fn: Option<Word>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
     pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
@@ -3714,6 +3717,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lockstep: false,
         fmt_table: None,
         fmt_plan: None,
+        raw_fn: None,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
         texel: HashMap::default(),
@@ -4092,6 +4096,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
         }
     }
+    if tr.spec.addresses && tr.spec.bindless && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
+        tr.raw_fn = Some(mem::raw_load_function(&mut tr)?);
+    }
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4166,6 +4173,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
+        // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
+        // translation with no address block has no form for it (the view side cannot show it).
+        if fp.texels.iter().any(|t| t.dynamic) && !(tr.spec.bindless && tr.spec.addresses) {
+            return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
+        }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {
@@ -6932,6 +6944,72 @@ mod tests {
         if let Ok(dir) = std::env::var("RDNA_RAW_TEXEL_DUMP") {
             let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("raw_texel.spv"), bytes).unwrap();
+        }
+    }
+
+    /// A vertex attribute load (`fmtplan::AttrFetch`) of a stage that reads buffers by address has the raw side beside the input variable
+    /// (`mem::native_formatted`, the bind word's `FMT_RAW` bit: vertex pulling); the module parses and the input variables stay declared at
+    /// their Locations (the draw's vertex input state describes them either way).
+    #[test]
+    fn a_vertex_attribute_has_a_raw_side_with_addresses() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mubuf = |opc: u32, vaddr: u32, vdata: u32, srsrc: u32| [(0x38 << 26) | (opc << 18) | (1 << 13), vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24];
+        // buffer_load_format_xyzw v[8:11], v5, s[0:3] idxen ; buffer_load_format_xy v[12:13], v5, s[4:7] idxen ; s_endpgm
+        let mut words = Vec::new();
+        words.extend(mubuf(op(MUBUF, "buffer_load_format_xyzw"), 5, 8, 0));
+        words.extend(mubuf(op(MUBUF, "buffer_load_format_xy"), 5, 12, 4));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let build = |bindless: bool| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.bindless = bindless;
+            spec.addresses = bindless;
+            spec.resources = plan.resources.iter().map(|r| if r.formatted { ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            translate(&code, &plan, &spec).unwrap()
+        };
+        let raw = build(true);
+        assert!(raw.warnings.is_empty(), "{:?}", raw.warnings);
+        rspirv::dr::load_words(&raw.spirv).expect("the module parses");
+        // One input per class on three Locations for each of the two loads (the code gives no class); the raw side beside each.
+        assert_eq!(input_locations(&raw.spirv).len(), 6);
+        // The cost, in module words: the same program with one load of the two, and (the plain form, no addresses: no raw side) the same
+        // two sizes (the difference of the two is one load site).
+        let sized = |loads: usize, bindless: bool, addresses: bool| {
+            let mut words = Vec::new();
+            words.extend(mubuf(op(MUBUF, "buffer_load_format_xyzw"), 5, 8, 0));
+            if loads > 1 {
+                words.extend(mubuf(op(MUBUF, "buffer_load_format_xy"), 5, 12, 4));
+            }
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.bindless = bindless;
+            spec.addresses = addresses;
+            spec.resources = plan.resources.iter().map(|r| if r.formatted { ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            let spirv = translate(&code, &plan, &spec).unwrap().spirv;
+            if let Ok(dir) = std::env::var("RDNA_RAW_ATTR_DUMP") {
+                let bytes: Vec<u8> = spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join(format!("raw_attr_{loads}_{bindless}_{addresses}.spv")), bytes).unwrap();
+            }
+            spirv.len()
+        };
+        let (b1, b2, p1, p2) = (sized(1, true, true), sized(2, true, true), sized(1, false, false), sized(2, false, false));
+        assert!(b2 > b1 && p2 > p1);
+        println!(
+            "vertex attribute load site, SPIR-V words: {} with the raw side (bindless, addresses), {} in the plain form",
+            b2 - b1,
+            p2 - p1
+        );
+        if let Ok(dir) = std::env::var("RDNA_RAW_ATTR_DUMP") {
+            let bytes: Vec<u8> = raw.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("raw_attr.spv"), bytes).unwrap();
         }
     }
 

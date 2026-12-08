@@ -1211,7 +1211,7 @@ fn page_text(a: u64) -> String {
 
 fn window_text(a: u64, len: u64) -> String {
     match crate::gpu::native_frame::live::probe_window_covering(a, len) {
-        Ok(Some((s, e, class))) => format!("covered by live window {s:#x}..{e:#x} ({class})"),
+        Ok(Some((s, e, class, born))) => format!("covered by live window {s:#x}..{e:#x} ({class}, imported at flip {born})"),
         Ok(None) => "no live window covers it".into(),
         Err(()) => "window list busy (not answered)".into(),
     }
@@ -2012,8 +2012,8 @@ mod tests {
         regs[6] = 0x1234;
         free_entry(regs.as_ptr(), 0);
         assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1);
-        // The free of `user` above (header 0x81: size 0x80, in use) entered the freed set with its header's size.
-        assert_eq!(overlap(&FREED.lock(), user, user + 1).map(|e| (e.0, e.1.end)), Some((user - 0x10, user + 0x80)));
+        // The in-use free of `loose` above (header 0x81: size 0x80) entered the freed set with its header's size.
+        assert_eq!(overlap(&FREED.lock(), loose, loose + 1).map(|e| (e.0, e.1.end)), Some((loose - 0x10, loose + 0x80)));
         // The deleter's record names no allocator: counted under heap object 0, enters no range, and is no double free.
         let d0 = NO_RANGE_BY_KIND[0].load(Ordering::Relaxed);
         let mut regs = [0u64; 16];

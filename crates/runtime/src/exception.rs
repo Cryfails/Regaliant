@@ -1646,6 +1646,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 for l in crate::mem::unmaps_covering(addr) {
                     let _ = writeln!(r, "  unmapped earlier: {l}");
                 }
+                // (`DS_MEM_TRAIL`: every memory call and map change over the address, not only the unmaps.)
+                for l in crate::memtrail::covering(addr) {
+                    let _ = writeln!(r, "  memory call over it: {l}");
+                }
             }
         }
         let _ = writeln!(
@@ -1696,6 +1700,9 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&v) {
                     for l in crate::mem::unmaps_covering(v) {
                         let _ = writeln!(r, "  [{name}] unmapped earlier: {l}");
+                    }
+                    for l in crate::memtrail::covering(v) {
+                        let _ = writeln!(r, "  [{name}] memory call over it: {l}");
                     }
                     // Mirror mode: GPU-written dwords stored to its page.
                     if let Some(h) = crate::gpu::resident::writeback_history(v) {

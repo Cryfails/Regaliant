@@ -27,6 +27,7 @@ mod input;
 mod loader;
 mod pspad;
 mod mem;
+mod memtrail;
 mod sections;
 mod spatial;
 mod patch;
@@ -2737,6 +2738,8 @@ This happens when other software takes that range. Restart the PC and try again.
         player_error(&format!("The game could not write its log in {}.\n\n{e}", cfg.run_dir.display()));
         std::process::exit(1);
     }
+    // (`DS_MEM_TRAIL`: the memory calls' trail, research only; before any guest memory call.)
+    memtrail::init();
     let _ = gpu::tune::native_pass();
     if gpu::native_pass::requested_at_boot() {
         let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());

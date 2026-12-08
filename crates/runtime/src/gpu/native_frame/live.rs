@@ -1382,6 +1382,8 @@ struct Win {
     /// `Writable`: the game's pages imported in place. `ReadOnly`: a copy of pages the CPU cannot write, made once (`importrule`);
     /// it is used while the memory map still shows those pages read-only.
     class: Class,
+    /// The flip it was imported at (the fault reports' "since when").
+    born: u64,
 }
 
 #[derive(Default)]
@@ -1546,7 +1548,7 @@ impl Windows for VkWindows {
         };
         st.bytes += stop - start;
         st.by_buffer.insert(buffer.as_raw(), start);
-        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class });
+        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class, born: crate::gpu::frame_now() });
         Ok(BufRef { buffer, offset: r.base - start, len: r.len })
     }
 
@@ -1567,11 +1569,12 @@ static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
 
 /// `DS_HEAP_PROBE`, research only: the first live window that overlaps guest [base, base+len), as (start, end, class name). `Err(())`:
 /// the window list is busy or no live engine is installed (the answer is not known; never waits, for the fatal-fault report).
-pub fn probe_window_covering(base: u64, len: u64) -> Result<Option<(u64, u64, &'static str)>, ()> {
+/// The fourth member is the flip the window was imported at.
+pub fn probe_window_covering(base: u64, len: u64) -> Result<Option<(u64, u64, &'static str, u64)>, ()> {
     let w = LIVE_WINDOWS.get().ok_or(())?;
     let st = w.state.try_lock().ok_or(())?;
     let end = base.saturating_add(len);
-    Ok(st.by_start.range(..end).rev().take(LOOKBACK).find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" })))
+    Ok(st.by_start.range(..end).rev().take(LOOKBACK).find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" }, w.born)))
 }
 
 /// Whether a live window (never freed in slice 1) may cover guest [base, base+len): true also while the window list is busy

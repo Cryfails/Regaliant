@@ -2134,6 +2134,9 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
             break;
         }
         let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+        if crate::engine::extents_on() {
+            crate::engine::extents_stream(addr, dwords);
+        }
         if stream_reuse() {
             let mut h = crate::gpu::fx::FxHasher::default();
             std::hash::Hash::hash_slice(words, &mut h);
@@ -3142,6 +3145,9 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
             break;
         }
         let words: &[u32] = unsafe { std::slice::from_raw_parts(addr as *const u32, dwords as usize) };
+        if crate::engine::extents_on() {
+            crate::engine::extents_stream(addr, dwords);
+        }
         let mut next: Option<(u64, u32)> = None;
         // (The walk's list: the dword a COND_EXEC's packets end before, as `walk` keeps it.)
         let mut cond_end: Option<usize> = None;

@@ -693,6 +693,33 @@ static EXT_SEQ: AtomicU64 = AtomicU64::new(0);
 #[allow(clippy::type_complexity)]
 static EXT_HIST: parking_lot::Mutex<Option<std::collections::HashMap<u64, (bool, std::collections::VecDeque<(u64, u64)>)>>> = parking_lot::Mutex::new(None);
 
+/// The pages the command buffers' chunks marked that were not marked already (`extents_on`;
+/// taken by `extents_stream_marked`).
+static EXT_NEW_STREAM: AtomicU64 = AtomicU64::new(0);
+
+/// A command buffer's chunk the walk reads (`extents_on`): its pages in the arena marked as
+/// written, the title having written them before the submission (the command buffers' memory
+/// is allocated once and written again each frame, past the allocation table's reach).
+pub fn extents_stream(a: u64, dwords: u32) {
+    let arena = arena_owner();
+    if arena == 0 || dwords == 0 {
+        return;
+    }
+    let e = a + 4 * dwords as u64;
+    let mut marks = EXT_MARKS.lock();
+    let marks = marks.get_or_insert_with(Default::default);
+    for p in a >> 12..=(e - 1) >> 12 {
+        if owner(p << 12) == arena && marks.insert(p) {
+            EXT_NEW_STREAM.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The pages the command buffers' chunks marked anew since the last call (`extents_on`).
+pub fn extents_stream_marked() -> u64 {
+    EXT_NEW_STREAM.swap(0, Ordering::Relaxed)
+}
+
 /// The number of the extents' latest note (`extents_on`; 0 before the first and without them).
 pub fn extents_seq() -> u64 {
     EXT_SEQ.load(Ordering::Acquire)

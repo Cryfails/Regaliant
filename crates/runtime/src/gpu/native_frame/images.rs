@@ -1600,7 +1600,10 @@ impl WriteLedger {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
                 self.recorded.insert((base, l, y));
-                self.refused.remove(&(base, l, y));
+                let cleared = self.refused.remove(&(base, l, y));
+                if cleared && self.log_on {
+                    self.log_removal(base, format!("recorded write cleared the refused row of level {l} layer {y}"));
+                }
                 if self.log_on {
                     self.writers.entry((base, l, y)).or_default().insert(self.cmd);
                     self.first_refused.remove(&(base, l, y));
@@ -1614,6 +1617,9 @@ impl WriteLedger {
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
+                if self.log_on && !self.refused.contains(&(base, l, y)) {
+                    self.log_removal(base, format!("refused or skipped writer made the refused row of level {l} layer {y}"));
+                }
                 self.refused.insert((base, l, y));
                 if self.log_on {
                     self.first_refused.entry((base, l, y)).or_insert(self.cmd);
@@ -1639,8 +1645,10 @@ impl WriteLedger {
         let c = if self.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.cmd) };
         let mut m = self.checks.borrow_mut();
         let v = m.entry(image).or_default();
-        if v.len() < 24 {
-            v.push(format!("{c}: read of {base:#x} levels {lo}..{hi} layers ({},{}) named {name} at level {level} (refused writer {refused}); recorded rows [{}] refused rows [{}] created_holes {created_holes} incomplete {incomplete} named {} attempted {}", layers.0, layers.1, rows(rec), rows(refu), self.named.contains(&base), any_level(&self.attempted, image)));
+        // Only a read whose answer or rows differ from the one before it (the same state named again adds nothing).
+        let what = format!("read of {base:#x} levels {lo}..{hi} layers ({},{}) named {name} at level {level} (refused writer {refused}); recorded rows [{}] refused rows [{}] created_holes {created_holes} incomplete {incomplete} named {} attempted {}", layers.0, layers.1, rows(rec), rows(refu), self.named.contains(&base), any_level(&self.attempted, image));
+        if v.len() < 64 && !v.last().is_some_and(|l| l.ends_with(&what)) {
+            v.push(format!("{c}: {what}"));
         }
     }
 
@@ -1653,7 +1661,7 @@ impl WriteLedger {
         let rec = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).count();
         let refu = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).count();
         let v = self.removals.entry(base).or_default();
-        if v.len() < 64 {
+        if v.len() < 96 {
             let c = if self.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.cmd) };
             v.push(format!("{c}: {what}; rows before: {rec} recorded, {refu} refused"));
         }

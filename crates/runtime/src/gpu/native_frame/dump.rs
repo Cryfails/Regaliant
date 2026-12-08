@@ -342,7 +342,7 @@ fn one(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _imag
         txt.push_str("reads that named the image's contents unproven this frame: none
 ");
     } else {
-        txt.push_str(&format!("reads that named the image's contents unproven this frame: {} (first 24)
+        txt.push_str(&format!("reads that named the image's contents unproven this frame: {} (each change of answer or rows; first 64)
 ", f.checks.len()));
         for r in &f.checks {
             txt.push_str(&format!("  {r}

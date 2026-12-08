@@ -1,0 +1,1018 @@
+//! Guest-layout bytes of images, for buffer readers.
+//!
+//! A `VkImage` in optimal tiling owns its memory layout (Vulkan, "Memory Aliasing": reading an optimal-tiling image's memory through
+//! a buffer is undefined), so a shader or draw that reads guest memory through a buffer (an indirect argument, a V#, a texel buffer,
+//! a pointer, an index or a vertex fetch) never sees an image's texels through the arena's device copy. A native PC engine copies
+//! explicitly: image to tight rows (`vkCmdCopyImageToBuffer`), then the rows into the console's address order (`tile_native`, the exact
+//! inverse of `detile_native`), in the arena's buffer, before the reader.
+//!
+//! Which bytes are newer is decided by stamps, one clock for buffer and image writes (`arena::write_stamp`): the image's latest recorded
+//! write (`WriteLedger::latest`; 0 for the contents the save holds of it, or a frame earlier) against the buffer writes over the layer
+//! (`Arena::gpu_written_newer`, `gpu_written_none_newer`). The image newer: sync. The arena newer: nothing (round 8's detile fill serves a
+//! later image read of those bytes). Neither orderable: `image_two_homes`. The engine's own registry of images (`surfaces`) gives the
+//! bounds, so an image made during the frame is found as one the save names is; the save's hole list is one more input (a hole base
+//! no image covers is `image_guest_layout_unknown`, or `image_guest_bytes_compressed` for DCC and HTILE).
+//!
+//! Cost. The queries are one sorted lookup per buffer reader (the registry's index is built again only when a surface came or went)
+//! and, for each surface that meets the range, per layer one walk of the arena's stamped writes inside the layer. A sync costs, per
+//! layer, one copy and one dispatch per mip, two global barriers per sync call, and a device staging buffer of the layers' bytes held to
+//! the frame's fence: about 3 times the layers' bytes moved (image read, rows written and read, guest bytes written).
+
+use super::*;
+
+/// The sorted index of the surfaces' guest ranges.
+#[derive(Default)]
+pub(super) struct Homes {
+    epoch: u64,
+    built: bool,
+    /// (first byte, end, base of the surface), sorted.
+    spans: Vec<(u64, u64, u64)>,
+    /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
+    reach: Vec<u64>,
+    /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
+    pub(super) queries: [u64; 3],
+    /// The layers asked about, by verdict: the arena's, the image's, refused.
+    pub(super) verdicts: [u64; 3],
+    /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
+    pub(super) readers: Vec<(u64, u64)>,
+}
+
+/// The most readers kept (a frame asks about 20 thousand; the rest is not looked at, and the count says so).
+const READERS_KEPT: usize = 1 << 18;
+
+/// Where the newest bytes of one layer of a surface are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// The arena's device copy holds them (the layer was never written by the device, or a buffer write is newer than the image's).
+    Arena,
+    /// The image holds them, and its guest-layout bytes can be given exactly.
+    Image,
+    /// The image holds them, or the order is not provable, and the bytes cannot be given: the reader is refused by this name.
+    Refuse(&'static str),
+}
+
+/// The parts of the layer `range` (offsets in it) that buffer writes newer than the image's own did not touch: `theirs` are those writes'
+/// parts, sorted, merged and cut to the layer. The whole layer when there are none.
+fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut mine = Vec::new();
+    let mut at = range.base;
+    for &(a, b) in theirs {
+        if a > at {
+            mine.push((at - range.base, a - range.base));
+        }
+        at = at.max(b);
+    }
+    if at < range.base + range.len {
+        mine.push((at - range.base, range.len));
+    }
+    mine
+}
+
+/// The geometry of a surface's layers: (first byte, bytes of a layer, layers).
+fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
+    let (lo, len) = e.range?;
+    Some(match &e.layout {
+        Ok(l) if l.slice_size > 0 => (lo, l.slice_size, if e.volume { 1 } else { e.layers.max(1) }),
+        _ => (lo, len, 1),
+    })
+}
+
+impl NativeImages {
+    /// `HashMap::insert` of a surface, noted for the registry's index.
+    pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
+        self.surf_epoch += 1;
+        self.surfaces.insert(base, e)
+    }
+
+    /// `HashMap::remove` of a surface, noted for the registry's index.
+    pub(super) fn surf_remove(&mut self, base: &u64) -> Option<Entry> {
+        self.surf_epoch += 1;
+        self.surfaces.remove(base)
+    }
+
+    /// The index of the surfaces' guest ranges, built again when a surface came, went or grew.
+    fn index(&self) -> parking_lot::MutexGuard<'_, Homes> {
+        let mut h = self.homes.lock();
+        let epoch = self.surf_epoch.wrapping_add(self.grown.wrapping_mul(1 << 32));
+        if !h.built || h.epoch != epoch {
+            let mut spans: Vec<(u64, u64, u64)> = self.surfaces.iter().filter_map(|(base, e)| e.range.map(|(lo, len)| (lo, lo.saturating_add(len), *base))).collect();
+            spans.sort_unstable();
+            let mut m = 0u64;
+            h.reach = spans.iter().map(|s| {
+                m = m.max(s.1);
+                m
+            }).collect();
+            h.spans = spans;
+            h.epoch = epoch;
+            h.built = true;
+        }
+        h
+    }
+
+    /// The surfaces (by base) whose guest range meets `[a, b)`.
+    fn over(&self, a: u64, b: u64) -> Vec<u64> {
+        let h = self.index();
+        let mut out = Vec::new();
+        let mut i = h.spans.partition_point(|s| s.0 < b);
+        while i > 0 && h.reach[i - 1] > a {
+            i -= 1;
+            if h.spans[i].1 > a {
+                out.push(h.spans[i].2);
+            }
+        }
+        out
+    }
+
+    /// The stamp of the latest recorded write of layer `layer` of the surface at `base` (0: none this frame; a volume is one layer).
+    fn layer_stamp(&self, base: u64, e: &Entry, layer: u32) -> u64 {
+        if e.volume {
+            self.ledger.latest.get(&base).copied().unwrap_or(0)
+        } else {
+            self.ledger.latest_layer.get(&(base, layer)).copied().unwrap_or(0)
+        }
+    }
+
+    /// Where the newest bytes of layer `layer` of the surface at `base` are, and whether the image's can be given. See the module doc.
+    fn layer_verdict(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
+        let v = self.layer_verdict_of(arena, base, e, layer);
+        let mut h = self.homes.lock();
+        h.verdicts[match v {
+            Verdict::Arena => 0,
+            Verdict::Image => 1,
+            Verdict::Refuse(_) => 2,
+        }] += 1;
+        v
+    }
+
+    fn layer_verdict_of(&self, arena: &dyn Arena, base: u64, e: &Entry, layer: u32) -> Verdict {
+        let Some((lo, ss, layers)) = geometry(e) else { return Verdict::Arena };
+        if layer >= layers {
+            return Verdict::Arena;
+        }
+        // The image holds anything the arena's device copy lacks only if a command of this frame wrote it, or it holds the texels the save
+        // took from the old core's GPU image, or what a command of an earlier frame wrote. An image made from the arena's own bytes and
+        // never written is the arena's bytes.
+        if !(self.ledger.is_recorded(base) || e.saved_gpu || e.native_made) {
+            return Verdict::Arena;
+        }
+        let lr = GuestRange { base: lo + u64::from(layer) * ss, len: ss };
+        let stamp = self.layer_stamp(base, e, layer);
+        if arena.gpu_written_newer(lr, stamp) {
+            return Verdict::Arena;
+        }
+        // Buffer writes newer than the layer's image write over only part of it: the image's bytes are the memory's outside those parts
+        // and the buffer's are inside them (`sync_to_arena_of` writes only the first). Writes of unknown extent give no parts: the order
+        // of the two homes cannot be proven.
+        if !arena.gpu_written_none_newer(lr, stamp) && arena.gpu_written_newer_pieces(lr, stamp).is_none() {
+            return Verdict::Refuse(name::IMAGE_TWO_HOMES);
+        }
+        if e.metadata {
+            return Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED);
+        }
+        if e.made == Made::Depth || e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            return Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED);
+        }
+        let Ok(layout) = &e.layout else { return Verdict::Refuse(name::IMAGE_GUEST_LAYOUT_UNKNOWN) };
+        if u64::from(old::texel_bytes(e.format)) != 1u64 << layout.elem_log2 {
+            return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
+        }
+        // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
+        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.created_holes, e.incomplete) {
+            return Verdict::Refuse(n);
+        }
+        // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
+        let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+        if mips > e.levels as usize || (0..mips as u32).any(|l| !(l >= e.filled.0 && l <= e.filled.1 || self.ledger.level_recorded(base, l, (layer, 1)))) {
+            return Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED);
+        }
+        Verdict::Image
+    }
+
+    /// The first layer of the surface at `base` that overlaps `r` and is not the arena's, with its verdict.
+    fn first_owed(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Option<(u32, Verdict)> {
+        let e = self.surfaces.get(&base)?;
+        let (lo, ss, layers) = geometry(e)?;
+        let end = r.base.saturating_add(r.len);
+        let first = (r.base.max(lo) - lo) / ss;
+        let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
+        (first..=last).map(|l| l as u32).find_map(|l| match self.layer_verdict(arena, base, e, l) {
+            Verdict::Arena => None,
+            v => Some((l, v)),
+        })
+    }
+
+    /// The first GPU-image base of the save inside `r` that no surface of the store covers, with the refusal that names it: the arena's
+    /// bytes there are not the memory's, and there is no layout to give an image's bytes by.
+    fn uncovered_hole(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        let end = r.base.saturating_add(r.len);
+        let mut from = r.base;
+        while let Some(b) = arena.gpu_image_from(from) {
+            if b >= end {
+                return None;
+            }
+            if self.over(b, b + 1).is_empty() {
+                return Some(Self::uncovered_name(arena, b));
+            }
+            from = b.checked_add(1)?;
+        }
+        None
+    }
+
+    /// The refusal for the GPU-image memory at `b` that no surface of the store covers.
+    fn uncovered_name(arena: &dyn Arena, b: u64) -> &'static str {
+        match arena.save_hole_at(b) {
+            Some("target_dcc" | "target_htile") => name::IMAGE_GUEST_BYTES_COMPRESSED,
+            _ => name::IMAGE_GUEST_LAYOUT_UNKNOWN,
+        }
+    }
+
+    /// See [`ImageStore::guest_cut`].
+    pub(super) fn guest_cut_of(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
+        let end = base.saturating_add(super::super::compute::UNBOUNDED_MAX);
+        // The surfaces that reach above `base` inside the window a pointer can be bound to: the first of their layers above `base` whose
+        // newest bytes are an image's is where the arena's bytes stop being the memory's.
+        let mut best: Option<u64> = None;
+        for b in self.over(base.saturating_add(1), end) {
+            let Some(e) = self.surfaces.get(&b) else { continue };
+            let Some((elo, ss, layers)) = geometry(e) else { continue };
+            for l in 0..layers {
+                let at = elo + u64::from(l) * ss;
+                if best.is_some_and(|c| at >= c) {
+                    break;
+                }
+                if at > base && self.layer_verdict(arena, b, e, l) != Verdict::Arena {
+                    best = Some(at);
+                    break;
+                }
+                // A pointer inside a layer whose bytes cannot be given reads nothing of it: it is bound to no byte, every lane names itself.
+                if at <= base && base < at + ss && matches!(self.layer_verdict(arena, b, e, l), Verdict::Refuse(_)) {
+                    return Some(base);
+                }
+            }
+        }
+        // The save's own hole list is one more input: a GPU-image base at or above `base` is where the arena's bytes stop being the
+        // memory's. A pointer that starts at such a base inside a surface the store holds is served by a sync of that surface (the cut
+        // is above it); any other base cuts.
+        let mut from = base;
+        while let Some(b) = arena.gpu_image_from(from) {
+            if best.is_some_and(|c| b >= c) {
+                break;
+            }
+            let served = b == base && self.over(b, b + 1).into_iter().any(|s| self.first_owed(arena, s, GuestRange { base: b, len: 1 }).is_some_and(|(_, v)| v == Verdict::Image));
+            if !served {
+                best = Some(b);
+                break;
+            }
+            from = b.checked_add(1).unwrap_or(u64::MAX);
+            if from == u64::MAX {
+                break;
+            }
+        }
+        best
+    }
+
+    /// See [`ImageStore::guest_sync_owed`].
+    pub(super) fn guest_sync_owed_of(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        if r.len == 0 {
+            return false;
+        }
+        let end = r.base.saturating_add(r.len);
+        let over = self.over(r.base, end);
+        let met = !over.is_empty();
+        let owed = over.into_iter().any(|b| self.first_owed(arena, b, r).is_some()) || self.uncovered_hole(arena, r).is_some();
+        // A reader that met no surface and read memory no recorded write covered read the arena's bytes of memory some image the store does not
+        // hold yet may own: kept for when one is made (`early_readers_named`).
+        let keep = !met && !owed && !arena.gpu_written_newer(r, 0);
+        let mut h = self.homes.lock();
+        h.queries[0] += 1;
+        h.queries[1] += met as u64;
+        h.queries[2] += owed as u64;
+        if keep && h.readers.len() < READERS_KEPT {
+            h.readers.push((r.base, end));
+        }
+        owed
+    }
+
+    /// The image just made at `base`: when the save names its memory GPU-image memory (a hole at the base), the buffer readers of this
+    /// frame that ran earlier over memory above the base inside the range the image has are named once, `image_guest_read_before_registered`
+    /// (a reader that contains the base was refused by `uncovered_hole`). Cost: one pass over the frame's kept readers per image made over a
+    /// save-named GPU base.
+    pub(super) fn early_readers_named(&mut self, io: &mut Io<'_>, base: u64) {
+        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some((lo, len)) = e.range else { return };
+        if !io.arena.save_hole_at(base).is_some_and(is_gpu_kind) {
+            return;
+        }
+        let hi = lo.saturating_add(len);
+        let n = self.homes.lock().readers.iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
+        if n > 0 {
+            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
+        }
+    }
+
+    /// See [`ImageStore::guest_sync_refusal`].
+    pub(super) fn guest_sync_refusal_of(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        if r.len == 0 {
+            return None;
+        }
+        let end = r.base.saturating_add(r.len);
+        for base in self.over(r.base, end) {
+            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some((lo, ss, layers)) = geometry(e) else { continue };
+            let first = (r.base.max(lo) - lo) / ss;
+            let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
+            for l in (first..=last).map(|l| l as u32) {
+                if let Verdict::Refuse(n) = self.layer_verdict(arena, base, e, l) {
+                    return Some(n);
+                }
+            }
+        }
+        self.uncovered_hole(arena, r)
+    }
+
+    /// See [`ImageStore::sync_to_arena`].
+    pub(super) fn sync_to_arena_of(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        if r.len == 0 {
+            return Ok(0);
+        }
+        let end = r.base.saturating_add(r.len);
+        if let Some(n) = self.uncovered_hole(io.arena, r) {
+            return Err(n);
+        }
+        // The layers owed, by surface: every layer of a surface that meets `r` and whose newest bytes are the image's (a layer the arena
+        // holds newest is left alone). A layer that cannot be given refuses the reader by its reason.
+        let mut plan: Vec<(u64, Vec<u32>)> = Vec::new();
+        for base in self.over(r.base, end) {
+            let Some(e) = self.surfaces.get(&base) else { continue };
+            let Some((lo, ss, layers)) = geometry(e) else { continue };
+            let first = (r.base.max(lo) - lo) / ss;
+            let last = ((end.min(lo + ss * u64::from(layers)).saturating_sub(1)).saturating_sub(lo) / ss).min(u64::from(layers) - 1);
+            let mut owed = Vec::new();
+            for l in (first..=last).map(|l| l as u32) {
+                match self.layer_verdict(io.arena, base, e, l) {
+                    Verdict::Arena => {}
+                    Verdict::Image => owed.push(l),
+                    Verdict::Refuse(n) => return Err(n),
+                }
+            }
+            if !owed.is_empty() {
+                plan.push((base, owed));
+            }
+        }
+        if plan.is_empty() {
+            return Ok(0);
+        }
+        if !super::super::gpudetile::tile_available() {
+            return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+        }
+        // Everything the recording needs is checked before the first command is recorded: where each layer lies on the device and the
+        // kernel's words for each (mip, layer).
+        struct ToSync {
+            image: vk::Image,
+            aspect: vk::ImageAspectFlags,
+            base: u64,
+            first_layer: bool,
+            /// Per layer: the arena range, its buffer, and per mip the region and the kernel's words.
+            /// (A layer whose bytes a newer buffer write holds in places is given in the parts the image owns: one set of words per part.)
+            layers: Vec<(GuestRange, BufRef, Vec<(Region, Vec<[u32; 28]>)>)>,
+        }
+        let mut copies: Vec<ToSync> = Vec::new();
+        let mut staged = 0u64;
+        for (base, owed) in &plan {
+            let e = &self.surfaces[base];
+            let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
+            let Ok(layout) = &e.layout else { continue };
+            let mut layers = Vec::new();
+            for &l in owed {
+                let range = GuestRange { base: lo + u64::from(l) * ss, len: ss };
+                if io.arena.non_resident(range) {
+                    return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
+                }
+                let buf = io.arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+                let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+                // The parts of the layer the image owns: the layer less what buffer writes newer than the image's own wrote (a layer none
+                // wrote over is one part). Ordered writes only: `layer_verdict` refused the layer otherwise.
+                let stamp = self.layer_stamp(*base, e, l);
+                let theirs = if io.arena.gpu_written_none_newer(range, stamp) { Vec::new() } else { io.arena.gpu_written_newer_pieces(range, stamp).ok_or(name::IMAGE_TWO_HOMES)? };
+                let mine = owned_parts(range, &theirs);
+                if mine.is_empty() {
+                    continue;
+                }
+                let mut each = Vec::new();
+                for mip in 0..mips {
+                    let m = &layout.mips[mip];
+                    let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
+                    let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+                    let region = Region { mip: mip as u32, layer: l, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
+                    staged += super::super::gpudetile::slot_bytes(words[0][7]);
+                    each.push((region, words));
+                }
+                layers.push((range, buf, each));
+            }
+            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), layers });
+        }
+        let c = ctx();
+        let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+            crate::warn!("native images: guest sync staging {staged} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        self.hold(super::super::memstat::Kind::Upload, staging, memory, staged);
+        // The image's earlier writes are made visible to the copy and the image is moved to the layout the copy reads in
+        // (`image_use`); the arena ranges are declared written before the kernel writes them, so earlier readers and writers of the guest
+        // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.
+        let mut jobs = Vec::new();
+        for cp in &copies {
+            io.rec.image_use(cp.image, cp.aspect, Use::TransferSrc);
+            for (_, buf, _) in &cp.layers {
+                io.rec.buffer_use(*buf, Use::Write);
+            }
+        }
+        for cp in &copies {
+            // Vulkan, vkCmdCopyImageToBuffer: the rows of each mip and layer are written tightly packed (`bufferRowLength` and
+            // `bufferImageHeight` 0 mean the image extent's own), the same rows `detile_native` writes.
+            let regions: Vec<vk::BufferImageCopy> = cp
+                .layers
+                .iter()
+                .flat_map(|(_, _, each)| each.iter())
+                .map(|(r, _)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_image_to_buffer(io.rec.cmd(), cp.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
+            for (_, buf, each) in &cp.layers {
+                let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
+                for (r, ws) in each {
+                    for w in ws {
+                        jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset, dst, words: *w });
+                    }
+                }
+            }
+        }
+        super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
+        let mut n_layers = 0u64;
+        let mut bytes = 0u64;
+        for cp in &copies {
+            n_layers += cp.layers.len() as u64;
+            bytes += cp.layers.iter().map(|l| l.0.len).sum::<u64>();
+            // The save's hole at the surface's base describes the bytes the device no longer holds there, once its first layer is the image's.
+            if cp.first_layer {
+                io.arena.note_synced(cp.base);
+            }
+        }
+        self.syncs[0] += copies.len() as u64;
+        self.syncs[1] += n_layers;
+        self.syncs[2] += bytes;
+        Ok(copies.len() as u32)
+    }
+
+    /// The frame's sync line for the census (`ImageStore::fill_notes`).
+    pub(super) fn sync_line(&self) -> String {
+        let h = self.homes.lock();
+        format!(
+            "guest_syncs: {} images, {} layers, {} guest bytes; buffer readers asked {}, over a registered surface {}, owing {}; layers judged: arena's {}, image's {}, refused {}",
+            self.syncs[0], self.syncs[1], self.syncs[2], h.queries[0], h.queries[1], h.queries[2], h.verdicts[0], h.verdicts[1], h.verdicts[2]
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::detile::{GAME_PIPES, SurfaceDesc};
+    use crate::gpu::native_frame::issue::arena::Written;
+    use crate::gpu::native_frame::issue::seam::fakes::{NoteRecorder, OneRun};
+    use crate::gpu::native_frame::issue::seam::{Hole, HoleSink, Recorder};
+    use std::sync::Arc;
+
+    struct Sink;
+    impl HoleSink for Sink {
+        fn hole(&mut self, _h: Hole) {}
+    }
+
+    /// An arena of one run of guest memory whose device writes carry stamps (as the real arena's), with the bases an image sync made.
+    struct Stamped {
+        w: Arc<Written>,
+        run: OneRun,
+        synced: parking_lot::Mutex<Vec<u64>>,
+    }
+
+    impl Stamped {
+        fn new(base: u64, len: usize, holes: Vec<(GuestRange, String)>) -> Stamped {
+            Stamped { w: Arc::new(Written::default()), run: OneRun { base, bytes: vec![0; len], save_holes: holes }, synced: Default::default() }
+        }
+    }
+
+    impl Arena for Stamped {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            self.run.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.run.read(r, out)
+        }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> {
+            self.run.save_hole(r)
+        }
+        fn save_hole_at(&self, base: u64) -> Option<&str> {
+            self.run.save_holes.iter().find(|(h, _)| h.base == base).map(|(_, n)| n.as_str())
+        }
+        fn gpu_image_from(&self, base: u64) -> Option<u64> {
+            let synced = self.synced.lock();
+            self.run.save_holes.iter().filter(|(h, n)| h.base >= base && is_gpu_kind(n) && !synced.contains(&h.base)).map(|(h, _)| h.base).min()
+        }
+        fn note_synced(&self, base: u64) {
+            self.synced.lock().push(base);
+        }
+        fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
+            self.w.newer_than(r.base, r.base + r.len, stamp)
+        }
+        fn gpu_written_none_newer(&self, r: GuestRange, stamp: u64) -> bool {
+            self.w.none_newer_than(r.base, r.base + r.len, stamp)
+        }
+        fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+            self.w.newer_pieces(r.base, r.base + r.len, stamp)
+        }
+    }
+
+    fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, slices: u32) -> NativeLayout {
+        NativeLayout::new_evidence(&SurfaceDesc { sw_mode, format, width, height, levels, slices, linear_pitch: (sw_mode == 0).then(|| width.next_multiple_of(64)) }, GAME_PIPES).expect("layout")
+    }
+
+    /// A surface the store holds at `base`, with no device image (the handles are null).
+    fn entry(base: u64, layout: NativeLayout, levels: u32, layers: u32) -> Entry {
+        let ss = layout.slice_size;
+        Entry {
+            cube_ok: false,
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 64,
+            height: 64,
+            levels,
+            layers,
+            sw_mode: layout.sw,
+            depth: 1,
+            volume: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            made: Made::Texture,
+            views: HashMap::new(),
+            last: None,
+            bound_writer: None,
+            pending: Vec::new(),
+            filled: (0, levels - 1),
+            metadata: false,
+            touched: 0,
+            native_made: false,
+            created_holes: false,
+            prior_shape_wrote: false,
+            stale: false,
+            incomplete: false,
+            saved_gpu: false,
+            range: Some((base, ss * u64::from(layers))),
+            slice: Some(ss),
+            slice_extent: None,
+            stencil: None,
+            layout: Ok(layout),
+            stencil_hole: false,
+            stencil_fill: None,
+            stencil_absorbed: false,
+            stencil_tiled: false,
+            stencil_sw_mode: 0,
+        }
+    }
+
+    const BASE: u64 = 0x10_0000;
+
+    /// A store holding a 2-layer RGBA8 surface at `BASE` (the entry with `edit` applied) and an arena over it.
+    fn store(edit: impl FnOnce(&mut Entry)) -> (NativeImages, Stamped, u64) {
+        let layout = layout_of(27, 56, 64, 64, 3, 2);
+        let ss = layout.slice_size;
+        let mut e = entry(BASE, layout, 3, 2);
+        edit(&mut e);
+        let mut s = NativeImages::new();
+        s.surf_insert(BASE, e);
+        (s, Stamped::new(BASE, 4 * ss as usize, Vec::new()), ss)
+    }
+
+    fn verdicts(s: &NativeImages, a: &Stamped, _ss: u64) -> Vec<Verdict> {
+        let e = &s.surfaces[&BASE];
+        (0..2).map(|l| s.layer_verdict(a, BASE, e, l)).collect()
+    }
+
+    /// Without any device (the surfaces are made of null handles), a store drops without freeing.
+    fn done(mut s: NativeImages) {
+        s.surfaces.clear();
+    }
+
+    /// The case that must change nothing: a store with no surface, or surfaces nothing wrote and the save does not hold, owes no sync, cuts
+    /// no pointer, and `sync_to_arena` records nothing.
+    #[test]
+    fn a_read_of_memory_no_image_wrote_records_nothing() {
+        let arena = Stamped::new(BASE, 0x10000, Vec::new());
+        let r = GuestRange { base: BASE, len: 0x1000 };
+        let mut empty = NativeImages::new();
+        assert!(!empty.guest_sync_owed_of(&arena, r) && empty.guest_cut_of(&arena, BASE).is_none() && empty.guest_sync_refusal_of(&arena, r).is_none());
+        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
+        assert_eq!(empty.sync_to_arena_of(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, r), Ok(0));
+        assert!(rec.0.is_empty(), "{:?}", rec.0);
+        // A surface made from the arena's bytes and never written is the arena's bytes.
+        let (mut s, a, ss) = store(|_| {});
+        let all = GuestRange { base: BASE, len: 2 * ss };
+        assert!(!s.guest_sync_owed_of(&a, all) && s.guest_cut_of(&a, BASE - 0x1000).is_none());
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
+        assert_eq!(s.sync_to_arena_of(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, all), Ok(0));
+        assert!(rec.0.is_empty(), "{:?}", rec.0);
+        done(s);
+    }
+
+    /// The order decides: an image newer than the buffer writes over it is synced, a buffer write newer than the image's is the arena's
+    /// bytes (no sync), a write over part of it, in either order, has no order (`image_two_homes`), and the contents the save holds count
+    /// as older than any buffer write.
+    #[test]
+    fn the_stamps_decide_which_copy_is_newest() {
+        let (mut s, a, ss) = store(|_| {});
+        let all = GuestRange { base: BASE, len: 2 * ss };
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        assert!(s.guest_sync_owed_of(&a, all));
+        // A read of the second layer alone owes the second layer.
+        assert_eq!(s.first_owed(&a, BASE, GuestRange { base: BASE + ss + 8, len: 8 }), Some((1, Verdict::Image)));
+        // The arena newer: a buffer write over layer 0 only: layer 0 is the arena's, layer 1 still the image's.
+        a.w.add(BASE, BASE + ss);
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image]);
+        // The image newer again.
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        // A buffer write over half of layer 1 that is older than the image's write: the image's.
+        let b = Stamped::new(BASE, 4 * ss as usize, Vec::new());
+        b.w.add(BASE + ss, BASE + ss + ss / 2);
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &b, ss), vec![Verdict::Image; 2]);
+        // A buffer write over half of layer 1, newer than the image's: ordered, and served in the parts the image owns (`owned_parts`).
+        b.w.add(BASE + ss, BASE + ss + ss / 2);
+        assert_eq!(verdicts(&s, &b, ss), vec![Verdict::Image; 2]);
+        assert_eq!(b.w.newer_pieces(BASE + ss, BASE + 2 * ss, s.layer_stamp(BASE, &s.surfaces[&BASE], 1)), Some(vec![(BASE + ss, BASE + ss + ss / 2)]));
+        // A write of unknown extent has no stamp: no order either, and it never makes the arena newest.
+        let c = Stamped::new(BASE, 4 * ss as usize, Vec::new());
+        c.w.add_unbounded(BASE, BASE + 4 * ss);
+        assert_eq!(verdicts(&s, &c, ss), vec![Verdict::Refuse(name::IMAGE_TWO_HOMES); 2]);
+        done(s);
+        // The contents the save holds of the image (stamp 0): the arena's bytes at the base are the save's older ones, so the image's are
+        // newest until a buffer write covers the layer.
+        let (s, a, ss) = store(|e| e.saved_gpu = true);
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        a.w.add(BASE, BASE + 2 * ss);
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena; 2]);
+        done(s);
+    }
+
+    /// What the engine cannot give exactly is refused by name: compressed (DCC or HTILE metadata on), depth, and contents nothing proved.
+    #[test]
+    fn what_cannot_be_given_exactly_is_refused_by_name() {
+        let (mut s, a, ss) = store(|e| e.metadata = true);
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_BYTES_COMPRESSED); 2]);
+        let all = GuestRange { base: BASE, len: 2 * ss };
+        assert_eq!(s.guest_sync_refusal_of(&a, all), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        let (mut rec, mut sink) = (NoteRecorder::default(), Sink);
+        assert_eq!(s.sync_to_arena_of(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, all), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        assert!(rec.0.is_empty(), "nothing is recorded for a refused sync: {:?}", rec.0);
+        done(s);
+        let (mut s, a, ss) = store(|e| e.aspect = vk::ImageAspectFlags::DEPTH);
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2]);
+        done(s);
+        // A format the engine converted (the texel is not the layout's element).
+        let (mut s, a, ss) = store(|e| e.format = vk::Format::R8_UNORM);
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_FORMAT); 2]);
+        done(s);
+        // Only some levels written, the rest never filled: the memory is partly the image's and partly nobody's.
+        let (mut s, a, ss) = store(|e| e.filled = (0, 0));
+        s.ledger.record_levels(BASE, 0, 0, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
+        done(s);
+        // Made with holes and written in part: the unwritten part is the hole pattern, not bytes.
+        let (mut s, a, ss) = store(|e| e.created_holes = true);
+        s.ledger.record_levels(BASE, 0, 1, (0, 2));
+        assert!(matches!(verdicts(&s, &a, ss)[0], Verdict::Refuse(_)));
+        done(s);
+    }
+
+    /// The save's hole list is one input: a GPU-image base no surface of the store covers has no layout (`image_guest_layout_unknown`), or
+    /// is metadata (`image_guest_bytes_compressed`); one a surface covers is the surface's to say.
+    #[test]
+    fn a_hole_no_surface_covers_has_no_layout() {
+        let holes = vec![(GuestRange { base: BASE + 0x8000, len: 1 }, "gpu_image_contents".to_string()), (GuestRange { base: BASE + 0x20000, len: 1 }, "target_dcc".to_string())];
+        let s = NativeImages::new();
+        let a = Stamped::new(BASE, 0x40000, holes.clone());
+        let r = |at: u64, len: u64| GuestRange { base: at, len };
+        assert!(s.guest_sync_owed_of(&a, r(BASE, 0x10000)));
+        assert_eq!(s.guest_sync_refusal_of(&a, r(BASE, 0x10000)), Some(name::IMAGE_GUEST_LAYOUT_UNKNOWN));
+        assert_eq!(s.guest_sync_refusal_of(&a, r(BASE + 0x18000, 0x10000)), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+        // A range that holds no hole base is not owed anything, and a pointer is cut at the base.
+        assert!(!s.guest_sync_owed_of(&a, r(BASE, 0x8000)));
+        assert_eq!(s.guest_cut_of(&a, BASE), Some(BASE + 0x8000));
+        // A surface of the store that covers the base, never written, leaves the save's hole standing (not synced, refused by its kind).
+        let layout = layout_of(27, 56, 64, 64, 3, 2);
+        let mut s = NativeImages::new();
+        s.surf_insert(BASE + 0x8000, entry(BASE + 0x8000, layout, 3, 2));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE, 0x10000)), "the surface is the arena's bytes");
+        done(s);
+    }
+
+    /// A pointer is cut where the engine's own registry says the arena's bytes stop being the memory's: the first layer above it whose
+    /// newest bytes are an image's. No save is involved (no hole list).
+    #[test]
+    fn a_pointer_is_cut_at_the_first_image_layer_above_it_from_the_registry() {
+        let (mut s, a, ss) = store(|_| {});
+        assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), None);
+        s.ledger.record_levels(BASE, 0, 2, (0, 2));
+        assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), Some(BASE));
+        // A pointer inside layer 0 is served by the sync of layer 0; layer 1 above it cuts.
+        assert_eq!(s.guest_cut_of(&a, BASE + 0x100), Some(BASE + ss));
+        assert_eq!(s.guest_cut_of(&a, BASE + ss + 0x100), None);
+        // A layer the buffer writes are newer than is the arena's: no cut at it.
+        a.w.add(BASE, BASE + ss);
+        assert_eq!(s.guest_cut_of(&a, BASE - 0x1000), Some(BASE + ss));
+        done(s);
+    }
+
+    /// The parts of a layer the image owns are the layer less the newer buffer writes' parts.
+    #[test]
+    fn the_image_owns_what_newer_buffer_writes_left() {
+        let layer = GuestRange { base: 0x1000, len: 0x400 };
+        assert_eq!(owned_parts(layer, &[]), vec![(0, 0x400)]);
+        assert_eq!(owned_parts(layer, &[(0x1000, 0x1100)]), vec![(0x100, 0x400)]);
+        assert_eq!(owned_parts(layer, &[(0x1300, 0x1400)]), vec![(0, 0x300)]);
+        assert_eq!(owned_parts(layer, &[(0x1100, 0x1200), (0x1300, 0x1340)]), vec![(0, 0x100), (0x200, 0x300), (0x340, 0x400)]);
+        assert!(owned_parts(layer, &[(0x1000, 0x1400)]).is_empty());
+    }
+
+    /// `Written::newer_pieces`: the newer parts, merged and cut to the range; None when a write of unknown extent touched it.
+    #[test]
+    fn the_newer_pieces_of_a_range_are_the_parts_buffer_writes_newer_than_a_stamp_cover() {
+        let w = Written::default();
+        w.add(0x100, 0x200);
+        let t = crate::gpu::native_frame::issue::arena::write_stamp();
+        w.add(0x200, 0x240);
+        w.add(0x240, 0x280);
+        w.add(0x400, 0x500);
+        assert_eq!(w.newer_pieces(0x100, 0x600, t), Some(vec![(0x200, 0x280), (0x400, 0x500)]));
+        assert_eq!(w.newer_pieces(0x220, 0x420, t), Some(vec![(0x220, 0x280), (0x400, 0x420)]));
+        assert_eq!(w.newer_pieces(0x100, 0x200, t), Some(vec![]));
+        assert_eq!(w.newer_pieces(0x600, 0x700, t), Some(vec![]));
+        w.add_unbounded(0x800, 0x900);
+        assert_eq!(w.newer_pieces(0x100, 0x600, t), Some(vec![(0x200, 0x280), (0x400, 0x500)]), "the write of unknown extent is outside the range");
+        assert_eq!(w.newer_pieces(0x100, 0x880, t), None);
+    }
+
+    /// The image stamps are by layer: a buffer write over a layer the image's later write did not reach is newer than the image's bytes of
+    /// it (the layer has none this frame), and a write of another layer does not make it the image's.
+    #[test]
+    fn the_image_stamp_is_the_layer_s_own() {
+        let (mut s, a, ss) = store(|e| e.saved_gpu = true);
+        // The buffer writes layer 0, then the image writes layer 1 only: layer 0's newest bytes are the buffer's.
+        a.w.add(BASE, BASE + ss);
+        s.ledger.record_levels(BASE, 0, 2, (1, 1));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Arena, Verdict::Image]);
+        // The image then writes layer 0: its bytes are the newest.
+        s.ledger.record_levels(BASE, 0, 2, (0, 1));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        done(s);
+    }
+
+    /// A buffer reader that ran above the base of a save-named GPU image before the store held the image is named when the image is made: once,
+    /// with the count; a reader that a recorded write covered, one below the base, or one past the image is not.
+    #[test]
+    fn a_reader_that_ran_before_the_image_was_made_is_named_when_it_is() {
+        struct Collect(Vec<Hole>);
+        impl HoleSink for Collect {
+            fn hole(&mut self, h: Hole) {
+                self.0.push(h);
+            }
+        }
+        let layout = layout_of(27, 56, 64, 64, 3, 2);
+        let ss = layout.slice_size;
+        let holes = vec![(GuestRange { base: BASE, len: 1 }, "gpu_image_contents".to_string())];
+        let a = Stamped::new(BASE - 0x1000, 0x40000 + 4 * ss as usize, holes);
+        let mut s = NativeImages::new();
+        let r = |at: u64, len: u64| GuestRange { base: at, len };
+        // Before the image: above the base (kept), covered by a recorded write (not kept), below the base and past the image (kept, outside).
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + 0x100, 0x40)));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + ss + 0x100, 0x40)));
+        a.w.add(BASE + 0x400, BASE + 0x500);
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + 0x400, 0x100)));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE - 0x800, 0x40)));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + 3 * ss, 0x40)));
+        s.surf_insert(BASE, entry(BASE, layout, 3, 2));
+        let (mut rec, mut sink) = (NoteRecorder::default(), Collect(Vec::new()));
+        s.early_readers_named(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE);
+        assert_eq!(sink.0.len(), 1, "{:?}", sink.0);
+        assert_eq!((sink.0[0].name.as_str(), sink.0[0].addr, sink.0[0].detail), (name::IMAGE_GUEST_READ_BEFORE_REGISTERED, BASE, Some(2)));
+        // An image whose base the save names no GPU image at, or one the device holds as the image's, names nothing.
+        let none = Stamped::new(BASE - 0x1000, 0x40000, Vec::new());
+        let mut sink = Collect(Vec::new());
+        s.early_readers_named(&mut Io { arena: &none, rec: &mut rec, holes: &mut sink }, BASE);
+        assert!(sink.0.is_empty());
+        done(s);
+    }
+
+    /// Needs a device: `cargo test ... a_synced_image_equals_tile_mip_on_the_device -- --ignored`. For each source of an image's bytes (an image
+    /// a recorded command wrote, and an image made from the save's GPU texels, `upload_saved`), each layout the kernel takes (thin patterned modes with mip
+    /// tails, a linear surface, 1, 2, 4, 8 and 16 byte elements, BC1) and every (mip, layer): `sync_to_arena` puts the image's bytes in the arena's
+    /// device buffer byte for byte as `tile_mip` makes them from the same rows, the padding and the bytes no element owns untouched; the arena
+    /// then holds the newer bytes (the recorder's stamp for the write), so a second read owes nothing; the save's hole at the base is
+    /// cleared.
+    #[test]
+    #[ignore]
+    fn a_synced_image_equals_tile_mip_on_the_device() {
+        use crate::gpu::native_frame::issue::barrier::VkRecorder;
+        use crate::gpu::native_frame::savefmt::SavedTexels;
+        crate::gpu::vk::init().unwrap();
+        let c = ctx();
+        assert!(super::super::super::gpudetile::tile_available());
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let noise = |n: usize, seed: u64| -> Vec<u8> {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..n).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            }).collect()
+        };
+        let mut compared = 0u64;
+        // (name, swizzle mode, guest format, Vulkan format, width, height, levels, layers, saved texels fit)
+        let cases = [
+            ("rgba8 mode 27", 27u32, 56u16, vk::Format::R8G8B8A8_UNORM, 100u32, 70u32, 4u32, 2u32, true),
+            ("r8 mode 1", 1, 1, vk::Format::R8_UNORM, 70, 40, 1, 3, true),
+            ("r16 mode 5", 5, 14, vk::Format::R16_UINT, 130, 77, 5, 1, true),
+            ("rg32 mode 9", 9, 64, vk::Format::R32G32_UINT, 130, 77, 6, 1, true),
+            ("rgba32 mode 24", 24, 77, vk::Format::R32G32B32A32_UINT, 90, 50, 4, 2, true),
+            ("rgba8 linear", 0, 56, vk::Format::R8G8B8A8_UNORM, 100, 70, 1, 2, true),
+            ("bc1 mode 9", 9, 170, vk::Format::BC1_RGBA_UNORM_BLOCK, 130, 77, 5, 1, false),
+        ];
+        for (name, sw, fmt, vkf, w, h, levels, layers, saved_ok) in cases {
+            let Ok(layout) = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: sw, format: fmt, width: w, height: h, levels, slices: layers, linear_pitch: (sw == 0).then(|| w.next_multiple_of(64)) }, GAME_PIPES) else { continue };
+            let ss = layout.slice_size;
+            let mips = layout.mips.len() as u32;
+            assert_eq!(u64::from(old::texel_bytes(vkf)), 1u64 << layout.elem_log2, "{name}: the test's format is the layout's element");
+            for source in 0..2 {
+                if source == 1 && !saved_ok {
+                    continue;
+                }
+                // The image's rows, tightly packed per (mip, layer).
+                let mut tight: BTreeMap<(u32, u32), Vec<u8>> = BTreeMap::new();
+                for mip in 0..mips {
+                    for layer in 0..layers {
+                        let m = &layout.mips[mip as usize];
+                        tight.insert((mip, layer), noise((m.width as usize * m.height as usize) << layout.elem_log2, 1 + u64::from(mip) * 131 + u64::from(layer) * 17 + u64::from(sw)));
+                    }
+                }
+                // The upload: the store's own (`upload_saved` of the save's texels, the level-major order they come in) or one region per (mip, layer).
+                let (staging_bytes, regions): (Vec<u8>, Vec<Region>) = if source == 1 {
+                    let mut data = Vec::new();
+                    for mip in 0..mips {
+                        for layer in 0..layers {
+                            data.extend_from_slice(&tight[&(mip, layer)]);
+                        }
+                    }
+                    let t = SavedTexels { base: BASE, vkformat: vkf.as_raw(), width: w, height: h, layers, depth: 1, levels: mips, data };
+                    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+                    upload_saved(&t, 0..=mips - 1, &mut staging, &mut regions);
+                    (staging, regions)
+                } else {
+                    let mut staging = Vec::new();
+                    let mut regions = Vec::new();
+                    for mip in 0..mips {
+                        for layer in 0..layers {
+                            let at = staging.len().next_multiple_of(16);
+                            staging.resize(at, 0);
+                            staging.extend_from_slice(&tight[&(mip, layer)]);
+                            let m = &layout.mips[mip as usize];
+                            regions.push(Region { mip, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: 1 });
+                        }
+                    }
+                    (staging, regions)
+                };
+                let (sbuf, _, sp) = c.host_buffer(staging_bytes.len() as u64 + 16, usage).unwrap();
+                unsafe { std::ptr::copy_nonoverlapping(staging_bytes.as_ptr(), sp, staging_bytes.len()) };
+                // The image, in optimal tiling, filled by the copy a store makes.
+                let ci = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vkf)
+                    .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                    .mip_levels(mips)
+                    .array_layers(layers)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                let image = unsafe { c.device.create_image(&ci, None) }.unwrap();
+                let memory = c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+                unsafe { c.device.bind_image_memory(image, memory, 0) }.unwrap();
+                // The arena: one device buffer of the surface's bytes holding a pattern, as the save's bytes would be, and the recorder that notes
+                // its writes in the stamped set.
+                let total = ss * u64::from(layers);
+                let (abuf, _, ap) = c.host_buffer(total + 64, usage).unwrap();
+                let pattern = noise(total as usize, 77 + u64::from(sw));
+                unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), ap, pattern.len()) };
+                let written = Arc::new(Written::default());
+                let mut rec = VkRecorder::new(vec![(abuf, BASE, total + 64)], written.clone()).unwrap();
+                struct Dev {
+                    buf: vk::Buffer,
+                    w: Arc<Written>,
+                    synced: parking_lot::Mutex<Vec<u64>>,
+                    hole: (u64, &'static str),
+                    total: u64,
+                }
+                impl Arena for Dev {
+                    fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                        (r.base >= BASE && r.base + r.len <= BASE + self.total).then(|| BufRef { buffer: self.buf, offset: r.base - BASE, len: r.len }).ok_or("arena_gap")
+                    }
+                    fn read(&self, _r: GuestRange, _out: &mut [u8]) -> Result<(), &'static str> {
+                        Err("desc_gpu_written_load")
+                    }
+                    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+                        (!self.synced.lock().contains(&self.hole.0) && r.base <= self.hole.0 && self.hole.0 < r.base + r.len).then_some(self.hole.1)
+                    }
+                    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+                        (self.hole.0 >= base && !self.synced.lock().contains(&self.hole.0)).then_some(self.hole.0)
+                    }
+                    fn note_synced(&self, base: u64) {
+                        self.synced.lock().push(base);
+                    }
+                    fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
+                        self.w.newer_than(r.base, r.base + r.len, stamp)
+                    }
+                    fn gpu_written_none_newer(&self, r: GuestRange, stamp: u64) -> bool {
+                        self.w.none_newer_than(r.base, r.base + r.len, stamp)
+                    }
+                    fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+                        self.w.newer_pieces(r.base, r.base + r.len, stamp)
+                    }
+                }
+                let dev = Dev { buf: abuf, w: written, synced: Default::default(), hole: (BASE, "gpu_image_contents"), total };
+                // Upload through the recorder (the image in TRANSFER_DST).
+                rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+                let copies: Vec<vk::BufferImageCopy> = regions
+                    .iter()
+                    .map(|r| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(r.buffer_offset)
+                            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                            .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                    })
+                    .collect();
+                unsafe { c.device.cmd_copy_buffer_to_image(rec.cmd(), sbuf, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+                let mut s = NativeImages::new();
+                let mut e = entry(BASE, layout.clone(), mips, layers);
+                e.image = image;
+                e.memory = memory;
+                e.format = vkf;
+                e.width = w;
+                e.height = h;
+                e.saved_gpu = source == 1;
+                s.surf_insert(BASE, e);
+                if source == 0 {
+                    s.ledger.record_levels(BASE, 0, mips - 1, (0, layers));
+                }
+                let all = GuestRange { base: BASE, len: total };
+                // A buffer write newer than the image's over the middle of layer 0 (a recorded image write only): the sync leaves those bytes alone.
+                let kept = (source == 0).then(|| (ss / 4, ss / 2));
+                if let Some((lo, hi)) = kept {
+                    dev.w.add(BASE + lo, BASE + hi);
+                }
+                assert!(s.guest_sync_owed_of(&dev, all), "{name} source {source}: the image is newest");
+                let mut sink = Sink;
+                let n = s.sync_to_arena_of(&mut Io { arena: &dev, rec: &mut rec, holes: &mut sink }, all).unwrap_or_else(|e| panic!("{name} source {source}: {e}"));
+                assert_eq!(n, 1);
+                rec.submit_wait().unwrap();
+                let mut want = pattern.clone();
+                for ((mip, layer), t) in &tight {
+                    layout.tile_mip(t, *mip as usize, *layer, &mut want[..(*layer as usize + 1) * ss as usize]).expect("tile_mip");
+                    compared += t.len() as u64;
+                }
+                if let Some((lo, hi)) = kept {
+                    want[lo as usize..hi as usize].copy_from_slice(&pattern[lo as usize..hi as usize]);
+                }
+                let got = unsafe { std::slice::from_raw_parts(ap, want.len()) };
+                assert!(got == &want[..], "{name} source {source}: the synced bytes differ from tile_mip at byte {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
+                assert_eq!(dev.synced.lock().as_slice(), &[BASE], "{name}: the hole at the base is cleared once the first layer is the image's");
+                assert!(dev.save_hole(all).is_none());
+                assert!(!s.guest_sync_owed_of(&dev, all), "{name} source {source}: the arena holds the newer bytes now: no second sync");
+                assert_eq!(s.syncs, [1, u64::from(layers), total]);
+                s.surfaces.clear();
+                unsafe {
+                    c.device.device_wait_idle().ok();
+                    c.device.destroy_image(image, None);
+                    c.device.free_memory(memory, None);
+                }
+            }
+        }
+        assert!(compared > 100_000, "compared {compared}");
+    }
+}

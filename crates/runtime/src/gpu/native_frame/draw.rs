@@ -112,6 +112,11 @@ pub mod refusal {
     pub const COMPARE_SAMPLER_NOT_DEPTH: &str = "compare_sampler_not_depth";
     pub const COMPARE_SAMPLER_FORMAT: &str = "compare_sampler_depth_format_unsupported";
     pub const COMPARE_SAMPLER_SWIZZLE: &str = "compare_sampler_swizzle_unsupported";
+    /// An opaque black S# is used with an image whose T# the device reads (or the S# is read by the device and an image needs a border
+    /// mapping): the sampler object the view needs cannot be chosen on the CPU.
+    pub const SAMPLER_BORDER_MAP_GPU_RESOLVED: &str = "sampler_border_map_gpu_resolved";
+    /// A stage without pair rows (the fixed layout: one sampler binding per S#) whose images need different border mappings of one S#.
+    pub const SAMPLER_BORDER_FIXED_LAYOUT: &str = "sampler_border_fixed_layout";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
     /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
@@ -177,6 +182,20 @@ pub mod refusal {
     pub const INDIRECT_ARGS_MISALIGNED: &str = "indirect_args_misaligned";
     /// The vertex stage's header names no readable start-instance slot decision.
     pub const INSTANCE_SLOT_UNREAD: &str = "instance_slot_unread";
+    /// A stage's shader object header is laid out after its code, but a word its registration or its record is made of (the
+    /// SH register pairs, the specials, the semantic arrays) is not in the saved memory.
+    pub const SHADER_HEADER_UNREAD: &str = "shader_header_unread";
+    /// A stage's shader object header names another program address than the code it follows.
+    pub const SHADER_HEADER_PROGRAM_DIFFERS: &str = "shader_header_program_differs";
+    /// A stage's shader object declares a program of 1 MiB or more (or none): the game's registry keeps a program size of 1 byte
+    /// to 1 MiB less one only (`agc::shader_code_size`: `n > 0 && n < 1 << 20`), so a size outside that is no registration.
+    pub const SHADER_PROGRAM_SIZE_OUT_OF_RANGE: &str = "shader_program_size_out_of_range";
+    /// A stage's shader object is of a kind with no program register (`agc::shader::program_register`): the game's
+    /// `sceAgcCreateShader` makes no program registration for it, so the program's size is not the game's to give.
+    pub const SHADER_STAGE_WITHOUT_PROGRAM_REGISTER: &str = "shader_stage_without_program_register";
+    /// A dispatch's program address is a shader object of a stage kind other than compute (the game's registry holds the program of
+    /// every kind that has a program register, but a dispatch runs a compute program).
+    pub const SHADER_STAGE_NOT_COMPUTE: &str = "shader_stage_not_compute";
     /// A skipped command may have written the argument records.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.
@@ -284,16 +303,31 @@ pub struct StageIo {
     pub image_uses: Vec<ImageUses>,
     /// Distinct depth-comparison sampling pairs: (image res, sampler res).
     pub compare_pairs: Vec<(usize, usize)>,
+    /// The (image, sampler) pairs whose sampler index the translation reads from a row of its own (`rdna::translate::sampler_pairs`):
+    /// each use of an S# gets the sampler object its image's view needs (the border colour mapping).
+    pub pairs: Vec<PairRow>,
     /// A write of the stage's code that no descriptor bounds (`rdna::analysis::unbounded_store`), by name.
     pub unbounded_store: Option<&'static str>,
     /// A global pointer of the stage has no extent the analysis proves, and the translation reads and writes it by address with
     /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
     /// not be guessed, the run reports what the arena did not hold.
     pub ring_global: bool,
-    /// The stage is translated to read and write buffers by address with the refusal ring (`rdna::translate::ring_writes`: a bindless
-    /// program with a buffer): a lane outside the bytes of a V# that does not check the byte offset (`Vsharp::unchecked`) names itself
-    /// (`ADDR_RANGE_UNCHECKED`), so such a V# is bound by the bytes it states.
-    pub ring_buffers: bool,
+    /// The stage's translation carries the refusal ring for a buffer V# that does not check the byte offset (`rdna::translate::buffer_ring`):
+    /// such a V# (OOB_SELECT 1 or 2 with records, `Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound, in every access form (a vector or
+    /// scalar access by address, a texel view's range, a vertex binding's size), as far as the arena run behind its base (`unchecked_runs`),
+    /// and a lane past what was bound names itself (`buffer_unchecked_out_of_extent`: `ADDR_RANGE_UNCHECKED` in the address entry,
+    /// `FMT_UNCHECKED` in the bind word).
+    pub ring_buffer: bool,
+    /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
+    /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
+    pub unchecked_runs: Vec<(usize, u64)>,
+    /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
+    /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
+    pub reach: Vec<Option<(u32, u32)>>,
+    /// Per resource: what the stage's accesses prove for a swizzled V# (`fmtbuf::SwzUse`: the reach apart in its VGPR offset and SGPR offset, and
+    /// whether a scalar memory read touches it), and whether the stage runs 64-lane waves (ADD_TID's thread id: `fmtbuf::refusal::ADD_TID_WAVE64`).
+    pub swz_use: Vec<super::fmtbuf::SwzUse>,
+    pub wave64: bool,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -364,9 +398,14 @@ impl StageIo {
             sample_uses: Vec::new(),
             image_uses: Vec::new(),
             compare_pairs: Vec::new(),
+            pairs: Vec::new(),
             unbounded_store: None,
             ring_global: false,
-            ring_buffers: false,
+            ring_buffer: false,
+            unchecked_runs: Vec::new(),
+            reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
+            swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
+            wave64: false,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -425,10 +464,27 @@ impl StageIo {
             batched: tr.out.batched,
             sample_uses,
             image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
+            // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
+            pairs: {
+                let list = tr::sampler_pairs(&tr.plan);
+                let has = |kind: BindingKind| tr.out.bindings.iter().any(|b| b.kind == kind);
+                list.iter().enumerate().map(|(k, &(img, smp))| PairRow {
+                    img,
+                    smp,
+                    at: tr::pair_row_offset(&tr.plan, &list, k) as usize,
+                    table: tr.plan.resources.get(img).is_some_and(|r| r.kind == rdna::analysis::ResKind::ImageTable),
+                    plain: has(BindingKind::Sampler(smp)),
+                    compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
+                }).collect()
+            },
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
-            ring_buffers: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(|r| r.kind == rdna::analysis::ResKind::Buffer),
+            ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
+            unchecked_runs: Vec::new(),
+            reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
+            swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
+            wave64: tr.spec.wave64,
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
@@ -470,6 +526,9 @@ pub struct StagePair {
     /// The address of the vertex stage's shader object header (`census::locate_header`), None when the stage has none
     /// next to its code or the source of the stages has no guest memory behind it.
     pub header: Option<u64>,
+    /// The start-instance slot the vertex shader object's header names, decoded a second time (`census::instance_slot_with`), over the
+    /// same memory as `instance`: Some when `header` is. An indirect draw whose two decodes differ is refused.
+    pub slot_check: Option<Result<Option<u8>, &'static str>>,
     /// The shared store's key of the pair in the plain form (`store::shared::SharedKey`), or the name the pair is
     /// refused by without one (None: the replay does not use the shared store).
     pub key: Option<Result<u64, &'static str>>,
@@ -663,8 +722,8 @@ fn instance_slot_for(indirect: bool, pair: &StagePair) -> Result<Option<u8>, &'s
         Instance::NoSlot => None,
         Instance::Slot(slot) => Some(slot),
     };
-    if let Some(h) = pair.header {
-        if super::census::header_instance_slot(h) != Ok(decoded) {
+    if let Some(check) = pair.slot_check {
+        if check != Ok(decoded) {
             return Err(refusal::INSTANCE_SLOT_UNREAD);
         }
     }
@@ -787,6 +846,11 @@ pub trait DrawDevice {
     /// The device address of the zero page (what a read outside a resource's range loads from; `tr::ADDR_HEADER_DWORDS`): made once.
     fn zero_page(&mut self) -> Result<u64, &'static str> {
         Err(refusal::BUFFER_UNRESOLVED)
+    }
+    /// Whether a descriptor or a vertex buffer binding may be null (Vulkan robustness2 `nullDescriptor`: reads return zero, writes are
+    /// discarded). A V# of no records is bound so (RDNA 2 ISA Tables 33 and 35: every access of an empty range is out of range).
+    fn null_descriptors(&self) -> bool {
+        false
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
@@ -1116,7 +1180,8 @@ impl DrawDevice for VkDraw {
             let (bufs, offs, sizes): (Vec<_>, Vec<_>, Vec<_>) = input.buffers.iter().map(|b| (b.0, b.1, b.2)).fold((Vec::new(), Vec::new(), Vec::new()), |mut acc, b| {
                 acc.0.push(b.0);
                 acc.1.push(b.1);
-                acc.2.push(b.2);
+                // (A null binding, an empty V#: `nullDescriptor` reads 0; its size is not one.)
+                acc.2.push(if b.0 == vk::Buffer::null() { vk::WHOLE_SIZE } else { b.2 });
                 acc
             });
             // (Strides come from the vertex input state, not this command: no `pStrides`.)
@@ -1126,20 +1191,11 @@ impl DrawDevice for VkDraw {
     }
 
     fn fmt_limits(&self) -> super::fmtbuf::Limits {
-        let l = &crate::gpu::vk::ctx().limits;
-        // Without the texel buffer alignment feature the offset of a buffer view is a multiple of `minTexelBufferOffsetAlignment`
-        // (Vulkan, `VkBufferViewCreateInfo` valid usage).
-        super::fmtbuf::Limits {
-            max_texel_elements: l.max_texel_buffer_elements,
-            uniform_align: l.min_texel_buffer_offset_alignment,
-            uniform_single: false,
-            storage_align: l.min_texel_buffer_offset_alignment,
-            storage_single: false,
-            max_attr_offset: l.max_vertex_input_attribute_offset,
-            max_binding_stride: l.max_vertex_input_binding_stride,
-            max_attributes: l.max_vertex_input_attributes,
-            max_bindings: l.max_vertex_input_bindings,
-        }
+        super::fmtbuf::device_limits()
+    }
+
+    fn null_descriptors(&self) -> bool {
+        crate::gpu::vk::ctx().robust2_null
     }
 
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
@@ -1459,6 +1515,20 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
 // The binding plan of one stage
 // ---------------------------------------------------------------------------------------------
 
+/// A sampler/image pair whose sampler index the translation reads from the pair's row of the stage's SGPR data (`StageIo::pairs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairRow {
+    pub img: usize,
+    pub smp: usize,
+    /// The row's first dword in the stage's data (`rdna::translate::pair_row_offset`): the plain sampler's index, then the comparing
+    /// one's; an image table's row is that many dwords for each kind (the entries' indices of each).
+    pub at: usize,
+    pub table: bool,
+    /// The translation samples the pair without depth comparison / with it.
+    pub plain: bool,
+    pub compare: bool,
+}
+
 /// One thing a stage binds, in the translation's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
@@ -1532,19 +1602,74 @@ impl StageIo {
         items
     }
 
-    /// Whether a lane of this stage that leaves the bytes of resource `res`'s V# names itself to the refusal ring, so that a V# that does not
-    /// check the byte offset (`Vsharp::unchecked`) is bound by the bytes it states: a stage that reads buffers by address with the ring
-    /// (`ring_buffers`, `addressing`) names the lane of every access form (a vector or scalar access by address, a texel view's element, a
-    /// vertex attribute's element). One V# with both a texel view and vertex attributes is the exception: the two forms read the info
-    /// block's dwords for different things, so that V# keeps its refusal.
-    pub(super) fn names_unchecked(&self, res: usize) -> bool {
-        self.ring_buffers && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
+    /// Whether a lane of this stage that leaves what was bound for resource `res`'s V# names itself to the refusal ring, so that a V# that
+    /// does not check the byte offset (`Vsharp::unchecked`) is bound as far as the arena run behind its base (`unchecked_runs`): a stage that
+    /// reads buffers by address with the ring (`ring_buffer`, `addressing`) names the lane of every access form (a vector or scalar access by
+    /// address, a texel view's element, a vertex attribute's element). One V# with both a texel view and vertex attributes is the exception:
+    /// the two forms read the info block's dwords for different things, so that V# keeps its refusal.
+    /// The bytes from the base of resource `res`'s V# `v` that the stage's accesses can reach, where the V# does not check the byte offset
+    /// and the analysis proves a bound from the code's own address math (RDNA2 ISA 8.1.5, Buffer Addressing: with OOB_SELECT 1 or 2 the
+    /// address is the base plus the SGPR and VGPR offsets and the instruction's offset, nothing else, and Table 35 checks no offset): the
+    /// device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout (`fmtbuf::swizzled`) has another address
+    /// formula and gets none.
+    pub(super) fn proven_reach(&self, res: usize, v: &crate::gpu::desc::Vsharp) -> Option<u64> {
+        if !v.unchecked() {
+            return None;
+        }
+        // (A swizzled V#'s reach is its swizzled address of the stage's own offsets and index: `fmtbuf::swizzled_bytes`.)
+        if super::fmtbuf::swizzled(v) {
+            return super::fmtbuf::swizzled_bytes(v, self.swz_use.get(res).and_then(|u| u.reach), self.lanes()).ok().flatten();
+        }
+        self.reach.get(res).copied().flatten().map(|(bytes, index)| u64::from(bytes) + u64::from(index) * u64::from(v.stride))
     }
+
+    /// The lanes of one of the stage's waves.
+    pub(super) fn lanes(&self) -> u32 {
+        if self.wave64 { 64 } else { 32 }
+    }
+
+    pub(super) fn names_unchecked(&self, res: usize) -> bool {
+        self.ring_buffer && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
+    }
+
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+        // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
+        // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
+        // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
+        // names it, so a swizzled V# is refused here by name, whatever the form, never read as a linear one.
+        // (Round 9: a swizzled V# is served where the stage reads its buffers by address, whose translation has the swizzled side of every buffer
+        // access, `rdna::translate::mem::swz_branch`: its bound is `fmtbuf::swizzled_bytes`. Where the stage reads through bindings there is no such
+        // side, and a scalar read does not support the layout.)
+        let swz_size = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v) => {
+                if !self.addressing.on {
+                    return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+                }
+                let u = self.swz_use.get(res).copied().unwrap_or_default();
+                if u.scalar {
+                    return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
+                }
+                if v.add_tid && self.wave64 {
+                    return Err(super::fmtbuf::refusal::ADD_TID_WAVE64);
+                }
+                Some(super::fmtbuf::swizzled_bytes(v, u.reach, self.lanes())?)
+            }
+            _ => None,
+        };
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, if v.unchecked() && self.names_unchecked(res) { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (
+                v.base,
+                match swz_size {
+                    Some(Some(n)) => Some(n),
+                    Some(None) => self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1),
+                    None => v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)),
+                },
+                v.stride,
+                v.index_limit(),
+                refusal::BUFFER_UNBOUNDED,
+            ),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -1583,13 +1708,108 @@ impl StageIo {
         }
     }
 
-    fn uses_of(&self, smp: usize) -> crate::gpu::native_pass::rres_sampler::SampleUses {
+    /// The border colour mapping sampler resource `smp` needs for the image whose T# is `t` (`images::border_map`: an opaque black S#
+    /// border under a T# whose DST_SEL is not the identity). `t` None is an image the device reads the T# of: its DST_SEL is not
+    /// known here, so an opaque black S# cannot be given the mapping the view needs (`sampler_border_map_gpu_resolved`, never an
+    /// unmapped bind with a border Vulkan leaves undefined); any other border colour needs none. A sampler resource the device
+    /// reads (no `Resolved::Sampler`) is bound by the resolver, which makes no mapping: the same refusal when its image is not the
+    /// identity, and the image's own refusal is the caller's.
+    fn border_for(&self, smp: usize, t: Option<&[u32; 8]>) -> Result<Option<(u16, bool)>, &'static str> {
+        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else { return Ok(None) };
+        match t {
+            Some(t) => super::images::border_check(s, t),
+            // (An S# that addresses with its border and is not the custom one needs the integer class of its view too: its format is as unknown.)
+            None if s[3] >> 30 == 1 || (super::images::uses_border(s) && s[3] >> 30 != 3) => Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+            None => Ok(None),
+        }
+    }
+
+    /// Every image use of sampler resource `smp` as the T#s the stage resolved (None: a use whose T# the device reads).
+    fn sampled_with(&self, smp: usize) -> Vec<Option<[u32; 8]>> {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut out = Vec::new();
+        for &(img, _, _, _) in self.sample_uses.iter().filter(|u| u.1 == smp) {
+            if seen.contains(&img) {
+                continue;
+            }
+            seen.push(img);
+            match self.resources.get(img) {
+                Some(Resolved::Image(t)) => out.push(Some(t.raw)),
+                Some(Resolved::ImageTable(e)) => out.extend(e.iter().flatten().map(|t| Some(t.raw))),
+                _ => out.push(None),
+            }
+        }
+        out
+    }
+
+    /// The pair row of sampler resource `smp` with image resource `img`, if the translation holds the sampler per pair
+    /// (`rdna::translate::sampler_pairs`).
+    fn pair_of(&self, img: usize, smp: usize) -> Option<&PairRow> {
+        self.pairs.iter().find(|p| p.img == img && p.smp == smp)
+    }
+
+    /// Whether sampler resource `smp` is held per pair in a program of this form (its S# bind row is not what the shader reads; the
+    /// fixed layout has no pair rows).
+    fn paired(&self, bindless: bool, smp: usize) -> bool {
+        bindless && self.pairs.iter().any(|p| p.smp == smp)
+    }
+
+    /// What the stage proved about every instruction that samples with sampler resource `smp`, and the border colour mapping its
+    /// sampler object carries when the S# is held in its own bind row (a sampler resource used with one image resource; a sampler
+    /// held per pair gets its mapping per pair, `pair_uses`). RDNA2 ISA (section 8.2.7, S# BORDER_COLOR_TYPE 1 = opaque black; T# dst_sel
+    /// x/y/z/w 0 = 0, 1 = 1, 4 to 7 = R, G, B, A): the border colour is returned as a texel, through the T#'s DST_SEL. Vulkan
+    /// (VkPhysicalDeviceBorderColorSwizzleFeaturesEXT, VkSamplerBorderColorComponentMappingCreateInfoEXT): a sampler used with an image
+    /// view whose components are not the identity returns defined border values only with `borderColorSwizzle`, the mapping "from
+    /// components of the border color to components of the vector returned by shader image instructions" being the view's own. Only an
+    /// opaque black border needs it (transparent black and opaque white hold one value in every component: a selector of 0 or 1 gives
+    /// the constant the T# names whatever the border holds). In the fixed layout (no pair rows) one binding is one sampler object, so
+    /// images that need different mappings of one S# are the named refusal `sampler_border_fixed_layout`.
+    fn uses_of(&self, smp: usize, _compare: bool, bindless: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
         let mut any = false;
         let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
-        crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok }
+        let mut border_dst_sel = None;
+        if !self.paired(bindless, smp) {
+            let mut seen = Vec::new();
+            for t in self.sampled_with(smp) {
+                let b = self.border_for(smp, t.as_ref())?;
+                if !seen.contains(&b) {
+                    seen.push(b);
+                }
+            }
+            match seen.as_slice() {
+                [] => {}
+                [b] => border_dst_sel = *b,
+                _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
+            }
+        }
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel })
+    }
+
+    /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the border mapping it carries: for
+    /// an image resource one use; for an image table the distinct mappings its entries need (an entry without a T# needs none).
+    /// Every sampler object the pair needs, for the plain and the comparing form the pair has.
+    fn pair_uses(&self, p: &PairRow) -> Result<Vec<(Option<(u16, bool)>, crate::gpu::native_pass::rres_sampler::SampleUses)>, &'static str> {
+        let base = self.uses_of(p.smp, false, true)?;
+        let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
+        let mut push = |b: Option<(u16, bool)>| {
+            if !maps.contains(&b) {
+                maps.push(b);
+            }
+        };
+        match self.resources.get(p.img) {
+            Some(Resolved::Image(t)) => push(self.border_for(p.smp, Some(&t.raw))?),
+            Some(Resolved::ImageTable(e)) => {
+                push(None);
+                for t in e.iter().flatten() {
+                    push(self.border_for(p.smp, Some(&t.raw))?);
+                }
+            }
+            _ => push(self.border_for(p.smp, None)?),
+        }
+        Ok(maps.into_iter().map(|b| (b, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: b, ..base })).collect())
     }
 
     /// What the stage's instructions do with image resource `res`.
@@ -1756,12 +1976,13 @@ fn texel_index(
             }
             let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
             // (The view starts `info.back` bytes before the V#'s range when its offset is not one a view may have: `fmtbuf::view_lead`.)
-            let slot = table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?;
+            // (A range of no whole element has no view: slot 0 of the array, the null descriptor, `fmtbuf::texel_view`.)
+            let index = if range == 0 { 0 } else { table.texel(placed.buffer, placed.offset - info.back, range, format, binding)?.index };
             // (A class the code does not say: the translation picks its variable by this word of the bind block.)
-            Ok((TexelWord::View { index: slot.index, class_word }, info))
+            Ok((TexelWord::View { index, class_word }, info))
         }
         // No texel buffer of the format for the use: the shader reads the range by its address (`Item::Address`), by the layout word.
-        super::fmtbuf::TexelBind::Raw { layout } => Ok((TexelWord::Raw { layout, class_word }, info)),
+        super::fmtbuf::TexelBind::Raw { layout, view_refusal } => Ok((TexelWord::Raw { layout, class_word, view_refusal }, info)),
     }
 }
 
@@ -1771,7 +1992,7 @@ enum TexelWord {
     /// The index of the view in the table and the class word of a class the code did not say.
     View { index: u32, class_word: Option<u32> },
     /// A raw texel buffer: the layout field (`fmtplan::raw_word`) and the class word.
-    Raw { layout: u32, class_word: Option<u32> },
+    Raw { layout: u32, class_word: Option<u32>, view_refusal: &'static str },
 }
 
 /// The push set binding of a buffer resource in a bindless program's stored translation.
@@ -2506,14 +2727,21 @@ impl DrawLane {
         DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, vin: None, stood: Vec::new() }
     }
 
-    /// The real lane: the process's Vulkan device and the native stage decode.
-    pub fn live() -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(false))))
+    /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
+    /// the replay's registry of the saved memory.
+    pub fn live(registry: Arc<super::issue::sched::SavedRegistry>) -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(false, super::stagedecode::DeviceFacts::of_device(), registry))))
     }
 
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
-    pub fn live_shared() -> Result<DrawLane, String> {
-        // The live draws' key spec is the live store's (`savedstore::store_key_facts`), the one the capture makes keys with.
+    pub fn live_shared(registry: Arc<super::issue::sched::SavedRegistry>) -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(true, super::stagedecode::DeviceFacts::of_device(), registry))))
+    }
+
+    /// `live_shared` for the running game: the stage decode finds the shader objects through the process's mapped guest memory (no saved
+    /// registry: there is no save), the shared store's keys made with the live store's facts (`savedstore::store_key_facts`), the ones the
+    /// capture makes keys with.
+    pub fn live_shared_mapped() -> Result<DrawLane, String> {
         Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
     }
 
@@ -2546,6 +2774,17 @@ impl DrawLane {
             self.dev.end_rendering(g.cb);
             g.rendering = false;
         }
+    }
+
+    /// [`super::compute::serve_images`] for a range a draw reads through a buffer (an index range, an indirect argument record, a stage's
+    /// V# or pointer): the copy and the kernel cannot be recorded inside a rendering instance, so one that is open ends first, and only when
+    /// a sync is owed (`ImageStore::guest_sync_owed`, one sorted lookup).
+    fn serve_images(&mut self, cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
+        if r.len == 0 || !cx.images.guest_sync_owed(cx.io.arena, r) {
+            return Ok(());
+        }
+        self.pause_group();
+        super::compute::serve_images(cx, r)
     }
 
     fn end_group(&mut self) {
@@ -2704,7 +2943,7 @@ impl DrawLane {
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
-    fn plan_offset(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -2722,7 +2961,9 @@ impl DrawLane {
         }
         index_state_ok(regs, width)?;
         let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let range = GuestRange { base, len: u64::from(count) * width };
+        self.serve_images(cx, range)?;
+        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -2730,7 +2971,7 @@ impl DrawLane {
     /// `radv_cs_emit_draw_indexed_packet` writes it as `max_index_count, index_va, index_va >> 32, index_count`, and the
     /// initiator `DI_SRC_SEL_DMA` | NOT_EOP): the same checks as `plan_offset` over an index base the packet carries itself. A
     /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
-    fn plan_index2(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -2748,7 +2989,9 @@ impl DrawLane {
             return Ok(None);
         }
         index_state_ok(regs, width)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let range = GuestRange { base, len: u64::from(count) * width };
+        self.serve_images(cx, range)?;
+        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -2845,9 +3088,14 @@ impl DrawLane {
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
+        let args_range = GuestRange { base: args_base, len: args_len };
+        self.serve_images(cx, args_range)?;
+        let args = place(cx, args_range, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
         let count_word = match count_addr {
-            Some(a) => Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?),
+            Some(a) => {
+                self.serve_images(cx, GuestRange { base: a, len: 4 })?;
+                Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?)
+            }
             None => None,
         };
         let index = if indexed {
@@ -2855,6 +3103,7 @@ impl DrawLane {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
+            self.serve_images(cx, range)?;
             Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
         } else {
             None
@@ -3268,7 +3517,10 @@ impl DrawLane {
                 for item in items {
                     if let Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } = *item {
                         if !io.is_written(res) {
-                            ranges.push(io.buffer(res)?.0);
+                            let r = io.buffer(res)?.0;
+                            if r.len > 0 {
+                                ranges.push(r);
+                            }
                         }
                     }
                 }
@@ -3332,7 +3584,7 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
+            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable, program.bindless)?;
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -3355,6 +3607,20 @@ impl DrawLane {
             }
         }
         let group = self.group.as_ref().expect("a group is open");
+        // The vertex input: the vertex stage's attribute loads (`vtxin`), and which of its resources the vertex input unit does not serve
+        // (read as raw buffers: their bind words and info blocks are written below).
+        let vplan = {
+            let first = first_instance_known(issue, pair);
+            let limits = self.dev.fmt_limits();
+            super::vtxin::of_stage(
+                &pair.vertex,
+                &limits,
+                first,
+                &|base, len| group.buffers.iter().find(|(k, _)| *k == (base, len)).map(|(_, b)| *b),
+                &|f| self.dev.buffer_format_supports(f, vk::FormatFeatureFlags::VERTEX_BUFFER),
+                program.bindless && pair.vertex.addressing.on,
+            )?
+        };
         let mut jobs = Vec::with_capacity(job_count);
         let mut writes: Vec<DescWrite> = Vec::new();
         let mut sgpr_pc_used = false;
@@ -3372,6 +3638,10 @@ impl DrawLane {
             if program.bindless {
                 let tables = io.resources.iter().filter(|r| matches!(r, Resolved::ImageTable(_))).count();
                 data.resize(table_at + tr::IMAGE_TABLE_LEN as usize * tables, 0);
+                // The pair rows follow the mip block (`rdna::translate::pair_block_offset`).
+                if !io.pairs.is_empty() {
+                    data.resize(data.len().max(io.fixed_end), 0);
+                }
             }
             // The clip control dword (`Spec::clip_planes`): after the SGPR data, and after a bindless stage's blocks.
             if let Some(at) = io.clip_info {
@@ -3406,6 +3676,7 @@ impl DrawLane {
                             let mine: Vec<_> = io.fmt.unpacked.iter().filter(|u| u.res == res).collect();
                             super::fmtbuf::unpacked_ok(v, &mine)?;
                         }
+                        // (An empty range: the zero page and no length, every access out of range.)
                         let va = if r.len == 0 {
                             self.dev.zero_page()?
                         } else {
@@ -3417,22 +3688,27 @@ impl DrawLane {
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
                         let kind = match io.resources.get(res) {
-                            Some(Resolved::Buffer(v)) if v.unchecked() => tr::ADDR_RANGE_UNCHECKED,
+                            Some(Resolved::Buffer(v)) => (if v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v),
                             _ => 0,
                         };
                         data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);
                     }
                     Item::Formatted { res } => {
-                        // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`); a texel buffer is a view
-                        // in the bindless table whose index the bind block holds.
+                        // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`) unless the unit does not serve
+                        // its resource: that one is a raw buffer by device address (`vplan.raw`), its info block and bind word written
+                        // here as a raw texel buffer's are. A texel buffer is a view in the bindless table whose index the bind block holds.
+                        let raw_attr = if si == 0 { vplan.raw.iter().find(|a| a.res == res).copied() } else { None };
                         if io.fmt.has_form(res, Form::Texel) {
                             let (r, stride, limit) = io.buffer(res)?;
                             let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                             let limits = self.dev.fmt_limits();
-                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
+                            // (A resource whose attributes are raw has one bind word for both forms: its texel accesses are raw too.)
+                            let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| raw_attr.is_none() && self.dev.buffer_format_supports(f, features))?;
                             // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
-                            if matches!(word, TexelWord::Raw { .. }) && !io.addressing.on {
-                                return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                            if let TexelWord::Raw { view_refusal, .. } = word {
+                                if !io.addressing.on {
+                                    return Err(view_refusal);
+                                }
                             }
                             let (class_word, index) = match word {
                                 TexelWord::View { index, class_word } => (class_word, Some(index)),
@@ -3441,13 +3717,23 @@ impl DrawLane {
                             let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                             // (A texel buffer's info block: the element size, the count of elements, the index scale: `fmtbuf::TexelInfo`.)
                             let _ = (limit, r);
-                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, info.count, info.index_scale]);
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[info.bound, info.stride, info.count, info.index_scale]);
                             if let Some(index) = index {
                                 *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
                             }
                             // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
                             let mut class_word = class_word;
-                            if io.fmt.has_form(res, Form::Attribute) {
+                            let mut srgb = 0;
+                            if let Some(raw) = raw_attr {
+                                // (One layout word and one swizzle word for the resource: the attributes' must be the texel accesses'.)
+                                match word {
+                                    TexelWord::Raw { layout, .. } if layout == raw.layout => {}
+                                    _ => return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED),
+                                }
+                                if raw.info.swizzle != info.swizzle {
+                                    return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
+                                }
+                            } else if io.fmt.has_form(res, Form::Attribute) {
                                 let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                                 let attrs: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
                                 let (swizzle, _, attr_class) = super::fmtbuf::attribute_swizzle(v, &attrs)?;
@@ -3456,31 +3742,47 @@ impl DrawLane {
                                 }
                                 // (Both read the class of the V#'s own format from the one word.)
                                 class_word = class_word.or(attr_class);
+                                srgb = super::fmtbuf::srgb_word(v, &attrs);
                             }
                             // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
                             let unchecked = matches!(io.resources.get(res), Some(Resolved::Buffer(v)) if v.unchecked());
                             *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = match word {
                                 TexelWord::View { .. } => super::fmtbuf::bind_word(class_word, info.swizzle, info.lead, unchecked),
                                 TexelWord::Raw { layout, .. } => super::fmtbuf::bind_word_raw(class_word, info.swizzle, layout, unchecked),
-                            };
+                            } | srgb;
+                        } else if let Some(raw) = raw_attr {
+                            // An attribute resource the unit does not serve: the raw texel buffer's info block (`fmtbuf::raw_texel_info`) and
+                            // bind word, as `fmtbuf::bind_word_raw` makes them; the resource's address entry is the `Item::Address` above.
+                            let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
+                            if !io.addressing.on {
+                                return Err(super::fmtbuf::refusal::VERTEX_INPUT_UNAVAILABLE);
+                            }
+                            let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[raw.info.bound, raw.info.stride, raw.info.count, raw.info.index_scale]);
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word_raw(None, raw.info.swizzle, raw.layout, v.unchecked());
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).
                             let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                             let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
                             let (swizzle, used, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
+                            let srgb = super::fmtbuf::srgb_word(v, &mine);
                             // A V# that does not check the byte offset: the bind word flags it, and the info block gives the shader what it tests
-                            // each attribute's element against (the stride, the bytes the V# states, the bytes of the element of its format).
+                            // each attribute's element against (the stride, the bytes bound, the bytes of the element of its format).
                             let unchecked = v.unchecked();
                             if unchecked {
                                 let (r, stride, _) = io.buffer(res)?;
                                 let bytes = super::fmtbuf::attribute_bytes(v, &mine, used)?;
                                 let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
-                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
+                                // (Dword 0: the V#'s own index limit in records, `u32::MAX` where it checks none: a lane past it reads 0 and is no hole.)
+                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[v.index_limit(), stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
                             }
-                            if swizzle != 0 || class_word.is_some() || unchecked {
+                            if swizzle != 0 || class_word.is_some() || srgb != 0 || unchecked {
                                 if !program.bindless {
-                                    // (No word to choose by: the float input only, an integer V# is the named mismatch.)
+                                    // (No word to choose by: the float input only, an integer V# is the named mismatch; an sRGB one has no decode.)
+                                    if srgb != 0 {
+                                        return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                                    }
                                     if swizzle != 0 {
                                         return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
                                     }
@@ -3488,7 +3790,7 @@ impl DrawLane {
                                         return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
                                     }
                                 }
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0, unchecked);
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0, unchecked) | srgb;
                             }
                         }
                     }
@@ -3519,19 +3821,29 @@ impl DrawLane {
                         }
                     }
                     Item::Sampler { binding, res } => {
-                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let words = io.sampler(res)?;
+                        // A sampler held per pair has its rows below.
+                        if io.paired(program.bindless, res) {
+                            continue;
+                        }
+                        let s = (words, io.uses_of(res, false, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false, s.1.border_dst_sel)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
                     }
                     Item::CompareSampler { binding, res } => {
-                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let words = io.sampler(res)?;
+                        if io.paired(program.bindless, res) {
+                            continue;
+                        }
+                        let s = (words, io.uses_of(res, true, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true)), None)?;
+                            // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true, s.1.border_dst_sel)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -3605,6 +3917,53 @@ impl DrawLane {
                     }
                 }
             }
+            // The pair rows (`StageIo::pairs`): each use of an S# takes the sampler object its image's view needs. For an image resource
+            // one dword of each kind the pair has; for an image table, one per entry (the entries' mappings each name their sampler;
+            // an entry with no T# takes the unmapped sampler, its image being the null slot). One slot lookup per distinct mapping.
+            if program.bindless {
+                for p in &io.pairs {
+                    let Ok(words) = io.sampler(p.smp) else { continue };
+                    let uses = io.pair_uses(p)?;
+                    for compare in [false, true] {
+                        if !(if compare { p.compare } else { p.plain }) {
+                            continue;
+                        }
+                        let kind = usize::from(compare);
+                        let mut slot_of = |map: Option<(u16, bool)>| -> Result<u32, &'static str> {
+                            let (_, u) = uses.iter().find(|(m, _)| *m == map).ok_or(refusal::BINDING_MISMATCH)?;
+                            let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
+                            bindless_index(program, stage, p.smp, Bound::Sampler(*smp, super::bindless::Key::ssharp(&words, compare, map)), None)
+                        };
+                        if p.table {
+                            let at = p.at + kind * tr::IMAGE_TABLE_LEN as usize;
+                            let none = slot_of(None)?;
+                            data.get_mut(at..at + tr::IMAGE_TABLE_LEN as usize).ok_or(refusal::BINDING_MISMATCH)?.fill(none);
+                            if let Some(Resolved::ImageTable(entries)) = io.resources.get(p.img) {
+                                let mut known: Vec<(Option<(u16, bool)>, u32)> = vec![(None, none)];
+                                for (k, entry) in entries.iter().enumerate().take(tr::IMAGE_TABLE_LEN as usize) {
+                                    let Some(t) = entry else { continue };
+                                    let map = io.border_for(p.smp, Some(&t.raw))?;
+                                    let slot = match known.iter().find(|(m, _)| *m == map) {
+                                        Some(&(_, s)) => s,
+                                        None => {
+                                            let s = slot_of(map)?;
+                                            known.push((map, s));
+                                            s
+                                        }
+                                    };
+                                    data[at + k] = slot;
+                                }
+                            }
+                        } else {
+                            let map = match io.resources.get(p.img) {
+                                Some(Resolved::Image(t)) => io.border_for(p.smp, Some(&t.raw))?,
+                                _ => io.border_for(p.smp, None)?,
+                            };
+                            data[p.at + kind] = slot_of(map)?;
+                        }
+                    }
+                }
+            }
             // The images, samplers and buffers whose descriptors a shader wrote: the device writes the bindless indices of the first
             // two into the bind block, and a buffer's resource info block and address entry (the V# decoded as the CPU does).
             let mut stage_jobs: Vec<Job> = Vec::with_capacity(io.gpu_res.len());
@@ -3623,6 +3982,37 @@ impl DrawLane {
                     continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
+                // A sampler the device reads that the translation holds per pair: the resolver writes one row dword for each use too, under
+                // the mapping the use's view needs (`Job::sampler_mapped`): the T# of an image the CPU holds gives it (`border_map` of an opaque
+                // black S#, which the kernel applies only to an S# that is opaque black), for an image table each entry's own, and an entry with
+                // no T# none. An image whose T# the device reads too has no mapping to give: `sampler_border_map_gpu_resolved`.
+                if g.kind == resolve::Kind::Sampler {
+                    let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+                    for p in io.pairs.iter().filter(|p| p.smp == g.res) {
+                        if p.compare {
+                            return Err(refusal::BINDING_MISMATCH);
+                        }
+                        match io.resources.get(p.img) {
+                            Some(Resolved::Image(t)) if p.plain => stage_jobs.push(Job::sampler_mapped(g.words.clone(), p.at as u32, expect, Some(&t.raw))),
+                            Some(Resolved::ImageTable(entries)) if p.plain => {
+                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..tr::IMAGE_TABLE_LEN as usize).map(|k| ((p.at + k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
+                            }
+                            Some(Resolved::Image(_) | Resolved::ImageTable(_)) => {}
+                            _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+                        }
+                    }
+                }
+                // A sampler the device reads that has its own bind row (one image resource): its sampler object carries the mapping that image's
+                // view needs, looked up under the mapped key (`Job::sampler_mapped`); an image whose T# the device reads gives none to look up.
+                let smap = if g.kind == resolve::Kind::Sampler && !io.paired(program.bindless, g.res) {
+                    let imgs: Vec<usize> = io.sample_uses.iter().filter(|u| u.1 == g.res).map(|u| u.0).collect();
+                    resolve::sampler_view(imgs, |img| match io.resources.get(img) {
+                        Some(Resolved::Image(t)) => Some(t.raw),
+                        _ => None,
+                    })?
+                } else {
+                    None
+                };
                 stage_jobs.push(match g.kind {
                     resolve::Kind::Buffer => {
                         // Only the address form of the program reads a buffer whose V# the CPU cannot read.
@@ -3639,7 +4029,7 @@ impl DrawLane {
                         match (g.kind, g.written) {
                             (resolve::Kind::Image, true) => Job::storage_image(g.words.clone(), out, expect),
                             (resolve::Kind::Image, false) => Job::image(g.words.clone(), out, expect),
-                            _ => Job::sampler(g.words.clone(), out, expect),
+                            _ => Job::sampler_mapped(g.words.clone(), out, expect, smap.as_ref()),
                         }
                     }
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),
@@ -3752,16 +4142,7 @@ impl DrawLane {
         // The vertex input: the vertex stage's attribute loads (`vtxin`), set when it or its buffers differ from what the command
         // buffer holds (a command buffer's first draw has the empty input `set_state` gave it).
         {
-            let first = first_instance_known(issue, pair);
-            let group = self.group.as_ref().expect("a group is open");
-            let limits = self.dev.fmt_limits();
-            let input = super::vtxin::of_stage(
-                &pair.vertex,
-                &limits,
-                first,
-                &|base, len| group.buffers.iter().find(|(k, _)| *k == (base, len)).map(|(_, b)| *b),
-                &|f| self.dev.buffer_format_supports(f, vk::FormatFeatureFlags::VERTEX_BUFFER),
-            )?;
+            let input = vplan;
             let held = match (&self.vin, had_state) {
                 (Some((c, v)), true) if *c == cb => v.clone(),
                 _ => Default::default(),
@@ -3975,7 +4356,7 @@ impl DrawLane {
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
-        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool,
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool, bindless: bool,
     ) -> Result<(), &'static str> {
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
@@ -4021,12 +4402,25 @@ impl DrawLane {
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
                         }
-                        // A range read by address with no byte in it (a V# of no records, a pointer with no memory behind it): every lane is
-                        // out of range, reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2), and the address entry is the zero page's.
+                        // A range with no byte in it (a V# of no records, a V# or a pointer with no memory behind it): every lane is out of range,
+                        // reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2). Read by address its entry is the zero page's and
+                        // there is nothing to place; any other form binds the null descriptor (`null_buffer`) where the device has one.
                         if r.len == 0 && matches!(*item, Item::Address { .. }) {
                             continue;
                         }
-                        let placed = if r.len == 0 { return Err(refusal::BUFFER_EMPTY) } else { cx.io.arena.locate(r)? };
+                        let placed = if r.len == 0 {
+                            if !self.dev.null_descriptors() {
+                                return Err(refusal::BUFFER_EMPTY);
+                            }
+                            null_buffer()
+                        } else {
+                            // (Read through a descriptor over an image's memory: its guest bytes are put in the arena first. No rendering
+                            // instance is open here: the draw begins a group.)
+                            if io.is_read(res) {
+                                self.serve_images(cx, r)?;
+                            }
+                            cx.io.arena.locate(r)?
+                        };
                         g.buffers.push(((r.base, r.len), placed));
                     }
                     Item::Image { res, .. } => {
@@ -4035,7 +4429,12 @@ impl DrawLane {
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
-                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let words = io.sampler(res)?;
+                        // A sampler held per pair gets its objects with its pairs (below).
+                        if io.paired(bindless, res) {
+                            continue;
+                        }
+                        let s = (words, io.uses_of(res, compare, bindless)?);
                         if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
@@ -4070,6 +4469,24 @@ impl DrawLane {
                     Item::Watchdog { .. } => {}
                 }
             }
+            // The sampler objects of the stage's pair rows: one per (S#, border mapping) its images need, made once and shared.
+            // A sampler the device reads gets no object here (the resolver writes its rows, below).
+            for p in io.pairs.iter().filter(|_| bindless) {
+                let Ok(words) = io.sampler(p.smp) else { continue };
+                for (_, uses) in io.pair_uses(p)? {
+                    for compare in [false, true] {
+                        if !(if compare { p.compare } else { p.plain }) {
+                            continue;
+                        }
+                        let s = (words, uses);
+                        if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
+                            continue;
+                        }
+                        let smp = cx.images.sampler_compare(&s.0, compare, s.1)?;
+                        g.samplers.push(((s, compare), smp));
+                    }
+                }
+            }
         }
         // Vulkan Sampling: a Dref instruction on a depth/stencil format needs "VK_IMAGE_ASPECT_DEPTH_BIT".
         // VUID-vkCmdDraw-None-06479: "the image view's format features must contain
@@ -4093,10 +4510,8 @@ impl DrawLane {
                 } else if !cx.images.depth_compare_format(surface.format) {
                     return Err(refusal::COMPARE_SAMPLER_FORMAT);
                 }
-                // Vulkan Sampling: opaque black with a non-identity component mapping produces poison.
-                // RDNA2 ISA Tables 45/46: DST_SEL identity is XYZW, S# border type 1 is opaque black.
-                let sampler = io.sampler(smp)?;
-                if (t[3] & 7) != 4 || (sampler[3] >> 30 == 1 && t[3] & 0xfff != 0xfac) {
+                // (An opaque black border under another DST_SEL is the sampler's own border mapping: `StageIo::uses_of`.)
+                if (t[3] & 7) != 4 {
                     return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
                 }
             }
@@ -4105,7 +4520,7 @@ impl DrawLane {
         for n in needs {
             match *n {
                 UseKey::Buffer { base, len, write } => {
-                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)) {
+                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
                         cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
                         if write {
                             cx.images.memory_written(GuestRange { base, len });
@@ -4224,23 +4639,53 @@ const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 /// the draw by it.
 fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
+    // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
+    // `cap` ends it early (a pointer read by address stops where the memory stops being the arena's).
+    let run_at = |cx: &Ctx<'_>, base: u64, cap: u64| {
+        let (mut lo, mut hi) = (0u64, (STAND_IN_EXTENT_MAX / 4).min(cap / 4));
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if cx.io.arena.locate(GuestRange { base, len: mid * 4 }).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
     for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
+        // A buffer V# that checks no offset (`isa_bytes` None: OOB_SELECT 1 or 2 with records; RDNA2 ISA 8.1, Table 35: the hardware reads
+        // the memory behind it past the bytes it states) of a stage translated with the ring (`ring_buffer`) takes the arena run behind its
+        // base as its extent, whatever its access form, as a global pointer with none does: a lane past the run names
+        // `buffer_unchecked_out_of_extent`. With no memory behind the base the run is empty (every lane named, as for a pointer). A stage
+        // without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
+        // (One whose accesses the stage's own address math bounds takes that bound instead (`StageIo::proven_reach`), with no ring: the device
+        // cannot reach a byte outside it.)
+        {
+            let ring = io.ring_buffer && cx.ring != 0;
+            let mut runs = Vec::new();
+            for (i, r) in io.resources.iter().enumerate() {
+                if let Resolved::Buffer(v) = r {
+                    if v.isa_bytes().is_none() {
+                        if let Some(n) = io.proven_reach(i, v) {
+                            runs.push((i, n));
+                        } else if ring && io.names_unchecked(i) {
+                            runs.push((i, run_at(cx, v.base, u64::MAX) * 4));
+                        }
+                    }
+                }
+            }
+            io.unchecked_runs = runs;
+        }
         let by_address = io.ring_global && cx.ring != 0;
         if !run_all && !by_address {
             continue;
         }
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
-            // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
-            let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                if cx.io.arena.locate(GuestRange { base: *base, len: mid * 4 }).is_ok() {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
+            // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
+            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
+            let lo = run_at(cx, *base, cap);
             if lo > 0 {
                 *extent = Some(lo * 4);
                 if !by_address {
@@ -4269,6 +4714,17 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
     Ok(())
 }
 
+/// What a V# of no records is bound to: no buffer (Vulkan robustness2 `nullDescriptor`; `DrawDevice::null_descriptors`).
+fn null_buffer() -> BufRef {
+    BufRef { buffer: vk::Buffer::null(), offset: 0, len: 0 }
+}
+
+/// Whether a placed range is the null descriptor of an empty V# (`null_buffer`: no buffer and no length; a range of a buffer the arena
+/// gave as the null handle has its length).
+fn is_null_buffer(b: &BufRef) -> bool {
+    b.buffer == vk::Buffer::null() && b.len == 0
+}
+
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,
 /// the bias that remains, and the resource's info block in the SGPR data (as the old core fills it:
 /// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
@@ -4276,6 +4732,12 @@ fn put_image_class(io: &StageIo, res: usize, raw: &[u32; 8], data: &mut [u32]) -
 fn place_buffer(
     io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, stride: u32, limit: u32, data: &mut [u32],
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
+    // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
+    if is_null_buffer(&placed) {
+        let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+        data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
+        return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));
+    }
     let off = placed.offset & !(align - 1);
     let bias = placed.offset - off;
     let mut range = (bias + size).next_multiple_of(4);

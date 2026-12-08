@@ -313,6 +313,11 @@ const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
 static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
 static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_EXT_border_color_swizzle` with its `borderColorSwizzle` feature enabled (and the `VK_EXT_custom_border_color` it
+/// requires): a sampler may carry the image view's component mapping for its border colour (`VkSamplerBorderColorComponentMappingCreateInfoEXT`).
+static BORDER_COLOR_SWIZZLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `borderColorSwizzleFromImage` is also enabled: the implementation takes the mapping from the image view, none is given.
+static BORDER_COLOR_SWIZZLE_FROM_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_KHR_dynamic_rendering_local_read` with its feature enabled: a colour attachment may be mapped to a
 /// fragment output Location other than its index (`vkCmdSetRenderingAttachmentLocations`).
 static LOCAL_READ: std::sync::OnceLock<ash::khr::dynamic_rendering_local_read::Device> = std::sync::OnceLock::new();
@@ -376,6 +381,16 @@ pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::D
 /// `nonSeamlessCubeMap` enabled).
 pub fn non_seamless_cube() -> bool {
     NON_SEAMLESS_CUBE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a sampler may carry a border colour component mapping (`borderColorSwizzle` enabled).
+pub fn border_color_swizzle() -> bool {
+    BORDER_COLOR_SWIZZLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `borderColorSwizzleFromImage` is enabled too (a sampler needs no mapping: the implementation reads the view's).
+pub fn border_color_swizzle_from_image() -> bool {
+    BORDER_COLOR_SWIZZLE_FROM_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn ctx() -> &'static Ctx {
@@ -754,6 +769,26 @@ fn init_inner() -> Result<(), String> {
             instance.get_physical_device_features2(pdev, &mut f2);
             (has(MIN_LOD_EXT) && ml.min_lod != 0, has(NON_SEAMLESS_EXT) && ns.non_seamless_cube_map != 0)
         };
+        // Border colour swizzle (a sampler's opaque black border under an image view whose components are not the identity): where the
+        // card offers the extension (with the custom border colour extension it requires) and the `borderColorSwizzle` feature.
+        let (has_bc_swizzle, bc_from_image) = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+            let mut bc = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default();
+            let ok = has(ash::ext::border_color_swizzle::NAME) && has(ash::ext::custom_border_color::NAME);
+            if ok {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bc);
+                instance.get_physical_device_features2(pdev, &mut f2);
+            }
+            (ok && bc.border_color_swizzle != 0, ok && bc.border_color_swizzle != 0 && bc.border_color_swizzle_from_image != 0)
+        };
+        let mut bc_swizzle_f = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default().border_color_swizzle(true).border_color_swizzle_from_image(bc_from_image);
+        if has_bc_swizzle {
+            dexts.push(ash::ext::custom_border_color::NAME.as_ptr());
+            dexts.push(ash::ext::border_color_swizzle::NAME.as_ptr());
+        }
+        BORDER_COLOR_SWIZZLE.store(has_bc_swizzle, std::sync::atomic::Ordering::Relaxed);
+        BORDER_COLOR_SWIZZLE_FROM_IMAGE.store(bc_from_image, std::sync::atomic::Ordering::Relaxed);
         // Attachment location remap (an untyped colour output is written at the Location of the target's class).
         let has_local_read = {
             let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
@@ -1209,6 +1244,9 @@ fn init_inner() -> Result<(), String> {
         }
         if has_nonseamless {
             dci = dci.push_next(&mut nonseamless_f);
+        }
+        if has_bc_swizzle {
+            dci = dci.push_next(&mut bc_swizzle_f);
         }
         if has_stats {
             dci = dci.push_next(&mut stats_f);

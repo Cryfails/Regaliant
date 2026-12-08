@@ -348,19 +348,24 @@ pub mod shader {
     /// ShaderUserData: {direct_resource_offset*, sharp_resource_offset*[4], ...}.
     pub const UD_DIRECT: u64 = 0x00;
     pub const UD_SHARP: u64 = 0x08;
+
+    /// SH register (dword index from 0xB000) holding a stage's program address (the header's stage type at `TYPE`).
+    pub fn program_register(stage: u8) -> Option<u32> {
+        Some(match stage {
+            0 => 0x20C, // COMPUTE_PGM_LO
+            1 => 0x008, // SPI_SHADER_PGM_LO_PS
+            2 => 0x0C8, // SPI_SHADER_PGM_LO_ES (NGG primitive shader)
+            3 => 0x148, // SPI_SHADER_PGM_LO_LS (merged LS/HS)
+            6 => 0x088, // SPI_SHADER_PGM_LO_GS
+            7 => 0x108, // SPI_SHADER_PGM_LO_HS
+            _ => return None,
+        })
+    }
 }
 
 /// SH register (dword index from 0xB000) holding a stage's program address.
 fn program_register(stage: u8) -> Option<u32> {
-    Some(match stage {
-        0 => 0x20C, // COMPUTE_PGM_LO
-        1 => 0x008, // SPI_SHADER_PGM_LO_PS
-        2 => 0x0C8, // SPI_SHADER_PGM_LO_ES (NGG primitive shader)
-        3 => 0x148, // SPI_SHADER_PGM_LO_LS (merged LS/HS)
-        6 => 0x088, // SPI_SHADER_PGM_LO_GS
-        7 => 0x108, // SPI_SHADER_PGM_LO_HS
-        _ => return None,
-    })
+    shader::program_register(stage)
 }
 
 unsafe fn relocate(field: u64) {

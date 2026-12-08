@@ -17,7 +17,9 @@
 //!   the `B8G8R8A8` format. A value of 2 or 3 selects nothing the ISA table defines and a store applies no swizzle the ISA
 //!   defines: those stay `buffer_swizzle_unsupported`. An instruction that names its own format (MTBUF) has the identity DST_SEL
 //!   (RDNA 2 ISA, Table 31: "TBUFFER_LOAD_FORMAT_*  instruction  identity"), whatever the V# says;
-//! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is `buffer_swizzled_addressing`.
+//! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is served (round 9) by the translated accesses' swizzled side
+//!   where the stage reads its buffers by address (`swizzled_bytes` for its bound); `buffer_swizzled_addressing` stays for a stage with no
+//!   address block.
 //!
 //! The device's own limits (`maxTexelBufferElements`, the texel buffer offset alignment, `maxVertexInputAttributeOffset`,
 //! `maxVertexInputBindingStride`) and the format's feature flags are checked against the same function's output by the callers.
@@ -26,11 +28,88 @@ use ash::vk;
 use rdna::format::{self, Num};
 use rdna::translate::NumClass;
 
-/// The refusal names of this file.
+/// The refusal names of this file, and for each what serves the access now and what stays refused with its primary source (round 7 of
+/// lane vtx: no saved frame has a row under any of these names, `pint12f3` and `pvtx8` census; the rules below hold for any game).
+///
+/// SERVED BY RULE (the card's own view cannot serve the access, so the one resource takes the raw route by device address, chosen in the bind
+/// word: `texel_view`; `TexelBind::Raw`): `texel_class_mismatch` (a view's format has one numeric type, Vulkan "Buffer Views", and the raw
+/// route moves the format's converted register bits untyped, as the ISA's format conversion defines them), `texel_range_over_limit`
+/// (`maxTexelBufferElements`, Vulkan "Limits"), `texel_offset_alignment` for an offset that is a multiple of 4 (`minTexelBufferOffsetAlignment`
+/// and `VkBufferViewCreateInfo` offset; the raw route reads dwords by device address, SPIR-V `Aligned 4`), `buffer_format_unsupported` for a
+/// format the card has no buffer feature for (earlier rounds). Each applies to every format the raw route has a layout for
+/// (`fmtplan::raw_word_of`: 8, 16 and 32-bit components of one size, 10_11_11 float, 2_10_10_10), loads and stores; a scaled store is
+/// `texel_scaled_store_undefined`.
+///
+/// KEPT, WITH THE SOURCE:
+/// * `buffer_format_unsupported`, a format with neither a Vulkan format nor a raw layout: the block-compressed (BC1 to BC7), the 5_9_9_9,
+///   5_6_5, 1_5_5_5, 4_4_4_4, 8_24 and 11_11_10 / 10_10_10_2 / 10_11_11 non-float layouts. The ISA's format table (RDNA 2 ISA, 8.1.8, "Buffer
+///   Resource Descriptor", Format) lists their ids but its buffer text gives no conversion for them; Vulkan has no buffer format for them
+///   (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER is not a feature the specification requires of a block format).
+/// * `buffer_swizzle_unsupported`, a DST_SEL of 2 or 3, which "0=0, 1=1, 4=R, 5=G, 6=B, 7=A" (Table 37, Dst_sel) does not define, and a swizzle
+///   on a store (the ISA gives the store-format instructions no text on what DST_SEL does to the data written).
+/// * `buffer_swizzled_addressing` (round 9: SERVED where the stage reads its buffers by address; the name stays for a stage with no address
+///   block): `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (Table 33, Table 37; "Swizzled Buffer Addressing": `buffer_offset = (index_msb * stride +
+///   offset_msb * element_size) * index_stride + index_lsb * element_size + offset_lsb`, `index = vgpr_index + thread_id[5:0]` with ADD_TID,
+///   "element_size ... fixed at 4 bytes", index stride 8, 16, 32 or 64, "requires Dword-aligned accesses", "STRIDE must be a multiple of
+///   element_size"). The address entry's kind word carries the V#'s layout (`swizzle_kind`), every buffer access of the translation takes the
+///   swizzled address on the lanes whose word says so (`rdna::translate::mem::swz_branch`: one uniform branch, no variant of the program), and
+///   the bound is `swizzled_bytes`. Still named: `buffer_swizzled_scalar` (a scalar memory read: "Scalar memory read does not support swizzled
+///   buffers", 8.1.5), `buffer_swizzled_stride` (a stride that is not a multiple of 4), `buffer_swizzled_bounds_undecided` (OOB_SELECT 3 where
+///   the ISA and Mesa differ and the program's reach does not put every access in range under both: see `swizzled_bytes`), `buffer_add_tid_raw_units`
+///   (ADD_TID without SWIZZLE_ENABLE under OOB_SELECT 3: the ISA's two tables give NumRecords two units) and `buffer_add_tid_wave64` (ADD_TID
+///   in a 64-lane wave, whose thread id this engine's 32-lane subgroup does not give).
+/// * `texel_stride_not_element` and `texel_offset_not_element` (round 8: SERVED by rule for every format with a raw layout, the raw route by
+///   byte position): a stride or constant offset that is not a whole number of elements puts an element at a byte the view's elements do
+///   not reach. The ISA's address is `stride * index + offset` in bytes (RDNA 2 ISA 8.1, Table 37 "Stride", and "else linear (stride *
+///   index + offset)"), the element is in range when it is entirely inside the bound range ("Load/store-format-* instruction and atomics
+///   are range-checked "all or nothing" - either entirely in or out", Table 35, note 3) and its index passes the V#'s check (`index >=
+///   NumRecords` is out, OOB_SELECT 0 and 1). `mem::raw_texel_position` computes both from the bind block (`raw_texel_info`); the load
+///   reads the five dwords an element at any byte can lie in and the store places its bits and mask at the byte. They stay the names
+///   for a format without a raw layout (sRGB) and for an access whose offset is in a register (`fmtplan`: a VGPR or SGPR offset), and a
+///   range that is not whole dwords with elements off a dword boundary is `texel_raw_range_not_dword`.
+/// * `texel_store_partial`: a store with fewer data components than the format has; the ISA gives the components it does not write no value
+///   (Table 35, note 3 treats a format store as all or nothing) and a masked store of part of an element is a read-modify-write the ISA
+///   does not define either.
+/// * `vertex_attr_class_mismatch`, `vertex_offset_over_limit` (`maxVertexInputAttributeOffset`), `vertex_stride_over_limit`
+///   (`maxVertexInputBindingStride`), `vertex_fetch_misaligned` (VUIDs `vkCmdDraw-format-10389` and `-10390`, avoided where the device has
+///   `legacyVertexAttributes`), `vertex_first_instance`, `vertex_base_negative` and `vertex_input_over_limit` for the number of bindings
+///   (`maxVertexInputBindings`): SERVED BY RULE (round 8, `vtxin`: vertex pulling), for every format with a raw layout (`fmtplan::raw_word_of`).
+///   They are limits and rules of Vulkan's vertex input unit ("Fetching Vertex Input Attribute": the numeric type of the attribute's format
+///   must match the shader input's; the offset, stride and binding counts are limits; `attribAddress = bufferBindingAddress +
+///   effectiveVertexOffset + attribDesc.offset` with the instance index counting from the first instance, and no binding starts before its
+///   buffer), and the native answer is to leave the unit: the resource is read as a raw buffer by device address (`raw_attribute`,
+///   `TexelBind::Raw`) at the byte position of the console's own address math (`stride * index + offset`, RDNA 2 ISA 8.1, Table 37 "Stride"),
+///   where `index` is the instruction's own index register (the console's id plus the user word the game adds, in 32 bits: a negative base
+///   wraps as the console's 32-bit add does, and an index at or past NumRecords reads 0 through the V#'s own check, Table 35), so no
+///   Vulkan limit, alignment, first-instance or numeric-type rule applies to it. The shader's attribute load takes the raw side by the bind
+///   word's `FMT_RAW` bit (`mem::native_formatted`); the Locations of its inputs are described by one-byte attributes of their class on
+///   one binding of no bytes (Vulkan: an input with no attribute description is undefined). KEPT, WITH THE SOURCE: where the raw route
+///   cannot serve the resource, the name above stays: a format with no raw layout (sRGB, the block formats, `buffer_format_unsupported`
+///   above), the loads of one V# naming formats of different layouts (one layout word per resource), a V# range whose base is not a
+///   multiple of 4 (the raw route loads dwords, SPIR-V `Aligned 4`), an empty range, a stage that does not read buffers by address
+///   (`Spec::addresses` and the bind block, which the raw side needs). `vertex_input_over_limit` for `maxVertexInputAttributes` stays: a raw
+///   resource's Locations are still described (above), so the attribute count does not fall (a translation that declares fewer inputs for
+///   a device with a small limit is not built).
+/// * `vertex_input_unavailable`: the device lacks `VK_EXT_vertex_input_dynamic_state` (shader objects need it).
 pub mod refusal {
     pub const FORMAT_UNSUPPORTED: &str = "buffer_format_unsupported";
     pub const SWIZZLE_UNSUPPORTED: &str = "buffer_swizzle_unsupported";
     pub const SWIZZLED_ADDRESSING: &str = "buffer_swizzled_addressing";
+    /// A scalar memory read of a swizzled V#: RDNA 2 ISA 8.1.5 (Buffer Addressing): "Scalar memory read does not support "swizzled" buffers."
+    pub const SWIZZLED_SCALAR: &str = "buffer_swizzled_scalar";
+    /// A swizzled V# whose stride is not a multiple of 4: "The buffer's STRIDE must be a multiple of element_size" (8.1.5, Swizzled Buffer
+    /// Addressing), with the element size "fixed at 4 bytes" (8.1.5).
+    pub const SWIZZLED_STRIDE: &str = "buffer_swizzled_stride";
+    /// OOB_SELECT 3 on a swizzled V# whose accesses the stage's own address math does not prove inside what the V# checks under BOTH sources'
+    /// rules, which differ (see `swizzled_bytes`).
+    pub const SWIZZLED_BOUNDS_UNDECIDED: &str = "buffer_swizzled_bounds_undecided";
+    /// ADD_TID_ENABLE without SWIZZLE_ENABLE under OOB_SELECT 3: NumRecords is in bytes by Table 33 ("Bytes if: const_stride == 0 || or
+    /// const_swizzle_enable == false") and in stride units by Table 37 ("In units of stride if (stride >= 1), else in bytes"): the ISA's two
+    /// tables disagree and no other source says which the raw check uses.
+    pub const ADD_TID_RAW_UNITS: &str = "buffer_add_tid_raw_units";
+    /// ADD_TID_ENABLE in a stage of 64-lane waves that is not a compute group with its lanes known: the thread id is `thread_id[5:0]` (8.1.5)
+    /// and a Vulkan subgroup of the stage holds 32 lanes, so the lane 32 to 63 would be read as 0 to 31.
+    pub const ADD_TID_WAVE64: &str = "buffer_add_tid_wave64";
     pub const TEXEL_STRIDE_NOT_ELEMENT: &str = "texel_stride_not_element";
     pub const TEXEL_OFFSET_NOT_ELEMENT: &str = "texel_offset_not_element";
     pub const TEXEL_OFFSET_ALIGNMENT: &str = "texel_offset_alignment";
@@ -153,6 +232,12 @@ fn vulkan(id: u16) -> Option<vk::Format> {
         75 => V::R32G32B32A32_UINT,
         76 => V::R32G32B32A32_SINT,
         77 => V::R32G32B32A32_SFLOAT,
+        // The sRGB formats of 8-bit components (the unified ids 128 to 130): the unit converts as it does for an image, Vulkan "Format
+        // features": a buffer of these formats is a uniform texel buffer where `UNIFORM_TEXEL_BUFFER` is a feature of the format (the
+        // caller asks the device; a vertex buffer or a storage texel buffer of them is the named refusal where the device gives no feature).
+        128 => V::R8_SRGB,
+        129 => V::R8G8_SRGB,
+        130 => V::R8G8B8A8_SRGB,
         _ => return None,
     })
 }
@@ -167,6 +252,7 @@ fn bgra(f: vk::Format) -> Option<vk::Format> {
         V::R8G8B8A8_SSCALED => V::B8G8R8A8_SSCALED,
         V::R8G8B8A8_UINT => V::B8G8R8A8_UINT,
         V::R8G8B8A8_SINT => V::B8G8R8A8_SINT,
+        V::R8G8B8A8_SRGB => V::B8G8R8A8_SRGB,
         _ => return None,
     })
 }
@@ -191,13 +277,11 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
 /// `Mapped::swizzle` is the word the load applies when the unit's components are not the ones the V# selects.
 pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
     let f = format::gfx10(format).filter(|f| !f.block && f.components() > 0).ok_or(refusal::FORMAT_UNSUPPORTED)?;
-    if f.num == Num::Srgb {
-        return Err(refusal::FORMAT_UNSUPPORTED);
-    }
     let mut vkf = vulkan(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let comps = f.components() as u8;
-    // (A value of 2 or 3 selects nothing the ISA table defines.)
-    if (0..4u32).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
+    // (A value of 2 or 3 selects nothing the ISA table defines: refused for a component the program takes; the select of a component it
+    // does not take is never seen, as `identity_like` has it.)
+    if (0..u32::from(used.min(4))).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
         return Err(refusal::SWIZZLE_UNSUPPORTED);
     }
     let mut swizzle = 0;
@@ -238,9 +322,129 @@ impl Mapped {
 }
 
 /// A V# in AMD's swizzled layout (`ADD_TID_ENABLE`, word 3 bit 23; `SWIZZLE_ENABLE`, word 1 bit 31; RDNA 2 ISA, Table 37, "Swizzle
-/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear"): refused by name, not emulated.
+/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear"). Served (round 9) where the stage reads its buffers by
+/// address, by the translated accesses' own swizzled side (`rdna::translate::mem::swz_branch`, the V#'s `swizzle_kind` in the address entry);
+/// `buffer_swizzled_addressing` is what a stage with no address block still says (and a scalar read `buffer_swizzled_scalar`).
 pub fn swizzled(v: &crate::gpu::desc::Vsharp) -> bool {
     v.add_tid || v.swizzle_en()
+}
+
+/// What the stage's code proves of the accesses to one buffer V#, apart from the V#: the highest VGPR index, the highest VGPR offset plus the
+/// instruction's offset plus the bytes an access moves, and the highest SGPR offset (`rdna::analysis::Resource::proven_index`,
+/// `proven_voffset`, `proven_soffset`), over every access of the stage; and whether a scalar memory read reaches the V#.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwzUse {
+    pub reach: Option<SwzReach>,
+    pub scalar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwzReach {
+    pub index: u32,
+    pub voffset: u32,
+    pub soffset: u32,
+}
+
+impl SwzUse {
+    /// From an analysed resource (the reach only where every access of it is proven: `proven_extent` is Some).
+    pub fn of(r: &rdna::analysis::Resource) -> SwzUse {
+        if r.kind != rdna::analysis::ResKind::Buffer {
+            return SwzUse::default();
+        }
+        SwzUse { reach: r.proven_extent.map(|_| SwzReach { index: r.proven_index, voffset: r.proven_voffset, soffset: r.proven_soffset }), scalar: r.scalar }
+    }
+}
+
+/// The address entry's kind word bits of a V# (`rdna::translate::ADDR_SWIZZLED` and the rest): 0 for a V# in the linear layout, so the word is
+/// what it was for every V# the engine served before.
+pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
+    use rdna::translate as tr;
+    if !swizzled(v) {
+        return 0;
+    }
+    let mut k = ((v.raw[3] >> 21) & 3) << tr::ADDR_INDEX_STRIDE_SHIFT;
+    if v.swizzle_en() {
+        k |= tr::ADDR_SWIZZLED;
+    }
+    if v.add_tid {
+        k |= tr::ADDR_ADD_TID;
+    }
+    if v.oob_select == 0 {
+        k |= tr::ADDR_OFFSET_CHECKED;
+    }
+    k
+}
+
+/// The bytes of the bound range of a swizzled V# (`swizzled(v)`): the highest byte any access that passes the V#'s own checks can reach, from
+/// the V#'s base (RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing", `rdna::translate::mem::buffer_addr_swz`: `sgpr_offset + (index_msb * stride +
+/// offset_msb * 4) * IS + 4 * index_lsb + offset_lsb`, IS the index stride 8, 16, 32 or 64; with ADD_TID and no SWIZZLE_ENABLE the linear
+/// `stride * index + offset`). `wave` is the stage's lane count (the thread id adds up to `wave - 1` to the index).
+///
+/// * OOB_SELECT 0, "(index >= NumRecords) | (offset >= stride)" (RDNA 2 ISA Table 35; Mesa `ac_set_buf_desc_word3`, GFX10: "0: (index >=
+///   NUM_RECORDS) || (offset >= STRIDE)", the same rule): the V#'s own extent, the highest index `NumRecords - 1`, the highest offset
+///   `stride - 1` and 16 bytes of data past it, as the program's reach shortens them. `Some(0)` for a V# with no records or no offset in range.
+/// * OOB_SELECT 1 ("index >= NumRecords" in both sources) and 2 ("NumRecords == 0" in both): the byte offset is not checked, so the bytes are what
+///   the program's own address math reaches (`reach`; the index limited by NumRecords under select 1); with no proof `Ok(None)` and the caller
+///   binds the arena run behind the base, as for a linear unchecked V# (`ADDR_RANGE_UNCHECKED` names a lane past it).
+/// * OOB_SELECT 3, where the two sources DISAGREE: the RDNA 2 ISA, Table 35, says "if (swizzle_en & const_stride != 0x0) OOB = (index >=
+///   NumRecords() || (offset+payload > stride)) else OOB = (offset+payload > NumRecords)" ("payload" being "the number of dwords the
+///   instruction transfers"), and Mesa `ac_set_buf_desc_word3` for GFX10 says "3: if SWIZZLE_ENABLE: swizzle_address >= NUM_RECORDS else:
+///   offset >= NUM_RECORDS". (Mesa's GFX11+ branch of the same comment states the ISA's rule.) The engine does not choose: the access is served
+///   only when the program's own address math (`reach`) proves every access in range under BOTH rules, where they give one answer; the bytes are
+///   then the reach. The stricter reading of each is used (payload in bytes; NumRecords as the byte limit of the swizzled address). Any other
+///   binding is `buffer_swizzled_bounds_undecided`, never a guess.
+/// Refused by name: a stride that is not a multiple of 4 (`buffer_swizzled_stride`) and ADD_TID with no SWIZZLE_ENABLE under select 3
+/// (`buffer_add_tid_raw_units`).
+pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32) -> Result<Option<u64>, &'static str> {
+    let sw = v.swizzle_en();
+    if sw && v.stride % 4 != 0 {
+        return Err(refusal::SWIZZLED_STRIDE);
+    }
+    if !sw && v.add_tid && v.oob_select == 3 {
+        return Err(refusal::ADD_TID_RAW_UNITS);
+    }
+    let is = 8u64 << ((v.raw[3] >> 21) & 3);
+    let (stride, nr) = (u64::from(v.stride), u64::from(v.num_records));
+    let tid = if v.add_tid { u64::from(wave.max(1)) - 1 } else { 0 };
+    // The end of the highest byte: the SGPR offset, the swizzled position of index `imax` and offset `vmax` bytes (its last dword).
+    let end = |imax: u64, vmax: u64, soff: u64| -> u64 {
+        if sw {
+            soff + (imax / is) * stride * is + (imax % is) * 4 + (vmax.max(1) - 1) / 4 * 4 * is + 4
+        } else {
+            soff + imax * stride + vmax
+        }
+    };
+    if nr == 0 {
+        return Ok(Some(0));
+    }
+    match v.oob_select {
+        0 => {
+            if stride == 0 {
+                return Ok(Some(0));
+            }
+            let imax = reach.map_or(nr - 1, |r| (u64::from(r.index) + tid).min(nr - 1));
+            let vmax = reach.map_or(stride + 15, |r| u64::from(r.voffset).min(stride + 15));
+            Ok(Some(end(imax, vmax, reach.map_or(0, |r| u64::from(r.soffset)))))
+        }
+        1 | 2 => Ok(reach.map(|r| {
+            let imax = u64::from(r.index) + tid;
+            let imax = if v.oob_select == 1 { imax.min(nr - 1) } else { imax };
+            end(imax, u64::from(r.voffset), u64::from(r.soffset))
+        })),
+        _ => {
+            let Some(r) = reach else { return Err(refusal::SWIZZLED_BOUNDS_UNDECIDED) };
+            let (imax, vmax, soff) = (u64::from(r.index) + tid, u64::from(r.voffset), u64::from(r.soffset));
+            let phys = end(imax, vmax, soff);
+            // The ISA's rule, and Mesa's: both must call every access in range.
+            let isa = if sw && stride != 0 { imax < nr && vmax <= stride } else { vmax + soff <= nr };
+            let mesa = if sw { phys <= nr } else { vmax <= nr };
+            if isa && mesa {
+                Ok(Some(phys))
+            } else {
+                Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)
+            }
+        }
+    }
 }
 
 /// The device limits the vertex and texel unit checks read.
@@ -259,6 +463,9 @@ pub struct Limits {
     pub max_binding_stride: u32,
     pub max_attributes: u32,
     pub max_bindings: u32,
+    /// `legacyVertexAttributes` is enabled (VK_EXT_legacy_vertex_attributes): an attribute's address need not be a multiple of the
+    /// format's component size (or a packed format's size), VUIDs `vkCmdDraw-format-10389` and `-10390`.
+    pub legacy_vertex: bool,
 }
 
 impl Limits {
@@ -273,6 +480,7 @@ impl Limits {
         max_binding_stride: 2048,
         max_attributes: 16,
         max_bindings: 16,
+        legacy_vertex: false,
     };
 }
 
@@ -290,6 +498,7 @@ pub fn device_limits() -> Limits {
         max_binding_stride: l.max_vertex_input_binding_stride,
         max_attributes: l.max_vertex_input_attributes,
         max_bindings: l.max_vertex_input_bindings,
+        legacy_vertex: crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.legacy_vertex_attributes),
     }
 }
 
@@ -362,11 +571,13 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
     // the constant offset, whatever the index. A stride that is a whole number of elements is an index scale (the record `stride`
     // bytes apart is the element `stride / bytes` elements on: the records' own bytes, so each starts on an element boundary of
     // the view); any other stride puts records between the view's elements and is not a texel buffer.
-    if stride != 0 && stride % m.bytes != 0 {
+    // (The raw route addresses by byte position, `stride * index + offset` in bytes, so any stride and offset is served by it: only a view
+    // needs whole elements.)
+    if !raw && stride != 0 && stride % m.bytes != 0 {
         return Err(refusal::TEXEL_STRIDE_NOT_ELEMENT);
     }
     // (A constant offset reaches an element: a whole number of elements from the record's start.)
-    if offsets.iter().any(|o| o % m.bytes != 0) {
+    if !raw && offsets.iter().any(|o| o % m.bytes != 0) {
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
     }
     let lead = if raw {
@@ -392,10 +603,8 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
 /// The checks of a V# whose MTBUF loads take raw dwords and a standard unpack (`fmtplan::Form::Unpacked`): its layout is the linear one.
 /// Its DST_SEL is not read: an MTBUF load's DST_SEL is the identity (RDNA 2 ISA, Table 31, "TBUFFER_LOAD_FORMAT_*  instruction
 /// identity"), and a component its format lacks keeps the default a buffer format load gives. Cost: a few comparisons per draw and resource.
-pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
-    if swizzled(v) {
-        return Err(refusal::SWIZZLED_ADDRESSING);
-    }
+pub fn unpacked_ok(_v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
+    // (A swizzled V# is served by the swizzled side of the load: `mem::swz_branch`; its bound is the caller's, `swizzled_bytes`.)
     Ok(())
 }
 
@@ -406,7 +615,12 @@ pub enum TexelBind {
     View { format: vk::Format, range: u64 },
     /// No view: the card offers no texel buffer of the V#'s format for the use, so the shader reads and writes the V#'s range as a raw
     /// buffer by device address with the format's own unpack and pack (`rdna::translate::fmtplan::raw_word`); the layout field.
-    Raw { layout: u32 },
+    Raw {
+        layout: u32,
+        /// The named refusal the stage gets where it cannot read by device address (no address block): why the card's own view could not
+        /// serve the access (`texel_view`).
+        view_refusal: &'static str,
+    },
 }
 
 /// The texel buffer view a V# gives the accesses of a resource: its Vulkan format and the view's range in bytes (the whole elements
@@ -426,69 +640,201 @@ pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
-    if swizzled(v) {
-        return Err(refusal::SWIZZLED_ADDRESSING);
-    }
+    // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
+    // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
+    let sw = swizzled(v);
     let own = mine.iter().find_map(|t| t.own_format);
     let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
-    // An MTBUF access has the identity DST_SEL (Table 31); one view cannot serve it and an access that takes the V#'s.
+    // An MTBUF access has the identity DST_SEL (Table 31) and an access that takes the V#'s has the V#'s. One view serves both only when
+    // they read the one Vulkan format: the view is then the plain format and the V#'s swizzle is a word the loads without a format of
+    // their own apply (`mem::texel_access`: an access with its own format applies none), never the BGRA twin, which would swap the
+    // channels of the MTBUF access too. Any other mix of formats and a non-identity DST_SEL has no one view.
     let all_own = mine.iter().all(|t| t.own_format.is_some());
-    if own.is_some() && !all_own && (v.dst_sel & 0xFFF) != IDENTITY {
-        return Err(refusal::SWIZZLE_UNSUPPORTED);
-    }
+    let mixed = own.is_some() && !all_own;
     let unified = own.unwrap_or(u16::from(v.format));
-    let m = map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?;
+    let m = if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
+        if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format))) {
+            return Err(refusal::SWIZZLE_UNSUPPORTED);
+        }
+        let by_v = map_used(u16::from(v.format), v.dst_sel, used)?;
+        let plain = map_used(u16::from(v.format), IDENTITY, used)?;
+        let word = if by_v.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { by_v.swizzle };
+        Mapped { swizzle: word, ..plain }
+    } else {
+        map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?
+    };
     let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
     // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
     // no text on what it does to the data written).
     if m.swizzle != 0 && mine.iter().any(|t| t.store) {
         return Err(refusal::SWIZZLE_UNSUPPORTED);
     }
-    // (`NumClass::Any`: the code says no one class, the V#'s own format's is the view's.)
-    if class != NumClass::Any && m.class != class {
-        return Err(refusal::TEXEL_CLASS_MISMATCH);
-    }
+    // What a texel buffer view of the card cannot serve, each by the rule that says so (Vulkan, "Buffer Views" and "Format features"):
+    // * the value's class: a view's format has one numeric type and the shader's image variable one sampled type that must match it
+    //   (`NumClass::Any`: the code says no one class, the V#'s own format's is the view's). A load or store whose code uses the value as
+    //   another class than the format's is exact by the bits the ISA's format conversion makes, which the raw route moves untyped;
+    // * the format's buffer features for the use (`supports`);
+    // * the view's element count, `maxTexelBufferElements`, and its offset, a multiple of the device's alignment (`view_lead`: a whole number of
+    //   elements before the V#'s range reach one inside the buffer).
+    // Each is `buffer_format_unsupported`, `texel_class_mismatch`, `texel_range_over_limit` or `texel_offset_alignment` for a format the
+    // raw route does not cover; where it covers the format the access is the raw one (`TexelBind::Raw`), which has no view and so none of
+    // these four limits (the view's route is chosen per resource, in the bind word, as the unchecked bit is: no variant of the program).
     let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
-    let raw = if supports(m.format, want) {
-        None
+    let class_mismatch = class != NumClass::Any && m.class != class;
+    let unsupported = !supports(m.format, want);
+    let view_len_elements = len / u64::from(m.bytes).max(1);
+    let over_limit = if v.unchecked() {
+        view_len_elements > u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes))
     } else {
-        // The device has no texel buffer of the format for the use: the raw route, when the translator has the format's layout.
-        let (layout, kind) = rdna::translate::fmtplan::raw_word_of(unified).ok_or(refusal::FORMAT_UNSUPPORTED)?;
-        use rdna::translate::fmtplan::RawKind;
-        if mine.iter().any(|t| t.store) && matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
-            return Err(refusal::TEXEL_SCALED_STORE_UNDEFINED);
-        }
-        // (An element smaller than a dword is read as part of its dword: the V#'s range holds whole dwords, or the last one is cut.)
-        if m.bytes < 4 && len % 4 != 0 {
-            return Err(refusal::TEXEL_RAW_RANGE_NOT_DWORD);
-        }
-        Some(layout)
+        view_lead(l, storage, m.bytes, offset).is_some_and(|lead| view_len_elements + lead > u64::from(l.max_texel_elements))
     };
+    let unaligned = view_lead(l, storage, m.bytes, offset).is_none();
+    // A view's elements are `m.bytes` apart from the view's start: a stride or a constant offset that is not a whole number of elements puts
+    // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear
+    // layout "else linear (stride * index + offset)") between two of the view's.
+    let stride_split = stride != 0 && stride % m.bytes != 0;
+    let dynamic = mine.iter().any(|t| t.dynamic);
+    let offset_split = dynamic || mine.iter().any(|t| t.offset % m.bytes != 0);
+    let view_refusal = if sw {
+        Some(refusal::SWIZZLED_ADDRESSING)
+    } else if class_mismatch {
+        Some(refusal::TEXEL_CLASS_MISMATCH)
+    } else if unsupported {
+        Some(refusal::FORMAT_UNSUPPORTED)
+    } else if over_limit {
+        Some(refusal::TEXEL_RANGE_OVER_LIMIT)
+    } else if unaligned {
+        Some(refusal::TEXEL_OFFSET_ALIGNMENT)
+    } else if stride_split {
+        Some(refusal::TEXEL_STRIDE_NOT_ELEMENT)
+    } else if offset_split {
+        Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)
+    } else {
+        None
+    };
+    let raw = match view_refusal {
+        None => None,
+        Some(why) => match rdna::translate::fmtplan::raw_word_of(unified) {
+            Some((layout, kind)) => {
+                use rdna::translate::fmtplan::RawKind;
+                if mine.iter().any(|t| t.store) && matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
+                    return Err(refusal::TEXEL_SCALED_STORE_UNDEFINED);
+                }
+                Some((layout, why))
+            }
+            // (No layout the translator unpacks: the view's own refusal stands, the class first as it always was.)
+            None if sw => return Err(refusal::SWIZZLED_ADDRESSING),
+            None if class_mismatch => return Err(refusal::TEXEL_CLASS_MISMATCH),
+            None if unsupported => return Err(refusal::FORMAT_UNSUPPORTED),
+            // A view over a limit of a format the raw route lacks keeps `texel_binding_as`'s own refusal below.
+            None => None,
+        },
+    };
+    // (A byte offset with a register part has no view to be shown in: a format with no raw layout keeps the name.)
+    if raw.is_none() && dynamic {
+        return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
+    }
+    let bytes = u64::from(m.bytes);
+    // A V# that does not check the byte offset (`Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound as the bytes the program's own
+    // address math reaches, or the arena run behind its base where that is not proven (`len`, the caller's one rule for every access form).
+    // A view holds at most the device's most texel elements (less the elements a view's offset alignment may start early, `view_lead`), and
+    // a lane past what is held names itself (`rdna::translate::FMT_UNCHECKED`); the raw route has no element limit. Any other V# whose
+    // range is over the limit is the named refusal `texel_binding` gives.
+    let len = if v.unchecked() && raw.is_none() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
+    // (An element smaller than a dword is read as part of its dword by the raw route: the range holds whole dwords, or the last one is cut. So
+    // is an element that a stride or a constant offset puts at a byte that is not a dword boundary: its last dword is the range's last, cut.)
+    let dword_aligned = m.bytes % 4 == 0 && (stride == 0 || stride % 4 == 0) && mine.iter().all(|t| t.offset % 4 == 0 && !t.dynamic);
+    if raw.is_some() && !dword_aligned && len % 4 != 0 {
+        return Err(refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+    }
+    let range = len / bytes * bytes;
+    // A range that holds no whole element has no view to make: every access of it is out of range (RDNA 2 ISA, Tables 33 and 35: a load
+    // reads 0, 1 where DST_SEL is SEL_1; a store is dropped), which is what the table's null slot gives (Vulkan robustness2
+    // `nullDescriptor`: reads return zero, writes are discarded; the shader's count word is 0). The caller binds that slot (`range` 0).
+    // The raw route has no null slot: its empty range is named.
+    if range == 0 {
+        if raw.is_some() {
+            return Err(refusal::TEXEL_RANGE_EMPTY);
+        }
+        let info = TexelInfo { stride: m.bytes, index_scale: if stride == 0 { 0 } else { stride / m.bytes }, count: 0, bound: 0, swizzle: m.swizzle, lead: 0, back: 0 };
+        return Ok((TexelBind::View { format: m.format, range: 0 }, m.class, info));
+    }
     let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
     let stored = mine.iter().filter(|t| t.store).map(|t| t.comps).min();
     let lead = texel_binding_as(l, storage, &m, stride, offset, len, &offsets, stored, raw.is_some())?;
-    let bytes = u64::from(m.bytes);
-    let range = len / bytes * bytes;
-    if range == 0 {
-        return Err(refusal::TEXEL_RANGE_EMPTY);
-    }
     // The view starts `lead` elements before the V#'s range when the V#'s offset is not one a view may have (`view_lead`).
     let back = lead * bytes;
     // What the shader's bind block says of the resource: the element's size, the count of valid elements (the V#'s records, each
     // `index_scale` elements long; NUM_RECORDS in bytes for stride 0, RDNA 2 ISA Table 33), the index scale (0 for a V# of stride 0:
     // no index term in the address) and the elements before the range.
-    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, len / u64::from(stride) * u64::from(stride / m.bytes)) };
+    // (An unchecked V# whose select checks the index (1) counts the records its NumRecords says: an index past them is out of range on the
+    // console, reads 0 and is no hole, `Vsharp::index_limit`; the elements the view holds are `bound`, which the V#'s offset may reach past
+    // those records, as the console does.)
+    // (An unchecked V#'s run ends where the last access reaches, which may be inside a record: that record's index passes the V#'s own check,
+    // so the records are counted up, `bound` below is what ends the access.)
+    let records_in = |n: u64| if v.unchecked() { n.min(u64::from(v.index_limit())) } else { n };
+    let records = if v.unchecked() { len.div_ceil(u64::from(stride).max(1)) } else { len / u64::from(stride).max(1) };
+    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, records_in(records) * u64::from(stride / m.bytes)) };
+    let bound = if v.unchecked() { (range / bytes).min(u64::from(u32::MAX)) as u32 } else { 0 };
     // (A raw route applies the swizzle the unit's own BGRA twin format would have: the data is in the V#'s own component order.)
     let swizzle = if raw.is_some() && m.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { m.swizzle };
-    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, swizzle, lead: lead as u32, back };
+    if raw.is_some() {
+        // The raw route's info block is the byte-position one (`TexelInfo`, `raw_texel_info`): what the shader's `stride * index + offset`
+        // and its all-or-nothing end check need, whatever the stride and offset are to the element.
+        let held = if v.unchecked() || stride == 0 { len } else { (records * u64::from(stride)).min(len) };
+        // (A swizzled V#'s range is the swizzled bytes, not records of the stride: its index check is the V#'s own.)
+        let count = if sw { u64::from(v.index_limit()) } else if stride == 0 { u64::from(u32::MAX) } else { records_in(records) };
+        let info = raw_texel_info(stride, count, held, m.bytes, swizzle);
+        let Some((layout, view_refusal)) = raw else { unreachable!() };
+        return Ok((TexelBind::Raw { layout, view_refusal }, m.class, info));
+    }
+    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, bound, swizzle, lead: lead as u32, back };
     let bind = match raw {
-        Some(layout) => TexelBind::Raw { layout },
+        Some((layout, view_refusal)) => TexelBind::Raw { layout, view_refusal },
         None => TexelBind::View { format: m.format, range: range + back },
     };
     Ok((bind, m.class, info))
 }
 
-/// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them).
+/// A vertex attribute resource the card's vertex input unit cannot serve, read as a raw buffer by device address (vertex pulling): the
+/// layout field of the format (`fmtplan::raw_word_of`, which every load of the resource must share: one bind word per resource) and the
+/// byte-position info block (`raw_texel_info`) of the V#'s range `len` bytes at `offset` in its buffer. It is `texel_view` with the card's
+/// view refused, so the one rule (the range, the stride, the swizzle word, the checks of a raw range) serves a load whose index register
+/// is the id and whose offset is the instruction's own. Refused by the name of the rule that stops it: a format with no raw layout, loads
+/// of one V# whose layouts differ (`buffer_format_unsupported`), a range that is empty or not whole dwords, a base that is not a multiple of 4.
+pub fn raw_attribute(l: &Limits, v: &crate::gpu::desc::Vsharp, attrs: &[&rdna::translate::fmtplan::AttrFetch], stride: u32, len: u64, offset: u64) -> Result<(u32, TexelInfo), &'static str> {
+    use rdna::translate::fmtplan::{raw_word_of, TexelAccess};
+    let mut layout = None;
+    for a in attrs {
+        let (this, _) = raw_word_of(a.own_format.unwrap_or(u16::from(v.format))).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+        if *layout.get_or_insert(this) != this {
+            return Err(refusal::FORMAT_UNSUPPORTED);
+        }
+    }
+    let rows: Vec<TexelAccess> = attrs
+        .iter()
+        .map(|a| TexelAccess { pc: a.pc, res: a.res, store: false, class: NumClass::Any, comps: a.comps, idxen: true, offset: a.offset, dynamic: false, own_format: a.own_format })
+        .collect();
+    let mine: Vec<&TexelAccess> = rows.iter().collect();
+    // (No view: the card's buffer features are not asked, so the raw side is the one the rule returns.)
+    match texel_view(l, &|_, _| false, v, &mine, NumClass::Any, false, stride, len, offset)? {
+        (TexelBind::Raw { layout, .. }, _, info) => Ok((layout, info)),
+        (TexelBind::View { .. }, ..) => Err(refusal::FORMAT_UNSUPPORTED),
+    }
+}
+
+/// The info block of a raw texel buffer (`TexelBind::Raw`): the four words the stage writes are `[bound, stride, count, index_scale]` of
+/// `TexelInfo`, and for a raw buffer they are the byte-position words `mem::raw_texel_position` reads (the view's element words have no
+/// meaning to the raw side): `bound` the bytes the range holds (an element is in when its last byte is below it: the ISA's "all or
+/// nothing", Table 35 note 3), `stride` the V#'s own stride in bytes (0: no index term in the address), `count` the records the V#'s own
+/// index check lets an index reach (`u32::MAX` for stride 0), `index_scale` the element's bytes.
+pub fn raw_texel_info(stride: u32, records: u64, held: u64, element: u32, swizzle: u16) -> TexelInfo {
+    let cap = |n: u64| n.min(u64::from(u32::MAX)) as u32;
+    TexelInfo { stride, index_scale: element, count: cap(records), bound: cap(held), swizzle, lead: 0, back: 0 }
+}
+
+/// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them). For a raw buffer the words mean
+/// something else: see `raw_texel_info`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TexelInfo {
     /// The element's size in bytes.
@@ -499,6 +845,9 @@ pub struct TexelInfo {
     pub count: u32,
     /// The swizzle word the loads of the resource apply (`Mapped::swizzle`), written in the bind block (`bind_word`).
     pub swizzle: u16,
+    /// The elements the view holds from the V#'s base when the V# does not check the byte offset (`Vsharp::unchecked`: the arena run, cut to
+    /// the device's most), else 0: the shader's range test for such a V# (the info block's dword 0). `count` is then only the V#'s own index check.
+    pub bound: u32,
     /// The elements the view starts before the V#'s range (`view_lead`), added to the texel index by the shader (bind word,
     /// `rdna::translate::FMT_LEAD_SHIFT`), and the same in bytes: the view's offset is the range's minus these.
     pub lead: u32,
@@ -523,11 +872,31 @@ pub fn attribute_bytes(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::f
     Ok(map_used(u16::from(v.format), v.dst_sel, used)?.bytes)
 }
 
+/// The UNORM format of the same layout as an sRGB one (the vertex unit's format for an sRGB V#): Vulkan gives a vertex buffer no sRGB
+/// format feature on this device, so the unit converts the stored value as UNORM and the load decodes it (`FMT_SRGB_BIT`).
+pub fn srgb_unorm(f: vk::Format) -> Option<vk::Format> {
+    use vk::Format as V;
+    Some(match f {
+        V::R8_SRGB => V::R8_UNORM,
+        V::R8G8_SRGB => V::R8G8_UNORM,
+        V::R8G8B8A8_SRGB => V::R8G8B8A8_UNORM,
+        V::B8G8R8A8_SRGB => V::B8G8R8A8_UNORM,
+        _ => return None,
+    })
+}
+
+/// The bit of a bind word (`FMT_SRGB_BIT`) that says the resource's vertex attribute loads decode sRGB: its V# format is an sRGB one
+/// and an access takes the V#'s own format (an access with a format of its own is refused by name when it is sRGB, `vtxin`).
+pub fn srgb_word(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch]) -> u32 {
+    let srgb = format::gfx10(u16::from(v.format)).is_some_and(|f| f.num == Num::Srgb);
+    u32::from(srgb && mine.iter().any(|a| a.own_format.is_none())) << rdna::translate::FMT_SRGB_BIT
+}
+
 /// Dword 1 of the bind block of a raw texel buffer resource (`TexelBind::Raw`): the `FMT_RAW` bit, the swizzle word and the layout field
-/// (`rdna::translate::fmtplan::raw_word`) from `FMT_RAW_SHIFT` up, and `FMT_UNCHECKED` (bit 31, above the layout field) for a V# that does
+/// (`rdna::translate::fmtplan::raw_word`) from `FMT_RAW_SHIFT` up, and `FMT_UNCHECKED` (bit 30, above the layout field) for a V# that does
 /// not check the byte offset: the raw access names a lane outside the range as the view's does.
 pub fn bind_word_raw(class_word: Option<u32>, swizzle: u16, layout: u32, unchecked: bool) -> u32 {
-    debug_assert!(layout >> (31 - rdna::translate::FMT_RAW_SHIFT) == 0, "the raw layout field reaches bit 31");
+    debug_assert!(layout >> (30 - rdna::translate::FMT_RAW_SHIFT) == 0, "the raw layout field reaches bit 30");
     class_word.unwrap_or(0) | rdna::translate::FMT_RAW | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | layout << rdna::translate::FMT_RAW_SHIFT
         | if unchecked { rdna::translate::FMT_UNCHECKED } else { 0 }
 }
@@ -558,7 +927,9 @@ pub fn attribute(l: &Limits, m: &Mapped, class: NumClass, stride: u32, attr_offs
     if stride > l.max_binding_stride {
         return Err(refusal::VERTEX_STRIDE_OVER_LIMIT);
     }
-    if address % u64::from(m.align.max(1)) != 0 {
+    // (With `legacyVertexAttributes` the address of a format of components of 32 bits or less need not be a multiple of the component
+    // size: every format here has components of at most 32 bits. Vulkan, VUIDs `vkCmdDraw-format-10389` and `-10390`.)
+    if !l.legacy_vertex && address % u64::from(m.align.max(1)) != 0 {
         return Err(refusal::VERTEX_FETCH_MISALIGNED);
     }
     Ok(())
@@ -633,7 +1004,7 @@ mod tests {
                         Num::Sint => "SINT",
                         Num::Float if name.contains("UFLOAT") => "UFLOAT",
                         Num::Float => "SFLOAT",
-                        Num::Srgb => unreachable!("sRGB maps nowhere"),
+                        Num::Srgb => "SRGB",
                     };
                     assert!(name.contains(num), "{id} {} -> {name}", f.name);
                     // The component widths, X first: the Vulkan name lists R, G, B, A with their widths.
@@ -703,8 +1074,15 @@ mod tests {
         assert_eq!(map(63, IDENTITY).unwrap().class, NumClass::Sint);
         assert_eq!(map(55, IDENTITY).unwrap().class, NumClass::Sint);
         assert_eq!(map(36, IDENTITY).unwrap().class, NumClass::Float);
-        // Not mapped: sRGB, block, the 10_10_10_2 and 11_11_10 orders Vulkan has no format for, 3-component 8-bit data.
-        for id in [128, 129, 130, 131, 132, 133, 169, 181, 44, 37, 30, 78, 0, 127] {
+        // The 8-bit sRGB formats map to Vulkan's, with the class of a float.
+        assert_eq!(map(130, IDENTITY).unwrap().format, vk::Format::R8G8B8A8_SRGB);
+        assert_eq!(map(128, IDENTITY).unwrap().format, vk::Format::R8_SRGB);
+        assert_eq!(map(129, IDENTITY).unwrap().class, NumClass::Float);
+        // The vertex unit's format for an sRGB V# is its UNORM sibling (the load decodes); no other format has one.
+        assert_eq!(srgb_unorm(map(130, IDENTITY).unwrap().format), Some(vk::Format::R8G8B8A8_UNORM));
+        assert_eq!(srgb_unorm(map(56, IDENTITY).unwrap().format), None);
+        // Not mapped: block, the 10_10_10_2 and 11_11_10 orders Vulkan has no format for, 3-component 8-bit data.
+        for id in [131, 132, 133, 169, 181, 44, 37, 30, 78, 0, 127] {
             assert_eq!(map(id, IDENTITY), Err(refusal::FORMAT_UNSUPPORTED), "format {id}");
         }
     }
@@ -744,6 +1122,42 @@ mod tests {
     }
 
     #[test]
+    fn a_select_of_a_component_the_program_does_not_take_is_never_seen() {
+        let rg = |z: u16, w: u16| 4 | 5 << 3 | z << 6 | w << 9;
+        // The reserved selects 2 and 3 are refused where a component the program takes has one, not where only an unused one does.
+        assert_eq!(map_used(62, rg(2, 7), 2).map(|m| m.swizzle), Ok(0));
+        assert_eq!(map_used(62, rg(6, 3), 3).map(|m| m.swizzle), Ok(0));
+        assert_eq!(map_used(62, rg(2, 7), 3), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(62, rg(6, 3), 4), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(22, 4 | 2 << 3, 1).map(|m| m.swizzle), Ok(0));
+        assert_eq!(map_used(22, 2 | 4 << 3, 1), Err(refusal::SWIZZLE_UNSUPPORTED));
+    }
+
+    #[test]
+    fn a_v_sharp_read_with_and_without_its_own_format_is_one_view_when_the_formats_agree() {
+        use rdna::translate::fmtplan::TexelAccess;
+        let access = |store: bool, own_format: Option<u16>| TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format };
+        let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
+        v.format = 56;
+        let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let l = Limits::GUARANTEED;
+        let view = |v: &crate::gpu::desc::Vsharp, mine: &[&TexelAccess]| texel_view(&l, &supports, v, mine, NumClass::Any, false, 4, 64, 0).map(|(b, _, i)| (if let TexelBind::View { format, .. } = b { format } else { vk::Format::UNDEFINED }, i.swizzle));
+        let (own, plain, store) = (access(false, Some(56)), access(false, None), access(true, None));
+        // The V#'s B, G, R, A is a word of the loads without a format of their own; the view is the plain format (the MTBUF load reads R, G, B, A).
+        v.dst_sel = BGRA;
+        assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, BGRA ^ IDENTITY)));
+        // Without the MTBUF access it is the BGRA twin and no word, as before.
+        assert_eq!(view(&v, &[&plain]), Ok((vk::Format::B8G8R8A8_UNORM, 0)));
+        // A store applies no swizzle the ISA defines (Table 31 gives the store-format DST_SEL as the resource's, with no text on what it does).
+        assert_eq!(view(&v, &[&own, &store]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // The identity changes nothing; a format of its own that is not the V#'s has no one view with a swizzle.
+        v.dst_sel = IDENTITY;
+        assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, 0)));
+        v.dst_sel = BGRA;
+        assert_eq!(view(&v, &[&access(false, Some(57)), &plain]), Err(refusal::SWIZZLE_UNSUPPORTED));
+    }
+
+    #[test]
     fn an_unpacked_load_ignores_the_v_sharps_dst_sel_and_needs_the_linear_layout() {
         use rdna::translate::fmtplan::{Unpack, UnpackFetch};
         let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
@@ -754,10 +1168,58 @@ mod tests {
             v.dst_sel = dst;
             assert_eq!(unpacked_ok(&v, &[&rgba, &rg]), Ok(()));
         }
-        // AMD's swizzled layout.
+        // AMD's swizzled layout is served by the swizzled side of the load (its bound is `swizzled_bytes`).
         v.dst_sel = IDENTITY;
         v.add_tid = true;
-        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLED_ADDRESSING));
+        assert_eq!(unpacked_ok(&v, &[&rg]), Ok(()));
+    }
+
+    /// The kind word of a V# in the linear layout is 0 (as it was); a swizzled one carries SWIZZLED, the index stride code, ADD_TID and, for
+    /// OOB_SELECT 0, OFFSET_CHECKED (RDNA 2 ISA, Table 37: swizzle enable is word 1 bit 31, index stride word 3 bits 22:21, add tid word 3 bit 23).
+    #[test]
+    fn the_swizzle_kind_word_of_a_v_sharp() {
+        use rdna::translate as tr;
+        let v = |w1: u32, w3: u32| crate::gpu::desc::Vsharp::decode(&[0, w1, 64, w3]);
+        assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28)), 0);
+        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 3 << 28 | 2 << 21)), tr::ADDR_SWIZZLED | 2 << tr::ADDR_INDEX_STRIDE_SHIFT);
+        assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28 | 1 << 23)), tr::ADDR_ADD_TID);
+        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 1 << 23 | 3 << 21)), tr::ADDR_SWIZZLED | tr::ADDR_ADD_TID | 3 << tr::ADDR_INDEX_STRIDE_SHIFT | tr::ADDR_OFFSET_CHECKED);
+    }
+
+    /// `swizzled_bytes`: the bound of each OOB_SELECT, and the refusals of the two sources' disagreement (OOB_SELECT 3) and of the ISA's own
+    /// requirements (a stride that is a multiple of 4; ADD_TID with no swizzle under select 3).
+    #[test]
+    fn the_bound_of_a_swizzled_v_sharp() {
+        let v = |stride: u32, records: u32, w1_sw: bool, add_tid: bool, code: u32, oob: u32| {
+            crate::gpu::desc::Vsharp::decode(&[0, stride << 16 | u32::from(w1_sw) << 31, records, oob << 28 | u32::from(add_tid) << 23 | code << 21])
+        };
+        // OOB 0, IS 8, stride 16, 20 records: the last index 19, offset below 16 and 16 bytes of data: (19/8*16 + (30/4)*4) * 8 + (19%8)*4 + 4.
+        let a = v(16, 20, true, false, 0, 0);
+        assert_eq!(swizzled_bytes(&a, None, 32), Ok(Some((2 * 16 + 28) * 8 + 3 * 4 + 4)));
+        // The reach shortens it: index 3, 8 bytes at offset 0 and an SGPR offset of 64: (0 + 4) * 8 + 3 * 4 + 4 + 64.
+        let r = SwzReach { index: 3, voffset: 8, soffset: 64 };
+        assert_eq!(swizzled_bytes(&a, Some(r), 32), Ok(Some(4 * 8 + 3 * 4 + 4 + 64)));
+        // No records: nothing is in range. A stride that is not a multiple of 4.
+        assert_eq!(swizzled_bytes(&v(16, 0, true, false, 0, 0), None, 32), Ok(Some(0)));
+        assert_eq!(swizzled_bytes(&v(6, 4, true, false, 0, 0), None, 32), Err(refusal::SWIZZLED_STRIDE));
+        // OOB 1 and 2 check no offset: no bound without the reach.
+        assert_eq!(swizzled_bytes(&v(16, 20, true, false, 1, 1), None, 32), Ok(None));
+        assert_eq!(swizzled_bytes(&v(16, 20, true, true, 1, 2), None, 32), Ok(None));
+        // ADD_TID adds up to the wave's lanes less one to the index: index 3 + 31 = 34 under select 2.
+        let some = swizzled_bytes(&v(16, 20, true, true, 1, 2), Some(r), 32).unwrap().unwrap();
+        assert_eq!(some, (34 / 16 * 16 * 16 + 34 % 16 * 4) + (8 - 1) / 4 * 4 * 16 + 4 + 64);
+        // OOB 3 (the sources differ): provable only with the reach, inside both rules.
+        let raw = |stride: u32, records: u32| v(stride, records, true, false, 0, 3);
+        assert_eq!(swizzled_bytes(&raw(0, 1 << 20), None, 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+        let r0 = SwzReach { index: 0, voffset: 4, soffset: 0 };
+        // stride 0: the ISA's `offset + payload > NumRecords`, Mesa's `swizzle_address >= NUM_RECORDS`: the swizzled address of dword 0 at lane 0 is 4.
+        assert_eq!(swizzled_bytes(&raw(0, 4096), Some(r0), 32), Ok(Some(4)));
+        // Past what the swizzled address needs of NumRecords: the sources differ, undecided.
+        assert_eq!(swizzled_bytes(&raw(0, 4), Some(SwzReach { index: 0, voffset: 8, soffset: 0 }), 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+        // ADD_TID with no swizzle under select 3: the ISA's tables disagree on the unit of NumRecords.
+        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 3), Some(r0), 32), Err(refusal::ADD_TID_RAW_UNITS));
+        // ADD_TID with no swizzle under select 0: the linear address with the thread id in the index.
+        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 0), None, 32), Ok(Some(7 * 16 + 31)));
     }
 
     #[test]
@@ -779,6 +1241,20 @@ mod tests {
         let h = map(71, IDENTITY).unwrap();
         assert_eq!(h.align, 2);
         assert_eq!(attribute(&l, &h, NumClass::Float, 8, 0, 6), Ok(()));
+    }
+
+    /// With `legacyVertexAttributes` an attribute's address need not be a multiple of the component size (or a packed format's size);
+    /// the other checks (class, offset and stride limits) stay.
+    #[test]
+    fn a_misaligned_attribute_is_taken_with_legacy_vertex_attributes() {
+        let l = Limits { max_attr_offset: 100, max_binding_stride: 64, legacy_vertex: true, ..Limits::GUARANTEED };
+        let m = map(74, IDENTITY).unwrap();
+        assert_eq!(attribute(&l, &m, NumClass::Float, 12, 0, 18), Ok(()));
+        let p = map(54, IDENTITY).unwrap();
+        assert_eq!(attribute(&l, &p, NumClass::Uint, 4, 0, 2), Ok(()));
+        assert_eq!(attribute(&l, &m, NumClass::Uint, 12, 0, 18), Err(refusal::VERTEX_ATTR_CLASS_MISMATCH));
+        assert_eq!(attribute(&l, &m, NumClass::Float, 65, 0, 18), Err(refusal::VERTEX_STRIDE_OVER_LIMIT));
+        assert_eq!(attribute(&l, &m, NumClass::Float, 12, 101, 18), Err(refusal::VERTEX_OFFSET_OVER_LIMIT));
     }
 
     #[test]
@@ -804,12 +1280,16 @@ mod tests {
 
     // --- the raw route of a texel buffer the card has no view format for (`texel_view`) ---
 
+    fn raw_layout(b: &TexelBind) -> Option<u32> {
+        if let TexelBind::Raw { layout, .. } = b { Some(*layout) } else { None }
+    }
+
     fn vsharp(format: u16) -> crate::gpu::desc::Vsharp {
         crate::gpu::desc::Vsharp { base: 0x1000, stride: 12, num_records: 1200, dst_sel: IDENTITY, format: format as u8, add_tid: false, oob_select: 3, raw: [0; 4] }
     }
 
     fn access(store: bool, comps: u8) -> rdna::translate::fmtplan::TexelAccess {
-        rdna::translate::fmtplan::TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps, idxen: true, offset: 0, own_format: None }
+        rdna::translate::fmtplan::TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps, idxen: true, offset: 0, dynamic: false, own_format: None }
     }
 
     #[test]
@@ -823,8 +1303,9 @@ mod tests {
         let a = [access(true, 3), access(false, 3)];
         let mine: Vec<_> = a.iter().collect();
         let (bind, class, info) = texel_view(&l, &card, &v, &mine, NumClass::Any, true, 12, 1200, 4096).unwrap();
-        assert_eq!(bind, TexelBind::Raw { layout: raw_word(3, 4, RawKind::Float).unwrap() });
-        assert_eq!((class, info.stride, info.index_scale, info.count, info.lead, info.back), (NumClass::Float, 12, 1, 100, 0, 0));
+        assert_eq!(raw_layout(&bind), Some(raw_word(3, 4, RawKind::Float).unwrap()));
+        // (A raw buffer's info is the byte-position one: the V#'s stride, the element's bytes, the records, `raw_texel_info`.)
+        assert_eq!((class, info.stride, info.index_scale, info.count, info.bound, info.lead, info.back), (NumClass::Float, 12, 12, 100, 1200, 0, 0));
         // Read only (sampled): the card has the uniform texel buffer: the view, as before.
         let a = [access(false, 3)];
         let mine: Vec<_> = a.iter().collect();
@@ -840,7 +1321,7 @@ mod tests {
         assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Any, false, 12, 1200, 4098).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
         assert_eq!(texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 2).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
         let (bind, _, _) = texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap();
-        assert_eq!(bind, TexelBind::Raw { layout: raw_word(4, 1, RawKind::Unorm).unwrap() });
+        assert_eq!(raw_layout(&bind), Some(raw_word(4, 1, RawKind::Unorm).unwrap()));
         // 8 and 16-bit stores of every number format but the scaled ones; a scaled one is refused by name (no source defines it).
         for id in [2u16, 5, 6, 11, 12, 13, 14, 18, 23, 27, 29, 56, 57, 60, 61, 65, 66, 69, 70, 71] {
             let c = format::gfx10(id).unwrap();
@@ -860,12 +1341,12 @@ mod tests {
         assert!(texel_view(&l, &none, &vsharp(1), &[&access(true, 1)], NumClass::Any, true, 1, 100, 0).is_ok());
         assert!(texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 402, 0).is_ok());
         let (bind, class, _) = texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
-        assert_eq!((bind, class), (TexelBind::Raw { layout: raw_word(4, 1, RawKind::Unorm).unwrap() }, NumClass::Float));
+        assert_eq!((raw_layout(&bind), class), (Some(raw_word(4, 1, RawKind::Unorm).unwrap()), NumClass::Float));
         // A scaled 16-bit format (vertex formats only on many cards) is a raw load; a packed 2_10_10_10 one has no layout.
         let (bind, _, _) = texel_view(&l, &none, &vsharp(67), &[&access(false, 4)], NumClass::Any, false, 8, 800, 0).unwrap();
-        assert_eq!(bind, TexelBind::Raw { layout: raw_word(4, 2, RawKind::Uscaled).unwrap() });
+        assert_eq!(raw_layout(&bind), Some(raw_word(4, 2, RawKind::Uscaled).unwrap()));
         let (bind, _, _) = texel_view(&l, &none, &vsharp(50), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
-        assert_eq!(bind, TexelBind::Raw { layout: raw_word_packed(RawPacked::A2_10_10_10, RawKind::Unorm) });
+        assert_eq!(raw_layout(&bind), Some(raw_word_packed(RawPacked::A2_10_10_10, RawKind::Unorm)));
         // The packed layouts, loaded and stored: 10_11_11 unsigned float (36) and 2_10_10_10 of each integer number format (50 to 55).
         for (id, store) in [(36u16, false), (36, true), (50, false), (50, true), (51, true), (54, true), (55, true)] {
             let (bind, _, info) = texel_view(&l, &none, &vsharp(id), &[&access(store, if id == 36 { 3 } else { 4 })], NumClass::Any, store, 4, 400, 0).unwrap();
@@ -877,8 +1358,12 @@ mod tests {
         assert_eq!(texel_view(&l, &none, &vsharp(53), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
         // A format the translator has no layout for (a packed one with no Vulkan format maps nowhere): refused by name.
         assert_eq!(texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
-        // The class check stays: a code that uses the value as an integer against a float format is the mismatch.
-        assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+        // A code that uses the value as an integer against a float format is the class mismatch of a view: the raw route moves the converted
+        // bits untyped, so a format with a raw layout takes it (`what_a_view_cannot_serve_is_the_raw_route_by_rule`); the sRGB formats, which
+        // have none, keep the name.
+        let (bind, _, _) = texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap();
+        assert!(matches!(bind, TexelBind::Raw { view_refusal: refusal::TEXEL_CLASS_MISMATCH, .. }));
+        assert_eq!(texel_view(&l, &none, &vsharp(130), &[&access(false, 4)], NumClass::Uint, false, 4, 400, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
     }
 
     #[test]
@@ -902,10 +1387,12 @@ mod tests {
         for id in [36u16, 50, 51, 52, 53, 54, 55] {
             assert!(map(id, IDENTITY).is_ok() && raw_layout_of(id).is_none() && rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
         }
-        // Every format the V# mapping maps has a raw word.
+        // Every format the V# mapping maps has a raw word, but the sRGB ones (the vertex unit reads their UNORM sibling and the load decodes, `srgb_unorm`):
+        // the raw route has no sRGB transfer function, so a texel buffer of one the card lacks is the named `buffer_format_unsupported`.
         for id in 0..=255u16 {
             if map(id, IDENTITY).is_ok() {
-                assert!(rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+                let srgb = rdna::format::gfx10(id).is_some_and(|f| f.num == Num::Srgb);
+                assert_eq!(rdna::translate::fmtplan::raw_word_of(id).is_some(), !srgb, "format {id}");
             }
         }
         // The formats the round 6 log names: R32G32B32 float, uint and sint, stored through.
@@ -913,16 +1400,124 @@ mod tests {
             assert_eq!(raw_layout_of(id), Some((3, 4, kind)));
         }
     }
+    /// A stride or a constant offset that is not a whole number of elements is the raw route by byte position (`texel_view`): the ISA's
+    /// address `stride * index + offset` names the byte, so the view's elements cannot show it. The raw route's info is the byte-position one
+    /// (`raw_texel_info`). A format with no raw layout keeps the names; a view-able access is a view, unchanged.
+    #[test]
+    fn a_stride_or_offset_that_is_not_an_element_is_the_raw_route_by_byte_position() {
+        use rdna::translate::fmtplan::{raw_word, RawKind, TexelAccess};
+        let l = Limits { max_texel_elements: 1000, uniform_align: 16, uniform_single: false, storage_align: 16, storage_single: false, ..Limits::GUARANTEED };
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let rgba = raw_word(4, 1, RawKind::Unorm).unwrap();
+        let why = |b: &TexelBind| if let TexelBind::Raw { view_refusal, .. } = b { Some(*view_refusal) } else { None };
+        let at = |offset: u32| TexelAccess { offset, ..access(false, 4) };
+        // The fitting access (4-byte elements, a stride of 8, offsets 0 and 4): the view.
+        let mut v = vsharp(56);
+        v.stride = 8;
+        v.num_records = 50;
+        let (bind, _, _) = texel_view(&l, &all, &v, &[&at(0), &at(4)], NumClass::Float, false, 8, 400, 64).unwrap();
+        assert!(matches!(bind, TexelBind::View { .. }));
+        // A stride of 6 (a record of 6 bytes holds one 4-byte element and 2 more): raw, every record at its own byte.
+        v.stride = 6;
+        v.num_records = 50;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&at(0)], NumClass::Float, false, 6, 300, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind)), (Some(rgba), Some(refusal::TEXEL_STRIDE_NOT_ELEMENT)));
+        // (stride, element bytes, records, bytes held)
+        assert_eq!((info.stride, info.index_scale, info.count, info.bound), (6, 4, 50, 300));
+        // An offset of 2 (4-byte elements): raw.
+        v.stride = 8;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&at(2)], NumClass::Float, false, 8, 400, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind)), (Some(rgba), Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)));
+        assert_eq!((info.stride, info.index_scale, info.count, info.bound), (8, 4, 50, 400));
+        // A stride of 0 (no index term): the element at the constant offset; the records word is open and the range is the bytes.
+        v.stride = 0;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&at(1)], NumClass::Float, false, 0, 400, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind)), (Some(rgba), Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)));
+        assert_eq!((info.stride, info.count, info.bound), (0, u32::MAX, 400));
+        // A V# that does not check the byte offset holds the whole run.
+        v.stride = 6;
+        v.oob_select = 1;
+        let (_, _, info) = texel_view(&l, &all, &v, &[&at(0)], NumClass::Float, false, 6, 304, 64).unwrap();
+        assert_eq!((info.stride, info.count, info.bound), (6, 50, 304));
+        // Stored through, the same (a store at any byte is the masked write of the translated access).
+        v.oob_select = 3;
+        v.stride = 6;
+        let st = TexelAccess { offset: 0, ..access(true, 4) };
+        let (bind, _, _) = texel_view(&l, &all, &v, &[&st], NumClass::Float, true, 6, 300, 64).unwrap();
+        assert_eq!(raw_layout(&bind), Some(rgba));
+        // A range of whole bytes that is not whole dwords, with elements that can be off a dword boundary: the last dword is cut, named.
+        assert_eq!(texel_view(&l, &all, &v, &[&at(0)], NumClass::Float, false, 6, 301, 64).unwrap_err(), refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        // ... and not for elements that are always on one (a stride of 8 and offset 4 of 4-byte elements fit the view, so the route is not raw).
+        // A format with no raw layout (sRGB) keeps the names.
+        let mut s = vsharp(130);
+        s.stride = 6;
+        assert_eq!(texel_view(&l, &all, &s, &[&at(0)], NumClass::Any, false, 6, 300, 64).unwrap_err(), refusal::TEXEL_STRIDE_NOT_ELEMENT);
+        s.stride = 8;
+        assert_eq!(texel_view(&l, &all, &s, &[&at(2)], NumClass::Any, false, 8, 400, 64).unwrap_err(), refusal::TEXEL_OFFSET_NOT_ELEMENT);
+        // 16-byte elements at a stride of 20 and offset 4: raw, five dwords per element.
+        let mut x = vsharp(77);
+        x.stride = 20;
+        x.num_records = 10;
+        let (bind, _, info) = texel_view(&l, &all, &x, &[&TexelAccess { offset: 4, ..access(false, 4) }], NumClass::Any, false, 20, 200, 64).unwrap();
+        assert_eq!((raw_layout(&bind), info.stride, info.index_scale, info.bound), (Some(raw_word(4, 4, RawKind::Float).unwrap()), 20, 16, 200));
+    }
+
+    /// What a view of the card cannot serve is the raw route by rule, per resource (`texel_view`): a class the code uses the value as
+    /// that is not the format's, a range over `maxTexelBufferElements`, an offset no whole number of elements before the range aligns.
+    /// Each is the same access the card's own view gives where the view can serve it (a fitting access is a view, unchanged).
+    #[test]
+    fn what_a_view_cannot_serve_is_the_raw_route_by_rule() {
+        use rdna::translate::fmtplan::{raw_word, RawKind};
+        let l = Limits { max_texel_elements: 1000, uniform_align: 16, uniform_single: false, storage_align: 16, storage_single: false, ..Limits::GUARANTEED };
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let rgba = raw_word(4, 1, RawKind::Unorm).unwrap();
+        let why = |b: &TexelBind| if let TexelBind::Raw { view_refusal, .. } = b { Some(*view_refusal) } else { None };
+        // Fits: the view, nothing raw.
+        let (bind, _, _) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Float, false, 4, 400, 64).unwrap();
+        assert!(matches!(bind, TexelBind::View { .. }));
+        // A class that is not the format's (a float format the code uses as an unsigned integer, load and store): the raw route moves the
+        // converted bits untyped; the name stands for a format with no raw layout (the sRGB ones).
+        for store in [false, true] {
+            let (bind, class, _) = texel_view(&l, &all, &vsharp(56), &[&access(store, 4)], NumClass::Uint, store, 4, 400, 64).unwrap();
+            assert_eq!((raw_layout(&bind), why(&bind), class), (Some(rgba), Some(refusal::TEXEL_CLASS_MISMATCH), NumClass::Float));
+        }
+        assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Uint, false, 4, 400, 64).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+        // A range of more elements than a view may have: raw (a V# that checks the offset, and one that does not: the whole run, uncut).
+        let (bind, _, info) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind), info.count), (Some(rgba), Some(refusal::TEXEL_RANGE_OVER_LIMIT), 2000));
+        let mut v = vsharp(56);
+        v.oob_select = 2;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
+        assert_eq!((raw_layout(&bind), info.bound, info.count), (Some(rgba), 8000, 2000));
+        assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap_err(), refusal::TEXEL_RANGE_OVER_LIMIT);
+        // An offset no whole number of elements before the range aligns inside the buffer (12-byte elements, offset 4 of a 16-byte
+        // alignment: 12 * k = 4 mod 16 has k = 3 but 36 bytes do not fit before offset 4): raw, which needs only a dword-aligned start.
+        let (bind, _, info) = texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 4).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind), info.lead), (Some(raw_word(3, 4, RawKind::Float).unwrap()), Some(refusal::TEXEL_OFFSET_ALIGNMENT), 0));
+        // ... and an offset that is not a dword multiple is the named refusal either way.
+        assert_eq!(texel_view(&l, &all, &vsharp(74), &[&access(false, 3)], NumClass::Any, false, 12, 1200, 6).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
+    }
+
 }
 
 #[cfg(test)]
 mod unchecked_tests {
     use super::*;
 
-    /// The bind word's bit 31 flags a V# that does not check the byte offset and never reaches the lead field below it.
+    /// The bind word's fields never share a bit (RDNA-independent engine layout, `rdna::translate::FMT_*`): class bits 0 to 3, swizzle bits 4 to
+    /// 15, lead bits 16 to 29, bit 30 flags a V# that does not check the byte offset (`FMT_UNCHECKED`), bit 31 an sRGB vertex attribute
+    /// (`FMT_SRGB_BIT`). A lead past its field is cut, never let into a flag, and each flag moves nothing else.
     #[test]
-    fn the_unchecked_flag_is_bit_31_and_leaves_class_swizzle_and_lead_alone() {
-        use rdna::translate::{FMT_LEAD_MASK, FMT_LEAD_SHIFT, FMT_SWIZZLE_MASK, FMT_SWIZZLE_SHIFT, FMT_UNCHECKED};
+    fn the_bind_words_fields_are_disjoint_and_the_unchecked_flag_is_bit_30() {
+        use rdna::translate::{FMT_LEAD_MASK, FMT_LEAD_SHIFT, FMT_SRGB_BIT, FMT_SWIZZLE_MASK, FMT_SWIZZLE_SHIFT, FMT_UNCHECKED};
+        let (class, swizzle, lead) = (0xFu32, FMT_SWIZZLE_MASK << FMT_SWIZZLE_SHIFT, FMT_LEAD_MASK << FMT_LEAD_SHIFT);
+        let srgb = 1u32 << FMT_SRGB_BIT;
+        assert_eq!(FMT_UNCHECKED, 1 << 30);
+        assert_eq!(FMT_SRGB_BIT, 31);
+        for (a, b) in [(class, swizzle), (class, lead), (class, FMT_UNCHECKED), (class, srgb), (swizzle, lead), (swizzle, FMT_UNCHECKED), (swizzle, srgb), (lead, FMT_UNCHECKED), (lead, srgb), (FMT_UNCHECKED, srgb)] {
+            assert_eq!(a & b, 0, "{a:#x} {b:#x}");
+        }
+        assert_eq!(class | swizzle | lead | FMT_UNCHECKED | srgb, u32::MAX);
         let plain = bind_word(Some(2), 0x123, 5, false);
         let flagged = bind_word(Some(2), 0x123, 5, true);
         assert_eq!(plain & FMT_UNCHECKED, 0);
@@ -931,12 +1526,61 @@ mod unchecked_tests {
             assert_eq!(w & 0xF, 2);
             assert_eq!((w >> FMT_SWIZZLE_SHIFT) & FMT_SWIZZLE_MASK, 0x123);
             assert_eq!((w >> FMT_LEAD_SHIFT) & FMT_LEAD_MASK, 5);
+            assert_eq!(w & srgb, 0);
         }
-        // A lead past the field is cut, not let into the flag.
-        assert_eq!(bind_word(None, 0, u32::MAX, false) & FMT_UNCHECKED, 0);
+        // A lead past the field is cut, not let into either flag.
+        assert_eq!(bind_word(None, 0, u32::MAX, false) & (FMT_UNCHECKED | srgb), 0);
+        // The sRGB word of an attribute is ORed in beside the unchecked flag without touching it.
+        assert_eq!(bind_word(Some(0), 0x123, 0, true) | srgb, bind_word(Some(0), 0x123, 0, true) + srgb);
     }
 
-    /// A raw texel buffer's bind word carries the flag too: the layout field of every raw format ends below bit 31.
+    /// A texel view of a V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) holds the arena run behind its
+    /// base (`len`: more than the bytes the V# states), cut to the device's most elements; `bound` says so to the shader and `count` stays
+    /// the V#'s own index check (select 1: its records; select 2 checks no index: the run). A checked V# is as it was (`bound` 0).
+    #[test]
+    fn an_unchecked_v_sharps_texel_view_holds_the_run_and_counts_its_own_records() {
+        use rdna::translate::fmtplan::TexelAccess;
+        let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None };
+        let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let l = Limits::GUARANTEED;
+        let vsharp = |oob: u8| {
+            // 4 records of 4 bytes (format 56: 4 bytes an element), 16 bytes stated.
+            let mut v = crate::gpu::desc::Vsharp::decode(&[0, 4 << 16, 4, u32::from(oob) << 28]);
+            v.format = 56;
+            v
+        };
+        let view = |l: &Limits, oob: u8, len: u64| texel_view(l, &supports, &vsharp(oob), &[&access], NumClass::Any, false, 4, len, 0).map(|(b, _, i)| (if let TexelBind::View { range, .. } = b { range } else { u64::MAX }, i.count, i.bound));
+        // Select 1: the index check counts the 4 records; the view holds the 4096-byte run (1024 elements).
+        assert_eq!(view(&l, 1, 4096), Ok((4096, 4, 1024)));
+        // Select 2: no index check: the run is what is counted and held.
+        assert_eq!(view(&l, 2, 4096), Ok((4096, 1024, 1024)));
+        // A run that ends inside a record (the last access reaches 4 of its 16 bytes, here records of 4 bytes cut at 4096 + 2 is not a whole
+        // element: the view holds the whole elements): the record still passes the V#'s own index check, so it is counted.
+        let strided = |len: u64| {
+            let mut v = crate::gpu::desc::Vsharp::decode(&[0, 16 << 16, 100, 2 << 28]);
+            v.format = 56;
+            texel_view(&l, &supports, &v, &[&access], NumClass::Any, false, 16, len, 0).map(|(_, _, i)| (i.count, i.bound))
+        };
+        // 52 bytes of 16-byte records and 4-byte elements: 4 records (the fourth is cut), 4 elements each, 13 elements held.
+        assert_eq!(strided(52), Ok((16, 13)));
+        assert_eq!(strided(64), Ok((16, 16)));
+        // A checked V# (select 0, 3): its stated bytes are the range and nothing is bound beyond them.
+        assert_eq!(view(&l, 0, 16), Ok((16, 4, 0)));
+        // A run over the device's most texel elements is cut, not refused (a lane past the cut names itself); a checked V# over it is refused.
+        let small = Limits { max_texel_elements: 100, ..Limits::GUARANTEED };
+        let align = view_alignment(&small, false, 4);
+        // (A format with a raw layout reads the whole run by device address instead: `what_a_view_cannot_serve_is_the_raw_route_by_rule`. The
+        // sRGB formats have none: their run is cut, and a checked V# over the limit is the named refusal.)
+        let srgb = |oob: u8, len: u64| {
+            let mut v = vsharp(oob);
+            v.format = 130;
+            texel_view(&small, &supports, &v, &[&access], NumClass::Any, false, 4, len, 0).map(|(b, _, i)| (if let TexelBind::View { range, .. } = b { range } else { u64::MAX }, i.bound))
+        };
+        assert_eq!(srgb(2, 4096), Ok(((100 - align) * 4, (100 - align) as u32)));
+        assert_eq!(srgb(0, 4096), Err(refusal::TEXEL_RANGE_OVER_LIMIT));
+    }
+
+    /// A raw texel buffer's bind word carries the flag too: the layout field of every raw format ends below bit 30.
     #[test]
     fn a_raw_bind_word_carries_the_unchecked_flag_above_its_layout_field() {
         use rdna::translate::{FMT_RAW, FMT_RAW_SHIFT, FMT_UNCHECKED};

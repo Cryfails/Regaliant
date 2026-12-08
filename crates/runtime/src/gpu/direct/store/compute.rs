@@ -1963,7 +1963,7 @@ mod tests {
         assert_eq!(buffer_spec(false, &v), buffer(0, 0));
         // One spec for every V# of the program: the format and swizzle are read from the V# at run time.
         assert_eq!(buffer_spec(true, &v), buffer(rdna::translate::FORMAT_NATIVE, 0));
-        assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None }), Some(buffer(0, 0)));
+        assert_eq!(default_resource(&rdna::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false }), Some(buffer(0, 0)));
     }
 
     #[test]

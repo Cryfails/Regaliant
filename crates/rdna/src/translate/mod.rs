@@ -165,18 +165,24 @@ pub const FMT_SWIZZLE_SHIFT: u32 = 4;
 /// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
 pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
 pub const FMT_LEAD_SHIFT: u32 = 16;
-/// The bits of the lead field (bits `FMT_LEAD_SHIFT` to 30).
-pub const FMT_LEAD_MASK: u32 = 0x7FFF;
-/// Bit 31 of the bind word: the resource's V# does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2, `Vsharp::unchecked`).
-/// The engine binds the bytes the V# states (the view's range, or the vertex binding's size); an access past them reads 0 on the card's own
-/// bounds, which is not what the console does there (it reads memory), so a lane that leaves the bytes names itself to the refusal ring
-/// (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex attribute's lane is tested by the element it fetches: the stride, the stated bytes
-/// and the element's bytes are dwords 1, 2 and 3 of the resource's info block (written by the draw for such a V#).
-pub const FMT_UNCHECKED: u32 = 1 << 31;
+/// The elements a texel view starts early are the 14 bits from `FMT_LEAD_SHIFT` (bits 16 to 29).
+pub const FMT_LEAD_MASK: u32 = 0x3FFF;
+/// Bit 30 of the bind word: the resource's V# does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2, `Vsharp::unchecked`).
+/// What the hardware reads for such a V# is the memory at the base plus the offsets the program forms (Table 35), so the engine binds, for
+/// every access form (the view's range, the raw buffer, the vertex binding's size, the address entry's range), the bytes the program's own
+/// address math reaches where that is proven (`fmtbuf::unchecked_binding`), and the guest-memory arena run behind the V#'s base where it is
+/// not; only a lane that leaves what was bound names itself to the refusal ring (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex
+/// attribute's lane is tested by the element it fetches: the stride, the bound bytes and the element's bytes are dwords 1, 2 and 3 of the
+/// resource's info block (written by the draw for such a V#).
+pub const FMT_UNCHECKED: u32 = 1 << 30;
+/// Bit 31 of the bind word (`FMT_SRGB_BIT` is the bit's number): the vertex attribute of the resource is the UNORM unit's value of an sRGB V#
+/// and the load decodes it (Vulkan has no sRGB vertex format: the card's vertex unit gives the UNORM value, the shader applies the sRGB
+/// transfer function of the Khronos Data Format Specification, section "sRGB transfer functions", to R, G and B).
+pub const FMT_SRGB_BIT: u32 = 31;
 /// Bit 3 of the bind block's dword 1 (`fmtbuf::bind_word_raw`): the texel buffer resource is read and written as a raw buffer, by
 /// device address, with the format's own unpack and pack in the shader (`fmtplan::RawKind`; the card offers no texel buffer of the
-/// V#'s format for the use). The layout of the format is in bits `FMT_RAW_SHIFT` and up (`fmtplan::raw_word`); there are no view
-/// elements to start before (the lead field is not used).
+/// V#'s format for the use). The layout of the format is in bits `FMT_RAW_SHIFT` and up (`fmtplan::raw_word`, which ends below bit 30);
+/// there are no view elements to start before (the lead field is not used).
 pub const FMT_RAW: u32 = 8;
 pub const FMT_RAW_SHIFT: u32 = 16;
 /// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
@@ -1411,6 +1417,15 @@ pub const ADDR_INFO_DWORDS: u32 = 5;
 /// hardware (it reads memory there): it names itself to the refusal ring (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`) and
 /// reads 0 or drops its write, as the engine has nothing to give it.
 pub const ADDR_RANGE_UNCHECKED: u32 = 1;
+/// The kind word's swizzle bits (round 9, lane vtx). Bit 0 is [`ADDR_RANGE_UNCHECKED`]. Bit 1, SWIZZLED: the V# has SWIZZLE_ENABLE (word 1 bit
+/// 31, RDNA 2 ISA 8.1, Table 37 "Swizzle enable": "swizzle AOS according to stride, index_stride, and element_size, else linear (stride * index +
+/// offset)"). Bits 2 and 3, INDEX_STRIDE: the V#'s two index stride bits (word 3 bits 22:21, Table 37 "Index stride": "0:8, 1:16, 2:32, or 3:64").
+/// Bit 4, ADD_TID: word 3 bit 23 ("Add thread ID to the index for to calculate the address"). Bit 5, OFFSET_CHECKED: OOB_SELECT is 0, whose
+/// check is "(index >= NumRecords) | (offset >= stride)" (Table 35), which Mesa's `ac_set_buf_desc_word3` (GFX10) states in the same words.
+pub const ADDR_SWIZZLED: u32 = 1 << 1;
+pub const ADDR_INDEX_STRIDE_SHIFT: u32 = 2;
+pub const ADDR_ADD_TID: u32 = 1 << 4;
+pub const ADDR_OFFSET_CHECKED: u32 = 1 << 5;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
 /// table's.
@@ -1438,7 +1453,65 @@ pub fn table_block_offset(plan: &Plan) -> u32 {
 /// block, the table block and the mip block. A table of more than [`IMAGE_TABLE_LEN`] entries has the rest of its entries after
 /// these dwords (the command's block is as long as its tables need; [`TABLE_ROW_OVERFLOW`]).
 pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+    pair_block_offset(plan) + pair_block_dwords(plan)
+}
+
+/// The (image resource, sampler resource) pairs of a bindless program whose sampler index is held per pair, ascending by sampler resource
+/// then image resource: every pair of a sampler resource that the program uses with two or more image resources or with an image table.
+/// One S# then serves images whose views need different samplers (a sampler object carries the border colour mapping of its image view,
+/// `VkSamplerBorderColorComponentMappingCreateInfoEXT`), so the shader takes the sampler of each use from the pair's row of the SGPR data
+/// ([`pair_row_offset`]), written by the command that binds the images. A sampler resource used with one image resource keeps its bind
+/// block row (the program and its stored translation do not change).
+pub fn sampler_pairs(plan: &Plan) -> Vec<(usize, usize)> {
+    let mut by_sampler: std::collections::BTreeMap<usize, BTreeSet<usize>> = std::collections::BTreeMap::new();
+    for &(img, smp) in plan.inst_res.values() {
+        if let Some(smp) = smp {
+            by_sampler.entry(smp).or_default().insert(img);
+        }
+    }
+    let mut out = Vec::new();
+    for (smp, imgs) in by_sampler {
+        if imgs.len() >= 2 || imgs.iter().any(|&i| plan.resources.get(i).is_some_and(|r| r.kind == ResKind::ImageTable)) {
+            out.extend(imgs.into_iter().map(|img| (img, smp)));
+        }
+    }
+    out
+}
+
+/// Dword offset of the pair block of a bindless translation, after the mip block: for each pair of [`sampler_pairs`] (in that order) the
+/// bindless sampler index of its plain sampling and (the next dword) of its depth-comparing sampling; a pair whose image is an image table
+/// holds [`IMAGE_TABLE_LEN`] such dwords of each kind (plain, then comparing), one per table entry, indexed as the table's entries are
+/// (past [`IMAGE_TABLE_LEN`] entries, in the table's overflow area: [`table_pair_over_column`]). 0 is the null slot.
+pub fn pair_block_offset(plan: &Plan) -> u32 {
     mip_block_offset(plan) + mip_block_dwords(plan)
+}
+
+/// Dwords of one pair's row ([`pair_block_offset`]).
+pub fn pair_width(plan: &Plan, pair: (usize, usize)) -> u32 {
+    if plan.resources.get(pair.0).is_some_and(|r| r.kind == ResKind::ImageTable) { 2 * IMAGE_TABLE_LEN } else { 2 }
+}
+
+/// Dword offset of the row of pair `k` of `pairs` (`sampler_pairs`).
+pub fn pair_row_offset(plan: &Plan, pairs: &[(usize, usize)], k: usize) -> u32 {
+    pair_block_offset(plan) + pairs[..k].iter().map(|&p| pair_width(plan, p)).sum::<u32>()
+}
+
+/// Dwords of the pair block ([`pair_block_offset`]).
+pub fn pair_block_dwords(plan: &Plan) -> u32 {
+    sampler_pairs(plan).iter().map(|&p| pair_width(plan, p)).sum()
+}
+
+/// Which column of the overflow area of a table's entries past [`IMAGE_TABLE_LEN`] holds the sampler indices of pair `k` (`compare`: the
+/// depth-comparing ones): column 0 is the table's own entries, then two columns for each pair on the table in pair order (plain, comparing).
+/// A column is `len - IMAGE_TABLE_LEN` dwords, starting `column * (len - IMAGE_TABLE_LEN)` after the table row's overflow place.
+pub fn table_pair_over_column(pairs: &[(usize, usize)], k: usize, compare: bool) -> u32 {
+    let rank = pairs[..k].iter().filter(|p| p.0 == pairs[k].0).count() as u32;
+    1 + 2 * rank + u32::from(compare)
+}
+
+/// How many columns the overflow area of image table resource `table` has ([`table_pair_over_column`]).
+pub fn table_over_columns(pairs: &[(usize, usize)], table: usize) -> u32 {
+    1 + 2 * pairs.iter().filter(|p| p.0 == table).count() as u32
 }
 
 /// Position of the storage image resource `r` among the plan's written image resources (the mip block's rows).
@@ -1494,9 +1567,10 @@ pub mod ring {
     /// range the engine bound (from the pointer to the end of the memory the arena holds behind it): the load reads 0 and the store
     /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
     pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
-    /// An access through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2, `ADDR_RANGE_UNCHECKED`), outside the
-    /// bytes the V# states: the hardware reads or writes memory there, the engine bound only the stated range, so the load reads 0 and
-    /// the store is dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
+    /// An access through a buffer V# whose OOB_SELECT checks no offset (1: the index only; 2: `NumRecords == 0` only; RDNA 2 ISA,
+    /// Table 35; `ADDR_RANGE_UNCHECKED`), outside the range the engine bound (from the V#'s base to the end of the memory the arena holds
+    /// behind it: the hardware reads memory past the bytes the V# states, the engine binds the run it has): the load reads 0 and the store is
+    /// dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
     pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = 28;
     /// The rounded slice a lane gave a 2D-array image instruction (DIM 5) is outside the layers of the view bound to the image, where
     /// the code does not prove it is 0 (`mem::slice_guard`): `addr` is the slice's bits, `extra` the view's layer count. The codes the
@@ -1517,6 +1591,22 @@ pub mod ring {
     pub const PUSH_QUEUE: u32 = 12;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
+}
+
+/// A buffer V# the program's own code does not show to check the byte offset: its word 3 is not a constant whose OOB_SELECT (bits 29:28)
+/// is 0 (index and offset below the stride: RDNA 2 ISA, Table 35) or 3 (raw: the offset below `NumRecords`; Mesa `radv_cmd_buffer.c`,
+/// "OOB_SELECT chooses the out-of-bounds check ... 3: offset >= NUM_RECORDS (Raw)"). Whether such a V# checks it is the V#'s own word 3 when the
+/// command runs (`Vsharp::unchecked`: the address entry's range kind `ADDR_RANGE_UNCHECKED`, the bind word's `FMT_UNCHECKED`); a program with
+/// such a V# is translated with the refusal ring (`buffer_ring`), and a lane outside the range the engine bound for an unchecked V# (the
+/// arena run behind its base) names itself (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A program whose every V# is shown to check the offset
+/// has no ring for buffers: nothing there can be unchecked.
+pub fn maybe_unchecked_buffer(r: &crate::analysis::Resource) -> bool {
+    r.kind == ResKind::Buffer && !matches!(r.dwords.get(3), Some(crate::analysis::Prov::Const(w)) if matches!((w >> 28) & 3, 0 | 3))
+}
+
+/// Whether the translation of `plan` under `spec` carries the refusal ring for buffers that may not check their offset.
+pub fn buffer_ring(plan: &crate::analysis::Plan, spec: &Spec) -> bool {
+    spec.bindless && spec.addresses && !spec.batched && plan.resources.iter().any(maybe_unchecked_buffer)
 }
 
 /// A global pointer whose accesses the analysis could not bound (`Resource::proven_extent`).
@@ -1649,6 +1739,8 @@ pub(crate) struct T<'a> {
     pub sampler_res: BTreeSet<usize>,
     pub samplers: HashMap<usize, Word>,
     pub compare_sampler_vars: HashMap<usize, Word>,
+    /// The program's [`sampler_pairs`] (bindless only; none otherwise).
+    pub pairs: Vec<(usize, usize)>,
     /// `Spec::bindless`: the runtime array of samplers, declared at the first sampler use.
     pub sampler_array: Option<Word>,
     pub sampler_ty: Word,
@@ -1782,6 +1874,9 @@ pub(crate) struct T<'a> {
     /// `FORMAT_NATIVE`: the program's formatted accesses by unit (`fmtplan::format_plan`), and each vertex attribute load's
     /// input variable and vector type.
     pub fmt_plan: Option<fmtplan::FormatPlan>,
+    /// The module's one function that converts a raw formatted element (`mem::raw_load_function`), made before the program's own function
+    /// when the program has formatted buffers and the raw side (bindless, addresses).
+    pub raw_fn: Option<Word>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
     pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
@@ -1791,6 +1886,18 @@ pub(crate) struct T<'a> {
     /// the float one), picked by the class the draw wrote in the second dword of the resource's bind block.
     pub texel_alts: HashMap<usize, [ImageRes; 2]>,
     pub rt_word3: Option<Word>,
+    /// The buffer instruction being translated is a structured access (`idxen`): whether its index was inside the V#'s index limit. An access
+    /// past it is out of range by the V#'s own check (RDNA 2 ISA, Table 35: it reads 0 and writes nothing), not past what the engine bound,
+    /// so its lane is no hole.
+    pub buf_index_ok: Option<Word>,
+    /// The swizzled layout of the buffer instruction being translated (`mem::buffer_addr_swz`, `mem::raw_swizzle`): where dword `j` of the
+    /// instruction's offset space lies in the resource's bound range. None: the linear layout (the access is as it was).
+    pub swz: Option<Swz>,
+    /// The instruction is being translated for the lanes whose V# is swizzled or adds the thread id (`mem::swz_branch`): `buffer_addr` makes
+    /// the virtual offset and sets `swz`, and no access is made as a vector (its dwords are not adjacent).
+    pub swz_side: bool,
+    /// Each address-mode resource's address entry kind word, loaded once in the entry block.
+    pub addr_kinds: HashMap<usize, Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
@@ -1843,6 +1950,17 @@ pub(crate) struct T<'a> {
     pub pt_addr: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
     pub consts64: HashMap<u64, Word>,
+}
+
+/// Where the dwords of one buffer instruction's offset space lie in resource `r`'s bound range: the byte at virtual dword `j` is `p0 + j * mult`
+/// (u64 and u32 words). The linear layout is `p0` 0 (the sum folded into the virtual offset) and `mult` 4; the swizzled one is RDNA 2 ISA 8.1.5,
+/// "Swizzled Buffer Addressing" (`mem::buffer_addr_swz`). `ok`: the lane's index is inside the V#'s checks and its start is dword aligned.
+#[derive(Clone, Copy)]
+pub struct Swz {
+    pub r: usize,
+    pub p0: Word,
+    pub mult: Word,
+    pub ok: Word,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.
@@ -2325,6 +2443,14 @@ impl<'a> T<'a> {
             let svar = self.sampler_var(i, compare)?;
             return e(self.b.load(self.sampler_ty, None, svar, None, []));
         }
+        let var = self.bindless_sampler_array(i, compare)?;
+        let at = bind_info_offset(self.plan) + BIND_INFO_DWORDS * i as u32 + compare as u32;
+        let p = self.bindless_element(var, self.sampler_ty, at)?;
+        e(self.b.load(self.sampler_ty, None, p, None, []))
+    }
+
+    /// The bindless array of samplers, with sampler resource `i` (plain or `compare`) recorded as a binding of the program.
+    pub fn bindless_sampler_array(&mut self, i: usize, compare: bool) -> R<Word> {
         if !self.sampler_res.contains(&i) {
             return Err(format!("resource {i} is not a sampler"));
         }
@@ -2341,9 +2467,7 @@ impl<'a> T<'a> {
             known.insert(i, var);
             self.bindings.push(Binding { binding: BINDLESS_SAMPLERS, kind: if compare { BindingKind::CompareSampler(i) } else { BindingKind::Sampler(i) } });
         }
-        let at = bind_info_offset(self.plan) + BIND_INFO_DWORDS * i as u32 + compare as u32;
-        let p = self.bindless_element(var, self.sampler_ty, at)?;
-        e(self.b.load(self.sampler_ty, None, p, None, []))
+        Ok(var)
     }
 
     /// The variable of sampler resource `i` for instructions with (`compare`)
@@ -3468,7 +3592,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
     // A 2D-array image instruction whose slice the code does not prove is 0 checks it against the view's layers (`mem::slice_guard`).
-    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && (unproven_global(x) || x.kind == ResKind::Buffer))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z)));
+    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z))) || buffer_ring(plan, spec);
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -3588,6 +3712,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
+        pairs: if spec.bindless { sampler_pairs(plan) } else { Vec::new() },
         sampler_array: None,
         sampler_ty,
         bindings: Vec::new(),
@@ -3620,11 +3745,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         lockstep: false,
         fmt_table: None,
         fmt_plan: None,
+        raw_fn: None,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
         texel: HashMap::default(),
         texel_alts: HashMap::default(),
         rt_word3: None,
+        buf_index_ok: None,
+        swz: None,
+        swz_side: false,
+        addr_kinds: HashMap::default(),
         vote: None,
         vote_ctr: None,
         sync_starts: Vec::new(),
@@ -3997,6 +4127,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             (ResKind::Image | ResKind::ImageTable, _) => return Err(format!("image resource {i} has no specialization")),
         }
     }
+    if tr.spec.addresses && tr.spec.bindless && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
+        tr.raw_fn = Some(mem::raw_load_function(&mut tr)?);
+    }
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4071,6 +4204,11 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     if tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         let fp = fmtplan::format_plan(code, plan, tr.spec.stage == Stage::Vertex).map_err(str::to_string)?;
+        // A texel access whose byte offset has a register part has only the raw side by byte position, which reads by device address: a
+        // translation with no address block has no form for it (the view side cannot show it).
+        if fp.texels.iter().any(|t| t.dynamic) && !(tr.spec.bindless && tr.spec.addresses) {
+            return Err(fmtplan::refusal::TEXEL_OFFSET_NOT_ELEMENT.to_string());
+        }
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {
@@ -6299,7 +6437,7 @@ mod tests {
         assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
         // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
         let mut with_buffer = plan.clone();
-        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false });
         let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
         assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
     }
@@ -6582,6 +6720,41 @@ mod tests {
         assert_eq!(a.warnings, b.warnings);
     }
 
+    /// A buffer V# the program's own code does not show to check the byte offset (OOB_SELECT 1 or 2, or a word 3 it does not hold as a
+    /// constant) is read by a bindless program with the refusal ring: a lane outside the bound range appends `buffer_out_of_extent`.
+    /// A V# whose constant word 3 says offset-checked (0, structured with offset; 3, raw) has none: the same program, no ring.
+    #[test]
+    fn a_buffer_whose_v_sharp_checks_no_offset_is_translated_with_the_refusal_ring() {
+        // s_mov_b32 s7, <word 3> ; s_mov_b32 s6, 16 ; s_mov_b32 s4, 0 ; s_mov_b32 s5, 0 ; buffer_load_dword v0, v1, s[4:7], 0 offen ;
+        // s_waitcnt ; s_endpgm.
+        let words = |w3: u32| vec![0xBE87_03FF, w3, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let make = |w3: u32, bindless: bool| {
+            let code = crate::decode_program(&words(w3)).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert_eq!(plan.resources.len(), 1, "{:?}", plan.resources);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.bindless = bindless;
+            spec.addresses = true;
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            let ring = buffer_ring(&plan, &spec);
+            let out = translate(&code, &plan, &spec).unwrap();
+            (maybe_unchecked_buffer(&plan.resources[0]), ring, out.spirv.len())
+        };
+        // OOB_SELECT in bits 29:28 of word 3: 0 structured with offset, 1 structured, 2 disabled, 3 raw (Mesa gfx10-rsrc.json).
+        let base = 0x0000_5004;
+        let (c0, c1, c2, c3) = (make(base, true), make(base | 1 << 28, true), make(base | 2 << 28, true), make(base | 3 << 28, true));
+        assert_eq!((c0.0, c0.1), (false, false));
+        assert_eq!((c1.0, c1.1), (true, true));
+        assert_eq!((c2.0, c2.1), (true, true));
+        assert_eq!((c3.0, c3.1), (false, false));
+        // The ring is more code: the checking forms are the shorter module.
+        assert!(c1.2 > c0.2 && c2.2 > c3.2, "{c0:?} {c1:?} {c2:?} {c3:?}");
+        // The plain layout (not the fixed one) has no ring to write.
+        let plain = make(base | 1 << 28, false);
+        assert_eq!((plain.0, plain.1), (true, false));
+    }
+
     /// `Spec::write_marks`: a program with buffer stores gets the marks
     /// binding (and nothing else changes: the same bindings otherwise).
     /// RDNA_MARKS_DUMP=<dir> writes the module for spvval.
@@ -6805,6 +6978,72 @@ mod tests {
         }
     }
 
+    /// A vertex attribute load (`fmtplan::AttrFetch`) of a stage that reads buffers by address has the raw side beside the input variable
+    /// (`mem::native_formatted`, the bind word's `FMT_RAW` bit: vertex pulling); the module parses and the input variables stay declared at
+    /// their Locations (the draw's vertex input state describes them either way).
+    #[test]
+    fn a_vertex_attribute_has_a_raw_side_with_addresses() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mubuf = |opc: u32, vaddr: u32, vdata: u32, srsrc: u32| [(0x38 << 26) | (opc << 18) | (1 << 13), vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24];
+        // buffer_load_format_xyzw v[8:11], v5, s[0:3] idxen ; buffer_load_format_xy v[12:13], v5, s[4:7] idxen ; s_endpgm
+        let mut words = Vec::new();
+        words.extend(mubuf(op(MUBUF, "buffer_load_format_xyzw"), 5, 8, 0));
+        words.extend(mubuf(op(MUBUF, "buffer_load_format_xy"), 5, 12, 4));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let build = |bindless: bool| {
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.bindless = bindless;
+            spec.addresses = bindless;
+            spec.resources = plan.resources.iter().map(|r| if r.formatted { ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            translate(&code, &plan, &spec).unwrap()
+        };
+        let raw = build(true);
+        assert!(raw.warnings.is_empty(), "{:?}", raw.warnings);
+        rspirv::dr::load_words(&raw.spirv).expect("the module parses");
+        // One input per class on three Locations for each of the two loads (the code gives no class); the raw side beside each.
+        assert_eq!(input_locations(&raw.spirv).len(), 6);
+        // The cost, in module words: the same program with one load of the two, and (the plain form, no addresses: no raw side) the same
+        // two sizes (the difference of the two is one load site).
+        let sized = |loads: usize, bindless: bool, addresses: bool| {
+            let mut words = Vec::new();
+            words.extend(mubuf(op(MUBUF, "buffer_load_format_xyzw"), 5, 8, 0));
+            if loads > 1 {
+                words.extend(mubuf(op(MUBUF, "buffer_load_format_xy"), 5, 12, 4));
+            }
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 8, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = Stage::Vertex;
+            spec.user_sgprs = 8;
+            spec.bindless = bindless;
+            spec.addresses = addresses;
+            spec.resources = plan.resources.iter().map(|r| if r.formatted { ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            let spirv = translate(&code, &plan, &spec).unwrap().spirv;
+            if let Ok(dir) = std::env::var("RDNA_RAW_ATTR_DUMP") {
+                let bytes: Vec<u8> = spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join(format!("raw_attr_{loads}_{bindless}_{addresses}.spv")), bytes).unwrap();
+            }
+            spirv.len()
+        };
+        let (b1, b2, p1, p2) = (sized(1, true, true), sized(2, true, true), sized(1, false, false), sized(2, false, false));
+        assert!(b2 > b1 && p2 > p1);
+        println!(
+            "vertex attribute load site, SPIR-V words: {} with the raw side (bindless, addresses), {} in the plain form",
+            b2 - b1,
+            p2 - p1
+        );
+        if let Ok(dir) = std::env::var("RDNA_RAW_ATTR_DUMP") {
+            let bytes: Vec<u8> = raw.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("raw_attr.spv"), bytes).unwrap();
+        }
+    }
+
     /// `ImageDim::D3OrD2`: an image_load addressed as 3D on a resource that
     /// may be bound with a 2D texture gets a 3D and a 2D variable (`Image`,
     /// `ImageAlt`) and no warning. RDNA_D3OR2D_DUMP=<dir> writes the module
@@ -6842,6 +7081,83 @@ mod tests {
             let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("d3or2d.spv"), bytes).unwrap();
         }
+    }
+
+    /// A sampler resource used with two image resources has a pair row for each (the shader takes the sampler of each use from the
+    /// SGPR data, so a sampler object that carries one view's border mapping serves only that view); one used with a single image
+    /// resource keeps its bind row, and the layout and the program are what they were without pairs.
+    #[test]
+    fn a_sampler_used_with_two_images_has_a_row_for_each_pair() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_sample v[4:7], v[0:1], s[<srsrc>], s[8:11] dmask 0xf dim 2D, once or twice; s_endpgm
+        let sample = |srsrc: u32| [(0x3C << 26) | (op(MIMG, "image_sample") << 18) | (0xF << 8) | (1 << 3), 4 << 8 | srsrc << 16 | 2 << 21];
+        let build = |images: &[u32]| {
+            let mut words: Vec<u32> = images.iter().flat_map(|&s| sample(s)).collect();
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 24, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            (code, plan)
+        };
+        let translate_bindless = |code: &[Inst], plan: &Plan| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 24;
+            spec.bindless = true;
+            spec.addresses = true;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            translate(code, plan, &spec)
+        };
+        let loads = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == Op::AccessChain).count()
+        };
+        // One image: no pair rows, the block ends where it did, and the bind row is the sampler's.
+        let (code, plan) = build(&[0]);
+        assert!(sampler_pairs(&plan).is_empty());
+        assert_eq!(pair_block_dwords(&plan), 0);
+        assert_eq!(sgpr_data_dwords_bindless(&plan), mip_block_offset(&plan) + mip_block_dwords(&plan));
+        let one = translate_bindless(&code, &plan).expect("one image, one sampler");
+        // Two images on one sampler: a pair for each, plain and comparing dword each.
+        let (code2, plan2) = build(&[0, 4]);
+        let pairs = sampler_pairs(&plan2);
+        assert_eq!(pairs.len(), 2, "{:?}", plan2.inst_res);
+        assert_eq!(pairs[0].1, pairs[1].1);
+        assert_ne!(pairs[0].0, pairs[1].0);
+        assert_eq!(pair_block_dwords(&plan2), 4);
+        assert_eq!(pair_row_offset(&plan2, &pairs, 0), pair_block_offset(&plan2));
+        assert_eq!(pair_row_offset(&plan2, &pairs, 1), pair_block_offset(&plan2) + 2);
+        assert_eq!(sgpr_data_dwords_bindless(&plan2), mip_block_offset(&plan2) + mip_block_dwords(&plan2) + 4);
+        let two = translate_bindless(&code2, &plan2).expect("two images, one sampler");
+        // The same bindings, and the sampler element of each sample is read at a row of the pair block (an access chain more than the
+        // plain form's one image and one sampler for each sample).
+        assert_eq!(one.bindings.iter().filter(|b| matches!(b.kind, BindingKind::Sampler(_))).count(), 1);
+        assert_eq!(two.bindings.iter().filter(|b| matches!(b.kind, BindingKind::Sampler(_))).count(), 1);
+        assert!(loads(&two) >= 2 * 2, "{}", loads(&two));
+    }
+
+    /// The overflow columns of an image table with pair rows: column 0 the table's entries, then plain and comparing for each pair.
+    #[test]
+    fn a_table_pair_has_its_own_columns_in_the_table_row() {
+        // Pairs (image, sampler): resource 1 is a table used with samplers 2 and 3, resource 4 an image with sampler 2.
+        let pairs = [(1, 2), (1, 3), (4, 2)];
+        assert_eq!(table_pair_over_column(&pairs, 0, false), 1);
+        assert_eq!(table_pair_over_column(&pairs, 0, true), 2);
+        assert_eq!(table_pair_over_column(&pairs, 1, false), 3);
+        assert_eq!(table_pair_over_column(&pairs, 1, true), 4);
+        assert_eq!(table_pair_over_column(&pairs, 2, false), 1);
+        assert_eq!(table_over_columns(&pairs, 1), 5);
+        assert_eq!(table_over_columns(&pairs, 4), 3);
+        assert_eq!(table_over_columns(&pairs, 7), 1);
     }
 
     /// `NumClass::Any`: an image_load whose class only the bound T# names gets a float, a sint and a uint variable on one

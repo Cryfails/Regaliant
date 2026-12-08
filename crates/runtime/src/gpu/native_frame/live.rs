@@ -1722,7 +1722,7 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
     let arena = Arc::new(LiveArena::new(host, windows, spine.clone()));
-    let draw = DrawLane::live_shared().map_err(|e| format!("draw lane: {e}"))?;
+    let draw = DrawLane::live_shared_mapped().map_err(|e| format!("draw lane: {e}"))?;
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);

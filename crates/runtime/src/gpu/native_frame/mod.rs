@@ -38,6 +38,7 @@ pub mod fillproof;
 mod guest;
 pub mod imagelife;
 pub mod images;
+pub mod gpudetile;
 pub mod issue;
 pub mod live;
 pub(crate) mod importrule;
@@ -786,3 +787,5 @@ mod tests;
 mod compute_tests;
 #[cfg(test)]
 mod source_wall;
+#[cfg(test)]
+mod fmtbuf_device_tests;

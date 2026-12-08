@@ -233,13 +233,20 @@ impl DrawLane {
         }
 
         // What each item resolves to: its buffer's place, its texture and sampler decode.
+        let bindless = program.as_ref().is_none_or(|p| p.bindless);
         for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
             let (Some(io), Ok(items)) = (io, items) else { continue };
             for item in items {
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => match io.buffer(res) {
                         Err(n) => out.push(Reason::own(n)),
-                        Ok((r, ..)) if r.len == 0 && !matches!(*item, Item::Address { .. }) => out.push(Reason::own(refusal::BUFFER_EMPTY)),
+                        // (A range with no byte in it: read by address it is the zero page's, every lane out of range, RDNA2 ISA 8.1, Table 35;
+                        // any other form binds the null descriptor where the device has one.)
+                        Ok((r, ..)) if r.len == 0 && !matches!(*item, Item::Address { .. }) => {
+                            if !self.dev.null_descriptors() {
+                                out.push(Reason::own(refusal::BUFFER_EMPTY));
+                            }
+                        }
                         Ok((r, ..)) if r.len == 0 => {}
                         Ok((r, ..)) => {
                             if let Err(n) = cx.io.arena.locate(r) {
@@ -272,8 +279,30 @@ impl DrawLane {
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => match io.sampler(res) {
                         Err(n) => out.push(Reason::own(n)),
                         Ok(s) => {
-                            if let Some(n) = cx.images.survey_sampler_compare(&s, matches!(*item, Item::CompareSampler { .. }), io.uses_of(res)) {
-                                out.push(Reason::own(n));
+                            let compare = matches!(*item, Item::CompareSampler { .. });
+                            if io.paired(bindless, res) {
+                                // A sampler held per pair: the object of each mapping its pairs need.
+                                for p in io.pairs.iter().filter(|p| p.smp == res) {
+                                    match io.pair_uses(p) {
+                                        Err(n) => out.push(Reason::own(n)),
+                                        Ok(list) => {
+                                            for (_, uses) in list {
+                                                if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                                    out.push(Reason::own(n));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match io.uses_of(res, compare, bindless) {
+                                    Err(n) => out.push(Reason::own(n)),
+                                    Ok(uses) => {
+                                        if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                            out.push(Reason::own(n));
+                                        }
+                                    }
+                                }
                             }
                         }
                     },

@@ -59,9 +59,10 @@ pub const CODE_DESC_GPU_REFUSED: u32 = rdna::translate::ring::CODE_DESC_GPU_REFU
 /// the CPU bound for it does not hold (`addr` is the byte offset from the pointer). The access read 0 or was dropped (the
 /// address form's rule); the hole names that the data was not there.
 pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_GLOBAL_OUT_OF_EXTENT;
-/// A lane of a program read or wrote through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2), at an offset past the
-/// bytes the V# states (`addr` is the byte offset from the V#'s base, `extra` the plan's resource index). The hardware reads memory
-/// there; the engine bound only the stated bytes, so the access read 0 or was dropped and the hole names that the data was not given.
+/// A lane of a program read or wrote through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2, RDNA2 ISA 8.1, Table 35),
+/// at an offset outside what the engine bound (`addr` is the byte offset from the V#'s base, `extra` the plan's resource index). The hardware
+/// reads memory past the bytes the V# states; the engine binds the arena run behind the base for every access form, so only a lane past that
+/// run is named: the access read 0 or was dropped and the hole names that the data was not given. One code, one name, in every access form.
 pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT;
 /// A lane gave a 2D-array image instruction a slice outside the layers of the view bound to the image (`addr` the slice's bits, `extra`
 /// the view's layer count): for a 2D T# read as a one-layer 2D array every slice but 0, a texel nothing defines. The draw is marked.

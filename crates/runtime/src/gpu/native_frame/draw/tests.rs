@@ -34,6 +34,9 @@ struct FakeDev {
 }
 
 impl DrawDevice for FakeDev {
+    fn null_descriptors(&self) -> bool {
+        true
+    }
     fn has_draw_indirect_count(&self) -> bool {
         self.count_feature.get()
     }
@@ -165,7 +168,7 @@ impl Stages for FakeStages {
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX }),
             Err(e) => Err(e),
         }
     }
@@ -580,9 +583,14 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
         compare_pairs: Vec::new(),
+        pairs: Vec::new(),
         unbounded_store: None,
         ring_global: false,
-        ring_buffers: false,
+        ring_buffer: false,
+        unchecked_runs: Vec::new(),
+        reach: Vec::new(),
+        swz_use: Vec::new(),
+        wave64: false,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         fixed_end: 0,
@@ -604,7 +612,7 @@ fn named(stage: GfxStage, res: u32, kind: BindKind) -> (GfxStage, CsBinding) {
 fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec<(GfxStage, CsBinding)>) {
     let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::Buffer(0))], vec![vsharp(buffer_at, 64)]);
     vs.sgpr_pc = Some(0);
-    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([5, 0, 0, 0])]);
+    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([2, 0, 0, 0])]);
     let named = vec![named(GfxStage::Vertex, 0, BindKind::Buffer), named(GfxStage::Pixel, 0, BindKind::Image), named(GfxStage::Pixel, 1, BindKind::Sampler)];
     (vs, Some(ps), named)
 }
@@ -886,22 +894,22 @@ fn buffers_are_aligned_down_and_their_info_block_holds_the_bias() {
     let up = r.uploads.borrow()[0].clone();
     assert_eq!(&up[32..36], &[0x10, 4, 64, u32::MAX], "{up:?}");
     assert!(log.iter().any(|l| l == "sgpr_pc [0, 0]"), "{log:#?}");
-    // The sampler and the view reach their bindings.
-    assert!(desc.contains("Sampler { binding: 4, sampler: 0x1b5d }"), "{desc}");
+    // The sampler and the view reach their bindings (S# word 0 is 2, ClampLastTexel: the fake store makes 7000 + word 0).
+    assert!(desc.contains("Sampler { binding: 4, sampler: 0x1b5a }"), "{desc}");
     assert!(desc.contains("Image { binding: 3"), "{desc}");
 }
 
 /// A stage with one image (res 0, type 9 unless `ty` says otherwise) and one sampler (res 1), and these sampling uses.
 fn uses_io(ty: u32, uses: Vec<(usize, usize, bool, u32)>) -> StageIo {
     let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, ty << 28, 0, 0, 0, 0]));
-    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([5, 0, 0, 0])]);
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([2, 0, 0, 0])]);
     s.sample_uses = uses;
     s
 }
 
 #[test]
 fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
-    let plain = |s: &StageIo| s.uses_of(1).plain_2d_only;
+    let plain = |s: &StageIo| s.uses_of(1, false, true).unwrap().plain_2d_only;
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1)])));
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 1)])));
     // A gather4 (not a plain image_sample), a dim other than 2D, a T# type other than 2D, and no use at all: no proof.
@@ -918,9 +926,93 @@ fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
     assert!(!plain(&uses_io(9, vec![(1, 1, true, 1)])));
 }
 
+/// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
+fn border_io(dst_sel: u32, border: u32) -> StageIo {
+    let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([2, 0, 0, border << 30])]);
+    s.sample_uses = vec![(0, 1, true, 1)];
+    s
+}
+
+/// Vulkan leaves an opaque black border undefined under a view whose components are not the identity unless the sampler carries the
+/// view's mapping (`borderColorSwizzle`): the sampler a plain or a comparing use takes names the view's DST_SEL (the sampler object is
+/// made by the images, which refuses by name on a device without the feature). A border that is not opaque black, and the identity
+/// DST_SEL, need nothing.
+#[test]
+fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
+    const IDENTITY: u32 = 0xfac;
+    for compare in [false, true] {
+        assert_eq!(border_io(0x1a4, 1).uses_of(1, compare, true).unwrap().border_dst_sel, Some((0x1a4, false)));
+        for border in [0, 2] {
+            assert_eq!(border_io(0x1a4, border).uses_of(1, compare, true).unwrap().border_dst_sel, None);
+        }
+        assert_eq!(border_io(IDENTITY, 1).uses_of(1, compare, true).unwrap().border_dst_sel, None);
+    }
+}
+
+/// Two image resources (res 0 and 1) and an image table (res 2) of entries with three different DST_SELs, one sampler (res 3) of this
+/// border type, used with all three: the translation holds the sampler per pair.
+fn pair_io(border: u32) -> StageIo {
+    let image = |dst: u32| Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst, 0, 0, 0, 0]);
+    let table = vec![Some(image(0xfac)), None, Some(image(0x1a4)), Some(image(0xfac)), Some(image(0x1a4))];
+    let mut s = io(0xbb, vec![], vec![Resolved::Image(image(0xfac)), Resolved::Image(image(0x1a4)), Resolved::ImageTable(table), Resolved::Sampler([2, 0, 0, border << 30])]);
+    s.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
+    s.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, plain: true, compare: true }).collect();
+    s
+}
+
+/// The same opaque black S# on two images whose views need different border mappings (the 4-2 compare sampler of two views, R,0,0,1 and
+/// R,R,R,R) takes a sampler object of each mapping, for the plain and the comparing form alike; a table takes one for each mapping among
+/// its entries, and none for an entry with no T#. A border that is not opaque black needs the unmapped sampler alone.
+#[test]
+fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
+    let io = pair_io(1);
+    assert!(io.paired(true, 3) && !io.paired(true, 0) && !io.paired(false, 3));
+    // Not a bind row's: every S# border mapping comes from its pair.
+    assert_eq!(io.uses_of(3, true, true).unwrap().border_dst_sel, None);
+    let maps = |io: &StageIo, p: &PairRow| io.pair_uses(p).unwrap().into_iter().map(|(m, u)| (m, u.border_dst_sel)).collect::<Vec<_>>();
+    assert_eq!(maps(&io, &io.pairs[0]), vec![(None, None)]);
+    assert_eq!(maps(&io, &io.pairs[1]), vec![(Some((0x1a4, false)), Some((0x1a4, false)))]);
+    assert_eq!(maps(&io, &io.pairs[2]), vec![(None, None), (Some((0x1a4, false)), Some((0x1a4, false)))]);
+    for border in [0, 2] {
+        let io = pair_io(border);
+        for p in &io.pairs {
+            assert_eq!(maps(&io, p).len(), 1, "border {border}");
+        }
+        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, None);
+    }
+}
+
+/// An opaque black S# with an image whose T# the device reads has no mapping the CPU can choose: the named refusal, never an unmapped
+/// sampler; with another border colour no mapping is needed. An S# the device reads is no `Resolved::Sampler`: it needs the refusal too
+/// only when an image is not the identity (the draw lane checks that where it writes the resolver's jobs).
+#[test]
+fn a_border_mapping_for_an_image_the_device_reads_is_the_named_refusal() {
+    let io = pair_io(1);
+    assert_eq!(io.border_for(3, None), Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED));
+    assert_eq!(pair_io(2).border_for(3, None), Ok(None));
+    assert_eq!(pair_io(0).border_for(3, None), Ok(None));
+    // A sampler that is not a CPU-read S# (`io.sampler` fails for it): nothing here maps.
+    assert_eq!(io.border_for(0, None), Ok(None));
+}
+
+/// A stage in the fixed layout (no pair rows: one binding for an S#) whose images need different mappings of it is the named refusal;
+/// images that agree, or one image, take the one mapping.
+#[test]
+fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
+    let mut io = pair_io(1);
+    io.pairs.clear();
+    io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1)];
+    assert_eq!(io.uses_of(3, false, false).unwrap_err(), refusal::SAMPLER_BORDER_FIXED_LAYOUT);
+    io.sample_uses = vec![(1, 3, true, 1)];
+    assert_eq!(io.uses_of(3, false, false).unwrap().border_dst_sel, Some((0x1a4, false)));
+    io.sample_uses = vec![(0, 3, true, 1)];
+    assert_eq!(io.uses_of(3, false, false).unwrap().border_dst_sel, None);
+}
+
 #[test]
 fn the_sampler_store_sees_the_draws_proof() {
-    for (proved, want) in [(true, "Sampler { binding: 4, sampler: 0x1f45 }"), (false, "Sampler { binding: 4, sampler: 0x1b5d }")] {
+    for (proved, want) in [(true, "Sampler { binding: 4, sampler: 0x1f42 }"), (false, "Sampler { binding: 4, sampler: 0x1b5a }")] {
         let mut r = rig();
         let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
         if proved {
@@ -1248,6 +1340,23 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
+}
+
+#[test]
+fn a_buffer_v_sharp_of_no_records_binds_the_null_descriptor_and_a_size_of_zero() {
+    let mut r = rig();
+    // (Vulkan robustness2 `nullDescriptor`: reads return zero, writes are discarded; RDNA 2 ISA Tables 33 and 35: every access of a
+    // V# of no records is out of range.)
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0110);
+    vs.resources = vec![vsharp(0x10_0110, 0)];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    let log = r.take();
+    let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
+    assert!(desc.contains("binding: 1") && desc.contains("0x0") && desc.contains("range: 18446744073709551615"), "{desc}");
+    let up = r.uploads.borrow()[0].clone();
+    assert_eq!(&up[32..36], &[0, 4, 0, u32::MAX], "{up:?}");
 }
 
 #[test]
@@ -3186,34 +3295,264 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
     assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
 }
 
-/// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound by the bytes it states in every access
-/// form (a vector or scalar access by address, a texel view, a vertex attribute) when the stage names a lane that leaves them
-/// (`ring_buffers` with address mode). Without the ring or address mode it keeps its refusal, and one V# with both a texel view and
-/// vertex attributes does too (the two forms read the info block's dwords for different things).
+/// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as the arena run behind its base
+/// (`unchecked_runs`, `global_extent_stand_in`) in every access form that names a lane past it (`ring_buffer` with address mode), whatever
+/// bytes it states: the hardware reads memory past them. Without the ring or address mode it keeps its refusal, and one V# with both a
+/// texel view and vertex attributes does too (the two forms read the info block's dwords for different things).
 #[test]
-fn an_unchecked_v_sharp_is_bound_by_its_stated_bytes_in_every_access_form_that_names_its_lanes() {
+fn an_unchecked_v_sharp_is_bound_by_its_arena_run_in_every_access_form_that_names_its_lanes() {
     use rdna::translate::fmtplan::Form;
     let unchecked = |oob: u8| Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
     let stage = |oob: u8, forms: Vec<(usize, Form)>, ring: bool, on: bool| {
         let mut s = io(1, Vec::new(), vec![unchecked(oob)]);
         s.fmt = std::sync::Arc::new(rdna::translate::fmtplan::FormatPlan { forms, ..Default::default() });
-        s.ring_buffers = ring;
+        s.ring_buffer = ring;
         s.addressing.on = on;
         s
     };
     let bound = |s: &StageIo| s.buffer(0).map(|(r, stride, _)| (r.base, r.len, stride));
     for oob in [1u8, 2] {
-        // OOB_SELECT 1 counts records of the stride, 2 counts bytes (the stride 16 here, not swizzled: Table 33).
-        let bytes = if oob == 1 { 128 } else { 8 };
         for forms in [vec![], vec![(0, Form::Texel)], vec![(0, Form::Attribute)], vec![(0, Form::Unpacked)]] {
-            assert_eq!(bound(&stage(oob, forms.clone(), true, true)), Ok((0x1000, bytes, 16)), "oob {oob} {forms:?}");
+            // The stage names the lanes: the run the draw found (4096 bytes here, past the 128 or 8 the V# states) is what is bound.
+            let mut s = stage(oob, forms.clone(), true, true);
+            assert!(s.names_unchecked(0), "oob {oob} {forms:?}");
+            assert_eq!(bound(&s), Err(refusal::BUFFER_UNBOUNDED), "no run found yet: oob {oob} {forms:?}");
+            s.unchecked_runs = vec![(0, 4096)];
+            assert_eq!(bound(&s), Ok((0x1000, 4096, 16)), "oob {oob} {forms:?}");
+            // No memory behind the base: the run is empty and every lane is named.
+            s.unchecked_runs = vec![(0, 0)];
+            assert_eq!(bound(&s), Ok((0x1000, 0, 16)), "empty run: oob {oob} {forms:?}");
+            assert!(!stage(oob, forms.clone(), false, true).names_unchecked(0), "no ring: oob {oob} {forms:?}");
+            assert!(!stage(oob, forms.clone(), true, false).names_unchecked(0), "no address mode: oob {oob} {forms:?}");
             assert_eq!(bound(&stage(oob, forms.clone(), false, true)), Err(refusal::BUFFER_UNBOUNDED), "no ring: oob {oob} {forms:?}");
-            assert_eq!(bound(&stage(oob, forms.clone(), true, false)), Err(refusal::BUFFER_UNBOUNDED), "no address mode: oob {oob} {forms:?}");
         }
-        assert_eq!(bound(&stage(oob, vec![(0, Form::Texel), (0, Form::Attribute)], true, true)), Err(refusal::BUFFER_UNBOUNDED), "both forms: oob {oob}");
+        assert!(!stage(oob, vec![(0, Form::Texel), (0, Form::Attribute)], true, true).names_unchecked(0), "both forms: oob {oob}");
     }
     // A checked V# is bound as it was, whatever the stage names.
     assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
+}
+
+/// A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE: another address formula than the linear one the translated accesses
+/// compute, RDNA 2 ISA 8.1, "Swizzled Buffer Addressing") is refused by name in every access form, never bound as a linear one; the same V#
+/// with neither bit is bound as it was.
+#[test]
+fn a_swizzled_v_sharp_is_refused_by_name_never_read_as_a_linear_one() {
+    let v = |add_tid: bool, swizzle_en: bool| {
+        let mut raw = [0u32; 4];
+        raw[1] = u32::from(swizzle_en) << 31;
+        Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: 3, raw })
+    };
+    let bound = |r: Resolved| io(1, Vec::new(), vec![r]).buffer(0).map(|(g, s, _)| (g.base, g.len, s));
+    assert_eq!(bound(v(false, false)), Ok((0x1000, 8, 16)));
+    for (add_tid, swizzle_en) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(bound(v(add_tid, swizzle_en)), Err(super::super::fmtbuf::refusal::SWIZZLED_ADDRESSING), "add_tid {add_tid} swizzle_en {swizzle_en}");
+    }
+}
+
+/// A V# that does not check the byte offset whose stage accesses the analysis bounds (`reach`, from the code's own address math: RDNA2 ISA
+/// 8.1.5) is bound as those bytes (`proven_reach`), not as the arena run; a V# that checks the offset, one in AMD's swizzled layout (another
+/// address formula) and a resource with no proof get none.
+#[test]
+fn an_unchecked_v_sharp_whose_accesses_are_bounded_takes_that_reach() {
+    let v = |oob: u8, add_tid: bool| Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: oob, raw: [0; 4] };
+    let stage = |reach: Option<(u32, u32)>| {
+        let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v(1, false))]);
+        s.reach = vec![reach];
+        s
+    };
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(1, false)), Some(16));
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(2, false)), Some(16));
+    // An access with an index adds the index times the V#'s stride (16 here): 3 * 16 + 8.
+    assert_eq!(stage(Some((8, 3))).proven_reach(0, &v(1, false)), Some(56));
+    assert_eq!(stage(None).proven_reach(0, &v(1, false)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(3, false)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(0, false)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(1, true)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(1, &v(1, false)), None);
+}
+
+/// The vertex binding of an attribute V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is the arena run
+/// the draw bound (`unchecked_runs`), whatever bytes the V# states; a V# that checks the offset binds its stated bytes.
+#[test]
+fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
+    use rdna::translate::fmtplan::{AttrFetch, Form, FormatPlan};
+    let stage = |oob: u8, run: Option<u64>| {
+        // Two records of 16 bytes (32 stated bytes for select 0 and 1), format 56 (4 bytes an element).
+        let v = Vsharp { base: 0x1000, stride: 16, num_records: 2, dst_sel: 0xFAC, format: 56, add_tid: false, oob_select: oob, raw: [0; 4] };
+        let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v)]);
+        let a = AttrFetch { pc: 0, res: 0, location: 0, class: rdna::translate::NumClass::Float, comps: 4, instance: false, base: None, offset: 0, own_format: None };
+        s.fmt = std::sync::Arc::new(FormatPlan { forms: vec![(0, Form::Attribute)], attrs: vec![a], ..Default::default() });
+        s.ring_buffer = true;
+        s.addressing.on = true;
+        s.unchecked_runs = run.map(|r| vec![(0, r)]).unwrap_or_default();
+        s
+    };
+    let placed = |base: u64, len: u64| (base == 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: 256, len });
+    let bound = |s: &StageIo| super::super::vtxin::of_stage(s, &super::super::fmtbuf::Limits::GUARANTEED, None, &placed, &|_| true, false).map(|i| i.buffers);
+    for oob in [1u8, 2] {
+        assert_eq!(bound(&stage(oob, Some(4096))), Ok(vec![(vk::Buffer::null(), 256, 4096)]), "oob {oob}");
+        // No memory behind the base: an empty binding (every lane named).
+        assert_eq!(bound(&stage(oob, Some(0))), Ok(vec![(vk::Buffer::null(), 256, 0)]), "oob {oob}");
+        assert_eq!(bound(&stage(oob, None)), Err(refusal::BUFFER_UNBOUNDED), "no run: oob {oob}");
+    }
+    assert_eq!(bound(&stage(0, None)), Ok(vec![(vk::Buffer::null(), 256, 32)]));
+}
+
+/// Vertex pulling (`vtxin`): a vertex fetch the vertex input unit cannot serve is not refused when the raw route has the V#'s layout: the
+/// resource is a raw buffer by device address (`VertexInput::raw`, the layout and the byte-position info block), its Locations are
+/// described by one-byte attributes of their class on one binding of no bytes, and the fetches the unit serves keep their input exactly.
+mod vertex_pulling {
+    use super::*;
+    use rdna::translate::fmtplan::{raw_word_of, AttrFetch, Form, FormatPlan};
+    use rdna::translate::NumClass;
+
+    const FLOAT4_8: u16 = 56; // four 8-bit components, one dword an element
+    fn attr(res: usize, location: u32, class: NumClass, offset: u32) -> AttrFetch {
+        AttrFetch { pc: location * 8, res, location, class, comps: 4, instance: false, base: None, offset, own_format: None }
+    }
+    fn stage(vs: Vec<Vsharp>, attrs: Vec<AttrFetch>) -> StageIo {
+        let n = vs.len();
+        let mut s = io(1, Vec::new(), vs.into_iter().map(Resolved::Buffer).collect());
+        s.fmt = std::sync::Arc::new(FormatPlan { forms: (0..n).map(|r| (r, Form::Attribute)).collect(), attrs, ..Default::default() });
+        s
+    }
+    fn v(base: u64, stride: u32, records: u32, format: u16) -> Vsharp {
+        Vsharp { base, stride, num_records: records, dst_sel: 0xFAC, format: format as u8, add_tid: false, oob_select: 0, raw: [0; 4] }
+    }
+    fn run(s: &StageIo, l: &super::super::super::fmtbuf::Limits, first: Option<u32>, offset: u64, raw_ok: bool) -> Result<super::super::super::vtxin::VertexInput, &'static str> {
+        let placed = move |base: u64, len: u64| (base >= 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: offset + (base - 0x1000), len });
+        super::super::super::vtxin::of_stage(s, l, first, &placed, &|_| true, raw_ok)
+    }
+    fn limits() -> super::super::super::fmtbuf::Limits {
+        super::super::super::fmtbuf::Limits::GUARANTEED
+    }
+
+    #[test]
+    fn a_fetch_the_unit_serves_is_the_unit_input_with_no_raw_resource() {
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 0, NumClass::Float, 4)]);
+        for raw_ok in [false, true] {
+            let i = run(&s, &limits(), Some(0), 256, raw_ok).unwrap();
+            assert!(i.raw.is_empty(), "raw_ok {raw_ok}");
+            assert_eq!(i.bindings.len(), 1);
+            assert_eq!(i.attrs.len(), 1);
+            assert_eq!(i.buffers, vec![(vk::Buffer::null(), 256 + 4, 128 - 4)]);
+        }
+    }
+
+    #[test]
+    fn a_stride_over_the_devices_limit_is_a_raw_resource_where_the_stage_reads_by_address() {
+        let big = limits().max_binding_stride + 4;
+        let s = stage(vec![v(0x1000, big, 4, FLOAT4_8)], vec![attr(0, 3, NumClass::Float, 0)]);
+        assert_eq!(run(&s, &limits(), Some(0), 256, false).map(|_| ()), Err("vertex_stride_over_limit"));
+        let i = run(&s, &limits(), Some(0), 256, true).unwrap();
+        let (layout, _) = raw_word_of(FLOAT4_8).unwrap();
+        assert_eq!(i.raw.len(), 1);
+        assert_eq!((i.raw[0].res, i.raw[0].layout, i.raw[0].info.stride, i.raw[0].info.count), (0, layout, big, 4));
+        // The Location is described by a one-byte attribute of its class on a binding of no bytes with stride 0.
+        assert_eq!(i.attrs.iter().map(|a| (a.location, a.format, a.offset)).collect::<Vec<_>>(), vec![(3, vk::Format::R8_UNORM, 0)]);
+        assert_eq!(i.bindings, vec![super::super::super::vtxin::Binding { binding: 0, stride: 0, instance: false }]);
+        assert_eq!(i.buffers, vec![(vk::Buffer::null(), 256, 0)]);
+    }
+
+    #[test]
+    fn each_refusal_of_the_vertex_input_unit_is_served_by_the_raw_route() {
+        let l = limits();
+        // A fetch of a class the V#'s format does not have (the code uses the float format's value as an integer).
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 0, NumClass::Uint, 0)]);
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_attr_class_mismatch"));
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!((i.raw.len(), i.attrs[0].format), (1, vk::Format::R8_UINT));
+        // An address that is not a multiple of the component size (a 4-byte component at byte 2 of a range at a multiple of 4).
+        let s = stage(vec![v(0x1000, 16, 8, 0x16)], vec![attr(0, 0, NumClass::Float, 2)]);
+        if let Err(why) = run(&s, &l, Some(0), 256, false) {
+            assert_eq!(why, "vertex_fetch_misaligned");
+            assert_eq!(run(&s, &l, Some(0), 256, true).map(|i| i.raw.len()), Ok(1));
+        }
+        // An instance-rate fetch whose first instance the draw does not know (the GPU reads the arguments).
+        let mut a = attr(0, 0, NumClass::Float, 0);
+        a.instance = true;
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![a]);
+        assert_eq!(run(&s, &l, None, 256, false).map(|_| ()), Err("vertex_first_instance"));
+        assert_eq!(run(&s, &l, None, 256, true).map(|i| i.raw.len()), Ok(1));
+        // An id plus a user word that is negative as an `i32`.
+        let mut a = attr(0, 0, NumClass::Float, 0);
+        a.base = Some(rdna::translate::export_class::IX_USER_BASE + 2);
+        let mut s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![a]);
+        s.sgpr_data[2] = 0xFFFF_FFFB;
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_base_negative"));
+        assert_eq!(run(&s, &l, Some(0), 256, true).map(|i| i.raw.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_class_of_no_one_kind_describes_all_three_locations_of_a_raw_resource() {
+        let big = limits().max_binding_stride + 4;
+        let s = stage(vec![v(0x1000, big, 4, FLOAT4_8)], vec![attr(0, 0, NumClass::Any, 0)]);
+        let i = run(&s, &limits(), Some(0), 256, true).unwrap();
+        assert_eq!(i.attrs.iter().map(|a| (a.location, a.format)).collect::<Vec<_>>(), vec![(0, vk::Format::R8_UNORM), (1, vk::Format::R8_SINT), (2, vk::Format::R8_UINT)]);
+    }
+
+    #[test]
+    fn more_bindings_than_the_device_takes_move_resources_to_the_raw_route_until_the_rest_fit() {
+        let mut l = limits();
+        l.max_bindings = 1;
+        let vs: Vec<_> = (0..2).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect();
+        let s = stage(vs, (0..2).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_input_over_limit"));
+        // The resources with the highest numbers go raw first; the one binding the device allows is then the fake attributes' (no bytes).
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!(i.raw.iter().map(|r| r.res).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(i.bindings.len(), 1);
+        assert_eq!(i.attrs.len(), 2);
+        // One binding is enough for the second resource when the first is the one the unit keeps: only the last goes raw.
+        let mut l = limits();
+        l.max_bindings = 2;
+        let s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!(i.raw.iter().map(|r| r.res).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(i.bindings.len(), 2);
+    }
+
+    /// The attributes count (`maxVertexInputAttributes`) is not lowered by the raw route in this build: a raw resource's Locations are still
+    /// described (a shader input with no attribute is undefined, Vulkan "Vertex Input Description"), so the refusal stays by name.
+    #[test]
+    fn more_attributes_than_the_device_takes_stay_refused_by_name() {
+        let mut l = limits();
+        l.max_attributes = 2;
+        let s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        for raw_ok in [false, true] {
+            assert_eq!(run(&s, &l, Some(0), 256, raw_ok).map(|_| ()), Err("vertex_input_over_limit"), "raw_ok {raw_ok}");
+        }
+    }
+
+    #[test]
+    fn a_format_with_no_form_keeps_the_name_the_unit_gave() {
+        use super::super::super::fmtbuf::{map, IDENTITY};
+        // (Every format the unit maps has a raw layout: what is left is a format neither route has, the block and odd packed layouts.)
+        let id = (0u16..128).find(|&id| rdna::format::gfx10(id).is_some() && map(id, IDENTITY).is_err() && raw_word_of(id).is_none()).expect("a format neither route has");
+        let s = stage(vec![v(0x1000, 16, 8, id)], vec![attr(0, 0, NumClass::Float, 0)]);
+        for raw_ok in [false, true] {
+            assert_eq!(run(&s, &limits(), Some(0), 256, raw_ok).map(|_| ()), Err("buffer_format_unsupported"), "raw_ok {raw_ok}");
+        }
+    }
+
+    #[test]
+    fn a_format_the_card_has_no_vertex_buffer_for_is_a_raw_resource() {
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 0, NumClass::Float, 0)]);
+        let placed = |base: u64, len: u64| (base >= 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: 256, len });
+        let none = |_: vk::Format| false;
+        let of = |raw_ok| super::super::super::vtxin::of_stage(&s, &limits(), Some(0), &placed, &none, raw_ok);
+        assert_eq!(of(false).map(|_| ()), Err("buffer_format_unsupported"));
+        let i = of(true).unwrap();
+        assert_eq!(i.raw.len(), 1);
+        assert_eq!(i.raw[0].layout, raw_word_of(FLOAT4_8).unwrap().0);
+    }
+
+    #[test]
+    fn a_base_that_is_not_a_dword_multiple_keeps_the_name() {
+        let big = limits().max_binding_stride + 4;
+        let s = stage(vec![v(0x1000, big, 4, FLOAT4_8)], vec![attr(0, 0, NumClass::Float, 0)]);
+        assert_eq!(run(&s, &limits(), Some(0), 258, true).map(|_| ()), Err("vertex_stride_over_limit"));
+    }
 }
 
 /// VUID-vkCmdDraw-None-08687: a draw binds the geometry stage too (null: the programs have none) when the device enables

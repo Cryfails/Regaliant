@@ -12,11 +12,12 @@
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
-use super::savefmt::RegSeed;
+use super::savefmt::{CpuVer, RegSeed};
 use super::submit::{Spine, Stop};
 use super::trace::TraceWriter;
 use super::{Counts, FlipSink, Skips, name};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -31,6 +32,54 @@ pub const PACKET_FETCH: usize = 32;
 const OVERRUN_DWORDS: u64 = 0x4000;
 /// Indirect-buffer nesting limit.
 const MAX_DEPTH: u32 = 8;
+
+/// The save hole kind of a page the CPU rewrote while the frame's submissions were read (`save.rs`).
+const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
+/// The page of `cpuv-<i>.bin`.
+const CPU_PAGE: u64 = 4096;
+
+/// The pages the CPU rewrote during a saved frame, as each submission saw them (`cpuv-<i>.bin`; the save tool keeps, per page,
+/// the bytes of every submission that read it). The command processor of the real machine reads a register table, a copy source
+/// or a branch word when its packet runs, so it reads the page as the CPU had written it by then; the save's blocks hold the
+/// page as its first reader saw it. A reader that has these takes such a word from the version of the submission it is in (the
+/// numbering of `issue::arena::submission_map`), as the capture's walk (`storecap::PageSwap`) and the stage decode
+/// (`guest.rs`) read the same pages. Only a page whose one save hole is `cpu_rewrote_between_reads` is read this way (the
+/// gate of both); a submission no version covers reads the frame-start bytes, as they do.
+pub struct CpuPages {
+    vers: Arc<Vec<CpuVer>>,
+    pages: HashSet<u64>,
+    subs: HashMap<(u32, u64), u32>,
+}
+
+impl CpuPages {
+    /// The pages of `vers` the gate lets through, with the submission numbering of the frame's trace. None when no page does.
+    pub fn new(vers: Arc<Vec<CpuVer>>, holes: &[(String, u64)], subs: HashMap<(u32, u64), u32>) -> Option<CpuPages> {
+        use super::issue::arena::{save_hole_besides_of, save_hole_of};
+        let pages: HashSet<u64> = vers
+            .iter()
+            .map(|v| v.page)
+            .filter(|&page| {
+                let r = GuestRange { base: page, len: CPU_PAGE };
+                save_hole_of(holes, r).is_some() && save_hole_besides_of(holes, r, REWROTE_KIND).is_none()
+            })
+            .collect();
+        (!pages.is_empty()).then_some(CpuPages { vers, pages, subs })
+    }
+
+    /// Whether a page of `[a, a + len)` is one a submission sees in versions.
+    fn touches(&self, a: u64, len: u64) -> bool {
+        let (first, last) = (a & !(CPU_PAGE - 1), (a + len.max(1) - 1) & !(CPU_PAGE - 1));
+        (first..=last).step_by(CPU_PAGE as usize).any(|p| self.pages.contains(&p))
+    }
+
+    /// The dword at `addr` in the version the submission `submit` of `queue` sees; None: the frame-start bytes are what it reads.
+    fn word(&self, queue: u32, submit: u64, addr: u64) -> Option<u32> {
+        if addr % 4 != 0 || !self.pages.contains(&(addr & !(CPU_PAGE - 1))) {
+            return None;
+        }
+        super::issue::arena::cpu_word_of(&self.vers, *self.subs.get(&(queue, submit))?, addr)
+    }
+}
 
 /// What a packet leaves the walk to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +220,9 @@ pub struct Reader {
     pub(super) in_wait_ns: u64,
     /// A stop ended this walk: every enclosing buffer ends too.
     abandon: bool,
+    /// The pages the CPU rewrote in a saved frame, as the submission of this reader sees them (`CpuPages`); None: the host's
+    /// memory is read as it is (the live reader, a trace replay).
+    pub cpu_pages: Option<Arc<CpuPages>>,
 }
 
 impl Reader {
@@ -208,6 +260,23 @@ impl Reader {
             cur_packet: 0,
             in_wait_ns: 0,
             abandon: false,
+            cpu_pages: None,
+        }
+    }
+
+    /// The dword at `a` the command processor reads now: a page the CPU rewrote in this frame is read as this submission saw it.
+    pub(super) fn cpu_rd32(&self, a: u64) -> u32 {
+        if let Some(w) = self.cpu_pages.as_ref().and_then(|c| c.word(self.queue, self.counts.submits, a)) {
+            return w;
+        }
+        self.host.rd32(a)
+    }
+
+    /// The qword at `a` the command processor reads now (`cpu_rd32`).
+    pub(super) fn cpu_rd64(&self, a: u64) -> u64 {
+        match &self.cpu_pages {
+            Some(c) if c.touches(a, 8) => u64::from(self.cpu_rd32(a)) | u64::from(self.cpu_rd32(a + 4)) << 32,
+            _ => self.host.rd64(a),
         }
     }
 
@@ -768,8 +837,10 @@ impl Reader {
                 crate::heapprobe::note_sh(self.host.rd32(a + 8 * i) & 0xFFFF, 1, self.cur_packet);
             }
         }
+        // A table on a page the CPU rewrote in this frame is read as this submission saw it, dword by dword.
+        let versioned = self.cpu_pages.as_ref().is_some_and(|c| c.touches(a, 8 * n as u64));
         // The whole table in one pass into the register array (the one `mapped` check is above).
-        if let Some(t) = self.host.view(a, 2 * n as u64) {
+        if let Some(t) = self.host.view(a, 2 * n as u64).filter(|_| !versioned) {
             let arr = self.regs.array_mut(space);
             for i in 0..n as usize {
                 if let Some(slot) = arr.get_mut((t.get(2 * i) & 0xFFFF) as usize) {
@@ -779,8 +850,8 @@ impl Reader {
             return;
         }
         for i in 0..n as u64 {
-            let o = self.host.rd32(a + 8 * i);
-            let v = self.host.rd32(a + 8 * i + 4);
+            let o = self.cpu_rd32(a + 8 * i);
+            let v = self.cpu_rd32(a + 8 * i + 4);
             self.regs.set(space, o & 0xFFFF, v);
         }
     }
@@ -829,7 +900,7 @@ impl Reader {
                 if readable && !self.before_cpu_read(cmp, 8) {
                     return Flow::Stop;
                 }
-                let pass = readable && compare((ctl >> 8) & 7, self.host.rd64(cmp) & mask, reference & mask);
+                let pass = readable && compare((ctl >> 8) & 7, self.cpu_rd64(cmp) & mask, reference & mask);
                 let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
                 let target = addr64(lo, hi);
                 let size = s & 0xF_FFFF;

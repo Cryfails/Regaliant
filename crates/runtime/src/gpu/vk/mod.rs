@@ -401,6 +401,9 @@ pub fn try_ctx() -> Option<&'static Ctx> {
     CTX.get()
 }
 
+/// Error messages the validation layer reported (`DS_VK_VALIDATION=1`): a device test checks it did not grow.
+pub static VALIDATION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 unsafe extern "system" fn debug_cb(
     sev: vk::DebugUtilsMessageSeverityFlagsEXT,
     _ty: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -413,6 +416,7 @@ unsafe extern "system" fn debug_cb(
     let what = CREATING.with(|c| c.borrow().clone());
     let msg = if what.is_empty() { msg.into_owned() } else { format!("{msg} [while creating {what}]") };
     if sev.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::error!("vulkan: {msg}");
     } else {
         crate::warn!("vulkan: {msg}");

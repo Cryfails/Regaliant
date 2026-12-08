@@ -29,6 +29,8 @@ use super::submit::{MAX_QUEUES, Spine};
 use ash::vk;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// Batches per queue that may be waiting to be read (two queries each).
 pub const PER_QUEUE: u64 = 64;
@@ -261,12 +263,12 @@ fn make() -> Option<GpuTime> {
     let bits_of = |f: u32| props.get(f as usize).map_or(0, |p| p.timestamp_valid_bits);
     let mut masks = [None; MAX_QUEUES];
     for (slot, m) in masks.iter_mut().enumerate() {
-        let family = if slot == 0 { Some(c.queue_family) } else { c.compute.as_ref().map(|k| k.family) };
-        let bits = family.map_or(0, bits_of);
+        // (Queue slot 0 is the graphics queue; every other slot runs on the compute family's queue, or on the graphics family when the device
+        // has no family of its own for compute.)
+        let family = if slot == 0 { c.queue_family } else { c.compute.as_ref().map_or(c.queue_family, |k| k.family) };
+        let bits = bits_of(family);
         if bits == 0 {
-            if slot == 0 || family.is_some() {
-                NO_BITS.lock().push(slot);
-            }
+            NO_BITS.lock().push(slot);
         } else {
             *m = Some(if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 });
         }
@@ -314,11 +316,16 @@ pub fn stamp(slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
 
 /// Reads the batches whose timeline value is done; the flips that are over and fully read are appended to `out`. Never waits.
 pub fn drain(spine: &Spine, out: &mut Vec<FlipGpu>) {
+    drain_with(&|slot| spine.done_value(slot), out);
+}
+
+/// [`drain`] with the queues' done values given (the device test has no spine).
+fn drain_with(done: &dyn Fn(usize) -> u64, out: &mut Vec<FlipGpu>) {
     let Some(g) = GPU.get().and_then(Option::as_ref) else { return };
     let dev = &crate::gpu::vk::ctx().device;
     let mut t = g.timer.lock();
     let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
-    t.drain(&|slot| spine.done_value(slot), &mut |first, buf| {
+    t.drain(done, &mut |first, buf| {
         // (NOT_READY is an answer, not a failure: the availability words say which queries hold a result.)
         let got = unsafe { dev.get_query_pool_results(g.pool, first, buf, flags) };
         got.is_ok() || got == Err(vk::Result::NOT_READY)
@@ -501,5 +508,63 @@ mod tests {
         assert_eq!(t.totals.unpaired, 1);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].batches[0], 0);
+    }
+
+    /// The real device (RPERF-G315): 200 batches on each queue family are stamped, submitted, and read once their value is done; none is lost,
+    /// unpaired or late, every span is read through the engine's own `stamp` and `drain`, and with the validation layer on
+    /// (`DS_VK_VALIDATION=1`) the layer reports nothing. A machine with no Vulkan device skips it (it prints why).
+    #[test]
+    fn device_200_batches_on_each_family_are_timed_with_no_loss_and_no_validation_error() {
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("gputime device test skipped: no Vulkan device ({e})");
+            return;
+        }
+        let c = crate::gpu::vk::ctx();
+        let errors_before = crate::gpu::vk::VALIDATION_ERRORS.load(Ordering::Relaxed);
+        stamp_probe_make();
+        let slots: Vec<(usize, bool)> = std::iter::once((0usize, false)).chain(c.compute.as_ref().map(|_| (1usize, true))).collect();
+        let family_of = |on_compute: bool| if on_compute { c.compute.as_ref().map_or(c.queue_family, |k| k.family) } else { c.queue_family };
+        for &(slot, on_compute) in &slots {
+            let ts_bits = unsafe { c.instance.get_physical_device_queue_family_properties(c.pdev) }[family_of(on_compute) as usize].timestamp_valid_bits;
+            let pool = unsafe { c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family_of(on_compute)).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.expect("pool");
+            let cb = unsafe { c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }.expect("cb")[0];
+            let fence = unsafe { c.device.create_fence(&vk::FenceCreateInfo::default(), None) }.expect("fence");
+            let before = GPU.get().and_then(Option::as_ref).map(|g| g.timer.lock().totals).expect("the timer was made");
+            for i in 1..=200u64 {
+                // (A value per batch, as the spine's timeline gives: they only grow.)
+                let value = before.batches[slot] + i;
+                unsafe {
+                    c.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
+                    c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+                }
+                stamp(slot, cb, false, value);
+                stamp(slot, cb, true, 0);
+                unsafe { c.device.end_command_buffer(cb).expect("end") };
+                c.submit_timeline_on(false, on_compute, &[cb], &[], &[], fence).expect("submit");
+                unsafe {
+                    c.device.wait_for_fences(&[fence], true, 10_000_000_000).expect("fence");
+                    c.device.reset_fences(&[fence]).expect("reset fence");
+                }
+                let mut out = Vec::new();
+                drain_with(&|s| if s == slot { value } else { 0 }, &mut out);
+            }
+            let after = GPU.get().and_then(Option::as_ref).map(|g| g.timer.lock().totals).expect("totals");
+            unsafe {
+                c.device.destroy_fence(fence, None);
+                c.device.destroy_command_pool(pool, None);
+            }
+            if ts_bits == 0 {
+                assert_eq!(after.batches[slot], before.batches[slot], "a family without timestamp bits is never stamped");
+                continue;
+            }
+            assert_eq!(after.batches[slot] - before.batches[slot], 200, "queue {slot}: all 200 batches are read");
+            assert_eq!((after.not_timed, after.unpaired, after.late), (before.not_timed, before.unpaired, before.late), "queue {slot}: none lost, unpaired or late");
+        }
+        assert_eq!(crate::gpu::vk::VALIDATION_ERRORS.load(Ordering::Relaxed), errors_before, "the validation layer reported an error (run with DS_VK_VALIDATION=1)");
+    }
+
+    /// Makes the device timer (the first `stamp` does it; a test that stamps no batch first calls this).
+    fn stamp_probe_make() {
+        assert!(get().is_some() || WHY_NOT.lock().is_some() || !NO_BITS.lock().is_empty(), "the timer is made or says why not");
     }
 }

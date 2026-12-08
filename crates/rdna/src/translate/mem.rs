@@ -3559,7 +3559,8 @@ impl Layers {
 /// the rounded slice (a sample's float is rounded to nearest even, as the layer of a Vulkan array coordinate is; a load's is an
 /// integer) lies in `0..layers` of the bound view, `layers` read from the image at run time (`OpImageQuerySizeLod`), so one
 /// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
-/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
+/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess; a lane on a null descriptor
+/// (no layers: an image table entry already named by its own hole) is not named twice. Cost: one size query, three
 /// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
 /// Returns the lane's in-range condition when the check is emitted: a store takes it as its write condition, so a lane the ring
 /// names writes nothing (the texel it would hit is one nothing defines) instead of relying on the device's out-of-bounds rule.
@@ -3598,6 +3599,11 @@ fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, vi
     let act = tr.active()?;
     let out = e(tr.b.logical_not(bt, None, in_range))?;
     let out = e(tr.b.logical_and(bt, None, out, act))?;
+    // A view of no layers is a null descriptor (robustness2 `nullDescriptor`: its size query returns 0; no image has fewer than one
+    // layer): a table entry the CPU left at the null slot, which the lane that selected it has already named (`table_entry`,
+    // `image_table_entry`). The guard names a slice outside an image there is, so it names nothing for no image.
+    let has_image = e(tr.b.i_not_equal(bt, None, layers, z))?;
+    let out = e(tr.b.logical_and(bt, None, out, has_image))?;
     let bits = tr.to_u(slice)?;
     let lu = tr.to_u(layers)?;
     tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))?;

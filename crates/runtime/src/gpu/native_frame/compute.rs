@@ -195,6 +195,11 @@ pub fn table_entries(ptr_form: bool, written: bool, bytes: Option<u64>) -> Resul
     }
 }
 
+/// The entries a table of a pointer whose length no code proves is resolved over: the translation's own table length. The table's
+/// real end is not known, so an entry the CPU cannot prove (a word the save does not hold, one a skipped command may have written)
+/// is left at the null slot and a lane that selects it appends `image_table_entry` to the ring: nothing past the real end is a guess.
+pub const UNPROVEN_TABLE_ENTRIES: u64 = tr::IMAGE_TABLE_LEN as u64;
+
 /// The detail of a refusal name that has none.
 pub const NO_DETAIL: u32 = u32::MAX;
 
@@ -1205,6 +1210,14 @@ pub(super) enum TableRead {
     Device(Vec<[Src; 8]>),
 }
 
+/// The bytes an image table through V# `v` holds. A V# that checks its range says them (`Vsharp::byte_size`); one that does not
+/// (OOB_SELECT 1 and 2, RDNA2 ISA 8.1, Table 35) states `NumRecords`, and the table is read over the bytes it states: an entry past them
+/// is the null slot, and a lane that selects it names itself to the refusal ring (`image_table_entry`), so no entry past the stated
+/// bytes is guessed.
+pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
+    if v.unchecked() { Some(v.extent()) } else { v.byte_size() }
+}
+
 /// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
 /// V#'s range check, or the length the analysis proved for a pointer; at most `tr::IMAGE_TABLE_MAX`, the most a command's block holds; a table whose length is not proven is refused by the name `table_entries` gives, never cut at a guess). The count
 /// does not depend on the contents, so a table a shader wrote is resolved over the same count. An entry is usable when its
@@ -1225,13 +1238,18 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
             }
         }
         let v = Vsharp::decode(&w);
-        (Addr::Known(v.base), 0, v.byte_size())
+        (Addr::Known(v.base), 0, table_vsharp_bytes(&v))
     };
     let first_addr = match &addr {
         Addr::Known(a) => *a + bias,
         Addr::Gpu(c) => c.base,
     };
-    let n = table_entries(ptr_form, res.written, bytes).map_err(|name| Why::at(name, first_addr))?;
+    // (A pointer table no code bounds is read leniently: see `UNPROVEN_TABLE_ENTRIES`.)
+    let (n, lenient) = match table_entries(ptr_form, res.written, bytes) {
+        Ok(n) => (n, false),
+        Err(refusal::IMAGE_TABLE_EXTENT) => (UNPROVEN_TABLE_ENTRIES, true),
+        Err(name) => return Err(Why::at(name, first_addr)),
+    };
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
     super::bindless::table_gate(n).map_err(|name| Why::at(name, first_addr))?;
     let on_device = match &addr {
@@ -1272,7 +1290,7 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
         for (j, dw) in d.iter_mut().enumerate() {
             match guest.word(a + 4 * j as u64) {
                 Ok(v) => *dw = v,
-                Err(e) if strict || e.verdict == refusal::DESC_NOT_PROVEN => return Err(e),
+                Err(e) if !lenient && (strict || e.verdict == refusal::DESC_NOT_PROVEN) => return Err(e),
                 Err(e) => {
                     why = Some(e.verdict);
                     break;
@@ -2030,7 +2048,12 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        (v.base, v.isa_bytes(), v.stride, v.index_limit())
+                        // A V# that does not check the byte offset (`Vsharp::unchecked`) is bound by the bytes it states when the program reads
+                        // by address with the refusal ring: a lane outside them names itself (`ADDR_RANGE_UNCHECKED`) and is never given a
+                        // guessed byte. Without the ring there is no way to name the lane, and the V# stays refused.
+                        // (A texel buffer view's lane is named by the translated load too: the bind word's `FMT_UNCHECKED`.)
+                        let by_extent = v.unchecked() && bindless && addressed && cx.ring != 0;
+                        (v.base, if by_extent { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
@@ -2039,6 +2062,10 @@ impl SeamCompute {
                     // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
                     // fixed layout has no ring: it keeps the refusal.
                     let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
+                    // A pointer with no memory behind it in the arena (not even four bytes) holds no byte the engine can bind: its extent is
+                    // zero, every lane that reaches through it names itself to the ring (`global_out_of_extent`) and reads 0, and the range is
+                    // the zero page's (as an empty V#'s is). Nothing is guessed about what the console has there.
+                    let size = if by_address && cx.io.arena.locate(GuestRange { base, len: 4 }).is_err() { Some(0) } else { size };
                     if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));
@@ -2086,6 +2113,7 @@ impl SeamCompute {
                         block[ai + 1] = (va >> 32) as u32;
                         block[ai + 2] = len as u32;
                         block[ai + 3] = u32::MAX;
+                        block[ai + 4] = if vsharp.is_some_and(|v| v.unchecked()) { tr::ADDR_RANGE_UNCHECKED } else { 0 };
                     }
                     // A formatted buffer is a texel buffer view (`fmtplan::Form::Texel`; a dispatch has no vertex input): the V#'s range in
                     // the V#'s format, checked by name before any view is made.
@@ -2116,7 +2144,7 @@ impl SeamCompute {
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
-                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead)))
+                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead, v.unchecked())))
                         }
                         (Ok(_), _, true) => None,
                     };

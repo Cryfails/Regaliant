@@ -312,6 +312,24 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
+    // A buffer whose V# does not check the byte offset (`ADDR_RANGE_UNCHECKED`, known when the command runs): a vector access past the
+    // bytes it states is no hardware out-of-range (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2), so the lane names itself. The
+    // range-kind word is read only by a lane that is out of range: an access inside its range costs nothing more. A scalar load
+    // (SMEM) takes the same rule: it uses only the V#'s base, stride and record count and ignores the other fields, OOB_SELECT included
+    // (ISA 7.2.1, "Reads using Buffer Constant"), and the ISA states no byte bound for it (m_size is a count the load hands to the
+    // cache read), so a dword past the bytes the V# states is a byte nothing proves: the lane names itself and reads 0.
+    if tr.ring_push.is_some() && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer) {
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| {
+            let kind = tr.addr_info(r, 4)?;
+            let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
+            let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
+            tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
+        })?;
+    }
     Ok((p, inr))
 }
 
@@ -1834,6 +1852,7 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
 
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
 fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+    name_unchecked_attribute(tr, ins, r, acc)?;
     let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
     let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
@@ -1913,6 +1932,72 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     Ok(())
 }
 
+/// A lane of a formatted access (`inr`: it is inside the range the engine bound) of a V# whose bind word has `FMT_UNCHECKED` that is outside
+/// it appends `buffer_unchecked_out_of_extent` to the refusal ring (`bytes`: its byte offset from the V#'s base, `r` the plan's resource).
+/// RDNA2 ISA 8.1, Table 35: OOB_SELECT 1 and 2 do not check the byte offset, so the console reads memory the engine did not bind.
+/// Cost: one compare per access, and for a lane outside the range one flag test.
+fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, bytes: Word, r: usize) -> R<()> {
+    if tr.ring_push.is_none() {
+        return Ok(());
+    }
+    let b = tr.t.bool_;
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(b, None, inr))?;
+    let out = e(tr.b.logical_and(b, None, out, act))?;
+    let rc = tr.u(r as u32);
+    tr.guarded(out, &mut |tr| {
+        let flag = tr.u(super::FMT_UNCHECKED);
+        let bits = e(tr.b.bitwise_and(tr.t.u32, None, bind_word, flag))?;
+        let set = e(tr.b.i_equal(tr.t.bool_, None, bits, flag))?;
+        tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, bytes, rc))
+    })
+}
+
+/// A vertex attribute of a V# whose bind word has `FMT_UNCHECKED`: the card's vertex input unit reads zero past the binding (Vulkan robust
+/// buffer access), where the console reads memory, so a lane whose element ends past the bytes the V# states names itself. The element is the
+/// instruction's index register (the hardware id, plus the user word the game adds: `fmtplan::AttrFetch::base`), the stride, the stated
+/// bytes and the element's bytes come from the info block (dwords 1, 2 and 3, written by the draw for such a V#; an MTBUF load's element
+/// is its own format's). One uniform flag test per attribute load, and for a flagged V# the byte arithmetic of the element.
+fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<()> {
+    if tr.ring_push.is_none() || !tr.spec.bindless {
+        return Ok(());
+    }
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+    let w = tr.sgpr_data(at)?;
+    let flag = tr.u(super::FMT_UNCHECKED);
+    let bits = e(tr.b.bitwise_and(u, None, w, flag))?;
+    let flagged = e(tr.b.i_equal(b, None, bits, flag))?;
+    let own = acc.own_format.and_then(|f| crate::format::gfx10(f)).map(|f| f.bytes());
+    let (offset, vaddr) = (acc.offset, ins.buf_vaddr() as u32);
+    tr.guarded(flagged, &mut |tr| {
+        let idx = tr.vreg(vaddr)?;
+        let idx = e(tr.b.u_convert(u64t, None, idx))?;
+        let stride = tr.res_info(r, 1)?;
+        let stride = e(tr.b.u_convert(u64t, None, stride))?;
+        let extent = tr.res_info(r, 2)?;
+        let extent = e(tr.b.u_convert(u64t, None, extent))?;
+        let start = e(tr.b.i_mul(u64t, None, idx, stride))?;
+        let bytes = match own {
+            Some(n) => tr.u64c(u64::from(n)),
+            None => {
+                let n = tr.res_info(r, 3)?;
+                e(tr.b.u_convert(u64t, None, n))?
+            }
+        };
+        let k = tr.u64c(u64::from(offset));
+        let end = e(tr.b.i_add(u64t, None, start, k))?;
+        let end = e(tr.b.i_add(u64t, None, end, bytes))?;
+        let inr = e(tr.b.u_less_than_equal(b, None, end, extent))?;
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let at_byte = e(tr.b.u_convert(u, None, start))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, at_byte, rc))
+    })
+}
+
 /// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
 /// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
 /// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
@@ -1957,10 +2042,17 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let fits = e(tr.b.u_greater_than(b, None, room, off))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    // A V# that does not check the byte offset (`FMT_UNCHECKED`): a lane outside the range the view holds names itself.
+    if let Some(w) = bind_word {
+        let bytes = e(tr.b.i_mul(u, None, at, stride))?;
+        name_unchecked_lane(tr, w, inr, bytes, r)?;
+    }
     let at = match bind_word {
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);
             let lead = e(tr.b.shift_right_logical(u, None, w, sh))?;
+            let lm = tr.u(super::FMT_LEAD_MASK);
+            let lead = e(tr.b.bitwise_and(u, None, lead, lm))?;
             e(tr.b.i_add(u, None, at, lead))?
         }
         None => at,

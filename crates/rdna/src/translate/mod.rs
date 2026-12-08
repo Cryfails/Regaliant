@@ -165,6 +165,14 @@ pub const FMT_SWIZZLE_SHIFT: u32 = 4;
 /// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
 pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
 pub const FMT_LEAD_SHIFT: u32 = 16;
+/// The bits of the lead field (bits `FMT_LEAD_SHIFT` to 30).
+pub const FMT_LEAD_MASK: u32 = 0x7FFF;
+/// Bit 31 of the bind word: the resource's V# does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2, `Vsharp::unchecked`).
+/// The engine binds the bytes the V# states (the view's range, or the vertex binding's size); an access past them reads 0 on the card's own
+/// bounds, which is not what the console does there (it reads memory), so a lane that leaves the bytes names itself to the refusal ring
+/// (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex attribute's lane is tested by the element it fetches: the stride, the stated bytes
+/// and the element's bytes are dwords 1, 2 and 3 of the resource's info block (written by the draw for such a V#).
+pub const FMT_UNCHECKED: u32 = 1 << 31;
 /// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
 pub const FMT_IDENTITY_SEL: u32 = 0xFAC;
 
@@ -1388,9 +1396,15 @@ pub fn table_slot(plan: &Plan, r: usize) -> u32 {
 }
 
 /// Dwords per resource in the address block (`Spec::addresses`): the
-/// address of the bound range (low, high dword), its size in bytes, and its
-/// first word in the written-bit map (`Spec::write_marks`).
-pub const ADDR_INFO_DWORDS: u32 = 4;
+/// address of the bound range (low, high dword), its size in bytes, its
+/// first word in the written-bit map (`Spec::write_marks`), and the range's
+/// kind ([`ADDR_RANGE_UNCHECKED`] or 0).
+pub const ADDR_INFO_DWORDS: u32 = 5;
+/// The range-kind word of an address entry (dword 4) when the buffer's V# does not check the byte offset (RDNA2 ISA 8.1,
+/// Table 35, OOB_SELECT 1 and 2): the range is the bytes the V# states, and a lane that leaves it is not out of range on the
+/// hardware (it reads memory there): it names itself to the refusal ring (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`) and
+/// reads 0 or drops its write, as the engine has nothing to give it.
+pub const ADDR_RANGE_UNCHECKED: u32 = 1;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
 /// table's.
@@ -1474,6 +1488,10 @@ pub mod ring {
     /// range the engine bound (from the pointer to the end of the memory the arena holds behind it): the load reads 0 and the store
     /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
     pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
+    /// An access through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2, `ADDR_RANGE_UNCHECKED`), outside the
+    /// bytes the V# states: the hardware reads or writes memory there, the engine bound only the stated range, so the load reads 0 and
+    /// the store is dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
+    pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = 28;
     /// The rounded slice a lane gave a 2D-array image instruction (DIM 5) is outside the layers of the view bound to the image, where
     /// the code does not prove it is 0 (`mem::slice_guard`): `addr` is the slice's bits, `extra` the view's layer count. The codes the
     /// ring holds are 1 to 3 and 16 to 27 here and 22 to 25 of `kernels` (the argument checks); 40 is no other code's, and leaves
@@ -3441,8 +3459,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // A bindless image table's refusals are appended to the GPU refusal ring through its device address.
     // A global pointer with no proven extent is bound as far as the arena holds memory behind it, and an access past that appends a
     // HOLE to the ring (`ring::CODE_GLOBAL_OUT_OF_EXTENT`) instead of reading 0 unseen (fixed layout with addresses only).
+    // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
+    // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
     // A 2D-array image instruction whose slice the code does not prove is 0 checks it against the view's layers (`mem::slice_guard`).
-    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z)));
+    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && (unproven_global(x) || x.kind == ResKind::Buffer))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z)));
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());

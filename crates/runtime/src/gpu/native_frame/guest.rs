@@ -15,11 +15,13 @@ pub(super) struct Why {
     pub(super) detail: Option<u32>,
     pub(super) hole: String,
     pub(super) addr: Option<u64>,
+    /// The levels and layers of the image the reader read (`Hole::span`).
+    pub(super) span: Option<super::issue::seam::Span>,
 }
 
 impl Why {
     pub(super) fn new(name: &'static str) -> Why {
-        Why { verdict: name, detail: None, hole: name.to_string(), addr: None }
+        Why { verdict: name, detail: None, hole: name.to_string(), addr: None, span: None }
     }
 
     pub(super) fn at(name: &'static str, addr: u64) -> Why {
@@ -27,7 +29,7 @@ impl Why {
     }
 
     pub(super) fn named(verdict: &'static str, hole: impl Into<String>, addr: u64) -> Why {
-        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr) }
+        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr), span: None }
     }
 
     pub(super) fn verdict(&self) -> Verdict {

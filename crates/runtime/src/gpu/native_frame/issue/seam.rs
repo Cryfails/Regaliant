@@ -96,11 +96,14 @@ pub struct Hole {
     /// (`image_contents_unproven`, `read_before_write` of a dispatch's image), or the first command that noted a write of
     /// the range read (`unrun_writer_read`). Printed as `detail <n>`.
     pub detail: Option<u32>,
+    /// The levels and layers of the surface the reader read (a dispatch's view of its T#, from `take_image`): the writer of what it read is
+    /// looked for among the bookings that intersect it (`Span::intersects`). Not printed.
+    pub span: Option<Span>,
 }
 
 impl Hole {
     pub fn new(name: impl Into<String>, addr: u64) -> Hole {
-        Hole { name: name.into(), addr, at: None, area: None, detail: None }
+        Hole { name: name.into(), addr, at: None, area: None, detail: None, span: None }
     }
 }
 
@@ -1302,6 +1305,37 @@ impl Span {
         self.lo <= l && l <= self.hi
     }
 
+    /// Whether the two spans of one surface share a level and a layer.
+    pub fn intersects(&self, o: &Span) -> bool {
+        let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
+        self.base == o.base && self.lo <= o.hi && o.lo <= self.hi && u64::from(self.first) < end(o) && u64::from(o.first) < end(self)
+    }
+
+    /// What of `self` the span `w` does not cover: up to four spans (the levels below and above `w`'s, then the layers below and above it
+    /// within the levels they share). `self` itself when they do not intersect; none when `w` covers it.
+    pub fn minus(&self, w: &Span) -> Vec<Span> {
+        if !self.intersects(w) {
+            return vec![*self];
+        }
+        let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
+        let clamp = |v: u64| v.min(u64::from(u32::MAX)) as u32;
+        let mut out = Vec::new();
+        if self.lo < w.lo {
+            out.push(Span { hi: w.lo - 1, ..*self });
+        }
+        if w.hi < self.hi {
+            out.push(Span { lo: w.hi + 1, ..*self });
+        }
+        let (lo, hi) = (self.lo.max(w.lo), self.hi.min(w.hi));
+        if self.first < w.first {
+            out.push(Span { lo, hi, count: w.first - self.first, ..*self });
+        }
+        if end(w) < end(self) {
+            out.push(Span { lo, hi, first: clamp(end(w)), count: clamp(end(self) - end(w)), ..*self });
+        }
+        out
+    }
+
     /// Whether `self` names every level and layer `o` names (the same surface).
     pub fn covers(&self, o: &Span) -> bool {
         let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
@@ -1614,22 +1648,13 @@ pub trait ImageStore {
         (0, 0)
     }
     /// A live engine, one store behind a short lock for every queue (`live::LockedImages`): the queue (`slot`) whose fetch follows (the
-    /// surface-taken-away flag starts clear). A reshape the fetch makes is judged against the surfaces the OTHER queues' calls hold
-    /// (`live_pin`). Nothing by default.
+    /// write ledger books its writes to that queue). Nothing by default.
     fn live_caller(&mut self, slot: usize) {
         let _ = slot;
     }
-    /// A live call of queue `slot` took the surface at `base` and uses its image until the call ends (`live_unpin`). Nothing by default.
-    fn live_pin(&mut self, slot: usize, base: u64) {
-        let _ = (slot, base);
-    }
-    /// The call of queue `slot` ended: every surface it pinned is free to be made larger or replaced. Nothing by default.
-    fn live_unpin(&mut self, slot: usize) {
-        let _ = slot;
-    }
-    /// Whether the fetch just made grew or replaced a surface another queue's call holds (taken: the flag is cleared). False by default.
-    fn live_reshape_hit(&mut self) -> bool {
-        false
+    /// A live engine's images across queues: an image a reshape replaces is buried there (`ImageLife::bury`). Nothing by default.
+    fn set_live_life(&mut self, life: Arc<super::super::imagelife::ImageLife>) {
+        let _ = life;
     }
     /// A live engine's record of its in-flight consumer calls: a retired image is freed only when no call that began before its
     /// retirement is still running (`lockstat::Flight`). Nothing by default.

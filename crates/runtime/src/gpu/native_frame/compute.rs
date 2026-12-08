@@ -2134,7 +2134,7 @@ impl SeamCompute {
         let mut grown = cx.images.grown();
         // The first read of memory a skipped command may have written (named after the loop, so that the refusals
         // the resources have of their own keep their names).
-        let mut unrun_read: Option<(&'static str, u64, Option<u32>)> = None;
+        let mut unrun_read: Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)> = None;
         // A store through a descriptor a shader of the frame wrote: where it writes is on the device only.
         let mut device_ranged = false;
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
@@ -2309,7 +2309,7 @@ impl SeamCompute {
                     block[info + 3] = limit;
                     if res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
-                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32)));
+                        unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32), None));
                         if run_all {
                             taints.push((refusal::UNRUN_WRITER_READ, base, cx.unrun.roots_or_unknown(placed.range)));
                         }
@@ -2327,7 +2327,7 @@ impl SeamCompute {
                                             "native_frame: dispatch save hole {kind} at {base:#x} q{} #{} program {program:016x} resource {i} {:?} bound {} bytes ({})",
                                             at.queue, at.seq, res.kind, placed.range.len, if size.is_some() { "the program's own address math or the V#'s range" } else { "the arena run behind the base" }
                                         );
-                                        notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
+                                        notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None, span: None });
                                         // (Run, with the hole named; under `--run-all` it is also a taint, as any read of what the save does not prove.)
                                         if run_all {
                                             taints.push((super::draw::save_kind_name(kind), base, Vec::new()));
@@ -2716,8 +2716,8 @@ impl SeamCompute {
                 // A command whose writes are not known precedes this one: nothing it reads is proven.
                 return Err(Why { detail: Some(cx.unrun.unknown().min(u64::from(u32::MAX)) as u32), ..Why::new(refusal::UNRUN_WRITER_READ) });
             }
-            if let Some((name, addr, level)) = unrun_read {
-                return Err(Why { detail: level, ..Why::at(name, addr) });
+            if let Some((name, addr, level, span)) = unrun_read {
+                return Err(Why { detail: level, span, ..Why::at(name, addr) });
             }
         }
         // A program with a loop gets a slot of the frame's watchdog buffer, zeroed once at the frame's first use.
@@ -3203,7 +3203,7 @@ impl DispatchConsumer for SeamCompute {
                 cx.unrun.taint_discard();
                 // Report only, before its own unknown writes are booked: every other reason it fails for.
                 let reasons = (cx.unrun.is_replay() && cx.io.holes.wants_reasons()).then(|| self.survey(at, d, program, regs, cx, &why));
-                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
+                cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail, span: why.span });
                 if let Some(r) = reasons {
                     cx.io.holes.also(r);
                 }
@@ -3242,7 +3242,7 @@ impl DispatchConsumer for SeamCompute {
         for (at, slot) in self.watchdog.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None, span: None });
             }
         }
     }
@@ -3592,7 +3592,7 @@ impl CsGpu for VkGpu {
 #[allow(clippy::too_many_arguments)]
 fn take_image(
     images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, w: &[u32; 8], written: bool, read: bool, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
-    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>,
+    bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, taints: &mut Vec<(&'static str, u64, Vec<u64>)>,
 ) -> Result<Surface, Why> {
     let t = Tsharp::decode(w);
     let surface = images.texture_used(io, w, written, uses).map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
@@ -3617,8 +3617,12 @@ fn take_image(
         v.dedup();
         v
     };
+    // The levels and layers the dispatch reads of the image (a storage view is its base level only): what a refused writer is matched against.
+    let (lo, hi) = if written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+    let (first_layer, layer_count) = super::images::texture_layers(w);
+    let view = super::issue::seam::Span { base: t.base, lo, hi, first: first_layer, count: layer_count };
     if bytes.is_some_and(|r| unrun.covers_memory(r)) {
-        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None));
+        unrun_read.get_or_insert((hole::READ_BEFORE_WRITE, t.base, None, Some(view)));
         if run_all {
             taints.push((hole::READ_BEFORE_WRITE, t.base, roots(t.base, bytes)));
         }
@@ -3627,10 +3631,9 @@ fn take_image(
     // as the surface's view is): the save proves them, or a command that ran wrote them this frame with no
     // refused or skipped writer since (a replay's record; a live engine runs every command and has none).
     // A read of anything else is refused by name with the first level.
-    let (lo, hi) = if written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
     if read && unrun.is_replay() {
         if let Some((name, level)) = images.unproven_contents(t.base, lo, hi, super::images::texture_layers(w)) {
-            unrun_read.get_or_insert((name, t.base, Some(level)));
+            unrun_read.get_or_insert((name, t.base, Some(level), Some(view)));
         }
         if run_all {
             if let Some((name, _, refused)) = images.unproven_contents_why(t.base, lo, hi, super::images::texture_layers(w)) {

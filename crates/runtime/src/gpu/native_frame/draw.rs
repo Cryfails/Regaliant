@@ -4387,7 +4387,7 @@ impl DrawLane {
             for n in names {
                 if self.named.insert((base, n.clone())) {
                     let area = cx.images.start_holes(base).into_iter().find(|h| &h.name == n).and_then(|h| h.area);
-                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None });
+                    cx.io.holes.hole(Hole { name: n.clone(), addr: base, at: None, area, detail: None, span: None });
                 }
             }
         };
@@ -4615,14 +4615,14 @@ impl DrawLane {
         // batch, which closes this queue's open one (`Recorder::image_use`), and a draw recorded into the closed buffer would be recorded
         // into an ended command buffer (Vulkan, vkEndCommandBuffer: it is ended when the batch is submitted). The barriers and layouts
         // a closed batch got are given back at its end (`imagelife`), so when the recording changed while the uses were declared they are
-        // all declared again in the new one, once; a second change, or another recording seen by a later call, refuses the draw.
+        // all declared again in the new one by the recorder itself (`Recorder::image_use` carries a command's earlier uses across a split, as it
+        // does for every command, once or as often as the waits close the batch); a recording that changes after the uses were declared (seen
+        // by `cmd()` below) refuses the draw.
         cx.io.rec.cmd();
         if let Some(n) = cx.io.rec.failed() {
             return Err(n);
         }
-        let mut seen_rec = cx.io.rec.recording();
-        let mut pass = 0;
-        loop {
+        {
             g.declared.clear();
             for n in needs {
                 match *n {
@@ -4671,16 +4671,11 @@ impl DrawLane {
                 // one layout (`rendering_layouts`), the form's.
                 cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
             }
-            let now = cx.io.rec.recording();
-            if now == seen_rec {
-                break;
-            }
-            pass += 1;
-            if pass >= 2 {
-                return Err(refusal::DRAW_BATCH_SPLIT);
-            }
-            seen_rec = now;
         }
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
+        }
+        let seen_rec = cx.io.rec.recording();
         let cb_now = cx.io.rec.cmd();
         if let Some(n) = cx.io.rec.failed() {
             return Err(n);
@@ -5003,7 +4998,7 @@ impl DrawLane {
         for (at, slot) in self.wd.slots.iter().zip(bytes.chunks_exact(WATCHDOG_SLOT_BYTES as usize)) {
             let word = |i: usize| u32::from_le_bytes([slot[4 * i], slot[4 * i + 1], slot[4 * i + 2], slot[4 * i + 3]]);
             if word(0) != 0 {
-                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None });
+                cx.io.holes.hole(Hole { name: LOOP_WATCHDOG_STOPPED.to_string(), addr: word(1) as u64 | (word(2) as u64) << 32, at: Some(*at), area: None, detail: None, span: None });
             }
         }
     }

@@ -25,7 +25,7 @@ use super::importrule::{self, Class};
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
-use super::imagelife::{BindlessReach, ImageLife, Need};
+use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
@@ -247,7 +247,7 @@ pub struct LiveArena {
     progress: Arc<dyn Progress>,
     pub(crate) mem: Mutex<Mem>,
     /// The engine's images across queues (`imagelife`): which are made, their home layout, which queue used them last.
-    life: ImageLife,
+    life: Arc<ImageLife>,
     /// What the unrun book says of a word, for the waits and the CPU hooks (leaf lock; never read under the book lock). Shared with
     /// `LiveShared`, which feeds it.
     pub(crate) words: Arc<super::wordbook::WordBook>,
@@ -282,7 +282,7 @@ impl LiveArena {
             win,
             progress,
             mem: Mutex::new(Mem::default()),
-            life: ImageLife::new(),
+            life: Arc::new(ImageLife::new()),
             words: Arc::new(Default::default()),
             fresh: Mutex::new(Vec::new()),
             fresh_any: std::sync::atomic::AtomicBool::new(false),
@@ -338,6 +338,11 @@ impl LiveArena {
     /// The engine's images across queues.
     pub fn life(&self) -> &ImageLife {
         &self.life
+    }
+
+    /// The same, shared (the image store buries replaced images in it).
+    pub fn life_arc(&self) -> Arc<ImageLife> {
+        self.life.clone()
     }
 
     fn pruned(&self) -> parking_lot::MutexGuard<'_, Mem> {
@@ -575,13 +580,8 @@ pub struct SpineRecorder {
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
     /// A command wrote through a descriptor a shader wrote since the last global barrier: the next image use starts with one.
     unbounded_owed: bool,
-    /// The command declared more uses than `PENDING_CAP` since its last `cmd()`: the ones past it are not kept, so a carry is refused by
-    /// name (`imagelife::CARRY_OVERFLOW`), never a silent loss of the carry.
-    pending_over: bool,
 }
 
-/// Most uses a command may declare before its `cmd()` (a command that never fetches its command buffer does not grow the lists).
-const PENDING_CAP: usize = 4096;
 /// Most times a carry starts over because a later use of the same command needs another wait (never expected above one or two).
 const CARRY_MAX: usize = 64;
 
@@ -616,7 +616,6 @@ impl SpineRecorder {
             pending_images: Vec::new(),
             pending_bufs: Vec::new(),
             unbounded_owed: false,
-            pending_over: false,
         }
     }
 
@@ -683,8 +682,15 @@ impl SpineRecorder {
         self.hazards.reset();
         self.pending_images.clear();
         self.pending_bufs.clear();
-        self.pending_over = false;
         Ok(cb)
+    }
+
+    /// A consumer call (a command the reader hands the engine) begins: the uses the lists hold are a command's that never took its command
+    /// buffer (it was skipped or refused after declaring some), so they are dropped. A command's list is then its own uses and nothing
+    /// else, however many it declares, and a carry is exact (one Vec clear per call).
+    pub fn begin_call(&mut self) {
+        self.pending_images.clear();
+        self.pending_bufs.clear();
     }
 
     /// Records the waits `need` names on the device (no CPU wait), for a use `u` of an image (None: a command through a descriptor a
@@ -728,8 +734,8 @@ impl SpineRecorder {
     }
 
     /// Claims `image` for a use `u` in the open batch (which has its command buffer). Ok: the barrier the use needs before it.
-    /// Err: another queue's use is not covered (nothing was claimed).
-    fn claim_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) -> Result<Option<ImgStep>, Vec<Need>> {
+    /// Err: another queue's use is not covered (nothing was claimed: `Refuse::Need`), or the image was replaced by a reshape (`Refuse::Buried`).
+    fn claim_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) -> Result<Option<ImgStep>, Refuse> {
         let (spine, slot) = (&*self.spine, self.slot);
         let step = self.arena.life().enter(slot, image, aspect, u, spine.open_value(slot), &|s, v| spine.covered(slot, s, v))?;
         self.hazards.note_image(u);
@@ -741,11 +747,6 @@ impl SpineRecorder {
     /// its own the batch closes again and the carry starts over. Cost: nothing without a split; with one, one claim per use the
     /// command had declared.
     fn carry(&mut self) -> bool {
-        if self.pending_over {
-            self.arena.life().stats().carry_overflow.fetch_add(1, Ordering::Relaxed);
-            self.failed.set(Some(super::imagelife::CARRY_OVERFLOW));
-            return false;
-        }
         if self.pending_images.is_empty() && self.pending_bufs.is_empty() {
             return true;
         }
@@ -759,7 +760,8 @@ impl SpineRecorder {
             for (image, aspect, u) in self.pending_images.clone() {
                 match self.claim_image(image, aspect, u) {
                     Ok(step) => steps.extend(step.map(|s| (image, aspect, s))),
-                    Err(need) => {
+                    Err(Refuse::Buried) => return self.refuse_buried(),
+                    Err(Refuse::Need(need)) => {
                         // What is claimed so far is recorded before the wait closes the batch (its images then go home from the
                         // layouts recorded here).
                         if !steps.is_empty() {
@@ -823,8 +825,9 @@ impl SpineRecorder {
                     }
                     return true;
                 }
+                Err(Refuse::Buried) => return self.refuse_buried(),
                 // Another queue claimed the image between the look and the claim: wait for it, then ask again.
-                Err(need) => match self.wait_for(&need, Some(u)) {
+                Err(Refuse::Need(need)) => match self.wait_for(&need, Some(u)) {
                     Ok(true) => {
                         if !self.carry() {
                             return false;
@@ -840,6 +843,12 @@ impl SpineRecorder {
         false
     }
 
+    /// A use of an image a reshape replaced (`ImageLife::bury`): the command is refused by name (the use was counted by the image table).
+    fn refuse_buried(&mut self) -> bool {
+        self.failed.set(Some(super::imagelife::USED_AFTER_RESHAPE));
+        false
+    }
+
     /// The batches of other queues a command through a descriptor a shader wrote is not yet ordered after.
     fn unbounded_needs(&self) -> Vec<Need> {
         let (spine, slot) = (&*self.spine, self.slot);
@@ -852,7 +861,6 @@ impl Recorder for SpineRecorder {
         // The command has declared its uses; what it declares from here is the next command's.
         self.pending_images.clear();
         self.pending_bufs.clear();
-        self.pending_over = false;
         self.begin().unwrap_or_else(vk::CommandBuffer::null)
     }
 
@@ -867,11 +875,7 @@ impl Recorder for SpineRecorder {
     fn buffer_use(&mut self, b: BufRef, u: Use) {
         let kind = if u == Use::Write { crate::heapprobe::KIND_SHADER } else { crate::heapprobe::KIND_TRANSFER };
         if self.use_buffer(b, u, true, kind).is_some() {
-            if self.pending_bufs.len() >= PENDING_CAP {
-                self.pending_over = true;
-            } else {
-                self.pending_bufs.push((b, u, true, kind));
-            }
+            self.pending_bufs.push((b, u, true, kind));
         }
     }
 
@@ -887,11 +891,7 @@ impl Recorder for SpineRecorder {
         if !self.declare_image(image, aspect, u) {
             return;
         }
-        if self.pending_images.len() >= PENDING_CAP {
-            self.pending_over = true;
-        } else {
-            self.pending_images.push((image, aspect, u));
-        }
+        self.pending_images.push((image, aspect, u));
     }
 
     /// A command through a descriptor a shader wrote may read or write any image: it waits for every other queue's newest batch that
@@ -1211,6 +1211,8 @@ impl HoleLog {
 pub struct First {
     pub name: &'static str,
     pub detail: Option<u32>,
+    /// The levels and layers a reader read (`Hole::span`).
+    pub span: Option<Span>,
     pub addr: u64,
     pub surface: u64,
 }
@@ -1231,7 +1233,7 @@ impl HoleSink for LiveHoles {
             crate::info!("NFRAME LIVE {h}");
         }
         if self.1.is_none() {
-            self.1 = Some(First { name, detail: h.detail, addr: h.addr, surface: h.area.as_ref().map_or(h.addr, |a| a.surface) });
+            self.1 = Some(First { name, detail: h.detail, span: h.span, addr: h.addr, surface: h.area.as_ref().map_or(h.addr, |a| a.surface) });
         }
         self.0.lock().note(name, 1);
     }
@@ -1257,10 +1259,6 @@ pub trait DrawSkip {
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
         self.skip(at, c, cx, name::LIVE_DRAW_NOT_RUN)
     }
-    /// Whether the lane has a draw group open: the group draws into surfaces after the call that began it, so they stay pinned.
-    fn holds_surfaces(&self) -> bool {
-        false
-    }
     /// A dispatch on the gfx queue follows: the open rendering instance ends and the lane's state of the batch is dropped.
     fn close(&mut self) {}
     /// The gfx queue's flip.
@@ -1282,10 +1280,6 @@ impl DrawSkip for DrawLane {
 
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
         super::issue::seam::DrawConsumer::draw(self, at, c, cx)
-    }
-
-    fn holds_surfaces(&self) -> bool {
-        self.is_open()
     }
 
     fn close(&mut self) {
@@ -1531,22 +1525,35 @@ impl RefusedRing {
         }
     }
 
-    /// Work was recorded into `w` (levels and layers of a surface): the bookings it covers end, since what they left unwritten is written.
+    /// Work was recorded into `w` (levels and layers of a surface): the part of each booking it covers ends, since what that part left
+    /// unwritten is written; what it does not cover stays booked (a booking is split into the parts left, up to four, all of its writer).
     fn clear_written(&mut self, w: &Span) {
         if let Some(list) = self.img.get_mut(&w.base) {
-            list.retain(|(s, _)| !w.covers(s));
+            if list.iter().any(|(s, _)| s.intersects(w)) {
+                let old = std::mem::take(list);
+                for (s, e) in old {
+                    list.extend(s.minus(w).into_iter().map(|p| (p, e)));
+                }
+                // (Past the cap the oldest bookings go, counted.)
+                while list.len() > IMG_SPANS {
+                    if let Some(i) = list.iter().enumerate().min_by_key(|(_, e)| e.1.id).map(|(i, _)| i) {
+                        list.swap_remove(i);
+                        self.img_dropped += 1;
+                    }
+                }
+            }
             if list.is_empty() {
                 self.img.remove(&w.base);
             }
         }
     }
 
-    /// The booked writer of the surface at `base` (or of the surface its hole's area names): the link a reader of it carries. `level`: the
-    /// level the reader named (a reader that names none matches any); the newest booking of a part that holds it.
-    fn image_link(&self, base: u64, surface: u64, level: Option<u32>) -> Option<Link> {
+    /// The booked writer of the surface at `base` (or of the surface its hole's area names): the link a reader of it carries. `read`: the
+    /// levels and layers the reader read (a reader that names none matches any); the newest booking whose part intersects it.
+    fn image_link(&self, base: u64, surface: u64, read: Option<Span>) -> Option<Link> {
         [base, surface].into_iter().find_map(|b| {
             let list = self.img.get(&b)?;
-            list.iter().filter(|(s, _)| level.is_none_or(|l| s.has_level(l))).max_by_key(|(_, e)| e.id).map(|(_, e)| Link::Image { base: b, id: e.id })
+            list.iter().filter(|(s, _)| read.is_none_or(|r| s.intersects(&Span { base: b, ..r }))).max_by_key(|(_, e)| e.id).map(|(_, e)| Link::Image { base: b, id: e.id })
         })
     }
 
@@ -1696,6 +1703,7 @@ impl LiveShared {
         let flight = Arc::new(Flight::default());
         let mut images = images;
         images.set_live_flight(flight.clone());
+        images.set_live_life(arena.life_arc());
         Arc::new(LiveShared {
             arena,
             shaders,
@@ -1857,9 +1865,13 @@ impl LiveShared {
         let mut ring = self.ring.lock();
         if let (true, Some(f)) = (reader, first) {
             r.writer = if is_image_reader(name) {
-                // (A reader of `image_contents_unproven` or `read_before_write` names the first level nothing proved in its detail, `Hole::detail`.)
-                let level = if name == hole::READ_BEFORE_WRITE || name == hole::IMAGE_CONTENTS_UNPROVEN { f.detail } else { None };
-                ring.image_link(f.addr, f.surface, level).or(mem.map(Link::Rseq)).or(Some(Link::Unbooked { addr: f.addr }))
+                // (A reader of an image names the levels and layers it read, `Hole::span`; one that names only the first level nothing
+                // proved, `Hole::detail`, is matched on that level alone.)
+                let read = f.span.or_else(|| {
+                    let l = if name == hole::READ_BEFORE_WRITE || name == hole::IMAGE_CONTENTS_UNPROVEN { f.detail } else { None };
+                    l.map(|l| Span { base: f.addr, lo: l, hi: l, first: 0, count: u32::MAX })
+                });
+                ring.image_link(f.addr, f.surface, read).or(mem.map(Link::Rseq)).or(Some(Link::Unbooked { addr: f.addr }))
             } else if is_memory_reader(name) {
                 mem.map(Link::Rseq)
             } else {
@@ -1965,11 +1977,10 @@ impl LiveShared {
             }
         }
         format!(
-            "NFRAME LIVE LOCKS world_takes=0 {} {} {} flips={flips} flip_ms_mean={flip_ms_mean:.3}{rec} surface_reshape_in_use={} ebr_deferred={} draw_lanes_made={}",
+            "NFRAME LIVE LOCKS world_takes=0 {} {} {} flips={flips} flip_ms_mean={flip_ms_mean:.3}{rec} ebr_deferred={} draw_lanes_made={}",
             st.img.text("img"),
             st.book_r.text("book_r"),
             st.book_w.text("book_w"),
-            lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed),
             lockstat::EBR_DEFERRED.load(Ordering::Relaxed),
             self.counts.draw_lanes.load(Ordering::Relaxed)
         )
@@ -1982,13 +1993,15 @@ impl LiveShared {
 }
 
 /// The image store behind its own short lock, as one queue's [`ImageStore`]: every method takes the lock, forwards to the store and
-/// lets go (the lock is held for one method, never across a consumer call). The fetches (a texture, a target) also pin the surface they
-/// return for the queue's call (`ImageStore::live_pin`), and `release` ends the call's pins in one take. The queue's recorder is the
-/// caller's own (`Io`), so a method that records takes this lock inside the recorder's.
+/// lets go (the lock is held for one method, never across a consumer call). A surface another queue's reshape replaces while this queue's
+/// call holds it is not refused here: the reshape is ordered on the GPU (the copy waits for every queue's recorded use of the old image),
+/// the old image is buried, and a later use of it by this call is refused by name (`surface_used_after_reshape`, `imagelife`). The queue's
+/// recorder is the caller's own (`Io`), so a method that records takes this lock inside the recorder's.
 pub struct LockedImages {
     shared: Arc<LiveShared>,
     slot: usize,
-    pinned: bool,
+    /// The call fetched a surface (the store lists the ones it fetched for writing, `take_attempted`).
+    fetched: bool,
     /// The call named a surface a refused or skipped writer would have written (the store lists it for the host's book).
     touched: bool,
     /// The surface spans the last finished call fetched for writing or would have written, and the ones its recorded work went into
@@ -1999,22 +2012,18 @@ pub struct LockedImages {
 
 impl LockedImages {
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, pinned: false, touched: false, attempts: Vec::new(), wrote: Vec::new() }
+        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new() }
     }
 
-    /// The consumer call ended, in one take of the image store (none when the call touched no surface): the surfaces it pinned may be made
-    /// larger or replaced by another queue (unless `keep_pins`: an open draw group still draws into them, see `DrawSkip::holds_surfaces`),
-    /// and the bases it fetched for writing or would have written are listed (`attempted`).
-    pub fn finish(&mut self, keep_pins: bool) {
+    /// The consumer call ended, in one take of the image store (none when the call touched no surface): the bases it fetched for writing or
+    /// would have written are listed (`attempted`).
+    pub fn finish(&mut self) {
         self.attempts.clear();
         self.wrote.clear();
-        if self.pinned || self.touched {
+        if self.fetched || self.touched {
             let mut g = self.shared.lock_images();
-            if self.pinned && !keep_pins {
-                g.0.live_unpin(self.slot);
-                self.pinned = false;
-            }
             g.0.take_attempted(self.slot, &mut self.attempts, &mut self.wrote);
+            self.fetched = false;
             self.touched = false;
         }
     }
@@ -2029,26 +2038,17 @@ impl LockedImages {
         &self.wrote
     }
 
-    /// The consumer call ended (the surfaces it pinned may be made larger or replaced by another queue).
+    /// The consumer call ended.
     pub fn release(&mut self) {
-        self.finish(false);
+        self.finish();
     }
 
-    /// A fetch's answer: a surface another queue's call holds that the fetch made larger or replaced is named, else the surface is pinned.
-    fn fetched(slot: usize, pinned: &mut bool, g: &mut dyn ImageStore, r: Result<Surface, &'static str>) -> Result<Surface, &'static str> {
-        let hit = g.live_reshape_hit();
-        match r {
-            Ok(_) if hit => {
-                super::lockstat::RESHAPE_IN_USE.fetch_add(1, Ordering::Relaxed);
-                Err(super::images::name::SURFACE_RESHAPE_IN_USE)
-            }
-            Ok(s) => {
-                g.live_pin(slot, s.base);
-                *pinned = true;
-                Ok(s)
-            }
-            Err(e) => Err(e),
+    /// A fetch's answer: a surface it returns marks the call as one that fetched.
+    fn fetched(fetched: &mut bool, r: Result<Surface, &'static str>) -> Result<Surface, &'static str> {
+        if r.is_ok() {
+            *fetched = true;
         }
+        r
     }
 }
 
@@ -2057,14 +2057,14 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
         let r = g.0.texture(io, tsharp, write);
-        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+        Self::fetched(&mut self.fetched, r)
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
         let r = g.0.texture_used(io, tsharp, write, uses);
-        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+        Self::fetched(&mut self.fetched, r)
     }
 
     fn set_run_all(&mut self, on: bool) {
@@ -2079,7 +2079,7 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
         let r = g.0.texture_copy(io, tsharp, uses);
-        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+        Self::fetched(&mut self.fetched, r)
     }
 
     fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
@@ -2090,14 +2090,14 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
         let r = g.0.color_target(io, regs, slot);
-        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+        Self::fetched(&mut self.fetched, r)
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
         let mut g = self.shared.lock_images();
         g.0.live_caller(self.slot);
         let r = g.0.depth_target(io, regs);
-        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+        Self::fetched(&mut self.fetched, r)
     }
 
     fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
@@ -2439,12 +2439,7 @@ impl LiveCp for LiveQueue {
             // The draw lane's frame (L4): its instance and state are dropped (the batch ended at the flip) and its device moves to the next
             // frame's resources, once the device has finished them.
             if let Some(SendDraw(draw)) = self.draw.lock().as_mut() {
-                let held = draw.holds_surfaces();
                 draw.flip();
-                if held {
-                    // (The group the lane held is over: its surfaces may be made larger or replaced again.)
-                    self.shared.lock_images().0.live_unpin(self.slot);
-                }
             }
             // Holes past the line cap: one totals line per flip (a lock of the leaf map and nothing else when there were none).
             if let Some(line) = TOTALS.take_line(crate::gpu::FRAMES.load(Ordering::Relaxed)) {
@@ -2498,16 +2493,12 @@ impl DispatchSink for LiveDispatch {
         if self.gfx {
             // (L4: a dispatch on the gfx queue ends the open rendering instance and drops the draw lane's batch state first.)
             if let Some(SendDraw(draw)) = self.draw.lock().as_mut() {
-                let held = draw.holds_surfaces();
                 draw.close();
-                if held {
-                    // (The group the lane held is over: its surfaces may be made larger or replaced again.)
-                    sh.lock_images().0.live_unpin(self.slot);
-                }
             }
         }
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
+        rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
@@ -2515,7 +2506,7 @@ impl DispatchSink for LiveDispatch {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
-        self.images.finish(false);
+        self.images.finish();
         let (skipped, why) = match &verdict {
             Verdict::Done => (false, "dispatch_not_run"),
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
@@ -2530,12 +2521,13 @@ impl DispatchSink for LiveDispatch {
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
+        rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
         {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             self.consumer.skipped_before(at, addr, regs, why, &mut cx);
         }
-        self.images.finish(false);
+        self.images.finish();
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
         sh.call_time(self.slot);
     }
@@ -2577,6 +2569,7 @@ impl CommandHook for LiveDraws {
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
+        rec.begin_call();
         let mut holes = LiveHoles::new(self.holes.clone());
         let mut lane = self.draw.lock();
         if lane.is_none() {
@@ -2592,7 +2585,6 @@ impl CommandHook for LiveDraws {
         }
         let mut fallback = name::LIVE_DRAW_NOT_RUN;
         let mut skipped = true;
-        let mut group_open = false;
         if let Some(SendDraw(draw)) = lane.as_mut() {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
@@ -2619,12 +2611,11 @@ impl CommandHook for LiveDraws {
             } else {
                 DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
             }
-            group_open = draw.holds_surfaces();
         }
         drop(lane);
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
-        self.images.finish(group_open);
+        self.images.finish();
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(&at), 0, holes.1, fallback, skipped);
         sh.call_time(self.slot);
     }
@@ -3600,6 +3591,28 @@ mod tests {
         }
     }
 
+    /// A store that serves every texture fetch with a surface of that base (no image).
+    #[derive(Default)]
+    struct PinStore;
+
+    impl ImageStore for PinStore {
+        fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+            Ok(Surface { base: u64::from(t[0]), image: vk::Image::null(), view: vk::ImageView::null(), format: vk::Format::UNDEFINED, extent: vk::Extent3D::default(), aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR })
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+    }
+
     struct NoShaders;
 
     impl ComputeStore for NoShaders {
@@ -4135,7 +4148,7 @@ mod tests {
     // ---- the chain a STOP names: a reader of a surface or range is followed to the command that would have written its input ----
 
     fn first(name: &'static str, addr: u64) -> Option<First> {
-        Some(First { name, detail: None, addr, surface: addr })
+        Some(First { name, detail: None, span: None, addr, surface: addr })
     }
 
     /// One consumer call booked: `bases` are what it fetched for writing, `would` the ranges it noted as written by an unrun command.
@@ -4205,22 +4218,54 @@ mod tests {
         let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0 };
         let mut ring = RefusedRing::default();
         let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
+        let lvl = |l: u32| Span { base: 0x7000, lo: l, hi: l, first: 0, count: u32::MAX };
         ring.book(None, rf(0), &[part(0, 0, 0, 1)]); // booking 1: level 0, layer 0
         ring.book(None, rf(0), &[part(2, 2, 0, 1)]); // booking 2: level 2, layer 0
-        let link = |l: Option<u32>| ring.image_link(0x7000, 0x7000, l);
+        let link = |l: Option<u32>| ring.image_link(0x7000, 0x7000, l.map(|l| Span { base: 0x7000, lo: l, hi: l, first: 0, count: u32::MAX }));
         assert_eq!(link(Some(0)), Some(Link::Image { base: 0x7000, id: 1 }), "level 0 names the first writer, not the later refusal of level 2");
         assert_eq!(link(Some(2)), Some(Link::Image { base: 0x7000, id: 2 }));
         assert_eq!(link(Some(1)), None, "no booking holds level 1");
         assert_eq!(link(None), Some(Link::Image { base: 0x7000, id: 2 }), "a reader that names no level gets the newest booking");
         // A recorded write over level 0, layer 0 ends booking 1 and nothing else; one over level 2 of layer 1 covers neither.
         ring.clear_written(&part(2, 2, 1, 1));
-        assert_eq!(ring.image_link(0x7000, 0x7000, Some(2)), Some(Link::Image { base: 0x7000, id: 2 }));
+        assert_eq!(ring.image_link(0x7000, 0x7000, Some(lvl(2))), Some(Link::Image { base: 0x7000, id: 2 }));
         ring.clear_written(&part(0, 1, 0, 2));
-        assert_eq!(ring.image_link(0x7000, 0x7000, Some(0)), None, "booking 1 is cleared");
-        assert_eq!(ring.image_link(0x7000, 0x7000, Some(2)), Some(Link::Image { base: 0x7000, id: 2 }), "booking 2 stays: its level was not written");
+        assert_eq!(ring.image_link(0x7000, 0x7000, Some(lvl(0))), None, "booking 1 is cleared");
+        assert_eq!(ring.image_link(0x7000, 0x7000, Some(lvl(2))), Some(Link::Image { base: 0x7000, id: 2 }), "booking 2 stays: its level was not written");
         ring.clear_written(&Span::whole(0x7000));
         assert_eq!(ring.image_link(0x7000, 0x7000, None), None);
         assert!(ring.img.is_empty());
+    }
+
+    /// A reader names the levels and layers it read: the link goes to the newest booking whose part intersects them (a layer is matched, not
+    /// only a level), and a recorded write clears only the part it covers: the rest of the booking still links.
+    #[test]
+    fn live_chain_a_reader_span_matches_layers_and_a_partial_write_clears_only_its_part() {
+        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0 };
+        let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
+        let mut ring = RefusedRing::default();
+        ring.book(None, rf(0), &[part(0, 1, 0, 2)]); // booking 1: levels 0..1, layers 0 and 1
+        ring.book(None, rf(0), &[part(0, 1, 2, 1)]); // booking 2: levels 0..1, layer 2
+        let read = |lo, hi, first, count| ring.image_link(0x7000, 0x7000, Some(part(lo, hi, first, count)));
+        assert_eq!(read(0, 0, 1, 1), Some(Link::Image { base: 0x7000, id: 1 }), "layer 1 is booking 1's, not the newer one's");
+        assert_eq!(read(1, 1, 2, 1), Some(Link::Image { base: 0x7000, id: 2 }));
+        assert_eq!(read(0, 1, 0, 3), Some(Link::Image { base: 0x7000, id: 2 }), "a read of every layer meets both: the newest");
+        assert_eq!(read(2, 3, 0, 3), None, "no booking holds levels 2..3");
+        // A recorded write over level 0 of layer 1 only: booking 1 keeps level 1 of layer 1 and every level of layer 0.
+        ring.clear_written(&part(0, 0, 1, 1));
+        let read = |lo, hi, first, count| ring.image_link(0x7000, 0x7000, Some(part(lo, hi, first, count)));
+        assert_eq!(read(0, 0, 1, 1), None, "the written part no longer links");
+        assert_eq!(read(1, 1, 1, 1), Some(Link::Image { base: 0x7000, id: 1 }));
+        assert_eq!(read(0, 0, 0, 1), Some(Link::Image { base: 0x7000, id: 1 }));
+        // A chain still follows the id to the booked command.
+        assert!(ring.img.get(&0x7000).is_some_and(|l| l.iter().filter(|(_, e)| e.id == 1).count() >= 2), "booking 1 is in parts");
+        // More parts than the cap drop the oldest, counted.
+        for i in 0..40u32 {
+            ring.book(None, rf(0), &[part(5 + i, 5 + i, 0, 1)]);
+        }
+        let n = ring.img.get(&0x7000).map_or(0, Vec::len);
+        assert!(n <= IMG_SPANS, "{n}");
+        assert!(ring.img_dropped > 0);
     }
 
     #[test]
@@ -4232,7 +4277,7 @@ mod tests {
         call(&r, 0, Some(&at(1000, 0x10, 9)), first(hole::STORE_MISS, 0x10), "dispatch_not_run", true, &[], &[GuestRange { base: a, len: 0x80 }]);
         call(&r, 1, Some(&at(1001, 0x20, 9)), first(name::LIVE_DRAW_NOT_RUN, 0x20), name::LIVE_DRAW_NOT_RUN, true, &[], &[GuestRange { base: c, len: 0x80 }]);
         // The reader (slot 0, number 12) read C: its detail is 9, which the old search by number would give slot 0's command.
-        let f = Some(First { name: refusal::UNRUN_WRITER_READ, detail: Some(9), addr: c, surface: c });
+        let f = Some(First { name: refusal::UNRUN_WRITER_READ, detail: Some(9), span: None, addr: c, surface: c });
         call(&r, 0, Some(&at(1000, 0x30, 12)), f, "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
         let line = stop_of(&r, &hooks, w);
         assert!(line.contains("root q1001 #9 program none live_draw_not_run (after 1 steps)"), "{line}");
@@ -4552,24 +4597,30 @@ mod tests {
         assert_eq!(st.cross_waits_read_after_read.load(Ordering::Relaxed), 0, "the gfx batch wrote b");
     }
 
-    /// A command that declared more uses than the recorder keeps loses nothing silently: a split after that point is refused by name, counted.
+    /// A command that declares many uses carries all of them across a split (the lists have no cap), and the uses of a command that never took
+    /// its command buffer are not carried by the next one (`begin_call`).
     #[test]
-    fn live_a_split_past_the_pending_cap_is_a_named_counted_refusal_not_a_lost_carry() {
+    fn live_a_split_after_many_uses_carries_exactly_and_a_new_call_drops_the_old_commands_uses() {
         let r = Rig::new(true);
         let (slot2, mut rec2) = second_queue(&r);
         let b = vk::Image::from_raw(0x4f00);
         let color = vk::ImageAspectFlags::COLOR;
         r.queue.rec.lock().image_use(b, color, Use::Write);
-        for i in 0..=PENDING_CAP as u64 {
+        let many = 4097u64;
+        // A command that was skipped after declaring uses, then a new call.
+        for i in 0..many {
+            rec2.image_use(vk::Image::from_raw(0x9000 + i), color, Use::Color);
+        }
+        rec2.begin_call();
+        for i in 0..many {
             rec2.image_use(vk::Image::from_raw(0x5000 + i), color, Use::Color);
         }
         let v1 = r.spine.open_value(slot2);
         rec2.image_use(b, color, Use::Read); // waits for the gfx batch: closes the batch
         assert_eq!(r.spine.open_value(slot2), v1 + 1, "the wait closed the batch");
-        assert_eq!(rec2.failed(), Some(super::super::imagelife::CARRY_OVERFLOW));
-        assert_eq!(r.arena.life().stats().carry_overflow.load(Ordering::Relaxed), 1);
-        // (A command that stays under the cap carries as before: the test above.)
-        let _ = slot2;
+        assert_eq!(rec2.failed(), None);
+        let st = r.arena.life().stats();
+        assert_eq!(st.carried.load(Ordering::Relaxed), many, "exactly this command's uses are declared again, none of the skipped one's");
     }
 
     /// The buffers a command declared before the wait that split its batch are declared again too: the next command's read of one still
@@ -4739,77 +4790,58 @@ mod tests {
 
     // ---- the world lock is gone: each queue records alone; the image store and the book are behind short locks ----
 
-    /// A store that keeps what `NativeImages` keeps for a live engine: who holds which surface, and whether a fetch took a held one away
-    /// (here: a T# whose second dword is 1 asks for a reshape of its base).
-    #[derive(Default)]
-    struct PinStore {
-        caller: usize,
-        pins: HashMap<u64, u32>,
-        hit: bool,
-        by: Vec<Vec<u64>>,
-    }
-
-    impl ImageStore for PinStore {
-        fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
-            let base = u64::from(t[0]);
-            if t[1] == 1 && self.pins.get(&base).is_some_and(|m| m & !(1u32 << self.caller) != 0) {
-                self.hit = true;
-            }
-            Ok(Surface { base, image: vk::Image::null(), view: vk::ImageView::null(), format: vk::Format::UNDEFINED, extent: vk::Extent3D::default(), aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR })
-        }
-        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
-            Err("image_unresolved")
-        }
-        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
-            Err("image_unresolved")
-        }
-        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
-            Err("sampler_unresolved")
-        }
-        fn written(&self, _base: u64) -> Option<Surface> {
-            None
-        }
-        fn live_caller(&mut self, slot: usize) {
-            self.caller = slot;
-        }
-        fn live_pin(&mut self, slot: usize, base: u64) {
-            *self.pins.entry(base).or_insert(0) |= 1 << slot;
-            if self.by.len() <= slot {
-                self.by.resize_with(slot + 1, Vec::new);
-            }
-            self.by[slot].push(base);
-        }
-        fn live_unpin(&mut self, slot: usize) {
-            for b in self.by.get_mut(slot).map(std::mem::take).unwrap_or_default() {
-                if let Some(m) = self.pins.get_mut(&b) {
-                    *m &= !(1u32 << slot);
-                }
-            }
-        }
-        fn live_reshape_hit(&mut self) -> bool {
-            std::mem::take(&mut self.hit)
-        }
-    }
-
+    /// A reshape under another queue's use (RPERF-G315 g3, the ordered reshape): the queue that makes the copy of the old image waits on the
+    /// GPU for the other queue's recorded use of it (no CPU wait), the old image is then buried, and the other queue's later use of it is
+    /// refused by name and counted: never recorded into an image no one reads. Destroying the old image (the epoch rule) clears it.
     #[test]
-    fn live_locked_images_pin_a_surface_for_the_call_and_refuse_another_queues_reshape_of_it() {
-        let r = Rig::with_images(true, Box::new(PinStore::default()));
-        let sh = r.queue.shared.clone();
-        let (mut a, mut b) = (LockedImages::new(sh.clone(), 0), LockedImages::new(sh.clone(), 1));
-        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
-        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
-        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
-        let plain = [0x40u32, 0, 0, 0, 0, 0, 0, 0];
-        let reshape = [0x40u32, 1, 0, 0, 0, 0, 0, 0];
-        assert_eq!(a.texture(&mut io, &plain, false).unwrap().base, 0x40, "queue 0's call takes the surface");
-        let before = lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed);
-        assert_eq!(b.texture(&mut io, &reshape, false), Err(super::super::images::name::SURFACE_RESHAPE_IN_USE), "queue 1 may not make it larger while queue 0's call holds it");
-        assert!(lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed) > before, "the refusal is counted");
-        assert!(b.texture(&mut io, &plain, false).is_ok(), "a fetch that changes nothing is served");
-        b.release();
-        assert!(a.texture(&mut io, &reshape, false).is_ok(), "a call may reshape what only it holds");
-        a.release();
-        assert!(b.texture(&mut io, &reshape, false).is_ok(), "nothing holds it once both calls ended");
+    fn live_a_reshape_under_another_queues_use_copies_after_a_gpu_wait_and_refuses_the_later_use() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let old = vk::Image::from_raw(0x7700);
+        let color = vk::ImageAspectFlags::COLOR;
+        // Queue 2 (the compute family) holds the old image: its batch used it.
+        let v2 = r.spine.open_value(slot2);
+        rec2.image_use(old, color, Use::Write);
+        // Queue 0 makes the surface larger: the copy reads the old image, so queue 0's batch waits for queue 2's (a timeline wait, recorded on
+        // the device, never a CPU wait).
+        let v0 = r.spine.open_value(r.slot);
+        {
+            let mut rec0 = r.queue.rec.lock();
+            rec0.image_use(old, color, Use::TransferSrc);
+            assert_eq!(rec0.failed(), None, "the use that waits is not refused");
+        }
+        let st = r.arena.life().stats();
+        assert_eq!(st.cross_waits.load(Ordering::Relaxed), 1, "the copy waited for queue 2's use of the old image");
+        let _ = (v0, v2);
+        // The store buries the old image once the copy is recorded.
+        r.arena.life().bury(old);
+        // Queue 2's call goes on and uses the old image again: refused by name, counted, nothing recorded for it.
+        rec2.image_use(old, color, Use::Read);
+        assert_eq!(rec2.failed(), Some(super::super::imagelife::USED_AFTER_RESHAPE));
+        assert_eq!(st.used_after_reshape.load(Ordering::Relaxed), 1);
+        // Queue 0 may not use it either.
+        r.queue.rec.lock().image_use(old, color, Use::Read);
+        assert_eq!(st.used_after_reshape.load(Ordering::Relaxed), 2);
+        // Freed by the epoch rule: the handle is a new image.
+        let last = r.arena.life().retire(old);
+        assert!(last.iter().any(|v| *v != 0), "the old image names the queues' last uses: it is freed once they are done");
+        rec2.image_use(old, color, Use::Write);
+        assert_eq!(rec2.failed(), None, "a new image of the handle is used again");
+    }
+
+    /// A draw group that is open when another queue reshapes a surface it draws into: the group's next use of the buried image is refused by
+    /// name (the draw is refused, nothing is recorded into the image no one reads) and the group does not hold the reshape back.
+    #[test]
+    fn live_an_open_group_that_draws_into_a_reshaped_surface_is_refused_at_its_next_use() {
+        let r = Rig::new(true);
+        let color = vk::ImageAspectFlags::COLOR;
+        let target = vk::Image::from_raw(0x7800);
+        r.queue.rec.lock().image_use(target, color, Use::Color);
+        r.arena.life().bury(target);
+        let mut rec = r.queue.rec.lock();
+        rec.begin_call();
+        rec.image_use(target, color, Use::Color);
+        assert_eq!(rec.failed(), Some(super::super::imagelife::USED_AFTER_RESHAPE));
     }
 
     #[test]

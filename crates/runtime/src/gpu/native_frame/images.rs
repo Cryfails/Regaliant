@@ -94,10 +94,6 @@ pub mod name {
     /// A command fetched surfaces one after another and a later fetch made an earlier one's image larger in layers
     /// (`NativeImages::grow`): the earlier handle is the image that was replaced. The next command finds the larger one.
     pub const SURFACE_GROWN_IN_FETCH: &str = "surface_grown_in_fetch";
-    /// A live fetch of one queue would make larger or replace a surface another queue's call is using right now (it took the image and
-    /// has not finished recording with it): the second queue's command is refused, the first one's writes stay with the image it took.
-    /// Counted per flip (`NFRAME LIVE LOCKS surface_reshape_in_use`).
-    pub const SURFACE_RESHAPE_IN_USE: &str = "surface_reshape_in_use";
     /// A T# views mip levels of a surface that were not filled: the surface was made by an earlier T# of the same
     /// base whose view interval (BASE_LEVEL..=LAST_LEVEL) did not hold them, and only that interval was read from the save.
     pub const TEXTURE_VIEW_UNFILLED: &str = "texture_view_unfilled";
@@ -1837,12 +1833,9 @@ pub struct NativeImages {
     doomed: Vec<(Entry, u64, bool)>,
     /// A live engine's in-flight calls (`ImageStore::set_live_flight`): a retired image waits for every call that began before it.
     flight: Option<Arc<super::lockstat::Flight>>,
-    /// The surfaces the live calls hold (`live_pin`): guest base to the queues (bit per slot) whose call took it, and per queue the bases.
-    pins: HashMap<u64, u32>,
-    pinned_by: Vec<Vec<u64>>,
-    /// The queue whose fetch is running (`live_caller`; `usize::MAX`: none, a replay's), and whether the fetch took a held surface away.
-    caller: usize,
-    reshape_hit: bool,
+    /// A live engine's images across queues (`ImageStore::set_live_life`): an image a reshape replaces is buried there (every later use of it
+    /// is refused by name, `surface_used_after_reshape`) and freed by the epoch rule.
+    life: Option<Arc<super::imagelife::ImageLife>>,
     /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
     live_retire: bool,
     /// How many times `reap_retired` has run (a live engine's flips).
@@ -2415,7 +2408,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, pins: HashMap::new(), pinned_by: Vec::new(), caller: usize::MAX, reshape_hit: false, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2534,10 +2527,6 @@ impl NativeImages {
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
         let verdict = reshape_of(&held, ask, &parked);
-        if verdict != Reshape::Keep {
-            // Another live queue's call holds the image (see `grow`).
-            self.refuse_if_pinned(base)?;
-        }
         match verdict {
             Reshape::Keep => Ok(None),
             Reshape::Refuse => {
@@ -2636,6 +2625,10 @@ impl NativeImages {
                 for v in e.views.values() {
                     table.release_view(*v);
                 }
+            }
+            // The image is replaced: a use of it from now on is refused by name (`imagelife::Refuse::Buried`).
+            if let Some(l) = &self.life {
+                l.bury(e.image);
             }
             BURIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2736,9 +2729,6 @@ impl NativeImages {
             self.touches_native[slot] += 1;
         }
         match verdict {
-            // (A replacement another queue's call holds the surface against is not made: the fetch that asked is refused by name,
-            // `live_reshape_hit`, before anything changes.)
-            Touch::Replace if self.pinned_by_other(base) => self.reshape_hit = true,
             Touch::Replace => self.retire(base),
             t => {
                 let frame_no = self.frame_no;
@@ -2815,7 +2805,7 @@ impl NativeImages {
     /// stencil), each with the surface's whole area. Lane B names them when its draw reads the target's old contents.
     pub fn start_holes(&self, base: u64) -> Vec<Hole> {
         let Some(e) = self.surfaces.get(&base) else { return Vec::new() };
-        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None }).collect()
+        e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None }).collect()
     }
 
     /// Guest bases of every surface made so far, in address order.
@@ -3082,7 +3072,7 @@ impl NativeImages {
                     self.ledger.named.insert(p.base);
                 }
                 for n in names {
-                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
+                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None, span: None });
                 }
             } else {
                 unnamed = names;
@@ -3480,7 +3470,6 @@ impl NativeImages {
                     return Err(name::SURFACE_ALIAS);
                 }
                 layers = layers.max(f.layers);
-                self.refuse_if_pinned(t.base)?;
                 if let Some(old) = self.take_surface(t.base) {
                     planes.push((t.base, PlaneOf::Depth, old));
                 }
@@ -3509,9 +3498,6 @@ impl NativeImages {
                 Some(f) if holds_stencil_plane(&f, &t) => {
                     if self.surfaces.get(&t.stencil_base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
                         return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
-                    }
-                    if let Err(why) = self.refuse_if_pinned(t.stencil_base) {
-                        return Err(self.put_back_planes(planes, why));
                     }
                     if let Some(old) = self.take_surface(t.stencil_base) {
                         planes.push((t.stencil_base, PlaneOf::Stencil, old));
@@ -3788,7 +3774,6 @@ impl NativeImages {
             None
         };
         let (layers, extent, stencil_sw) = (e.layers, (e.width, e.height), e.stencil_sw_mode);
-        self.refuse_if_pinned(base)?;
         let Some(old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
         // The colour images are made by a clear, not from the save (`dcc_clear`): the copies overwrite every texel, so nothing of
         // the save is read, nothing is uploaded and no hole is named for the creation.
@@ -3991,8 +3976,9 @@ impl NativeImages {
         if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
-        // Another live queue's call holds the image: making it larger now would send its later writes to an image no one reads.
-        self.refuse_if_pinned(base)?;
+        // (Another live queue's call may hold the old image: the copy below is recorded through `image_use`, which makes this queue wait on
+        // the GPU for every other queue's recorded last use of it; the old image is then buried, and a use of it by that call after the
+        // reshape is refused by name, `surface_used_after_reshape`, never sent to an image no one reads.)
         let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
@@ -4365,7 +4351,6 @@ impl NativeImages {
             && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, s.levels, s.layers))
             && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
         {
-            self.refuse_if_pinned(t.base)?;
             self.retire(t.base);
         }
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
@@ -4661,7 +4646,7 @@ impl ImageStore for NativeImages {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
                     let name = e.pending.remove(i);
-                    io.holes.hole(Hole { name, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w: e.width, h: e.height }), detail: None });
+                    io.holes.hole(Hole { name, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w: e.width, h: e.height }), detail: None, span: None });
                 }
             }
         }
@@ -4673,7 +4658,7 @@ impl ImageStore for NativeImages {
                 names.extend(plane_holes(&e.pending, stencil).filter(|n| n.as_str() != hole::READ_BEFORE_WRITE).cloned());
             }
             for n in names {
-                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None });
+                io.holes.hole(Hole { name: n, addr: s.base, at: None, area: Some(Area { surface: s.base, x: 0, y: 0, w, h }), detail: None, span: None });
             }
         }
         Ok(s)
@@ -5035,39 +5020,11 @@ impl ImageStore for NativeImages {
     }
 
     fn live_caller(&mut self, slot: usize) {
-        self.caller = slot;
         self.ledger.slot = slot;
-        // (A surface a method that is no fetch took away is not this fetch's: the flag starts clear.)
-        self.reshape_hit = false;
     }
 
-    fn live_pin(&mut self, slot: usize, base: u64) {
-        let bit = 1u32 << slot;
-        let m = self.pins.entry(base).or_insert(0);
-        if *m & bit == 0 {
-            *m |= bit;
-            if self.pinned_by.len() <= slot {
-                self.pinned_by.resize_with(slot + 1, Vec::new);
-            }
-            self.pinned_by[slot].push(base);
-        }
-    }
-
-    fn live_unpin(&mut self, slot: usize) {
-        let bit = 1u32 << slot;
-        let Some(list) = self.pinned_by.get_mut(slot) else { return };
-        for base in list.drain(..) {
-            if let Some(m) = self.pins.get_mut(&base) {
-                *m &= !bit;
-                if *m == 0 {
-                    self.pins.remove(&base);
-                }
-            }
-        }
-    }
-
-    fn live_reshape_hit(&mut self) -> bool {
-        std::mem::take(&mut self.reshape_hit)
+    fn set_live_life(&mut self, life: Arc<super::imagelife::ImageLife>) {
+        self.life = Some(life);
     }
 
     fn track_writers(&mut self) {

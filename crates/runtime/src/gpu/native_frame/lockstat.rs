@@ -190,8 +190,6 @@ pub struct Counts {
     pub draw_lanes: AtomicU64,
 }
 
-/// A grow or replace of a surface another queue's in-flight call holds, refused or found after the fact (`surface_reshape_in_use`).
-pub static RESHAPE_IN_USE: AtomicU64 = AtomicU64::new(0);
 /// Images and bindless slots whose freeing waited for an in-flight call (`Flight`) after the device and the queues were done with them.
 pub static EBR_DEFERRED: AtomicU64 = AtomicU64::new(0);
 

@@ -87,26 +87,7 @@ impl NativeImages {
     /// `HashMap::remove` of a surface, noted for the registry's index.
     pub(super) fn surf_remove(&mut self, base: &u64) -> Option<Entry> {
         self.surf_epoch += 1;
-        // A live fetch that takes away a surface another queue's call holds is named at the end of the fetch (`live_reshape_hit`); the
-        // main routes (`grow`, `reshape`) refuse before they change anything (`refuse_if_pinned`).
-        if !self.pins.is_empty() && self.pinned_by_other(*base) {
-            self.reshape_hit = true;
-        }
         self.surfaces.remove(base)
-    }
-
-    /// Whether a queue other than the fetch's own holds the surface at `base` (a live engine's pin; false in a replay).
-    pub(super) fn pinned_by_other(&self, base: u64) -> bool {
-        self.caller != usize::MAX && self.pins.get(&base).is_some_and(|m| m & !(1u32 << self.caller) != 0)
-    }
-
-    /// `surface_reshape_in_use`, counted, when another live queue's call holds the surface at `base`.
-    pub(super) fn refuse_if_pinned(&self, base: u64) -> Result<(), &'static str> {
-        if !self.pins.is_empty() && self.pinned_by_other(base) {
-            super::super::lockstat::RESHAPE_IN_USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(super::name::SURFACE_RESHAPE_IN_USE);
-        }
-        Ok(())
     }
 
     /// The index of the surfaces' guest ranges, built again when a surface came, went or grew.
@@ -325,7 +306,7 @@ impl NativeImages {
         let hi = lo.saturating_add(len);
         let n = self.homes.lock().readers.iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
-            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
+            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32), span: None });
         }
     }
 

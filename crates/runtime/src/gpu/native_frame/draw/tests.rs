@@ -195,6 +195,8 @@ struct Rec {
     /// The next this many image uses close the batch (another command buffer, another recording), as another queue's image wait does.
     splits: Rc<Cell<u32>>,
     log: Log,
+    /// The uses declared since the last `cmd()`: a split carries them into the new batch (as `SpineRecorder::carry` does).
+    pending: Vec<String>,
     /// What `would_barrier` answers.
     barrier: Rc<Cell<bool>>,
     /// What a read back returns (the bytes from its start; the rest 0); None: the read back fails.
@@ -203,10 +205,13 @@ struct Rec {
 
 impl Recorder for Rec {
     fn cmd(&mut self) -> vk::CommandBuffer {
+        self.pending.clear();
         vk::CommandBuffer::from_raw(*self.cb.borrow())
     }
     fn buffer_use(&mut self, b: BufRef, u: Use) {
-        self.log.borrow_mut().push(format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len));
+        let line = format!("use buffer {:#x}+{:#x} {u:?}", b.offset, b.len);
+        self.log.borrow_mut().push(line.clone());
+        self.pending.push(line);
     }
     fn would_barrier(&self, _b: BufRef, _u: Use) -> bool {
         self.barrier.get()
@@ -220,8 +225,14 @@ impl Recorder for Rec {
             *self.cb.borrow_mut() += 10;
             self.recording.set(self.recording.get() + 1);
             self.log.borrow_mut().push("batch closed".into());
+            // (The recorder declares the command's earlier uses again in the new batch, before this one.)
+            for l in self.pending.clone() {
+                self.log.borrow_mut().push(l);
+            }
         }
-        self.log.borrow_mut().push(format!("use image {} {u:?}", image.as_raw()));
+        let line = format!("use image {} {u:?}", image.as_raw());
+        self.log.borrow_mut().push(line.clone());
+        self.pending.push(line);
     }
     fn cp_write(&mut self, _dst: BufRef, _words: &[u32]) -> Result<(), &'static str> {
         Ok(())
@@ -358,7 +369,7 @@ impl seam::ImageStore for Imgs {
     }
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         let area = Some(Area { surface: base, x: 0, y: 0, w: 3840, h: 2160 });
-        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None }).collect()
+        self.start.iter().filter(|(b, _)| *b == base).map(|(b, n)| Hole { name: n.to_string(), addr: *b, at: None, area, detail: None, span: None }).collect()
     }
 }
 
@@ -489,7 +500,7 @@ fn rig() -> Rig {
         script,
         cb: cb.clone(),
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
-        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), barrier: barrier.clone(), readback: None },
+        rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
@@ -845,7 +856,7 @@ fn a_draw_with_other_targets_ends_the_instance_and_begins_another() {
 }
 
 #[test]
-fn a_batch_that_closes_while_the_uses_are_declared_has_them_declared_again_in_the_new_one() {
+fn a_batch_that_closes_while_the_uses_are_declared_has_the_draw_recorded_in_the_new_one() {
     // F1 of the live plan: an image use that waits on another queue closes the batch; the draw must be recorded into the batch that is open
     // after the uses, not into the (ended) one it took first.
     let mut r = rig();
@@ -855,8 +866,8 @@ fn a_batch_that_closes_while_the_uses_are_declared_has_them_declared_again_in_th
     r.close();
     let log = r.take();
     assert_eq!(count(&log, "batch closed"), 1, "{log:#?}");
-    // Every use is declared again after the close: the texture and the colour target, twice each.
-    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 4, "{log:#?}");
+    // (The first use is the one that waited: nothing was declared before it, so there is nothing to carry.)
+    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 2, "{log:#?}");
     let closed = log.iter().position(|l| l == "batch closed").unwrap();
     let begin = log.iter().position(|l| l.starts_with("begin")).unwrap();
     assert!(closed < begin, "the instance begins after the close: {log:#?}");
@@ -865,14 +876,18 @@ fn a_batch_that_closes_while_the_uses_are_declared_has_them_declared_again_in_th
 }
 
 #[test]
-fn a_batch_that_closes_again_while_the_uses_are_declared_again_refuses_the_draw_by_name() {
+fn a_batch_that_closes_again_carries_the_uses_again_and_the_draw_is_recorded_in_the_last_batch() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
-    // Two image uses per pass (the texture and the colour target): the first pass closes twice, the second pass closes again.
-    r.splits.set(3);
-    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::DRAW_BATCH_SPLIT));
+    // Two image uses (the texture and the colour target), both wait: the batch closes at each, the second carries the first.
+    r.splits.set(2);
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    r.close();
     let log = r.take();
-    assert!(!log.iter().any(|l| l.starts_with("begin") || l.starts_with("draw")), "{log:#?}");
+    assert_eq!(count(&log, "batch closed"), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("use image")).count(), 3, "the texture is declared again with the second close: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("begin cb21 ")), "the instance is in the last batch: {log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("draw cb1 ") || l.starts_with("draw cb11 ")), "{log:#?}");
 }
 
 #[test]

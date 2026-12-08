@@ -65,14 +65,13 @@ pub fn sharing_families(live: bool, families: &[u32]) -> Option<Vec<u32>> {
     (live && out.len() > 1).then_some(out)
 }
 
+/// The name a use of a replaced image is refused by (`Refuse::Buried`): a queue that fetched the surface before another queue grew or replaced
+/// it, and used it after. By the game's own synchronisation the use races the reshape; the image it names is no longer the surface's.
+pub const USED_AFTER_RESHAPE: &str = "surface_used_after_reshape";
+
 /// The stop name of a carry or a claim that did not settle within `live::CARRY_MAX` tries (two queues that keep taking one image from
 /// each other inside one command; never expected: counted in the row as `image_carry_unsettled`).
 pub const CARRY_UNSETTLED: &str = "image_carry_unsettled";
-
-/// The stop name of a carry whose command declared more uses than the recorder keeps for it (`live::PENDING_CAP`): the uses past the cap
-/// cannot be declared again after a split, so the command is refused by name, counted per flip in the row (never expected: a command
-/// declares a few hundred uses at most).
-pub const CARRY_OVERFLOW: &str = "image_carry_overflow";
 
 static MADE_CONCURRENT: AtomicU64 = AtomicU64::new(0);
 static MADE_EXCLUSIVE: AtomicU64 = AtomicU64::new(0);
@@ -174,6 +173,19 @@ struct LastUse {
     value: [u64; MAX_QUEUES],
     /// Bit `s`: queue `s`'s newest batch wrote the image.
     wrote: u8,
+    /// The image was replaced by another (grown, made again, its plane taken): it is buried at the current epoch and freed once every queue
+    /// has passed its last use. Any use of it from now on is refused (`USED_AFTER_RESHAPE`). Cleared with the entry when the image is
+    /// destroyed (`retire`).
+    buried: bool,
+}
+
+/// An image use that is refused (`ImageLife::enter`).
+#[derive(Debug, PartialEq)]
+pub enum Refuse {
+    /// Another queue's use of the image is not covered: the batches to wait for.
+    Need(Vec<Need>),
+    /// The image was replaced by a reshape (`ImageLife::bury`): a use of it after that races the reshape and is refused by name.
+    Buried,
 }
 
 #[derive(Default)]
@@ -212,8 +224,9 @@ pub struct Stats {
     pub unbounded_moves: AtomicU64,
     /// A carry that could not settle (see `live::CARRY_MAX`); a stop by name, never expected.
     pub carry_unsettled: AtomicU64,
-    /// A carry refused because the command declared more uses than the recorder keeps (`CARRY_OVERFLOW`).
-    pub carry_overflow: AtomicU64,
+    /// Uses of an image a reshape replaced, refused (`USED_AFTER_RESHAPE`), and the images buried by a reshape.
+    pub used_after_reshape: AtomicU64,
+    pub buried: AtomicU64,
 }
 
 pub struct ImageLife {
@@ -281,12 +294,17 @@ impl ImageLife {
     /// Queue `slot`'s open batch (it signals `value` when it closes) uses `image` as `u`. Ok: the image is claimed and the barrier the
     /// use needs before it, if any. Err: another queue's use of it is not covered (see `Need`); nothing is claimed. The check and
     /// the claim are one step under one lock.
-    pub fn enter(&self, slot: usize, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, value: u64, covered: &dyn Fn(usize, u64) -> bool) -> Result<Option<ImgStep>, Vec<Need>> {
+    pub fn enter(&self, slot: usize, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use, value: u64, covered: &dyn Fn(usize, u64) -> bool) -> Result<Option<ImgStep>, Refuse> {
         let mut st = self.st.lock();
         if let Some(l) = st.last.get(&image) {
+            // (One flag check inside the lock the use takes anyway.)
+            if l.buried {
+                self.stats.used_after_reshape.fetch_add(1, Ordering::Relaxed);
+                return Err(Refuse::Buried);
+            }
             let need = Self::needs_of(l, slot, covered);
             if !need.is_empty() {
-                return Err(need);
+                return Err(Refuse::Need(need));
             }
         }
         st.uses += 1;
@@ -414,6 +432,14 @@ impl ImageLife {
         st.image_writer[slot] = st.image_writer[slot].max(value);
     }
 
+    /// `image` was replaced by a reshape (grown, made again, its plane taken) at the current epoch: every use of it from now on is refused
+    /// (`USED_AFTER_RESHAPE`). The copy that moved its contents was recorded before this (through `enter`, so it waited on the GPU for every
+    /// other queue's recorded last use). The image is freed by the epoch rule (`retire`, once every queue has passed its last use).
+    pub fn bury(&self, image: vk::Image) {
+        self.st.lock().last.entry(image).or_default().buried = true;
+        self.stats.buried.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `image` is retired (its range decommitted, or a different description made at its base): forgotten here, so a new image of the
     /// same handle is new. Returns the batch value of each queue's last use of it: free it once `all_passed`.
     pub fn retire(&self, image: vk::Image) -> [u64; MAX_QUEUES] {
@@ -442,7 +468,7 @@ impl ImageLife {
         let (conc, excl) = (MADE_CONCURRENT.load(Ordering::Relaxed), MADE_EXCLUSIVE.load(Ordering::Relaxed));
         let fam = FAMILIES_NOTE.lock().clone();
         format!(
-            "image_sharing={} image_families={} images_made_concurrent={conc} images_made_exclusive={excl} image_uses={uses} image_uses_per_flip={} image_cross_waits={} image_cross_waits_per_flip={} image_cross_waits_read_after_read={} image_batch_splits={} image_batch_splits_per_flip={} images_carried={} images_carried_per_flip={} home_return_images={} home_return_calls={} home_return_calls_per_flip={} unbounded_image_syncs={} unbounded_image_syncs_per_flip={} unbounded_image_waits={} unbounded_image_moves={} image_carry_unsettled={} image_carry_overflow={} image_carry_overflow_per_flip={}",
+            "image_sharing={} image_families={} images_made_concurrent={conc} images_made_exclusive={excl} image_uses={uses} image_uses_per_flip={} image_cross_waits={} image_cross_waits_per_flip={} image_cross_waits_read_after_read={} image_batch_splits={} image_batch_splits_per_flip={} images_carried={} images_carried_per_flip={} home_return_images={} home_return_calls={} home_return_calls_per_flip={} unbounded_image_syncs={} unbounded_image_syncs_per_flip={} unbounded_image_waits={} unbounded_image_moves={} image_carry_unsettled={} surface_used_after_reshape={} surface_used_after_reshape_per_flip={} images_buried_by_reshape={}",
             if conc > 0 { "concurrent" } else { "exclusive" },
             if fam.is_empty() { "none".into() } else { fam },
             per(uses),
@@ -461,8 +487,9 @@ impl ImageLife {
             g(&s.unbounded_waits),
             g(&s.unbounded_moves),
             g(&s.carry_unsettled),
-            g(&s.carry_overflow),
-            per(g(&s.carry_overflow)),
+            g(&s.used_after_reshape),
+            per(g(&s.used_after_reshape)),
+            g(&s.buried),
         )
     }
 }
@@ -590,7 +617,11 @@ mod tests {
         go(&life, 0, a, COLOR, Use::Write, 4);
         // Not covered: nothing is claimed, the need names the batch and whether it wrote.
         let need = life.enter(1, a, COLOR, Use::Read, 2, &none).unwrap_err();
-        assert_eq!(need, vec![Need { slot: 0, value: 4, wrote: true }]);
+        assert_eq!(need, Refuse::Need(vec![Need { slot: 0, value: 4, wrote: true }]));
+        let need = match need {
+            Refuse::Need(n) => n,
+            Refuse::Buried => unreachable!(),
+        };
         assert_eq!(life.needs(1, a, &none), need, "the look says the same");
         assert!(life.others_last(0, a).is_empty(), "queue 1 claimed nothing");
         // Covered by a wait already recorded (value 4 or more) or by the done value.
@@ -598,7 +629,7 @@ mod tests {
         assert!(life.enter(1, a, COLOR, Use::Read, 2, &|s, v| s == 0 && 4 >= v).is_ok());
         // Queue 1's read is now the newest use: queue 0's next use needs it, and it was only a read.
         let need = life.enter(0, a, COLOR, Use::Read, 5, &none).unwrap_err();
-        assert_eq!(need, vec![Need { slot: 1, value: 2, wrote: false }]);
+        assert_eq!(need, Refuse::Need(vec![Need { slot: 1, value: 2, wrote: false }]));
     }
 
     /// (c) Two threads enter one image at once: exactly one claims it and the other is told to wait for that one.
@@ -618,8 +649,8 @@ mod tests {
             let (t0, t1) = (spawn(0), spawn(1));
             let (r0, r1) = (t0.join().unwrap(), t1.join().unwrap());
             match (r0, r1) {
-                (Ok(_), Err(need)) => assert_eq!(need, vec![Need { slot: 0, value: 10, wrote: true }]),
-                (Err(need), Ok(_)) => assert_eq!(need, vec![Need { slot: 1, value: 11, wrote: true }]),
+                (Ok(_), Err(need)) => assert_eq!(need, Refuse::Need(vec![Need { slot: 0, value: 10, wrote: true }])),
+                (Err(need), Ok(_)) => assert_eq!(need, Refuse::Need(vec![Need { slot: 1, value: 11, wrote: true }])),
                 other => panic!("round {round}: exactly one waits: {other:?}"),
             }
         }
@@ -641,6 +672,29 @@ mod tests {
         life.close_batch(2, vk::CommandBuffer::from_raw(1));
         let s = go(&life, 1, a, COLOR, Use::Write, 1).unwrap();
         assert_eq!(s.old, vk::ImageLayout::UNDEFINED);
+    }
+
+    /// A reshape buries the old image: every later use of it, by any queue, is refused by name and counted, the use that was before is
+    /// not touched, and destroying the image (`retire`) clears the flag so a new image of the same handle is usable.
+    #[test]
+    fn a_buried_image_refuses_every_later_use_until_it_is_destroyed() {
+        let life = ImageLife::new();
+        let a = img(21);
+        go(&life, 0, a, COLOR, Use::Write, 4);
+        life.bury(a);
+        assert_eq!(life.enter(1, a, COLOR, Use::Read, 2, &all).unwrap_err(), Refuse::Buried);
+        assert_eq!(life.enter(0, a, COLOR, Use::Write, 5, &all).unwrap_err(), Refuse::Buried, "the queue that made the reshape may not use it either");
+        assert_eq!(life.stats().used_after_reshape.load(Ordering::Relaxed), 2);
+        // It is freed by the epoch rule: its last use is still what it was.
+        let last = life.retire(a);
+        assert_eq!(last[0], 4);
+        assert!(go(&life, 1, a, COLOR, Use::Write, 1).is_some(), "a new image of the handle is usable");
+        // A buried image nothing ever used is also refused (and retired cleanly).
+        let b = img(22);
+        life.bury(b);
+        assert_eq!(life.enter(0, b, COLOR, Use::Read, 1, &all).unwrap_err(), Refuse::Buried);
+        life.retire(b);
+        assert!(life.enter(0, b, COLOR, Use::Read, 1, &all).is_ok());
     }
 
     /// (e) The sharing rule: one family in use, or a replay, is `EXCLUSIVE`; more than one family in a live engine is `CONCURRENT` over

@@ -160,6 +160,28 @@ pub(super) struct BatchDraw {
 /// before it with one barrier, instead of a rendering instance, a copy or a guard pass and a
 /// barrier each. A draw joins only with no barrier due and none of the batch's draws writing
 /// memory: the mirror the copies and guard passes read is then as each draw would have read it.
+/// The batches' vectors the recording worker gave back, emptied (`give_back`), for the executor's
+/// next batches (`Exec::batch_spare`): at most `BATCH_BACK_MAX` kept.
+type Spare = (Vec<vk::BufferCopy>, Vec<super::guard::GuardJob>, Vec<BatchDraw>);
+static BATCH_BACK: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
+const BATCH_BACK_MAX: usize = 16;
+
+/// A batch the recording worker recorded: its vectors emptied and given back (`BATCH_BACK`) while
+/// `LEAN_BATCHES` is set, else dropped here as before.
+pub(super) fn give_back(b: Batch) {
+    if !super::LEAN_BATCHES.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Batch { mut copies, mut guards, mut draws, .. } = b;
+    copies.clear();
+    guards.clear();
+    draws.clear();
+    let mut g = BATCH_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() < BATCH_BACK_MAX {
+        g.push((copies, guards, draws));
+    }
+}
+
 pub(super) struct Batch {
     key: super::PassKey,
     colors: [Option<vk::ImageView>; 8],
@@ -1129,6 +1151,12 @@ impl Exec {
             self.cb_in(false)?;
             let mut colors = [None; 8];
             colors[..ncol].copy_from_slice(&t.colors[..ncol]);
+            // (The worker's given back first, `give_back`; none waits for its lock.)
+            if self.batch_spare.is_empty() && super::LEAN_BATCHES.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(mut g) = BATCH_BACK.try_lock() {
+                    self.batch_spare.append(&mut g);
+                }
+            }
             let (copies0, guards0, draws0) = self.batch_spare.pop().unwrap_or_default();
             self.batch = Some(Batch { key, colors, depth: t.depth, extent: t.extent, copies: copies0, guards: guards0, draws: draws0, writes: false, jok: true, rspan: None, wspan: None });
         }

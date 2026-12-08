@@ -1288,6 +1288,12 @@ fn rec_worker_on() -> bool {
     ab(&AB_REC_WORKER, || std::env::var("DS_NATIVE_EXEC_REC_WORKER").ok().as_deref() != Some("0"))
 }
 
+/// The batches' vectors given back by the recording worker once it recorded them (`gfx::give_back`,
+/// `Exec::batch_spare`), set by the runtime's `lean` switch. Made for every batch and dropped on the
+/// worker, a batch's draws were reallocated draw by draw (`RawVec::grow_one`, ~0.75% of the
+/// executor's thread at the main walk's heaviest spot, pf2 -022447) and freed across threads.
+pub static LEAN_BATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 enum RecMsg {
     Job(u64, gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
     /// Deferred mode (`Exec::defer`): the executor's commands so far on lane `l` (its queue
@@ -1372,6 +1378,7 @@ impl RecWorker {
                                 vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
                                 Ok(vec![cb])
                             })();
+                            gfx::give_back(b);
                             if let Ok(v) = &r {
                                 held.insert(id, (0, v.clone()));
                             }
@@ -1415,6 +1422,7 @@ impl RecWorker {
                                     Err(e) => failed = Some(e),
                                 }
                             }
+                            gfx::give_back(b);
                         }
                         RecMsg::End(id, pre, lane) => {
                             let lane = lane as usize;

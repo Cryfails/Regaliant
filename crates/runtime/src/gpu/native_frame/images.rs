@@ -2897,6 +2897,17 @@ impl NativeImages {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more
+        // than one family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps
+        // `EXCLUSIVE`.
+        let mut families = vec![c.queue_family];
+        families.extend(c.compute.as_ref().map(|k| k.family));
+        let sharing = super::imagelife::sharing_families(self.live_retire, &families);
+        super::imagelife::note_made(&sharing);
+        let ci = match &sharing {
+            Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+            None => ci,
+        };
         let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
             name::IMAGE_CREATE

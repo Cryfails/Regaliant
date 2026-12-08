@@ -202,6 +202,9 @@ pub struct FillStats {
     pub skipped: u64,
     /// The copy reached its cap: the blocks after the one that did not fit are not in it.
     pub capped: bool,
+    /// The blocks left out because a page of them is held by the host (the GPU's newer words are elsewhere): a plain read waits
+    /// until the host serves the page, which the caller may do for these (`replay::serve_held_blocks`).
+    pub held: Vec<u64>,
 }
 
 /// Adds to `copy` every block of `runs` (sorted, disjoint [start, end) guest ranges: the memory the CPU's writes are
@@ -235,6 +238,7 @@ pub fn fill_blocks(copy: &mut StartCopy, runs: &[(u64, u64)], mem: &dyn GuestMem
             let mut v = vec![0u8; len as usize];
             if !mem.read_unheld(at, &mut v) {
                 st.skipped += 1;
+                st.held.push(at);
                 continue;
             }
             total += len;
@@ -936,6 +940,10 @@ pub struct Collector {
     /// The walk's host and the queue this collector sees: what a command reads after a wait of its queue that could not
     /// pass is marked `POST_WAIT`.
     waits: Option<(Arc<RecHost>, u32)>,
+    /// (image base, bytes) of the surfaces the device held as guest memory at the frame's start (`FrameInput::backed`).
+    backed: Arc<Vec<(u64, u64)>>,
+    /// The bases the device held GPU-written contents at (`FrameInput::wrote`).
+    wrote: Option<Arc<Vec<u64>>>,
 }
 
 fn addr64(lo: u32, hi: u32) -> u64 {
@@ -944,7 +952,29 @@ fn addr64(lo: u32, hi: u32) -> u64 {
 
 impl Collector {
     pub fn new(touch: Arc<Mutex<Touch>>, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn(u64) -> bool + Send + Sync>) -> Collector {
-        Collector { touch, mem, gpu_image, waits: None }
+        Collector { touch, mem, gpu_image, waits: None, backed: Arc::new(Vec::new()), wrote: None }
+    }
+
+    /// The surfaces the device held as guest memory at the frame's start.
+    pub fn backed_by(mut self, backed: Arc<Vec<(u64, u64)>>) -> Collector {
+        self.backed = backed;
+        self
+    }
+
+    /// The bases the device held GPU-written contents at, at the frame's start.
+    pub fn wrote_by(mut self, wrote: Option<Arc<Vec<u64>>>) -> Collector {
+        self.wrote = wrote;
+        self
+    }
+
+    /// Whether the device held GPU-written contents at `base` when the frame started (true when that is not known).
+    fn device_wrote(&self, base: u64) -> bool {
+        self.wrote.as_ref().is_none_or(|w| w.binary_search(&base).is_ok())
+    }
+
+    /// The bytes of the surface at `base` that guest memory holds as the frame's start contents (`FrameInput::backed`).
+    fn backed_len(&self, base: u64) -> Option<u64> {
+        self.backed.binary_search_by_key(&base, |e| e.0).ok().map(|k| self.backed[k].1)
     }
 
     /// This collector sees `queue`'s commands, walked on `host`.
@@ -1024,7 +1054,8 @@ impl Collector {
         if tex.base == 0 {
             return;
         }
-        if (self.gpu_image)(tex.base) {
+        // (A surface no GPU work wrote before the frame is guest memory at the frame's start, whatever the frame does to it.)
+        if (self.gpu_image)(tex.base) && self.backed_len(tex.base).is_none() && self.device_wrote(tex.base) {
             t.hole("gpu_image_contents", tex.base);
             if t.gpu_tex_seen.insert(*tex) {
                 t.gpu_tex.push(*tex);
@@ -1097,7 +1128,8 @@ impl Collector {
     }
 
     /// Render and depth targets live in GPU images, not in guest memory: their contents at the frame start are
-    /// named holes (the direction leaves them out first).
+    /// named holes (the direction leaves them out first), except a surface no GPU work had written at the hold: the device
+    /// held it as its guest bytes, which are saved (`surface`).
     fn targets(&self, t: &mut Touch, regs: &Regs) {
         let ctx = |a: u32| regs.ctx.get(((a - 0x28000) / 4) as usize).copied().unwrap_or(0);
         let base = |lo: u32, hi: u32| ((ctx(lo) as u64) << 8) | ((ctx(hi) as u64 & 0xFF) << 40);
@@ -1108,10 +1140,13 @@ impl Collector {
                 continue;
             }
             let color = base(0x28C60 + 0x3C * i, 0x28E40 + 4 * i);
-            t.hole("target_contents", color);
+            let color_backed = self.surface(t, "target_contents", color);
             if info & (1 << 28) != 0 {
                 let dcc = base(0x28C94 + 0x3C * i, 0x28EA0 + 4 * i);
-                t.hole("target_dcc", dcc);
+                // (The image the device holds is plain: a surface that is guest memory has no metadata state of its own either.)
+                if !color_backed {
+                    t.hole("target_dcc", dcc);
+                }
                 t.meta_base.push((dcc, color));
             }
             let cmask = base(0x28C7C + 0x3C * i, 0x28E60 + 4 * i);
@@ -1122,15 +1157,32 @@ impl Collector {
         let zinfo = ctx(0x28040);
         if zinfo & 3 != 0 {
             let depth = base(0x28048, 0x28068);
-            t.hole("target_depth", depth);
+            let depth_backed = self.surface(t, "target_depth", depth);
             // (DB_STENCIL_INFO.FORMAT, bit 0, says whether the target has a stencil plane: none is no plane, and no hole.)
             if ctx(0x28044) & 1 != 0 {
-                t.hole("target_stencil", base(0x2804C, 0x2806C));
+                self.surface(t, "target_stencil", base(0x2804C, 0x2806C));
             }
             if zinfo & (1 << 29) != 0 {
                 let htile = base(0x28014, 0x28078);
-                t.hole("target_htile", htile);
+                if !depth_backed {
+                    t.hole("target_htile", htile);
+                }
                 t.meta_base.push((htile, depth));
+            }
+        }
+    }
+
+    /// A target surface's contents at the frame's start: guest memory when the device held it as such (`backed_len`: the
+    /// surface is read as memory, its bytes saved), else the named hole `name` (GPU contents). Whether guest memory holds it.
+    fn surface(&self, t: &mut Touch, name: &str, base: u64) -> bool {
+        match self.backed_len(base) {
+            Some(n) if base != 0 => {
+                t.range(&*self.mem, base, n, origin::TEXTURE, "target_unmapped");
+                true
+            }
+            _ => {
+                t.hole(name, base);
+                false
             }
         }
     }
@@ -1255,6 +1307,13 @@ pub struct FrameInput {
     pub cp_known: Vec<(u64, u64)>,
     /// What the CPU wrote while the frame was recorded, by interval (None: not recorded, tests only: live bytes stand).
     pub cpu: Option<Arc<CpuTakes>>,
+    /// The surfaces the device held as plain guest memory at the hold (`Images::guest_backed`: no GPU work had written them):
+    /// (base, bytes), sorted by base. Their frame-start contents are guest memory's, which the frame's reads save.
+    pub backed: Vec<(u64, u64)>,
+    /// The bases where the device held GPU-written contents at the hold, sorted (`Images::device_wrote_bases`); None: not known
+    /// (tests, a lead frame): a texture the GPU wrote is then GPU contents. A texture at a base not in it is guest memory at the
+    /// frame's start, whatever the frame does to it, whether or not an image was cached there.
+    pub wrote: Option<Vec<u64>>,
 }
 
 pub struct Analysis {
@@ -1342,6 +1401,8 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     );
     let start = Arc::new(StartView { before, snap: input.start_copy.clone(), effects, fetched, fetched_ranges: merged(fetched_ranges), cpu, sel: Default::default() });
     let host = Arc::new(RecHost::new(mem.clone(), start.clone(), display));
+    let backed = Arc::new(input.backed.clone());
+    let wrote = input.wrote.clone().map(Arc::new);
     let book = Arc::new(LabelBook::default());
     let touch = Arc::new(Mutex::new(Touch::default()));
     let sink = SharedBuf::default();
@@ -1355,7 +1416,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
                 let mut r = Reader::new(&queue_name(*queue), *queue, *queue != crate::gpu::GFX, host.clone(), book.clone());
                 r.trace = Some(trace.clone());
                 r.sink = Some(Arc::new(NullSink));
-                r.hook = Some(Box::new(Collector::new(touch.clone(), mem.clone(), gpu_image.clone()).waiting_on(host.clone(), *queue)));
+                r.hook = Some(Box::new(Collector::new(touch.clone(), mem.clone(), gpu_image.clone()).backed_by(backed.clone()).wrote_by(wrote.clone()).waiting_on(host.clone(), *queue)));
                 // (A queue with no entry was created during the frame: the old core started it at zero too.)
                 if let Some((_, seed)) = input.regs.iter().find(|(q, _)| q == queue) {
                     r.seed(seed);
@@ -1452,6 +1513,29 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), meta_bases: std::mem::take(&mut t.meta_base), nonresident: std::mem::take(&mut t.nonresident), start }
 }
 
+/// The parts of [s, e) outside the merged sorted `ranges`.
+fn outside_ranges(s: u64, e: u64, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = s;
+    let mut i = ranges.partition_point(|r| r.1 <= s);
+    while at < e {
+        match ranges.get(i).filter(|r| r.0 < e) {
+            Some(&(lo, hi)) => {
+                if lo > at {
+                    out.push((at, lo));
+                }
+                at = at.max(hi);
+                i += 1;
+            }
+            None => {
+                out.push((at, e));
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
 /// `reads`: the guest ranges read and the submission that read each (`POST_WAIT` set: read after a wait of its queue that
 /// could not pass).
@@ -1459,15 +1543,18 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
     // The reads of each page: (submission, the wait release the read follows or 0, whether it follows a wait that could not
     // pass). A read after a wait the walk could not pass sees what the CPU had written when the wait released.
     let mut by_page: Vec<Vec<(u32, u32, bool)>> = vec![Vec::new(); ci.pages.len()];
-    for &(s, e, tag) in reads {
+    for &(s0, e0, tag) in reads {
         let point = (tag_sub(tag), tag_rel(tag), tag & POST_WAIT != 0);
-        let mut i = ci.pages.partition_point(|p| p.0 + PAGE <= s);
-        while let Some(&(_page, ..)) = ci.pages.get(i).filter(|p| p.0 < e) {
-            let v = &mut by_page[i];
-            if v.last() != Some(&point) {
-                v.push(point);
+        // (The command words the CP fetched stand over what the CPU wrote (`apply_mode`): a byte of them depends on no take.)
+        for (s, e) in outside_ranges(s0, e0, &start.fetched_ranges) {
+            let mut i = ci.pages.partition_point(|p| p.0 + PAGE <= s);
+            while let Some(&(_page, ..)) = ci.pages.get(i).filter(|p| p.0 < e) {
+                let v = &mut by_page[i];
+                if v.last() != Some(&point) {
+                    v.push(point);
+                }
+                i += 1;
             }
-            i += 1;
         }
     }
     let usable = |sel: Sel, page: u64| match sel {
@@ -2262,6 +2349,7 @@ mod tests {
         let runs = [(BASE, BASE + 3 * BLOCK), (BASE + 5 * BLOCK, BASE + 6 * BLOCK + 0x1000)];
         let st = fill_blocks(&mut c, &runs, &*m, u64::MAX, &|a, _| a == BASE + 2 * BLOCK);
         assert_eq!((st.added, st.skipped, st.capped), (3, 1, false), "{st:?}");
+        assert_eq!(st.held, vec![BASE + BLOCK], "the held block is named for the caller to read as the host serves it");
         let mut keys: Vec<u64> = c.blocks.keys().copied().collect();
         keys.sort_unstable();
         assert_eq!(keys, vec![BASE, BASE + 2 * BLOCK, BASE + 5 * BLOCK, BASE + 6 * BLOCK], "the held block is not in it");
@@ -2449,6 +2537,11 @@ mod tests {
         input.cpu = Some(takes(rel(2, 2, 7)));
         let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
         assert_eq!(cpu_holes(&c), vec![("read_after_cpu_wait".to_string(), page)], "{:?}", c.holes);
+        // The same read where the bytes are command words the CP fetched (they stand over what the CPU wrote): nothing the CPU
+        // wrote reaches the walk there, so no hole.
+        input.fetched = vec![(page, vec![0u32; 1024])];
+        let d = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(cpu_holes(&d).is_empty(), "{:?}", d.holes);
     }
 
     #[test]
@@ -2799,6 +2892,48 @@ mod tests {
         assert!(t.holes.is_empty(), "{:?}", t.holes);
         assert_eq!(t.ranges.len(), 4);
         assert_eq!(t.ranges[3], (BASE + 3 * slice + lo1, BASE + 3 * slice + hi1, origin::TEXTURE));
+    }
+
+    /// A surface the device held as guest memory at the frame's start (no GPU work wrote it) is read as memory: its bytes are
+    /// saved, and no hole names its contents, whether a target binds it or a shader samples it. A surface the device wrote stays
+    /// the named hole.
+    #[test]
+    fn a_surface_the_device_held_as_guest_memory_is_saved_as_memory() {
+        let m = mem();
+        let touch = Arc::new(Mutex::new(Touch::default()));
+        let gpu_wrote_it: Arc<dyn Fn(u64) -> bool + Send + Sync> = Arc::new(|_| true);
+        let c = Collector::new(touch.clone(), m.clone(), gpu_wrote_it.clone()).backed_by(Arc::new(vec![(BASE + 0x1000, 0x2000)]));
+        // A target at the backed base: its guest bytes are a saved range, no hole.
+        assert!(c.surface(&mut touch.lock(), "target_contents", BASE + 0x1000));
+        {
+            let t = touch.lock();
+            assert!(t.holes.is_empty(), "{:?}", t.holes);
+            assert_eq!(t.ranges, vec![(BASE + 0x1000, BASE + 0x3000, origin::TEXTURE)]);
+        }
+        // A target the device wrote (no backed entry): the named hole.
+        assert!(!c.surface(&mut touch.lock(), "target_depth", BASE + 0x8000));
+        assert_eq!(touch.lock().holes, vec![("target_depth".to_string(), BASE + 0x8000)]);
+        // A sampled texture at the backed base: read as memory (the walk of its levels), no `gpu_image_contents`.
+        let t = bc1(BASE + 0x1000, 64, 1, 0, 0, 9, 1);
+        let c = Collector::new(touch.clone(), m.clone(), gpu_wrote_it.clone()).backed_by(Arc::new(vec![(BASE + 0x1000, 0x2000)]));
+        let before = touch.lock().holes.len();
+        c.resolved(&mut touch.lock(), &Resolved::Image(t));
+        assert!(touch.lock().holes[before..].iter().all(|h| h.0 != "gpu_image_contents"), "{:?}", touch.lock().holes);
+        assert!(touch.lock().ranges.len() > 1);
+        // The same texture with no backed entry is the GPU contents hole.
+        let plain = Collector::new(touch.clone(), m.clone(), gpu_wrote_it.clone());
+        plain.resolved(&mut touch.lock(), &Resolved::Image(bc1(BASE + 0x1000, 64, 1, 0, 0, 9, 1)));
+        assert!(touch.lock().holes.iter().any(|h| h.0 == "gpu_image_contents"));
+        // The hold knew the bases the device held GPU contents at: a texture at another base was guest memory then (no image was
+        // cached there), whatever the frame did to it; a base in the list is GPU contents.
+        let n = touch.lock().holes.len();
+        let guest = Collector::new(touch.clone(), m.clone(), gpu_wrote_it.clone()).wrote_by(Some(Arc::new(vec![BASE + 0x9000])));
+        guest.resolved(&mut touch.lock(), &Resolved::Image(bc1(BASE + 0x1000, 64, 1, 0, 0, 9, 1)));
+        assert!(touch.lock().holes[n..].iter().all(|h| h.0 != "gpu_image_contents"), "{:?}", touch.lock().holes);
+        let fresh = Arc::new(Mutex::new(Touch::default()));
+        let held = Collector::new(fresh.clone(), m.clone(), gpu_wrote_it).wrote_by(Some(Arc::new(vec![BASE + 0x1000])));
+        held.resolved(&mut fresh.lock(), &Resolved::Image(bc1(BASE + 0x1000, 64, 1, 0, 0, 9, 1)));
+        assert!(fresh.lock().holes.iter().any(|h| h.0 == "gpu_image_contents"), "{:?}", fresh.lock().holes);
     }
 
     #[test]

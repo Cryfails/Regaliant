@@ -9392,8 +9392,8 @@ impl Images {
         format!("{:#x} {}x{}x{} {:?}: {} ({empty} layers empty)", k.base, k.width, k.height, k.layers, k.format, items.join(", "))
     }
 
-    /// Diagnosis (`DS_ATPROBE_MEM`): `len` bytes of `buf` from `off` as the GPU reads them, copied
-    /// after the work submitted before.
+    /// `len` bytes of `buf` from `off` as the GPU reads them, copied after the work submitted before (diagnosis `DS_ATPROBE_MEM`, and
+    /// a save's read of a video-memory home's GPU-written bytes at the hold, where the queues are idle).
     pub fn read_buffer(&mut self, buf: vk::Buffer, off: u64, len: u64) -> Option<Vec<u8>> {
         let c = ctx();
         let (hb, mem, ptr) = c.host_buffer(len, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
@@ -9554,6 +9554,28 @@ impl Images {
 
     /// Whether GPU work wrote an image cached at exactly `base`: its guest bytes are not its contents (the saved-frame
     /// tool names such a base a hole instead of saving the stale bytes).
+    /// The guest memory the cache's CPU-sourced images stand for, as (image base, bytes from there to the end of the guest
+    /// region the image was uploaded from): an image no GPU work wrote (not `gpu_written`, no `gpu_parts`, no GPU-written image
+    /// at its base, and none ever written there: `gpu_bases`) is its guest bytes (the cache's own rule: "guest memory is no longer its source" only once the GPU wrote
+    /// it), so what the device holds at its base is what guest memory holds. A save names such a surface's contents from
+    /// guest memory (the blocks), not from the device.
+    pub fn guest_backed(&self) -> Vec<(u64, u64)> {
+        let gpu: std::collections::HashSet<u64> = self.map.values().filter(|i| i.gpu_written || !i.gpu_parts.is_empty()).map(|i| i.key.base).collect();
+        let mut v: Vec<(u64, u64)> = self
+            .map
+            .values()
+            .filter(|i| !i.gpu_written && i.gpu_parts.is_empty() && !gpu.contains(&i.key.base) && !self.gpu_bases.contains(&i.key.base))
+            .filter_map(|i| {
+                let (b, n) = i.source.and_then(super::track::range)?;
+                let end = b.checked_add(n)?;
+                (b <= i.key.base && i.key.base < end).then(|| (i.key.base, end - i.key.base))
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     pub fn gpu_written_at(&self, base: u64) -> bool {
         self.map.values().any(|i| i.key.base == base && i.gpu_written)
     }
@@ -9805,6 +9827,15 @@ impl Images {
             }
         }
         (out, refused)
+    }
+
+    /// The bases where the device holds GPU-written contents: an image GPU work wrote or wrote parts of, or a base GPU work ever
+    /// wrote (`gpu_bases`). Sorted. A base not in it holds guest memory's bytes (`guest_backed`), also where no image is cached.
+    pub fn device_wrote_bases(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.map.values().filter(|i| i.gpu_written || !i.gpu_parts.is_empty()).map(|i| i.key.base).chain(self.gpu_bases.iter().copied()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     /// `read_back_aspect` of one mip level (`width`, `height`: that level's size).

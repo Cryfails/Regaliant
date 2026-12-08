@@ -1072,8 +1072,6 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     }
     names.extend(read_names);
     if saved.is_some() {
-        eprintln!("SPECDIAG base {:#x} made {:?} fmt {:?} {}x{} lv{} ly{} d{} view {:?} kind {:?}", p.base, p.made, p.format, p.width, p.height, p.levels, p.layers, p.depth, p.view.as_ref().map(|v| (v.base_level, v.last_level)), kind);
-        arena.gpu_image_where(p.base, &|t| { eprintln!("SPECDIAG   rec vk{} {}x{} lv{} ly{} d{} bytes {}", t.vkformat, t.width, t.height, t.levels, t.layers, t.depth, t.data.len()); false });
         names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
     }
     (done, None)
@@ -3659,18 +3657,6 @@ impl NativeImages {
             let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());
             let dcc_clear = if no_data_fill { self.texture_dcc_clear(&s) } else { None };
             let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
-            if s.dcc && t.base == 0x10e9_1200_00 {
-                eprintln!("MAKEDIAG base {:#x} fmt {:?} {}x{} lv{} view {:?} dcc_saved {} dcc_clear {} kind {:?} fill_over {:?} view_levels {}", t.base, s.format, t.width, t.height, s.levels, view_fill(&s).map(|v| (v.base_level, v.last_level)), dcc_saved, dcc_clear.is_some(), io.arena.save_hole_at(t.base), s.layout.as_ref().ok().and_then(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64)), view_levels);
-                io.arena.gpu_image_where(t.base, &|r| { eprintln!("MAKEDIAG   rec vk{} {}x{} lv{} ly{}", r.vkformat, r.width, r.height, r.levels, r.layers); false });
-            }
-            if s.dcc && !dcc_saved && dcc_clear.is_none() {
-                let rec = io.arena.gpu_image(t.base).map(|r| (r.vkformat, r.width, r.height, r.layers, r.levels, r.depth));
-                eprintln!("DCCDIAG base {:#x} fmt {:?} {}x{} lv{} ly{} d{} kind {:?} fill_over {:?} rec {:?} layout_ok {}", t.base, s.format, t.width, t.height, s.levels, s.layers, s.depth, io.arena.save_hole_at(t.base), s.layout.as_ref().ok().and_then(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64)), rec, s.layout.is_ok());
-                let m = texture_dcc_meta(&s);
-                let mrange = m.ok().map(|(lo, sz)| (lo, sz, io.arena.save_hole(GuestRange { base: lo, len: sz }).map(|x| x.to_string()), !matches!(self.meta.find(lo, lo + sz), metaclear::Found::None)));
-                if let Some((lo, sz, _, _)) = mrange { let mut b = vec![0u8; sz as usize]; let r = io.arena.read(GuestRange { base: lo, len: sz }, &mut b); eprintln!("DCCDIAG   metabytes read {:?} zero {} of {} first {:02x?}", r.is_ok(), b.iter().filter(|x| **x == 0).count(), b.len(), &b[..16.min(b.len())]); }
-                eprintln!("DCCDIAG   meta {:?} raw6 {:#x} raw7 {:#x} pending-meta-fills-overlap {:?}", mrange, t.raw[6], t.raw[7], mrange.as_ref().map(|r| r.3));
-            }
             let plan = Plan {
                 base: t.base,
                 format: s.format,

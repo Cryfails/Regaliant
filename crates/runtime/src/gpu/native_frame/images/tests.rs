@@ -1582,6 +1582,32 @@ fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_descri
     }
 }
 
+/// A fill of this frame over a DCC texture's metadata, whole or partial, is later than the frame start the old core's saved image is
+/// of: `dcc_meta_touched` says so (so the saved record is not taken in its place); no fill, or a fill elsewhere, does not.
+#[test]
+fn a_fill_over_a_dcc_textures_metadata_comes_after_the_saved_image() {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let on = DCC_ENABLE | DCC_PIPE_ALIGNED;
+    let words = [0x0010_0000, (71 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f];
+    let s = texture_spec(&words).unwrap();
+    let mut im = NativeImages::new();
+    assert!(!im.dcc_meta_touched(&s), "no fill held");
+    im.meta.add(0x10ea_7000_00, 0x10ea_7100_00, 0);
+    assert!(!im.dcc_meta_touched(&s), "a fill elsewhere");
+    // The whole extent (0x10ea7f8000 + 0x48000) and a part of it.
+    im.meta.add(0x10ea_7f80_00, 0x10ea_7f80_00 + 0x48000, 0);
+    assert!(im.dcc_meta_touched(&s));
+    let mut part = NativeImages::new();
+    part.meta.add(0x10ea_7f80_00 + 0x1000, 0x10ea_7f80_00 + 0x2000, 0);
+    assert!(part.dcc_meta_touched(&s), "a partial fill replaced part of the record too");
+    // A T# without compression names no metadata.
+    let mut plain = words;
+    plain[6] = 0;
+    plain[7] = 0;
+    assert!(!im.dcc_meta_touched(&texture_spec(&plain).unwrap()));
+}
+
 #[test]
 fn a_storage_view_reads_the_base_level_only() {
     // A UAV T# of one level of a four level 8192x128 RGBA16F chain whose LAST_LEVEL (4) is past the chain (MAX_MIP 3): the

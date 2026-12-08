@@ -650,6 +650,18 @@ impl Lanes {
         self.range_over(reg, &self.exec())
     }
 
+    /// The values `v_readfirstlane_b32` copies from VGPR `reg` (RDNA 2 ISA, VOP1: "Lane# = FindFirst1fromLSB(exec) (Lane# = 0 if exec is
+    /// zero)"): one of the values the register holds in the lanes that run it, provided EXEC is not zero. That is proven only where EXEC is
+    /// exactly the mask the wave started with (`ENTRY_ATOM`), which holds the wave's valid work-items (RDNA 2 ISA 3.12.1, Table 6: "workitem
+    /// valid mask. Indicates which workitems are valid for this wavefront"); a wave is launched for at least one. Any other EXEC may be zero
+    /// at run time (lane 0 is then read, whatever it holds), so nothing is claimed.
+    pub(crate) fn first_lane_range(&self, reg: u16) -> Option<(u32, u32)> {
+        if !self.on || self.exec() != Set::atom(ENTRY_ATOM) {
+            return None;
+        }
+        self.range_over(reg, &self.exec())
+    }
+
     /// VGPR `reg` is written in the lanes of `x` with a value in `r`; lanes outside `x` keep theirs.
     fn write_range(&mut self, reg: u16, x: &Set, r: Option<(u32, u32)>) {
         if !self.live(reg) {
@@ -1268,6 +1280,12 @@ fn canon_pieces(mut v: Vec<Piece>) -> Vec<Piece> {
 pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
     let mut live = vec![false; 256];
     let mut any = false;
+    // (An SGPR or VCC `SOFFSET` of a scalar memory or buffer instruction: the registers below the trap temporaries.)
+    let sgpr_offsets = code.iter().any(|i| match i.enc {
+        Enc::Smem => i.smem_soffset() < 108,
+        Enc::Mubuf | Enc::Mtbuf => i.buf_soffset() < 108,
+        _ => false,
+    });
     for ins in code {
         if ins.enc == Enc::Global && ins.flat_saddr() != crate::OP_NULL && ins.flat_saddr() != crate::OP_EXEC_HI {
             if let Some(l) = live.get_mut(ins.flat_addr() as usize) {
@@ -1275,10 +1293,21 @@ pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
                 any = true;
             }
         }
-        // The VGPR offset of a buffer access that takes one and no index (`analysis::buffer_access_extent`).
-        if ins.enc == Enc::Mubuf && ins.buf_offen() && !ins.buf_idxen() {
-            if let Some(l) = live.get_mut(ins.buf_vaddr() as usize) {
-                *l = true;
+        // The VGPR index and offset of a buffer access (`analysis::buffer_access_extent`; Table 30: the index is VGPR n, the offset n + 1 with an
+        // index and n without).
+        if matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) {
+            for (on, at) in [(ins.buf_idxen(), ins.buf_vaddr()), (ins.buf_offen(), ins.buf_vaddr() + u16::from(ins.buf_idxen()))] {
+                if let (true, Some(l)) = (on, live.get_mut(at as usize)) {
+                    *l = true;
+                    any = true;
+                }
+            }
+        }
+        // The source of a `v_readfirstlane_b32` in a program that offsets a buffer or scalar load by an SGPR (`Lanes::first_lane_range`: the
+        // scalar side takes the interval of what the first lane holds).
+        if sgpr_offsets && matches!(ins.enc, Enc::Vop1 | Enc::Vop3) && ins.base_name() == Some("v_readfirstlane_b32") {
+            if let Some(op) = operand_code(ins, 0).filter(|&op| op >= OP_VGPR0) {
+                live[usize::from(op - OP_VGPR0)] = true;
                 any = true;
             }
         }

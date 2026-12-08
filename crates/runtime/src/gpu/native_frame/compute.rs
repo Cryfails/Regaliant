@@ -983,11 +983,11 @@ pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
 
 /// The bytes a buffer V# is bound as: what its own range check bounds (`Vsharp::isa_bytes`), else, for a V# that checks no byte offset
 /// (OOB_SELECT 1 or 2 with records, RDNA2 ISA 8.1, Table 35) and is in the linear layout, the bytes from its base that the program's own
-/// address math reaches (`Resource::proven_extent` of a buffer: SOFFSET, the instruction offset and the VGPR offset the analysis bounds,
-/// ISA 8.1.5, Buffer Addressing): the device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout has another
+/// address math reaches (`Resource::reach` of a buffer: SOFFSET, the instruction offset, the VGPR offset and the VGPR index times the V#'s stride that the
+/// analysis bounds, ISA 8.1.5, Buffer Addressing): the device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout has another
 /// address formula and gets no such bound; without a proof the result is None, as before.
 pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option<u64> {
-    v.isa_bytes().or_else(|| if v.unchecked() && !super::fmtbuf::swizzled(v) { res.proven_extent.map(u64::from) } else { None })
+    v.isa_bytes().or_else(|| if v.unchecked() && !super::fmtbuf::swizzled(v) { res.reach(v.stride) } else { None })
 }
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;

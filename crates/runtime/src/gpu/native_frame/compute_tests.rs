@@ -2018,6 +2018,39 @@ mod seam_consumer {
         }
     }
 
+    /// An access with an index (`IDXEN`) of a V# that checks no offset is bound as the offset and bytes past `stride * index` plus the index
+    /// the program bounds times the V#'s stride (RDNA 2 ISA 8.1.5, Table 30): here `v_and_b32 v1, 3, v1` bounds the index to 3 and the V#'s
+    /// stride is 16, so `3 * 16 + 8` and the bytes the opcode moves, with no ring (the strict dispatch of an unproven access is refused).
+    /// (The formatted and atomic forms' bytes are `analysis::tests::a_mubuf_access_reaches_its_offsets_and_the_bytes_it_moves`.)
+    #[test]
+    fn an_unchecked_buffer_read_at_a_bounded_index_is_bound_by_the_index_times_the_stride() {
+        // v_and_b32 v1, 3, v1 ; <buffer op> v0, v1, s[4:7], 0 idxen offset:8 ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
+        for (op, bytes) in [(12u32, 4u64), (0xd, 8)] {
+            let words = vec![0x3602_0283, (0x38 << 26) | (op << 18) | (1 << 13) | 8, 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+            let p = hash_of(&words);
+            let rsrc2 = (8 << 1) | (1 << 7);
+            let insts = rdna::decode_program(&words).unwrap();
+            let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+            assert_eq!(plan.resources[0].reach(16), Some(3 * 16 + 8 + bytes), "op {op:#x} {:?}", plan.resources);
+            let run = |ring: u64| {
+                let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, raw_buffer())], 1);
+                let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+                r.set(Space::Sh, REG_RSRC2, rsrc2);
+                let mut v = vsharp(BUFFER, 16);
+                v[1] |= 16 << 16;
+                v[3] = 1 << 28;
+                for (i, w) in v.iter().enumerate() {
+                    r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+                }
+                t.ring = ring;
+                t.dispatch(&direct_packet([1, 1, 1], 0), p, &r)
+            };
+            for ring in [0xA000_0000, 0] {
+                assert_eq!(run(ring), Verdict::Done, "op {op:#x} ring {ring:#x}");
+            }
+        }
+    }
+
     /// A scalar load through a buffer V# that checks no offset (`s_buffer_load_dword`: it uses only the V#'s base, stride and record count,
     /// RDNA2 ISA 7.2.1) is read by address like the vector access: the dispatch binds the arena run behind the base and the ring is pushed;
     /// the translation names a lane past the run (`buffer_unchecked_out_of_extent`). Without the ring the V# keeps its refusal.
@@ -2575,7 +2608,7 @@ mod seam_consumer {
     /// The native range comes from the proof that covers every access.
     #[test]
     fn a_global_base_is_sized_by_the_proven_extent() {
-        let res = |extent, proven_extent| rdna::analysis::Resource { kind: rdna::analysis::ResKind::Global, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent };
+        let res = |extent, proven_extent| rdna::analysis::Resource { kind: rdna::analysis::ResKind::Global, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent, proven_index: 0 };
         assert_eq!(global_extent(&res(Some(64), Some(32))), Some(32));
         assert_eq!(global_extent(&res(Some(64), None)), None);
         assert_eq!(global_extent(&res(None, Some(816))), Some(816));

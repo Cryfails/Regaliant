@@ -299,9 +299,9 @@ pub struct StageIo {
     /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
     /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
     pub unchecked_runs: Vec<(usize, u64)>,
-    /// Per resource: the bytes from the V#'s base the stage's accesses can reach (`rdna::analysis::Resource::proven_extent` of a buffer; None
-    /// where the analysis proves none).
-    pub reach: Vec<Option<u32>>,
+    /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
+    /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
+    pub reach: Vec<Option<(u32, u32)>>,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -376,7 +376,7 @@ impl StageIo {
             ring_global: false,
             ring_buffer: false,
             unchecked_runs: Vec::new(),
-            reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent } else { None }).collect(),
+            reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -440,7 +440,7 @@ impl StageIo {
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
             ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
             unchecked_runs: Vec::new(),
-            reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent } else { None }).collect(),
+            reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
@@ -1549,7 +1549,7 @@ impl StageIo {
         if !v.unchecked() || super::fmtbuf::swizzled(v) {
             return None;
         }
-        self.reach.get(res).copied().flatten().map(u64::from)
+        self.reach.get(res).copied().flatten().map(|(bytes, index)| u64::from(bytes) + u64::from(index) * u64::from(v.stride))
     }
 
     pub(super) fn names_unchecked(&self, res: usize) -> bool {

@@ -3251,18 +3251,20 @@ fn an_unchecked_v_sharp_is_bound_by_its_arena_run_in_every_access_form_that_name
 #[test]
 fn an_unchecked_v_sharp_whose_accesses_are_bounded_takes_that_reach() {
     let v = |oob: u8, add_tid: bool| Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: oob, raw: [0; 4] };
-    let stage = |reach: Option<u32>| {
+    let stage = |reach: Option<(u32, u32)>| {
         let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v(1, false))]);
         s.reach = vec![reach];
         s
     };
-    assert_eq!(stage(Some(16)).proven_reach(0, &v(1, false)), Some(16));
-    assert_eq!(stage(Some(16)).proven_reach(0, &v(2, false)), Some(16));
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(1, false)), Some(16));
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(2, false)), Some(16));
+    // An access with an index adds the index times the V#'s stride (16 here): 3 * 16 + 8.
+    assert_eq!(stage(Some((8, 3))).proven_reach(0, &v(1, false)), Some(56));
     assert_eq!(stage(None).proven_reach(0, &v(1, false)), None);
-    assert_eq!(stage(Some(16)).proven_reach(0, &v(3, false)), None);
-    assert_eq!(stage(Some(16)).proven_reach(0, &v(0, false)), None);
-    assert_eq!(stage(Some(16)).proven_reach(0, &v(1, true)), None);
-    assert_eq!(stage(Some(16)).proven_reach(1, &v(1, false)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(3, false)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(0, false)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(0, &v(1, true)), None);
+    assert_eq!(stage(Some((16, 0))).proven_reach(1, &v(1, false)), None);
 }
 
 /// The vertex binding of an attribute V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is the arena run

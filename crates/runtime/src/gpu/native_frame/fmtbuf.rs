@@ -515,8 +515,11 @@ pub fn texel_view(
     // (An unchecked V# whose select checks the index (1) counts the records its NumRecords says: an index past them is out of range on the
     // console, reads 0 and is no hole, `Vsharp::index_limit`; the elements the view holds are `bound`, which the V#'s offset may reach past
     // those records, as the console does.)
+    // (An unchecked V#'s run ends where the last access reaches, which may be inside a record: that record's index passes the V#'s own check,
+    // so the records are counted up, `bound` below is what ends the access.)
     let records_in = |n: u64| if v.unchecked() { n.min(u64::from(v.index_limit())) } else { n };
-    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, records_in(len / u64::from(stride)) * u64::from(stride / m.bytes)) };
+    let records = if v.unchecked() { len.div_ceil(u64::from(stride).max(1)) } else { len / u64::from(stride).max(1) };
+    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, records_in(records) * u64::from(stride / m.bytes)) };
     let bound = if v.unchecked() { (range / bytes).min(u64::from(u32::MAX)) as u32 } else { 0 };
     // (A raw route applies the swizzle the unit's own BGRA twin format would have: the data is in the V#'s own component order.)
     let swizzle = if raw.is_some() && m.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { m.swizzle };
@@ -1024,10 +1027,12 @@ mod tests {
         for id in [36u16, 50, 51, 52, 53, 54, 55] {
             assert!(map(id, IDENTITY).is_ok() && raw_layout_of(id).is_none() && rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
         }
-        // Every format the V# mapping maps has a raw word.
+        // Every format the V# mapping maps has a raw word, but the sRGB ones (the vertex unit reads their UNORM sibling and the load decodes, `srgb_unorm`):
+        // the raw route has no sRGB transfer function, so a texel buffer of one the card lacks is the named `buffer_format_unsupported`.
         for id in 0..=255u16 {
             if map(id, IDENTITY).is_ok() {
-                assert!(rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+                let srgb = rdna::format::gfx10(id).is_some_and(|f| f.num == Num::Srgb);
+                assert_eq!(rdna::translate::fmtplan::raw_word_of(id).is_some(), !srgb, "format {id}");
             }
         }
         // The formats the round 6 log names: R32G32B32 float, uint and sint, stored through.
@@ -1091,6 +1096,16 @@ mod unchecked_tests {
         assert_eq!(view(&l, 1, 4096), Ok((4096, 4, 1024)));
         // Select 2: no index check: the run is what is counted and held.
         assert_eq!(view(&l, 2, 4096), Ok((4096, 1024, 1024)));
+        // A run that ends inside a record (the last access reaches 4 of its 16 bytes, here records of 4 bytes cut at 4096 + 2 is not a whole
+        // element: the view holds the whole elements): the record still passes the V#'s own index check, so it is counted.
+        let strided = |len: u64| {
+            let mut v = crate::gpu::desc::Vsharp::decode(&[0, 16 << 16, 100, 2 << 28]);
+            v.format = 56;
+            texel_view(&l, &supports, &v, &[&access], NumClass::Any, false, 16, len, 0).map(|(_, _, i)| (i.count, i.bound))
+        };
+        // 52 bytes of 16-byte records and 4-byte elements: 4 records (the fourth is cut), 4 elements each, 13 elements held.
+        assert_eq!(strided(52), Ok((16, 13)));
+        assert_eq!(strided(64), Ok((16, 16)));
         // A checked V# (select 0, 3): its stated bytes are the range and nothing is bound beyond them.
         assert_eq!(view(&l, 0, 16), Ok((16, 4, 0)));
         // A run over the device's most texel elements is cut, not refused (a lane past the cut names itself); a checked V# over it is refused.

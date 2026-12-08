@@ -6327,7 +6327,7 @@ mod tests {
         assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
         // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
         let mut with_buffer = plan.clone();
-        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0 });
         let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
         assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
     }

@@ -99,6 +99,18 @@ pub struct Resource {
     /// Global bases: the byte span from the base that contains every access.
     /// None when any access lacks a proof. Read only by the native path.
     pub proven_extent: Option<u32>,
+    /// Buffers: the highest index (the `IDXEN` VGPR) any access of the V# adds, which the V#'s stride scales (RDNA 2 ISA 8.1.5: the address is
+    /// `stride * index` plus the offsets); `proven_extent` is then the bytes past that term. 0 for a V# no access of which takes an index.
+    /// The bytes from the base are `proven_extent + proven_index * stride` (`Resource::reach`). Read only by the native path.
+    pub proven_index: u32,
+}
+
+impl Resource {
+    /// The bytes from the V#'s base that every access of this buffer can reach, given the V#'s stride (RDNA 2 ISA 8.1.5, Buffer Addressing:
+    /// the offset within the record plus `stride * index`; a V# of stride 0 has no index term): None where an access is not proven.
+    pub fn reach(&self, stride: u32) -> Option<u64> {
+        self.proven_extent.map(|e| u64::from(e) + u64::from(self.proven_index) * u64::from(stride))
+    }
 }
 
 /// A scalar memory load whose dwords are resolved on the CPU at draw time.
@@ -183,6 +195,7 @@ impl Plan {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 _ => None,
             };
+            x.proven_index = x.proven_index.max(r.proven_index);
             return i;
         }
         self.resources.push(r);
@@ -332,31 +345,62 @@ fn global_access_extent(lm: &Lanes, ins: &Inst) -> Option<u32> {
     access_extent(lm.reg_range(ins.flat_addr())?, ins.flat_offset() as i64, bytes)
 }
 
-/// The bytes from the base of a buffer V# that a MUBUF access can reach, from the program's own address math (RDNA 2 ISA 8.1.5, "Buffer
-/// Addressing": the byte address is the V#'s base plus `stride * index` plus the offset, which is the SGPR `SOFFSET` plus the instruction's
-/// 12-bit `OFFSET` plus, with `OFFEN`, the VGPR offset). Followed: the plain dword and sub-dword loads and stores (the bytes of the
-/// transfer are the opcode's); an access with `IDXEN` (the index is scaled by the V#'s stride, which the program does not state), the
-/// formatted forms and atomics (the bytes depend on the V#'s format), and the LDS form give None. The VGPR offset is the interval the lane
-/// facts prove in the lanes that run the access (`Lanes::reg_range`), `SOFFSET` the interval the scalar side proved (a null `SOFFSET` is 0).
-/// The sum is not allowed to pass 2^32: the hardware address does not wrap here, so a wrap is not claimed. The runtime applies this only
-/// to a V# that has no add-tid or swizzle layout (`Vsharp::unchecked` and a linear V#).
-fn buffer_access_extent(st: &State, ins: &Inst) -> Option<u32> {
-    let bytes: u64 = match ins.base_name()? {
-        "buffer_load_ubyte" | "buffer_load_sbyte" | "buffer_store_byte" => 1,
-        "buffer_load_ushort" | "buffer_load_sshort" | "buffer_store_short" => 2,
-        "buffer_load_dword" | "buffer_store_dword" => 4,
-        "buffer_load_dwordx2" | "buffer_store_dwordx2" => 8,
-        "buffer_load_dwordx3" | "buffer_store_dwordx3" => 12,
-        "buffer_load_dwordx4" | "buffer_store_dwordx4" => 16,
-        _ => return None,
-    };
-    if ins.buf_idxen() || crate::bits(ins.w0, 16, 1) != 0 {
+/// The interval of the SGPR a `v_readfirstlane_b32` writes: the values its source VGPR holds in the lanes that run it (`Lanes::first_lane_range`;
+/// an SGPR, M0 or constant source, a sub-dword select or a modifier is not followed).
+fn first_lane_range(st: &State, ins: &Inst) -> Option<(u32, u32)> {
+    let src = lanes::operand_code(ins, 0).filter(|&op| op >= crate::OP_VGPR0)?;
+    if ins.enc == Enc::Vop3 && (ins.vop3_abs() != 0 || ins.vop3_neg() != 0 || ins.vop3_opsel() != 0) {
         return None;
     }
-    let voffset = if ins.buf_offen() { st.lm.reg_range(ins.buf_vaddr())? } else { (0, 0) };
+    st.lm.first_lane_range(src - crate::OP_VGPR0)
+}
+
+/// What a MUBUF or MTBUF access can reach from the base of its buffer V#: `(bytes, index)`, the reach being `bytes + index * stride` with the
+/// V#'s stride (RDNA 2 ISA 8.1.5, "Buffer Addressing": the byte address is the V#'s base plus `stride * index` plus the offset, which is the
+/// SGPR `SOFFSET` plus the instruction's 12-bit `OFFSET` plus, with `OFFEN`, the VGPR offset; Table 30 gives the address VGPRs: with `IDXEN`
+/// the index is VGPR n and, with `OFFEN`, the offset is VGPR n + 1). The VGPR index and offset are the intervals the lane facts prove in the
+/// lanes that run the access (`Lanes::reg_range`), `SOFFSET` the interval the scalar side proved (a null `SOFFSET` is 0). The bytes the
+/// access moves past that address: the opcode's for the plain dword and sub-dword loads and stores (the D16 forms move the sub-dword they
+/// name) and the atomics (one operand of 4 bytes, 8 for the `_x2` forms; "an atomic accesses one memory operand", Table 28); a formatted
+/// access moves one element of a data format, whose size the V# gives for MUBUF (the program does not say: at most 16 bytes, the
+/// 32_32_32_32 format, which bounds it) and the instruction gives for MTBUF (`FORMAT`, the element's size). Not followed (None): the LDS form
+/// (the data goes to LDS) and a sum that passes 2^32 (the hardware address does not wrap here, so a wrap is not claimed). The runtime
+/// applies this only to a V# that has no add-tid or swizzle layout (`Vsharp::unchecked` and a linear V#). An access with no proof makes the
+/// resource's reach None (`Plan::resource`), by name in the census.
+fn buffer_access_extent(st: &State, ins: &Inst) -> Option<(u32, u32)> {
+    let name = ins.base_name()?;
+    let bytes: u64 = match ins.enc {
+        Enc::Mubuf => match name {
+            "buffer_load_ubyte" | "buffer_load_sbyte" | "buffer_store_byte" | "buffer_store_byte_d16_hi" | "buffer_load_ubyte_d16" | "buffer_load_ubyte_d16_hi" | "buffer_load_sbyte_d16"
+            | "buffer_load_sbyte_d16_hi" => 1,
+            "buffer_load_ushort" | "buffer_load_sshort" | "buffer_store_short" | "buffer_store_short_d16_hi" | "buffer_load_short_d16" | "buffer_load_short_d16_hi" => 2,
+            "buffer_load_dword" | "buffer_store_dword" => 4,
+            "buffer_load_dwordx2" | "buffer_store_dwordx2" => 8,
+            "buffer_load_dwordx3" | "buffer_store_dwordx3" => 12,
+            "buffer_load_dwordx4" | "buffer_store_dwordx4" => 16,
+            n if n.starts_with("buffer_load_format_") || n.starts_with("buffer_store_format_") => 16,
+            n if n.starts_with("buffer_atomic_") => {
+                if n.ends_with("_x2") {
+                    8
+                } else {
+                    4
+                }
+            }
+            _ => return None,
+        },
+        Enc::Mtbuf => u64::from(crate::format::gfx10(ins.mtbuf_format() as u16)?.bytes()),
+        _ => return None,
+    };
+    // (Bit 16 of a MUBUF is its LDS bit: the data goes to LDS.)
+    if ins.enc == Enc::Mubuf && crate::bits(ins.w0, 16, 1) != 0 {
+        return None;
+    }
+    let vaddr = ins.buf_vaddr();
+    let index = if ins.buf_idxen() { st.lm.reg_range(vaddr)? } else { (0, 0) };
+    let voffset = if ins.buf_offen() { st.lm.reg_range(vaddr + u16::from(ins.buf_idxen()))? } else { (0, 0) };
     let soffset = if ins.buf_soffset() == crate::OP_NULL { (0, 0) } else { operand_range(st, ins, ins.buf_soffset())? };
     let hi = u64::from(voffset.1) + u64::from(soffset.1) + u64::from(ins.buf_offset()) + bytes;
-    u32::try_from(hi).ok()
+    Some((u32::try_from(hi).ok()?, index.1))
 }
 
 /// Whether the slice operand of a 2D-array image instruction is 0 in every lane that runs it (RDNA 2 ISA, section 8.2.3 Table
@@ -935,7 +979,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
     // What a global load can reach is read before the instruction's own result
     // (it can be written over its address register).
     let extent = if last && ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
-    let buffer_extent = if last && ins.enc == Enc::Mubuf { buffer_access_extent(st, ins) } else { None };
+    let buffer_extent = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) { buffer_access_extent(st, ins) } else { None };
     if last && ins.enc == Enc::Mimg && ins.mimg_dim() == 5 {
         let proven = mimg_slice_zero(&st.lm, ins);
         plan.slice_zero.entry(ins.pc).and_modify(|b| *b &= proven).or_insert(proven);
@@ -1239,7 +1283,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                         // `extent` stays what it was.
                         let range = if soff == crate::OP_NULL { Some((0, 0)) } else { st.range(soff) };
                         let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven, proven_index: 0 });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -1275,7 +1319,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 // OFFSET as for `s_load` above).
                 let range = if soff == crate::OP_NULL { Some((0, 0)) } else { st.range(soff) };
                 let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
-                let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: if last { proven } else { None } });
+                let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: if last { proven } else { None }, proven_index: 0 });
                 plan.inst_res.insert(ins.pc, (r, None));
                 for k in 0..n {
                     st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
@@ -1292,9 +1336,9 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             let store = name.contains("_store") || name.contains("_atomic");
             let atomic = name.contains("_atomic");
             let formatted = name.contains("_format") || ins.enc == Enc::Mtbuf;
-            // (What a plain MUBUF access reaches from the V#'s base, `buffer_access_extent`; any other access of the V# leaves it None.)
-            let proven = if ins.enc == Enc::Mubuf && !formatted && !atomic { buffer_extent } else { None };
-            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, proven_extent: proven });
+            // (What a MUBUF or MTBUF access reaches from the V#'s base, `buffer_access_extent`; an access it does not follow leaves it None.)
+            let (proven, index) = buffer_extent.map_or((None, 0), |(bytes, index)| (Some(bytes), index));
+            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, proven_extent: proven, proven_index: index });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         Enc::Mimg => {
@@ -1307,19 +1351,25 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 _ => None,
             };
             let img = match table {
-                Some((pc, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: name.starts_with("image_atomic"), table: None, extent: None, proven_extent: None }),
+                Some((pc, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None, proven_index: 0 }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: name.starts_with("image_atomic"), table: None, extent: None, proven_extent: None, proven_index: 0 }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
                 let sd = (0..4).map(|k| st.get(sb + k)).collect();
-                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, proven_extent: None }))
+                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0 }))
             } else {
                 None
             };
             plan.inst_res.insert(ins.pc, (img, samp));
         }
-        Enc::Vop1 if name == "v_readfirstlane_b32" => st.set(ins.vdst(), Prov::Unknown),
+        Enc::Vop1 if name == "v_readfirstlane_b32" => {
+            let range = first_lane_range(st, ins);
+            st.set(ins.vdst(), Prov::Unknown);
+            if let Some((lo, hi)) = range {
+                st.set_range(ins.vdst(), lo, hi);
+            }
+        }
         // A carry out of a VOP2 add or subtract is written to VCC: no interval is kept for it.
         Enc::Vop2 if name.contains("_co_") => {
             st.rng[crate::OP_VCC_LO as usize] = None;
@@ -1337,7 +1387,11 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 st.set(d, Prov::Unknown);
                 st.set(d + 1, Prov::Unknown);
             } else if matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
+                let range = if name == "v_readfirstlane_b32" { first_lane_range(st, ins) } else { None };
                 st.set(ins.vdst(), Prov::Unknown);
+                if let Some((lo, hi)) = range {
+                    st.set_range(ins.vdst(), lo, hi);
+                }
             }
         }
         Enc::Vopc => {
@@ -1352,7 +1406,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             let dwords = vec![st.get(sa), st.get(sa + 1)];
             let store = name.starts_with("global_store") || name.starts_with("global_atomic");
             let atomic = name.starts_with("global_atomic");
-            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, proven_extent: extent });
+            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, proven_extent: extent, proven_index: 0 });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         _ => {}
@@ -1559,39 +1613,96 @@ mod tests {
         assert_eq!(b[0].extent, None);
     }
 
-    /// What a MUBUF access reaches from the V#'s base: the instruction offset, SOFFSET and, with OFFEN, the VGPR offset the lane facts
-    /// bound, plus the bytes the opcode moves (RDNA 2 ISA 8.1.5, Buffer Addressing). A VGPR offset nothing bounds, an index (IDXEN: the
-    /// stride scales it), a formatted access and an atomic prove nothing: the old refusals stand.
+    /// What a MUBUF or MTBUF access reaches from the V#'s base: the instruction offset, SOFFSET, the VGPR offset and, with IDXEN, the
+    /// VGPR index (times the V#'s stride: `proven_index`) the lane facts bound, plus the bytes the access moves (RDNA 2 ISA 8.1.5, Buffer
+    /// Addressing, Table 30). A VGPR nothing bounds proves nothing: the old refusals stand. A formatted MUBUF access moves at most 16 bytes
+    /// (an element of any buffer data format), an MTBUF one the element of its own format, an atomic its 4 (or 8) byte operand.
     #[test]
     fn a_mubuf_access_reaches_its_offsets_and_the_bytes_it_moves() {
-        // s_load_dwordx4 s[4:7], s[0:1], 0x0; s_waitcnt; [v_and_b32 v0, 15, v0;] <mubuf>; s_endpgm.
-        let reach = |and: bool, w0: u32, w1: u32| {
+        // s_load_dwordx4 s[4:7], s[0:1], 0x0; s_waitcnt; [v_and_b32 v0, 15, v0;] [v_and_b32 v1, 7, v1;] <mubuf>; s_endpgm.
+        let reach = |and: &[u32], w0: u32, w1: u32| {
             let mut words = vec![0xf4080100, 0xfa000000, 0xbf8cc07f];
-            if and {
-                words.push(0x3600008f);
-            }
+            words.extend_from_slice(and);
             words.extend_from_slice(&[w0, w1, 0xbf810000]);
             let code = crate::decode_program(&words).unwrap();
             let plan = analyze(&code, 2, 0);
             let b: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Buffer).collect();
             assert_eq!(b.len(), 1, "{:?}", plan.resources);
-            b[0].proven_extent
+            (b[0].proven_extent, b[0].proven_index)
         };
+        const AND0: u32 = 0x3600008f;
+        const AND1: u32 = 0x36020287;
         // buffer_load_dword v1, v0, s[4:7], 0 offset:8 (no OFFEN), SOFFSET 0 or the inline constant 4.
-        assert_eq!(reach(false, 0xe0300008, 0x80010100), Some(12));
-        assert_eq!(reach(false, 0xe0300008, 0x84010100), Some(16));
+        assert_eq!(reach(&[], 0xe0300008, 0x80010100), (Some(12), 0));
+        assert_eq!(reach(&[], 0xe0300008, 0x84010100), (Some(16), 0));
         // buffer_load_dwordx4 and buffer_load_ubyte move 16 and 1 bytes.
-        assert_eq!(reach(false, 0xe0380008, 0x80010100), Some(24));
-        assert_eq!(reach(false, 0xe0200008, 0x80010100), Some(9));
+        assert_eq!(reach(&[], 0xe0380008, 0x80010100), (Some(24), 0));
+        assert_eq!(reach(&[], 0xe0200008, 0x80010100), (Some(9), 0));
         // buffer_store_dword v1, ... offset:8 reaches the same.
-        assert_eq!(reach(false, 0xe0700008, 0x80010100), Some(12));
+        assert_eq!(reach(&[], 0xe0700008, 0x80010100), (Some(12), 0));
         // OFFEN with a VGPR no code bounds: nothing is proven. With `v_and_b32 v0, 15, v0` first the offset is 0 to 15.
-        assert_eq!(reach(false, 0xe0301008, 0x80010100), None);
-        assert_eq!(reach(true, 0xe0301008, 0x80010100), Some(15 + 8 + 4));
-        // IDXEN (the index is scaled by the stride): none, however bounded.
-        assert_eq!(reach(true, 0xe0302008, 0x80010100), None);
-        // buffer_load_format_x: the bytes depend on the V#'s format.
-        assert_eq!(reach(false, 0xe0000008, 0x80010100), None);
+        assert_eq!(reach(&[], 0xe0301008, 0x80010100), (None, 0));
+        assert_eq!(reach(&[AND0], 0xe0301008, 0x80010100), (Some(15 + 8 + 4), 0));
+        // IDXEN: the index (v0 below 16) is scaled by the V#'s stride, which the program does not state: it is `proven_index`, the bytes past it
+        // the offset and the 4 moved. An index nothing bounds proves nothing.
+        assert_eq!(reach(&[AND0], 0xe0302008, 0x80010100), (Some(8 + 4), 15));
+        assert_eq!(reach(&[], 0xe0302008, 0x80010100), (None, 0));
+        // IDXEN with OFFEN: the index is v0 and the offset v1 (Table 30); both must be bounded.
+        assert_eq!(reach(&[AND0, AND1], 0xe0303008, 0x80010100), (Some(7 + 8 + 4), 15));
+        assert_eq!(reach(&[AND0], 0xe0303008, 0x80010100), (None, 0));
+        // buffer_load_format_x moves one element of the V#'s format: at most 16 bytes. Its D16 form and the store likewise.
+        assert_eq!(reach(&[], 0xe0000008, 0x80010100), (Some(8 + 16), 0));
+        assert_eq!(reach(&[AND0], 0xe0002008, 0x80010100), (Some(8 + 16), 15));
+        // buffer_atomic_add (4 bytes) and buffer_atomic_add_x2 (8): one memory operand.
+        assert_eq!(reach(&[], 0xe0c80008, 0x80010100), (Some(8 + 4), 0));
+        assert_eq!(reach(&[], 0xe1480008, 0x80010100), (Some(8 + 8), 0));
+        assert_eq!(reach(&[AND0], 0xe0c82008, 0x80010100), (Some(8 + 4), 15));
+        // tbuffer_load_format_x with the format 56 in the instruction (8_8_8_8: 4 bytes): the element of its own format.
+        assert_eq!(reach(&[], 0xe9c00008, 0x80010100), (Some(8 + 4), 0));
+        assert_eq!(reach(&[AND0], 0xe9c02008, 0x80010100), (Some(8 + 4), 15));
+        // The LDS form moves its data to LDS: no reach is claimed.
+        assert_eq!(reach(&[], 0xe0310008, 0x80010100), (None, 0));
+    }
+
+    /// The first lane of a `v_readfirstlane_b32` holds a value the register holds in some lane that runs it, so where EXEC is the mask the wave
+    /// started with the SGPR it writes holds a value in the register's interval (RDNA 2 ISA, VOP1: "Lane# = FindFirst1fromLSB(exec) (Lane# =
+    /// 0 if exec is zero)"). A program of the game (the shadow cascade pass of the 4-2 and 1-1 saves) selects a cascade index 0 to 4 per lane,
+    /// reads it with `v_readfirstlane_b32` and offsets an `s_buffer_load_dword` of a 16-byte table its own code holds by four times it:
+    /// the load reaches `4 * 4 + 4` bytes of the V#'s base.
+    #[test]
+    fn a_scalar_buffer_load_at_four_times_a_first_lane_index_the_program_bounds_reaches_only_what_the_bound_allows() {
+        const CS: [u32; 195] = [
+        0xbfa00003, 0x7e060280, 0xf4080700, 0xfa000000, 0xbf8cc07f, 0xf408060f, 0xfa000050, 0xbf8cc07f,
+        0xe03c0000, 0x80060000, 0xf40c010e, 0xfa0001e0, 0xf408030e, 0xfa000200, 0xf4041a8e, 0xfa000918,
+        0xbf8cc07f, 0x1008d6f9, 0x8686066b, 0xbf8c3f70, 0xd5410006, 0x001e0406, 0xd5410005, 0x002c1502,
+        0xd5410007, 0x003c1d02, 0x3e0c0205, 0xd5410002, 0x04141301, 0x3e0e020d, 0xd5410001, 0x041a0004,
+        0x3e040008, 0xd5410000, 0x041e000c, 0x100a0301, 0x0a0c006a, 0x3e0a0502, 0xd5410006, 0x04160d06,
+        0x7c020906, 0xbf870021, 0x7e060281, 0xf4041a8e, 0xfa000928, 0xbf8cc07f, 0x0a0c006a, 0x1008d6f9,
+        0x8686066b, 0xd5410006, 0x04160d06, 0x7c020906, 0xbf870016, 0x7e060282, 0xf4041a8e, 0xfa000938,
+        0xbf8cc07f, 0x0a0c006a, 0x1008d6f9, 0x8686066b, 0xd5410006, 0x04160d06, 0x7c020906, 0xbf87000b,
+        0xf4041a8e, 0xfa000948, 0xbf8cc07f, 0x0a08006a, 0x1006d6f9, 0x8686066b, 0xd5410004, 0x04160904,
+        0x7c020704, 0x020706f9, 0x86860684, 0x7d880684, 0x7e0c02f2, 0xbf860072, 0x7e3c0503, 0x7e0c0d03,
+        0x7e080280, 0xf4041a80, 0xfa000010, 0xbf8cc07f, 0xf4080835, 0xfa000150, 0x8f6a861e, 0xf40c040e,
+        0xfa0009a0, 0xf410000e, 0xd4000810, 0xbf8cc07f, 0xd5410008, 0x003e000e, 0xd5410009, 0x002e000a,
+        0xd541000a, 0x000e0002, 0xd5410007, 0x001e0006, 0x98ebff1e, 0x00000918, 0x3e10040d, 0x3e120409,
+        0x3e140401, 0x3e0e0405, 0xf400078e, 0xd6000000, 0x3e10020c, 0x3e120208, 0x3e140200, 0x3e0e0204,
+        0xbf8cc07f, 0x7c02001e, 0x7e105508, 0x10121308, 0x10141508, 0x100e0f08, 0xf0bc012a, 0x01040609,
+        0x0006070a, 0xbf860018, 0x0808001e, 0x7ed60503, 0xbe801f00, 0x800000ff, 0x0000011c, 0x82010180,
+        0xbe820390, 0xbe8303ff, 0x10005004, 0x3e0a0904, 0x936a846b, 0x98ebff6b, 0x0000091c, 0xf4201a80,
+        0xd4000000, 0xf4001ace, 0xd6000000, 0x7e0a6705, 0xbf8cc07f, 0x7e08546a, 0x060a0a6a, 0x0a0a0a6b,
+        0x10080af9, 0x06062604, 0x4a0a0681, 0x7c0208f9, 0x06868080, 0x7e040503, 0xbf8c3f70, 0x7e060306,
+        0x7d880a84, 0x8f0c8602, 0x87ea006a, 0xbf860021, 0x7e160d05, 0xf408000e, 0x18000880, 0xbf8cc07f,
+        0xd5410009, 0x000e0002, 0xf408010e, 0x18000870, 0xf408020e, 0x18000850, 0xf408030e, 0x18000860,
+        0xbf8cc07f, 0xd541000a, 0x001e0006, 0xd5410003, 0x002e000a, 0xd5410007, 0x003e000e, 0x3e120401,
+        0x3e140405, 0x3e060409, 0x3e0e040d, 0x3e120200, 0x3e140204, 0x3e060208, 0x3e0e020c, 0x7e045509,
+        0x10101502, 0x10120702, 0x10140f02, 0xf0bc0128, 0x01040308, 0xbf8c3f70, 0x08000d03, 0x3e0c0900,
+        0xe070000c, 0x80060600, 0xbf810000,
+        ];
+        let code = crate::decode_program(&CS).unwrap();
+        let plan = analyze(&code, 2, 0);
+        let b: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Buffer && r.dwords.get(2) == Some(&Prov::Const(16)) && r.dwords.get(3) == Some(&Prov::Const(0x1000_5004))).collect();
+        assert_eq!(b.len(), 1, "{:?}", plan.resources);
+        assert_eq!(b[0].proven_extent, Some(20));
     }
 
     /// `unbounded_store` names the writes no descriptor bounds and passes the ones a V# or a base pointer bounds

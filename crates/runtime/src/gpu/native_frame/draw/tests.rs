@@ -231,6 +231,8 @@ struct Spy {
     /// The content stamp, and the (address, stamp) of each rewrite after it was first taken.
     stamp: Cell<u64>,
     rewrites: RefCell<Vec<(u64, u64)>>,
+    /// The save's versions of CPU-rewritten pages; with some, the frame's submissions are numbered by their `At::submit`.
+    vers: Vec<super::super::savefmt::CpuVer>,
 }
 
 impl seam::Arena for Spy {
@@ -250,6 +252,18 @@ impl seam::Arena for Spy {
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
+    }
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.inner.save_holes.iter().find(|(h, n)| n != kind && h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+    }
+    fn submission(&self, _queue: u32, submit: u64) -> Option<u32> {
+        (!self.vers.is_empty()).then_some(submit as u32)
+    }
+    fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+        super::super::issue::arena::cpu_word_of(&self.vers, sub, addr)
+    }
+    fn cpu_page(&self, sub: u32, page: u64) -> Option<(u32, &[u8])> {
+        super::super::issue::arena::cpu_page_of(&self.vers, sub, page)
     }
     fn device_runs(&self) -> Option<super::super::issue::arena::DeviceRuns> {
         use super::super::issue::arena::{DevRun, DeviceRuns};
@@ -281,6 +295,9 @@ struct Imgs {
     unproven: Vec<(u64, &'static str)>,
 }
 
+/// The image handle of a pre-draw copy is this plus the T#'s word 0.
+const COPY_IMAGE: u64 = 0xC0DE_0000_0000;
+
 fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surface {
     Surface {
         base,
@@ -308,6 +325,14 @@ impl seam::ImageStore for Imgs {
             return Ok(s);
         }
         Ok(surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR))
+    }
+    /// The image of a pre-draw copy: its own image, named by the T#'s word 0, a plain colour image (the copy of the 8-bit stencil plane).
+    fn texture_pre_draw_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _uses: seam::ImageUses) -> Result<Surface, &'static str> {
+        self.log.borrow_mut().push(format!("pre_draw_copy {:#x}", t[0]));
+        let mut c = surface((t[0] as u64) << 8, vk::Format::R8_UINT, vk::ImageAspectFlags::COLOR);
+        c.image = vk::Image::from_raw(COPY_IMAGE + t[0] as u64);
+        c.view = vk::ImageView::from_raw(COPY_IMAGE + t[0] as u64);
+        Ok(c)
     }
     fn color_target(&mut self, _io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((targets::ctx(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
@@ -468,7 +493,7 @@ fn rig() -> Rig {
         uploads,
         script,
         cb: cb.clone(),
-        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
+        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
@@ -565,7 +590,7 @@ fn vsharp(base: u64, bytes: u32) -> Resolved {
 }
 
 fn tsharp(word0: u32) -> Resolved {
-    Resolved::Image(Tsharp::decode(&[word0, 0, 0, 9 << 28, 0, 0, 0, 0]))
+    Resolved::Image(Tsharp::decode(&[word0, 0, 0, 9 << 28 | 0x924, 0, 0, 0, 0]))
 }
 
 fn bind(binding: u32, kind: BindingKind) -> tr::Binding {
@@ -594,6 +619,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
+        fetch: Default::default(),
         compare_pairs: Vec::new(),
         pairs: Vec::new(),
         unbounded_store: None,
@@ -1484,18 +1510,23 @@ fn a_texture_that_is_the_draws_read_only_depth_target_draws_with_one_depth_read_
 #[test]
 fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
     assert_eq!(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN, "texture_is_target:depth_written");
-    // z_write.
+    // z_write: the depth plane has no bit the draw's write leaves alone.
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     assert!(!r.lane.is_open());
     // s_write of the plane sampled: the stencil plane sampled while the stencil is written (the stencil bound, tested, with a write
-    // mask and an operation).
+    // mask and an operation). The stage's fetched bits are not proved (`StageIo::fetch` has no proof): the name says so.
     let mut r = rig();
     r.imgs.stencil_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Skip(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN));
+    assert!(r.take().iter().all(|l| !l.starts_with("pre_draw_copy")));
+    // Every refusal is a finer name of the one the census counts.
+    for n in [refusal::DEPTH_WRITTEN_DEPTH_PLANE, refusal::DEPTH_WRITTEN_READ_BITS, refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN] {
+        assert!(n.starts_with(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN), "{n}");
+    }
     // Where it must change nothing: the same stencil bound and tested but not written (a zero write mask) draws.
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
@@ -1508,6 +1539,184 @@ fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Done);
+}
+
+/// The pixel stage's proof for the one texture of `script_textured`: the bits of the fetched value its behaviour depends on.
+fn fetch_proof(r: &mut Rig, bits: Result<u32, &'static str>) {
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        // The proof of the one resource: every component of the stage's fetch has `bits` (the T# of `script_textured` selects X in every channel).
+        ps.fetch = FetchProof::settled(vec![bits.map(|b| rdna::analysis::FetchedBits { bits: [b; 4], sampled: false, gathered: false })]);
+    }
+}
+
+/// `regs_with_depth` with the stencil bound and tested, depth not written, and the write masks of both faces `mask`.
+fn regs_stencil_mask(mask: u32) -> Regs {
+    let mut regs = regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true);
+    set(&mut regs, 0x28430, (mask << 16) | 0xFF);
+    set(&mut regs, 0x28434, (mask << 16) | 0xFF);
+    regs
+}
+
+#[test]
+fn a_stencil_plane_the_draw_writes_is_sampled_from_a_copy_when_the_stage_reads_other_bits() {
+    // The stage depends on bit 2 of the stencil byte; the draw writes bit 7 (the 1-1 frame's colourless pass has these two numbers).
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0x04));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    // One copy, taken before the group begins, of the plane the draw samples; the draw reads it as an ordinary sampled image.
+    let copy_at = log.iter().position(|l| l.starts_with("pre_draw_copy")).expect("a copy");
+    let begin_at = log.iter().position(|l| l.starts_with("begin")).expect("a rendering instance");
+    assert_eq!(count(&log, "pre_draw_copy"), 1, "{log:#?}");
+    assert!(copy_at < begin_at, "{log:#?}");
+    assert!(log.iter().any(|l| l == &format!("use image {} Read", COPY_IMAGE + u64::from(DEPTH_WORD))), "{log:#?}");
+    // The depth target is a plain writable attachment (nothing of it is sampled), and the descriptor is the copy's image.
+    assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} Depth {{ write: true }}")), "{log:#?}");
+    assert_eq!(count(&log, "begin"), 1, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.contains("read_only")).count(), 0, "{log:#?}");
+    let descs: Vec<&String> = log.iter().filter(|l| l.starts_with("desc ")).collect();
+    assert_eq!((descs.len(), descs[0].matches("DepthRead").count()), (1, 0), "{descs:?}");
+}
+
+#[test]
+fn a_stencil_plane_the_draw_writes_stays_refused_when_a_proof_fails() {
+    // The stage depends on a bit the draw writes (bit 7), or on all of them, or on bits no analysis proved: the name says which.
+    for (bits, mask, want) in [
+        (Ok(0x84), 0x80, refusal::DEPTH_WRITTEN_READ_BITS),
+        (Ok(0xFF), 0x80, refusal::DEPTH_WRITTEN_READ_BITS),
+        // The write masks of both faces count: a front mask of 0x04 and a back mask of 0x80.
+        (Ok(0x04), 0x84, refusal::DEPTH_WRITTEN_READ_BITS),
+        (Err("texture_is_target:depth_written:stage_not_analysed"), 0x80, "texture_is_target:depth_written:stage_not_analysed"),
+    ] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_proof(&mut r, bits);
+        assert_eq!(r.auto(&regs_stencil_mask(mask)), Verdict::Skip(want), "{bits:?} {mask:#x}");
+        assert_eq!(count(&r.take(), "pre_draw_copy"), 0);
+    }
+    // The depth plane sampled while depth is written has no bit left alone, whatever the stage reads. (A clear of a plane is a substitute
+    // draw refused before the textures: `depth_clear_unsupported`; the clear's bits are `stencil_written_bits_of_a_clear_are_every_bit`.)
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
+    // Where it must change nothing: a plane the draw does not write is read through the descriptor as before, proof or none (a zero write
+    // mask), and a texture of another image is no target.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_stencil_mask(0)), Verdict::Done);
+    assert_eq!(count(&r.take(), "pre_draw_copy"), 0);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+}
+
+#[test]
+fn stencil_written_bits_of_a_clear_are_every_bit() {
+    let mut f = DsFacts { has_z: true, has_s: true, z_test: false, z_write: false, s_test: true, s_write: true, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 };
+    f.refm = 0x0010_0000;
+    f.refm_bf = 0x0020_0000;
+    assert_eq!(stencil_written_bits(&f), 0x30, "both faces' write masks");
+    f.clear_s = true;
+    assert_eq!(stencil_written_bits(&f), 0xFF);
+    // The decision itself, for a clear: the bit the stage depends on is written.
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0x04)), Err(refusal::DEPTH_WRITTEN_READ_BITS));
+    f.clear_s = false;
+    f.refm = 0x0080_0000;
+    f.refm_bf = 0;
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0x04)), Ok(()));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0)), Ok(()));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::DEPTH, || Ok(0)), Err(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, || Ok(0)), Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+}
+
+#[test]
+fn the_group_of_a_copy_is_not_joined_by_a_draw_that_reads_the_same_plane() {
+    // Two draws, each depending on bit 2 of the stencil and writing bit 7: the second must read the plane as the first left it, so it takes
+    // a copy of its own in a group of its own.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0x04));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "pre_draw_copy"), count(&log, "begin"), count(&log, "draw")), (2, 2, 2), "{log:#?}");
+    // A draw of the group that reads another texture joins it (the group is not broken for the draws that need no copy).
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0x04));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "pre_draw_copy"), count(&log, "draw")), (1, 2), "{log:#?}");
+}
+
+/// The stage's one fetched resource: what its code fetches (`FetchedBits`), the T#'s DST_SEL (word 3 bits 11:0; 0x924 is X in every channel,
+/// RDNA2 ISA T# table: 0 is 0, 1 is 1, 4 to 7 are R, G, B, A) and, for a sample, the S# words and the instruction that samples it.
+fn fetch_case(r: &mut Rig, f: rdna::analysis::FetchedBits, dst_sel: u32, sampler: Option<[u32; 4]>) {
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        ps.fetch = FetchProof::settled(vec![Ok(f)]);
+        ps.resources[0] = Resolved::Image(Tsharp::decode(&[DEPTH_WORD, 0, 0, 9 << 28 | dst_sel, 0, 0, 0, 0]));
+        if let Some(s) = sampler {
+            ps.resources[1] = Resolved::Sampler(s);
+            ps.sample_uses = vec![(0, 1, true, 1)];
+        }
+    }
+}
+
+#[test]
+fn a_fetched_component_the_t_sharp_makes_a_constant_carries_no_bit_of_the_plane() {
+    // The stage fetches every bit of component 0 and bit 2 of component 1; the draw writes bit 7. DST_SEL X, 0, 0, 0 (0x004: X for channel
+    // x, constant 0 elsewhere): component 0 carries the plane, so every bit is read and the copy is refused; DST_SEL 0, X, 0, 0
+    // (0x020): component 0 is the constant 0, only component 1's bit 2 is read, and the copy is taken.
+    for (sel, ok) in [(0x004u32, false), (0x020, true)] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0xFF, 0x04, 0, 0], sampled: false, gathered: false }, sel, None);
+        let want = if ok { Verdict::Done } else { Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS) };
+        assert_eq!(r.auto(&regs_stencil_mask(0x80)), want, "dst_sel {sel:#x}");
+    }
+    // A gather returns four texels of one channel: no DST_SEL says which register is which, so all four count.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0, 0, 0, 0x80], sampled: false, gathered: true }, 0x004, None);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS));
+}
+
+#[test]
+fn a_sampled_stencil_plane_is_copied_only_for_a_nearest_sampler() {
+    let sampled = rdna::analysis::FetchedBits { bits: [0x04, 0, 0, 0], sampled: true, gathered: false };
+    // S# word 2 bits 21:20 are the magnification filter and 23:22 the minification filter (`rres_sampler::decode`): bit 0 of each is linear.
+    for (s, want) in [
+        ([2u32, 0, 0, 0], Verdict::Done),
+        ([2, 0, 1 << 20, 0], Verdict::Skip(refusal::DEPTH_WRITTEN_FILTERED_READ)),
+        ([2, 0, 1 << 22, 0], Verdict::Skip(refusal::DEPTH_WRITTEN_FILTERED_READ)),
+    ] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_case(&mut r, sampled, 0x924, Some(s));
+        assert_eq!(r.auto(&regs_stencil_mask(0x80)), want, "{s:?}");
+    }
+    // Must change nothing: a fetch that is not a sample needs no sampler at all.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0x04, 0, 0, 0], sampled: false, gathered: false }, 0x924, Some([2, 0, 1 << 20, 0]));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
 }
 
 #[test]
@@ -1529,7 +1738,7 @@ fn a_depth_read_group_is_joined_only_by_draws_that_write_no_depth() {
     r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     // A draw of another texture that writes depth opens its own, writable group.
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
@@ -1564,7 +1773,7 @@ fn a_sampled_depth_plane_with_stencil_written_is_the_split_layout_and_the_other_
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Done);
     // The depth plane sampled and depth written is the feedback loop that stays named.
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | 4 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | 4 | (3 << 4), true)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     // The stencil plane sampled, stencil not written (a zero write mask), depth written: the other split layout.
     let mut r = rig();
     r.imgs.stencil_words.push(DEPTH_WORD);
@@ -3849,6 +4058,49 @@ fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
     set(&mut regs, 0x28780, DUAL_BLEND);
     assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_other_target_written"));
     assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+}
+
+/// `--run-all`: the words a stage was prepared from (its descriptors, pointers and constants) in a page the CPU rewrote
+/// between reads are the version the draw's submission sees, as `Guest::word` reads them (strict too), so they taint
+/// nothing; a page with no version for the submission, another hole kind, or both kinds over one word keep their names.
+#[test]
+fn run_all_reads_of_a_rewritten_page_with_the_submissions_version_taint_nothing() {
+    use super::super::savefmt::CpuVer;
+    const PAGE: u64 = 0x10_2000;
+    const REWROTE: &str = "cpu_rewrote_between_reads";
+    // The stage's reads: its descriptor words (16 bytes) and a constant, all inside the page.
+    let go = |holes: Vec<(GuestRange, String)>, vers: Vec<CpuVer>, run_all: bool| {
+        let mut r = indexed_rig();
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+        vs.reads = vec![(PAGE + 0x200, 16), (PAGE + 0x300, 4)];
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        r.arena.inner.save_holes = holes;
+        r.arena.vers = vers;
+        r.unrun.run_all = run_all;
+        let v = r.auto(&regs_with(0x10d0980000));
+        let kinds: Vec<String> = r.unrun.taint.cmds.get(&3).map(|t| t.iter().map(|t| t.kind.clone()).collect()).unwrap_or_default();
+        (v, kinds)
+    };
+    let hole = |kind: &str| (GuestRange { base: PAGE, len: 0x1000 }, kind.to_string());
+    // The draw is in submission 1 (`At::submit`): a version for submissions 0 to 2 is the one it sees.
+    let seen = CpuVer { page: PAGE, first_sub: 0, last_sub: 2, bytes: vec![0; 4096] };
+    let other = CpuVer { page: PAGE, first_sub: 5, last_sub: 6, bytes: vec![0; 4096] };
+    // The version: the reads are not named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![seen.clone()], true), (Verdict::Done, vec![]));
+    // The page has no version for this submission: the hole is named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![other], true), (Verdict::Done, vec![REWROTE.to_string()]));
+    // The save holds no versions at all (no submission numbering): named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![], true), (Verdict::Done, vec![REWROTE.to_string()]));
+    // Another hole kind: named, a version or not.
+    assert_eq!(go(vec![hole("cpu_write_during_frame")], vec![seen.clone()], true), (Verdict::Done, vec!["cpu_write_during_frame".to_string()]));
+    // Another kind beside the rewritten one: over no word of the reads it lifts nothing and names nothing; over a word of them the version is not lifted.
+    let beside = (GuestRange { base: PAGE + 0x304, len: 4 }, "cp_write_not_undone".to_string());
+    assert_eq!(go(vec![hole(REWROTE), beside], vec![seen.clone()], true), (Verdict::Done, vec![]), "the hole beside the reads is not theirs");
+    let on_a_word = (GuestRange { base: PAGE + 0x208, len: 4 }, "cp_write_not_undone".to_string());
+    assert_eq!(go(vec![hole(REWROTE), on_a_word], vec![seen.clone()], true), (Verdict::Done, vec![REWROTE.to_string()]), "named by the first hole, as `Guest::word` names it");
+    // Where it must change nothing: without run-all the draw is not tainted either way (the reads were the stage's, read by the walk).
+    assert_eq!(go(vec![hole(REWROTE)], vec![seen], false), (Verdict::Done, vec![]));
 }
 
 // ---------------------------------------------------------------------------------------------

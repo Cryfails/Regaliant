@@ -1888,8 +1888,10 @@ mod seam_consumer {
         assert_eq!(table_entries(false, false, table_vsharp_bytes(&v(2, 0, 320))), Ok(10));
     }
 
-    /// A buffer whose V# leaves the byte offset unchecked (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as the arena run
-    /// behind its base (the hardware reads memory past the bytes it states: here 8192 bytes, the memory's end, where it states 256) and
+    /// A buffer whose V# leaves the byte offset unchecked (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as its program's
+    /// accesses reach where they are proven (here 16 bytes: the program's offset is a function of the thread id, and the dispatch's
+    /// group size bounds the thread id: `Seeds`), else as far as the arena run behind its base (the hardware reads memory past the bytes
+    /// it states: the memory's end, where it states 256), and
     /// its address entry carries the range kind word `ADDR_RANGE_UNCHECKED`, which the translation reads to name a lane past the run; a
     /// checked V# is bound by its bytes and has kind 0. Without the ring no lane can be named and the V# keeps its refusal.
     #[test]
@@ -1903,7 +1905,7 @@ mod seam_consumer {
         let kind_at = (rdna::translate::addr_info_offset(&plan) + rdna::translate::ADDR_HEADER_DWORDS + rdna::translate::ADDR_INFO_DWORDS + 4) as usize;
         let mk = || bindless_rig(&words, p, (12 << 1) | (1 << 7), vec![CsBinding { res: 0, kind: BindKind::Image, writes: false }, buffer(1, true)],
             vec![slot(0, array, float2d), slot(1, 2, raw_buffer())], 2);
-        for (oob, kind, bound) in [(3u32, 0, 256), (2, rdna::translate::ADDR_RANGE_UNCHECKED, 0x2000), (1, rdna::translate::ADDR_RANGE_UNCHECKED, 0x2000)] {
+        for (oob, kind, bound) in [(3u32, 0, 256), (2, rdna::translate::ADDR_RANGE_UNCHECKED, 16), (1, rdna::translate::ADDR_RANGE_UNCHECKED, 16)] {
             let mut t = mk();
             t.ring = 0xA000_0000;
             let (mut r, _) = image_regs(&words);
@@ -1915,14 +1917,16 @@ mod seam_consumer {
             assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "oob {oob}: {:?}", t.holes.0);
             let g = t.gpu.lock();
             assert_eq!(g.blocks[0][kind_at], kind, "oob {oob}");
-            assert_eq!(g.blocks[0][kind_at - 2], bound, "oob {oob}: the bytes bound (the stated 256, or the arena run behind an unchecked V#)");
+            assert_eq!(g.blocks[0][kind_at - 2], bound, "oob {oob}: the bytes bound (the stated 256, or what the accesses reach behind an unchecked V#)");
         }
-        // No ring: the unchecked V# has no bound a lane could be named against, and is refused as it was.
+        // No ring: an unchecked V# whose accesses the program bounds needs no lane to be named (the 16 bytes are what it reaches); the
+        // refusal of one with no bound, without the ring, is checked by the tests below that bind a buffer
+        // the program does not bound (`oob` 1 and 2: `BUFFER_UNBOUNDED`).
         let mut t = mk();
         t.ring = 0;
         let (mut r, _) = image_regs(&words);
         r.set(Space::Sh, REG_USER_DATA + 8 + 3, 2 << 28);
-        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED));
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
     }
 
     /// A global pointer no instruction bounds is read by address in the bindless form: the dispatch binds the arena run behind it

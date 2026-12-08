@@ -1602,7 +1602,7 @@ const MAX_JOBS: usize = super::resolve::MAX_JOBS;
 pub struct SeamCompute {
     slots: Arc<dyn ComputeSlotSource>,
     gpu: Box<dyn CsGpu>,
-    facts: HashMap<(u64, u64, u32), Facts>,
+    facts: HashMap<(u64, u64, u32, rdna::analysis::Seeds), Facts>,
     /// Guest ranges the frame's dispatches wrote so far.
     written: Vec<GuestRange>,
     /// The dispatch that holds each watchdog slot of the frame in use, by slot (the frame's first one filled them all with 0).
@@ -1614,6 +1614,18 @@ pub struct SeamCompute {
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
+}
+
+/// What the dispatch's own registers give the program's entry state: the largest thread id of each axis its launch initialises (the
+/// group size minus one, `Seeds`). RDNA2 ISA 3.12.2: "Compute shaders have up to 3 VGPRs initialized as well: VGPR0 = thread ID in
+/// group, X dimension; VGPR1 = ... Y; VGPR2 = ... Z". COMPUTE_PGM_RSRC2 bits 12:11 say how many (AMD, LLVM AMDGPUUsage,
+/// compute_pgm_rsrc2 `ENABLE_VGPR_WORKITEM_ID` bits 12:11, "set up COMPUTE_PGM_RSRC2.TIDIG_CMP_CNT": 0 `SYSTEM_VGPR_WORKITEM_ID_X`,
+/// 1 `..._X_Y`, 2 `..._X_Y_Z`). A value above 2 names no axes beyond X; a partial group (a NUM_THREAD word above 16 bits) gives none.
+/// `plan` refuses a dispatch whose registers differ from the program object's (`REGS_DIFFER_HEADER`), so these are the program's.
+/// Cost: one `Seeds` per plan lookup (a key word); the analysis seeds at most three pieces.
+pub(super) fn tid_seeds(regs: &Regs) -> rdna::analysis::Seeds {
+    let num_thread = [0, 1, 2].map(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k));
+    rdna::analysis::Seeds::of_launch(num_thread, regs.get(Space::Sh, REG_RSRC2))
 }
 
 /// A refusal name as the `&'static str` the taint book names it by (the names are a small fixed set: interned once each).
@@ -1648,17 +1660,17 @@ impl SeamCompute {
 
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
     /// uses and whether its result can depend on the order its waves run in.
-    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<Arc<Analysed>, Why> {
-        let key = (program, addr, user_sgprs);
+    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32, seeds: rdna::analysis::Seeds) -> Result<Arc<Analysed>, Why> {
+        let key = (program, addr, user_sgprs, seeds);
         if let Some(f) = self.facts.get(&key) {
             return f.clone().map_err(|n| Why::at(n, addr));
         }
-        let made = Self::analyse(arena, program, addr, user_sgprs);
+        let made = Self::analyse(arena, program, addr, user_sgprs, seeds);
         self.facts.insert(key, made.clone());
         made.map_err(|n| Why::at(n, addr))
     }
 
-    fn analyse(arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Facts {
+    fn analyse(arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32, seeds: rdna::analysis::Seeds) -> Facts {
         let mut read_any = false;
         // The longest read tried so far, in bytes.
         let mut tried = 0u64;
@@ -1681,7 +1693,7 @@ impl SeamCompute {
                 continue;
             }
             let insts = rdna::decode_program(&words[..n]).map_err(|_| refusal::PGM_UNDECODABLE)?;
-            let plan = rdna::analysis::analyze_opts(&insts, user_sgprs as u16, 0, false);
+            let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs as u16, 0, false, &seeds);
             if !plan.errors.is_empty() {
                 return Err(refusal::PLAN_ERRORS);
             }
@@ -1763,7 +1775,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
         let code_base = program_address(regs);
-        let analysed = self.plan(arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(arena, program, code_base, user_sgprs, tid_seeds(regs))?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = unrun.is_some_and(|u| u.run_all).then_some(&self.lax);
@@ -1942,7 +1954,7 @@ impl SeamCompute {
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
-        let analysed = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(cx.io.arena, program, code_base, user_sgprs, tid_seeds(regs))?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
         // An asynchronous compute queue is unordered, as Vulkan is.
@@ -2982,7 +2994,7 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return cx.unrun.raise("dispatch_user_sgprs");
         }
-        let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs) {
+        let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs, tid_seeds(regs)) {
             Ok(a) => a,
             Err(e) => return cx.unrun.raise(e.verdict),
         };

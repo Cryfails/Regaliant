@@ -990,6 +990,15 @@ pub trait ImageStore {
         let _ = (io, tsharp, uses);
         Err("image_unresolved")
     }
+    /// A texture read of a plane of the depth target the same draw writes, which the draw has proved sound to read as the plane stood
+    /// before it (`draw::own_plane`): an image of the reader's description, filled from the plane by one Vulkan copy recorded now,
+    /// before the draw's rendering begins, which the draw samples (the copy is the native way to sample a plane the draw also writes;
+    /// Vulkan leaves a plane that is read and written in one pass undefined). The strict path: no stand-in, no taint; a plane the
+    /// copy cannot hold (another texel size) is refused. The default refuses.
+    fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let _ = (io, tsharp, uses);
+        Err("image_unresolved")
+    }
     /// `--run-all`: the sampler of a compare binding (a depth-compare sample), from the S# words. The default refuses.
     fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         let _ = ssharp;

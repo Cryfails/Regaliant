@@ -4551,6 +4551,10 @@ impl ImageStore for NativeImages {
         self.copy_for_target_read(io, tsharp, uses)
     }
 
+    fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        self.pre_draw_copy(io, tsharp, uses)
+    }
+
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
         self.texture_used(io, tsharp, write, ImageUses::default())
     }

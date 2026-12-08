@@ -1729,7 +1729,10 @@ mod seam_consumer {
         assert_eq!(fit(img(ImageDim::D2Array, NumClass::Any), img(ImageDim::D2Array, NumClass::Sint), None, true), PlainFit::Fits);
         // A class, a depth flag or a dimension the stored spec does not take.
         assert_eq!(fit(img(ImageDim::D2, NumClass::Float), img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::No);
-        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Any, depth: true }, img(ImageDim::D2, NumClass::Float), None, true), PlainFit::No);
+        // The depth flag is the code's (a depth-comparison sample): a T#'s own spec never has it, and a spec without it never takes a compared image.
+        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Float), None, true), PlainFit::Fits);
+        assert_eq!(fit(ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, img(ImageDim::D2, NumClass::Uint), None, true), PlainFit::No);
+        assert_eq!(fit(img(ImageDim::D2, NumClass::Float), ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: true }, None, true), PlainFit::No);
         assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D3, NumClass::Float), None, true), PlainFit::No);
         assert_eq!(fit(img(ImageDim::D2, NumClass::Any), img(ImageDim::D2Array, NumClass::Float), None, true), PlainFit::No);
         assert_eq!(fit(img(ImageDim::Cube, NumClass::Any), img(ImageDim::D2, NumClass::Float), None, true), PlainFit::No);

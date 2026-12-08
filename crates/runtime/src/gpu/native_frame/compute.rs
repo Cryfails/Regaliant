@@ -1441,8 +1441,14 @@ pub fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
         (ResSpec::Image { dim: ImageDim::CubeArray, .. }, ResSpec::Image { dim: ImageDim::Cube, class, depth }) => ResSpec::Image { dim: ImageDim::CubeArray, class, depth },
         _ => have,
     };
+    // The depth flag is the code's: a program that samples the image with a depth comparison has it set (`wholeset::image_choices`),
+    // and a T#'s own spec (`image_spec`) never does, since no field of a T# says how the code samples it. A dispatch whose program
+    // compares through a sampler is the named refusal of its slot (`compare_sampler`, `refusal::BINDING_UNSUPPORTED`) before it gets here,
+    // and the image store reads the image as a depth format for the use (`ImageUses::compared`).
+    let depth_ok = |want: bool, have: bool| want == have || (want && !have);
     match (want, have) {
-        (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth == dp,
+        (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth_ok(depth, dp),
+        (ResSpec::Image { dim, class, depth }, ResSpec::Image { dim: d, class: c, depth: dp }) => dim == d && class == c && depth_ok(depth, dp),
         _ => want == have,
     }
 }

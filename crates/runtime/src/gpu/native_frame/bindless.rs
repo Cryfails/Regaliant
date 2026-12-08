@@ -756,7 +756,10 @@ impl Table {
         let mut slots = Vec::new();
         // The device's own limits size the arrays (`table_sizes`): half of the update-after-bind budget of the set and of a stage
         // (the program's own push-descriptor set counts against the stage's limits too), never below the fixed counts.
-        let budget = |set: u32, stage: u32| u64::from(set.min(stage)) / 2;
+        // The stage's total of resources of every type (`maxPerStageUpdateAfterBindResources`) is shared by the sampled and the storage
+        // arrays and the program's other resources: a quarter each.
+        let all = u64::from(p12.max_per_stage_update_after_bind_resources) / 4;
+        let budget = |set: u32, stage: u32| (u64::from(set.min(stage)) / 2).min(all);
         let array_sizes = table_sizes(
             budget(p12.max_descriptor_set_update_after_bind_sampled_images, p12.max_per_stage_descriptor_update_after_bind_sampled_images),
             budget(p12.max_descriptor_set_update_after_bind_storage_images, p12.max_per_stage_descriptor_update_after_bind_storage_images),
@@ -1616,6 +1619,53 @@ mod tests {
     fn a_texel_view_is_idle_after_two_whole_epochs_and_only_under_pressure() {
         assert!(!texel_idle(5, 5) && !texel_idle(5, 6) && texel_idle(5, 7) && texel_idle(0, 2) && !texel_idle(u64::MAX, u64::MAX - 1));
         assert!(!texel_pressure_of(2048, 4096) && texel_pressure_of(2049, 4096) && !texel_pressure_of(0, 0) && texel_pressure_of(1, 1));
+    }
+
+    /// Needs a device: `cargo test ... a_texel_view_idle_for_two_epochs_is_given_back_on_the_device -- --ignored`. The table is made on the
+    /// device with the arrays sized from its limits, a texel array is filled past half with views of one buffer, and an epoch two later
+    /// gives them all back: the map is empty, the slots wait for their frame and come back with it, the views are destroyed then, and a
+    /// view asked for again is made again.
+    #[test]
+    #[ignore]
+    fn a_texel_view_idle_for_two_epochs_is_given_back_on_the_device() {
+        crate::gpu::vk::init().unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER;
+        let binding = tr::bindless_sampled_binding(tr::BINDLESS_DIM_TEXEL, tr::NumClass::Float);
+        let mut t = table().unwrap();
+        let size = t.sizes[binding as usize];
+        let fixed = tr::bindless_binding_shape(binding).unwrap().0;
+        assert!(size >= fixed, "the array is not smaller than its fixed count ({size} of {fixed})");
+        let n = size / 2 + 1;
+        let (buffer, _, _) = c.host_buffer(u64::from(n) * 256 + 4096, usage).unwrap();
+        let (frame0, live0) = (t.frame(), t.live(binding));
+        t.set_frame(frame0 + 100);
+        let f = frame0 + 100;
+        for i in 0..n {
+            t.texel(buffer, u64::from(i) * 256, 64, vk::Format::R32G32B32A32_SFLOAT, binding).unwrap();
+        }
+        assert_eq!(t.live(binding), live0 + n);
+        assert!(t.texel_pressure());
+        // The same view again is a lookup, not a new slot.
+        let again = t.texel(buffer, 0, 64, vk::Format::R32G32B32A32_SFLOAT, binding).unwrap();
+        assert_eq!(t.live(binding), live0 + n);
+        let _ = again;
+        // An epoch later they are still held (used in the epoch just ended); two later they are idle and go.
+        t.set_frame(f + 1);
+        assert_eq!(t.live(binding), live0 + n, "one epoch of grace");
+        t.set_frame(f + 2);
+        assert_eq!(t.live(binding), live0, "every view idle for two epochs was taken out");
+        assert_eq!(t.doomed_views.len() as u32, n, "their views wait for the frame that last used them");
+        t.complete_through(f - 1);
+        assert_eq!(t.doomed_views.len() as u32, n, "the frame that used them is not finished yet");
+        t.complete_through(f);
+        assert!(t.doomed_views.is_empty(), "the views are destroyed once that frame is finished");
+        // Asked for again, a view is made again, in a slot the array had given back.
+        let s = t.texel(buffer, 0, 64, vk::Format::R32G32B32A32_SFLOAT, binding).unwrap();
+        assert!(s.index != 0 && s.index < size);
+        assert_eq!(t.live(binding), live0 + 1);
+        let note = t.arrays_note();
+        assert!(note.contains(&format!("b{binding}:texel_sampled_c0[{size}]")), "{note}");
     }
 
     #[test]

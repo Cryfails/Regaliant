@@ -902,7 +902,7 @@ fn uses_io(ty: u32, uses: Vec<(usize, usize, bool, u32)>) -> StageIo {
 
 #[test]
 fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
-    let plain = |s: &StageIo| s.uses_of(1, false).unwrap().plain_2d_only;
+    let plain = |s: &StageIo| s.uses_of(1, false, true).unwrap().plain_2d_only;
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1)])));
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 1)])));
     // A gather4 (not a plain image_sample), a dim other than 2D, a T# type other than 2D, and no use at all: no proof.
@@ -935,11 +935,11 @@ fn border_io(dst_sel: u32, border: u32) -> StageIo {
 fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
     const IDENTITY: u32 = 0xfac;
     for compare in [false, true] {
-        assert_eq!(border_io(0x1a4, 1).uses_of(1, compare).unwrap().border_dst_sel, Some((0x1a4, false)));
+        assert_eq!(border_io(0x1a4, 1).uses_of(1, compare, true).unwrap().border_dst_sel, Some((0x1a4, false)));
         for border in [0, 2] {
-            assert_eq!(border_io(0x1a4, border).uses_of(1, compare).unwrap().border_dst_sel, None);
+            assert_eq!(border_io(0x1a4, border).uses_of(1, compare, true).unwrap().border_dst_sel, None);
         }
-        assert_eq!(border_io(IDENTITY, 1).uses_of(1, compare).unwrap().border_dst_sel, None);
+        assert_eq!(border_io(IDENTITY, 1).uses_of(1, compare, true).unwrap().border_dst_sel, None);
     }
 }
 
@@ -960,9 +960,9 @@ fn pair_io(border: u32) -> StageIo {
 #[test]
 fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
     let io = pair_io(1);
-    assert!(io.paired(3) && !io.paired(0));
+    assert!(io.paired(true, 3) && !io.paired(true, 0) && !io.paired(false, 3));
     // Not a bind row's: every S# border mapping comes from its pair.
-    assert_eq!(io.uses_of(3, true).unwrap().border_dst_sel, None);
+    assert_eq!(io.uses_of(3, true, true).unwrap().border_dst_sel, None);
     let maps = |io: &StageIo, p: &PairRow| io.pair_uses(p).unwrap().into_iter().map(|(m, u)| (m, u.border_dst_sel)).collect::<Vec<_>>();
     assert_eq!(maps(&io, &io.pairs[0]), vec![(None, None)]);
     assert_eq!(maps(&io, &io.pairs[1]), vec![(Some((0x1a4, false)), Some((0x1a4, false)))]);
@@ -996,11 +996,11 @@ fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
     let mut io = pair_io(1);
     io.pairs.clear();
     io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1)];
-    assert_eq!(io.uses_of(3, false).unwrap_err(), refusal::SAMPLER_BORDER_FIXED_LAYOUT);
+    assert_eq!(io.uses_of(3, false, false).unwrap_err(), refusal::SAMPLER_BORDER_FIXED_LAYOUT);
     io.sample_uses = vec![(1, 3, true, 1)];
-    assert_eq!(io.uses_of(3, false).unwrap().border_dst_sel, Some((0x1a4, false)));
+    assert_eq!(io.uses_of(3, false, false).unwrap().border_dst_sel, Some((0x1a4, false)));
     io.sample_uses = vec![(0, 3, true, 1)];
-    assert_eq!(io.uses_of(3, false).unwrap().border_dst_sel, None);
+    assert_eq!(io.uses_of(3, false, false).unwrap().border_dst_sel, None);
 }
 
 #[test]

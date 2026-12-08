@@ -434,7 +434,8 @@ impl StageIo {
             batched: tr.out.batched,
             sample_uses,
             image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
-            pairs: if tr.spec.bindless {
+            // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
+            pairs: {
                 let list = tr::sampler_pairs(&tr.plan);
                 let has = |kind: BindingKind| tr.out.bindings.iter().any(|b| b.kind == kind);
                 list.iter().enumerate().map(|(k, &(img, smp))| PairRow {
@@ -445,8 +446,6 @@ impl StageIo {
                     plain: has(BindingKind::Sampler(smp)),
                     compare: has(BindingKind::CompareSampler(smp)) && compare_pairs.contains(&(img, smp)),
                 }).collect()
-            } else {
-                Vec::new()
             },
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
@@ -1653,9 +1652,10 @@ impl StageIo {
         self.pairs.iter().find(|p| p.img == img && p.smp == smp)
     }
 
-    /// Whether sampler resource `smp` is held per pair (its S# bind row is not what the shader reads).
-    fn paired(&self, smp: usize) -> bool {
-        self.pairs.iter().any(|p| p.smp == smp)
+    /// Whether sampler resource `smp` is held per pair in a program of this form (its S# bind row is not what the shader reads; the
+    /// fixed layout has no pair rows).
+    fn paired(&self, bindless: bool, smp: usize) -> bool {
+        bindless && self.pairs.iter().any(|p| p.smp == smp)
     }
 
     /// What the stage proved about every instruction that samples with sampler resource `smp`, and the border colour mapping its
@@ -1668,14 +1668,14 @@ impl StageIo {
     /// opaque black border needs it (transparent black and opaque white hold one value in every component: a selector of 0 or 1 gives
     /// the constant the T# names whatever the border holds). In the fixed layout (no pair rows) one binding is one sampler object, so
     /// images that need different mappings of one S# are the named refusal `sampler_border_fixed_layout`.
-    fn uses_of(&self, smp: usize, _compare: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
+    fn uses_of(&self, smp: usize, _compare: bool, bindless: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
         let mut any = false;
         let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
         let mut border_dst_sel = None;
-        if !self.paired(smp) {
+        if !self.paired(bindless, smp) {
             let mut seen = Vec::new();
             for t in self.sampled_with(smp) {
                 let b = self.border_for(smp, t.as_ref())?;
@@ -1696,7 +1696,7 @@ impl StageIo {
     /// an image resource one use; for an image table the distinct mappings its entries need (an entry without a T# needs none).
     /// Every sampler object the pair needs, for the plain and the comparing form the pair has.
     fn pair_uses(&self, p: &PairRow) -> Result<Vec<(Option<(u16, bool)>, crate::gpu::native_pass::rres_sampler::SampleUses)>, &'static str> {
-        let base = self.uses_of(p.smp, false)?;
+        let base = self.uses_of(p.smp, false, true)?;
         let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
         let mut push = |b: Option<(u16, bool)>| {
             if !maps.contains(&b) {
@@ -3376,7 +3376,7 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable)?;
+            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable, program.bindless)?;
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -3556,10 +3556,10 @@ impl DrawLane {
                     Item::Sampler { binding, res } => {
                         let words = io.sampler(res)?;
                         // A sampler held per pair has its rows below.
-                        if io.paired(res) {
+                        if io.paired(program.bindless, res) {
                             continue;
                         }
-                        let s = (words, io.uses_of(res, false)?);
+                        let s = (words, io.uses_of(res, false, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false, s.1.border_dst_sel)), None)?;
@@ -3569,10 +3569,10 @@ impl DrawLane {
                     }
                     Item::CompareSampler { binding, res } => {
                         let words = io.sampler(res)?;
-                        if io.paired(res) {
+                        if io.paired(program.bindless, res) {
                             continue;
                         }
-                        let s = (words, io.uses_of(res, true)?);
+                        let s = (words, io.uses_of(res, true, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
@@ -4085,7 +4085,7 @@ impl DrawLane {
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
-        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool,
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool, bindless: bool,
     ) -> Result<(), &'static str> {
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
@@ -4147,10 +4147,10 @@ impl DrawLane {
                         let compare = matches!(*item, Item::CompareSampler { .. });
                         let words = io.sampler(res)?;
                         // A sampler held per pair gets its objects with its pairs (below).
-                        if io.paired(res) {
+                        if io.paired(bindless, res) {
                             continue;
                         }
-                        let s = (words, io.uses_of(res, compare)?);
+                        let s = (words, io.uses_of(res, compare, bindless)?);
                         if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
@@ -4187,7 +4187,7 @@ impl DrawLane {
             }
             // The sampler objects of the stage's pair rows: one per (S#, border mapping) its images need, made once and shared.
             // A sampler the device reads gets no object here (the resolver writes its rows, below).
-            for p in &io.pairs {
+            for p in io.pairs.iter().filter(|_| bindless) {
                 let Ok(words) = io.sampler(p.smp) else { continue };
                 for (_, uses) in io.pair_uses(p)? {
                     for compare in [false, true] {

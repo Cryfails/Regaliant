@@ -306,7 +306,6 @@ impl NativeImages {
         let hi = lo.saturating_add(len);
         let n = self.homes.lock().readers.iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
-            diag11(|| format!("diag11 event {base:#x} {n} buffer readers ran earlier inside its range"));
             io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
         }
     }
@@ -467,31 +466,6 @@ impl NativeImages {
         self.syncs[1] += n_layers;
         self.syncs[2] += bytes;
         Ok(copies.len() as u32)
-    }
-
-    /// Replay text for the round 11 trace (DS_DESC11_DIAG): the surfaces that carry holes, with the facts the refusals read.
-    pub(super) fn diag11_lines(&self) -> Vec<String> {
-        if std::env::var_os("DS_DESC11_DIAG").is_none() {
-            return Vec::new();
-        }
-        let mut bases: Vec<&u64> = self.surfaces.keys().collect();
-        bases.sort();
-        let mut out = Vec::new();
-        for b in bases {
-            let e = &self.surfaces[b];
-            if !(e.created_holes || e.incomplete || !e.pending.is_empty() || e.metadata) {
-                continue;
-            }
-            out.push(format!(
-                "diag11 surface {:#x} {:?} {:?} {}x{} L{} lv{} sw{} created_holes {} prior_shape_wrote {} incomplete {} native_made {} saved_gpu {} stale {} metadata {} pending {:?} range {:x?} layout_ok {} recorded {} overlap {:x?}",
-                b, e.made, e.format, e.width, e.height, e.layers, e.levels, e.sw_mode, e.created_holes, e.prior_shape_wrote, e.incomplete, e.native_made, e.saved_gpu, e.stale, e.metadata, e.pending, e.range, e.layout.is_ok(), self.ledger.is_recorded(*b), self.overlap.get(b)
-            ));
-            if out.len() >= 600 {
-                break;
-            }
-        }
-        out.extend(super::DIAG11.lock().iter().cloned());
-        out
     }
 
     /// The frame's sync line for the census (`ImageStore::fill_notes`).
@@ -807,6 +781,42 @@ mod tests {
         // The image then writes layer 0: its bytes are the newest.
         s.ledger.record_levels(BASE, 0, 2, (0, 1));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        done(s);
+    }
+
+    /// A buffer reader that ran above the base of a save-named GPU image before the store held the image is named when the image is made: once,
+    /// with the count; a reader that a recorded write covered, one below the base, or one past the image is not.
+    #[test]
+    fn a_reader_that_ran_before_the_image_was_made_is_named_when_it_is() {
+        struct Collect(Vec<Hole>);
+        impl HoleSink for Collect {
+            fn hole(&mut self, h: Hole) {
+                self.0.push(h);
+            }
+        }
+        let layout = layout_of(27, 56, 64, 64, 3, 2);
+        let ss = layout.slice_size;
+        let holes = vec![(GuestRange { base: BASE, len: 1 }, "gpu_image_contents".to_string())];
+        let a = Stamped::new(BASE - 0x1000, 0x40000 + 4 * ss as usize, holes);
+        let mut s = NativeImages::new();
+        let r = |at: u64, len: u64| GuestRange { base: at, len };
+        // Before the image: above the base (kept), covered by a recorded write (not kept), below the base and past the image (kept, outside).
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + 0x100, 0x40)));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + ss + 0x100, 0x40)));
+        a.w.add(BASE + 0x400, BASE + 0x500);
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + 0x400, 0x100)));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE - 0x800, 0x40)));
+        assert!(!s.guest_sync_owed_of(&a, r(BASE + 3 * ss, 0x40)));
+        s.surf_insert(BASE, entry(BASE, layout, 3, 2));
+        let (mut rec, mut sink) = (NoteRecorder::default(), Collect(Vec::new()));
+        s.early_readers_named(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE);
+        assert_eq!(sink.0.len(), 1, "{:?}", sink.0);
+        assert_eq!((sink.0[0].name.as_str(), sink.0[0].addr, sink.0[0].detail), (name::IMAGE_GUEST_READ_BEFORE_REGISTERED, BASE, Some(2)));
+        // An image whose base the save names no GPU image at, or one the device holds as the image's, names nothing.
+        let none = Stamped::new(BASE - 0x1000, 0x40000, Vec::new());
+        let mut sink = Collect(Vec::new());
+        s.early_readers_named(&mut Io { arena: &none, rec: &mut rec, holes: &mut sink }, BASE);
+        assert!(sink.0.is_empty());
         done(s);
     }
 

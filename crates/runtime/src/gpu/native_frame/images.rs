@@ -1068,20 +1068,6 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
 /// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
 const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
-/// Round 11 trace lines (DS_DESC11_DIAG), drained into the frame's notes.
-static DIAG11: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
-
-/// A round 11 trace line (DS_DESC11_DIAG only), once per distinct text, at most 900.
-fn diag11(line: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("DS_DESC11_DIAG").is_some()) {
-        let line = line();
-        let mut d = DIAG11.lock();
-        if d.len() < 3000 && !d.contains(&line) {
-            d.push(line);
-        }
-    }
-}
 
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
@@ -1300,11 +1286,8 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
         }
         _ => {
             let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
-            if let Some(t) = saved {
+            if saved.is_some() {
                 names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
-                if std::env::var_os("DS_DESC11_DIAG").is_some() {
-                    DIAG11.lock().push(format!("diag11 spec_differs {:#x} plan {:?} {}x{} L{} lv{} depth {} made {:?} view_last {} saved vkformat {} {}x{} L{} lv{} depth {} texel {:?} kind {:?}", p.base, p.format, p.width, p.height, p.layers, p.levels, p.depth, p.made, last, t.vkformat, t.width, t.height, t.layers, t.levels, t.depth, t.texel_bytes(), kind));
-                }
             }
             (done, None)
         }
@@ -2474,11 +2457,9 @@ impl NativeImages {
         if reshaped == Some(true) {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
             self.ledger.take_rows(base);
-            diag11(|| format!("diag11 event {base:#x} reshaped over a preceding shape's writer"));
             self.unprove(base);
         } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them.
-            diag11(|| format!("diag11 event {base:#x} made over bytes of {:x?} that wrote (attempted {:?} recorded {:?} refused {:?})", self.overlap.get(&base), self.overlap.get(&base).map(|v| v.iter().map(|b| any_level(&self.ledger.attempted, *b)).collect::<Vec<_>>()), self.overlap.get(&base).map(|v| v.iter().map(|b| any_layer(&self.ledger.recorded, *b)).collect::<Vec<_>>()), self.overlap.get(&base).map(|v| v.iter().map(|b| any_layer(&self.ledger.refused, *b)).collect::<Vec<_>>())));
             self.unprove_shared(base);
         }
         self.early_readers_named(io, base);
@@ -2886,9 +2867,6 @@ impl NativeImages {
             // A texture is made by its first read: its holes are named now.
             named_any = !names.is_empty();
             let names = defer_dcc_hole(names, defer_dcc);
-            if !names.is_empty() {
-                diag11(|| format!("diag11 event {:#x} texture made, holes named {} {:?}", p.base, name_holes, names));
-            }
             if name_holes {
                 if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
                     self.ledger.named.insert(p.base);
@@ -2907,7 +2885,6 @@ impl NativeImages {
         };
         let created_holes = if p.made == Made::Texture { named_any } else { had_holes };
         if created_holes {
-            diag11(|| format!("diag11 event {:#x} made with holes {:?} {:?} (names {:?}, unnamed {:?})", p.base, p.made, p.format, if p.made == Made::Texture { Vec::new() } else { pending.clone() }, unnamed));
         }
         Ok((
             Entry {
@@ -2995,7 +2972,6 @@ impl NativeImages {
             for k in rows {
                 self.ledger.recorded.remove(&k);
             }
-            diag11(|| format!("diag11 event {b:#x} unproved by a write through {base:#x} (partner recorded rows removed {})", 0));
             self.unprove_shared(b);
         }
     }
@@ -4660,8 +4636,7 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect();
-        out.extend(self.diag11_lines());
+        let out: Vec<String> = self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect();
         out
     }
 
@@ -4762,11 +4737,7 @@ impl ImageStore for NativeImages {
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete);
-        if let Some((n, l, refused)) = r {
-            diag11(|| format!("diag11 read {image:#x} {n} level {l} refused-writer {refused}: {:?} {:?} {}x{} L{} created_holes {} prior_shape_wrote {} incomplete {} native_made {} saved_gpu {} pending {:?} recorded {} partners {:x?}", e.made, e.format, e.width, e.height, e.layers, e.created_holes, e.prior_shape_wrote, e.incomplete, e.native_made, e.saved_gpu, e.pending, self.ledger.is_recorded(image), self.overlap.get(&image)));
-        }
-        r
+        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete)
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {

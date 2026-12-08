@@ -378,14 +378,15 @@ pub struct Spec {
     /// vector, one 8/16-byte read for every two or four dwords with one check for the load,
     /// uniform (the wave's scalar registers); otherwise dword by dword with each one's checks.
     pub smem_wide: bool,
-    /// The wave as one subgroup's lean form (NATIVE-DESIGN.md 10, step 6): in a program the
-    /// translation runs as one subgroup (`wave_sg`, `Output::wave_sg`), scalar buffer loads of
-    /// two or more dwords read whole, as `smem_wide` gives. Other programs translate as without
-    /// it. In one run at the main walk's heaviest spot the lighting program took 21% less GPU
-    /// time with it (its registers 255 -> 168 a lane), the eleven heaviest compute programs ~0.2
-    /// ms a flip less; writes selected instead of lane guards gave ~0.04 ms more for modules a
-    /// fifth to two fifths bigger, not taken (NATIVE-FINDINGS.md 2026-12-08).
-    pub w2_lean: bool,
+    /// The lean loads (NATIVE-DESIGN.md 10, step 6): in a program the translation runs as one
+    /// subgroup (`wave_sg`, `Output::wave_sg`) or per lane (`per_lane`, the tiled lighting passes
+    /// of main's list), scalar buffer loads of two or more dwords read whole, as `smem_wide`
+    /// gives. Other programs translate as without it (one of them was 12% slower with whole
+    /// loads, its registers 72 -> 80 a lane). In one run at the main walk's heaviest spot whole
+    /// loads took 22% off the lighting program (run per lane) and ~0.2 ms a flip off the eleven
+    /// heaviest compute programs (NATIVE-FINDINGS.md 2026-12-08). Until 2026-12-08 evening only
+    /// the programs run as one subgroup took them, which left the lighting program out.
+    pub lean_loads: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -692,8 +693,10 @@ impl std::hash::Hash for Spec {
         if self.smem_wide {
             0x534D_5744u32.hash(state);
         }
-        if self.w2_lean {
-            0x5732_4C4Eu32.hash(state);
+        // (A constant of its own since its programs grew by the ones run per lane: translations
+        // keyed under the earlier one are not taken for the new form.)
+        if self.lean_loads {
+            0x4C4E_4C44u32.hash(state);
         }
     }
 }
@@ -1473,9 +1476,9 @@ impl<'a> T<'a> {
         self.set_vreg_raw(idx, nv)
     }
     /// Whether scalar buffer loads of two or more dwords read whole (`Spec::smem_wide`, or the
-    /// wave as one subgroup's lean form, `Spec::w2_lean`).
+    /// lean loads, `Spec::lean_loads`, in a program run as one subgroup or per lane).
     pub fn smem_whole(&self) -> bool {
-        self.spec.smem_wide || (self.w2 && self.spec.w2_lean)
+        self.spec.smem_wide || (self.spec.lean_loads && (self.w2 || self.spec.per_lane))
     }
     pub fn active(&mut self) -> R<Word> {
         if self.lane_guard || self.known_active.contains(&self.cur_pc) {
@@ -4906,7 +4909,7 @@ impl Spec {
             outlier,
             dyn_classes,
             smem_wide,
-            w2_lean,
+            lean_loads,
         } = self;
         let flags = [
             *wave64,
@@ -4945,7 +4948,7 @@ impl Spec {
             *dyn_classes,
             *wave_sg,
             *smem_wide,
-            *w2_lean,
+            *lean_loads,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5211,7 +5214,7 @@ impl Spec {
             dyn_classes: f(33),
             wave_sg: f(34),
             smem_wide: f(35),
-            w2_lean: f(36),
+            lean_loads: f(36),
         })
     }
 }
@@ -5290,7 +5293,7 @@ mod tests {
         s.dyn_classes = b();
         s.wave_sg = b();
         s.smem_wide = b();
-        s.w2_lean = b();
+        s.lean_loads = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5384,7 +5387,7 @@ mod tests {
             dyn_classes: false,
             wave_sg: false,
             smem_wide: false,
-            w2_lean: false,
+            lean_loads: false,
         }
     }
 

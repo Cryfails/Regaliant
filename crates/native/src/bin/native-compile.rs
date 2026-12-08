@@ -6,14 +6,16 @@
 //! `--write` also keeps the modules there. `--dyn`: the dynamic forms (`Spec::dyn_classes`) of
 //! the programs with images they never sample, the others counted as not compiled.
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
-//! runtime's default where every compute subgroup of the device is 32 wide); with `--lean` those
-//! programs in its lean form (`Spec::w2_lean`, the runtime's default with it).
+//! runtime's default where every compute subgroup of the device is 32 wide); `--lean`: the lean
+//! loads (`Spec::lean_loads`, the runtime's default).
 //! `--inspect <hash> [--dis] [--lines]`: one program's translation (with `--dis` its instructions
 //! too, with `--lines` its module's operations after `OpLine`s naming their instruction, with
 //! `--nest` its blocks nested by dominators as the runtime translates them, `Spec::dom_nest`,
 //! with `--depth` its compared images bound to depth views as the runtime's variant there;
-//! `--noguards`, `--smemwide` and `--lean` as `native-gpu pipe-stats`' forms of those names;
-//! the runtime's form on a device with 32-wide subgroups: `--wavesg --nest --depth --lean`).
+//! `--noguards`, `--smemwide`, `--lean`, `--perlane` and `--votes` as `native-gpu pipe-stats`'
+//! forms of those names; the runtime's form on a device with 32-wide subgroups: `--wavesg --nest
+//! --depth --lean`, with `--perlane` or `--votes` for a program the run's log names "translated
+//! per lane", as main's list has the tiled lighting passes).
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -49,8 +51,7 @@ fn main() {
     let mut dynamic = false;
     // (`--wavesg`: every program translated with the wave as one subgroup, `Spec::wave_sg`.)
     let mut wavesg = false;
-    // (`--lean`: with `--wavesg`, the programs run as one subgroup in its lean form,
-    // `Spec::w2_lean`, as the runtime has them by default.)
+    // (`--lean`: the lean loads, `Spec::lean_loads`, as the runtime has them by default.)
     let mut lean = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -61,7 +62,7 @@ fn main() {
             "--wavesg" => wavesg = true,
             // (`--inspect` with `--dis`: the program's instructions too; with `--nest`, read below.)
             "--lean" => lean = true,
-            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" => {}
+            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" => {}
             // (`--inspect` with `--lines`: the module's operations after `OpLine`s naming their
             // instruction, `rdna::translate::DEBUG_LINES`.)
             "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -111,9 +112,15 @@ fn main() {
                 if std::env::args().any(|a| a == "--smemwide") {
                     pp.spec.smem_wide = true;
                 }
-                // (`--lean`: the wave as one subgroup's lean form, `Spec::w2_lean`, as the runtime
-                // sets it with `wave_sg`.)
-                pp.spec.w2_lean = pp.spec.wave_sg && lean;
+                // (`--lean`: the lean loads, `Spec::lean_loads`, as the runtime sets them.)
+                pp.spec.lean_loads = lean;
+                // (`--perlane` / `--votes`: translated per lane, `Spec::per_lane` (with
+                // `Spec::lane_votes`), as main's list has the runtime translate some programs.)
+                let votes = std::env::args().any(|a| a == "--votes");
+                if votes || std::env::args().any(|a| a == "--perlane") {
+                    pp.spec.per_lane = true;
+                    pp.spec.lane_votes = votes;
+                }
                 // (`--probe <pc>:<register>[:s]`: the translator's probe, as the executor's
                 // `DS_NATIVE_EXEC_PROBE` gives it.)
                 if let Some(pr) = std::env::args().skip_while(|a| a != "--probe").nth(1) {
@@ -194,7 +201,7 @@ fn main() {
                     let key = (origin.to_string(), kind.clone());
                     let res = native::compile::prepare(p).and_then(|mut pp| {
                         pp.spec.wave_sg |= wavesg;
-                        pp.spec.w2_lean = pp.spec.wave_sg && lean;
+                        pp.spec.lean_loads = lean;
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
                             if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {

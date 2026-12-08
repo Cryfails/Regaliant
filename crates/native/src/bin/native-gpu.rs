@@ -50,12 +50,14 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,perlane,votes] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
-//!   subgroup, `nest`: blocks nested by dominators as the runtime has them, `lean`: the wave as
-//!   one subgroup's lean form, the runtime's with `wavesg,nest,depth,lean`; a comma list combines
-//!   them, `+` between forms), each pipeline made with the
+//!   subgroup, `nest`: blocks nested by dominators as the runtime has them, `lean`: the lean
+//!   loads, `perlane`: translated per lane as main's list has the tiled lighting passes (the
+//!   run's log names them, "translated per lane"), `votes`: per lane with EXEC branches per
+//!   subgroup; the runtime's form `wavesg,nest,depth,lean`, with `perlane` or `votes` for the
+//!   programs the log names; a comma list combines them, `+` between forms), each pipeline made with the
 //!   driver's statistics captured
 //!   (VK_KHR_pipeline_executable_properties): its registers, instructions and memory as the driver
 //!   reports them, beside the module's words. The translator's forms judged without the game.
@@ -838,10 +840,15 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     if has("smemwide") {
                         q.spec.smem_wide = true;
                     }
-                    // (`lean`: the wave as one subgroup's lean form, `Spec::w2_lean`, as the
-                    // runtime sets it with `wavesg`.)
+                    // (`lean`: the lean loads, `Spec::lean_loads`, as the runtime sets them.)
                     if has("lean") {
-                        q.spec.w2_lean = q.spec.wave_sg;
+                        q.spec.lean_loads = true;
+                    }
+                    // (`perlane` / `votes`: translated per lane, `Spec::per_lane` (with
+                    // `Spec::lane_votes`), as main's list has the runtime translate some programs.)
+                    if has("perlane") || has("votes") {
+                        q.spec.per_lane = true;
+                        q.spec.lane_votes = has("votes");
                     }
                     // (`depth`: compared images bound to depth views, the runtime's variant there.)
                     if has("depth") {

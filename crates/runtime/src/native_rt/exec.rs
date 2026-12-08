@@ -1701,9 +1701,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
-        "foldmembers" => &AB_FOLD_MEMBERS,
-        "pendblocks" => &AB_PEND_BLOCKS,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, foldmembers, pendblocks)")),
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3338,18 +3336,6 @@ fn items_gather_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEMS_GATHER").ok().as_deref() != Some("0"))
 }
 
-/// Core system 3's batches for the item runs' dispatches (NATIVE-DESIGN.md 10 step 3 (b)): a run's
-/// members (`shadow::item_runs`) folded into their run's op in the walk (`Front::dispatch_member`,
-/// `Disp::members`) and run by the executor inside it (`Run::dispatch_folded`), so a member costs
-/// no op of its own in either: no box, queue entry, take or look of its own, none of `run_op`'s
-/// per-op work. Only within the stretch its first is in, whose take lists its pages before it.
-/// `DS_NATIVE_FOLD_MEMBERS=0` (or `native set foldmembers 0`, live, read by the walk) off.
-pub static AB_FOLD_MEMBERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-fn fold_members_on() -> bool {
-    ::native::exec::ab(&AB_FOLD_MEMBERS, || std::env::var("DS_NATIVE_FOLD_MEMBERS").ok().as_deref() != Some("0"))
-}
-
 /// The bytes of an index of type `t`.
 fn index_size(t: ash::vk::IndexType) -> u64 {
     if t == ash::vk::IndexType::UINT32 {
@@ -4037,17 +4023,6 @@ fn loads_why_on() -> bool {
 
 static LOAD_CLEAN_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `native set pendblocks 0|1` (live; `DS_NATIVE_PEND_BLOCKS=0` off): `Pend::note` notes a range's
-/// whole 64 KiB blocks once each and its edges by page, and passes over a range the open set has
-/// noted already. Off: every page of every range noted, as before: ~25% of the executor's thread
-/// at the main walk's heaviest spot went to it, the written ranges being whole buffers (pf1
-/// -021229, NATIVE-FINDINGS.md 2026-12-08).
-pub static AB_PEND_BLOCKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-fn pend_blocks_on() -> bool {
-    ::native::exec::ab(&AB_PEND_BLOCKS, || std::env::var("DS_NATIVE_PEND_BLOCKS").ok().as_deref() != Some("0"))
-}
-
 /// The pages of a `Pend` block (64 KiB).
 const PEND_BLOCK_SHIFT: u32 = 4;
 const _: () = assert!(MARKS_BASE % (PAGE << PEND_BLOCK_SHIFT) == 0);
@@ -4056,12 +4031,15 @@ const _: () = assert!(MARKS_BASE % (PAGE << PEND_BLOCK_SHIFT) == 0);
 /// `Run::loads_flat_why`; NATIVE-DESIGN.md 10 step 2). Per page of the window (chunks of
 /// `COPY_CHUNK` pages, made at their first write) the number of the written set its latest write
 /// is in and its 128-byte lines written in sets not yet done; per 64 KiB block the number of the
-/// latest set that wrote all of it. The open set is `open`; a gather makes it the gather's
-/// (`seqs`, beside `Run::gather_pending`), done once that gather settles (`done`).
+/// latest set that wrote all of it: a dispatch's written ranges are whole buffers, written again by
+/// every dispatch of a run, and noted page by page they were a quarter of the executor's thread at
+/// the main walk's heaviest spot (pf1 -021229, NATIVE-FINDINGS.md 2026-12-08). The open set is
+/// `open`; a gather makes it the gather's (`seqs`, beside `Run::gather_pending`), done once that
+/// gather settles (`done`).
 struct Pend {
     pg: Vec<Option<Box<[(u32, u32)]>>>,
     blk: Vec<u32>,
-    /// The ranges the open set noted (`pend_blocks_on`).
+    /// The ranges the open set noted: one noted again passes.
     seen: crate::gpu::fx::Set<(u64, u64)>,
     open: u32,
     done: u32,
@@ -4086,13 +4064,12 @@ impl Pend {
             self.pg = (0..n.div_ceil(COPY_CHUNK)).map(|_| None).collect();
             self.blk = vec![0; n >> PEND_BLOCK_SHIFT];
         }
-        let blocks = pend_blocks_on();
-        if blocks && !self.seen.insert((a, e)) {
+        if !self.seen.insert((a, e)) {
             return;
         }
         let sh = 12 + PEND_BLOCK_SHIFT;
         let (b0, b1) = ((a + (1 << sh) - 1) >> sh, e >> sh);
-        if blocks && b0 < b1 {
+        if b0 < b1 {
             let first = (MARKS_BASE >> sh) as usize;
             for b in b0 as usize..b1 as usize {
                 self.blk[b - first] = self.open;
@@ -6614,10 +6591,6 @@ static ITEM_RUNS_WRITTEN_PREV: AtomicU64 = AtomicU64::new(0);
 /// its own (`Run::dispatch_member`), and their count at the last report.
 static MEMBERS_BATCHED: AtomicU64 = AtomicU64::new(0);
 static MEMBERS_BATCHED_PREV: AtomicU64 = AtomicU64::new(0);
-/// The executor's members run folded into their run's op (`fold_members_on`), and their count at
-/// the last report.
-static MEMBERS_FOLDED: AtomicU64 = AtomicU64::new(0);
-static MEMBERS_FOLDED_PREV: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_NATIVE_ITEM_RUNS_BATCHED=0`: a member always runs with its first's pipeline, as before
 /// 2026-12-07 evening (`MEMBERS_BATCHED`).
@@ -6645,11 +6618,6 @@ fn item_runs_report(fl: f64) {
         let n = ITEM_RUNS_WRITTEN.load(Ordering::Relaxed);
         let k = n.saturating_sub(ITEM_RUNS_WRITTEN_PREV.swap(n, Ordering::Relaxed)) as f64 / fl.max(1.0);
         crate::info!("native exec: item runs: the walk's members with a written buffer of their own {k:.1} a flip");
-    }
-    if fold_members_on() {
-        let n = MEMBERS_FOLDED.load(Ordering::Relaxed);
-        let k = n.saturating_sub(MEMBERS_FOLDED_PREV.swap(n, Ordering::Relaxed)) as f64 / fl.max(1.0);
-        crate::info!("native exec: item runs: the executor's members run folded into their run's op {k:.1} a flip");
     }
     {
         let now: [u64; 12] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
@@ -6717,17 +6685,6 @@ struct Disp {
     h: u64,
     /// (`gpu_loads_check`: its loads read on the GPU, with its program.)
     gpu: Vec<(u64, u32, u64)>,
-    /// Its run's members folded into it (`fold_members_on`), run after it in their order.
-    members: Vec<Member>,
-}
-
-/// A run's member folded into its run's op (`fold_members_on`): what a member's own `Disp` held
-/// apart from its run's first's (`Front::dispatch_member`).
-struct Member {
-    rec: RecRef,
-    groups: Groups,
-    own_loads: Vec<(u32, u64, u32)>,
-    wb: WbRanges,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -7256,8 +7213,6 @@ struct FStats {
     /// joined with user words of their own (`Front::join_items`).
     draws_joined: u64,
     draws_items: u64,
-    /// Dispatches folded into their run's op as its members (`fold_members_on`).
-    members_folded: u64,
     /// `join_items`'s answers for draws whose stages read nothing on the CPU through their user
     /// words (no load words, no images, no stores): joined, then refused by why (the last op not a
     /// draw, its indirect records not one stride on, its condition, hand-over or kind, another
@@ -7303,7 +7258,7 @@ struct FStats {
     /// `stream_ops`: parts of submissions sent before their end.
     streamed: u64,
     /// The frame windows' marks (`window_mark`): the counters at the last, and when.
-    window_prev: [u64; 9],
+    window_prev: [u64; 8],
     window_at: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
@@ -7670,9 +7625,6 @@ impl Front {
                     Op::Dispatch(d) => {
                         let w = d.w;
                         redo(w, &mut d.rec);
-                        for m in d.members.iter_mut() {
-                            redo(w, &mut m.rec);
-                        }
                     }
                     Op::Draw(d) => {
                         if let (::native::exec::DrawArgs::Indirect { args, .. }, true) = (d.plan.args, guard_read()) {
@@ -8662,16 +8614,7 @@ impl Front {
             prog_census_note(0, prog.hash, 0, true, false, false);
         }
         let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
-        // (Folded into its run's op where that op is in this stretch: its take, listed at the
-        // stretch's start, comes before it, `fold_members_on`.)
-        let fold = fold_members_on() && self.ops.len() > self.stretch_start;
-        match self.ops.last_mut() {
-            Some(Op::Dispatch(d)) if fold && d.rec.pre.run == pre.run && d.prog.hash == prog.hash => {
-                d.members.push(Member { rec: RecRef::new(pre), groups, own_loads, wb });
-                self.stats.members_folded += 1;
-            }
-            _ => self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), members: Vec::new() }))),
-        }
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
         if !wranges.is_empty() {
@@ -9025,7 +8968,7 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu, members: Vec::new() })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -10434,16 +10377,16 @@ impl Front {
         let mark = WINDOW_MARK_WALK.lock().take();
         if let Some(n) = mark {
             use super::shadow::{SEND_BLOCKED_NS, SUBMIT_N, SUBMIT_NS};
-            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined, self.stats.draws_items, self.stats.members_folded];
+            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined, self.stats.draws_items];
             let p = self.stats.window_prev;
             let fl = now[3].saturating_sub(p[3]).max(1) as f64;
             let secs = self.stats.window_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let d = |i: usize| now[i].saturating_sub(p[i]) as f64;
-            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record, {:.0} with user words of their own (of the draws reading nothing on the CPU through their user words: joined, then refused for the last op not a draw, its records, its kind, another program, the vertex record, the pixel record, the plan, the varying, the mode, another index buffer, records not one stride on, and of the joined, those whose records were gathered and those rebased to another index buffer: {:?} a flip; the gaps, bytes: {}); dispatches folded into their run's op as its members {:.0} a flip", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl, d(7) / fl, self.stats.items_why.map(|x| (x as f64 / fl).round() as u64), {
+            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record, {:.0} with user words of their own (of the draws reading nothing on the CPU through their user words: joined, then refused for the last op not a draw, its records, its kind, another program, the vertex record, the pixel record, the plan, the varying, the mode, another index buffer, records not one stride on, and of the joined, those whose records were gathered and those rebased to another index buffer: {:?} a flip; the gaps, bytes: {})", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl, d(7) / fl, self.stats.items_why.map(|x| (x as f64 / fl).round() as u64), {
                 let mut g: Vec<(i64, u64)> = self.stats.items_gaps.drain().collect();
                 g.sort_by(|a, b| b.1.cmp(&a.1));
                 g.iter().take(8).map(|(k, n)| format!("{k:+} {:.0}", *n as f64 / fl)).collect::<Vec<_>>().join(", ")
-            }, d(8) / fl);
+            });
             self.stats.items_why = [0; 14];
             self.stats.window_prev = now;
             self.stats.window_at = Some(Instant::now());
@@ -17496,41 +17439,6 @@ impl Run {
         Ok(r)
     }
 
-    /// A dispatch op: the dispatch, then the run's members folded into it (`fold_members_on`).
-    fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
-        if d.members.is_empty() {
-            return self.dispatch_one(d);
-        }
-        let members = std::mem::take(&mut d.members);
-        let (prog, w, wave64, local, rsrc2, h) = (d.prog, d.w, d.wave64, d.local, d.rsrc2, d.h);
-        let r = self.dispatch_one(d);
-        self.dispatch_folded(prog, w, (wave64, local, rsrc2), h, members);
-        r
-    }
-
-    /// A run's members folded into its op (`fold_members_on`), each run as its own op ran: its load
-    /// words checked as `run_op` checks an op's (`snap_disp`), then over its run's first
-    /// (`dispatch_member`, as the op after the last), else alone; an error counted as an op's.
-    #[inline(never)]
-    fn dispatch_folded(&mut self, prog: &'static Prog, w: &'static Writer<'static>, shape: (bool, [u32; 3], u32), h: u64, members: Vec<Member>) {
-        let (wave64, local, rsrc2) = shape;
-        let q = self.cur_queue;
-        let snaps = continuous() && snaps_on() && snaps_every();
-        for m in members {
-            let mut d = Disp { prog, w, wave64, local, rsrc2, rec: m.rec, groups: m.groups, cond: None, own_loads: m.own_loads, snap: None, loads_done: false, note: None, wb: m.wb, h, gpu: Vec::new(), members: Vec::new() };
-            if snaps {
-                let ts = Tick::now();
-                self.snap_disp(&mut d);
-                self.stats.t_snap_apply += ts.elapsed();
-            }
-            self.op_n += 1;
-            MEMBERS_FOLDED.fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = self.dispatch_one(d) {
-                self.op_error(q, e);
-            }
-        }
-    }
-
     /// An op's error: counted by its text and logged (the first 8), a lost device reported.
     fn op_error(&mut self, q: u32, e: String) {
         self.stats.errors += 1;
@@ -17546,7 +17454,7 @@ impl Run {
         }
     }
 
-    fn dispatch_one(&mut self, mut d: Disp) -> Result<(), String> {
+    fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
         // (A run's member right after its run's dispatch: over its first as placed, `dispatch_member`.)
         if d.rec.pre.member.is_some() {
             match self.dispatch_member(d) {

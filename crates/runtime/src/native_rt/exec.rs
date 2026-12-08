@@ -1701,7 +1701,11 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu)")),
+        "foldlean" => &AB_FOLD_LEAN,
+        "loadpages" => &::native::record::AB_LOAD_PAGES,
+        "landedlines" => &AB_LANDED_LINES,
+        "loadsflat" => &AB_LOADS_FLAT,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, foldlean, loadpages, landedlines, loadsflat)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3246,7 +3250,7 @@ fn landed_on() -> bool {
 
 /// `DS_NATIVE_LOADS_FOOT=0` (A/B; core system 2): a record's load words checked at its command load
 /// by load (`Run::mirror_split`, `Run::loads_changed`), as before 2026-12-03. Otherwise its pages,
-/// gathered into up to three ranges, are checked once each first (`Run::loads_clean`), and only a
+/// gathered into up to three ranges, are checked once each first (`Run::loads_clean_counted`), and only a
 /// record with a page GPU work wrote that guest memory does not hold yet, or one a write-back landed
 /// on after its hand-over, is checked load by load. Those checks were ~10% of the executor's thread
 /// at the level load (run -215126's profile). Off with the diagnoses that read every record's loads.
@@ -3334,6 +3338,26 @@ fn plan_same_but_indices(a: &super::draws::Plan, b: &super::draws::Plan) -> bool
 fn items_gather_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEMS_GATHER").ok().as_deref() != Some("0"))
+}
+
+/// Core system 3's batches for the item runs' dispatches (NATIVE-DESIGN.md 10 step 3 (b)): a run's
+/// members (`shadow::item_runs`) folded into their run's op in the walk (`Front::dispatch_member`,
+/// `Disp::members`) and run by the executor inside it (`Run::dispatch_folded`), so a member costs
+/// no op of its own in either: no box, queue entry, take or look of its own, none of `run_op`'s
+/// per-op work. Only within the stretch its first is in, whose take lists its pages before it.
+/// `DS_NATIVE_FOLD_MEMBERS=0` off.
+fn fold_members_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FOLD_MEMBERS").ok().as_deref() != Some("0"))
+}
+
+/// Step 3's (b2) and (b3) (NATIVE-DESIGN.md 10): a fold's members run with their run's shared work
+/// done once (`Run::folded_lean`). `DS_NATIVE_FOLD_LEAN=0` (or `native set foldlean 0`, live)
+/// off: each member as its own op ran.
+pub static AB_FOLD_LEAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn fold_lean_on() -> bool {
+    ::native::exec::ab(&AB_FOLD_LEAN, || std::env::var("DS_NATIVE_FOLD_LEAN").ok().as_deref() != Some("0"))
 }
 
 /// The bytes of an index of type `t`.
@@ -4004,7 +4028,16 @@ fn alone_wb_on() -> bool {
 /// the gather's header dword 6).
 static WB_PEAK: AtomicU64 = AtomicU64::new(0);
 
-/// `DS_NATIVE_LOADS_WHY=1` (diagnosis): the records' loads checked by range (`Run::loads_clean`)
+/// `DS_NATIVE_LOADS_BY_PROG=1` (diagnosis): the executor's checks of the records' load words before
+/// their ops (`Run::snap_disp`, a draw's in `snap_apply`) by program: checked, clean by range, the
+/// rest (split, read from the mirror or read again), and their time, the ten costliest logged with
+/// the item runs' report.
+fn loads_by_prog_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LOADS_BY_PROG").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_LOADS_WHY=1` (diagnosis): the records' loads checked by range (`Run::loads_clean_counted`)
 /// counted by answer, logged with the loads' 600-flip line: clean, outside the window or past three
 /// ranges, on GPU writes not yet landed, on landed stamps after the
 /// hand-over.
@@ -4015,8 +4048,158 @@ fn loads_why_on() -> bool {
 
 static LOAD_CLEAN_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// The page ranges `Run::loads_clean` gathers a record's loads into at most.
+/// The page ranges `Run::loads_clean_counted` gathers a record's loads into at most.
 const LOAD_RANGES: usize = 3;
+
+/// `DS_NATIVE_LANDED_BYTES=0` (A/B; core system 2): a record whose pages a write-back landed on
+/// after its hand-over has its loads read again from guest memory, as before 2026-12-08. Otherwise
+/// only where a landing's own bytes reach its loads (`Run::landed_rg`): the range write-backs'
+/// ranges and the guest thread's own writes as they are, a gather's written ranges on each page
+/// it landed on; a drain's pages whole.
+fn landed_bytes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    wb_bytes_kept() && *ON.get_or_init(|| std::env::var("DS_NATIVE_LANDED_BYTES").ok().as_deref() != Some("0"))
+}
+
+/// `native set loadsflat 0|1` (live; `DS_NATIVE_LOADS_FLAT=0` off): the records' load words checked
+/// load by load against the flat summary of the GPU's writes not yet in guest memory (`Run::pend`,
+/// `Run::loads_flat_why`) instead of the written sets' ordered maps (`Run::loads_clean_why`,
+/// `Run::pages_clean_why`): with load pages the checks were 2.0-3.4 ms a flip of the executor in
+/// the main walk, 1.4-2.0 without them and the records past three ranges then read again whole
+/// (1,079-3,642 a flip, lz2 -013650, NATIVE-FINDINGS.md 2026-12-08).
+pub static AB_LOADS_FLAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn loads_flat_on() -> bool {
+    ::native::exec::ab(&AB_LOADS_FLAT, || std::env::var("DS_NATIVE_LOADS_FLAT").ok().as_deref() != Some("0"))
+}
+
+/// `Run::pend`'s note of a range [a, e) GPU work wrote: each page of the window it covers gets the
+/// open set's number, and its lines (`page_lines`) join those written in its sets not yet done.
+fn pend_note(pend: &mut Vec<Option<Box<[(u32, u32)]>>>, open: u32, done: u32, a: u64, e: u64) {
+    let (a, e) = (a.max(MARKS_BASE), e.min(MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES));
+    if a >= e {
+        return;
+    }
+    let base = MARKS_BASE >> 12;
+    if pend.is_empty() {
+        let n = (rdna::kernels::MARK_SPAN_BYTES >> 12) as usize;
+        *pend = (0..n.div_ceil(COPY_CHUNK)).map(|_| None).collect();
+    }
+    for p in a >> 12..=(e - 1) >> 12 {
+        let i = (p - base) as usize;
+        let lines = page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
+        let c = pend[i / COPY_CHUNK].get_or_insert_with(|| vec![(0u32, 0u32); COPY_CHUNK].into_boxed_slice());
+        let en = &mut c[i % COPY_CHUNK];
+        en.1 = if en.0 > done { en.1 | lines } else { lines };
+        en.0 = open;
+    }
+}
+
+/// `native set landedlines 0|1` (live): the records' answers refined by the landings' lines
+/// (`Run::landed_bytes_why`) or not (a landing on a record's pages after its hand-over sends it
+/// down the slow path). The lines are noted either way (`landed_bytes_on`), their time counted.
+pub static AB_LANDED_LINES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn landed_lines_query() -> bool {
+    landed_bytes_on() && ::native::exec::ab(&AB_LANDED_LINES, || true)
+}
+
+/// `landed_bytes_on`: the time the executor spent noting landings by line (`landed_rg_note`,
+/// `landed_rg_lines`), nanoseconds.
+static LANDED_NOTE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `Run::landed_rg`: a page's landings in part kept apart at most, the oldest two merged past it.
+const LANDED_RG_N: usize = 3;
+
+/// `landed_bytes_on`: what landed on a page of the window in part (`Run::landed_rg`): the look
+/// clock up to which its landings count as whole (those before its first landing in part, a
+/// clock short of it), and the later landings in part, each its clock, its 128-byte lines within
+/// the page (a bit a line, `page_lines`) and its kind (`LANDED_KINDS`), by clock (two merged
+/// into the later one's clock and kind and both their lines past `LANDED_RG_N`).
+#[derive(Default)]
+struct LandedRg {
+    whole: u64,
+    part: smallvec::SmallVec<[(u64, u32, u8); LANDED_RG_N]>,
+}
+
+/// The 128-byte lines of a page that bytes [lo, hi) within it reach, a bit a line (the gather
+/// kernel's lines, `rdna::kernels::WB_LANDED_DWORDS`).
+fn page_lines(lo: u64, hi: u64) -> u32 {
+    if lo >= hi {
+        return 0;
+    }
+    let (a, b) = ((lo >> 7) as u32, (((hi - 1) >> 7) as u32).min(31));
+    if b - a >= 31 { u32::MAX } else { ((1u32 << (b - a + 1)) - 1) << a }
+}
+
+/// The kinds of landings `Run::landed_rg` notes: a range write-back (a program's written range
+/// copied back whole), the guest thread's own writes (labels, timestamps, copies, LOD
+/// statistics), the lines a gather stored on a page (its records' or its landed list's), a
+/// gather's written ranges (its landed list ran over), a drain's pages.
+const LANDED_KINDS: [&str; 5] = ["range write-backs", "the guest thread's own writes", "gathers' landed lines", "gathers' written ranges", "drains"];
+
+/// `landed_bytes_on`: a landing's bytes [a, e) noted by page at look clock `c` (`Run::landed_rg`):
+/// a page it covers whole loses its entry (its landings count as whole up to then), a page it
+/// covers in part gets the range. Clipped to the window; nothing where no clock was stamped.
+fn landed_rg_note(rg: &mut crate::gpu::fx::Map<u64, LandedRg>, c: u64, a: u64, e: u64, kind: u8) {
+    let (a, e) = (a.max(MARKS_BASE), e.min(MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES));
+    if a >= e || c == 0 {
+        return;
+    }
+    let (p0, p1) = (a >> 12, ((e - 1) >> 12) + 1);
+    // (Many whole pages: the entries among them dropped by a pass over the map.)
+    if p1 - p0 > 64 && p1 - p0 > rg.len() as u64 {
+        let (w0, w1) = (if a & (PAGE - 1) != 0 { p0 + 1 } else { p0 }, if e & (PAGE - 1) != 0 { p1 - 1 } else { p1 });
+        rg.retain(|&p, _| p < w0 || p >= w1);
+        LANDED_NOTES[1].fetch_add(w1.saturating_sub(w0), Ordering::Relaxed);
+        for p in [p0, p1 - 1] {
+            if p < w0 || p >= w1 {
+                let (lo, hi) = (a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
+                landed_rg_part(rg, c, p, lo, hi, kind);
+            }
+        }
+        return;
+    }
+    for p in p0..p1 {
+        let (lo, hi) = (a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
+        landed_rg_part(rg, c, p, lo, hi, kind);
+    }
+}
+
+/// `landed_rg_note`'s landing on page `p`: bytes [lo, hi) of it at look clock `c`.
+fn landed_rg_part(rg: &mut crate::gpu::fx::Map<u64, LandedRg>, c: u64, p: u64, lo: u64, hi: u64, kind: u8) {
+    landed_rg_lines(rg, c, p, page_lines(lo, hi), kind);
+}
+
+/// A landing on lines `lines` of page `p` at look clock `c` (`Run::landed_rg`): all of them
+/// count as whole (the page loses its entry), others as a landing in part.
+fn landed_rg_lines(rg: &mut crate::gpu::fx::Map<u64, LandedRg>, c: u64, p: u64, lines: u32, kind: u8) {
+    if lines == 0 || c == 0 {
+        return;
+    }
+    if lines == u32::MAX {
+        rg.remove(&p);
+        LANDED_NOTES[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let en = rg.entry(p).or_insert_with(|| LandedRg { whole: c - 1, part: Default::default() });
+    if en.part.len() >= LANDED_RG_N {
+        let ((_, l0, _), (c1, l1, k1)) = (en.part[0], en.part[1]);
+        en.part[1] = (c1, l0 | l1, k1);
+        en.part.remove(0);
+    }
+    en.part.push((c, lines, kind));
+    LANDED_NOTES[0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `landed_bytes_on`: the records with a landing on their pages after their hand-over by
+/// `Run::landed_bytes_why`'s answer (a landing's bytes on their loads, clear, a landing counted
+/// as whole), and the landings noted by page (in part, whole).
+static LANDED_REFINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static LANDED_NOTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The records a landing in part reached, by its kind (`LANDED_KINDS`), and those logged.
+static LANDED_KIND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LANDED_KIND_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 /// `DS_NATIVE_OWN_BYTES=1` (diagnosis): the bytes GPU work wrote (its written ranges as they are,
 /// not rounded to pages) kept since the last gather and per gather not yet done, beside
@@ -4056,11 +4239,11 @@ fn landed_exact() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANDED_EXACT").ok().as_deref() != Some("0"))
 }
 
-/// `landed_exact`: the pages each gather's records wrote dwords into (absolute page numbers), with
-/// the timeline value of its guest point, put here by the guest thread before it passes that value
-/// (`GUEST_V_DONE`) and taken by the executor once it sees it passed (`Run::settle_gathers`); and
-/// the lowest value held (`u64::MAX` none).
-static GATHER_LANDED: parking_lot::Mutex<Vec<(u64, Vec<u64>)>> = parking_lot::Mutex::new(Vec::new());
+/// `landed_exact`: the pages each gather's records wrote dwords into (absolute page numbers, each
+/// with its lines written, `page_lines`), with the timeline value of its guest point, put here by
+/// the guest thread before it passes that value (`GUEST_V_DONE`) and taken by the executor once it
+/// sees it passed (`Run::settle_gathers`); and the lowest value held (`u64::MAX` none).
+static GATHER_LANDED: parking_lot::Mutex<Vec<(u64, Vec<(u64, u32)>)>> = parking_lot::Mutex::new(Vec::new());
 static GATHER_LANDED_FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// `landed_exact`: each gather ring's landed list read so far (the ring's mapping, the list's
 /// consumed count), and the highest timeline value whose gather's list ran over
@@ -4096,13 +4279,15 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
     let (mut pages, mut dwords) = (0u64, 0u64);
     let mut slot = consumed;
     let exact = landed_exact();
-    let mut touched: Vec<u64> = Vec::new();
+    let mut touched: Vec<(u64, u32)> = Vec::new();
     while slot != head {
         let rec = unsafe { hdr.add(rdna::kernels::WB_GATHER_HEADER_DWORDS as usize + (slot & (n - 1)) as usize * rec_dw) };
         let page = unsafe { std::ptr::read_volatile(rec) } as u64;
         let base = MARKS_BASE + page * 4096;
         if exact {
-            touched.push(base >> 12);
+            // (Its lines: those whose mask word has a bit.)
+            let lines = (0..32usize).filter(|&w| unsafe { std::ptr::read_volatile(rec.add(1 + w)) } != 0).fold(0u32, |l, w| l | 1 << w);
+            touched.push((base >> 12, lines));
         }
         // (Not imported, or it would not have come through the ring: its window wanted.)
         super::imports::ask(base);
@@ -4169,7 +4354,9 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
             let base_pg = MARKS_BASE >> 12;
             for j in 0..cnt {
                 let slot = (from.wrapping_add(j) & (rdna::kernels::WB_LANDED_N - 1)) as usize;
-                touched.push(base_pg + unsafe { std::ptr::read_volatile(hdr.add(at + slot)) } as u64);
+                let pg = unsafe { std::ptr::read_volatile(hdr.add(at + slot)) } as u64;
+                let lines = unsafe { std::ptr::read_volatile(hdr.add(at + rdna::kernels::WB_LANDED_N as usize + slot)) };
+                touched.push((base_pg + pg, lines));
             }
             WB_LANDED_LISTED.fetch_add(cnt as u64, Ordering::Relaxed);
         }
@@ -6477,6 +6664,15 @@ static ITEM_RUNS_WRITTEN_PREV: AtomicU64 = AtomicU64::new(0);
 /// its own (`Run::dispatch_member`), and their count at the last report.
 static MEMBERS_BATCHED: AtomicU64 = AtomicU64::new(0);
 static MEMBERS_BATCHED_PREV: AtomicU64 = AtomicU64::new(0);
+/// The executor's members run folded into their run's op (`fold_members_on`), and their count at
+/// the last report.
+static MEMBERS_FOLDED: AtomicU64 = AtomicU64::new(0);
+static MEMBERS_FOLDED_PREV: AtomicU64 = AtomicU64::new(0);
+/// `Run::folded_lean`'s counts: members run so, their load words checked whole, checked by their
+/// own loads only, with nothing to check, and folds not run so (written ranges on a member's load
+/// pages, or no run's first or pipeline to go over), members gone the way each ran before.
+static FOLD_LEAN: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static FOLD_LEAN_PREV: parking_lot::Mutex<[u64; 6]> = parking_lot::Mutex::new([0; 6]);
 
 /// `DS_NATIVE_ITEM_RUNS_BATCHED=0`: a member always runs with its first's pipeline, as before
 /// 2026-12-07 evening (`MEMBERS_BATCHED`).
@@ -6504,6 +6700,15 @@ fn item_runs_report(fl: f64) {
         let n = ITEM_RUNS_WRITTEN.load(Ordering::Relaxed);
         let k = n.saturating_sub(ITEM_RUNS_WRITTEN_PREV.swap(n, Ordering::Relaxed)) as f64 / fl.max(1.0);
         crate::info!("native exec: item runs: the walk's members with a written buffer of their own {k:.1} a flip");
+    }
+    if fold_members_on() {
+        let n = MEMBERS_FOLDED.load(Ordering::Relaxed);
+        let k = n.saturating_sub(MEMBERS_FOLDED_PREV.swap(n, Ordering::Relaxed)) as f64 / fl.max(1.0);
+        let now: [u64; 6] = std::array::from_fn(|i| FOLD_LEAN[i].load(Ordering::Relaxed));
+        let mut pv = FOLD_LEAN_PREV.lock();
+        let l: [f64; 6] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]) as f64 / fl.max(1.0));
+        *pv = now;
+        crate::info!("native exec: item runs: the executor's members run folded into their run's op {k:.1} a flip; with their run's work once (`folded_lean`) {:.1} (their load words checked whole {:.1}, by their own loads {:.1}, nothing to check {:.1}), folds not so {:.1}, members gone the way each ran {:.1}", l[0], l[1], l[2], l[3], l[4], l[5]);
     }
     {
         let now: [u64; 12] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
@@ -6571,6 +6776,17 @@ struct Disp {
     h: u64,
     /// (`gpu_loads_check`: its loads read on the GPU, with its program.)
     gpu: Vec<(u64, u32, u64)>,
+    /// Its run's members folded into it (`fold_members_on`), run after it in their order.
+    members: Vec<Member>,
+}
+
+/// A run's member folded into its run's op (`fold_members_on`): what a member's own `Disp` held
+/// apart from its run's first's (`Front::dispatch_member`).
+struct Member {
+    rec: RecRef,
+    groups: Groups,
+    own_loads: Vec<(u32, u64, u32)>,
+    wb: WbRanges,
 }
 
 /// A draw as the executor runs it: its stages' programs, writers and
@@ -7099,6 +7315,8 @@ struct FStats {
     /// joined with user words of their own (`Front::join_items`).
     draws_joined: u64,
     draws_items: u64,
+    /// Dispatches folded into their run's op as its members (`fold_members_on`).
+    members_folded: u64,
     /// `join_items`'s answers for draws whose stages read nothing on the CPU through their user
     /// words (no load words, no images, no stores): joined, then refused by why (the last op not a
     /// draw, its indirect records not one stride on, its condition, hand-over or kind, another
@@ -7144,7 +7362,7 @@ struct FStats {
     /// `stream_ops`: parts of submissions sent before their end.
     streamed: u64,
     /// The frame windows' marks (`window_mark`): the counters at the last, and when.
-    window_prev: [u64; 8],
+    window_prev: [u64; 9],
     window_at: Option<Instant>,
     /// `DS_NATIVE_EXEC_FLIPLOG`: the counters at the last flip logged, and when.
     fliplog_prev: [u64; 13],
@@ -7511,6 +7729,9 @@ impl Front {
                     Op::Dispatch(d) => {
                         let w = d.w;
                         redo(w, &mut d.rec);
+                        for m in d.members.iter_mut() {
+                            redo(w, &mut m.rec);
+                        }
                     }
                     Op::Draw(d) => {
                         if let (::native::exec::DrawArgs::Indirect { args, .. }, true) = (d.plan.args, guard_read()) {
@@ -8500,7 +8721,16 @@ impl Front {
             prog_census_note(0, prog.hash, 0, true, false, false);
         }
         let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new() })));
+        // (Folded into its run's op where that op is in this stretch: its take, listed at the
+        // stretch's start, comes before it, `fold_members_on`.)
+        let fold = fold_members_on() && self.ops.len() > self.stretch_start;
+        match self.ops.last_mut() {
+            Some(Op::Dispatch(d)) if fold && d.rec.pre.run == pre.run && d.prog.hash == prog.hash => {
+                d.members.push(Member { rec: RecRef::new(pre), groups, own_loads, wb });
+                self.stats.members_folded += 1;
+            }
+            _ => self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), members: Vec::new() }))),
+        }
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
         if !wranges.is_empty() {
@@ -8854,7 +9084,7 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu, members: Vec::new() })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -10263,16 +10493,16 @@ impl Front {
         let mark = WINDOW_MARK_WALK.lock().take();
         if let Some(n) = mark {
             use super::shadow::{SEND_BLOCKED_NS, SUBMIT_N, SUBMIT_NS};
-            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined, self.stats.draws_items];
+            let now = [SUBMIT_NS.load(Ordering::Relaxed), SUBMIT_N.load(Ordering::Relaxed), self.stats.ns, self.flips, SEND_BLOCKED_NS.load(Ordering::Relaxed), self.stats.draws, self.stats.draws_joined, self.stats.draws_items, self.stats.members_folded];
             let p = self.stats.window_prev;
             let fl = now[3].saturating_sub(p[3]).max(1) as f64;
             let secs = self.stats.window_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let d = |i: usize| now[i].saturating_sub(p[i]) as f64;
-            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record, {:.0} with user words of their own (of the draws reading nothing on the CPU through their user words: joined, then refused for the last op not a draw, its records, its kind, another program, the vertex record, the pixel record, the plan, the varying, the mode, another index buffer, records not one stride on, and of the joined, those whose records were gathered and those rebased to another index buffer: {:?} a flip; the gaps, bytes: {})", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl, d(7) / fl, self.stats.items_why.map(|x| (x as f64 / fl).round() as u64), {
+            crate::info!("native exec: window \"{n}\" at walk flip {}: the walk since the last mark: {} flips in {secs:.1} s ({:.1} a second), the walk {:.1} ms a flip over {:.1} submissions (the title blocked handing them over {:.1}), its commands {:.1} ms a flip; draws {:.0} a flip, {:.0} of them joined to the draw before them as one more record, {:.0} with user words of their own (of the draws reading nothing on the CPU through their user words: joined, then refused for the last op not a draw, its records, its kind, another program, the vertex record, the pixel record, the plan, the varying, the mode, another index buffer, records not one stride on, and of the joined, those whose records were gathered and those rebased to another index buffer: {:?} a flip; the gaps, bytes: {}); dispatches folded into their run's op as its members {:.0} a flip", self.flips, d(3), d(3) / secs.max(1e-9), d(0) / 1e6 / fl, d(1) / fl, d(4) / 1e6 / fl, d(2) / 1e6 / fl, d(5) / fl, d(6) / fl, d(7) / fl, self.stats.items_why.map(|x| (x as f64 / fl).round() as u64), {
                 let mut g: Vec<(i64, u64)> = self.stats.items_gaps.drain().collect();
                 g.sort_by(|a, b| b.1.cmp(&a.1));
                 g.iter().take(8).map(|(k, n)| format!("{k:+} {:.0}", *n as f64 / fl)).collect::<Vec<_>>().join(", ")
-            });
+            }, d(8) / fl);
             self.stats.items_why = [0; 14];
             self.stats.window_prev = now;
             self.stats.window_at = Some(Instant::now());
@@ -10980,6 +11210,13 @@ struct XStats {
     loads_skipped: u64,
     /// Records whose loads needed nothing at their command, their pages checked by range (`loads_foot`).
     loads_clean: u64,
+    /// `loads_by_prog_on`: by program, checked, then by `loads_clean_why`'s answer (clean, outside
+    /// the window or past its ranges, on GPU writes not yet landed, on a landing after the
+    /// hand-over), nanoseconds.
+    loads_by_prog: HashMap<u64, [u64; 6]>,
+    /// `loads_by_prog_on`: nanoseconds of those in the checks themselves (`loads_clean_srcs`,
+    /// `loads_clean_counted`), the rest the loads' slow path.
+    loads_check_ns: u64,
     /// The records whose loads `mirror_split` read from the mirror, their pieces and words, and
     /// with `own_bytes_on` the records with none of their pieces on bytes GPU work wrote and such
     /// pieces.
@@ -11220,9 +11457,25 @@ struct Run {
     /// in chunks of `COPY_CHUNK` pages made as landings reach them (`landed_at` then holds each
     /// block's latest, checked first, `landed_after`).
     landed_pg: Vec<Option<Box<[u64]>>>,
+    /// `landed_bytes_on`: by page of the window, its landings in part (`LandedRg`, `landed_rg_note`),
+    /// a page with none or no entry counting its landings as whole; entries no landing reached
+    /// for 300 flips dropped, and the look clock at the last such pass.
+    landed_rg: crate::gpu::fx::Map<u64, LandedRg>,
+    landed_rg_clock: u64,
+    /// The records' checks' flat summary of the GPU's writes not yet in guest memory
+    /// (`loads_flat_on`, NATIVE-DESIGN.md 10 step 2): per page of the window (chunks of
+    /// `COPY_CHUNK` pages, made at their first write), the number of the written set its latest
+    /// write is in and its 128-byte lines written in sets not yet done (`pend_note`, beside each
+    /// `dirty_gather.add`). The open set is `pend_open`; a gather makes it the gather's (`pend_seqs`,
+    /// beside `gather_pending`), done once that gather settles (`pend_done`).
+    pend: Vec<Option<Box<[(u32, u32)]>>>,
+    pend_open: u32,
+    pend_done: u32,
+    pend_seqs: VecDeque<u32>,
     /// `landed_exact`: the range write-backs' pages in the window by the timeline value of their
-    /// guest point, stamped once the guest thread passed it (`settle_gathers`).
-    ranges_pending: VecDeque<(u64, Pages)>,
+    /// guest point, stamped once the guest thread passed it (`settle_gathers`), with their byte
+    /// ranges there (`landed_bytes_on`).
+    ranges_pending: VecDeque<(u64, Pages, Vec<(u64, u64, u8)>)>,
     /// The A/B phase under way: the switch changes seen, and the flip, the GPU's busy time and the
     /// executor's at its start.
     ab_phase: (u64, u64, u64, Duration),
@@ -11979,6 +12232,7 @@ impl Run {
     }
 
     /// A dispatch's record's load words made current before it runs (`snap_apply`'s).
+    #[inline(never)]
     fn snap_disp(&mut self, d: &mut Disp) {
         if d.loads_done {
         } else if let Some(si) = d.snap {
@@ -11987,8 +12241,18 @@ impl Run {
             self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &pre.srcs.loads);
         } else if exec_takes() && !d.rec.srcs().loads.is_empty() {
             d.loads_done = true;
-            if loads_foot() && self.loads_clean(&d.rec.srcs().loads, d.h) {
+            let census = loads_by_prog_on().then(Tick::now);
+            let why = if loads_foot() { self.loads_clean_srcs(d.rec.srcs(), d.h) } else { 1 };
+            if census.is_some() {
+                let e = self.stats.loads_by_prog.entry(d.prog.hash).or_default();
+                e[0] += 1;
+                e[1 + why] += 1;
+            }
+            if why == 0 {
                 self.stats.loads_clean += 1;
+                if let Some(t) = census {
+                    self.stats.loads_by_prog.entry(d.prog.hash).or_default()[5] += t.elapsed().as_nanos() as u64;
+                }
                 return;
             }
             let pre = d.rec.pre.clone();
@@ -12006,6 +12270,9 @@ impl Run {
                 self.loads_watch_log(d.rec.words(), &gpu, &cpu);
             }
             d.own_loads.extend(gpu);
+            if let Some(t) = census {
+                self.stats.loads_by_prog.entry(d.prog.hash).or_default()[5] += t.elapsed().as_nanos() as u64;
+            }
         }
     }
 
@@ -12216,11 +12483,25 @@ impl Run {
                     }
                 } else if exec_takes() {
                     d.loads_done = true;
+                    let census = (loads_by_prog_on() && (!d.vs.2.srcs().loads.is_empty() || d.ps.as_ref().is_some_and(|ps| !ps.2.srcs().loads.is_empty()))).then(|| (Tick::now(), d.vs.0.hash));
                     let foot = loads_foot();
-                    let vs_clean = foot && (d.vs.2.srcs().loads.is_empty() || self.loads_clean(&d.vs.2.srcs().loads, d.h));
-                    let ps_clean = foot && d.ps.as_ref().is_none_or(|ps| ps.2.srcs().loads.is_empty() || self.loads_clean(&ps.2.srcs().loads, d.h));
+                    let vs_why = if !foot { 1 } else if d.vs.2.srcs().loads.is_empty() { 0 } else { self.loads_clean_srcs(d.vs.2.srcs(), d.h) };
+                    let ps_why = match d.ps.as_ref() {
+                        _ if !foot => 1,
+                        Some(ps) if !ps.2.srcs().loads.is_empty() => self.loads_clean_srcs(ps.2.srcs(), d.h),
+                        _ => 0,
+                    };
+                    let (vs_clean, ps_clean) = (vs_why == 0, ps_why == 0);
                     self.stats.loads_clean += vs_clean as u64 + (ps_clean && d.ps.is_some()) as u64;
+                    if let Some((_, h)) = census {
+                        let e = self.stats.loads_by_prog.entry(h).or_default();
+                        e[0] += 1;
+                        e[1 + if vs_why != 0 { vs_why } else { ps_why }] += 1;
+                    }
                     if vs_clean && ps_clean {
+                        if let Some((t, h)) = census {
+                            self.stats.loads_by_prog.entry(h).or_default()[5] += t.elapsed().as_nanos() as u64;
+                        }
                         return;
                     }
                     let pre = d.vs.2.pre.clone();
@@ -12256,6 +12537,9 @@ impl Run {
                             self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu, ps.0.hash);
                             d.ps_own_loads.extend(gpu);
                         }
+                    }
+                    if let Some((t, h)) = census {
+                        self.stats.loads_by_prog.entry(h).or_default()[5] += t.elapsed().as_nanos() as u64;
                     }
                 }
             }
@@ -12599,6 +12883,15 @@ impl Run {
             if super::shadow::item_runs() > 0 {
                 item_runs_report(fl);
             }
+            if loads_by_prog_on() && !self.stats.loads_by_prog.is_empty() {
+                let mut v: Vec<(u64, [u64; 6])> = self.stats.loads_by_prog.drain().collect();
+                let all: u64 = v.iter().map(|e| e.1[5]).sum();
+                let n: [u64; 6] = std::array::from_fn(|i| v.iter().map(|e| e.1[i]).sum());
+                v.sort_by_key(|e| std::cmp::Reverse(e.1[5]));
+                let top: Vec<String> = v.iter().take(12).map(|(h, c)| format!("{h:016x} {:.0} ({:.0}/{:.0}/{:.0}/{:.0}) {:.3} ms", c[0] as f64 / fl, c[1] as f64 / fl, c[2] as f64 / fl, c[3] as f64 / fl, c[4] as f64 / fl, c[5] as f64 / 1e6 / fl)).collect();
+                let chk = std::mem::take(&mut self.stats.loads_check_ns) as f64 / 1e6 / fl;
+                crate::info!("native exec: the records' load words checked before their ops by program, a flip in the last {} flips: {:.0} ops, {:.3} ms in all ({chk:.3} in the checks); by answer (clean / outside the window or past its ranges / on GPU writes not yet landed / on a landing after the hand-over) {:.0}/{:.0}/{:.0}/{:.0}; the costliest: {}", fl as u64, n[0] as f64 / fl, all as f64 / 1e6 / fl, n[1] as f64 / fl, n[2] as f64 / fl, n[3] as f64 / fl, n[4] as f64 / fl, top.join("; "));
+            }
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}; the records' ring copied to video memory {:.2} MiB", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21), per(22) / 1048576.0);
             if look_census_on() {
@@ -12869,6 +13162,8 @@ impl Run {
         // written to guest memory before the effect: the CPU's counters and flags.)
         let mut wbs: Vec<(u64, u64, u64)> = Vec::new();
         let mut wb_pages = Pages::default();
+        let mut wb_ranges: Vec<(u64, u64, u8)> = Vec::new();
+        let keep_ranges = landed_bytes_on();
         if !self.wb_pending.is_empty() {
             let mut r = std::mem::take(&mut self.wb_pending);
             r.sort_unstable();
@@ -12885,6 +13180,9 @@ impl Run {
                     let (a0, a1) = (a.max(lo), (a + n).min(hi));
                     if a1 > a0 {
                         wb_pages.add(a0 >> 12, (a1 + PAGE - 1) >> 12);
+                        if keep_ranges {
+                            wb_ranges.push((a0, a1, 0));
+                        }
                     }
                 }
             }
@@ -12921,6 +13219,9 @@ impl Run {
                 let (a0, a1) = (d.max(lo), (d + n).min(hi));
                 if a1 > a0 {
                     wb_pages.add(a0 >> 12, (a1 + PAGE - 1) >> 12);
+                    if keep_ranges {
+                        wb_ranges.push((a0, a1, 1));
+                    }
                 }
             }
         }
@@ -12970,10 +13271,13 @@ impl Run {
         let mut written: Vec<(u64, u64)> = Vec::new();
         let mut gathered_pages: Option<Pages> = None;
         let mut gathered_bytes: Option<Bytes> = None;
+        let mut gathered_seq = 0u32;
         let mut gath_by_lane: Option<[Pages; 2]> = None;
         if gathered {
             let d = std::mem::take(&mut self.dirty_gather);
             gathered_bytes = Some(std::mem::take(&mut self.wb_bytes));
+            gathered_seq = self.pend_open;
+            self.pend_open += 1;
             if self.ex.lanes_active() {
                 gath_by_lane = Some(std::mem::take(&mut self.dirty_by_lane));
             }
@@ -13028,12 +13332,13 @@ impl Run {
                 self.pending_union.add(a, b);
             }
             self.gather_pending.push_back((v, p));
+            self.pend_seqs.push_back(gathered_seq);
             if wb_bytes_kept() {
                 self.wb_bytes_pending.push_back(gathered_bytes.take().unwrap_or_default());
             }
         }
         if !wb_pages.is_empty() {
-            self.ranges_pending.push_back((v, wb_pages));
+            self.ranges_pending.push_back((v, wb_pages, wb_ranges));
         }
         if !gathers.is_empty() {
             let n = gathers.len();
@@ -13934,7 +14239,7 @@ impl Run {
     /// Pages the GPU's write-backs (gathers, range write-backs, CP writes, DMA copies) have changed
     /// in guest memory, stamped on the takes' copy clock (`loads_changed`): the write watch does
     /// not see them, and a record's words read before they landed are stale.
-    fn stamp_landed(&mut self, p: &Pages) {
+    fn stamp_landed(&mut self, p: &Pages) -> u64 {
         // (Pages the GPU's results landed in are no longer zeros since their commit, and their
         // imports used.)
         for (&a, &b) in &p.0 {
@@ -13942,7 +14247,7 @@ impl Run {
             mark_import_use(a << 12, b << 12, self.flips);
         }
         if p.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
-            return;
+            return 0;
         }
         let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
         let base = MARKS_BASE >> 12;
@@ -13963,17 +14268,18 @@ impl Run {
                 }
             }
         }
+        c
     }
 
     /// `landed_exact`: the pages a gather's records wrote dwords into (absolute page numbers)
     /// stamped as landed, each with its block.
-    fn stamp_landed_pages(&mut self, pages: &[u64]) {
+    fn stamp_landed_pages(&mut self, pages: &[u64]) -> u64 {
         super::ww::zero_clear_pages(pages.iter().copied(), super::ww::ZC_STAMP);
         for &p in pages {
             mark_import_use(p << 12, (p + 1) << 12, self.flips);
         }
         if pages.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
-            return;
+            return 0;
         }
         let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
         let base = MARKS_BASE >> 12;
@@ -13988,6 +14294,7 @@ impl Run {
             self.landed_pg[i / COPY_CHUNK].get_or_insert_with(|| vec![0u64; COPY_CHUNK].into_boxed_slice())[i % COPY_CHUNK] = c;
         }
         self.stats.landed_pages[0] += pages.len() as u64;
+        c
     }
 
     /// The landed stamps made at their first use: each block's, and with `landed_exact` the
@@ -14556,18 +14863,25 @@ impl Run {
     /// The loads whose words GPU work wrote and guest memory does not hold yet (taken from the
     /// mirror on the GPU), and the others, None when all of them are.
     /// The gathers the guest thread has done since the last look: their pages stamped as landed
-    /// (`stamp_landed`) and out of the pending union (`mirror_split`, `loads_clean`).
+    /// (`stamp_landed`) and out of the pending union (`mirror_split`, `loads_clean_counted`).
     fn settle_gathers(&mut self) {
         let done = GUEST_V_DONE.load(Ordering::Acquire);
         // (`landed_exact`: the range write-backs' pages and the pages the gathers' records wrote
         // stamped once the guest thread passed their value, instead of the written ranges' pages.)
-        while self.ranges_pending.front().is_some_and(|&(v, _)| v <= done) {
-            if let Some((_, p)) = self.ranges_pending.pop_front() {
-                self.stamp_landed(&p);
+        while self.ranges_pending.front().is_some_and(|e| e.0 <= done) {
+            if let Some((_, p, b)) = self.ranges_pending.pop_front() {
+                let c = self.stamp_landed(&p);
+                if landed_bytes_on() {
+                    let t = Tick::now();
+                    for &(a, e, k) in &b {
+                        landed_rg_note(&mut self.landed_rg, c, a, e, k);
+                    }
+                    LANDED_NOTE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }
         }
         if GATHER_LANDED_FIRST.load(Ordering::Acquire) <= done {
-            let now: Vec<(u64, Vec<u64>)> = {
+            let now: Vec<(u64, Vec<(u64, u32)>)> = {
                 let mut g = GATHER_LANDED.lock();
                 let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *g).into_iter().partition(|e| e.0 <= done);
                 GATHER_LANDED_FIRST.store(later.iter().map(|e| e.0).min().unwrap_or(u64::MAX), Ordering::Release);
@@ -14575,7 +14889,19 @@ impl Run {
                 now
             };
             for (_, pages) in &now {
-                self.stamp_landed_pages(pages);
+                let pgs: Vec<u64> = pages.iter().map(|e| e.0).collect();
+                let c = self.stamp_landed_pages(&pgs);
+                // (Each page it landed on: the lines the gather stored there. Its written ranges
+                // there instead are whole buffers: records' loads inside them looked overwritten,
+                // 745-1,857 a flip in the heaviest windows (dk1 -011248, NATIVE-FINDINGS.md
+                // 2026-12-08).)
+                if landed_bytes_on() && c != 0 {
+                    let t = Tick::now();
+                    for &(p, lines) in pages {
+                        landed_rg_lines(&mut self.landed_rg, c, p, lines, 2);
+                    }
+                    LANDED_NOTE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
             }
         }
         if self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
@@ -14583,12 +14909,35 @@ impl Run {
             let lost = LANDED_LOST.load(Ordering::Acquire);
             while self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
                 if let Some((v, p)) = self.gather_pending.pop_front() {
-                    if wb_bytes_kept() {
-                        self.wb_bytes_pending.pop_front();
+                    if let Some(q) = self.pend_seqs.pop_front() {
+                        self.pend_done = self.pend_done.max(q);
                     }
-                    // (A gather whose landed list ran over: its written ranges' pages, as before.)
+                    let bytes = if wb_bytes_kept() { self.wb_bytes_pending.pop_front() } else { None };
+                    // (A gather whose landed list ran over: its written ranges' pages, as before,
+                    // and their bytes.)
                     if !exact || v <= lost {
-                        self.stamp_landed(&p);
+                        let c = self.stamp_landed(&p);
+                        if landed_bytes_on() {
+                            let t = Tick::now();
+                            match &bytes {
+                                Some(b) => {
+                                    for (&a, &e) in &b.full.0 {
+                                        landed_rg_note(&mut self.landed_rg, c, a << 12, e << 12, 3);
+                                    }
+                                    for (&pg, r) in &b.part {
+                                        for &(x, y) in r {
+                                            landed_rg_note(&mut self.landed_rg, c, (pg << 12) + x as u64, (pg << 12) + y as u64, 3);
+                                        }
+                                    }
+                                }
+                                None => {
+                                    for (&a, &e) in &p.0 {
+                                        landed_rg_note(&mut self.landed_rg, c, a << 12, e << 12, 3);
+                                    }
+                                }
+                            }
+                            LANDED_NOTE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -14602,24 +14951,119 @@ impl Run {
         }
     }
 
-    /// Whether a record's load words need nothing at its command (`loads_foot`): none outside the
-    /// marks window, none on bytes GPU work wrote that guest memory does not hold yet (the sets
-    /// `mirror_split` reads, by page then by byte, `load_bytes`) and none on a page a write-back
-    /// landed on after `h` (the clocks `loads_changed` reads). Its loads' pages gathered into up
-    /// to `LOAD_RANGES` ranges in one pass, each range checked once; false where they need more
-    /// (checked load by load then).
+    /// Whether a record's load words need nothing at its command (`loads_foot`), 0 where they
+    /// need nothing (`loads_clean_why`'s answer): none outside the marks window, none on bytes GPU
+    /// work wrote that guest memory does not hold yet (the sets `mirror_split` reads, by page then
+    /// by byte, `load_bytes`) and none on a page a write-back landed on after `h` (the clocks
+    /// `loads_changed` reads). Its loads' pages gathered into up to `LOAD_RANGES` ranges in one
+    /// pass, each range checked once; another answer where they need more (checked load by load
+    /// then).
     /// ~4,800 records a flip at the level load need more than three, none with a load outside
     /// the window (`DS_NATIVE_LOADS_WHY`); sixteen ranges for them saved ~0.1 ms of the
     /// executor's ~3.2 a flip of these checks, the rate the same (NATIVE-TRIED.md 2026-12-04).
-    fn loads_clean(&mut self, loads: &[(u32, u64, u32)], h: u64) -> bool {
-        let why = self.loads_clean_why(loads, h);
+    fn loads_clean_counted(&mut self, loads: &[(u32, u64, u32)], h: u64) -> usize {
+        let t = loads_by_prog_on().then(Tick::now);
+        let why = if loads_flat_on() { self.loads_flat_why(loads, h) } else { self.loads_clean_why(loads, h) };
+        if let Some(t) = t {
+            self.stats.loads_check_ns += t.elapsed().as_nanos() as u64;
+        }
         if loads_why_on() {
             LOAD_CLEAN_WHY[why].fetch_add(1, Ordering::Relaxed);
         }
-        why == 0
+        why
     }
 
-    /// `loads_clean`'s answer with its reason: 0 clean, 1 outside the window or past
+    /// `loads_clean_counted` for a record's sources: by the pages the records' thread noted for
+    /// its loads (`Sources::load_pages`, `pages_clean_why`), else load by load.
+    fn loads_clean_srcs(&mut self, s: &::native::record::Sources, h: u64) -> usize {
+        let t = loads_by_prog_on().then(Tick::now);
+        let why = if loads_flat_on() {
+            self.loads_flat_why(&s.loads, h)
+        } else if s.load_pages.is_empty() {
+            self.loads_clean_why(&s.loads, h)
+        } else {
+            self.pages_clean_why(s, h)
+        };
+        if let Some(t) = t {
+            self.stats.loads_check_ns += t.elapsed().as_nanos() as u64;
+        }
+        if loads_why_on() {
+            LOAD_CLEAN_WHY[why].fetch_add(1, Ordering::Relaxed);
+        }
+        why
+    }
+
+    /// `loads_clean_why` by a record's load pages as the records' thread joined them
+    /// (`Sources::load_pages`) instead of load by load, with no limit on their ranges: half the
+    /// records checked in the heaviest windows had loads on more than `LOAD_RANGES` ranges and
+    /// were read again load by load, ~0.5-0.9 us each, their words changed in 24-56 dwords a
+    /// whole walk (pf1 -001329, NATIVE-FINDINGS.md 2026-12-08). Its loads' own bytes looked at
+    /// only where a range lies on pages GPU work wrote (`load_bytes`), as `loads_clean_why`.
+    fn pages_clean_why(&mut self, s: &::native::record::Sources, h: u64) -> usize {
+        self.settle_gathers();
+        let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
+        let mut bytes_clean = false;
+        let mut landed = false;
+        for &(p0, p1) in &s.load_pages {
+            if !in_window(p0 << 12, (p1 - p0) << 12) {
+                return 1;
+            }
+            let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
+            if near(2) && self.dma_dirty.overlaps(p0, p1) {
+                return 2;
+            }
+            if !bytes_clean && ((near(0) && self.dirty_gather.overlaps(p0, p1)) || (near(1) && self.pending_union.overlaps(p0, p1))) {
+                if !load_bytes() || s.loads.iter().any(|&(_, a, k)| k > 0 && self.bytes_written(a & !3, (a & !3) + 4 * k as u64)) {
+                    return 2;
+                }
+                bytes_clean = true;
+            }
+            if !landed && !self.landed_at.is_empty() {
+                landed = self.landed_on_pages(p0, p1, h);
+            }
+        }
+        self.landed_answer(landed, &s.loads, h)
+    }
+
+    /// `loads_clean_why` by the flat summary (`loads_flat_on`): load by load, each of its pages'
+    /// entries in `pend` (lines written in a set not yet done: 2), the DMA's pages (2) and the
+    /// landed stamps (`landed_answer`); 1 outside the window. No limit on a record's ranges and
+    /// no ordered map: those lookups, a few per load, were most of the checks' time.
+    fn loads_flat_why(&mut self, loads: &[(u32, u64, u32)], h: u64) -> usize {
+        self.settle_gathers();
+        let base = MARKS_BASE >> 12;
+        let dma = self.dma_dirty.span();
+        let done = self.pend_done;
+        let mut landed = false;
+        for &(_, a, k) in loads {
+            if k == 0 {
+                continue;
+            }
+            let a = a & !3;
+            let e = a + 4 * k as u64;
+            if !in_window(a, e - a) {
+                return 1;
+            }
+            for p in a >> 12..=(e - 1) >> 12 {
+                let i = (p - base) as usize;
+                if let Some(c) = self.pend.get(i / COPY_CHUNK).and_then(|c| c.as_ref()) {
+                    let (g, l) = c[i % COPY_CHUNK];
+                    if g > done && l & page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12)) != 0 {
+                        return 2;
+                    }
+                }
+                if dma.is_some_and(|(lo, hi)| lo <= p && p < hi) && self.dma_dirty.overlaps(p, p + 1) {
+                    return 2;
+                }
+                if !landed && !self.landed_at.is_empty() && landed_after(&self.landed_at, &self.landed_pg, i, h) {
+                    landed = true;
+                }
+            }
+        }
+        self.landed_answer(landed, loads, h)
+    }
+
+    /// `loads_clean_counted`'s answer with its reason: 0 clean, 1 outside the window or past
     /// `LOAD_RANGES` ranges, 2 GPU writes not yet landed on their bytes, 3 a landing stamped
     /// after the hand-over.
     fn loads_clean_why(&mut self, loads: &[(u32, u64, u32)], h: u64) -> usize {
@@ -14650,6 +15094,7 @@ impl Run {
         // (`load_bytes`: a range on the pages GPU work wrote checked again by its loads' bytes, all
         // the record's loads at once.)
         let mut bytes_clean = false;
+        let mut landed = false;
         for &(p0, p1) in &r[..n] {
             let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
             if near(2) && self.dma_dirty.overlaps(p0, p1) {
@@ -14661,21 +15106,82 @@ impl Run {
                 }
                 bytes_clean = true;
             }
-            if !self.landed_at.is_empty() && p0 >= base {
-                for blk in (p0 - base) >> LANDED_SHIFT..=(p1 - 1 - base) >> LANDED_SHIFT {
-                    if self.landed_at.get(blk as usize).is_some_and(|&c| c > h) {
-                        if self.landed_pg.is_empty() {
-                            return 3;
-                        }
-                        let (lo, hi) = ((blk << LANDED_SHIFT).max(p0 - base), ((blk + 1) << LANDED_SHIFT).min(p1 - base));
-                        if (lo..hi).any(|i| landed_after(&self.landed_at, &self.landed_pg, i as usize, h)) {
-                            return 3;
-                        }
-                    }
+            if !landed && !self.landed_at.is_empty() && p0 >= base {
+                landed = self.landed_on_pages(p0, p1, h);
+            }
+        }
+        self.landed_answer(landed, loads, h)
+    }
+
+    /// Whether a write-back landed after look clock `h` on pages [p0, p1) of the window: its
+    /// blocks' stamps, then with `landed_exact` its pages'.
+    fn landed_on_pages(&self, p0: u64, p1: u64, h: u64) -> bool {
+        let base = MARKS_BASE >> 12;
+        for blk in (p0 - base) >> LANDED_SHIFT..=(p1 - 1 - base) >> LANDED_SHIFT {
+            if self.landed_at.get(blk as usize).is_some_and(|&c| c > h) {
+                if self.landed_pg.is_empty() {
+                    return true;
+                }
+                let (lo, hi) = ((blk << LANDED_SHIFT).max(p0 - base), ((blk + 1) << LANDED_SHIFT).min(p1 - base));
+                if (lo..hi).any(|i| landed_after(&self.landed_at, &self.landed_pg, i as usize, h)) {
+                    return true;
                 }
             }
         }
-        0
+        false
+    }
+
+    /// A record's answer once none of its pages holds GPU writes not yet landed: 0, or 3 where a
+    /// write-back landed on its pages after `h` and its loads' own bytes are not clear of it
+    /// (`landed_bytes_why`).
+    fn landed_answer(&self, landed: bool, loads: &[(u32, u64, u32)], h: u64) -> usize {
+        if !landed {
+            return 0;
+        }
+        if !landed_lines_query() {
+            return 3;
+        }
+        let why = self.landed_bytes_why(loads, h);
+        LANDED_REFINED[why].fetch_add(1, Ordering::Relaxed);
+        if why == 1 { 0 } else { 3 }
+    }
+
+    /// `landed_bytes_on`: 1 where loads' bytes lie clear of every landing after look clock `h` on
+    /// their pages (`landed_rg`), 0 where a landing in part reaches them, 2 where one counts as
+    /// whole. A page stamp says only that something on the page landed: in the heaviest windows
+    /// half the records were read again for 24-56 dwords changed in a whole walk (pf1 -001329,
+    /// lp1 -002209).
+    fn landed_bytes_why(&self, loads: &[(u32, u64, u32)], h: u64) -> usize {
+        let base = MARKS_BASE >> 12;
+        let end = base + (rdna::kernels::MARK_SPAN_BYTES >> 12);
+        for &(_, a, n) in loads {
+            if n == 0 {
+                continue;
+            }
+            let a = a & !3;
+            let e = a + 4 * n as u64;
+            for p in a >> 12..=(e - 1) >> 12 {
+                if p < base || p >= end {
+                    return 2;
+                }
+                if !landed_after(&self.landed_at, &self.landed_pg, (p - base) as usize, h) {
+                    continue;
+                }
+                let Some(en) = self.landed_rg.get(&p) else { return 2 };
+                if en.whole > h {
+                    return 2;
+                }
+                let lm = page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
+                if let Some(&(c, m, k)) = en.part.iter().find(|&&(c, m, _)| c > h && m & lm != 0) {
+                    LANDED_KIND[(k as usize).min(4)].fetch_add(1, Ordering::Relaxed);
+                    if LANDED_KIND_LOGGED.fetch_add(1, Ordering::Relaxed) < 40 {
+                        crate::info!("native exec: a record's load {a:#x}+{} bytes reached by a landing in part after its hand-over (clock {h}): page {:#x} lines {m:#010x} at clock {c}, {}; the page's other landings in part {:?}, whole up to clock {}", e - a, p << 12, LANDED_KINDS[(k as usize).min(4)], en.part, en.whole);
+                    }
+                    return 0;
+                }
+            }
+        }
+        1
     }
 
     /// Whether bytes [a, e) lie on bytes GPU work wrote that guest memory does not hold yet
@@ -14915,8 +15421,16 @@ impl Run {
             self.stats.sync_late += 1;
         }
         let (g, d) = (std::mem::take(&mut self.gpu_dirty), std::mem::take(&mut self.dma_dirty));
-        self.stamp_landed(&g);
-        self.stamp_landed(&d);
+        for s in [&g, &d] {
+            let c = self.stamp_landed(s);
+            if landed_bytes_on() {
+                let t = Tick::now();
+                for (&a, &e) in &s.0 {
+                    landed_rg_note(&mut self.landed_rg, c, a << 12, e << 12, 4);
+                }
+                LANDED_NOTE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
         self.stats.sync_drains += 1;
         self.stats.t_sync += t.elapsed();
         static REP: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
@@ -15158,6 +15672,7 @@ impl Run {
                 // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)
                 if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
+                    pend_note(&mut self.pend, self.pend_open, self.pend_done, addr, addr + 4 * data.len() as u64);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
                     }
@@ -15353,6 +15868,13 @@ impl Run {
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 EXEC_FLIPS.store(self.flips, Ordering::Relaxed);
+                // (`landed_bytes_on`: pages no landing reached for 300 flips lose their entries, so
+                // their landings count as whole.)
+                if self.flips % 300 == 0 && !self.landed_rg.is_empty() {
+                    let floor = self.landed_rg_clock;
+                    self.landed_rg.retain(|_, e| e.part.last().map_or(e.whole, |x| x.0) > floor);
+                    self.landed_rg_clock = LOOK_CLOCK.load(Ordering::SeqCst);
+                }
                 // (Each flip: the submissions the GPU finished since the last that took over 50 ms
                 // of its own time, logged with what they held: an arrival's flip took 0.8 s on the
                 // GPU and the boot's first movie 0.7-1 s at times, `SubWhat`.)
@@ -15503,6 +16025,12 @@ impl Run {
                     if loads_why_on() {
                         let w: Vec<u64> = LOAD_CLEAN_WHY.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
                         crate::info!("native exec: records' loads checked by range over the last 600 flips (DS_NATIVE_LOADS_WHY): {} clean, {} outside the window or past the ranges, {} on GPU writes not yet landed, {} on landings stamped after their hand-over", w[0], w[1], w[2], w[3]);
+                    }
+                    if landed_bytes_on() {
+                        let r: Vec<u64> = LANDED_REFINED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+                        let b: Vec<u64> = LANDED_NOTES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+                        let kd: Vec<String> = LANDED_KIND.iter().zip(LANDED_KINDS).map(|(c, n)| format!("{n} {:.0}", c.swap(0, Ordering::Relaxed) as f64 / 600.0)).collect();
+                        crate::info!("native exec: records with a landing on their pages after their hand-over over the last 600 flips (DS_NATIVE_LANDED_BYTES), a flip: {:.0} clean by the landings' lines, {:.0} with a landing's lines on their loads ({}), {:.0} on a landing counted as whole; landings noted by page a flip: {:.0} in part, {:.0} whole; {} pages with landings in part kept, {:.3} ms a flip noting them", r[1] as f64 / 600.0, r[0] as f64 / 600.0, kd.join(", "), r[2] as f64 / 600.0, b[0] as f64 / 600.0, b[1] as f64 / 600.0, self.landed_rg.len(), LANDED_NOTE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / 600.0);
                     }
                 }
                 if self.flips % 600 == 0 && self.stats.gath_sum > 0 {
@@ -16140,17 +16668,7 @@ impl Run {
             _ => self.stats.t_other += t0.elapsed(),
         }
         if let Err(e) = r {
-            self.stats.errors += 1;
-            if self.stats.errors_by.len() < 64 || self.stats.errors_by.contains_key(&e.chars().take(72).collect::<String>()) {
-                *self.stats.errors_by.entry(e.chars().take(72).collect()).or_insert(0) += 1;
-            }
-            if e.contains("DEVICE_LOST") {
-                self.report_lost(q, &e);
-            } else if e.contains("TIMEOUT") && self.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
-                crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.ex.checkpoint_report());
-            } else if self.stats.errors <= 8 {
-                crate::error!("native exec: queue {q:#x}: {e}");
-            }
+            self.op_error(q, e);
         }
         if let (Some(what), Some(wa)) = (watched, watch_at()) {
             self.watch(wa, q, &what);
@@ -17143,6 +17661,7 @@ impl Run {
     /// and its own buffers placed, every load's words as the executor patched them, and its run's
     /// pipeline. Its T#s, image classes, pipeline key and views are its first's. `Err(d)` where it
     /// runs as any dispatch. With `check` the full path's words beside it, taken where they differ.
+    #[inline(never)]
     fn dispatch_member(&mut self, mut d: Disp) -> Result<Result<(), String>, Disp> {
         let run = d.rec.pre.run;
         let after = self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n + 1 == self.op_n && t.queue == self.cur_queue);
@@ -17261,6 +17780,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
@@ -17303,7 +17823,359 @@ impl Run {
         Ok(r)
     }
 
+    /// A dispatch op: the dispatch, then the run's members folded into it (`fold_members_on`).
     fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
+        if d.members.is_empty() {
+            return self.dispatch_one(d);
+        }
+        let members = std::mem::take(&mut d.members);
+        let (prog, w, wave64, local, rsrc2, h) = (d.prog, d.w, d.wave64, d.local, d.rsrc2, d.h);
+        let r = self.dispatch_one(d);
+        self.dispatch_folded(prog, w, (wave64, local, rsrc2), h, members);
+        r
+    }
+
+    /// A run's members folded into its op (`fold_members_on`), each run as its own op ran: its load
+    /// words checked as `run_op` checks an op's (`snap_disp`), then over its run's first
+    /// (`dispatch_member`, as the op after the last), else alone; an error counted as an op's.
+    #[inline(never)]
+    fn dispatch_folded(&mut self, prog: &'static Prog, w: &'static Writer<'static>, shape: (bool, [u32; 3], u32), h: u64, members: Vec<Member>) {
+        let members = if fold_lean_on() { self.folded_lean(prog, w, shape, h, members) } else { members };
+        FOLD_LEAN[5].fetch_add(members.len() as u64, Ordering::Relaxed);
+        let (wave64, local, rsrc2) = shape;
+        let q = self.cur_queue;
+        let snaps = continuous() && snaps_on() && snaps_every();
+        for m in members {
+            let mut d = Disp { prog, w, wave64, local, rsrc2, rec: m.rec, groups: m.groups, cond: None, own_loads: m.own_loads, snap: None, loads_done: false, note: None, wb: m.wb, h, gpu: Vec::new(), members: Vec::new() };
+            if snaps {
+                let ts = Tick::now();
+                self.snap_disp(&mut d);
+                self.stats.t_snap_apply += ts.elapsed();
+            }
+            self.op_n += 1;
+            MEMBERS_FOLDED.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = self.dispatch_one(d) {
+                self.op_error(q, e);
+            }
+        }
+    }
+
+    /// Step 3's (b2) and (b3) (`fold_lean_on`): a fold's members run over their run's first as
+    /// `dispatch_member` runs one, with what is the same for all of them done once. Their pipelines
+    /// looked up once; their words' fit to the placed record checked once (their loads' places are
+    /// their program's); their load words checked whole for the first member and, while that one
+    /// is clean, by their own loads (`MemberParts::loads`) for the rest, their run's being the
+    /// same words at the same addresses; their record the placed one with their own words only
+    /// (all their loads' too where a check went the slow way); the fold's written ranges joined,
+    /// handed to the run once and noted in the sets once after the last member. Only where none
+    /// of those ranges lies on a member's load pages, so that each check sees the sets as it would
+    /// with the members' noted in turn (a run's members run as one dispatch on the GPU anyway).
+    /// Before, a member was ~0.5 us in its own path and ~0.6 us in its load words' checks (pf1
+    /// -001329, NATIVE-FINDINGS.md 2026-12-08). Returns the members it did not run, from the first
+    /// one it could not run so.
+    #[inline(never)]
+    fn folded_lean(&mut self, prog: &'static Prog, w: &'static Writer<'static>, shape: (bool, [u32; 3], u32), h: u64, members: Vec<Member>) -> Vec<Member> {
+        let (wave64, local, rsrc2) = shape;
+        let q = self.cur_queue;
+        let run = match members.first() {
+            Some(m) => m.rec.pre.run,
+            None => return members,
+        };
+        let ok = run != 0 && order_watch().is_none() && !trace_read() && !skipped_prog(prog.hash) && super::shadow::item_runs() != 2 && self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.queue == q && t.op_n == self.op_n);
+        if !ok {
+            FOLD_LEAN[4].fetch_add(1, Ordering::Relaxed);
+            return members;
+        }
+        // (Its first's words as placed: the executor's last record where no member ran yet.)
+        if self.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
+            let placed = self.rec_bufs[0].clone();
+            if let Some(t) = self.member_tpl.as_mut() {
+                t.placed = Some(placed);
+            }
+        }
+        let Some((key, pkey, n_words)) = self.member_tpl.as_ref().map(|t| (t.key, t.pkey, t.placed.as_ref().map_or(0, |p| p.len()))) else { return members };
+        let bkey = (key.0, key.1, key.2, key.3, key.4, true);
+        let plain = self.pipes.get(&key).is_some_and(|p| p.is_some());
+        let batched = !key.5 && members_batched_on() && runs_on() && alone() && runs_for(prog.hash) && self.batchable.contains(&pkey) && self.pipes.get(&bkey).is_some_and(|p| p.is_some());
+        // (The first member's words and loads fit the placed record: their places are the
+        // program's, every member's the same.)
+        {
+            let r = &members[0].rec;
+            if n_words == 0 || r.words().len() != n_words || !r.srcs().loads.iter().all(|&(at, _, n)| (at + n) as usize <= n_words) || (!plain && !batched) {
+                FOLD_LEAN[4].fetch_add(1, Ordering::Relaxed);
+                return members;
+            }
+        }
+        // (The fold's written ranges joined; none on a member's load pages: the first member's
+        // (its run's and its own) and every member's own.)
+        let mut u: Vec<(u64, u64)> = members.iter().flat_map(|m| m.wb.iter().copied()).filter(|&(_, n)| n > 0).collect();
+        u.sort_unstable();
+        let mut k = 0usize;
+        for i in 1..u.len() {
+            if u[i].0 <= u[k].0 + u[k].1 {
+                let e = (u[k].0 + u[k].1).max(u[i].0 + u[i].1);
+                u[k].1 = e - u[k].0;
+            } else {
+                k += 1;
+                u[k] = u[i];
+            }
+        }
+        u.truncate(if u.is_empty() { 0 } else { k + 1 });
+        {
+            let up: Vec<(u64, u64)> = u.iter().map(|&(a, n)| (a >> 12, (a + n + PAGE - 1) >> 12)).collect();
+            let on = |p0: u64, p1: u64| up.iter().any(|&(b0, b1)| p0 < b1 && b0 < p1);
+            let pages = |a: u64, n: u32| {
+                let a = a & !3;
+                (a >> 12, ((a + 4 * n as u64 - 1) >> 12) + 1)
+            };
+            let s0 = members[0].rec.srcs();
+            let first_on = if s0.load_pages.is_empty() { s0.loads.iter().any(|&(_, a, n)| n > 0 && { let (p0, p1) = pages(a, n); on(p0, p1) }) } else { s0.load_pages.iter().any(|&(p0, p1)| on(p0, p1)) };
+            let own_on = || members.iter().any(|m| m.rec.pre.member.as_ref().is_none_or(|parts| parts.loads.iter().any(|&(_, a, n)| n > 0 && { let (p0, p1) = pages(a, n); on(p0, p1) })));
+            if !up.is_empty() && (first_on || own_on()) {
+                FOLD_LEAN[4].fetch_add(1, Ordering::Relaxed);
+                return members;
+            }
+        }
+        let snaps = continuous() && snaps_on() && snaps_every();
+        let census = loads_by_prog_on();
+        let (mut first, mut shared_clean) = (true, false);
+        // (By their pipeline's marks, `exact_split`: [unmarked, marked].)
+        let mut lean_wb: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
+        let mut rest: Vec<Member> = Vec::new();
+        // (The fold's written ranges and its first's the open run's, and those of any run begun
+        // meanwhile, before any member: a member whose record loads words on the GPU from a range
+        // another member writes begins a new run, as one would after that member.)
+        {
+            let mut base = u.clone();
+            if let Some(t) = self.member_tpl.as_ref() {
+                for x in &t.wb {
+                    if !base.contains(x) {
+                        base.push(*x);
+                    }
+                }
+            }
+            self.ex.run_writes(&base);
+            self.ex.run_base = base;
+        }
+        let mut it = members.into_iter();
+        while let Some(m) = it.next() {
+            // (One it cannot run so: it and the rest the way each ran before, after the sets.)
+            let groups = match m.groups {
+                Groups::Direct(g) => g,
+                Groups::Indirect(_) => {
+                    rest = std::iter::once(m).chain(it).collect();
+                    break;
+                }
+            };
+            let pre = m.rec.pre.clone();
+            let small = groups[1] == 1 && groups[2] == 1 && groups[0] >= 1 && groups[0] <= ::native::exec::RUN_SMALL;
+            let kk = if small && batched { bkey } else { key };
+            let fits = pre.member.as_deref().is_some_and(|parts| m.rec.words().len() == n_words && parts.words.iter().all(|&(a, b)| a <= b && b as usize <= n_words));
+            let parts = match pre.member.as_deref() {
+                Some(parts) if fits && (kk != key || plain) => parts,
+                _ => {
+                    rest = std::iter::once(m).chain(it).collect();
+                    break;
+                }
+            };
+            let mut d = Disp { prog, w, wave64, local, rsrc2, rec: m.rec, groups: m.groups, cond: None, own_loads: m.own_loads, snap: None, loads_done: false, note: None, wb: m.wb, h, gpu: Vec::new(), members: Vec::new() };
+            // (Its load words: the first member's whole, the rest's by their own loads while the
+            // first's were clean; the slow way (`snap_disp`) where a check finds more.)
+            let mut full_copy = false;
+            if snaps {
+                let ts = Tick::now();
+                let all = !d.rec.srcs().loads.is_empty();
+                if !loads_foot() {
+                    self.snap_disp(&mut d);
+                    full_copy = true;
+                } else if first || !shared_clean {
+                    let why = if all { self.loads_clean_srcs(d.rec.srcs(), h) } else { 0 };
+                    FOLD_LEAN[1].fetch_add(1, Ordering::Relaxed);
+                    if census && all {
+                        let e = self.stats.loads_by_prog.entry(prog.hash).or_default();
+                        e[0] += 1;
+                        e[1 + why] += 1;
+                    }
+                    if why == 0 {
+                        self.stats.loads_clean += all as u64;
+                        d.loads_done = true;
+                        shared_clean = true;
+                    } else {
+                        self.snap_disp(&mut d);
+                        full_copy = true;
+                    }
+                } else if parts.loads.is_empty() {
+                    FOLD_LEAN[3].fetch_add(1, Ordering::Relaxed);
+                    d.loads_done = true;
+                } else {
+                    let why = self.loads_clean_counted(&parts.loads, h);
+                    FOLD_LEAN[2].fetch_add(1, Ordering::Relaxed);
+                    if census {
+                        let e = self.stats.loads_by_prog.entry(prog.hash).or_default();
+                        e[0] += 1;
+                        e[1 + why] += 1;
+                    }
+                    if why == 0 {
+                        self.stats.loads_clean += 1;
+                        d.loads_done = true;
+                    } else {
+                        self.snap_disp(&mut d);
+                        full_copy = true;
+                    }
+                }
+                let el = ts.elapsed();
+                self.stats.t_snap_apply += el;
+                if census {
+                    self.stats.loads_by_prog.entry(prog.hash).or_default()[5] += el.as_nanos() as u64;
+                }
+                first = false;
+            }
+            self.op_n += 1;
+            MEMBERS_FOLDED.fetch_add(1, Ordering::Relaxed);
+            FOLD_LEAN[0].fetch_add(1, Ordering::Relaxed);
+            // (Its record: the placed one, its own words, and every load's where a check patched them.)
+            let mut rec = std::mem::take(&mut self.rec_bufs[0]);
+            {
+                let placed: &[u32] = self.member_tpl.as_ref().and_then(|t| t.placed.as_deref()).unwrap_or(&[]);
+                let words = d.rec.words();
+                rec.clear();
+                rec.extend_from_slice(placed);
+                for &(a, b) in &parts.words {
+                    rec[a as usize..b as usize].copy_from_slice(&words[a as usize..b as usize]);
+                }
+                if full_copy {
+                    for &(at, _, n) in &d.rec.srcs().loads {
+                        let (a, b) = (at as usize, (at + n) as usize);
+                        if b <= words.len() && b <= rec.len() {
+                            rec[a..b].copy_from_slice(&words[a..b]);
+                        }
+                    }
+                }
+            }
+            if !parts.res.is_empty() {
+                if let Err(e) = self.ex.place_res(d.w, &d.prog.plan, &mut rec, &parts.res) {
+                    self.rec_bufs[0] = rec;
+                    self.op_error(q, e);
+                    continue;
+                }
+            }
+            if kk.5 && !key.5 {
+                MEMBERS_BATCHED.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.streak.0 == pkey {
+                self.streak.1 += 1;
+            } else {
+                self.streak = (pkey, 1);
+            }
+            let Some(pipe) = self.pipes.get(&kk).and_then(|p| p.as_ref()) else {
+                self.rec_bufs[0] = rec;
+                self.op_error(q, format!("a folded member of {:016x}: its pipeline gone", prog.hash));
+                continue;
+            };
+            let marked = pipe.marked;
+            self.ex.when = None;
+            {
+                let (hh, qq, g) = (d.prog.hash, self.cur_queue, d.groups);
+                self.img.note_frame_op(|| format!("dispatch {hh:016x} queue {qq:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
+            }
+            self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
+            // (Its written ranges: noted by the census and the clears' learning as a member's,
+            // in the sets once after the fold.)
+            if alone() && !d.wb.is_empty() {
+                wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
+                if d.prog.hash == CS_MEMSET32 && ::native::exec::clear_reads_on() {
+                    clear_mark(&d.wb);
+                }
+                if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
+                    clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
+                }
+                lean_wb[marked as usize].extend_from_slice(&d.wb);
+            }
+            // (The fold's written ranges and its first's are the open run's already, and every
+            // run's begun meanwhile, `run_base`.)
+            self.ex.disp_writes.clear();
+            let r = self.ex.dispatch(pipe, &rec, d.groups);
+            self.ex.disp_writes.clear();
+            self.ex.checkpoint(d.prog.hash, false);
+            self.img.probe_after(&mut self.ex);
+            if !d.prog.layout.handles.is_empty() {
+                self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+            }
+            self.ex.rec_loads[0].clear();
+            self.rec_bufs[0] = rec;
+            if let Some(t) = self.member_tpl.as_mut() {
+                t.op_n = self.op_n;
+            }
+            drop(pre);
+            let Disp { rec: RecRef { pre, .. }, .. } = d;
+            if grave_on() {
+                self.grave.push(pre);
+                if self.grave.len() >= GRAVE_BATCH {
+                    self.grave_flush();
+                }
+            }
+            match r {
+                Ok(()) => {
+                    self.stats.dispatches += 1;
+                    ITEM_RUNS_X[1].fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => self.op_error(q, e),
+            }
+        }
+        self.ex.run_base.clear();
+        // (The members' written ranges noted once, joined, as `dispatch_member` notes each.)
+        for (mk, mut wb) in lean_wb.into_iter().enumerate() {
+            if !alone() || wb.is_empty() {
+                continue;
+            }
+            wb.sort_unstable();
+            let mut k = 0usize;
+            for i in 1..wb.len() {
+                if wb[i].0 <= wb[k].0 + wb[k].1 {
+                    let e = (wb[k].0 + wb[k].1).max(wb[i].0 + wb[i].1);
+                    wb[k].1 = e - wb[k].0;
+                } else {
+                    k += 1;
+                    wb[k] = wb[i];
+                }
+            }
+            wb.truncate(k + 1);
+            self.img.note_buffer_stores(&wb, prog.hash);
+            let r = exact_split(&wb, mk == 1);
+            self.wb_pending.extend_from_slice(&r);
+            if SYNC_UPS.load(Ordering::Relaxed) {
+                for &(a, n) in &wb {
+                    self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
+                    if wb_bytes_kept() {
+                        self.wb_bytes.add(a, a + n);
+                    }
+                    if self.ex.lanes_active() {
+                        self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    }
+                }
+            }
+        }
+        rest
+    }
+
+    /// An op's error: counted by its text and logged (the first 8), a lost device reported.
+    fn op_error(&mut self, q: u32, e: String) {
+        self.stats.errors += 1;
+        if self.stats.errors_by.len() < 64 || self.stats.errors_by.contains_key(&e.chars().take(72).collect::<String>()) {
+            *self.stats.errors_by.entry(e.chars().take(72).collect()).or_insert(0) += 1;
+        }
+        if e.contains("DEVICE_LOST") {
+            self.report_lost(q, &e);
+        } else if e.contains("TIMEOUT") && self.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
+            crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.ex.checkpoint_report());
+        } else if self.stats.errors <= 8 {
+            crate::error!("native exec: queue {q:#x}: {e}");
+        }
+    }
+
+    fn dispatch_one(&mut self, mut d: Disp) -> Result<(), String> {
         // (A run's member right after its run's dispatch: over its first as placed, `dispatch_member`.)
         if d.rec.pre.member.is_some() {
             match self.dispatch_member(d) {
@@ -17572,6 +18444,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
@@ -17911,6 +18784,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
@@ -18872,7 +19746,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), landed_rg: Default::default(), landed_rg_clock: 0, pend: Vec::new(), pend_open: 1, pend_done: 0, pend_seqs: VecDeque::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

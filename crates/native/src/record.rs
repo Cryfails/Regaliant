@@ -153,6 +153,54 @@ pub struct Sources {
     /// The textures the record binds whose T# enables the LOD statistics' counting
     /// (`Writer::lod_counted`), counted as the record was written; None where not counted.
     pub lod_counted: Option<u64>,
+    /// The pages `loads` lie on (guest page numbers, [first, end)), in address order with
+    /// neighbours and overlaps joined (`note_load_pages`): the executor checks a record's load
+    /// words by these instead of load by load. Empty with `DS_NATIVE_LOAD_PAGES=0`.
+    pub load_pages: smallvec::SmallVec<[(u64, u64); 4]>,
+}
+
+/// `DS_NATIVE_LOAD_PAGES=0` (or `native set loadpages 0`, live): no load pages noted
+/// (`Sources::load_pages`), the executor checking each record's load words load by load as before.
+pub static AB_LOAD_PAGES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub fn load_pages_on() -> bool {
+    crate::exec::ab(&AB_LOAD_PAGES, || std::env::var("DS_NATIVE_LOAD_PAGES").ok().as_deref() != Some("0"))
+}
+
+impl Sources {
+    /// `load_pages` from `loads`: each load's pages joined to the last range where they meet it
+    /// (a record's loads mostly follow each other in a block), then sorted and joined.
+    pub fn note_load_pages(&mut self) {
+        self.load_pages.clear();
+        if !load_pages_on() {
+            return;
+        }
+        for &(_, a, n) in &self.loads {
+            if n == 0 {
+                continue;
+            }
+            let a = a & !3;
+            let (p0, p1) = (a >> 12, (a.saturating_add(4 * n as u64 - 1) >> 12) + 1);
+            match self.load_pages.last_mut() {
+                Some(l) if p0 <= l.1 && l.0 <= p1 => *l = (l.0.min(p0), l.1.max(p1)),
+                _ => self.load_pages.push((p0, p1)),
+            }
+        }
+        if self.load_pages.len() > 1 {
+            self.load_pages.sort_unstable();
+            let mut w = 0;
+            for i in 1..self.load_pages.len() {
+                let (p0, p1) = self.load_pages[i];
+                if p0 <= self.load_pages[w].1 {
+                    self.load_pages[w].1 = self.load_pages[w].1.max(p1);
+                } else {
+                    w += 1;
+                    self.load_pages[w] = (p0, p1);
+                }
+            }
+            self.load_pages.truncate(w + 1);
+        }
+    }
 }
 
 /// The words of a run's member record that are its own (`Writer::member`), as record dword ranges:
@@ -552,7 +600,9 @@ impl<'a> Writer<'a> {
     /// (~15% of the walk with the pointer chase, run -005705).
     pub fn sources(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory) -> Sources {
         let mut c = Ctx::new(user, code_base, mem);
-        Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c), formats: Vec::new(), lod_counted: None }
+        let mut s = Sources { ranges: self.buffer_ranges_in(&mut c), loads: self.load_sources_in(&mut c), images: self.image_sources_in(&mut c), gpu: self.gpu_sources_in(&mut c), formats: Vec::new(), lod_counted: None, load_pages: Default::default() };
+        s.note_load_pages();
+        s
     }
 
     /// Whether the program reads load `i` on the GPU (`Spec::gpu_loads`), or the walk's data-only
@@ -881,6 +931,7 @@ impl<'a> Writer<'a> {
                 parts.loads.push((at, a, l.dwords));
             }
         }
+        srcs.note_load_pages();
         Ok(c.o.read)
     }
 
@@ -952,7 +1003,7 @@ impl<'a> Writer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>, links: Option<&mut Vec<u64>>) -> Result<Outcome, String> {
         if let Some(s) = srcs.as_deref_mut() {
-            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::with_capacity(self.n_gpu()), formats: Vec::with_capacity(self.n_formats), lod_counted: None };
+            *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::with_capacity(self.n_gpu()), formats: Vec::with_capacity(self.n_formats), lod_counted: None, load_pages: Default::default() };
         }
         let mut c = Ctx::new(user, code_base, mem);
         let c = &mut c;
@@ -984,6 +1035,9 @@ impl<'a> Writer<'a> {
                 dst.fill(0);
                 c.o.unread += 1;
             }
+        }
+        if let Some(s) = srcs.as_deref_mut() {
+            s.note_load_pages();
         }
         // The address block's header: the zero page (no page table).
         let zp = reg.zero_page();

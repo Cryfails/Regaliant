@@ -605,7 +605,7 @@ fn named(stage: GfxStage, res: u32, kind: BindKind) -> (GfxStage, CsBinding) {
 fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec<(GfxStage, CsBinding)>) {
     let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::Buffer(0))], vec![vsharp(buffer_at, 64)]);
     vs.sgpr_pc = Some(0);
-    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([5, 0, 0, 0])]);
+    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([2, 0, 0, 0])]);
     let named = vec![named(GfxStage::Vertex, 0, BindKind::Buffer), named(GfxStage::Pixel, 0, BindKind::Image), named(GfxStage::Pixel, 1, BindKind::Sampler)];
     (vs, Some(ps), named)
 }
@@ -887,15 +887,15 @@ fn buffers_are_aligned_down_and_their_info_block_holds_the_bias() {
     let up = r.uploads.borrow()[0].clone();
     assert_eq!(&up[32..36], &[0x10, 4, 64, u32::MAX], "{up:?}");
     assert!(log.iter().any(|l| l == "sgpr_pc [0, 0]"), "{log:#?}");
-    // The sampler and the view reach their bindings.
-    assert!(desc.contains("Sampler { binding: 4, sampler: 0x1b5d }"), "{desc}");
+    // The sampler and the view reach their bindings (S# word 0 is 2, ClampLastTexel: the fake store makes 7000 + word 0).
+    assert!(desc.contains("Sampler { binding: 4, sampler: 0x1b5a }"), "{desc}");
     assert!(desc.contains("Image { binding: 3"), "{desc}");
 }
 
 /// A stage with one image (res 0, type 9 unless `ty` says otherwise) and one sampler (res 1), and these sampling uses.
 fn uses_io(ty: u32, uses: Vec<(usize, usize, bool, u32)>) -> StageIo {
     let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, ty << 28, 0, 0, 0, 0]));
-    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([5, 0, 0, 0])]);
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([2, 0, 0, 0])]);
     s.sample_uses = uses;
     s
 }
@@ -922,7 +922,7 @@ fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
 /// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
 fn border_io(dst_sel: u32, border: u32) -> StageIo {
     let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));
-    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([5, 0, 0, border << 30])]);
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([2, 0, 0, border << 30])]);
     s.sample_uses = vec![(0, 1, true, 1)];
     s
 }
@@ -948,7 +948,7 @@ fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
 fn pair_io(border: u32) -> StageIo {
     let image = |dst: u32| Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst, 0, 0, 0, 0]);
     let table = vec![Some(image(0xfac)), None, Some(image(0x1a4)), Some(image(0xfac)), Some(image(0x1a4))];
-    let mut s = io(0xbb, vec![], vec![Resolved::Image(image(0xfac)), Resolved::Image(image(0x1a4)), Resolved::ImageTable(table), Resolved::Sampler([5, 0, 0, border << 30])]);
+    let mut s = io(0xbb, vec![], vec![Resolved::Image(image(0xfac)), Resolved::Image(image(0x1a4)), Resolved::ImageTable(table), Resolved::Sampler([2, 0, 0, border << 30])]);
     s.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
     s.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, plain: true, compare: true }).collect();
     s
@@ -1005,7 +1005,7 @@ fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
 
 #[test]
 fn the_sampler_store_sees_the_draws_proof() {
-    for (proved, want) in [(true, "Sampler { binding: 4, sampler: 0x1f45 }"), (false, "Sampler { binding: 4, sampler: 0x1b5d }")] {
+    for (proved, want) in [(true, "Sampler { binding: 4, sampler: 0x1f42 }"), (false, "Sampler { binding: 4, sampler: 0x1b5a }")] {
         let mut r = rig();
         let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
         if proved {

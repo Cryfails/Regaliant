@@ -4279,7 +4279,7 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         k.if_(do_key, |k| {
             // An S# is 4 words: the key's other words are zero, except the border colour mapping word (`bindless::border_word`; the CPU's
             // `images::border_map`): with `JOB_FLAG_BORDER_MAP` an S# whose border colour type (word 3 bits 31:30) is opaque black (1) takes the
-            // job's component mapping word (`out2`); with `JOB_FLAG_BORDER_INT` an S# that addresses with its border (CLAMP_BORDER, 6, on an
+            // job's component mapping word (`out2`); with `JOB_FLAG_BORDER_INT` an S# that addresses with its border (a clamp mode of 4 to 7 on an
             // axis of word 0) and whose colour type is not the custom one (3) takes the integer class, bit 12 of the word (with the identity
             // mapping when it has no component mapping).
             k.if_(is_smp, |k| {
@@ -4290,7 +4290,7 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 }
                 let (c0, c3, c4) = (k.c(0), k.c(3), k.c(4));
                 let (w0, w3) = (k.w(c0)?, k.w(c3)?);
-                let (z, one, three, six) = (k.c(0), k.c(1), k.c(3), k.c(6));
+                let (z, one, three) = (k.c(0), k.c(1), k.c(3));
                 let ty = k.shr(w3, 30)?;
                 let opaque = k.eq(ty, one)?;
                 let custom = k.eq(ty, three)?;
@@ -4300,12 +4300,14 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 let swz = k.b.select(k.u32t, None, swz_on, out2, z)?;
                 let fint = k.mask(flags, 16)?;
                 let has_int = k.ne(fint, z)?;
+                // Modes 4 to 7 (ClampHalfBorder, MirrorOnceHalfBorder, ClampBorder, MirrorOnceBorder: RDNA2 ISA Table 46) all read the border
+                // colour, and they are the modes with bit 2 set (`images::uses_border`).
                 let mut any_border = k.eq(z, one)?;
                 for axis in 0..3u32 {
                     let f = k.shr(w0, 3 * axis)?;
-                    let f = k.mask(f, 7)?;
-                    let is6 = k.eq(f, six)?;
-                    any_border = k.or(any_border, is6)?;
+                    let f = k.mask(f, 4)?;
+                    let reads = k.ne(f, z)?;
+                    any_border = k.or(any_border, reads)?;
                 }
                 let uses = any_border;
                 let not_custom = k.b.logical_not(k.bool_, None, custom)?;

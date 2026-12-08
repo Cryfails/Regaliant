@@ -690,6 +690,36 @@ mod tests {
         assert_eq!(ci.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
     }
 
+    /// Each S# clamp mode (RDNA2 ISA Table 46) on each axis takes the Vulkan address mode that is exactly its own (Vulkan spec, "Wrapping
+    /// Operation": repeat, mirrored repeat, clamp to edge, clamp to border, mirror clamp to edge) or the named refusal, field `clamp_x`, `clamp_y`
+    /// or `clamp_z`: the half-border modes (4, 5: Mesa `si_tex_wrap` maps `PIPE_TEX_WRAP_CLAMP` and `_MIRROR_CLAMP` to them) and mirror once
+    /// border (7) have no Vulkan address mode.
+    #[test]
+    fn every_s_sharp_clamp_mode_takes_its_vulkan_mode_or_a_named_refusal() {
+        let want = [
+            Some(vk::SamplerAddressMode::REPEAT),
+            Some(vk::SamplerAddressMode::MIRRORED_REPEAT),
+            Some(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            Some(vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE),
+            None,
+            None,
+            Some(vk::SamplerAddressMode::CLAMP_TO_BORDER),
+            None,
+        ];
+        for (axis, lo) in [(0usize, 0u32), (1, 3), (2, 6)] {
+            for (mode, want) in want.iter().enumerate() {
+                let r = decode(with(plain(), 0, (mode as u32) << lo), false, CAPS);
+                match want {
+                    Some(v) => {
+                        let ci = create_info(&r.unwrap());
+                        assert_eq!([ci.address_mode_u, ci.address_mode_v, ci.address_mode_w][axis], *v, "mode {mode} axis {axis}");
+                    }
+                    None => assert_eq!(refusal(r), (ADDR_MODE, ["clamp_x", "clamp_y", "clamp_z"][axis]), "mode {mode} axis {axis}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn rres_sampler_addr_mode_refuses_by_name() {
         for mode in [4u32, 5, 7] {

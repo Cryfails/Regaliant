@@ -3762,10 +3762,7 @@ impl DrawLane {
                         match io.resources.get(p.img) {
                             Some(Resolved::Image(t)) if p.plain => stage_jobs.push(Job::sampler_mapped(g.words.clone(), p.at as u32, expect, Some(&t.raw))),
                             Some(Resolved::ImageTable(entries)) if p.plain => {
-                                for k in 0..tr::IMAGE_TABLE_LEN as usize {
-                                    let t = entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw);
-                                    stage_jobs.push(Job::sampler_mapped(g.words.clone(), (p.at + k) as u32, expect, t));
-                                }
+                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..tr::IMAGE_TABLE_LEN as usize).map(|k| ((p.at + k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
                             }
                             Some(Resolved::Image(_) | Resolved::ImageTable(_)) => {}
                             _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
@@ -3775,17 +3772,11 @@ impl DrawLane {
                 // A sampler the device reads that has its own bind row (one image resource): its sampler object carries the mapping that image's
                 // view needs, looked up under the mapped key (`Job::sampler_mapped`); an image whose T# the device reads gives none to look up.
                 let smap = if g.kind == resolve::Kind::Sampler && !io.paired(program.bindless, g.res) {
-                    let mut imgs: Vec<usize> = io.sample_uses.iter().filter(|u| u.1 == g.res).map(|u| u.0).collect();
-                    imgs.sort_unstable();
-                    imgs.dedup();
-                    match imgs.as_slice() {
-                        [] => None,
-                        [img] => match io.resources.get(*img) {
-                            Some(Resolved::Image(t)) => Some(&t.raw),
-                            _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
-                        },
-                        _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
-                    }
+                    let imgs: Vec<usize> = io.sample_uses.iter().filter(|u| u.1 == g.res).map(|u| u.0).collect();
+                    resolve::sampler_view(imgs, |img| match io.resources.get(img) {
+                        Some(Resolved::Image(t)) => Some(t.raw),
+                        _ => None,
+                    })?
                 } else {
                     None
                 };
@@ -3805,7 +3796,7 @@ impl DrawLane {
                         match (g.kind, g.written) {
                             (resolve::Kind::Image, true) => Job::storage_image(g.words.clone(), out, expect),
                             (resolve::Kind::Image, false) => Job::image(g.words.clone(), out, expect),
-                            _ => Job::sampler_mapped(g.words.clone(), out, expect, smap),
+                            _ => Job::sampler_mapped(g.words.clone(), out, expect, smap.as_ref()),
                         }
                     }
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),

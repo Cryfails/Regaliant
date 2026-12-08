@@ -2351,14 +2351,11 @@ impl SeamCompute {
                     let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
                     let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
                     let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
-                    for e in 0..n {
-                        let t = entries.iter().find(|(x, _, _)| *x as usize == e).map(|(_, t, _)| t);
-                        let job = Job::sampler_mapped(words.clone(), at_of(e) as u32, binding, t);
-                        if e == 0 {
-                            jobs[ji] = job;
-                        } else {
-                            jobs.push(job);
-                        }
+                    // The first entry's job takes the pair row's place, the rest follow.
+                    let mut made = super::resolve::sampler_table_jobs(&words, binding, (0..n).map(|e| (at_of(e) as u32, entries.iter().find(|(x, _, _)| *x as usize == e).map(|(_, t, _)| t)))).into_iter();
+                    if let Some(first) = made.next() {
+                        jobs[ji] = first;
+                        jobs.extend(made);
                     }
                 } else {
                     let Some(t) = image_t(&bound, img) else { return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)) };
@@ -2366,17 +2363,8 @@ impl SeamCompute {
                 }
             }
             for (ji, res) in gpu_bind_jobs.iter().copied() {
-                let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
-                imgs.sort_unstable();
-                imgs.dedup();
-                let t = match imgs.as_slice() {
-                    [] => None,
-                    [img] => match image_t(&bound, *img) {
-                        Some(t) => Some(t),
-                        None => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
-                    },
-                    _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
-                };
+                let imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
+                let t = super::resolve::sampler_view(imgs, |img| image_t(&bound, img)).map_err(|n| Why::at(n, at.packet))?;
                 let (words, binding, out) = (jobs[ji].words.clone(), jobs[ji].expect, jobs[ji].out);
                 jobs[ji] = Job::sampler_mapped(words, out, binding, t.as_ref());
             }

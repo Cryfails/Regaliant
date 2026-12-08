@@ -1941,7 +1941,8 @@ fn the_ledger_rows_of_a_base_leave_and_come_back_whole() {
     assert!(!any_level(&l.attempted, 0x1000) && !any_layer(&l.recorded, 0x1000) && !any_layer(&l.refused, 0x1000) && !l.named.contains(&0x1000));
     assert!(any_level(&l.attempted, 0x2000) && l.is_recorded(0x2000));
     l.put_rows(0x1000, rows);
-    assert!(l.level_recorded(0x1000, 1, (0, 2)) && l.refused.contains(&(0x1000, 1, 1)) && l.named.contains(&0x1000) && l.is_recorded(0x2000));
+    // The cover of the refused cell was taken when the refused writer was noted: layer 0 of level 1 is proven, layer 1 is not.
+    assert!(l.cover_full(&(0x1000, 1, 0)) && !l.cover_full(&(0x1000, 1, 1)) && l.recorded.contains(&(0x1000, 1, 1)) && l.refused.contains(&(0x1000, 1, 1)) && l.named.contains(&0x1000) && l.is_recorded(0x2000));
 }
 
 #[test]
@@ -2282,4 +2283,59 @@ fn recorded_image_writes_and_buffer_writes_share_one_order() {
     let first = l.latest[&0x2000];
     l.record_levels(0x5000, 0, 2, (0, 1));
     assert!(l.latest[&0x5000] > first && l.latest.len() == 2);
+}
+
+mod cover_ledger {
+    use super::super::*;
+
+    const BASE: u64 = 0x11_0000_0000;
+    const E: (u32, u32) = (64, 32);
+
+    fn unproven(l: &WriteLedger, holes: bool) -> Option<(&'static str, u32)> {
+        l.unproven(BASE, 0, 0, (0, 1), holes, false)
+    }
+
+    #[test]
+    fn rectangles_prove_a_level_when_together_they_are_the_level() {
+        let mut l = WriteLedger::default();
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 64, 16), extent: E });
+        assert_eq!(unproven(&l, true), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(l.is_recorded(BASE), "a partial write is still a write that touched the level");
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Nothing);
+        assert_eq!(unproven(&l, true), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 16, 64, 32), extent: E });
+        assert_eq!(unproven(&l, true), None);
+    }
+
+    #[test]
+    fn a_surface_the_save_proves_needs_no_write_and_loses_nothing_to_a_partial_one() {
+        let mut l = WriteLedger::default();
+        assert_eq!(unproven(&l, false), None);
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 4, 4), extent: E });
+        assert_eq!(unproven(&l, false), None);
+    }
+
+    #[test]
+    fn a_refused_writer_clears_only_with_the_whole_level() {
+        let mut l = WriteLedger::default();
+        l.record_levels(BASE, 0, 0, (0, 1));
+        l.refuse_levels(BASE, 0, 0, (0, 1));
+        assert_eq!(unproven(&l, false), Some((hole::READ_BEFORE_WRITE, 0)));
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 64, 16), extent: E });
+        assert_eq!(unproven(&l, false), Some((hole::READ_BEFORE_WRITE, 0)));
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Whole);
+        assert_eq!(unproven(&l, false), None);
+    }
+
+    #[test]
+    fn the_rows_of_a_parked_image_carry_its_cover() {
+        let mut l = WriteLedger::default();
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 64, 16), extent: E });
+        l.record_levels(BASE, 1, 1, (0, 1));
+        let rows = l.take_rows(BASE);
+        assert!(l.cover.is_empty() && !l.is_recorded(BASE));
+        l.put_rows(BASE, rows);
+        assert_eq!(unproven(&l, true), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(l.level_recorded(BASE, 1, (0, 1)) && !l.level_recorded(BASE, 0, (0, 1)));
+    }
 }

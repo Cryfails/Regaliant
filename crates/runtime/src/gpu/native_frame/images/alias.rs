@@ -196,12 +196,16 @@ impl NativeImages {
             };
             if let Marks::Cells(cells) = &marks {
                 for k in cells {
-                    self.ledger.recorded.remove(&(b, k.0, k.1));
+                    self.ledger.unprove_cell(&(b, k.0, k.1));
                 }
             } else {
                 let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
                 for k in rows {
-                    self.ledger.recorded.remove(&k);
+                    self.ledger.unprove_cell(&k);
+                }
+                let covered: Vec<(u64, u32, u32)> = self.ledger.cover.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).map(|(k, _)| *k).collect();
+                for k in covered {
+                    self.ledger.cover.remove(&k);
                 }
             }
             self.apply_marks(b, marks);
@@ -687,6 +691,74 @@ mod tests {
         e.mark_written_levels(A, 0, 3, (0, 3));
         assert!(e.fills.is_empty());
         done(e);
+        done(s);
+    }
+
+    /// An image whose frame-start contents are named holes (`created_holes`), as one made by a store-only view is.
+    fn holed(levels: u32, layers: u32) -> NativeImages {
+        let mut s = NativeImages::new();
+        let mut e = entry(A, chain(), levels, layers, Made::Texture);
+        e.created_holes = true;
+        s.surf_insert(A, e);
+        s
+    }
+
+    #[test]
+    fn a_store_over_part_of_a_level_proves_only_those_texels() {
+        let mut s = holed(4, 1);
+        let rect = |x0, x1| Must::Rect { rect: (x0, 0, x1, 1000), extent: (0, 0) };
+        // The left half of level 0 (512 x 512): the level is touched, not proven.
+        s.mark_written_cover(A, 0, 0, (0, 1), rect(0, 256));
+        assert!(s.ledger.recorded.contains(&(A, 0, 0)));
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        // The right half completes it.
+        s.mark_written_cover(A, 0, 0, (0, 1), rect(256, 512));
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), None);
+        // Level 1 is 256 x 256: the same left half of 256 texels is the whole level.
+        s.mark_written_cover(A, 1, 1, (0, 1), rect(0, 256));
+        assert_eq!(s.unproven_contents(A, 1, 1, (0, 1)), None);
+        // A write that proves nothing touches the level and leaves it as it was.
+        s.mark_written_cover(A, 2, 2, (0, 1), Must::Nothing);
+        assert!(s.ledger.recorded.contains(&(A, 2, 0)));
+        assert_eq!(s.unproven_contents(A, 2, 2, (0, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 2)));
+        // A write that proves the whole level does.
+        s.mark_written_levels(A, 3, 3, (0, 1));
+        assert_eq!(s.unproven_contents(A, 3, 3, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_surface_with_no_holes_reads_proven_with_no_writer_and_after_a_partial_one() {
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), None);
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 8, 8), extent: (0, 0) });
+        assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_refused_writer_stays_until_a_write_proves_the_whole_level() {
+        let mut s = holed(1, 1);
+        s.mark_written_levels(A, 0, 0, (0, 1));
+        s.refused_write_levels(A, 0, 0, (0, 1));
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), Some((hole::READ_BEFORE_WRITE, 0)));
+        // A store over a part of the level: what the refused writer would have written is not known to be that part.
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 512, 256), extent: (0, 0) });
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), Some((hole::READ_BEFORE_WRITE, 0)));
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 256, 512, 512), extent: (0, 0) });
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn an_alias_write_takes_the_cover_of_the_cells_it_reaches() {
+        let (mut s, a, b) = pair();
+        // The partner's cells were proven whole by `pair`; a store over its level 0 takes that proof.
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert!(!s.ledger.cover.contains_key(&(b, 0, 0)));
+        assert!(s.ledger.cover.contains_key(&(b, 1, 0)), "a level the write did not reach keeps its cover");
         done(s);
     }
 }

@@ -1591,6 +1591,9 @@ pub struct Analysed {
     /// For each image resource the program writes: the levels its stores write, counted from the T#'s base level
     /// (`mipproof.rs`), or why they are not proven.
     pub store_levels: Vec<Result<Vec<u32>, &'static str>>,
+    /// For each image resource the program writes: the stores that overwrite a rectangle of the launch (`storeproof.rs`), or why
+    /// the control flow could not be followed. The ledger proves only these texels written.
+    pub stores: Vec<Result<Vec<super::storeproof::StoreShape>, &'static str>>,
     /// How the program's formatted buffers reach the card's own units (`rdna::translate::fmtplan`), or the name of why they cannot.
     pub fmt: Result<rdna::translate::fmtplan::FormatPlan, &'static str>,
 }
@@ -1648,17 +1651,18 @@ impl SeamCompute {
 
     /// The analysis plan of the program at `addr`, proven to be the program the walk named by its hash, with its image
     /// uses and whether its result can depend on the order its waves run in.
-    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Result<Arc<Analysed>, Why> {
-        let key = (program, addr, user_sgprs);
+    fn plan(&mut self, arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32) -> Result<Arc<Analysed>, Why> {
+        let key = (program, addr, rsrc2);
         if let Some(f) = self.facts.get(&key) {
             return f.clone().map_err(|n| Why::at(n, addr));
         }
-        let made = Self::analyse(arena, program, addr, user_sgprs);
+        let made = Self::analyse(arena, program, addr, rsrc2);
         self.facts.insert(key, made.clone());
         made.map_err(|n| Why::at(n, addr))
     }
 
-    fn analyse(arena: &dyn Arena, program: u64, addr: u64, user_sgprs: u32) -> Facts {
+    fn analyse(arena: &dyn Arena, program: u64, addr: u64, rsrc2: u32) -> Facts {
+        let user_sgprs = (rsrc2 >> 1) & 0x1F;
         let mut read_any = false;
         // The longest read tried so far, in bytes.
         let mut tried = 0u64;
@@ -1693,8 +1697,11 @@ impl SeamCompute {
             let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
+            let stores = plan.resources.iter().enumerate().map(|(i, r)| {
+                if r.kind == ResKind::Image && r.written { super::storeproof::prove(&insts, &plan, i, rsrc2) } else { Ok(Vec::new()) }
+            }).collect();
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt }));
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1763,7 +1770,7 @@ impl SeamCompute {
             return Err(Why::new(refusal::USER_SGPR_OVER_16));
         }
         let code_base = program_address(regs);
-        let analysed = self.plan(arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(arena, program, code_base, regs.get(Space::Sh, REG_RSRC2))?;
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = unrun.is_some_and(|u| u.run_all).then_some(&self.lax);
@@ -1942,7 +1949,7 @@ impl SeamCompute {
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
-        let analysed = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
+        let analysed = self.plan(cx.io.arena, program, code_base, prog.rsrc2)?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
         // An asynchronous compute queue is unordered, as Vulkan is.
@@ -2870,6 +2877,7 @@ impl SeamCompute {
         if let Some((binding, slot)) = watchdog {
             descs.push(Desc::Storage { binding, buffer: slot.buffer, offset: slot.offset, range: slot.len });
         }
+        let direct = launch_args.is_none();
         let launch = match launch_args {
             Some((buffer, offset)) => Launch::Indirect { buffer, offset },
             None if start != [0, 0, 0] => Launch::Base { start, count: [groups[0].saturating_sub(start[0]), groups[1].saturating_sub(start[1]), groups[2].saturating_sub(start[2])] },
@@ -2895,15 +2903,25 @@ impl SeamCompute {
         // Recorded: only now do the images it writes count as written, level by level (the storage view's level). Every
         // image it read had its contents proven above, so what it wrote rests on proven contents all the way down.
         for b in &bound {
-            if let Bound::Image { written: true, words, surface, .. } = b {
-                cx.images.mark_written_levels(surface.base, Tsharp::decode(words).base_level, Tsharp::decode(words).base_level, super::images::texture_layers(words));
+            if let Bound::Image { res, written: true, words, surface, .. } = b {
+                let (level, layers) = (Tsharp::decode(words).base_level, super::images::texture_layers(words));
+                // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
+                // for a direct launch of whole groups) are the ones the write proves.
+                cx.images.mark_written_cover(surface.base, level, level, layers, super::images::Must::Nothing);
+                if direct {
+                    if let Some(Ok(shapes)) = analysed.stores.get(*res) {
+                        for (layer, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers) {
+                            cx.images.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
+                        }
+                    }
+                }
             }
             if let Bound::Mips { words, surfaces, levels, .. } = b {
                 // The levels the stores are proven to name that the T# has (a level past its last is not written: the
-                // translation guards each mip store by it).
+                // translation guards each mip store by it). Which texels of them the stores overwrite is not proven here.
                 let t = Tsharp::decode(words);
                 for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
-                    cx.images.mark_written_levels(surfaces[0].base, t.base_level + level, t.base_level + level, super::images::texture_layers(words));
+                    cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, super::images::texture_layers(words), super::images::Must::Nothing);
                 }
             }
         }
@@ -2982,7 +3000,7 @@ impl SeamCompute {
         if user_sgprs > MAX_USER_SGPRS {
             return cx.unrun.raise("dispatch_user_sgprs");
         }
-        let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs) {
+        let analysed = match self.plan(cx.io.arena, program, addr, regs.get(Space::Sh, REG_RSRC2)) {
             Ok(a) => a,
             Err(e) => return cx.unrun.raise(e.verdict),
         };

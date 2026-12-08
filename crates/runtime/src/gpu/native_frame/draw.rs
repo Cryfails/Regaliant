@@ -4160,12 +4160,14 @@ impl DrawLane {
         for (i, color) in group.colors.iter().enumerate() {
             if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
                 let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
-                cx.images.mark_written_layers(s.base, layers);
+                // What the draw's geometry covers inside its scissor is not proven (no coverage proof of a draw's rasterization
+                // is built): the write is recorded as touching the layers and proves none of their texels.
+                cx.images.mark_written_cover(s.base, 0, 0, layers, super::images::Must::Nothing);
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
-            cx.images.mark_written_layers(d.base, layers);
+            cx.images.mark_written_cover(d.base, 0, 0, layers, super::images::Must::Nothing);
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
@@ -4173,7 +4175,7 @@ impl DrawLane {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
                         let level = Tsharp::decode(&t).base_level;
-                        cx.images.mark_written_levels(s.base, level, level, super::images::texture_layers(&t));
+                        cx.images.mark_written_cover(s.base, level, level, super::images::texture_layers(&t), super::images::Must::Nothing);
                     }
                 }
             }

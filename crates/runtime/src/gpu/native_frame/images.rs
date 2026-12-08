@@ -32,6 +32,7 @@
 #![allow(dead_code)]
 
 mod alias;
+mod cover;
 mod envelope;
 mod guestsync;
 mod sheet;
@@ -40,6 +41,8 @@ mod standin;
 use super::dccextent;
 
 use alias::{AliasHoles, CreatedHoles, Extent, Reach};
+use cover::Cover;
+pub use cover::{Must, Rect as CoverRect};
 
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
@@ -1538,8 +1541,12 @@ enum Purpose {
 struct WriteLedger {
     /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
     attempted: BTreeSet<(u64, u32)>,
-    /// A (level, layer) work was recorded to.
+    /// A (level, layer) work was recorded to: an upper bound of what was written (the rules that need to know where a writer
+    /// may have reached use it). It proves nothing about contents: `cover` does.
     recorded: BTreeSet<(u64, u32, u32)>,
+    /// The texels of a (level, layer) recorded writes are proven to have overwritten (`images/cover.rs`): a read reaches the
+    /// whole level, so a (level, layer) is proven by a write only when this is the whole level. No entry: nothing proven.
+    cover: BTreeMap<(u64, u32, u32), Cover>,
     /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
     /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
     latest: BTreeMap<u64, u64>,
@@ -1568,6 +1575,7 @@ struct Rows {
     refused: Vec<(u64, u32, u32)>,
     named: bool,
     writers: Vec<((u64, u32, u32), BTreeSet<u64>)>,
+    cover: Vec<((u64, u32, u32), Cover)>,
 }
 
 /// Whether `set` holds any level of the surface `base`.
@@ -1591,8 +1599,16 @@ impl WriteLedger {
         self.attempted.insert((base, 0));
     }
 
-    /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
+    /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count) and overwrote all of them.
     fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.record_levels_must(base, lo, hi, layers, &Must::Whole);
+    }
+
+    /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count) and is proven to have overwritten `must`
+    /// of each. The write is always recorded as having touched them; the cover grows by `must` only. A refused or skipped
+    /// writer's mark clears only when the cover of its (level, layer) is the whole level: the texels it would have written are
+    /// not known to be the texels this write overwrote.
+    fn record_levels_must(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: &Must) {
         let stamp = super::issue::arena::write_stamp();
         self.latest.insert(base, stamp);
         for y in layer_span(layers) {
@@ -1601,8 +1617,17 @@ impl WriteLedger {
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
-                self.recorded.insert((base, l, y));
-                self.refused.remove(&(base, l, y));
+                let k = (base, l, y);
+                self.recorded.insert(k);
+                if !matches!(must, Must::Nothing) {
+                    if let Some(c) = Cover::with(self.cover.remove(&k), must) {
+                        let full = c.is_full();
+                        self.cover.insert(k, c);
+                        if full {
+                            self.refused.remove(&k);
+                        }
+                    }
+                }
                 if self.log_on {
                     self.writers.entry((base, l, y)).or_default().insert(self.cmd);
                 }
@@ -1615,6 +1640,9 @@ impl WriteLedger {
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
+                // What was proven before the refused writer is no longer known to be what the level holds: the writer may have
+                // changed any texel of it. Later writes prove their own texels again, and the mark clears when they are all.
+                self.cover.remove(&(base, l, y));
                 self.refused.insert((base, l, y));
             }
         }
@@ -1630,6 +1658,10 @@ impl WriteLedger {
         let recorded: Vec<(u64, u32, u32)> = self.recorded.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let writers: Vec<((u64, u32, u32), BTreeSet<u64>)> = self.writers.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        let cover: Vec<((u64, u32, u32), Cover)> = self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        for (k, _) in &cover {
+            self.cover.remove(k);
+        }
         for k in &attempted {
             self.attempted.remove(k);
         }
@@ -1642,7 +1674,7 @@ impl WriteLedger {
         for (k, _) in &writers {
             self.writers.remove(k);
         }
-        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers }
+        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover }
     }
 
     /// Puts the rows of a parked image back (it is the image at its base again).
@@ -1654,11 +1686,39 @@ impl WriteLedger {
             self.named.insert(base);
         }
         self.writers.extend(r.writers);
+        self.cover.extend(r.cover);
     }
 
-    /// Whether work was recorded to `level` of `base` in every layer of `layers` (first, count).
+    /// Whether recorded writes are proven to have overwritten every texel of `level` of `base` in every layer of `layers`
+    /// (first, count).
     fn level_recorded(&self, base: u64, level: u32, layers: (u32, u32)) -> bool {
-        layer_span(layers).all(|y| self.recorded.contains(&(base, level, y)))
+        layer_span(layers).all(|y| self.cover_full(&(base, level, y)))
+    }
+
+    /// The covers of `base` below layer `layers` (kept across the creation of an image over them).
+    fn cover_below(&self, base: u64, layers: u32) -> Vec<((u64, u32, u32), Cover)> {
+        self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|(k, _)| k.2 < layers).map(|(k, v)| (*k, v.clone())).collect()
+    }
+
+    /// Replaces the covers of `base` below layer `layers` by `kept` (what [`WriteLedger::cover_below`] kept).
+    fn put_cover_below(&mut self, base: u64, layers: u32, kept: Vec<((u64, u32, u32), Cover)>) {
+        let old: Vec<(u64, u32, u32)> = self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|(k, _)| k.2 < layers).map(|(k, _)| *k).collect();
+        for k in old {
+            self.cover.remove(&k);
+        }
+        self.cover.extend(kept);
+    }
+
+    /// Whether recorded writes are proven to have overwritten every texel of the (level, layer) `k`.
+    fn cover_full(&self, k: &(u64, u32, u32)) -> bool {
+        self.cover.get(k).is_some_and(Cover::is_full)
+    }
+
+    /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
+    /// writes covered of it no longer holds.
+    fn unprove_cell(&mut self, k: &(u64, u32, u32)) {
+        self.recorded.remove(k);
+        self.cover.remove(k);
     }
 
     /// The first (level, layer) of `lo..=hi` and `layers` (first, count) of `base` whose contents nothing proved, with
@@ -1686,7 +1746,7 @@ impl WriteLedger {
             layer_span(layers).find_map(|y| {
                 let k = (base, l, y);
                 let refused = self.refused.contains(&k);
-                unproven_name(self.recorded.contains(&k) && !refused, refused, named, holes.at(l, y), incomplete).map(|n| (n, l, refused))
+                unproven_name(self.cover_full(&k) && !refused, refused, named, holes.at(l, y), incomplete).map(|n| (n, l, refused))
             })
         })
     }
@@ -1790,6 +1850,7 @@ struct Parked {
 struct KeptRows {
     recorded: Vec<(u64, u32, u32)>,
     refused: Vec<(u64, u32, u32)>,
+    cover: Vec<((u64, u32, u32), Cover)>,
     layers: u32,
 }
 
@@ -3568,7 +3629,7 @@ impl NativeImages {
     /// The ledger's recorded and refused rows of `base` for layers below `layers` (a plane image's writers).
     fn keep_rows(&self, base: u64, layers: u32) -> KeptRows {
         let of = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < layers).copied().collect() };
-        KeptRows { recorded: of(&self.ledger.recorded), refused: of(&self.ledger.refused), layers }
+        KeptRows { recorded: of(&self.ledger.recorded), refused: of(&self.ledger.refused), cover: self.ledger.cover_below(base, layers), layers }
     }
 
     /// Puts the rows [`NativeImages::keep_rows`] kept back over what the creation of the image recorded.
@@ -3583,6 +3644,7 @@ impl NativeImages {
         }
         self.ledger.recorded.extend(kept.recorded);
         self.ledger.refused.extend(kept.refused);
+        self.ledger.put_cover_below(base, layers, kept.cover);
     }
 
     /// The planes of a depth target that colour images held (`holds_depth_plane`, `holds_stencil_plane`): the bytes of each
@@ -3881,7 +3943,7 @@ impl NativeImages {
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
         let old_layers = old.layers;
         let of_old = |set: &BTreeSet<(u64, u32, u32)>| -> Vec<(u64, u32, u32)> { set.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).filter(|k| k.2 < old_layers).copied().collect() };
-        let (kept_recorded, kept_refused) = (of_old(&self.ledger.recorded), of_old(&self.ledger.refused));
+        let (kept_recorded, kept_refused, kept_cover) = (of_old(&self.ledger.recorded), of_old(&self.ledger.refused), self.ledger.cover_below(base, old_layers));
         // The grown image's layers are made as a target's are (`target`): a colour or depth target the save holds whole at this size
         // (every layer, plain values: no DCC or HTILE byte is decoded) takes the saved texels, and the old layers are copied over them
         // below, so the layers the earlier image held keep what it held and the new ones start as the old core's image did.
@@ -3931,6 +3993,7 @@ impl NativeImages {
         }
         self.ledger.recorded.extend(kept_recorded);
         self.ledger.refused.extend(kept_refused);
+        self.ledger.put_cover_below(base, old_layers, kept_cover);
         let c = ctx();
         let Some(new) = self.surfaces.get_mut(&base) else { return Err(name::IMAGE_CREATE) };
         new.prior_shape_wrote = old.prior_shape_wrote;
@@ -4804,9 +4867,22 @@ impl ImageStore for NativeImages {
     }
 
     fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.mark_written_cover(base, lo, hi, layers, Must::Whole);
+    }
+
+    fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
         self.stand.epoch += 1;
         self.alias_write_extent(base, Some((lo, hi, layers)));
-        self.ledger.record_levels(base, lo, hi, layers);
+        // A rectangle names texels of one level, in that level's extent; a surface whose levels have no 2D extent (a volume), or
+        // that is not held, proves nothing.
+        let must = match must {
+            Must::Rect { rect, .. } => match self.surfaces.get(&base) {
+                Some(e) if lo == hi && !e.volume && lo < e.levels => Must::Rect { rect, extent: ((e.width >> lo).max(1), (e.height >> lo).max(1)) },
+                _ => Must::Nothing,
+            },
+            m => m,
+        };
+        self.ledger.record_levels_must(base, lo, hi, layers, &must);
         // The same rule as `mark_written`, over the bytes of the levels and layers recorded.
         self.fills_subtract_written(base, Some((lo, hi, layers)));
     }

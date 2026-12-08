@@ -412,6 +412,29 @@ fn mapped_now_from(t: &Table, base: u64, plan: &Plan, parts: &[usize], from: usi
         .collect()
 }
 
+/// Diagnosis (`native cmpprog`, `images::Reg::cmp_guest`): `parts` of the texture at `base`
+/// detiled from guest memory now, each `None` when it is not mapped.
+pub fn guest_parts(base: u64, plan: &Plan, parts: &[usize]) -> Vec<Option<Vec<u8>>> {
+    let t = map_table(base, plan, parts);
+    let _readers = crate::mem::GUEST_READERS.read();
+    let now = mapped_now(&t, base, plan, parts);
+    parts
+        .iter()
+        .zip(now)
+        .map(|(&i, m)| {
+            if !m {
+                return None;
+            }
+            let (o, l) = plan.range(i);
+            // SAFETY: a part mapped now, under the guest-reader lock (as `filler`).
+            let src = unsafe { std::slice::from_raw_parts(base as *const u8, (o + l) as usize) };
+            let mut dst = vec![0u8; plan.packed(i) as usize];
+            plan.detile(src, i, &mut dst);
+            Some(dst)
+        })
+        .collect()
+}
+
 /// Parts `(i, offset)` detiled from `src` into `dst` at their offsets: those under 1 MiB on several
 /// threads at once when they are many (the layouts split larger ones themselves).
 fn detile_parts(plan: &Plan, src: &[u8], parts: &[(usize, usize)], dst: &mut [u8]) {

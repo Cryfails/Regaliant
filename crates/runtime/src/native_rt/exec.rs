@@ -5516,7 +5516,10 @@ pub fn request_cmp_mirror(addr: u64, len: u64) {
 
 /// `native cmpprog <hex hash>` (control; diagnosis): that program's next dispatch has each of
 /// its buffer ranges compared whole (up to 1 GiB each) with guest memory before it runs, as
-/// `native cmpmirror` does: the CPU's tables it reads seen as the executor holds them.
+/// `native cmpmirror` does, and each image it samples with guest memory's bytes of it detiled
+/// (`images::Reg::cmp_sampled`): the CPU's tables and textures it reads seen as the executor
+/// holds them. Buffer ranges up to 64 MiB are dumped as the mirror holds them (cmpbuf-*.bin in
+/// the run folder): the GPU's results of the frames before, for a reference run to compare.
 static CMP_PROG: AtomicU64 = AtomicU64::new(0);
 
 pub fn request_cmp_prog(hash: u64) {
@@ -6493,6 +6496,13 @@ fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::tran
             *class = c;
         }
     }
+}
+
+/// `DS_NATIVE_TARGET_LOG=<hex base>+<hex base>` (diagnosis): draws into colour targets at those
+/// bases logged by kind (`Run::draw`).
+fn target_log_bases() -> &'static [u64] {
+    static S: OnceLock<Vec<u64>> = OnceLock::new();
+    S.get_or_init(|| std::env::var("DS_NATIVE_TARGET_LOG").unwrap_or_default().split(['+', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
 }
 
 /// `DS_NATIVE_EXEC_SKIP=<hash>+<hash>`: programs prepared but not dispatched
@@ -16564,7 +16574,7 @@ impl Run {
                     self.img.frame_dump_tick(&mut self.ex, self.flips);
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
                     for (a, n) in cmps {
-                        self.cmp_mirror(a, n);
+                        self.cmp_mirror(a, n, None);
                     }
                     self.cond_log_tick();
                     self.channel_watch_tick();
@@ -17624,13 +17634,16 @@ impl Run {
     /// guest memory's word now; a mirror word of zero where guest memory's is not, at once.
     /// `native cmpmirror` (`request_cmp_mirror`): guest memory over [a, a + n) against the
     /// mirror, in pieces of 8 MiB (pieces outside the mirror or unreadable counted apart).
-    fn cmp_mirror(&mut self, a: u64, n: u64) {
+    /// With `dump`, the mirror's bytes from the page at or below `a` go to that file as well
+    /// (pieces not read as zeros): a GPU result as the executor holds it (`native cmpprog`).
+    fn cmp_mirror(&mut self, a: u64, n: u64, dump: Option<std::path::PathBuf>) {
         const PIECE: u64 = 8 << 20;
         let (a0, end) = (a & !(PAGE - 1), a.saturating_add(n));
         let (mut pages, mut unlike, mut words, mut unread) = (0u64, 0u64, 0u64, 0u64);
         let mut runs: Vec<(u64, u64)> = Vec::new();
         let mut first: Vec<String> = Vec::new();
         let mut buf = vec![0u8; PIECE as usize];
+        let mut out: Option<Vec<u8>> = dump.as_ref().map(|_| Vec::new());
         let mut at = a0;
         while at < end {
             let len = PIECE.min(end - at).next_multiple_of(PAGE);
@@ -17638,7 +17651,13 @@ impl Run {
             if !self.ex.mirror.contains(at, len) || !readable(at, len) || self.ex.read(at, b).is_err() {
                 unread += len / PAGE;
                 at += len;
+                if let Some(o) = out.as_mut() {
+                    o.resize(o.len() + len as usize, 0);
+                }
                 continue;
+            }
+            if let Some(o) = out.as_mut() {
+                o.extend_from_slice(b);
             }
             let g = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
             for (p, (mp, gp)) in b.chunks(PAGE as usize).zip(g.chunks(PAGE as usize)).enumerate() {
@@ -17663,7 +17682,14 @@ impl Run {
             at += len;
         }
         let shown: Vec<String> = runs.iter().take(24).map(|(s, c)| format!("{s:#x} x{c}")).collect();
-        crate::info!("native exec: cmpmirror [{a0:#x}, {end:#x}) at flip {} (title flip {}): {pages} pages compared, {unlike} unlike ({words} dwords) in {} runs, {unread} pages not read; the runs: {}; the first pages: {}", self.flips, self.img.title_flip, runs.len(), shown.join(", "), first.join("; "));
+        let dumped = match (dump, out) {
+            (Some(f), Some(o)) => match std::fs::write(&f, &o) {
+                Ok(()) => format!("; the mirror's bytes in {}", f.display()),
+                Err(e) => format!("; writing {} failed: {e}", f.display()),
+            },
+            _ => String::new(),
+        };
+        crate::info!("native exec: cmpmirror [{a0:#x}, {end:#x}) at flip {} (title flip {}): {pages} pages compared, {unlike} unlike ({words} dwords) in {} runs, {unread} pages not read; the runs: {}; the first pages: {}{dumped}", self.flips, self.img.title_flip, runs.len(), shown.join(", "), first.join("; "));
     }
 
     fn cond_log_tick(&mut self) {
@@ -17981,12 +18007,16 @@ impl Run {
         // (`native cmpprog <hash>`: this dispatch's buffer ranges compared whole with guest
         // memory before it runs.)
         let cp = CMP_PROG.load(Ordering::Relaxed);
-        if cp != 0 && cp == d.prog.hash {
+        let cmp_images = cp != 0 && cp == d.prog.hash;
+        if cmp_images {
             CMP_PROG.store(0, Ordering::Relaxed);
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             crate::info!("native exec: cmpprog {cp:016x} at flip {}: {} buffer ranges: {}", self.flips, ranges.len(), ranges.iter().map(|(r, b, n)| format!("r{r} {b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "));
-            for (_, base, size) in ranges {
-                self.cmp_mirror(base, size.min(1 << 30));
+            // (Ranges up to 64 MiB also dumped: cmpbuf-<hash>-r<r>-<page base>.bin.)
+            let dir = crate::run_dir();
+            for (r, base, size) in ranges {
+                let dump = dir.as_ref().filter(|_| size <= 64 << 20).map(|d| d.join(format!("cmpbuf-{cp:016x}-r{r}-{:x}.bin", base & !(PAGE - 1))));
+                self.cmp_mirror(base, size.min(1 << 30), dump);
             }
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
@@ -18292,6 +18322,10 @@ impl Run {
             if let Err(e) = self.img.prepare(&mut self.ex, &d.prog.layout, &rec, d.prog.hash) {
                 self.stats.no_views += 1;
                 return Err(format!("program {:016x}: its images: {e}", d.prog.hash));
+            }
+            // (`native cmpprog <hash>`: the images it samples beside guest memory's bytes of them.)
+            if cmp_images {
+                self.img.cmp_sampled(&mut self.ex, &d.prog.layout, &rec);
             }
         }
         let t2 = Tick::now();
@@ -18754,6 +18788,22 @@ impl Run {
                 }
                 format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}{t}")
             });
+            // (`DS_NATIVE_TARGET_LOG=<base>+<base>` (diagnosis): each kind of draw into a colour
+            // target at those bases logged once, 400 at most: the target's key, level and layer,
+            // the executor's image it went to, the draw's programs.)
+            if !target_log_bases().is_empty() {
+                for s in p.colors.iter().flatten().filter(|s| target_log_bases().contains(&s.key.base)) {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (s.key, s.mip, s.slice, vs, ps).hash(&mut h);
+                    static SEEN: parking_lot::Mutex<Option<HashSet<u64>>> = parking_lot::Mutex::new(None);
+                    let mut g = SEEN.lock();
+                    let seen = g.get_or_insert_with(HashSet::new);
+                    if seen.len() < 400 && seen.insert(h.finish()) {
+                        crate::info!("native exec: target log at flip {} (title flip {}): draw vs {vs:016x} ps {ps:016x} into {:#x} {:?} {}x{}x{} ({} levels{}) mip {} slice {}, the executor's image {:?}", self.flips, self.img.title_flip, s.key.base, s.key.format, s.key.width, s.key.height, s.key.layers, s.key.levels, if s.key.ty3d { ", 3D" } else { "" }, s.mip, s.slice, self.img.resolved(&s.key));
+                    }
+                }
+            }
         }
         let own_counts = (d.vs_own_loads.len(), d.ps_own_loads.len());
         self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];

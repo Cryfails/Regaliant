@@ -3509,6 +3509,144 @@ impl Reg {
         Ok(())
     }
 
+    /// `native cmpprog <hash>` (diagnosis): each image the dispatch samples, as the executor holds
+    /// it before the dispatch runs, beside guest memory's bytes of it now (`cmp_guest`).
+    pub fn cmp_sampled(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32]) {
+        let mut keys: Vec<ImageKey> = Vec::new();
+        for h in &layout.handles {
+            let at = h.at as usize;
+            let get = |k: usize| rec.get(at + k).copied().unwrap_or(0);
+            let indices: Vec<u32> = match h.kind {
+                HandleKind::Sampled { .. } => vec![get(0)],
+                HandleKind::Sampled3dOr2d { .. } => vec![get(0), get(1)],
+                HandleKind::Table { .. } => (0..::native::record::TABLE_LEN as usize).map(get).collect(),
+                _ => continue,
+            };
+            for i in indices.into_iter().filter(|&i| i != 0) {
+                let Some(raw) = self.sampled.get(&i).map(|(r, _)| *r) else { continue };
+                let Some(k) = Images::key_of(&Tsharp::decode(&raw)) else { continue };
+                let rk = self.resolved(&k);
+                if !keys.contains(&rk) {
+                    keys.push(rk);
+                }
+            }
+        }
+        for k in keys {
+            self.cmp_guest(ex, &k);
+        }
+    }
+
+    /// The executor's image `k` beside guest memory's bytes of it detiled now, part by part (a
+    /// level of a layer, a volume whole), 256 MiB at most: the parts and texels unlike and the
+    /// first of them. A texture filled from guest memory matches once the title's writes reached
+    /// it; an image the GPU writes is its own (diagnosis).
+    fn cmp_guest(&mut self, ex: &mut Exec, k: &ImageKey) {
+        let flip = self.title_flip;
+        let name = format!("{:#x} {:?} {}x{}x{} ({} levels{})", k.base, k.format, k.width, k.height, k.layers, k.levels, if k.ty3d { ", 3D" } else { "" });
+        let Some(img) = self.images.get(k) else {
+            crate::info!("native exec: cmpimage {name} at title flip {flip}: no image of the executor's");
+            return;
+        };
+        let (plan, how) = match self.ntex.get(k) {
+            Some(t) => (t.plan.clone(), format!("a texture filled from guest memory (generation {}, {} parts zeroed at its first fill)", t.generation, t.zeroed.len())),
+            None => match self.tex_raw(k).and_then(|r| super::tex::Plan::of(k, &Tsharp::decode(&r)).ok()) {
+                Some(p) => (std::sync::Arc::new(p), format!("not filled from guest memory (the GPU's {}, written by the GPU {})", self.for_gpu(k), self.gpu_written(k))),
+                None => {
+                    crate::info!("native exec: cmpimage {name} at title flip {flip}: not filled from guest memory, no plan of its memory");
+                    return;
+                }
+            },
+        };
+        // (Its last writer, and the other images of the executor's at its base with theirs: a
+        // store through another view of the memory never reaches this one.)
+        let wname = |o: &ImageKey| format!("{:?} {}x{}x{} ({} levels; its last writer {:016x}, store #{})", o.format, o.width, o.height, o.layers, o.levels, self.written.get(o).copied().unwrap_or(0), self.write_gen.get(o).copied().unwrap_or(0));
+        let how = format!(
+            "{how}; this image: {}; the others at its base: {}",
+            wname(k),
+            self.at_base.get(&k.base).map(|v| v.iter().filter(|o| *o != k).map(&wname).collect::<Vec<_>>().join(", ")).filter(|x| !x.is_empty()).unwrap_or_else(|| "none".into())
+        );
+        let unit = unit_of(k.format).max(1);
+        let elem = if block_format(k.format) { bc_block_bytes(k.format) as usize } else { unit as usize };
+        let hx = |s: &[u8]| s.iter().rev().map(|b| format!("{b:02x}")).collect::<String>();
+        // (The executor's bytes of it, parts in order, written to the run's folder:
+        // cmpimage-<base>-<format>-<w>x<h>x<layers>.bin, uncompressed formats only.)
+        let mut dump: Option<Vec<u8>> = (!block_format(k.format)).then(Vec::new);
+        let n = plan.parts();
+        let (mut compared, mut unlike, mut unmapped, mut unread) = (0usize, 0usize, 0usize, 0usize);
+        let (mut texels, mut differ, mut bytes) = (0u64, 0u64, 0u64);
+        let mut parts_unlike: Vec<String> = Vec::new();
+        let mut firsts: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < n && bytes < (256 << 20) {
+            let (level, layer) = plan.level_layer(i);
+            let lay = if k.ty3d { 1 } else { k.layers.max(1) };
+            let per = Exec::level_bytes(&img.n, level, 1, unit).max(1);
+            // (The layers of a level read back together, 64 MiB at most.)
+            let count = lay.saturating_sub(layer).max(1).min(((64u64 << 20) / per).max(1) as u32);
+            let len = Exec::level_bytes(&img.n, level, count, unit);
+            let idx: Vec<usize> = (i..(i + count as usize).min(n)).collect();
+            let guest = super::tex::guest_parts(k.base, &plan, &idx);
+            match ex.read_level(&img.n, level, layer, count, len) {
+                Err(e) => {
+                    unread += idx.len();
+                    if firsts.len() < 8 {
+                        firsts.push(format!("level {level} layers {layer}+{count} not read back: {e}"));
+                    }
+                }
+                Ok(b) => {
+                    if let Some(d) = dump.as_mut() {
+                        d.extend_from_slice(&b);
+                    }
+                    for (j, g) in guest.iter().enumerate() {
+                        let Some(g) = g else {
+                            unmapped += 1;
+                            continue;
+                        };
+                        let from = (j as u64 * per) as usize;
+                        let mine = &b[from.min(b.len())..(from + per as usize).min(b.len())];
+                        compared += 1;
+                        let m = mine.len().min(g.len());
+                        texels += (m / elem) as u64;
+                        let mut d = 0u64;
+                        for (t, (x, y)) in mine[..m].chunks_exact(elem).zip(g[..m].chunks_exact(elem)).enumerate() {
+                            if x != y {
+                                d += 1;
+                                if firsts.len() < 8 {
+                                    firsts.push(format!("level {level} layer {} texel {t}: here {} guest {}", layer + j as u32, hx(x), hx(y)));
+                                }
+                            }
+                        }
+                        if d > 0 || mine.len() != g.len() {
+                            unlike += 1;
+                            differ += d;
+                            if parts_unlike.len() < 24 {
+                                let sizes = if mine.len() != g.len() { format!(" ({} bytes here, {} detiled)", mine.len(), g.len()) } else { String::new() };
+                                parts_unlike.push(format!("{level}/{}: {d}{sizes}", layer + j as u32));
+                            }
+                        }
+                    }
+                    bytes += len;
+                }
+            }
+            i += count as usize;
+        }
+        let dumped = match (dump, crate::run_dir()) {
+            (Some(d), Some(dir)) if !d.is_empty() => {
+                let f = dir.join(format!("cmpimage-{:x}-{:?}-{}x{}x{}.bin", k.base, k.format, k.width, k.height, k.layers));
+                match std::fs::write(&f, &d) {
+                    Ok(()) => format!("; its bytes in {}", f.display()),
+                    Err(e) => format!("; its bytes not written: {e}"),
+                }
+            }
+            _ => String::new(),
+        };
+        crate::info!(
+            "native exec: cmpimage {name} at title flip {flip}: {how}; {compared} of {n} parts compared ({unmapped} not mapped, {unread} not read back), {unlike} unlike: {differ} of {texels} texels; the parts unlike (level/layer: texels): {}; the first texels unlike: {}{dumped}",
+            parts_unlike.join(", "),
+            firsts.join("; ")
+        );
+    }
+
     /// The images the executor holds at `base` (diagnosis): size, format, levels, layers.
     pub fn at_base(&self, base: u64) -> String {
         let mut v: Vec<String> = self.images.keys().filter(|k| k.base == base).map(|k| format!("{}x{}x{} {:?} {} levels{}", k.width, k.height, k.layers, k.format, k.levels, if k.ty3d { " 3D" } else { "" })).collect();

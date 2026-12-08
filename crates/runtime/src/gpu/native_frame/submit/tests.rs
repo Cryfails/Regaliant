@@ -328,6 +328,27 @@ fn submit_write_data_waits_behind_a_pending_effect_and_runs_after_it() {
     assert_eq!((r.host.get(A), r.host.get(B)), (1, 2));
 }
 
+/// L3: a timeline wait recorded for later work says whether it closed the open batch, and `covered` (no lock) says what the queue
+/// already waits for or what is done.
+#[test]
+fn submit_gpu_wait_says_whether_it_closed_the_batch_and_covered_follows_it() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(7));
+    assert!(!r.spine.covered(c, g, 5), "nothing waited, nothing done");
+    assert!(r.spine.covered(c, g, 0), "no batch");
+    assert!(r.spine.covered(c, c, 9), "never for itself");
+    // The queue's open batch is empty: the wait is for the batch that opens next, nothing closes.
+    assert_eq!(r.spine.gpu_wait(c, g, 5).unwrap(), false);
+    assert!(r.spine.covered(c, g, 5) && r.spine.covered(c, g, 4));
+    assert!(!r.spine.covered(c, g, 6));
+    assert!(!r.spine.covered(g, c, 1), "the other direction is not covered");
+    // The same wait again records nothing; a work-holding batch is closed by a newer wait.
+    r.spine.open_cmd(c).unwrap();
+    assert_eq!(r.spine.gpu_wait(c, g, 5).unwrap(), false);
+    assert_eq!(r.spine.gpu_wait(c, g, 6).unwrap(), true);
+    assert!(r.spine.covered(c, g, 6));
+}
+
 #[test]
 fn submit_write_data_after_gpu_work_joins_the_open_batch() {
     let r = Rig::new();

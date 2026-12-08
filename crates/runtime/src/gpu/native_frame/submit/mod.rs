@@ -364,6 +364,9 @@ pub struct Spine {
     /// First submission index holding a decoded writer that native did not run (0: none).
     unrun: [AtomicU64; MAX_QUEUES],
     done_a: [AtomicU64; MAX_QUEUES],
+    /// `waited_a[slot][writer]`: the newest batch of `writer` that `slot`'s recorded work already waits for on the device (a copy of
+    /// `Q::waited`, readable without the queue's lock: `Spine::covered`).
+    waited_a: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
     wake: (Mutex<u64>, Condvar),
     hist: Mutex<HashMap<u64, Hist>>,
     /// Record order: stamped on every booking of an effect and on every note a live engine makes on its book, so that "after" means
@@ -407,6 +410,7 @@ impl Spine {
             ct: std::array::from_fn(|_| AtomicU64::new(0)),
             unrun: std::array::from_fn(|_| AtomicU64::new(0)),
             done_a: std::array::from_fn(|_| AtomicU64::new(0)),
+            waited_a: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             wake: (Mutex::new(0), Condvar::new()),
             hist: Mutex::new(HashMap::new()),
             rseq: AtomicU64::new(0),
@@ -461,23 +465,34 @@ impl Spine {
     /// Work recorded on `slot` from now on waits on the device for batch `value` of queue `writer` (a timeline wait recorded in the
     /// submit, no CPU wait): what a queue's first use of an image another queue used last needs (L3). The open batch, if it holds
     /// work, closes first (it must not wait: only later work does), and the writer's queue is asked to submit if it has not.
-    pub fn gpu_wait(&self, slot: usize, writer: usize, value: u64) -> Result<(), Stop> {
+    pub fn gpu_wait(&self, slot: usize, writer: usize, value: u64) -> Result<bool, Stop> {
         if writer == slot || writer >= MAX_QUEUES || value == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut q = self.q(slot);
         self.check(&q)?;
+        let mut closed = false;
         if value > q.waited[writer] {
             if q.open.has_work() {
                 self.close_open(slot, &mut q);
+                closed = true;
             }
             q.open.waits[writer] = q.open.waits[writer].max(value);
             if self.submitted_a[writer].load(Ordering::Acquire) < value {
                 self.request[writer].store(true, Ordering::Release);
             }
             q.waited[writer] = value;
+            self.waited_a[slot][writer].store(value, Ordering::Release);
         }
-        Ok(())
+        Ok(closed)
+    }
+
+    /// Whether `slot`'s work recorded from now on is ordered after batch `value` of `writer` on the device: the batch is done, or the
+    /// queue already waits for it (`gpu_wait`, or a wait that ordered a CPU read). No lock: a recorder asks it while it holds another
+    /// table's lock (`imagelife`).
+    #[inline]
+    pub fn covered(&self, slot: usize, writer: usize, value: u64) -> bool {
+        writer == slot || value == 0 || self.done_a[writer].load(Ordering::Acquire) >= value || self.waited_a[slot][writer].load(Ordering::Acquire) >= value
     }
 
     pub fn cfg(&self) -> &Cfg {
@@ -1292,6 +1307,7 @@ impl Spine {
                 }
             }
             q.waited[writer.slot] = writer.value;
+            self.waited_a[slot][writer.slot].store(writer.value, Ordering::Release);
         }
         if self.done_a[writer.slot].load(Ordering::Acquire) < writer.value {
             if !q.cpu_waits.contains(&writer) {

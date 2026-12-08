@@ -25,7 +25,7 @@ use super::importrule::{self, Class};
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
-use super::imagelife::ImageLife;
+use super::imagelife::{BindlessReach, ImageLife, Need};
 use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, Use, hole};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -441,6 +441,11 @@ pub trait CmdOps: Send + Sync {
             self.image_barrier(cb, image, aspect, step);
         }
     }
+    /// Images moved to the layouts a command needs, in one call (the carry after a split batch, the move before a command through a
+    /// descriptor a shader wrote): the same call as [`CmdOps::images_home`].
+    fn images_move(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+        self.images_home(cb, images);
+    }
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]);
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64);
     fn fill_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, size: u64, value: u32);
@@ -537,7 +542,18 @@ pub struct SpineRecorder {
     recording: u64,
     /// Grows with each write the recorder was asked to order (`Recorder::write_epoch`).
     epoch: u64,
+    /// The uses the command being recorded has declared since its last `cmd()` (a command declares its uses, then takes its command
+    /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
+    pending_images: Vec<(vk::Image, vk::ImageAspectFlags, Use)>,
+    pending_bufs: Vec<(BufRef, Use, bool, u8)>,
+    /// A command wrote through a descriptor a shader wrote since the last global barrier: the next image use starts with one.
+    unbounded_owed: bool,
 }
+
+/// Most uses a command may declare before its `cmd()` (a command that never fetches its command buffer does not grow the lists).
+const PENDING_CAP: usize = 4096;
+/// Most times a carry starts over because a later use of the same command needs another wait (never expected above one or two).
+const CARRY_MAX: usize = 64;
 
 impl SpineRecorder {
     pub fn new(spine: Arc<Spine>, slot: usize, arena: Arc<LiveArena>, ops: Box<dyn CmdOps>) -> SpineRecorder {
@@ -548,7 +564,20 @@ impl SpineRecorder {
         spine.set_batch_end(Box::new(move |slot, cmd| {
             a.life().close_batch(slot, vk::CommandBuffer::from_raw(cmd));
         }));
-        SpineRecorder { spine, slot, arena, ops, cb: vk::CommandBuffer::null(), hazards: Hazards::default(), failed: Cell::new(None), recording: 1, epoch: 0 }
+        SpineRecorder {
+            spine,
+            slot,
+            arena,
+            ops,
+            cb: vk::CommandBuffer::null(),
+            hazards: Hazards::default(),
+            failed: Cell::new(None),
+            recording: 1,
+            epoch: 0,
+            pending_images: Vec::new(),
+            pending_bufs: Vec::new(),
+            unbounded_owed: false,
+        }
     }
 
     /// The open batch's command buffer. A batch's first use begins with a memory barrier (an earlier batch's writes on this
@@ -560,6 +589,7 @@ impl SpineRecorder {
                 if fresh {
                     self.ops.barrier_all(self.cb);
                     self.hazards.reset();
+                    self.unbounded_owed = false;
                     self.recording += 1;
                 }
                 Some(self.cb)
@@ -601,12 +631,166 @@ impl SpineRecorder {
         let cb = self.begin().ok_or_else(|| self.failed.take().unwrap_or("live_no_command_buffer"))?;
         self.ops.barrier_cp(cb);
         self.hazards.reset();
+        self.pending_images.clear();
+        self.pending_bufs.clear();
         Ok(cb)
+    }
+
+    /// Records the waits `need` names on the device (no CPU wait), for a use `u` of an image (None: a command through a descriptor a
+    /// shader wrote). Ok(true): one of them closed the open batch, so this command's earlier uses have to be declared again
+    /// (`carry`). Err: the queue stopped (noted for `failed`).
+    fn wait_for(&mut self, need: &[Need], u: Option<Use>) -> Result<bool, ()> {
+        let stats = self.arena.life().stats();
+        let mut closed = false;
+        for n in need {
+            match self.spine.gpu_wait(self.slot, n.slot, n.value) {
+                Ok(c) => {
+                    match u {
+                        Some(u) => {
+                            stats.cross_waits.fetch_add(1, Ordering::Relaxed);
+                            if !n.wrote && !super::issue::barrier::writes(u) {
+                                stats.cross_waits_read_after_read.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        None => {
+                            stats.unbounded_waits.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if c {
+                        stats.batch_splits.fetch_add(1, Ordering::Relaxed);
+                        closed = true;
+                    }
+                }
+                Err(Stop(n)) => {
+                    self.failed.set(Some(n));
+                    return Err(());
+                }
+            }
+        }
+        Ok(closed)
+    }
+
+    /// The images queue `slot` is still waiting for before a use of `image` (a look: nothing is claimed).
+    fn image_needs(&self, image: vk::Image) -> Vec<Need> {
+        let (spine, slot) = (&*self.spine, self.slot);
+        self.arena.life().needs(slot, image, &|s, v| spine.covered(slot, s, v))
+    }
+
+    /// Claims `image` for a use `u` in the open batch (which has its command buffer). Ok: the barrier the use needs before it.
+    /// Err: another queue's use is not covered (nothing was claimed).
+    fn claim_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) -> Result<Option<ImgStep>, Vec<Need>> {
+        let (spine, slot) = (&*self.spine, self.slot);
+        let step = self.arena.life().enter(slot, image, aspect, u, spine.open_value(slot), &|s, v| spine.covered(slot, s, v))?;
+        self.hazards.note_image(u);
+        Ok(step)
+    }
+
+    /// A wait for another queue closed the batch this command's earlier uses were declared in (each image went home with it, each
+    /// buffer's hazard was forgotten): declare them again in the new batch, the images' barriers in one call. If a use needs a wait of
+    /// its own the batch closes again and the carry starts over. Cost: nothing without a split; with one, one claim per use the
+    /// command had declared.
+    fn carry(&mut self) -> bool {
+        if self.pending_images.is_empty() && self.pending_bufs.is_empty() {
+            return true;
+        }
+        for _ in 0..CARRY_MAX {
+            let Some(cb) = self.begin() else { return false };
+            for (b, u, note, kind) in self.pending_bufs.clone() {
+                self.use_buffer(b, u, note, kind);
+            }
+            let mut steps: Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)> = Vec::new();
+            let mut again = false;
+            for (image, aspect, u) in self.pending_images.clone() {
+                match self.claim_image(image, aspect, u) {
+                    Ok(step) => steps.extend(step.map(|s| (image, aspect, s))),
+                    Err(need) => {
+                        // What is claimed so far is recorded before the wait closes the batch (its images then go home from the
+                        // layouts recorded here).
+                        if !steps.is_empty() {
+                            self.ops.images_move(cb, &steps);
+                            steps.clear();
+                        }
+                        if self.wait_for(&need, Some(u)).is_err() {
+                            return false;
+                        }
+                        again = true;
+                        break;
+                    }
+                }
+            }
+            if !again {
+                if !steps.is_empty() {
+                    self.ops.images_move(cb, &steps);
+                }
+                self.arena.life().stats().carried.fetch_add(self.pending_images.len() as u64, Ordering::Relaxed);
+                return true;
+            }
+        }
+        self.arena.life().stats().carry_unsettled.fetch_add(1, Ordering::Relaxed);
+        self.failed.set(Some(super::imagelife::CARRY_UNSETTLED));
+        false
+    }
+
+    /// One use of an image declared in the open batch: waits for what another queue left uncovered (before the command buffer is
+    /// opened, so a wait never closes a batch that holds only the barrier that begins it), claims the image, records the barrier.
+    fn declare_image(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) -> bool {
+        for _ in 0..CARRY_MAX {
+            let need = self.image_needs(image);
+            if !need.is_empty() {
+                match self.wait_for(&need, Some(u)) {
+                    Ok(true) => {
+                        if !self.carry() {
+                            return false;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(()) => return false,
+                }
+                continue;
+            }
+            let Some(cb) = self.begin() else { return false };
+            if self.unbounded_owed {
+                // A command wrote through a descriptor a shader wrote: it may have written this image.
+                self.unbounded_owed = false;
+                self.ops.barrier_all(cb);
+                self.hazards.reset();
+            }
+            match self.claim_image(image, aspect, u) {
+                Ok(step) => {
+                    if let Some(s) = step {
+                        self.ops.image_barrier(cb, image, aspect, s);
+                    }
+                    return true;
+                }
+                // Another queue claimed the image between the look and the claim: wait for it, then ask again.
+                Err(need) => match self.wait_for(&need, Some(u)) {
+                    Ok(true) => {
+                        if !self.carry() {
+                            return false;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(()) => return false,
+                },
+            }
+        }
+        self.arena.life().stats().carry_unsettled.fetch_add(1, Ordering::Relaxed);
+        self.failed.set(Some(super::imagelife::CARRY_UNSETTLED));
+        false
+    }
+
+    /// The batches of other queues a command through a descriptor a shader wrote is not yet ordered after.
+    fn unbounded_needs(&self) -> Vec<Need> {
+        let (spine, slot) = (&*self.spine, self.slot);
+        self.arena.life().unbounded_needs(slot, &|s, v| spine.covered(slot, s, v))
     }
 }
 
 impl Recorder for SpineRecorder {
     fn cmd(&mut self) -> vk::CommandBuffer {
+        // The command has declared its uses; what it declares from here is the next command's.
+        self.pending_images.clear();
+        self.pending_bufs.clear();
         self.begin().unwrap_or_else(vk::CommandBuffer::null)
     }
 
@@ -619,7 +803,13 @@ impl Recorder for SpineRecorder {
     }
 
     fn buffer_use(&mut self, b: BufRef, u: Use) {
-        self.use_buffer(b, u, true, if u == Use::Write { crate::heapprobe::KIND_SHADER } else { crate::heapprobe::KIND_TRANSFER });
+        let kind = if u == Use::Write { crate::heapprobe::KIND_SHADER } else { crate::heapprobe::KIND_TRANSFER };
+        if self.use_buffer(b, u, true, kind).is_some() {
+            if self.pending_bufs.len() >= PENDING_CAP {
+                self.pending_bufs.clear();
+            }
+            self.pending_bufs.push((b, u, true, kind));
+        }
     }
 
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
@@ -628,20 +818,64 @@ impl Recorder for SpineRecorder {
     }
 
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
-        // Another queue's newest use of the image that the device has not finished: this queue's work from here on waits for its batch
-        // (a timeline wait in the submit), so the image is in its home layout and its writes are visible when this use runs (`imagelife`).
-        for (s, v) in self.arena.life().others_last(self.slot, image) {
-            if self.spine.done_value(s) < v {
-                if let Err(Stop(n)) = self.spine.gpu_wait(self.slot, s, v) {
-                    self.failed.set(Some(n));
-                    return;
+        // Another queue's newest use of the image that this queue does not yet wait for: this queue's work from here on waits for its
+        // batch (a timeline wait in the submit), so the image is in its home layout and its writes are visible when this use runs
+        // (`imagelife`). The use is then claimed under the same lock that checked it.
+        if !self.declare_image(image, aspect, u) {
+            return;
+        }
+        if self.pending_images.len() >= PENDING_CAP {
+            self.pending_images.clear();
+        }
+        self.pending_images.push((image, aspect, u));
+    }
+
+    /// A command through a descriptor a shader wrote may read or write any image: it waits for every other queue's newest batch that
+    /// wrote an image, one global barrier makes this queue's earlier image writes visible, and the images this queue holds in a
+    /// layout such a descriptor does not name move to the one it names, in one call (`ImageLife::take_moves`). Vulkan: a write is
+    /// visible to a later access only through a memory dependency (the timeline wait across queues, the barrier within one), and an
+    /// image must be in the layout its descriptor names at the access.
+    fn sync_unbounded_images(&mut self, storage: bool) {
+        self.arena.life().stats().unbounded_syncs.fetch_add(1, Ordering::Relaxed);
+        let need = self.unbounded_needs();
+        if !need.is_empty() {
+            match self.wait_for(&need, None) {
+                Ok(true) => {
+                    if !self.carry() {
+                        return;
+                    }
                 }
+                Ok(false) => {}
+                Err(()) => return,
             }
         }
         let Some(cb) = self.begin() else { return };
-        if let Some(s) = self.arena.life().enter(self.slot, image, aspect, u, self.spine.open_value(self.slot)) {
-            self.ops.image_barrier(cb, image, aspect, s);
+        let moves = self.arena.life().take_moves(self.slot, storage, &BindlessReach);
+        if self.hazards.image_sync_owed() || self.unbounded_owed || !moves.is_empty() {
+            self.unbounded_owed = false;
+            self.ops.barrier_all(cb);
+            self.hazards.reset();
         }
+        if !moves.is_empty() {
+            self.ops.images_move(cb, &moves);
+            self.arena.life().stats().unbounded_moves.fetch_add(moves.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn would_sync_unbounded_images(&self, storage: bool) -> bool {
+        self.hazards.image_sync_owed() || self.unbounded_owed || !self.unbounded_needs().is_empty() || self.arena.life().would_move(self.slot, storage, &BindlessReach)
+    }
+
+    /// The image part of a write through a descriptor a shader wrote (the buffer part is L2's): the command may have written any image,
+    /// so a later command of another queue through such a descriptor waits for this batch, and this queue's next image use or
+    /// command through one starts with a global barrier.
+    fn write_unbounded(&mut self, _follow: bool) {
+        if self.begin().is_none() {
+            return;
+        }
+        self.arena.life().note_unbounded_write(self.slot, self.spine.open_value(self.slot));
+        self.hazards.note_image(Use::Write);
+        self.unbounded_owed = true;
     }
 
     fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> {
@@ -2184,8 +2418,11 @@ pub fn row() -> Option<String> {
     let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
     let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
+    // L3: images across queues (sharing mode, waits between queues, split batches, the images carried over a split, home returns, commands
+    // through descriptors a shader wrote), with the per-flip numbers.
+    let images = GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|g| format!(" {}", g.shared.arena.life().row(super::FLIPS_SEEN.load(Ordering::Relaxed)))).unwrap_or_default();
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe)
+    HOOKS.get().map(|h| h.row() + &misses + &images + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2397,6 +2634,9 @@ mod tests {
         }
         fn image_barrier(&self, cb: vk::CommandBuffer, _i: vk::Image, _a: vk::ImageAspectFlags, _s: ImgStep) {
             self.0.lock().push((cb.as_raw(), "image_barrier".into()));
+        }
+        fn images_move(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+            self.0.lock().push((cb.as_raw(), format!("images_move {}", images.len())));
         }
         fn update_buffer(&self, cb: vk::CommandBuffer, _b: vk::Buffer, offset: u64, data: &[u8]) {
             self.0.lock().push((cb.as_raw(), format!("update {offset:#x} {}", data.len())));
@@ -3131,6 +3371,149 @@ mod tests {
         assert!(r.fake.submits.lock().iter().all(|s| s.0 == r.slot), "only the gfx queue submitted");
     }
 
+    /// (a) A command declares two images; the second one's wait for another queue closes the batch the first was declared in. The first
+    /// goes home with the closed batch, so it is declared again in the new batch, in the layout the command needs, before the second.
+    #[test]
+    fn live_a_wait_that_closes_the_batch_carries_the_images_the_command_declared_before_it() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let (a, b) = (vk::Image::from_raw(0x4001), vk::Image::from_raw(0x4002));
+        let color = vk::ImageAspectFlags::COLOR;
+        let vg = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(b, color, Use::Write);
+        let v1 = r.spine.open_value(slot2);
+        rec2.image_use(a, color, Use::Color);
+        rec2.image_use(b, color, Use::Read); // waits for the gfx batch: closes the batch that holds a
+        assert_eq!(r.spine.open_value(slot2), v1 + 1, "the wait closed the batch");
+        let cb = rec2.cmd();
+        assert_ne!(cb, vk::CommandBuffer::null());
+        assert!(rec2.failed().is_none());
+        r.spine.flush(slot2).unwrap();
+        r.spine.flush(r.slot).unwrap();
+        r.spine.flush(slot2).unwrap();
+        let first = ops_on(&r, slot2, v1);
+        assert_eq!(first, vec!["barrier_all", "image_barrier", "image_barrier"], "a's use, then a home: {first:?}");
+        let second = ops_on(&r, slot2, v1 + 1);
+        assert_eq!(second[..2], ["barrier_all".to_string(), "images_move 1".to_string()], "a is declared again first, in one call: {second:?}");
+        assert_eq!(second[2..].iter().filter(|o| *o == "image_barrier").count(), 3, "b's use, then a and b home: {second:?}");
+        let order: Vec<(usize, u64)> = r.fake.submits.lock().iter().map(|s| (s.0, s.1)).collect();
+        let at = |q: usize, v: u64| order.iter().position(|&o| o == (q, v)).unwrap_or_else(|| panic!("{q}/{v} missing from {order:?}"));
+        assert!(at(r.slot, vg) < at(slot2, v1 + 1));
+        let st = r.arena.life().stats();
+        assert_eq!((st.cross_waits.load(Ordering::Relaxed), st.batch_splits.load(Ordering::Relaxed), st.carried.load(Ordering::Relaxed)), (1, 1, 1));
+        assert_eq!(st.cross_waits_read_after_read.load(Ordering::Relaxed), 0, "the gfx batch wrote b");
+    }
+
+    /// The buffers a command declared before the wait that split its batch are declared again too: the next command's read of one still
+    /// sees the hazard.
+    #[test]
+    fn live_a_split_batch_keeps_the_hazards_of_the_buffers_the_command_declared_before_the_wait() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let b = vk::Image::from_raw(0x4003);
+        let color = vk::ImageAspectFlags::COLOR;
+        r.queue.rec.lock().image_use(b, color, Use::Write);
+        let buf = r.buf(BASE + 0x1000, 0x40);
+        rec2.buffer_use(buf, Use::Write);
+        rec2.image_use(b, color, Use::Read); // closes the batch that holds the buffer's write
+        rec2.cmd();
+        assert!(rec2.would_barrier(buf, Use::Read), "the write is noted in the new batch: a read of it needs a barrier");
+        // A command that has fetched its command buffer is not carried: the next one's uses are its own.
+        let other = r.buf(BASE + 0x2000, 0x40);
+        assert!(!rec2.would_barrier(other, Use::Read));
+    }
+
+    /// (f) Waits in both directions across two queues: every batch is submitted, each after the batch it waits for (no cycle).
+    #[test]
+    fn live_waits_in_both_directions_across_two_queues_submit_every_batch() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let (a, b) = (vk::Image::from_raw(0x5001), vk::Image::from_raw(0x5002));
+        let color = vk::ImageAspectFlags::COLOR;
+        let g1 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(a, color, Use::Write);
+        let c1 = r.spine.open_value(slot2);
+        rec2.image_use(b, color, Use::Write);
+        rec2.image_use(a, color, Use::Read); // queue 2 waits for gfx g1: its batch c1 closes, c2 waits
+        r.queue.rec.lock().image_use(b, color, Use::Read); // gfx waits for queue 2's c1: g1 closes, g2 waits
+        let (c2, g2) = (c1 + 1, g1 + 1);
+        for _ in 0..2 {
+            r.spine.flush(slot2).unwrap();
+            r.spine.flush(r.slot).unwrap();
+        }
+        let order: Vec<(usize, u64)> = r.fake.submits.lock().iter().map(|s| (s.0, s.1)).collect();
+        let at = |q: usize, v: u64| order.iter().position(|&o| o == (q, v)).unwrap_or_else(|| panic!("{q}/{v} missing from {order:?}"));
+        assert_eq!(order.len(), 4, "{order:?}");
+        assert!(at(r.slot, g1) < at(slot2, c2), "c2 waits for g1: {order:?}");
+        assert!(at(slot2, c1) < at(r.slot, g2), "g2 waits for c1: {order:?}");
+    }
+
+    /// (d) A command through a descriptor a shader wrote waits for the other queue's newest batch that wrote an image, and records one
+    /// global barrier only when an image of this queue was written since the last one.
+    #[test]
+    fn live_a_command_through_a_descriptor_a_shader_wrote_waits_for_the_other_queues_image_writer_and_barriers_once() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let img = vk::Image::from_raw(0x6001);
+        let other = vk::Image::from_raw(0x6002);
+        let color = vk::ImageAspectFlags::COLOR;
+        let g1 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        let c1 = r.spine.open_value(slot2);
+        assert!(rec2.would_sync_unbounded_images(false), "gfx wrote an image in a batch this queue is not ordered after");
+        rec2.sync_unbounded_images(false);
+        assert!(!rec2.would_sync_unbounded_images(false), "now it waits for it");
+        let barriers = |ops: &[String]| ops.iter().filter(|o| *o == "barrier_all").count();
+        // This queue wrote nothing: the batch's own opening barrier is the only one.
+        rec2.cmd();
+        r.spine.flush(slot2).unwrap();
+        assert!(r.fake.submits.lock().iter().all(|s| s.0 != slot2), "held until the gfx batch is submitted");
+        r.spine.flush(r.slot).unwrap();
+        r.spine.flush(slot2).unwrap();
+        assert_eq!(barriers(&ops_on(&r, slot2, c1)), 1, "{:?}", ops_on(&r, slot2, c1));
+        let st = r.arena.life().stats();
+        assert_eq!((st.unbounded_syncs.load(Ordering::Relaxed), st.unbounded_waits.load(Ordering::Relaxed)), (1, 1));
+        // A declared image write on this queue is owed one barrier before a later command through such a descriptor, and once.
+        let c2 = r.spine.open_value(slot2);
+        rec2.image_use(other, color, Use::Write);
+        assert!(rec2.would_sync_unbounded_images(false));
+        rec2.sync_unbounded_images(false);
+        assert!(!rec2.would_sync_unbounded_images(false));
+        rec2.sync_unbounded_images(false);
+        rec2.cmd();
+        r.spine.flush(slot2).unwrap();
+        assert_eq!(barriers(&ops_on(&r, slot2, c2)), 2, "the opening barrier and one for the write: {:?}", ops_on(&r, slot2, c2));
+        let _ = g1;
+    }
+
+    /// A write through a descriptor no command named may have written any image: another queue's later command through such a
+    /// descriptor waits for the batch, and the next image use of the same queue starts with a global barrier.
+    #[test]
+    fn live_a_write_through_a_descriptor_no_command_named_is_waited_for_by_the_other_queue() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let color = vk::ImageAspectFlags::COLOR;
+        let v2 = r.spine.open_value(slot2);
+        rec2.write_unbounded(true);
+        assert!(r.queue.rec.lock().would_sync_unbounded_images(false));
+        let gv = r.spine.open_value(r.slot);
+        r.queue.rec.lock().sync_unbounded_images(false);
+        r.queue.rec.lock().cmd();
+        r.spine.flush(r.slot).unwrap();
+        assert!(r.fake.submits.lock().iter().all(|s| s.0 != r.slot), "gfx waits for queue 2's batch, which is not submitted");
+        r.spine.flush(slot2).unwrap();
+        r.spine.flush(r.slot).unwrap();
+        let order: Vec<(usize, u64)> = r.fake.submits.lock().iter().map(|s| (s.0, s.1)).collect();
+        assert_eq!(order, vec![(slot2, v2), (r.slot, gv)], "{order:?}");
+        // The same queue's next image use after its own unbounded write starts with a global barrier.
+        let c = r.spine.open_value(slot2);
+        rec2.write_unbounded(true);
+        rec2.image_use(vk::Image::from_raw(0x7001), color, Use::Read);
+        r.spine.flush(slot2).unwrap();
+        let ops = ops_on(&r, slot2, c);
+        assert_eq!(ops.iter().filter(|o| *o == "barrier_all").count(), 2, "{ops:?}");
+    }
+
     #[test]
     fn live_epochs_complete_an_epoch_only_when_every_queue_finished_the_next_one_too() {
         let mut e = Epochs::default();
@@ -3162,8 +3545,9 @@ mod tests {
         let d = |s: usize| done.get()[s];
         let gate = RetireGate { life: &life, done: &d };
         assert!(gate.passed(image), "no queue used it");
-        life.enter(0, image, vk::ImageAspectFlags::COLOR, Use::Write, 3);
-        life.enter(2, image, vk::ImageAspectFlags::COLOR, Use::Read, 8);
+        let covered = |_: usize, _: u64| true;
+        life.enter(0, image, vk::ImageAspectFlags::COLOR, Use::Write, 3, &covered).unwrap();
+        life.enter(2, image, vk::ImageAspectFlags::COLOR, Use::Read, 8, &covered).unwrap();
         assert!(!gate.passed(image));
         done.set([3, 0, 7, 0, 0, 0, 0, 0]);
         assert!(!gate.passed(image), "queue 2 has not reached 8");
@@ -3174,7 +3558,7 @@ mod tests {
         assert!(life.others_last(1, image).is_empty(), "the image is forgotten: a later image of the handle waits for nothing");
         life.close_batch(0, vk::CommandBuffer::from_raw(1));
         life.close_batch(2, vk::CommandBuffer::from_raw(1));
-        assert_eq!(life.enter(1, image, vk::ImageAspectFlags::COLOR, Use::Write, 1).unwrap().old, vk::ImageLayout::UNDEFINED);
+        assert_eq!(life.enter(1, image, vk::ImageAspectFlags::COLOR, Use::Write, 1, &covered).unwrap().unwrap().old, vk::ImageLayout::UNDEFINED);
     }
 
     /// The ranges a decommit gave back are joined before the image store looks at them: sorted, overlapping and touching ones one.

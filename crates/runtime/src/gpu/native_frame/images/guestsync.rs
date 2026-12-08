@@ -30,11 +30,11 @@ pub(super) struct Homes {
     /// The greatest end among `spans[..=i]`: a backward scan from a position stops when it reaches no further than the query.
     reach: Vec<u64>,
     /// The frame's reader queries (`guest_sync_owed`): all, those over memory a registered surface has, those that owed a sync.
-    queries: [u64; 3],
+    pub(super) queries: [u64; 3],
     /// The layers asked about, by verdict: the arena's, the image's, refused.
-    verdicts: [u64; 3],
+    pub(super) verdicts: [u64; 3],
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
-    readers: Vec<(u64, u64)>,
+    pub(super) readers: Vec<(u64, u64)>,
 }
 
 /// The most readers kept (a frame asks about 20 thousand; the rest is not looked at, and the count says so).

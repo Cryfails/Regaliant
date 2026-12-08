@@ -279,6 +279,17 @@ fn named_miss(refused: &BTreeMap<(u64, bool), &'static str>, id: &ComputeId, mis
     refused.get(&(id.cs.get(), id.spec.wave64)).copied().unwrap_or(miss)
 }
 
+/// The device facts a store's keys are made with, and the live engine asks them with: the process's own (`DeviceFacts::of_device`), with
+/// the write-back marks off in every field. The store's capture (the replay's `--store-input`, and the whole-game store tool's
+/// `device_for_keys`) turns the old switch off (`tune write_marks` 0: the emulator's written-bit map is not part of a native
+/// translation) and then reads `of_device`, which is this function's result for every field. The live engine did not turn it off, so
+/// it asked with `marks=true` where the stores were made with it false (the key spec line of boots 3 and 4): a lookup could miss
+/// for a spec difference, not a coverage gap. The live store and the live draw lane (`DrawLane::live_shared`) both take their facts
+/// from here, so the live key spec equals the capture's for the same device by construction, and no old switch is read or set.
+pub fn store_key_facts() -> super::stagedecode::DeviceFacts {
+    super::stagedecode::DeviceFacts { marks: false, touch_test: false, marks_part: false, marks_held: false, ..super::stagedecode::DeviceFacts::of_device() }
+}
+
 impl SavedStore {
     /// The live engine's store: every key of every key list under the shared store `root` (no save, so no one list), with no
     /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
@@ -300,7 +311,7 @@ impl SavedStore {
         // The key spec this process asks the store with (a store miss is named with it: the saved stores were built with the
         // write-back marks off, `replay_cli.rs`, and this process reads the old front end's switches for them, `stagedecode.rs`
         // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
-        let f = super::stagedecode::DeviceFacts::of_device();
+        let f = store_key_facts();
         crate::info!(
             "NFRAME LIVE store key spec: marks={} marks_untouched={} touch_test={} marks_part={} marks_held={} barycentric={} subgroup_partitioned={} max_push={}",
             f.marks, f.marks_untouched, f.touch_test, f.marks_part, f.marks_held, f.barycentric, f.subgroup_partitioned, f.max_push
@@ -435,6 +446,26 @@ impl ShaderStore for SavedStore {
 mod tests {
     use super::*;
     use crate::gpu::native_frame::compute::{ComputeSpec, refusal};
+
+    /// The live engine's key spec and the store capture's agree for every field, whatever the process's old switches say: with the
+    /// write-back switch ON (as a live process has it) `store_key_facts` is what the capture makes keys with (the switch off, then
+    /// `of_device`), and the marks are off.
+    #[test]
+    fn the_live_key_spec_is_the_one_the_capture_makes() {
+        use crate::gpu::native_frame::stagedecode::DeviceFacts;
+        assert!(crate::gpu::tune::set("write_marks", 1));
+        let live = store_key_facts();
+        let on = DeviceFacts::of_device();
+        // What the capture's two lines do (`replay_cli` and the whole-game tool's `device_for_keys`).
+        assert!(crate::gpu::tune::set("write_marks", 0));
+        let capture = DeviceFacts::of_device();
+        assert!(crate::gpu::tune::set("write_marks", 1));
+        assert_eq!(live, capture);
+        assert_eq!(store_key_facts(), capture, "the live spec does not depend on the switch");
+        assert!(!live.marks && !live.touch_test && !live.marks_part && !live.marks_held, "no write-back marks in a native key spec");
+        // The fields the switch does not touch are the process's own, as in the capture.
+        assert_eq!((live.barycentric, live.max_push, live.marks_untouched), (on.barycentric, on.max_push, on.marks_untouched));
+    }
 
     #[test]
     fn a_refused_id_gives_its_name_and_an_unknown_id_stays_store_miss() {

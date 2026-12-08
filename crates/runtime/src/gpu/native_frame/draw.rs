@@ -2306,7 +2306,8 @@ impl DrawLane {
 
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
     pub fn live_shared() -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(true))))
+        // The live draws' key spec is the live store's (`savedstore::store_key_facts`), the one the capture makes keys with.
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
     }
 
     /// `--run-all` (the replay's test side): the stage preparation reads a word the save does not prove as the arena holds it, and

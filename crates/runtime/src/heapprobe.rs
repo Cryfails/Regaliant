@@ -89,6 +89,11 @@
 //!    records over the first bad node's block and over the bad link's block, oldest first, and says whether an alloc followed the last
 //!    free (a block handed out while still in the tree), a free had no alloc after it (the owner wrote after the free), or two frees
 //!    came with no alloc between (a double free).
+//!  - Round 10 part B (the Opus diagnosis after boot 10: the bad node's block header is overwritten, a write after free of an earlier
+//!    larger block and an overrun from the block below both fit): the first-bad-node report also reads the node's prev link
+//!    (`[node-0x10]`, the block below's header address by the game's own coalescing code at eboot+0x80332c), the size word found there,
+//!    whether that block's user area ends exactly at this header, and prints the ring's (or the probe's) records over the block below
+//!    with a verdict that reads a live block as normal. Only at the fault; reads only; nothing runs while the game runs.
 //!
 //! Cost. Off: nothing is hooked; the GPU-write sites read one relaxed flag per recorded write (a write the engine records, never
 //! per frame work of its own); the fault path reads it once. On: every call of the guest's free function pays the hook trampoline
@@ -1392,7 +1397,7 @@ fn ring_event_text(r: &[u64; 8], ago: &dyn Fn(u64) -> String) -> String {
 
 /// What the records of one block say, oldest first (`recs`: the alloc and free records of the block's user pointer, or, when it has
 /// none, the ones that overlap it): the last alloc against the last free, and any free that follows a free with no alloc between.
-fn ring_verdict(recs: &[[u64; 8]], exact: bool) -> Vec<String> {
+fn ring_verdict(recs: &[[u64; 8]], exact: bool, in_tree: bool) -> Vec<String> {
     let of = |k: u64| recs.iter().rposition(|r| r[1] & 0xff == k);
     let (last_alloc, last_free) = (of(EV_ALLOC), of(EV_FREE));
     let what = |i: usize| {
@@ -1403,8 +1408,15 @@ fn ring_verdict(recs: &[[u64; 8]], exact: bool) -> Vec<String> {
     let mut v = Vec::new();
     match (last_alloc, last_free) {
         (None, None) => v.push(format!("verdict: no alloc or free {scope} is held in the ring")),
-        (Some(a), Some(f)) if a > f => v.push(format!("verdict: an ALLOC {scope} came AFTER its last free ({}; the free: {}): the block was handed out while its node was still in the free tree (a double free, or a node the allocate did not remove)", what(a), what(f))),
-        (Some(a), None) => v.push(format!("verdict: an ALLOC {scope} and no free of it is held ({}): the block is in the free tree while handed out", what(a))),
+        (Some(a), Some(f)) if a > f && in_tree => v.push(format!("verdict: an ALLOC {scope} came AFTER its last free ({}; the free: {}): the block was handed out while its node was still in the free tree (a double free, or a node the allocate did not remove)", what(a), what(f))),
+        (Some(a), None) if in_tree => v.push(format!("verdict: an ALLOC {scope} and no free of it is held ({}): the block is in the free tree while handed out", what(a))),
+        (Some(a), Some(f)) if a > f => v.push(format!("verdict: the last event {scope} is an ALLOC ({}; the free before it: {}): the block was in use at the fault", what(a), what(f))),
+        (Some(a), None) => v.push(format!("verdict: the last event {scope} is an ALLOC ({}) and no free of it is held: the block was in use at the fault", what(a))),
+        (a, Some(f)) if !in_tree => v.push(format!(
+            "verdict: the last event {scope} is a FREE ({}) with no alloc after it{}: the block was free at the fault",
+            what(f),
+            a.map_or(String::new(), |a| format!(" (the alloc before it: {})", what(a)))
+        )),
         (a, Some(f)) => v.push(format!(
             "verdict: the last event {scope} is a FREE ({}) with no alloc after it{}: the block is rightly in the free tree, so whoever owned it kept writing after the free (or another owner's data landed on it)",
             what(f),
@@ -1442,6 +1454,12 @@ const RING_SHOW: usize = 40;
 /// it, each with thread, flip, callers and, for the deleter's, the flush that did it (its frame-done word, value and expected value);
 /// then the verdict (see `ring_verdict`). Reads only the ring.
 fn ring_evidence(out: &mut String, rp: &RingProbe, lo: u64, hi: u64, what: &str) {
+    ring_evidence_of(out, rp, lo, hi, what, true)
+}
+
+/// `ring_evidence`; `in_tree` says whether the block is expected in the free tree (the bad node's own block: the verdict reads its
+/// last alloc and free against that), or not (the block below it: a live block is normal, the verdict only says what its last event was).
+fn ring_evidence_of(out: &mut String, rp: &RingProbe, lo: u64, hi: u64, what: &str, in_tree: bool) {
     let now = tsc();
     let per_ms = ticks_per_ms_at(rp.tsc0, rp.at0, now);
     let ago = |t: u64| format!("{:.1} ms before the fault", now.wrapping_sub(t) as f64 / per_ms);
@@ -1478,7 +1496,7 @@ fn ring_evidence(out: &mut String, rp: &RingProbe, lo: u64, hi: u64, what: &str)
     let exact: Vec<[u64; 8]> = over.iter().filter(|r| r[2] == exact_ptr).copied().collect();
     let (recs, is_exact) = if exact.is_empty() { (&over, false) } else { (&exact, true) };
     let _ = writeln!(out, "      (* = exactly the user pointer {exact_ptr:#x}; the others overlap the range)");
-    for l in ring_verdict(recs, is_exact) {
+    for l in ring_verdict(recs, is_exact, in_tree) {
         let _ = writeln!(out, "      {l}");
     }
 }
@@ -1648,13 +1666,18 @@ fn report_at(off: u64, regs: &[u64; 16], out: &mut String) {
 /// The evidence about the block `[lo, hi)` (`lo` its header) in whatever mode is on: the probe's rings, the hook records alone, the
 /// memory-call trail; none of them on says so.
 fn block_ev(out: &mut String, p: Option<&Probe>, lo: u64, hi: u64, what: &str) {
+    block_ev_of(out, p, lo, hi, what, true)
+}
+
+/// `block_ev`; `in_tree` as for `ring_evidence_of` (the ring's verdict only; the probe's and the trail's text are unchanged).
+fn block_ev_of(out: &mut String, p: Option<&Probe>, lo: u64, hi: u64, what: &str, in_tree: bool) {
     if let Some(p) = p {
         block_evidence(out, p, lo, hi, what);
         return;
     }
     let ring = RING_PROBE.get().filter(|_| ring_on());
     if let Some(rp) = ring {
-        ring_evidence(out, rp, lo, hi, what);
+        ring_evidence_of(out, rp, lo, hi, what, in_tree);
     }
     if crate::memtrail::on() {
         trail_block(out, lo, hi, what);
@@ -1795,6 +1818,40 @@ fn first_bad_block(out: &mut String, p: Option<&Probe>, node: u64, depth: usize,
         }
     }
     block_ev(out, p, node - 0x10, node - 0x10 + ext, "bad block");
+    block_below(out, p, node);
+}
+
+/// The block below the node's block, found by the node's own prev link. The layout is the game's: the free's coalescing helper
+/// (eboot+0x8032b0) takes the block start in `rsi`, reads the size word at `[rsi+8]`, the next block's header at
+/// `rsi + 0x10 + (size & !7)` (0x8032c5, 0x8032ce) and the previous block by `mov rax,[rbx]` (0x80332c), whose size word it reads at
+/// `[rax+8]` (0x803333) and whose user pointer it passes on as `rax+0x10` (0x80334c). So `[node-0x10]` is the header address of the
+/// block below, whose user area must end exactly at this block's header. Prints that word, the size word it finds there, whether the
+/// two blocks meet, and the records over the block below (the ring or the probe's, as for the bad block). A writer that overran the
+/// block below, or one that wrote through a stale pointer of an earlier larger block, shows as a prev link or size word that is not a
+/// block, or a block below whose end is not this header. Only at the fault; reads only.
+fn block_below(out: &mut String, p: Option<&Probe>, node: u64) {
+    let this = node - 0x10;
+    let Some(prev) = rd(this) else {
+        let _ = writeln!(out, "    block below: the prev link [{this:#x}] is not readable");
+        return;
+    };
+    if prev < 0x1_0000 || prev & 7 != 0 || prev >= this || rd(prev + 8).is_none() {
+        let _ = writeln!(out, "    block below: the prev link [{this:#x}] = {prev:#x} is not the header address of a block before this one (not an aligned readable address below it): the block's header itself is not intact");
+        return;
+    }
+    let word = rd(prev + 8).unwrap_or(0);
+    let end = prev.wrapping_add(0x10).wrapping_add(word & !7);
+    let _ = writeln!(
+        out,
+        "    block below: prev link {prev:#x}; its size word [{:#x}] = {word:#x} (size {:#x}, flags {:#x}); its user area ends at {end:#x}: {}; {}",
+        prev + 8,
+        word & !7,
+        word & 7,
+        if end == this { "it ends exactly at this block's header (the two blocks meet)".to_string() } else { format!("this block's header is at {this:#x}: the two blocks do NOT meet ({:#x} apart)", this.wrapping_sub(end) as i64) },
+        page_text(prev)
+    );
+    dump64(out, prev);
+    block_ev_of(out, p, prev, prev + 0x18, "block below by its prev link", false);
 }
 
 /// Most nodes and most seconds the whole-tree walk spends.
@@ -2745,6 +2802,53 @@ mod tests {
         // Nothing over the range.
         let out = ev(0x2000_0000, 0x2000_0040);
         assert!(out.contains("none: no hooked alloc or free of the probed heap touched it") && out.contains("verdict: no alloc or free"), "{out}");
+    }
+
+    /// The block below the first bad node, found by the node's prev link (the game's layout: the previous block's header address at
+    /// `[block]`, its size word at `+8`, its user area ending at the next block's header): the link, the size word, whether the two
+    /// blocks meet, and the ring's records over it with a verdict that reads a live block as normal; and a prev link that is no
+    /// block says the header is not intact.
+    #[test]
+    fn the_block_below_is_found_by_the_prev_link_and_checked_against_the_header() {
+        let _m = MODE_LOCK.lock();
+        let mut mem = vec![0u64; 0x800];
+        let base = mem.as_mut_ptr() as u64;
+        let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
+        let rp = RING_PROBE.get_or_init(|| RingProbe { ev: Ring::new(8, 1 << 10), tsc0: tsc(), at0: std::time::Instant::now() });
+        RING_ON.store(true, Ordering::SeqCst);
+        // The bad node's block: header at base+0x6f0, user pointer base+0x700. The block below: header base+0x400, user pointer
+        // base+0x410, size 0x2e0 (its user area ends at base+0x6f0).
+        let (node, below) = (base + 0x700, base + 0x400);
+        put(&mut mem, node - 0x10, below);
+        put(&mut mem, below + 8, 0x2e0 | 1);
+        rp.ev.put(&[tsc(), EV_ALLOC | 5 << 8 | 40 << 32, below + 0x10, 0x2e1, 0xa1, 0xa2, 0xa3, 3]);
+        let mut out = String::new();
+        block_below(&mut out, None, node);
+        assert!(out.contains(&format!("block below: prev link {below:#x}; its size word [{:#x}] = 0x2e1 (size 0x2e0, flags 0x1)", below + 8)), "{out}");
+        assert!(out.contains("it ends exactly at this block's header (the two blocks meet)"), "{out}");
+        assert!(out.contains("records over the block below by its prev link") && out.contains("alloc  user pointer") && out.contains("callers 0xa1 <- 0xa2 <- 0xa3"), "{out}");
+        assert!(out.contains("verdict: the last event of exactly this user pointer is an ALLOC (flip 40, thread 5") && out.contains("the block was in use at the fault"), "{out}");
+        assert!(!out.contains("free tree"), "a live block below is normal: {out}");
+        // The size word is wrong (an overrun or a stale writer changed it): the blocks do not meet, said with the distance.
+        put(&mut mem, below + 8, 0x2a0 | 1);
+        let mut out = String::new();
+        block_below(&mut out, None, node);
+        assert!(out.contains("the two blocks do NOT meet (0x40 apart)"), "{out}");
+        // The block below was freed last: it was free at the fault.
+        rp.ev.put(&[tsc(), EV_FREE | 9 << 8 | 43 << 32, below + 0x10, 0x2e1, 0xf1, 0xf2, 0xf3, 4]);
+        let mut out = String::new();
+        block_below(&mut out, None, node);
+        assert!(out.contains("is a FREE (flip 43, thread 9") && out.contains("the block was free at the fault"), "{out}");
+        // A prev link that is no block (two floats, a pointer above the node): the header itself is not intact.
+        put(&mut mem, node - 0x10, f32::to_bits(1.42) as u64 | (f32::to_bits(74.7) as u64) << 32);
+        let mut out = String::new();
+        block_below(&mut out, None, node);
+        assert!(out.contains("is not the header address of a block before this one") && out.contains("the block's header itself is not intact"), "{out}");
+        put(&mut mem, node - 0x10, node + 0x40);
+        let mut out = String::new();
+        block_below(&mut out, None, node);
+        assert!(out.contains("is not the header address of a block before this one"), "{out}");
+        RING_ON.store(false, Ordering::SeqCst);
     }
 
     /// The whole-tree walk (a fault at an instruction that names no size): the first node that fails its checks in pre-order, a node

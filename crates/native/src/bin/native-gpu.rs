@@ -50,10 +50,11 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards] [<game folder>]` (diagnosis): the
-//!   compute programs with those hashes translated in each form (`nolock`: without lockstep
-//!   mode, `noguards`: without lane-guard branches; a comma list combines them, `+` between
-//!   forms), each pipeline made with the driver's statistics captured
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg] [<game folder>]`
+//!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
+//!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
+//!   subgroup; a comma list combines them, `+` between forms), each pipeline made with the
+//!   driver's statistics captured
 //!   (VK_KHR_pipeline_executable_properties): its registers, instructions and memory as the driver
 //!   reports them, beside the module's words. The translator's forms judged without the game.
 
@@ -782,6 +783,9 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     if has("noguards") {
                         q.spec.lane_guards = false;
                     }
+                    if has("wavesg") {
+                        q.spec.wave_sg = true;
+                    }
                     let (out, _) = match native::compile::compile(&q) {
                         Ok(x) => x,
                         Err(e) => {
@@ -808,7 +812,7 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     match r {
                         Ok(v) => {
                             let pipe = v[0];
-                            let mut parts = vec![format!("{} words", out.spirv.len()), format!("lockstep {}", out.lockstep), format!("made in {:.2} s", dt.as_secs_f64())];
+                            let mut parts = vec![format!("{} words", out.spirv.len()), format!("lockstep {}", out.lockstep), format!("one subgroup {}", out.wave_sg), format!("made in {:.2} s", dt.as_secs_f64())];
                             let execs = unsafe { ep.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(pipe)) }.unwrap_or_default();
                             for (i, x) in execs.iter().enumerate() {
                                 let stats = unsafe { ep.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(pipe).executable_index(i as u32)) }.unwrap_or_default();

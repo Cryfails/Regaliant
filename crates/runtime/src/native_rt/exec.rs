@@ -2357,6 +2357,9 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     spec.cs_rsrc2 = rsrc2;
     apply_classes(&mut spec, classes);
     spec.wave64 = wave64;
+    // (The programs lockstep mode takes run each wave as one subgroup where every compute
+    // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10.)
+    spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed);
     // (Alone mode's exact write-backs: its stores set their dwords' bits, NATIVE-DESIGN.md 7k.)
     exact_marks(&mut spec, partitioned);
     spec
@@ -19147,7 +19150,7 @@ fn run(rx: Receiver<Msg>) {
         ::native::store::set_device_for_store();
     }
     let ex = match ::native::gpu::Gpu::new().and_then(|mut g| {
-        crate::info!("native exec: the Vulkan devices: {}; the executor's: {}", g.devices, g.name);
+        crate::info!("native exec: the Vulkan devices: {}; the executor's: {}; the wave as one subgroup (NATIVE-DESIGN.md 10): {}", g.devices, g.name, if ::native::gpu::WAVE_SG.load(Ordering::Relaxed) { "on" } else { "off" });
         // (Its pipelines kept in the checkout's local-data, never a player's folder: a new area's
         // first checked frame made ~125 of them in 136 s after a driver update.)
         if crate::paths().root.is_some() {

@@ -351,6 +351,12 @@ pub struct Spec {
     /// data, so that two waves of 32 lanes give what one of 64 gives. The
     /// runtime decides per program (its list of verified programs).
     pub sg_waves: bool,
+    /// Compute: a single-wave program lockstep mode takes runs as one subgroup of 32 invocations
+    /// (the wave as one subgroup, NATIVE-DESIGN.md 10), invocation s emulating lanes s and s + 32
+    /// of a wave64: wave-mask mode with complete masks by subgroup ballots, lane reads by
+    /// shuffles, LDS ordered by subgroup barriers, no workgroup memory of its own. For devices
+    /// whose subgroups are 32 wide; the workgroup is then 32 invocations (`Output::wave_sg`).
+    pub wave_sg: bool,
     /// Compute: wave-aggregated appends done per subgroup ([`Appends`]),
     /// when all of the program's are of that form (the runtime sets it for
     /// programs with one, `has_append`).
@@ -667,6 +673,9 @@ impl std::hash::Hash for Spec {
         if self.dyn_classes {
             0x4459_4E43u32.hash(state);
         }
+        if self.wave_sg {
+            0x5741_5653u32.hash(state);
+        }
     }
 }
 
@@ -848,6 +857,9 @@ pub struct Output {
     pub wave_masks: bool,
     /// Wave-mask mode per subgroup (`Spec::sg_waves`).
     pub sg_waves: bool,
+    /// The wave as one subgroup (`Spec::wave_sg`): the workgroup is 32 invocations, which the
+    /// device must run as one subgroup.
+    pub wave_sg: bool,
     /// Wave-aggregated appends done per subgroup ([`Appends`]).
     pub sg_appends: u32,
     /// Instructions known active (`Spec::known_active`).
@@ -1122,6 +1134,17 @@ pub(crate) struct T<'a> {
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
     /// mask, and its position in that dword.
     pub own_bit: Option<(Word, Word)>,
+    /// The wave as one subgroup (`Spec::wave_sg`): the lanes each invocation emulates (1, or 2
+    /// for a wave64 of more than 32 threads), the half being translated, and each half's
+    /// `own_bit` and lane index. `half_fixed`: a lane-guarded run being emitted for one half.
+    /// `w2_waves`: the group's waves, each one subgroup of 32 invocations.
+    pub w2: bool,
+    pub halves: u32,
+    pub w2_waves: u32,
+    pub half: u32,
+    pub own_bits: [Option<(Word, Word)>; 2],
+    pub lane_ids: [Option<Word>; 2],
+    pub half_fixed: bool,
     pub warnings: Vec<String>,
     pub params: u32,
     pub mrt_mask: u32,
@@ -1232,10 +1255,122 @@ impl<'a> T<'a> {
         }
     }
     fn vreg_ptr(&mut self, idx: u32) -> R<Word> {
+        // (The wave as one subgroup: the half's own file.)
+        let idx = idx + 256 * self.half;
         match self.vregs.get(idx as usize) {
             Some(&v) => Ok(v),
             None => self.reg_ptr(self.vgpr, idx),
         }
+    }
+    /// The first element of the half's VGPR file in the register array (relative addressing).
+    pub fn vgpr_base(&self) -> u32 {
+        256 * self.half
+    }
+    /// VGPR `idx` of half `h` (the wave as one subgroup: a lane read of another half's lanes).
+    pub fn vreg_of(&mut self, idx: u32, h: u32) -> R<Word> {
+        let i = (idx & 255) + 256 * h;
+        let p = match self.vregs.get(i as usize) {
+            Some(&v) => v,
+            None => self.reg_ptr(self.vgpr, i)?,
+        };
+        e(self.b.load(self.t.u32, None, p, None, []))
+    }
+    /// The half translated next (the wave as one subgroup): its VGPRs, lane index and bit.
+    pub fn set_half(&mut self, h: u32) {
+        if self.half == h {
+            return;
+        }
+        self.half = h;
+        self.own_bit = self.own_bits[h as usize];
+        self.lane_id = self.lane_ids[h as usize];
+        self.active_cache = None;
+        self.reset_vcache();
+    }
+    /// The subgroup's ballot of `c` (bits 0-31: the half's lanes).
+    pub fn sg_ballot_word(&mut self, c: Word) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformBallot);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let b = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, c))?;
+        e(self.b.composite_extract(self.t.u32, None, b, [0]))
+    }
+    /// A lane mask's write to `sdst` (VCC, an SGPR pair or EXEC; a null destination keeps
+    /// neither word). Its high word written in wave64 or when `hi_always` (v_cmpx's EXEC),
+    /// and in the wave as one subgroup only the half's own word.
+    pub fn set_mask(&mut self, sdst: u32, lo: Word, hi: Word, hi_always: bool) -> R<()> {
+        if sdst == crate::OP_NULL as u32 {
+            return Ok(());
+        }
+        if self.w2 && self.halves == 2 {
+            return self.set_sreg(sdst + self.half, if self.half == 0 { lo } else { hi });
+        }
+        self.set_sreg(sdst, lo)?;
+        if self.spec.wave64 || hi_always {
+            self.set_sreg(sdst + 1, hi)?;
+        }
+        Ok(())
+    }
+    /// v_readlane (the wave as one subgroup): VGPR operand `op`'s value in lane `lane` of the
+    /// wave, by a shuffle from either half.
+    pub fn wave_read_w2(&mut self, ins: &Inst, op: u16, lane: Word) -> R<Word> {
+        if op < 256 {
+            return self.operand(ins, op);
+        }
+        let u = self.t.u32;
+        let bt = self.t.bool_;
+        self.b.capability(Capability::GroupNonUniformShuffle);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let k31 = self.u(31);
+        let l = e(self.b.bitwise_and(u, None, lane, k31))?;
+        let k32 = self.u(32);
+        let hb = e(self.b.bitwise_and(u, None, lane, k32))?;
+        let z = self.u(0);
+        let hi = e(self.b.i_not_equal(bt, None, hb, z))?;
+        let v0 = self.vreg_of((op - 256) as u32, 0)?;
+        let x0 = e(self.b.group_non_uniform_shuffle(u, None, sg, v0, l))?;
+        let x1 = if self.halves == 2 {
+            let v1 = self.vreg_of((op - 256) as u32, 1)?;
+            e(self.b.group_non_uniform_shuffle(u, None, sg, v1, l))?
+        } else {
+            z
+        };
+        if !self.spec.wave64 {
+            return Ok(x0);
+        }
+        e(self.b.select(u, None, hi, x1, x0))
+    }
+    /// v_readfirstlane (the wave as one subgroup): VGPR operand `op`'s value in the first lane
+    /// EXEC holds (lane 0 when it holds none), by a shuffle from its half.
+    pub fn wave_read_first_w2(&mut self, ins: &Inst, op: u16) -> R<Word> {
+        if op < 256 {
+            return self.operand(ins, op);
+        }
+        let u = self.t.u32;
+        let bt = self.t.bool_;
+        self.b.capability(Capability::GroupNonUniformShuffle);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let z = self.u(0);
+        let lo = self.sreg(crate::OP_EXEC_LO as u32)?;
+        let any_lo = e(self.b.i_not_equal(bt, None, lo, z))?;
+        let lsb = self.glsl1(self.t.i32, spirv::GlslStd450Op::FindILsb, lo)?;
+        let lsb = self.to_u(lsb)?;
+        let first = e(self.b.select(u, None, any_lo, lsb, z))?;
+        let v0 = self.vreg_of((op - 256) as u32, 0)?;
+        let x0 = e(self.b.group_non_uniform_shuffle(u, None, sg, v0, first))?;
+        if self.halves == 1 {
+            return Ok(x0);
+        }
+        let hi = self.sreg(crate::OP_EXEC_HI as u32)?;
+        let any_hi = e(self.b.i_not_equal(bt, None, hi, z))?;
+        let lsb = self.glsl1(self.t.i32, spirv::GlslStd450Op::FindILsb, hi)?;
+        let lsb = self.to_u(lsb)?;
+        let k31 = self.u(31);
+        let first = e(self.b.bitwise_and(u, None, lsb, k31))?;
+        let v1 = self.vreg_of((op - 256) as u32, 1)?;
+        let x1 = e(self.b.group_non_uniform_shuffle(u, None, sg, v1, first))?;
+        let none_lo = e(self.b.logical_not(bt, None, any_lo))?;
+        let use_hi = e(self.b.logical_and(bt, None, none_lo, any_hi))?;
+        e(self.b.select(u, None, use_hi, x1, x0))
     }
 
     /// Raw 32-bit value of a scalar register slot (0..127; NULL reads 0).
@@ -1368,6 +1503,19 @@ impl<'a> T<'a> {
         }
         let act = self.active()?;
         let c = e(self.b.logical_and(self.t.bool_, None, c, act))?;
+        if self.w2 {
+            // The wave as one subgroup: the half's word, complete (a subgroup ballot) where the
+            // mask may be read whole, else this lane's bit alone; `set_mask` writes that word.
+            let w = if self.complete.contains(&pc) {
+                self.sg_ballot_word(c)?
+            } else {
+                let (_, sh) = self.own_bit.ok_or("the wave as one subgroup without its lane's bit")?;
+                let one = self.u(1);
+                let bit = e(self.b.shift_left_logical(u, None, one, sh))?;
+                e(self.b.select(u, None, c, bit, z))?
+            };
+            return Ok(if self.half == 0 { (w, z) } else { (z, w) });
+        }
         match self.own_bit {
             Some(_) if self.complete.contains(&pc) => {
                 if self.sg_waves {
@@ -1970,11 +2118,34 @@ impl<'a> T<'a> {
         Ok(())
     }
 
+    /// Subgroup barrier ordering workgroup memory (the wave as one subgroup: the wave's lanes).
+    pub fn subgroup_barrier(&mut self) -> R<()> {
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        let wg = self.u(spirv::Scope::Workgroup as u32);
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        ok(self.b.control_barrier(sg, wg, sem))?;
+        self.lds_state = 0;
+        Ok(())
+    }
+
     /// Orders an LDS access after other lanes' earlier accesses, as lockstep
     /// hardware lanes are: a barrier before a read that follows writes, or a
     /// write that follows any access, since the last barrier.
     pub fn lds_order(&mut self, pc: u32, write: bool) -> R<()> {
         if self.spec.stage != Stage::Compute {
+            return Ok(());
+        }
+        if self.w2 {
+            // The wave as one subgroup: the instruction ordered once (its halves' accesses
+            // follow each other in every invocation), by a subgroup barrier.
+            if self.half > 0 {
+                return Ok(());
+            }
+            let need = if write { self.lds_state != 0 } else { self.lds_state & 2 != 0 };
+            if need {
+                self.subgroup_barrier()?;
+            }
+            self.lds_state |= if write { 2 } else { 1 };
             return Ok(());
         }
         if !self.uniformity.is_uniform(pc) {
@@ -2750,13 +2921,18 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         },
     };
     let (lockstep, one_wave) = lockstep_mode(spec, code, &sg.ballots);
+    // The wave as one subgroup (`Spec::wave_sg`) for the programs lockstep mode takes: each wave
+    // one subgroup in wave-mask mode, the appends exact, no subgroup waves. With several waves
+    // the LDS is ordered within each wave, and across waves by their s_barriers only, as on the
+    // hardware.
+    let w2 = spec.wave_sg && lockstep && spec.stage == Stage::Compute;
     // Wave-mask mode for a single wave that reads a lane mask as a value
     // (a ballot it stores or counts); one that reads none runs on votes, as
     // several waves do: each vote one workgroup barrier at a lane-dependent
     // branch, `masked_skip` sparing most, against a ballot at every compare
     // whose mask reaches EXEC or a branch (single-wave passes 2.2x faster at
     // most, the same shots: FINDINGS.md 2026-11-03 early morning).
-    let wave_masks = lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots);
+    let wave_masks = w2 || (lockstep && one_wave && wave_masks_wanted(spec.code_base) && crate::wavemask::reads_mask_values_except(code, spec.wave64, &sg.ballots));
     // (In wave-mask mode the appends are exact.)
     let sg_why = if wave_masks && !sg.leaders.is_empty() { Some("other masks read as values") } else { sg_why };
     let sg = if wave_masks { Appends::default() } else { sg };
@@ -2770,7 +2946,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     } else {
         sg_waves_refusal(spec, code, structured)
     };
-    let sg_waves = sg_waves_asked && sg_waves_why.is_none();
+    let sg_waves = sg_waves_asked && sg_waves_why.is_none() && !w2;
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
@@ -2859,6 +3035,13 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         sg_waves,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
+        w2,
+        halves: if w2 && spec.wave64 && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 32 { 2 } else { 1 },
+        w2_waves: if w2 { spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>().div_ceil(if spec.wave64 { 64 } else { 32 }) } else { 1 },
+        half: 0,
+        own_bits: [None, None],
+        lane_ids: [None, None],
+        half_fixed: false,
         warnings: Vec::new(),
         params: 0,
         mrt_mask: 0,
@@ -3089,7 +3272,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.b.type_array(tr.t.u32, n)
     };
     let arr_v = {
-        let n = tr.u(256);
+        let n = tr.u(256 * tr.halves);
         tr.b.type_array(tr.t.u32, n)
     };
     let p_arr_s = tr.b.type_pointer(None, StorageClass::Function, arr_s);
@@ -3103,7 +3286,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     } else {
         let z = tr.u(0);
         tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
-        tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
+        tr.vregs = (0..256 * tr.halves).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
@@ -3129,8 +3312,8 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         tr.known_active = active::known_active(code, spec.wave64, &tr.sg);
     }
     if tr.lockstep {
-        // (Subgroup waves vote nowhere: no workgroup memory.)
-        if !tr.sg_waves {
+        // (Subgroup waves and the wave as one subgroup vote nowhere: no workgroup memory.)
+        if !tr.sg_waves && !tr.w2 {
             let z = tr.u(0);
             tr.vote_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z)));
             let len = tr.u(6);
@@ -3316,7 +3499,15 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         mem::preload_addresses(&mut tr)?;
     }
     mem::stage_inputs(&mut tr)?;
-    if tr.wave_masks {
+    if tr.w2 {
+        // The wave as one subgroup: lane s of the low dword, lane s + 32 of the high.
+        let s = tr.subgroup_lane()?;
+        for h in 0..2 {
+            let in_hi = tr.bool_c(h == 1);
+            tr.own_bits[h] = Some((in_hi, s));
+        }
+        tr.own_bit = tr.own_bits[0];
+    } else if tr.wave_masks {
         let lane = tr.lane()?;
         let k32 = tr.u(32);
         let k31 = tr.u(31);
@@ -3417,6 +3608,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
+        Stage::Compute if tr.w2 => {
+            tr.b.execution_mode(func, ExecutionMode::LocalSize, [32 * tr.w2_waves, 1, 1]);
+        }
         Stage::Compute => {
             let l = spec.cs_local_size;
             tr.b.execution_mode(func, ExecutionMode::LocalSize, [l[0].max(1), l[1].max(1), l[2].max(1)]);
@@ -3429,7 +3623,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;
     let sgpr_pc = if batched { Some(sgpr_pc_offset(spec.stage)) } else { spec.sgpr_pc };
-    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
+    Ok(Output { spirv, bindings: tr.bindings, params: tr.params, mrt_mask: tr.mrt_mask, param_mask, writes_depth: tr.out_depth.is_some(), warnings: tr.warnings, sgpr_pc, batched, masked_skips: tr.masked_skips, lockstep: tr.lockstep, wave_masks: tr.wave_masks, sg_waves: tr.sg_waves, wave_sg: tr.w2, sg_appends: tr.sg.leaders.len() as u32, known_active: tr.known_active.len() as u32, unchecked_res: tr.unchecked_res, in_mask: tr.in_locs, bary_gs: tr.bary_io })
 }
 
 /// Wave-mask mode for the shader at `addr` (diagnosis: `DS_WAVEMASK=0`
@@ -3714,9 +3908,11 @@ fn branch_cond(tr: &mut T, ins: &Inst, before: &[Inst]) -> R<Option<Word>> {
 
 /// Starts of the sync blocks of a compute program outside lockstep mode:
 /// uniform blocks with an instruction that may place a workgroup barrier
-/// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane).
+/// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane). The wave as one
+/// subgroup with several waves: its s_barrier blocks (each wave's path there its own).
 fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
-    if tr.spec.stage != Stage::Compute || tr.lockstep {
+    let w2_waves = tr.w2 && tr.w2_waves > 1;
+    if tr.spec.stage != Stage::Compute || (tr.lockstep && !w2_waves) {
         return Vec::new();
     }
     let starts: Vec<u32> = block_starts(code).into_iter().collect();
@@ -3725,6 +3921,7 @@ fn sync_starts(tr: &T, code: &[Inst]) -> Vec<u32> {
     }
     let barrier = |i: &Inst| match i.base_name() {
         Some("s_barrier") => true,
+        _ if w2_waves => false,
         Some("v_readlane_b32" | "v_readfirstlane_b32") => tr.spec.wave64,
         _ => i.enc == Enc::Ds && !i.ds_gds() && !matches!(i.name(), Some("ds_swizzle_b32" | "ds_bpermute_b32" | "ds_permute_b32")),
     };
@@ -3847,7 +4044,6 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                 j += 1;
             }
             if j - k >= LANE_GUARD_MIN {
-                let act = tr.active()?;
                 let run = &code[k..j];
                 let mut body = |tr: &mut T| {
                     tr.reset_vcache();
@@ -3857,10 +4053,23 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
                     tr.reset_vcache();
                     r
                 };
-                if act == tr.bool_c(true) {
-                    body(tr)?;
-                } else {
-                    tr.guarded(act, &mut body)?;
+                // (The wave as one subgroup: the run once for each half, under its lane's bit.)
+                let halves = if tr.w2 { tr.halves } else { 1 };
+                for h in 0..halves {
+                    if tr.w2 {
+                        tr.set_half(h);
+                        tr.half_fixed = true;
+                    }
+                    let act = tr.active()?;
+                    if act == tr.bool_c(true) {
+                        body(tr)?;
+                    } else {
+                        tr.guarded(act, &mut body)?;
+                    }
+                }
+                if tr.w2 {
+                    tr.half_fixed = false;
+                    tr.set_half(0);
                 }
                 guarded_until = j;
                 next_pc = code.get(j).map(|n| n.pc).unwrap_or(PC_EXIT);
@@ -4417,7 +4626,29 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     Ok(())
 }
 
+/// Whether the wave as one subgroup translates `ins` once for each half: vector instructions
+/// but the lane reads that write an SGPR (translated once, reading both halves).
+fn per_half(ins: &Inst) -> bool {
+    match ins.enc {
+        Enc::Sop2 | Enc::Sop1 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem => false,
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 | Enc::Vop3p => !matches!(ins.base_name(), Some("v_readlane_b32" | "v_readfirstlane_b32")),
+        _ => true,
+    }
+}
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
+    if tr.w2 && tr.halves == 2 && !tr.half_fixed && per_half(ins) {
+        for h in 0..2 {
+            tr.set_half(h);
+            translate_inst_half(tr, ins)?;
+        }
+        tr.set_half(0);
+        return Ok(());
+    }
+    translate_inst_half(tr, ins)
+}
+
+fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
     translate_one(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
@@ -4607,6 +4838,7 @@ impl Spec {
             lane_votes,
             lockstep_off,
             sg_waves,
+            wave_sg,
             sg_appends,
             known_active,
             hw_bounds,
@@ -4666,6 +4898,7 @@ impl Spec {
             *pt_linear,
             *marks_call,
             *dyn_classes,
+            *wave_sg,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4929,6 +5162,7 @@ impl Spec {
             pt_linear: f(31),
             outlier,
             dyn_classes: f(33),
+            wave_sg: f(34),
         })
     }
 }
@@ -5005,6 +5239,7 @@ mod tests {
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
         s.dyn_classes = b();
+        s.wave_sg = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5096,6 +5331,7 @@ mod tests {
             pt_linear: false,
             outlier: None,
             dyn_classes: false,
+            wave_sg: false,
         }
     }
 

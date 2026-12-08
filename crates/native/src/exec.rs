@@ -386,6 +386,8 @@ pub struct Pipe {
     /// Made in the translator's batched compute mode (`Spec::batched`): its direct dispatches of
     /// one row join a run (`CsRun`), any other gets `BATCH_SINGLE` with its record's offset.
     pub batched: bool,
+    /// Translated with the wave as one subgroup (`Spec::wave_sg`): 32 invocations a workgroup.
+    pub wave_sg: bool,
     /// Its set's bindings (lane 0's written-bit map at `marks_at`), and lane 1's set binding lane
     /// 1's map, made at its first dispatch there (`Exec::lane_set`).
     binds: Vec<(u32, vk::DescriptorType, vk::Buffer, u64)>,
@@ -450,6 +452,7 @@ pub struct Built {
     marked: bool,
     heavy: usize,
     batched: bool,
+    wave_sg: bool,
 }
 
 /// A program's compute pipeline (`spec` carries its group size, RSRC2 and wave size): its native
@@ -532,10 +535,11 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
             made_in: t.elapsed(),
             translated_in,
             cpu_in: Duration::ZERO,
-            modes: format!("lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }),
+            modes: format!("lockstep {}, wave masks {}, subgroup waves {}, the wave as one subgroup {}, subgroup appends {}, known active {}; warnings: {}", out.lockstep, out.wave_masks, out.sg_waves, out.wave_sg, out.sg_appends, out.known_active, if out.warnings.is_empty() { "none".to_string() } else { out.warnings.join("; ") }),
             marked,
             heavy,
             batched: spec.batched,
+            wave_sg: out.wave_sg,
         }),
         Err(e) => {
             unsafe {
@@ -1939,7 +1943,7 @@ impl Exec {
     pub fn pipe_from(&self, b: Built) -> Result<Pipe, String> {
         use rdna::translate::BindingKind as K;
         self.gpu.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        let Built { pipeline, layout, set_layout, bindings, made_in, translated_in, modes, marked, heavy, batched, .. } = b;
+        let Built { pipeline, layout, set_layout, bindings, made_in, translated_in, modes, marked, heavy, batched, wave_sg, .. } = b;
         let destroy = |g: &Gpu| unsafe {
             g.device.destroy_pipeline(pipeline, None);
             g.device.destroy_pipeline_layout(layout, None);
@@ -1973,7 +1977,7 @@ impl Exec {
                 return Err(e);
             }
         };
-        Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy, batched, modes, binds, marks_at, set1: std::cell::OnceCell::new() })
+        Ok(Pipe { pipeline, layout, set_layout, pool, set, made_in, translated_in, marked, heavy, batched, wave_sg, modes, binds, marks_at, set1: std::cell::OnceCell::new() })
     }
 
     /// A pipeline built by `build_compute` and never used, destroyed (the executor's thread).

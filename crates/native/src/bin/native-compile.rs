@@ -5,6 +5,8 @@
 //! failures to local-data/native/ (the game's facts stay in local-data);
 //! `--write` also keeps the modules there. `--dyn`: the dynamic forms (`Spec::dyn_classes`) of
 //! the programs with images they never sample, the others counted as not compiled.
+//! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
+//! runtime's default where every compute subgroup of the device is 32 wide).
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -38,12 +40,15 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let (mut threads, mut write, mut only, mut root) = (6usize, None::<std::path::PathBuf>, None::<String>, None::<std::path::PathBuf>);
     let mut dynamic = false;
+    // (`--wavesg`: every program translated with the wave as one subgroup, `Spec::wave_sg`.)
+    let mut wavesg = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
             "--write" => write = args.next().map(std::path::PathBuf::from),
             "--only" => only = args.next(),
             "--dyn" => dynamic = true,
+            "--wavesg" => wavesg = true,
             // (Read below, with its hash.)
             "--inspect" | "--probe" => {
                 args.next();
@@ -73,6 +78,7 @@ fn main() {
                         return;
                     }
                 };
+                pp.spec.wave_sg |= wavesg;
                 // (`--probe <pc>:<register>[:s]`: the translator's probe, as the executor's
                 // `DS_NATIVE_EXEC_PROBE` gives it.)
                 if let Some(pr) = std::env::args().skip_while(|a| a != "--probe").nth(1) {
@@ -89,7 +95,7 @@ fn main() {
                 println!("table loads: {:?}", pp.plan.table_loads.keys().collect::<Vec<_>>());
                 match native::compile::compile(&pp) {
                     Ok((out, lay)) => {
-                        println!("translated: {} words, lockstep {}, wave masks {}, subgroup waves {}, subgroup appends {}, masked skips {}, handles {}", out.spirv.len(), out.lockstep, out.wave_masks, out.sg_waves, out.sg_appends, out.masked_skips, lay.handles.len());
+                        println!("translated: {} words, lockstep {}, wave masks {}, subgroup waves {}, the wave as one subgroup {}, subgroup appends {}, masked skips {}, handles {}", out.spirv.len(), out.lockstep, out.wave_masks, out.sg_waves, out.wave_sg, out.sg_appends, out.masked_skips, lay.handles.len());
                         for w in &out.warnings {
                             println!("warning: {w}");
                         }
@@ -147,6 +153,7 @@ fn main() {
                     let kind = o.kind().name();
                     let key = (origin.to_string(), kind.clone());
                     let res = native::compile::prepare(p).and_then(|mut pp| {
+                        pp.spec.wave_sg |= wavesg;
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
                             if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {

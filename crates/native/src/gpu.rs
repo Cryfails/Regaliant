@@ -224,6 +224,12 @@ static SPARSE_SYS: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomi
 /// The refusals on purpose so far (`alloc`).
 pub static REFUSED_ON_PURPOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The wave as one subgroup (`rdna::translate::Spec::wave_sg`, NATIVE-DESIGN.md 10) for the
+/// programs lockstep mode takes: on where every compute subgroup of the device is 32 wide (its
+/// least and largest subgroup sizes 32) with ballots and shuffles in compute shaders,
+/// `DS_NATIVE_WAVESG=0` off. Set by `Gpu::new`, read by the runtime's compute specs.
+pub static WAVE_SG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The device-local memory types, a bit each (`alloc`).
 static LOCAL_TYPES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1683,9 +1689,18 @@ impl Gpu {
             .ok_or("no graphics and compute queue")? as u32;
         // Features: what the device offers of what the modules use.
         let mut s11 = vk::PhysicalDeviceVulkan11Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut s11);
+        let mut s13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut s11).push_next(&mut s13);
         unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
         let subgroup_size = s11.subgroup_size;
+        let sg_ops = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::SHUFFLE;
+        let wave_sg = subgroup_size == 32
+            && s13.min_subgroup_size == 32
+            && s13.max_subgroup_size == 32
+            && s11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+            && s11.subgroup_supported_operations.contains(sg_ops)
+            && std::env::var("DS_NATIVE_WAVESG").ok().as_deref() != Some("0");
+        WAVE_SG.store(wave_sg, std::sync::atomic::Ordering::Relaxed);
         let mut have11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut have12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut have13 = vk::PhysicalDeviceVulkan13Features::default();

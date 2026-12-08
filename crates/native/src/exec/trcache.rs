@@ -255,7 +255,7 @@ fn encode(o: &Output) -> Option<Vec<u8>> {
         let (c, i) = kind_code(b.kind);
         w.extend_from_slice(&[b.binding, c, i]);
     }
-    w.extend_from_slice(&[o.params, o.mrt_mask, o.param_mask, o.writes_depth as u32, o.sgpr_pc.is_some() as u32, o.sgpr_pc.unwrap_or(0), o.batched as u32, o.masked_skips, o.lockstep as u32, o.wave_masks as u32, o.sg_waves as u32, o.sg_appends, o.known_active, o.unchecked_res as u32, (o.unchecked_res >> 32) as u32, o.in_mask]);
+    w.extend_from_slice(&[o.params, o.mrt_mask, o.param_mask, o.writes_depth as u32, o.sgpr_pc.is_some() as u32, o.sgpr_pc.unwrap_or(0), o.batched as u32, o.masked_skips, o.lockstep as u32, o.wave_masks as u32, o.sg_waves as u32 | (o.wave_sg as u32) << 1, o.sg_appends, o.known_active, o.unchecked_res as u32, (o.unchecked_res >> 32) as u32, o.in_mask]);
     w.push(MAGIC);
     Some(w.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
@@ -305,7 +305,9 @@ fn decode(b: &[u8]) -> Option<Output> {
         masked_skips: s[7],
         lockstep: s[8] != 0,
         wave_masks: s[9] != 0,
-        sg_waves: s[10] != 0,
+        // (Bit 1: the wave as one subgroup.)
+        sg_waves: s[10] & 1 != 0,
+        wave_sg: s[10] & 2 != 0,
         sg_appends: s[11],
         known_active: s[12],
         unchecked_res: s[13] as u64 | (s[14] as u64) << 32,

@@ -200,6 +200,8 @@ fn unsupported(tr: &mut T, ins: &Inst) {
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
         "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
+        // (The wave as one subgroup: one wave's barrier orders its own lanes only.)
+        "s_barrier" if tr.w2 && tr.w2_waves == 1 => tr.subgroup_barrier()?,
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
                 let wg = tr.u(spirv::Scope::Workgroup as u32);
@@ -1330,11 +1332,7 @@ fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
 /// pair (VCC or an explicit destination; one SGPR in wave32).
 fn write_mask(tr: &mut T, ins: &Inst, sdst: u16, c: Word) -> R<()> {
     let (lo, hi) = tr.lane_mask(ins.pc, c)?;
-    tr.set_sreg(sdst as u32, lo)?;
-    if tr.spec.wave64 {
-        tr.set_sreg(sdst as u32 + 1, hi)?;
-    }
-    Ok(())
+    tr.set_mask(sdst as u32, lo, hi, false)
 }
 
 /// Lane bit of a mask operand (VCC or an SGPR pair).
@@ -1600,8 +1598,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
         if is_x {
             // gfx10: v_cmpx writes EXEC only.
             let (lo, hi) = tr.lane_mask(ins.pc, c)?;
-            tr.set_sreg(OP_EXEC_LO as u32, lo)?;
-            tr.set_sreg(OP_EXEC_HI as u32, hi)?;
+            tr.set_mask(OP_EXEC_LO as u32, lo, hi, true)?;
         } else {
             write_mask(tr, ins, v.sdst, c)?;
         }
@@ -1637,6 +1634,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let base = tr.u((sv - 256) as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
                     let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                    let hb = tr.vgpr_base();
+                    let idx = if hb != 0 {
+                        let kb = tr.u(hb);
+                        e(tr.b.i_add(u, None, idx, kb))?
+                    } else {
+                        idx
+                    };
                     let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
                     e(tr.b.load(u, None, p, None, []))?
                 }
@@ -1647,6 +1651,13 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let base = tr.u(v.dst as u32);
                     let idx = e(tr.b.i_add(u, None, base, off))?;
                     let idx = e(tr.b.bitwise_and(u, None, idx, k255))?;
+                    let hb = tr.vgpr_base();
+                    let idx = if hb != 0 {
+                        let kb = tr.u(hb);
+                        e(tr.b.i_add(u, None, idx, kb))?
+                    } else {
+                        idx
+                    };
                     let p = e(tr.b.access_chain(pt, None, tr.vgpr, [idx]))?;
                     let act = tr.active()?;
                     let old = e(tr.b.load(u, None, p, None, []))?;
@@ -1674,7 +1685,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             // `atomic_result_reads`).
             // An append's result done per subgroup: its leader's.
             let a = usrc(tr, ins, &v, 0)?;
-            let r = if tr.sg.results.contains(&ins.pc) {
+            let r = if tr.w2 && matches!(v.sdwa, None) && v.dpp.is_none() {
+                tr.wave_read_first_w2(ins, v.src[0])?
+            } else if tr.sg.results.contains(&ins.pc) {
                 tr.leader_read(a)?
             } else if tr.uniformity.is_uniform(ins.pc) && !tr.own_lane_reads.contains(&ins.pc) {
                 tr.wave_read_first(ins, a)?
@@ -1697,6 +1710,10 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.leader_read(x)?
                 }
                 None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
+                None if tr.w2 => {
+                    let l = tr.operand(ins, v.src[1])?;
+                    tr.wave_read_w2(ins, v.src[0], l)?
+                }
                 None => {
                     let x = tr.operand(ins, v.src[0])?;
                     let l = tr.operand(ins, v.src[1])?;

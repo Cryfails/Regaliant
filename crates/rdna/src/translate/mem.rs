@@ -129,9 +129,59 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             let lidx = tr.input(tr.t.u32, Some(BuiltIn::LocalInvocationIndex), None);
             let l = e(tr.b.load(tr.t.v3u, None, lid, None, []))?;
             let tid_cnt = (tr.spec.cs_rsrc2 >> 11) & 3;
-            for k in 0..=tid_cnt.min(2) {
-                let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
-                tr.set_vreg_raw(k, c)?;
+            if tr.w2 {
+                // The wave as one subgroup: each half's lane (s, s + 32) of wave `SubgroupId`
+                // is that thread of the program's group, its IDs from its index. Several waves:
+                // a last wave's lanes past the group's threads start inactive.
+                let s = tr.subgroup_lane()?;
+                let [lx, ly, _] = tr.spec.cs_local_size.map(|x| x.max(1));
+                let threads = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>();
+                let wave_lanes = if tr.spec.wave64 { 64 } else { 32 };
+                let first = if tr.w2_waves > 1 {
+                    let v = tr.input(tr.t.u32, Some(BuiltIn::SubgroupId), None);
+                    let w = e(tr.b.load(tr.t.u32, None, v, None, []))?;
+                    let kw = tr.u(wave_lanes);
+                    Some(e(tr.b.i_mul(tr.t.u32, None, w, kw))?)
+                } else {
+                    None
+                };
+                let mut exec = [tr.u(0), tr.u(0)];
+                for h in 0..tr.halves {
+                    let kh = tr.u(32 * h);
+                    let lane = e(tr.b.i_add(tr.t.u32, None, s, kh))?;
+                    tr.lane_ids[h as usize] = Some(lane);
+                    tr.set_half(h);
+                    let flat = match first {
+                        Some(f) => e(tr.b.i_add(tr.t.u32, None, f, lane))?,
+                        None => lane,
+                    };
+                    if first.is_some() && threads % wave_lanes != 0 {
+                        let kt = tr.u(threads);
+                        let ok = e(tr.b.u_less_than(tr.t.bool_, None, flat, kt))?;
+                        exec[h as usize] = tr.sg_ballot_word(ok)?;
+                    }
+                    let kx = tr.u(lx);
+                    let kxy = tr.u(lx * ly);
+                    let ky = tr.u(ly);
+                    let x = e(tr.b.u_mod(tr.t.u32, None, flat, kx))?;
+                    let y = e(tr.b.u_div(tr.t.u32, None, flat, kx))?;
+                    let y = e(tr.b.u_mod(tr.t.u32, None, y, ky))?;
+                    let z = e(tr.b.u_div(tr.t.u32, None, flat, kxy))?;
+                    for (k, c) in [x, y, z].into_iter().enumerate().take(tid_cnt.min(2) as usize + 1) {
+                        tr.set_vreg_raw(k as u32, c)?;
+                    }
+                }
+                tr.set_half(0);
+                tr.lane_id = tr.lane_ids[0];
+                if first.is_some() && threads % wave_lanes != 0 {
+                    tr.set_sreg(crate::OP_EXEC_LO as u32, exec[0])?;
+                    tr.set_sreg(crate::OP_EXEC_HI as u32, exec[1])?;
+                }
+            } else {
+                for k in 0..=tid_cnt.min(2) {
+                    let c = e(tr.b.composite_extract(tr.t.u32, None, l, [k]))?;
+                    tr.set_vreg_raw(k, c)?;
+                }
             }
             // Batched dispatches: x within the workgroup's own command.
             let w = match (tr.batch_wg, wid) {
@@ -155,9 +205,10 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.set_sreg(s, v)?;
             }
             let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
-            tr.local_index = Some(idx);
+            // (The wave as one subgroup: no workgroup exchanges, lanes set above.)
+            tr.local_index = if tr.w2 { None } else { Some(idx) };
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
-            if !tr.sg_waves {
+            if !tr.sg_waves && !tr.w2 {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
@@ -3938,6 +3989,40 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         let a = e(tr.b.i_add(u, None, a, k))?;
         let two = tr.u(2);
         let l = e(tr.b.shift_right_logical(u, None, a, two))?;
+        if tr.w2 && tr.spec.wave64 {
+            // The wave as one subgroup: lane l of the wave (either half), 0 where EXEC has
+            // that lane off.
+            if name == "ds_permute_b32" {
+                tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));
+            }
+            let bt = tr.t.bool_;
+            tr.b.capability(rspirv::spirv::Capability::GroupNonUniformShuffle);
+            let sg = tr.u(rspirv::spirv::Scope::Subgroup as u32);
+            let k31 = tr.u(31);
+            let src = e(tr.b.bitwise_and(u, None, l, k31))?;
+            let k32 = tr.u(32);
+            let hb = e(tr.b.bitwise_and(u, None, l, k32))?;
+            let z = tr.u(0);
+            let hi = e(tr.b.i_not_equal(bt, None, hb, z))?;
+            let v0 = tr.vreg_of(d0, 0)?;
+            let x0 = e(tr.b.group_non_uniform_shuffle(u, None, sg, v0, src))?;
+            let x = if tr.halves == 2 {
+                let v1 = tr.vreg_of(d0, 1)?;
+                let x1 = e(tr.b.group_non_uniform_shuffle(u, None, sg, v1, src))?;
+                e(tr.b.select(u, None, hi, x1, x0))?
+            } else {
+                e(tr.b.select(u, None, hi, z, x0))?
+            };
+            let lo_w = tr.sreg(crate::OP_EXEC_LO as u32)?;
+            let hi_w = tr.sreg(crate::OP_EXEC_HI as u32)?;
+            let w = e(tr.b.select(u, None, hi, hi_w, lo_w))?;
+            let bit = e(tr.b.shift_right_logical(u, None, w, src))?;
+            let one = tr.u(1);
+            let bit = e(tr.b.bitwise_and(u, None, bit, one))?;
+            let on = e(tr.b.i_not_equal(bt, None, bit, z))?;
+            let x = e(tr.b.select(u, None, on, x, z))?;
+            return tr.set_vreg(vd, x);
+        }
         let k31 = tr.u(31);
         let l = e(tr.b.bitwise_and(u, None, l, k31))?;
         let v = tr.vreg(d0)?;

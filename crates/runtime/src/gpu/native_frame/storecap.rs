@@ -143,7 +143,7 @@ impl State {
             }
             // The program and the descriptors of the dispatch's plan, decoded natively (`NativeStages::dispatch_stage`): the program
             // through the registration and the mapped blocks, the descriptors through `Guest`. The spec of the shape is the store's own.
-            let stage = self.stages.dispatch_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("prepare_cs: {}", self.named(e)))?;
+            let stage = self.stages.dispatch_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("stage_cs: {}", self.named(e)))?;
             row.code_hash = Some(stage.code.hash);
             let words = stage.code.words.clone();
             let capture = match found {
@@ -266,7 +266,7 @@ impl State {
                 // draw asks for the same: `draw::instance_slot_for`).
                 slot = eh.and_then(|(h, _)| header_instance_slot(h).ok()).flatten();
             }
-            let vs: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, slot).map_err(|e| format!("prepare_es: {}", self.named(e)))?;
+            let vs: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, slot).map_err(|e| format!("stage_es: {}", self.named(e)))?;
             if let Some(slot) = slot {
                 if vs.uses_user_word(u16::from(slot)) {
                     return Err("instance_word_on_cpu".into());
@@ -280,7 +280,7 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
-                (self.stages.pixel_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("prepare_ps: {}", self.named(e)))?, ph)
+                (self.stages.pixel_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("stage_ps: {}", self.named(e)))?, ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
             // replay draws nothing for it.
@@ -299,7 +299,7 @@ impl State {
                 if slot.is_none() && other_slot.is_none() {
                     return Ok(());
                 }
-                let vs2: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, other_slot).map_err(|e| format!("prepare_es: {}", self.named(e)))?;
+                let vs2: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, other_slot).map_err(|e| format!("stage_es: {}", self.named(e)))?;
                 if let Some(s) = other_slot {
                     if vs2.uses_user_word(u16::from(s)) {
                         return Err("instance_word_on_cpu".into());
@@ -587,7 +587,7 @@ mod tests {
     fn the_refused_dispatches_are_written_by_packet_address_and_read_back_by_the_replay() {
         let mut state = State::default();
         headerless(&mut state, 0x8000, 0x90, &[END]);
-        for (at, why) in [(0x11e0_0007_9cu64, "cross_lane_unproven:readfirstlane@exec_not_full"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
+        for (at, why) in [(0x11e0_0007_9cu64, "cross_lane_unproven:readfirstlane@exec_not_full"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "stage_cs: a b")] {
             state.dispatches.push(DispatchRow {
                 queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
                 from_regs: None, lax: Vec::new(), outcome: Err(why.to_string()), variant: None,
@@ -596,7 +596,7 @@ mod tests {
         let text = refusal_rows(&state);
         assert_eq!(text, "0x11e000079c cross_lane_unproven:readfirstlane@exec_not_full
 0x11e0001078 compute_image_table
-0x11e0001078 prepare_cs:_a_b
+0x11e0001078 stage_cs:_a_b
 ");
         let dir = std::env::temp_dir().join(format!("ds-refusals-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

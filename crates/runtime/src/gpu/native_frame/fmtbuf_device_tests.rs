@@ -210,7 +210,7 @@ fn dispatch(c: &gvk::Ctx, r: &Run) {
     // The SGPR data: the user SGPRs (unused by the formatted access), the resources' info blocks, the address block, the bind block.
     let dwords = tr::sgpr_data_dwords_bindless(plan) as usize + 64;
     let mut d = vec![0u32; dwords];
-    d[tr::SGPR_DATA_USER as usize + 8] = r.soff;
+    d[8] = r.soff;
     let zero = Buf::new(4096);
     let ri = |res: usize| (tr::res_info_offset(plan) + tr::RES_INFO_DWORDS * res as u32) as usize;
     d[ri(r.prog.fmt)..ri(r.prog.fmt) + 4].copy_from_slice(&r.info);

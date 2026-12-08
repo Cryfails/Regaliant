@@ -390,7 +390,7 @@ impl Drop for Rec {
     fn drop(&mut self) {
         let c = ctx();
         unsafe {
-            c.device.device_wait_idle().ok();
+            c.wait_idle();
             c.device.destroy_fence(self.fence, None);
             c.device.destroy_command_pool(self.pool, None);
         }

@@ -4941,7 +4941,7 @@ impl Drop for NativeImages {
         }
         let c = ctx();
         unsafe {
-            c.device.device_wait_idle().ok();
+            c.wait_idle();
             let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             for e in self.graveyard.drain(..).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {

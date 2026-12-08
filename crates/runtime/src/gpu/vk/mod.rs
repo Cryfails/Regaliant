@@ -2723,6 +2723,18 @@ impl Ctx {
         unsafe { self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), timeout_ns) }
     }
 
+    /// `vkDeviceWaitIdle` with every queue held: the call needs "host access to all VkQueue objects created from device" to be externally
+    /// synchronized (Vulkan, `vkDeviceWaitIdle`), so a thread that waits for the whole device cannot do it while another thread submits
+    /// (a submit and a wait for idle at once lost the device, or returned work that was not done). Queue locks are taken in the order
+    /// main, present, compute, copy; no other path holds two. Cost: none on a frame path (teardown and tests only).
+    pub fn wait_idle(&self) {
+        let _main = self.queue.lock();
+        let _present = self.present_queue.as_ref().map(|q| q.lock());
+        let _compute = self.compute.as_ref().map(|q| q.queue.lock());
+        let _copy = self.copy.as_ref().map(|q| q.queue.lock());
+        unsafe { self.device.device_wait_idle().ok() };
+    }
+
     /// Submits command buffers that execute in order (binary semaphores).
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         let cbs: Vec<vk::CommandBufferSubmitInfo> = cmds.iter().map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c)).collect();

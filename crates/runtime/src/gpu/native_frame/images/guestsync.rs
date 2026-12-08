@@ -1028,7 +1028,7 @@ mod tests {
                 assert_eq!(s.syncs, [1, u64::from(layers), total]);
                 s.surfaces.clear();
                 unsafe {
-                    c.device.device_wait_idle().ok();
+                    c.wait_idle();
                     c.device.destroy_image(image, None);
                     c.device.free_memory(memory, None);
                 }

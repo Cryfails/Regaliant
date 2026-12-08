@@ -177,6 +177,11 @@ pub fn block_hash(raw: &[u8]) -> u64 {
     u64::from_le_bytes(d[..8].try_into().unwrap())
 }
 
+/// The threads that inflate blocks together: the machine's, up to 8 (a block inflates and checks by itself).
+pub(super) fn inflate_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8)
+}
+
 /// A save opened for reading. Cheap to open (meta and the block index); blocks are read and inflated when first touched.
 pub struct Save {
     pub dir: PathBuf,
@@ -191,6 +196,8 @@ pub struct Save {
     raw: Mutex<HashMap<u64, Result<Arc<Vec<u8>>, (&'static str, String)>>>,
     /// Blocks inflated so far (a run that touches no new block adds none).
     pub inflated: AtomicU64,
+    /// Time spent inflating and checking blocks, added up over every thread (nanoseconds): what the replay's load costs on the CPU.
+    pub inflate_ns: AtomicU64,
 }
 
 impl Save {
@@ -213,7 +220,7 @@ impl Save {
         let bin_path = dir.join("blocks.bin");
         let bin = std::fs::File::open(&bin_path).map_err(|e| format!("{}: {e}", bin_path.display()))?;
         let bin_len = bin.metadata().map_err(|e| format!("{}: {e}", bin_path.display()))?.len();
-        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0) })
+        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0), inflate_ns: AtomicU64::new(0) })
     }
 
     /// Each queue's registers at the start of frame `i` (`regs-<i>.bin`): None for an NFSAVE1 save (the replay then
@@ -316,15 +323,54 @@ impl Save {
         let Some(e) = self.idx.get(&hash).copied() else {
             return Err((HOLE_BLOCK_MISSING, format!("hash {hash:016x} is not in blocks.idx")));
         };
+        let t = std::time::Instant::now();
         let r = self.inflate(hash, e);
+        self.inflate_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.inflated.fetch_add(1, Ordering::Relaxed);
         r.map_err(|e| (HOLE_BLOCK_UNREADABLE, e))
     }
 
-    /// `inflate_block` for a block already counted (a reset puts the pages a write touched back from the file).
-    pub(super) fn reinflate_block(&self, hash: u64) -> Option<Vec<u8>> {
-        let e = self.idx.get(&hash).copied()?;
-        self.inflate(hash, e).ok()
+    /// Inflates each of the blocks `hashes` names (no hash twice: the caller groups the addresses that list the same block) once,
+    /// by up to `inflate_threads()` threads, and hands the bytes of `hashes[k]` to `sink(k, bytes)` where the caller wants them
+    /// (the arena's staging, the process's mapped copy). Nothing is kept here. Returns the blocks that did not inflate: (k, the
+    /// hole's name, why), in order of k; the sink is not called for them.
+    pub(super) fn inflate_each<F: Fn(usize, &[u8]) + Sync>(&self, hashes: &[u64], sink: F) -> Vec<(usize, &'static str, String)> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let bad: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
+        let work = || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= hashes.len() {
+                    break;
+                }
+                match self.inflate_block(hashes[k]) {
+                    Ok(d) => sink(k, &d),
+                    Err((kind, why)) => bad.lock().push((k, kind, why)),
+                }
+            }
+        };
+        let threads = inflate_threads().min(hashes.len());
+        if threads > 1 {
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(work);
+                }
+            });
+        } else {
+            work();
+        }
+        let mut v = bad.into_inner();
+        v.sort_by_key(|b| b.0);
+        v
+    }
+
+    /// `inflate_block` for a block already counted (a reset puts the pages a write touched back from the file). A block that
+    /// does not inflate any more (the file changed or went bad since) is an error with its reason: the reset names a hole.
+    pub(super) fn reinflate_block(&self, hash: u64) -> Result<Vec<u8>, String> {
+        let Some(e) = self.idx.get(&hash).copied() else {
+            return Err(format!("hash {hash:016x} is not in blocks.idx"));
+        };
+        self.inflate(hash, e)
     }
 
     fn inflate(&self, hash: u64, e: IdxEntry) -> Result<Vec<u8>, String> {

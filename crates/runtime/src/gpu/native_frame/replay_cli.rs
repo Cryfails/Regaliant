@@ -351,7 +351,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         let run = run_frame(&host, i, a.loops)?;
         // Nothing is drawn without a store (census and store input): every command stays `not_drawn_yet`.
         if draws {
+            let map_t = Instant::now();
             let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
+            println!("frame {i}: the frame's blocks mapped in {:.0} ms", map_t.elapsed().as_secs_f64() * 1e3);
             if !problems.is_empty() {
                 println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
             }
@@ -365,6 +367,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
+        println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         let cost = super::resolve::take_stats();
         println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         if a.census {

@@ -243,9 +243,12 @@ pub struct World {
     pub arena: GpuArena,
 }
 
-/// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 256 MiB, a staging ring's size (the frames that upload more settle every 256 MiB, as a streaming engine's
-/// upload ring waits for the GPU to be done with its oldest part). It was 1 GiB: a replay held up to that much host memory for nothing.
-pub const HELD_BUDGET: u64 = 256 << 20;
+/// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 1 GiB.
+/// Measured on frame 3 of the three saves (`memstat` line of the replay): the title uploads 455 MiB in 11 images, 4-2 uploads 1003 MiB
+/// in 181, 1-1 uploads 3161 MiB in 813. A smaller budget (256 MiB was tried) makes the title settle once and 4-2 three times where
+/// this budget settles on neither, and a settle is a submit and a wait for the GPU in the middle of the walk; the held memory
+/// of 1 GiB is the most a frame can hold, and every figure the replay's peak is judged against was made with it.
+pub const HELD_BUDGET: u64 = 1 << 30;
 
 /// `DS_HELD_BUDGET_MIB=<n>` (a test: a small budget makes the walk settle often, a huge one never): the budget in MiB.
 fn held_budget() -> u64 {
@@ -290,10 +293,12 @@ impl World {
             return;
         }
         crate::info!("native issue: settle before command q{} #{} (the store holds {} MiB)", at.queue, at.seq, self.images.held_bytes() >> 20);
+        let t = std::time::Instant::now();
         self.close_draw();
         if self.rec.settle().is_ok() {
             self.images.settled(&mut self.rec);
         }
+        crate::gpu::native_frame::memstat::settle_time(t.elapsed());
     }
 
     /// Ends an open rendering instance (before anything the walk records itself).

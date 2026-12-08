@@ -156,22 +156,24 @@ impl FrameMap {
         let plan = map_plan(&self.mapped, &list, dirty);
         let mut problems = Vec::new();
         self.unmap(&plan.unmap);
-        let mut fresh: Vec<(u64, Arc<Vec<u8>>)> = Vec::new();
-        let mut again: Vec<(u64, Arc<Vec<u8>>)> = Vec::new();
+        // The lengths come from the save's index (no byte of a block is inflated to find them); the bytes are inflated straight into
+        // the mapped copy below, each distinct block once however many addresses list it, and nothing of them is kept.
+        let mut fresh: Vec<(u64, u64)> = Vec::new();
+        let mut again: Vec<(u64, u64)> = Vec::new();
         let mut gone: Vec<u64> = Vec::new();
         for &addr in &plan.map {
-            match save.raw_block(list[&addr]) {
-                Ok(d) => fresh.push((addr, d)),
+            match save.block_len(list[&addr]) {
+                Ok(len) => fresh.push((addr, len as u64)),
                 Err((kind, why)) => problems.push(format!("{kind} {addr:#x} ({why})")),
             }
         }
         for &addr in &plan.copy {
-            match save.raw_block(list[&addr]) {
-                Ok(d) if d.len() as u64 == self.lens[&addr] => again.push((addr, d)),
+            match save.block_len(list[&addr]) {
+                Ok(len) if len as u64 == self.lens[&addr] => again.push((addr, len as u64)),
                 // Another length: mapped anew.
-                Ok(d) => {
+                Ok(len) => {
                     gone.push(addr);
-                    fresh.push((addr, d));
+                    fresh.push((addr, len as u64));
                 }
                 Err((kind, why)) => {
                     gone.push(addr);
@@ -183,34 +185,72 @@ impl FrameMap {
         self.unmap(&gone);
         fresh.sort_by_key(|b| b.0);
         // Runs of adjacent blocks, a short block ending its run (as `map_frame` maps them).
-        let mut runs: Vec<(u64, Vec<(u64, Arc<Vec<u8>>)>)> = Vec::new();
+        let mut runs: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
         let mut end = 0u64;
-        for (addr, data) in fresh {
+        for (addr, len) in fresh {
             match runs.last_mut() {
-                Some(r) if end == addr => r.1.push((addr, data.clone())),
-                _ => runs.push((addr, vec![(addr, data.clone())])),
+                Some(r) if end == addr => r.1.push((addr, len)),
+                _ => runs.push((addr, vec![(addr, len)])),
             }
-            end = addr + data.len() as u64;
-            if data.len() as u64 != super::file_host::BLOCK_BYTES {
+            end = addr + len;
+            if len != super::file_host::BLOCK_BYTES {
                 end = 0;
             }
         }
+        // What is filled: (address, length, is it newly mapped), in the order the distinct blocks are inflated.
+        let mut targets: Vec<(u64, u64, bool)> = Vec::new();
         for (start, parts) in runs {
-            let size: u64 = parts.iter().map(|p| p.1.len() as u64).sum();
+            let size: u64 = parts.iter().map(|p| p.1).sum();
             let r = crate::mem::MEM.lock().map(start, size, crate::mem::VmaKind::Flexible, 3, 0, 0, "census");
             if let Err(e) = r {
                 problems.push(format!("map_failed {start:#x}+{size:#x} ({e:?})"));
                 continue;
             }
-            for (a, data) in parts {
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
-                self.mapped.insert(a, list[&a]);
-                self.lens.insert(a, data.len() as u64);
+            targets.extend(parts.into_iter().map(|(a, len)| (a, len, true)));
+        }
+        targets.extend(again.into_iter().map(|(a, len)| (a, len, false)));
+        let mut distinct: Vec<u64> = Vec::new();
+        let mut users: Vec<Vec<usize>> = Vec::new();
+        {
+            let mut at: HashMap<u64, usize> = HashMap::with_capacity(targets.len());
+            for (k, t) in targets.iter().enumerate() {
+                let g = *at.entry(list[&t.0]).or_insert_with(|| {
+                    distinct.push(list[&t.0]);
+                    users.push(Vec::new());
+                    distinct.len() - 1
+                });
+                users[g].push(k);
             }
         }
-        for (a, data) in again {
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
+        let lost = save.inflate_each(&distinct, |g, data| {
+            for &k in &users[g] {
+                let (a, len, _) = targets[k];
+                if data.len() as u64 == len {
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
+                }
+            }
+        });
+        let mut bad: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for (g, kind, why) in lost {
+            for &k in &users[g] {
+                bad.insert(k);
+                problems.push(format!("{kind} {:#x} ({why})", targets[k].0));
+            }
+        }
+        for (k, &(a, len, is_new)) in targets.iter().enumerate() {
+            if bad.contains(&k) {
+                // A block that did not inflate is not mapped (as before: a hole, never zeros made up for it).
+                if is_new {
+                    crate::mem::MEM.lock().unmap_range(a, a + len);
+                } else {
+                    self.unmap(&[a]);
+                }
+                continue;
+            }
             self.mapped.insert(a, list[&a]);
+            if is_new {
+                self.lens.insert(a, len);
+            }
         }
         Ok((self.mapped.len() as u64, self.lens.values().sum(), problems))
     }

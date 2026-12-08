@@ -1256,17 +1256,33 @@ impl StageBytes {
     }
 }
 
-/// Sends the blocks to the device in submissions of at most [`CHUNK`] bytes of staging. The blocks of a chunk are inflated
-/// straight into the staging buffer, by as many threads as the machine has up to 8, and nothing of them is kept. Returns the
-/// blocks that did not inflate (their index in `jobs`, the hole's name, why): they are not copied.
+/// Sends the blocks to the device in submissions of at most [`CHUNK`] bytes of staging. A block that several addresses list
+/// (the same bytes at many places: a frame lists 13050 addresses for 5813 different blocks) is inflated once and sits once in
+/// the staging buffer; each address it goes to is a copy region from it. The blocks of a chunk are inflated straight into the
+/// staging buffer, by as many threads as the machine has up to 8, and nothing of them is kept. Returns the jobs that did not
+/// inflate (their index in `jobs`, the hole's name, why): they are not copied.
 fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) -> Result<Vec<(usize, &'static str, String)>, String> {
     let mut failed: Vec<(usize, &'static str, String)> = Vec::new();
     if jobs.is_empty() {
         return Ok(failed);
     }
+    // The distinct blocks (in the order their first address comes) and the jobs each one goes to.
+    let mut distinct: Vec<u64> = Vec::new();
+    let mut users: Vec<Vec<usize>> = Vec::new();
+    {
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(jobs.len());
+        for (k, j) in jobs.iter().enumerate() {
+            let g = *at.entry(j.hash).or_insert_with(|| {
+                distinct.push(j.hash);
+                users.push(Vec::new());
+                distinct.len() - 1
+            });
+            users[g].push(k);
+        }
+    }
+    let len_of = |g: usize| jobs[users[g][0]].len as u64;
     let c = ctx();
     let (staging, staging_mem, ptr) = c.host_buffer(CHUNK, vk::BufferUsageFlags::TRANSFER_SRC)?;
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
     unsafe {
         let pool = c
             .device
@@ -1279,13 +1295,13 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) 
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("upload fence: {e}"))?;
         let result = (|| -> Result<(), String> {
             let mut i = 0usize;
-            while i < jobs.len() {
-                // The chunk: the blocks from `i` that fit the staging buffer, each at its offset in it.
+            while i < distinct.len() {
+                // The chunk: the distinct blocks from `i` that fit the staging buffer, each at its offset in it.
                 let mut offsets: Vec<u64> = Vec::new();
                 let mut fill = 0u64;
                 let mut j = i;
-                while j < jobs.len() {
-                    let n = jobs[j].len as u64;
+                while j < distinct.len() {
+                    let n = len_of(j);
                     if fill + n > CHUNK {
                         break;
                     }
@@ -1294,51 +1310,43 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) 
                     j += 1;
                 }
                 if j == i {
-                    return Err(format!("upload: block {:#x} of {} bytes does not fit the {CHUNK}-byte staging buffer", jobs[i].addr, jobs[i].len));
+                    let job = &jobs[users[i][0]];
+                    return Err(format!("upload: block {:#x} of {} bytes does not fit the {CHUNK}-byte staging buffer", job.addr, job.len));
                 }
                 let stage = StageBytes(ptr);
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let bad: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
-                let work = || {
-                    loop {
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        if k >= j - i {
-                            break;
-                        }
-                        let job = &jobs[i + k];
-                        match save.inflate_block(job.hash) {
-                            Ok(d) if d.len() == job.len as usize => unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len()) },
-                            Ok(d) => bad.lock().push((i + k, super::super::file_host::HOLE_BLOCK_UNREADABLE, format!("hash {:016x}: inflated to {} bytes, the index says {}", job.hash, d.len(), job.len))),
-                            Err((kind, why)) => bad.lock().push((i + k, kind, why)),
-                        }
+                let lost = save.inflate_each(&distinct[i..j], |k, d| {
+                    if d.len() as u64 == len_of(i + k) {
+                        unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len()) }
                     }
-                };
-                if threads > 1 && j - i > 1 {
-                    std::thread::scope(|sc| {
-                        for _ in 0..threads.min(j - i) {
-                            sc.spawn(work);
-                        }
-                    });
-                } else {
-                    work();
+                });
+                let mut lost_at: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                for (k, kind, why) in lost {
+                    lost_at.insert(k);
+                    for &u in &users[i + k] {
+                        failed.push((u, kind, why.clone()));
+                    }
                 }
-                let mut lost = bad.into_inner();
-                lost.sort_by_key(|b| b.0);
-                let lost_at: std::collections::HashSet<usize> = lost.iter().map(|b| b.0).collect();
-                failed.extend(lost);
-                // (staging offset, run, run offset, length), merged while the next block follows the last.
+                // (staging offset, run, run offset, length): one per address the chunk's blocks go to, by run and offset so that
+                // blocks that follow each other (in the run and in the staging) are one copy.
                 let mut regions: Vec<(u64, usize, u64, u64)> = Vec::new();
-                for k in i..j {
-                    if lost_at.contains(&k) {
+                for g in i..j {
+                    if lost_at.contains(&(g - i)) {
                         continue;
                     }
-                    let (run, off) = jobs[k].place;
-                    let (at, n) = (offsets[k - i], jobs[k].len as u64);
-                    match regions.last_mut() {
-                        Some(r) if r.1 == run && r.2 + r.3 == off && r.0 + r.3 == at => r.3 += n,
-                        _ => regions.push((at, run, off, n)),
+                    for &u in &users[g] {
+                        let (run, off) = jobs[u].place;
+                        regions.push((offsets[g - i], run, off, jobs[u].len as u64));
                     }
                 }
+                regions.sort_unstable_by_key(|r| (r.1, r.2));
+                let mut merged: Vec<(u64, usize, u64, u64)> = Vec::with_capacity(regions.len());
+                for r in regions {
+                    match merged.last_mut() {
+                        Some(m) if m.1 == r.1 && m.2 + m.3 == r.2 && m.0 + m.3 == r.0 => m.3 += r.3,
+                        _ => merged.push(r),
+                    }
+                }
+                let regions = merged;
                 i = j;
                 if regions.is_empty() {
                     continue;

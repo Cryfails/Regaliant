@@ -42,6 +42,9 @@ pub(super) struct Blk {
     /// The hash the frame lists for this block; None: not listed.
     pub hash: Option<u64>,
     info: std::sync::OnceLock<Info>,
+    /// Set by a reset that could not read the block's saved bytes again: from then on the block holds none (`len` is 0), and
+    /// this names why its unwritten bytes are unknown (`HOLE_BLOCK_UNREADABLE`, the reason).
+    lost: std::sync::OnceLock<Info>,
     /// 4 KiB pages written since the frame started.
     dirty: AtomicU16,
 }
@@ -64,6 +67,7 @@ impl Blk {
             state: AtomicU8::new(0),
             hash,
             info: std::sync::OnceLock::new(),
+            lost: std::sync::OnceLock::new(),
             dirty: AtomicU16::new(0),
         });
         if hash.is_none() {
@@ -80,7 +84,7 @@ impl Blk {
     }
 
     pub fn info(&self) -> Option<&Info> {
-        self.info.get()
+        self.lost.get().or_else(|| self.info.get())
     }
 
     #[inline]
@@ -205,7 +209,7 @@ impl Blk {
 
     /// Puts the pages a write touched back as the frame started. `saved` gives the block's saved bytes again (from the save
     /// by the hash the frame lists for it), asked for only when a page of a block with saved bytes was touched.
-    fn restore(&self, saved: &dyn Fn(u64) -> Option<Vec<u8>>) {
+    fn restore(&self, saved: &dyn Fn(u64) -> Result<Vec<u8>, String>) {
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty == 0 {
             return;
@@ -213,10 +217,21 @@ impl Blk {
         let have_len = self.len();
         let again;
         let saved: &[u8] = match self.hash {
-            Some(h) if have_len > 0 => {
-                again = saved(h).expect("a saved block that inflated once inflates again");
-                again.as_slice()
-            }
+            Some(h) if have_len > 0 => match saved(h) {
+                Ok(v) => {
+                    again = v;
+                    again.as_slice()
+                }
+                Err(why) => {
+                    // The saved bytes cannot be read again: the block holds none from now on (every byte the replay did not write is
+                    // unknown, a named hole), logged once for the block.
+                    if self.lost.set(Info { kind: super::file_host::HOLE_BLOCK_UNREADABLE, detail: why.clone() }).is_ok() {
+                        crate::warn!("native replay: a saved block that inflated before does not inflate again at a reset ({why}): its bytes are unknown from now on ({})", super::file_host::HOLE_BLOCK_UNREADABLE);
+                    }
+                    self.len.store(0, Ordering::Release);
+                    &[]
+                }
+            },
             _ => &[],
         };
         for p in 0..16usize {
@@ -312,7 +327,7 @@ impl SavedMem {
     }
 
     /// Every block back as the frame started.
-    pub fn restore(&self, saved: &dyn Fn(u64) -> Option<Vec<u8>>) {
+    pub fn restore(&self, saved: &dyn Fn(u64) -> Result<Vec<u8>, String>) {
         let g = self.own.lock();
         for b in g.blocks.iter().chain(g.side.values()) {
             b.restore(saved);

@@ -56,6 +56,9 @@ impl DrawDevice for FakeDev {
     fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
         0x1000_0000 * (buffer.as_raw() + 1)
     }
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        Ok(0x0F00_0000)
+    }
     fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indexed_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
     }
@@ -597,6 +600,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         ring_global: false,
         ring_buffer: false,
         unchecked_runs: Vec::new(),
+        ring_bound: false,
         reach: Vec::new(),
         swz_use: Vec::new(),
         wave64: false,
@@ -1357,6 +1361,58 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
+}
+
+/// A global pointer with no proven extent, in a stage whose stored translation has the extent ring (`StageIo::ring_global`), is bound as far as
+/// the arena run behind its base: the draw is done, with no stand-in taint and no hole, and the extent is the run (empty with no arena behind
+/// the base: every lane names itself). It keeps `buffer_unbounded:global_extent_unknown` where the stage has no ring or the walk has no ring
+/// address, and a program that is not of the fixed layout (a second form) refuses by `stage_ring_not_in_program`: no shader of it checks the run.
+#[test]
+fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_translation_checks_it() {
+    let regs = regs_with(0x10d0980000);
+    let global = |base: u64, ring_global: bool| {
+        // The stage reads by address (`Addressing`), as the fixed layout's translation does.
+        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![Resolved::Global(base, None)]);
+        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Global], formatted: vec![false] };
+        vs.ring_global = ring_global;
+        (vs, Some(io(0xbb, vec![], vec![])))
+    };
+    // (the stage's global, its ring, the walk's ring address, the stored program is of the fixed layout) -> the verdict.
+    let run = |base: u64, ring_global: bool, walk_ring: u64, bindless: bool| {
+        let mut r = rig();
+        r.ring = walk_ring;
+        *r.script.borrow_mut() = Some(Ok(global(base, ring_global)));
+        let mut p = if bindless { bindless_program(Vec::new(), Vec::new(), Vec::new()) } else { program(Vec::new(), true) };
+        Arc::get_mut(&mut p).expect("one owner").addressed = vec![(GfxStage::Vertex, 0)];
+        r.store = Store(Ok(p));
+        let v = r.auto(&regs);
+        (v, r.holes.0.is_empty(), r.unrun.unknown, r.take())
+    };
+    // The run behind 0x10_0100 is the rig's arena to its end (0x10_4000): bound, done, nothing noted.
+    let (v, no_holes, unknown, log) = run(0x10_0100, true, 1, true);
+    assert_eq!((v, no_holes, unknown), (Verdict::Done, true, 0), "{log:#?}");
+    // No memory behind the base: still bound (the null descriptor, every lane named by the shader), never the stand-in's refusal.
+    let (v, _, _, log) = run(0x20_0000, true, 1, true);
+    assert_eq!(v, Verdict::Done, "{log:#?}");
+    // No ring in the stage, or no ring address in the walk: the old refusal.
+    assert_eq!(run(0x10_0100, false, 1, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    assert_eq!(run(0x10_0100, true, 0, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    // The ring is in the stage but not in the program the draw runs: refused by name, the run never a guess nothing checks.
+    assert_eq!(run(0x10_0100, true, 1, false).0, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM));
+    // A stage that needs no run (its V# checks the offset) is the same draw in a program of either form.
+    for bindless in [false, true] {
+        let mut r = rig();
+        r.ring = 1;
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+        vs.ring_buffer = true;
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(if bindless { bindless_program(named, Vec::new(), vec![(GfxStage::Vertex, 0, 1)]) } else { program(named, true) }));
+        let v = r.auto(&regs);
+        assert_ne!(v, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM), "bindless {bindless}");
+        if !bindless {
+            assert_eq!(v, Verdict::Done);
+        }
+    }
 }
 
 #[test]
@@ -3898,4 +3954,27 @@ fn the_reads_of_a_draw_with_no_attachment_are_empty() {
     let state = state_of(&regs, &t, &facts, sel, false).unwrap();
     assert!(!reads::reads_of(&state, &t, sel).any());
     assert_eq!(state.color_count, 0);
+}
+
+#[test]
+fn a_fetch_is_proven_for_the_prt_zero_only_as_a_sampler_fetch_with_the_bit_and_no_status() {
+    // The bit set, a plain sample or a non-compare gather, TFE and LWE clear: proven.
+    for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_d", "image_gather4_lz"] {
+        assert_eq!(prt_fetch(Some(n), 0, true), PrtFetch::Proven, "{n}");
+        // The bit clear (the S# says nothing of a non-resident texel): not proven.
+        assert_eq!(prt_fetch(Some(n), 0, false), PrtFetch::Unproven, "{n} with the bit clear");
+        // TFE (bit 16) or LWE (bit 17) set, MIMG dword 0: a status the engine does not give.
+        assert_eq!(prt_fetch(Some(n), 1 << 16, true), PrtFetch::Unproven, "{n} TFE");
+        assert_eq!(prt_fetch(Some(n), 1 << 17, true), PrtFetch::Unproven, "{n} LWE");
+        // Other dword 0 bits are not the status bits.
+        assert_eq!(prt_fetch(Some(n), 0xFFFC_FFFF | (1 << 15), true), PrtFetch::Proven, "{n} other bits");
+    }
+    // No sampler on a load or a store (the bit is a sampler field), a compare, an atomic, an unnamed opcode.
+    for n in ["image_load", "image_load_mip", "image_store", "image_sample_c_lz", "image_gather4_c_lz_o", "image_atomic_add"] {
+        assert_eq!(prt_fetch(Some(n), 0, true), PrtFetch::Unproven, "{n}");
+    }
+    assert_eq!(prt_fetch(None, 0, true), PrtFetch::Unproven);
+    // A query of the size or the lod fetches no texel.
+    assert_eq!(prt_fetch(Some("image_get_resinfo"), 1 << 16, false), PrtFetch::NoTexel);
+    assert_eq!(prt_fetch(Some("image_get_lod"), 0, false), PrtFetch::NoTexel);
 }

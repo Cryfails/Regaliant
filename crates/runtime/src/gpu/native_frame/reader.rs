@@ -51,6 +51,14 @@ pub struct CpuPages {
     subs: HashMap<(u32, u64), u32>,
 }
 
+/// The event types of an EVENT_WRITE that count or dump the samples that pass the depth and stencil tests (occlusion) or the pixel pipe's
+/// statistics, which the replay does not model: a GPU occlusion query (`VK_QUERY_TYPE_OCCLUSION`) copied into the game's layout is what a
+/// native engine does for them, and it is not built. PAL `VGT_EVENT_TYPE` (`gfx9_plus_merged_enum.h`): `ZPASS_DONE__GFX10` 0x15 (this
+/// console's GPU is gfx10), `PIXEL_PIPE_STAT_CONTROL` 0x38, `PIXEL_PIPE_STAT_DUMP` 0x39, `PIXEL_PIPE_STAT_RESET` 0x3a.
+pub(crate) fn occlusion_event(event_type: u32) -> bool {
+    matches!(event_type, 0x15 | 0x38 | 0x39 | 0x3a)
+}
+
 impl CpuPages {
     /// The pages of `vers` the gate lets through, with the submission numbering of the frame's trace. None when no page does.
     pub fn new(vers: Arc<Vec<CpuVer>>, holes: &[(String, u64)], subs: HashMap<(u32, u64), u32>) -> Option<CpuPages> {
@@ -562,7 +570,15 @@ impl Reader {
             op::CLEAR_STATE => self.regs.clear_context(),
             op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
-            op::EVENT_WRITE | op::ACQUIRE_MEM => self.counts.events += 1,
+            op::ACQUIRE_MEM => self.counts.events += 1,
+            op::EVENT_WRITE => {
+                self.counts.events += 1;
+                // Bits 5:0 of the first payload dword are the event type (PAL `PM4_ME_EVENT_WRITE`, ordinal2 `event_type : 6`).
+                let event = p(0) & 0x3F;
+                if occlusion_event(event) {
+                    self.skips.note_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
+                }
+            }
             op::INDEX_TYPE => {
                 self.regs.set(Space::Uc, REG_VGT_INDEX_TYPE, p(0));
             }

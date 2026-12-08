@@ -22,6 +22,9 @@ pub enum Part {
     /// The dispatch consumer's own phases (`mark`): each runs to the next mark.
     TImages,
     TTaint,
+    TColor,
+    TDepth,
+    TDepthImages,
     DStore,
     DPlan,
     DSetup,
@@ -31,8 +34,8 @@ pub enum Part {
     Idle,
 }
 
-const PARTS: usize = 16;
-const NAMES: [&str; PARTS] = ["prepare", "stage_writes", "target_writes", "code_writes", "book_note", "book_roots", "book_writer", "t_images", "t_taint", "d_store_lookup", "d_launch_args", "d_plan_setup", "d_res_desc", "d_res_rest", "d_post", "idle"];
+const PARTS: usize = 19;
+const NAMES: [&str; PARTS] = ["prepare", "stage_writes", "target_writes", "code_writes", "book_note", "book_roots", "book_writer", "t_images", "t_taint", "t_color_all", "t_depth_all", "t_depth_images", "d_store_lookup", "d_launch_args", "d_plan_setup", "d_res_desc", "d_res_rest", "d_post", "idle"];
 
 thread_local! {
     static ACC: RefCell<[(u64, u64); PARTS]> = const { RefCell::new([(0, 0); PARTS]) };

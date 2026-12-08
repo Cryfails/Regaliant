@@ -2366,6 +2366,8 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     use targets::ctx;
     let msaa = ctx(regs, 0x28BE0) & 7 != 0;
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
+    #[cfg(feature = "live5-timing")]
+    let _tc = super::live5time::part(super::live5time::Part::TColor);
     let sel = ColorSelect::of(regs, 0xFF);
     if cb_mode > 1 {
         // A decompress or fast-clear eliminate pass rewrites the colour metadata of any bound target: every slot's DCC is void.
@@ -2407,15 +2409,27 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
         }
     }
+    #[cfg(feature = "live5-timing")]
+    drop(_tc);
+    #[cfg(feature = "live5-timing")]
+    let _td = super::live5time::part(super::live5time::Part::TDepth);
     let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
     let (depth_bound, stencil_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
     if depth_bound || stencil_bound {
         let f = targets::ds_regs(regs, depth_bound, stencil_bound).facts();
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
-            cx.images.unrun_target_write(regs, None);
+            {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::TDepthImages);
+                cx.images.unrun_target_write(regs, None);
+            }
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
-                    cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    {
+                        #[cfg(feature = "live5-timing")]
+                        let _t = super::live5time::part(super::live5time::Part::TDepthImages);
+                        cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
+                    }
                     cx.unrun.taint_image(spec.base, rect);
                     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
                     // The depth plane when it is bound; the stencil plane is memory of its own (a stencil-only

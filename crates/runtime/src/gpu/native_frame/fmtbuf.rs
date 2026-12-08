@@ -193,8 +193,9 @@ pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static 
     let f = format::gfx10(format).filter(|f| !f.block && f.components() > 0).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let mut vkf = vulkan(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let comps = f.components() as u8;
-    // (A value of 2 or 3 selects nothing the ISA table defines.)
-    if (0..4u32).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
+    // (A value of 2 or 3 selects nothing the ISA table defines: refused for a component the program takes; the select of a component it
+    // does not take is never seen, as `identity_like` has it.)
+    if (0..u32::from(used.min(4))).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
         return Err(refusal::SWIZZLE_UNSUPPORTED);
     }
     let mut swizzle = 0;
@@ -370,12 +371,23 @@ pub fn texel_view(
     }
     let own = mine.iter().find_map(|t| t.own_format);
     let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
-    // An MTBUF access has the identity DST_SEL (Table 31); one view cannot serve it and an access that takes the V#'s.
+    // An MTBUF access has the identity DST_SEL (Table 31) and an access that takes the V#'s has the V#'s. One view serves both only when
+    // they read the one Vulkan format: the view is then the plain format and the V#'s swizzle is a word the loads without a format of
+    // their own apply (`mem::texel_access`: an access with its own format applies none), never the BGRA twin, which would swap the
+    // channels of the MTBUF access too. Any other mix of formats and a non-identity DST_SEL has no one view.
     let all_own = mine.iter().all(|t| t.own_format.is_some());
-    if own.is_some() && !all_own && (v.dst_sel & 0xFFF) != IDENTITY {
-        return Err(refusal::SWIZZLE_UNSUPPORTED);
-    }
-    let m = map_used(own.unwrap_or(u16::from(v.format)), if all_own { IDENTITY } else { v.dst_sel }, used)?;
+    let mixed = own.is_some() && !all_own;
+    let m = if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
+        if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format))) {
+            return Err(refusal::SWIZZLE_UNSUPPORTED);
+        }
+        let by_v = map_used(u16::from(v.format), v.dst_sel, used)?;
+        let plain = map_used(u16::from(v.format), IDENTITY, used)?;
+        let word = if by_v.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { by_v.swizzle };
+        Mapped { swizzle: word, ..plain }
+    } else {
+        map_used(own.unwrap_or(u16::from(v.format)), if all_own { IDENTITY } else { v.dst_sel }, used)?
+    };
     let m = if all_own || mine.iter().any(|t| t.store) { m } else { m.for_load(v.dst_sel, used) };
     // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
     // no text on what it does to the data written).
@@ -674,6 +686,42 @@ mod tests {
         assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(2)), Err(refusal::TEXEL_STORE_PARTIAL));
         assert_eq!(texel_binding(&l, true, &m4, 16, 0, 160, &[0], Some(4)), Ok(0));
         assert_eq!(texel_binding(&l, true, &m, 8, 0, 160, &[0], Some(4)), Ok(0));
+    }
+
+    #[test]
+    fn a_select_of_a_component_the_program_does_not_take_is_never_seen() {
+        let rg = |z: u16, w: u16| 4 | 5 << 3 | z << 6 | w << 9;
+        // The reserved selects 2 and 3 are refused where a component the program takes has one, not where only an unused one does.
+        assert_eq!(map_used(62, rg(2, 7), 2).map(|m| m.swizzle), Ok(0));
+        assert_eq!(map_used(62, rg(6, 3), 3).map(|m| m.swizzle), Ok(0));
+        assert_eq!(map_used(62, rg(2, 7), 3), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(62, rg(6, 3), 4), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(22, 4 | 2 << 3, 1).map(|m| m.swizzle), Ok(0));
+        assert_eq!(map_used(22, 2 | 4 << 3, 1), Err(refusal::SWIZZLE_UNSUPPORTED));
+    }
+
+    #[test]
+    fn a_v_sharp_read_with_and_without_its_own_format_is_one_view_when_the_formats_agree() {
+        use rdna::translate::fmtplan::TexelAccess;
+        let access = |store: bool, own_format: Option<u16>| TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: 0, own_format };
+        let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
+        v.format = 56;
+        let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let l = Limits::GUARANTEED;
+        let view = |v: &crate::gpu::desc::Vsharp, mine: &[&TexelAccess]| texel_view(&l, &supports, v, mine, NumClass::Any, false, 4, 64, 0).map(|(f, _, _, i)| (f, i.swizzle));
+        let (own, plain, store) = (access(false, Some(56)), access(false, None), access(true, None));
+        // The V#'s B, G, R, A is a word of the loads without a format of their own; the view is the plain format (the MTBUF load reads R, G, B, A).
+        v.dst_sel = BGRA;
+        assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, BGRA ^ IDENTITY)));
+        // Without the MTBUF access it is the BGRA twin and no word, as before.
+        assert_eq!(view(&v, &[&plain]), Ok((vk::Format::B8G8R8A8_UNORM, 0)));
+        // A store applies no swizzle the ISA defines (Table 31 gives the store-format DST_SEL as the resource's, with no text on what it does).
+        assert_eq!(view(&v, &[&own, &store]), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // The identity changes nothing; a format of its own that is not the V#'s has no one view with a swizzle.
+        v.dst_sel = IDENTITY;
+        assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, 0)));
+        v.dst_sel = BGRA;
+        assert_eq!(view(&v, &[&access(false, Some(57)), &plain]), Err(refusal::SWIZZLE_UNSUPPORTED));
     }
 
     #[test]

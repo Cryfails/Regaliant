@@ -22,7 +22,10 @@ use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::gpu::native_frame::regs::Regs;
 use crate::gpu::native_frame::savefmt::RegSeed;
 use crate::hle::libs::agc_cmd::op;
-use parking_lot::{Condvar, Mutex};
+use crate::gpu::native_frame::census::instance_slot_with;
+use crate::gpu::native_frame::draw::{instance_of_header, refusal};
+use crate::gpu::native_frame::stagedecode::{StageObject, StageObjects};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -378,10 +381,10 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(world: World, host: Arc<FileHost>, queues: usize) -> Arc<Shared> {
-        let table = world.arena.table();
+    /// `registry` is the replay's (one for every frame of the session): it starts this frame on the arena's table.
+    pub fn new(world: World, host: Arc<FileHost>, queues: usize, registry: Arc<SavedRegistry>) -> Arc<Shared> {
+        registry.begin_frame(world.arena.table());
         let written = world.arena.written.clone();
-        let registry = Arc::new(SavedRegistry::new(host.clone(), table.clone()).with_headerless(world.shaders.headerless_compute()));
         Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry })
     }
 
@@ -688,12 +691,18 @@ impl DispatchSink for DispatchAdapter {
 // ---------------------------------------------------------------------------------------------
 
 /// The shader objects of the saved frame, as the game registered them (`sceAgcCreateShader` ran before the save): a
-/// program address is registered when a header laid out after its code names it. The lookup is `census.rs`'s
-/// `find_header` and the agc registry's `register_saved_shader`, over the saved memory instead of mapped memory.
+/// program address is registered when a header laid out after its code names it. One registry serves a whole replay: the
+/// dispatches ask it for compute programs (`ProgramRegistry::lookup`), the draws for the shader object of every graphics
+/// stage they run (`StageObjects`, through `DrawPrograms` for the program sizes). It reads the saved memory only, through the
+/// host (`census.rs`'s `find_header` and the agc registry's `register_saved_shader`, over the saved memory instead of mapped
+/// memory), and only inside the frame's listed blocks: a search never makes holes. Its tables are the frame's: `begin_frame`
+/// empties them, because the memory changes from one frame of a session to the next.
 pub struct SavedRegistry {
     host: Arc<FileHost>,
-    table: Arc<LiveTable>,
+    table: RwLock<Arc<LiveTable>>,
     cache: Mutex<HashMap<u64, Lookup>>,
+    /// The graphics stages' objects by code address (the draw path's one lookup per stage address and frame).
+    stages: Mutex<HashMap<u64, Staged>>,
     next: AtomicU64,
     /// Content hashes of programs the store holds with no shader object (eboot-resident): a program no header names
     /// is accepted if its code hashes to one of them.
@@ -703,9 +712,63 @@ pub struct SavedRegistry {
 const HEADER_MAGIC: u32 = crate::hle::libs::agc::shader::MAGIC;
 const HEADER_VERSION: u32 = crate::hle::libs::agc::shader::VERSION;
 
+/// What the registry knows of one graphics stage address: its shader object and the program registration it makes.
+#[derive(Clone, Copy)]
+struct Staged {
+    object: StageObject,
+    lookup: Lookup,
+}
+
+/// The frame's saved memory through the host, inside the frame's listed blocks only.
+struct View<'a> {
+    host: &'a FileHost,
+    table: &'a LiveTable,
+}
+
+impl View<'_> {
+    /// A dword of the saved memory; None when it is outside the saved blocks (a header search never makes holes).
+    fn rd32(&self, a: u64) -> Option<u32> {
+        self.table.contains(a, 4).then(|| self.host.rd32(a))
+    }
+
+    fn rd64(&self, a: u64) -> Option<u64> {
+        self.table.contains(a, 8).then(|| self.host.rd64(a))
+    }
+
+    fn rd8(&self, a: u64) -> Option<u8> {
+        self.rd32(a & !3).map(|w| (w >> (8 * (a & 3))) as u8)
+    }
+
+    /// `out.len()` bytes at `a`; None when any is outside the saved blocks.
+    fn read(&self, a: u64, out: &mut [u8]) -> Option<()> {
+        self.table.contains(a, out.len() as u64).then(|| self.host.read_bytes(a, out))
+    }
+}
+
+impl crate::gpu::native_pass::direct::capture::MemRead for View<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()> {
+        View::read(self, addr, out)
+    }
+}
+
+/// The header laid out after a stage's code.
+struct Header {
+    /// Its address.
+    at: u64,
+    /// The stage kind its type byte names (None: the byte is not in the saved blocks).
+    kind: Option<u8>,
+    /// The code size in bytes it declares.
+    size: u32,
+}
+
 impl SavedRegistry {
     pub fn new(host: Arc<FileHost>, table: Arc<LiveTable>) -> SavedRegistry {
-        SavedRegistry { host, table, cache: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new() }
+        SavedRegistry { host, table: RwLock::new(table), cache: Mutex::new(HashMap::new()), stages: Mutex::new(HashMap::new()), next: AtomicU64::new(1), headerless: Vec::new() }
+    }
+
+    /// A registry that is not on a frame yet (`begin_frame` puts it on one), with the store's headerless compute programs.
+    pub fn unframed(host: Arc<FileHost>, headerless: Vec<u64>) -> SavedRegistry {
+        SavedRegistry::new(host, Arc::new(LiveTable::default())).with_headerless(headerless)
     }
 
     pub fn with_headerless(mut self, hashes: Vec<u64>) -> SavedRegistry {
@@ -713,13 +776,26 @@ impl SavedRegistry {
         self
     }
 
+    /// A frame starts: `table` is its listed blocks. What was found in the last frame's memory is forgotten.
+    pub fn begin_frame(&self, table: Arc<LiveTable>) {
+        *self.table.write() = table;
+        self.cache.lock().clear();
+        self.stages.lock().clear();
+    }
+
+    fn with_view<R>(&self, f: impl FnOnce(&View<'_>) -> R) -> R {
+        let table = self.table.read().clone();
+        f(&View { host: &self.host, table: &table })
+    }
+
     /// A program with no header laid out after its code (the eboot's own): read as the old core reads an unregistered
     /// program (the words from its address up to its `s_endpgm`), and taken only if its content hash is one the
     /// store built from dispatch registers. Absent otherwise.
     fn find_headerless(&self, code: u64) -> Lookup {
         use super::super::compute::{content_hash, program_extent};
+        let table = self.table.read().clone();
         for words in [128u64, 512, 2048, 8192] {
-            if !self.table.contains(code, 4 * words) {
+            if !table.contains(code, 4 * words) {
                 continue;
             }
             let w: Vec<u32> = (0..words).map(|i| self.host.rd32(code + 4 * i)).collect();
@@ -736,44 +812,42 @@ impl SavedRegistry {
         Lookup::Absent
     }
 
-    /// A dword of the saved memory; None when it is outside the saved blocks (a header search never makes holes).
-    fn rd32(&self, a: u64) -> Option<u32> {
-        self.table.contains(a, 4).then(|| self.host.rd32(a))
-    }
-
-    fn rd64(&self, a: u64) -> Option<u64> {
-        self.table.contains(a, 8).then(|| self.host.rd64(a))
-    }
-
-    fn rd8(&self, a: u64) -> Option<u8> {
-        self.rd32(a & !3).map(|w| (w >> (8 * (a & 3))) as u8)
-    }
-
-    fn find(&self, code: u64) -> Lookup {
+    /// The header laid out after the code at `code` (256-byte aligned, magic and version, a size that ends at it).
+    fn header_after(v: &View<'_>, code: u64) -> Option<Header> {
         use crate::hle::libs::agc::shader::*;
         for k in 1..=0x400u64 {
             let h = code + 256 * k;
-            if self.rd32(h) != Some(HEADER_MAGIC) || self.rd32(h + 4) != Some(HEADER_VERSION) {
+            if v.rd32(h) != Some(HEADER_MAGIC) || v.rd32(h + 4) != Some(HEADER_VERSION) {
                 continue;
             }
-            let Some(size) = self.rd32(h + SHADER_SIZE) else { continue };
+            let Some(size) = v.rd32(h + SHADER_SIZE) else { continue };
             if code + ((size as u64 + 255) & !255) != h {
                 continue;
             }
-            let Some(stage) = self.rd8(h + TYPE) else { continue };
+            return Some(Header { at: h, kind: v.rd8(h + TYPE), size });
+        }
+        None
+    }
+
+    /// The compute stage's registration of a header (a dispatch's program), as `register_saved_shader` makes it.
+    fn find(&self, code: u64) -> Lookup {
+        use crate::hle::libs::agc::shader::*;
+        self.with_view(|v| {
+            let Some(hd) = Self::header_after(v, code) else { return Lookup::Absent };
+            let h = hd.at;
             // (Only the compute stage's program register is a dispatch's.)
-            let Some(lo_reg) = (stage == 0).then_some(0x20Cu32) else { return Lookup::Absent };
-            let Some(regs) = self.rd64(h + SH_REGS) else { return Lookup::Absent };
-            let Some(n) = self.rd8(h + NUM_SH).map(u64::from) else { return Lookup::Absent };
+            let Some(lo_reg) = (hd.kind == Some(0)).then_some(0x20Cu32) else { return Lookup::Absent };
+            let Some(regs) = v.rd64(h + SH_REGS) else { return Lookup::Absent };
+            let Some(n) = v.rd8(h + NUM_SH).map(u64::from) else { return Lookup::Absent };
             for i in 0..n.saturating_sub(1) {
                 let e = regs + 8 * i;
-                if self.rd32(e) == Some(lo_reg) {
-                    let (Some(lo), Some(hi)) = (self.rd32(e + 4), self.rd32(e + 12)) else { return Lookup::Absent };
+                if v.rd32(e) == Some(lo_reg) {
+                    let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return Lookup::Absent };
                     let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
                     if program != code {
                         return Lookup::Absent;
                     }
-                    let bytes = (code + size as u64).saturating_sub(program) as usize;
+                    let bytes = (code + hd.size as u64).saturating_sub(program) as usize;
                     if bytes == 0 || bytes >= 1 << 20 {
                         return Lookup::Absent;
                     }
@@ -781,9 +855,72 @@ impl SavedRegistry {
                     return Lookup::Registered { number, size: bytes };
                 }
             }
-            return Lookup::Absent;
+            Lookup::Absent
+        })
+    }
+
+    /// The shader object beside the code of a graphics stage at `code` and the program registration it makes (what the game's
+    /// own `sceAgcCreateShader` gave: the program's size), for a stage of any kind with a program register
+    /// (`agc::shader::program_register`). A header that is there but whose registers or specials the saved blocks do not hold
+    /// is a named hole (`SHADER_HEADER_UNREAD`), one that names another program than the code it follows too
+    /// (`SHADER_HEADER_PROGRAM_DIFFERS`); a stage with no header after its code stays unregistered.
+    fn find_stage(&self, code: u64) -> Staged {
+        use crate::hle::libs::agc::shader::*;
+        self.with_view(|v| {
+            let absent = Staged { object: StageObject::Absent, lookup: Lookup::Absent };
+            let Some(hd) = Self::header_after(v, code) else { return absent };
+            let h = hd.at;
+            let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
+            let Some(kind) = hd.kind else { return hole(refusal::SHADER_HEADER_UNREAD) };
+            let instance = instance_of_header(h, kind, &|a| v.rd32(a));
+            let slot_check = instance_slot_with(h, |a, out| v.read(a, out));
+            // The registration the header makes: the size from the program address its program register pair names.
+            let lookup = match program_register(kind) {
+                // Not a stage the game registers a program for: no registration, as `register_saved_shader` refuses it.
+                None => Lookup::Absent,
+                Some(lo_reg) => {
+                    let (Some(regs), Some(n)) = (v.rd64(h + SH_REGS), v.rd8(h + NUM_SH).map(u64::from)) else { return hole(refusal::SHADER_HEADER_UNREAD) };
+                    let mut found = Lookup::Absent;
+                    for i in 0..n.saturating_sub(1) {
+                        let e = regs + 8 * i;
+                        let Some(reg) = v.rd32(e) else { return hole(refusal::SHADER_HEADER_UNREAD) };
+                        if reg != lo_reg {
+                            continue;
+                        }
+                        let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return hole(refusal::SHADER_HEADER_UNREAD) };
+                        let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
+                        if program != code {
+                            return hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS);
+                        }
+                        let bytes = (code + hd.size as u64).saturating_sub(program) as usize;
+                        // (The registry holds a size of 1 to 1 MiB only.)
+                        if bytes != 0 && bytes < 1 << 20 {
+                            // The registration number is the header's address: stable from frame to frame, so a stage's
+                            // decode made last frame is still its decode when the same header registers the same program.
+                            found = Lookup::Registered { number: h, size: bytes };
+                        }
+                        break;
+                    }
+                    found
+                }
+            };
+            Staged { object: StageObject::Found { header: h, kind, instance, slot_check }, lookup }
+        })
+    }
+
+    fn staged(&self, code: u64) -> Staged {
+        if let Some(s) = self.stages.lock().get(&code) {
+            return *s;
         }
-        Lookup::Absent
+        let s = self.find_stage(code);
+        self.stages.lock().insert(code, s);
+        s
+    }
+
+    /// The program registration of the graphics stage at `addr` (`DrawPrograms`). A stage with no shader object is not
+    /// registered: the stage decode reads it to its first s_endpgm itself.
+    fn stage_lookup(&self, addr: u64) -> Lookup {
+        self.staged(addr).lookup
     }
 }
 
@@ -802,6 +939,31 @@ impl ProgramRegistry for SavedRegistry {
         };
         self.cache.lock().insert(addr, l);
         l
+    }
+}
+
+impl StageObjects for SavedRegistry {
+    fn object(&self, addr: u64) -> StageObject {
+        self.staged(addr).object
+    }
+
+    fn record(&self, header: u64, program_lo: u32) -> Option<Vec<u8>> {
+        let table = self.table.read().clone();
+        crate::gpu::native_pass::direct::capture::saved_header_with(header, program_lo, &mut View { host: &self.host, table: &table })
+    }
+}
+
+/// The graphics stages' program sizes (`ProgramRegistry`) from the replay's registry: the draw's stage decode asks it where a
+/// program ends, as the game's registration said.
+pub struct DrawPrograms(pub Arc<SavedRegistry>);
+
+impl ProgramRegistry for DrawPrograms {
+    fn epoch(&self) -> u64 {
+        1
+    }
+
+    fn lookup(&self, addr: u64) -> Lookup {
+        self.0.stage_lookup(addr)
     }
 }
 
@@ -1060,5 +1222,131 @@ mod tests {
         t.note(Verdict::SkipDetail("not_drawn_yet", 3));
         t.note(Verdict::Skip("store_miss"));
         assert_eq!((t.done, t.skipped["not_drawn_yet"], t.skipped["store_miss"], t.total()), (1, 2, 1, 4));
+    }
+
+    // ---- the saved frame's shader objects, through the host ----
+
+    const OB: u64 = 0x4_0000_0000;
+
+    /// A shader object header of stage `kind` at `h` (code of `code_bytes` bytes before it, the program at `program`), its SH registers at
+    /// `regs`, its specials at `specials` (0: none) with the draw modifier `modifier`.
+    #[allow(clippy::too_many_arguments)]
+    fn put_header(mem: &mut [u8], base: u64, h: u64, kind: u8, program: u64, code_bytes: u32, regs: u64, specials: u64, modifier: u64) {
+        fn put(mem: &mut [u8], at: usize, bytes: &[u8]) {
+            mem[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let (lo_reg, hi_reg) = match kind { 1 => (0x8u32, 0x9u32), _ => (0xC8, 0xC9) };
+        let at = |a: u64| (a - base) as usize;
+        put(mem, at(h), &crate::hle::libs::agc::shader::MAGIC.to_le_bytes());
+        put(mem, at(h + 4), &crate::hle::libs::agc::shader::VERSION.to_le_bytes());
+        put(mem, at(h + 0x44), &code_bytes.to_le_bytes());
+        put(mem, at(h + 0x40), &0x200u32.to_le_bytes());
+        put(mem, at(h + 0x58), &0x30u32.to_le_bytes());
+        put(mem, at(h + 0x20), &regs.to_le_bytes());
+        put(mem, at(h + 0x28), &specials.to_le_bytes());
+        mem[at(h + 0x5A)] = kind;
+        mem[at(h + 0x5B)] = 0;
+        mem[at(h + 0x5C)] = 2;
+        // The two SH register pairs (program low, program high) the header's registration is made of.
+        let pairs = [(lo_reg, (program >> 8) as u32), (hi_reg, (program >> 40) as u32 & 0xFF)];
+        for (i, (reg, val)) in pairs.into_iter().enumerate() {
+            if regs >= base && regs < base + mem.len() as u64 {
+                put(mem, at(regs) + 8 * i, &reg.to_le_bytes());
+                put(mem, at(regs) + 8 * i + 4, &val.to_le_bytes());
+            }
+        }
+        if specials != 0 {
+            put(mem, at(specials) + 8, &0x2d5u32.to_le_bytes());
+            put(mem, at(specials) + 0x18, &modifier.to_le_bytes());
+        }
+    }
+
+    /// A saved frame of one 64 KiB block with a vertex stage (code at +0, header at +0x100: start instance in slot 3), a pixel stage
+    /// (code at +0x400, header at +0x500), a vertex stage at +0x800 whose SH registers lie in a block the frame does not list and one at
+    /// +0xC00 whose header names another program; and the registry over it.
+    fn object_rig(tag: &str) -> (Arc<FileHost>, Arc<SavedRegistry>, Vec<u8>) {
+        use crate::gpu::native_frame::file_host::testsave::{Deflate, TestFrame, display, temp_dir, write};
+        let mut mem = vec![0u8; 0x1_0000];
+        put_header(&mut mem, OB, OB + 0x100, 2, OB, 0x100, OB + 0x160, OB + 0x180, 4 | 3 << 19);
+        put_header(&mut mem, OB, OB + 0x500, 1, OB + 0x400, 0x100, OB + 0x560, 0, 0);
+        // The third object names registers outside the frame's blocks (the header itself is inside).
+        put_header(&mut mem, OB, OB + 0x900, 2, OB + 0x800, 0x100, OB + 0x2_0000, OB + 0x980, 0);
+        // The fourth names another program than the code it follows.
+        put_header(&mut mem, OB, OB + 0xD00, 2, OB + 0xC40, 0x100, OB + 0xD60, 0, 0);
+        let dir = temp_dir(tag);
+        write(&dir, "objects", &[TestFrame { flip: 1, display: display(), trace: Vec::new(), blocks: vec![(OB, mem.clone())] }], Deflate::Zlib);
+        let save = Arc::new(crate::gpu::native_frame::file_host::Save::open(&dir).unwrap());
+        let host = Arc::new(FileHost::new(save, 0).unwrap());
+        let table = Arc::new(LiveTable::new(Arc::new(super::arena::RunTable::new(vec![(OB, 0x1_0000)])), {
+            let mut live = super::arena::RangeSet::default();
+            live.add(OB, OB + 0x1_0000);
+            live
+        }));
+        let registry = Arc::new(SavedRegistry::new(host.clone(), table));
+        (host, registry, mem)
+    }
+
+    /// The bytes of a slice at `base`, read as the header record asks.
+    struct SliceMem<'a>(u64, &'a [u8]);
+
+    impl crate::gpu::native_pass::direct::capture::MemRead for SliceMem<'_> {
+        fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()> {
+            let at = addr.checked_sub(self.0)? as usize;
+            out.copy_from_slice(self.1.get(at..at.checked_add(out.len())?)?);
+            Some(())
+        }
+    }
+
+    #[test]
+    fn a_stages_object_is_found_through_the_host_for_every_stage_kind() {
+        let (host, reg, mem) = object_rig("regobj");
+        // The vertex stage: kind 2, the header after its code, the program the header registers (size from its declared code bytes),
+        // the slot its specials name, and the second decode agreeing with the first.
+        let StageObject::Found { header, kind, instance, slot_check } = reg.object(OB) else { panic!("the vertex object") };
+        assert_eq!((header, kind, instance, slot_check), (OB + 0x100, 2, crate::gpu::native_frame::draw::Instance::Slot(3), Ok(Some(3))));
+        assert_eq!(DrawPrograms(reg.clone()).lookup(OB), Lookup::Registered { number: OB + 0x100, size: 0x100 });
+        // The pixel stage: kind 1, no start instance, no specials for the second decode.
+        let StageObject::Found { header, kind, instance, slot_check } = reg.object(OB + 0x400) else { panic!("the pixel object") };
+        assert_eq!((header, kind, instance, slot_check), (OB + 0x500, 1, crate::gpu::native_frame::draw::Instance::Unread, Err("header_specials_absent")));
+        assert_eq!(DrawPrograms(reg.clone()).lookup(OB + 0x400), Lookup::Registered { number: OB + 0x500, size: 0x100 });
+        // The records are the bytes the same layout code makes over a plain slice of the same memory.
+        for (h, lo) in [(OB + 0x100, 0xC8u32), (OB + 0x500, 0x8)] {
+            let want = crate::gpu::native_pass::direct::capture::saved_header_with(h, lo, &mut SliceMem(OB, &mem)).expect("the slice holds the record");
+            assert_eq!(reg.record(h, lo), Some(want));
+        }
+        // The dispatch lookup is compute-only: a graphics header is not a dispatch's program.
+        assert_eq!(reg.lookup(OB), Lookup::Absent);
+        assert!(host.holes().is_empty());
+    }
+
+    #[test]
+    fn a_header_whose_words_are_not_in_the_saved_blocks_is_a_named_hole_and_a_search_makes_none() {
+        let (host, reg, _) = object_rig("reghole");
+        assert_eq!(reg.object(OB + 0x800), StageObject::Hole(refusal::SHADER_HEADER_UNREAD));
+        assert_eq!(DrawPrograms(reg.clone()).lookup(OB + 0x800), Lookup::Absent);
+        // A record whose registers lie outside the blocks is unreadable, not zeros.
+        assert_eq!(reg.record(OB + 0x900, 0xC8), None);
+        // An address in no listed block, and a code address with no header after it: nothing found, and the host holds no hole.
+        assert_eq!(reg.object(OB + 0x4_0000), StageObject::Absent);
+        assert_eq!(reg.object(OB + 0xB00), StageObject::Absent);
+        assert!(host.holes().is_empty(), "a search of unlisted memory makes no hole: {:?}", host.holes());
+    }
+
+    #[test]
+    fn a_header_that_names_another_program_is_a_named_hole() {
+        let (host, reg, _) = object_rig("regdiff");
+        assert_eq!(reg.object(OB + 0xC00), StageObject::Hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS));
+        assert_eq!(DrawPrograms(reg.clone()).lookup(OB + 0xC00), Lookup::Absent);
+        assert!(host.holes().is_empty());
+    }
+
+    #[test]
+    fn a_registry_forgets_the_last_frames_objects_at_the_next_frame() {
+        let (_, reg, _) = object_rig("regframe");
+        assert!(matches!(reg.object(OB), StageObject::Found { .. }));
+        // The next frame lists no block here: the stage's object is searched again and is not found.
+        reg.begin_frame(Arc::new(LiveTable::default()));
+        assert_eq!(reg.object(OB), StageObject::Absent);
+        assert_eq!(DrawPrograms(reg.clone()).lookup(OB), Lookup::Absent);
     }
 }

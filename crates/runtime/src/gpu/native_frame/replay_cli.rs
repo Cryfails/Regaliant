@@ -321,13 +321,16 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     // The frames are issued as one session: the arena, the recorder, the image store and the draw and dispatch lanes live
     // from frame to frame (no `--frame`: every frame in order; `--frame i`: that one alone, as it always ran).
     let mut consumers = Consumers::not_drawn_yet();
+    // The registry of the saved frame's shader objects (one for the replay): the store's headerless compute programs are known now.
+    let headerless = shaders.as_ref().map_or_else(Vec::new, |s| super::issue::seam::ShaderStore::headerless_compute(s));
+    let registry = Arc::new(issue::sched::SavedRegistry::unframed(host.clone(), headerless));
     if draws {
         let mut images = super::images::NativeImages::new();
         if !a.dump.is_empty() || a.compare_gimg {
             images.log_writers();
         }
         consumers.images = Box::new(images);
-        let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?;
+        let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared(registry.clone()) } else { super::draw::DrawLane::live(registry.clone()) }.map_err(|e| format!("draw lane: {e}"))?;
         lane.set_run_all(a.run_all);
         consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
@@ -335,23 +338,10 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
         }
     }
-    // The process's mapped copy of the frame (the guest ranges the old core's registry reads shader headers from, `census::FrameMap`):
-    // its ranges are mapped before the arena loads the first frame, and the arena's upload hands it each block it inflates, so each
-    // distinct block is inflated once, for the device and for here. The upload and the host never read from the mapped copy.
-    let mut map = super::census::FrameMap::new();
-    let map_t = Instant::now();
-    let step = match (draws, frames.first()) {
-        (true, Some(&first)) => Some((first, map.begin(&save, first, &super::issue::arena::RangeSet::default())?)),
-        _ => None,
-    };
-    host.set_inflate_tap(step.as_ref().map(|(_, s)| s.tap()));
-    let session = issue::Session::new(&host, &frames, consumers);
-    host.set_inflate_tap(None);
+    // The shader objects of the saved frame, for the dispatch and the draw lanes alike: found through the host's saved memory
+    // (nothing of the frame is mapped into this process), on each frame's own blocks.
+    let session = issue::Session::new(&host, &frames, consumers, registry);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
-    if let Some((first, step)) = step {
-        let (_, _, problems) = map.finish(&save, step)?;
-        println!("frame {first}: the frame's blocks mapped from the arena's upload in {:.0} ms ({} problems)", map_t.elapsed().as_secs_f64() * 1e3, problems.len());
-    }
     session.set_run_all(a.run_all);
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
@@ -359,8 +349,6 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     if a.compare_gimg {
         session.set_compare(super::gimgcmp::ComparePlan { out: a.out.clone() });
     }
-    // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
-    // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
     for &i in &frames {
         let frame_start = Instant::now();
         // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)
@@ -370,12 +358,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         let run_ms = run_t.elapsed().as_secs_f64() * 1e3;
         // Nothing is drawn without a store (census and store input): every command stays `not_drawn_yet`.
         if draws {
-            let map_t = Instant::now();
-            let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
-            println!("frame {i}: the frame's blocks mapped in {:.0} ms", map_t.elapsed().as_secs_f64() * 1e3);
-            if !problems.is_empty() {
-                println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
-            }
+            // The ranges the walk writes are noted, for the next frame's upload.
             host.set_mirror(true);
         }
         let issue_t = Instant::now();

@@ -177,6 +177,11 @@ pub mod refusal {
     pub const INDIRECT_ARGS_MISALIGNED: &str = "indirect_args_misaligned";
     /// The vertex stage's header names no readable start-instance slot decision.
     pub const INSTANCE_SLOT_UNREAD: &str = "instance_slot_unread";
+    /// A stage's shader object header is laid out after its code, but a word its registration or its record is made of (the
+    /// SH register pairs, the specials, the semantic arrays) is not in the saved memory.
+    pub const SHADER_HEADER_UNREAD: &str = "shader_header_unread";
+    /// A stage's shader object header names another program address than the code it follows.
+    pub const SHADER_HEADER_PROGRAM_DIFFERS: &str = "shader_header_program_differs";
     /// A skipped command may have written the argument records.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.
@@ -470,6 +475,9 @@ pub struct StagePair {
     /// The address of the vertex stage's shader object header (`census::locate_header`), None when the stage has none
     /// next to its code or the source of the stages has no guest memory behind it.
     pub header: Option<u64>,
+    /// The start-instance slot the vertex shader object's header names, decoded a second time (`census::instance_slot_with`), over the
+    /// same memory as `instance`: Some when `header` is. An indirect draw whose two decodes differ is refused.
+    pub slot_check: Option<Result<Option<u8>, &'static str>>,
     /// The shared store's key of the pair in the plain form (`store::shared::SharedKey`), or the name the pair is
     /// refused by without one (None: the replay does not use the shared store).
     pub key: Option<Result<u64, &'static str>>,
@@ -663,8 +671,8 @@ fn instance_slot_for(indirect: bool, pair: &StagePair) -> Result<Option<u8>, &'s
         Instance::NoSlot => None,
         Instance::Slot(slot) => Some(slot),
     };
-    if let Some(h) = pair.header {
-        if super::census::header_instance_slot(h) != Ok(decoded) {
+    if let Some(check) = pair.slot_check {
+        if check != Ok(decoded) {
             return Err(refusal::INSTANCE_SLOT_UNREAD);
         }
     }
@@ -2454,14 +2462,15 @@ impl DrawLane {
         DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, vin: None, stood: Vec::new() }
     }
 
-    /// The real lane: the process's Vulkan device and the native stage decode.
-    pub fn live() -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(false))))
+    /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
+    /// the replay's registry of the saved memory.
+    pub fn live(registry: Arc<super::issue::sched::SavedRegistry>) -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(false, super::stagedecode::DeviceFacts::of_device(), registry))))
     }
 
     /// `live`, with each draw's shared-store key made (the replay's store is the shared one).
-    pub fn live_shared() -> Result<DrawLane, String> {
-        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::new(true))))
+    pub fn live_shared(registry: Arc<super::issue::sched::SavedRegistry>) -> Result<DrawLane, String> {
+        Ok(DrawLane::new(Box::new(VkDraw::new()?), Box::new(super::stagedecode::NativeStages::on_saved(true, super::stagedecode::DeviceFacts::of_device(), registry))))
     }
 
     /// `--run-all` (the replay's test side): the stage preparation reads a word the save does not prove as the arena holds it, and

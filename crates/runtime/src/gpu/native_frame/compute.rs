@@ -462,6 +462,16 @@ pub fn cmd_name(key: u64) -> String {
     }
 }
 
+/// The bytes a dispatch wrote through a written buffer binding `placed`: the whole of its range, unless the dataflow proved the
+/// dispatch a fill (`fill`, `fillproof`: its one store lands exactly on the filled range), which then is as far as it wrote
+/// when it starts where the binding does and stays inside it.
+pub(super) fn bytes_written(placed: GuestRange, fill: Option<GuestRange>) -> GuestRange {
+    match fill {
+        Some(f) if f.base == placed.base && f.len <= placed.len => f,
+        _ => placed,
+    }
+}
+
 /// A range of guest memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestRange {
@@ -497,6 +507,10 @@ pub trait DispatchSink: Send {
     /// A dispatch the book skipped before the sink (the program is not identified, or the packet is short): `addr` is
     /// the program's address, `why` the book's name. The sink notes what the dispatch may have written.
     fn skipped(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str) {}
+    /// `skipped` for a dispatch whose program identified and whose packet did not decode: the sink names it (it has no verdict of its own).
+    fn packet_refused(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
+        self.skipped(at, addr, regs, why);
+    }
 }
 
 struct Cached {
@@ -576,8 +590,12 @@ impl ComputeBook {
         self.pending.note(id, indirect);
         if let Some(sink) = self.sink.as_mut() {
             let verdict = match (id, packet) {
-                (Err(n), _) | (_, Err(n)) => {
+                (Err(n), _) => {
                     sink.skipped(at, addr, regs, n);
+                    Verdict::Skip(n)
+                }
+                (Ok(_), Err(n)) => {
+                    sink.packet_refused(at, addr, regs, n);
                     Verdict::Skip(n)
                 }
                 (Ok(h), Ok(d)) => sink.dispatch(at, &d, h, regs),
@@ -2553,13 +2571,22 @@ impl SeamCompute {
                 }
             }
         }
+        // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
+        // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
+        // as far as the launch reaches into the descriptor's range. (The proof is run once; the fill below uses its answer.)
+        let filled = match &analysed.fill {
+            Ok(shape) if whole_groups => Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
+            Ok(_) => None,
+            Err(_) => None,
+        };
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
                     self.written.push(placed.range);
                     self.stale.add(placed.range.base, placed.range.base + placed.range.len);
-                    // A fill proven earlier no longer holds where this dispatch wrote.
-                    cx.images.memory_written(placed.range);
+                    // A fill proven earlier no longer holds where this dispatch wrote. The bytes a proven fill dispatch wrote are
+                    // its range, not the whole of its descriptor's range: an earlier proven fill of the rest stands.
+                    cx.images.memory_written(bytes_written(placed.range, filled.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.range)));
                 }
             }
         }
@@ -2587,8 +2614,8 @@ impl SeamCompute {
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
-        match &analysed.fill {
-            Ok(shape) if whole_groups => match super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups) {
+        match (&analysed.fill, filled) {
+            (Ok(_), Some(proof)) => match proof {
                 Ok(f) => {
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
@@ -2600,8 +2627,8 @@ impl SeamCompute {
                 }
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
             },
-            Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
-            Err(_) => {}
+            (Ok(_), None) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
+            (Err(_), _) => {}
         }
         Ok(())
     }

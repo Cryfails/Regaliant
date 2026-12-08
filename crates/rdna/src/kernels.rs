@@ -1933,6 +1933,35 @@ mod tests {
         errors
     }
 
+    /// SPIR-V (spirv-val): inside a function every OpVariable is among the first instructions of the first block, only OpVariable
+    /// before it (after the block's OpLabel). Returns one line per OpVariable that is not.
+    fn variable_errors(w: &[u32]) -> Vec<String> {
+        let (mut errors, mut at) = (Vec::new(), 5);
+        let (mut in_fn, mut first_block, mut head) = (false, false, true);
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            match op {
+                54 => (in_fn, first_block, head) = (true, false, true),
+                56 => in_fn = false,
+                248 if in_fn => {
+                    // The function's first label opens the first block; any later label closes the head.
+                    if !first_block { first_block = true } else { head = false }
+                }
+                59 if in_fn => {
+                    if !(first_block && head) {
+                        errors.push(format!("OpVariable %{} is not at the head of its function's first block", w[at + 2]));
+                    }
+                }
+                55 | 0 => {}
+                _ if in_fn && first_block && op != 248 => head = false,
+                _ => {}
+            }
+            at += wc;
+        }
+        errors
+    }
+
     /// The checker names the shape that broke: an OpLogicalOr whose operands are integers.
     #[test]
     fn the_logic_check_names_a_logical_or_of_integers() {
@@ -1979,6 +2008,8 @@ mod tests {
         ];
         for (name, w) in &kernels {
             let errors = logic_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let errors = variable_errors(w);
             assert!(errors.is_empty(), "{name}: {errors:?}");
         }
     }
@@ -4169,5 +4200,28 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     k.b.end_function()?;
     k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
     k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
-    Ok(k.b.module().assemble())
+    let mut module = k.b.module();
+    hoist_function_variables(&mut module);
+    Ok(module.assemble())
+}
+
+/// Every function-scope OpVariable of every function goes to the head of its first block, as the SPIR-V rule requires (spirv-val:
+/// "All OpVariable instructions in a function must be the first instructions in the first block", Vulkan
+/// VUID-VkShaderModuleCreateInfo-pCode-08737). `Kern::var32` and `var64` declare a variable where the code needs one, after
+/// stores and loads, so the declarations are gathered here once, when the kernel is finished: a variable has no initializer,
+/// its first value is the store that follows the declaration, which stays where it is, and the storage of a Function variable
+/// is one per invocation wherever the declaration stood. Cost: one pass over the kernel's instructions when it is built once.
+fn hoist_function_variables(module: &mut rspirv::dr::Module) {
+    for f in &mut module.functions {
+        let mut vars = Vec::new();
+        for block in &mut f.blocks {
+            let (v, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut block.instructions).into_iter().partition(|i| i.class.opcode == Op::Variable);
+            vars.extend(v);
+            block.instructions = rest;
+        }
+        if let Some(first) = f.blocks.first_mut() {
+            vars.append(&mut first.instructions);
+            first.instructions = vars;
+        }
+    }
 }

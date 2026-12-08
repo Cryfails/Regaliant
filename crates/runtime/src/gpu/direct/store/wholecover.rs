@@ -319,6 +319,11 @@ fn game_pairs(set: &GameSet, all: &[Entry], device: DeviceFacts) -> BTreeMap<(u6
     out
 }
 
+/// Whether a stage of this code hash is one of the files' (the executable's own stages are in the set too).
+fn file_stage(all: &[Entry], set: &GameSet, hash: u64) -> bool {
+    all.iter().enumerate().any(|(i, e)| e.stage.code_hash == hash && !set.eboot.contains(&i))
+}
+
 /// What the linked pair of a vertex and a pixel stage needs of the interface (`rdna::translate::semantic`): the pair the translator's
 /// Location matching accepts.
 fn interface_ok(v: &Entry, p: &Entry) -> bool {
@@ -355,8 +360,8 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
     let set = wholetool::load_set(game)?;
     let all = wholetool::entries(&set);
     let compute = wholetool::compute_set(game)?;
-    println!("A7 COVER_EBOOT programs={} unresolved={} graphics_objects_not_built={} also_in_files={} unread={} refused=[{}]",
-        compute.eboot_programs, compute.eboot_unresolved, compute.eboot_graphics_objects, compute.eboot_also_in_files,
+    println!("A7 COVER_EBOOT programs={} unresolved={} layout_only={} graphics_objects={} also_in_files={} unread={} refused=[{}]",
+        compute.eboot_programs, compute.eboot_unresolved, compute.eboot_layout_only, compute.eboot_graphics_objects, compute.eboot_also_in_files,
         compute.eboot_unread.unwrap_or("-"), compute.eboot_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     let start = Instant::now();
     let (game_c, game_headers) = game_compute(&compute);
@@ -374,14 +379,23 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
     }
     println!("A7 COVER_GAME_PAIRS code_pairs={} classes=[{}] seconds={:.1}", game_p.len(), counts(&by_class), start.elapsed().as_secs_f64());
     let mut stage_hashes: BTreeMap<u64, u32> = BTreeMap::new();
-    for e in &all {
+    let mut eboot_stages: BTreeSet<u64> = BTreeSet::new();
+    for (i, e) in all.iter().enumerate() {
         *stage_hashes.entry(e.stage.code_hash).or_default() += 1;
+        if set.eboot.contains(&i) {
+            eboot_stages.insert(e.stage.code_hash);
+        }
     }
-    // The vertex and pixel objects of the executable (the same table layout as its compute ones): found, not built by the store (it
-    // lists no graphics pair of them; named `eboot_graphics_not_built`).
-    let eboot_graphics: BTreeSet<u64> = super::ebootset::read(game).graphics.iter().filter_map(|p| wholeset::Stage::from_raw(&p.raw).ok()).map(|s| s.code_hash).collect();
-    println!("A7 COVER_EBOOT_GRAPHICS stages={} also_in_files={} (found by the executable's table layout; the store builds no graphics pair of them: `eboot_graphics_not_built`)",
-        eboot_graphics.len(), eboot_graphics.iter().filter(|h| stage_hashes.contains_key(h)).count());
+    // The vertex and pixel objects of the executable, placed by the game's own data (`ebootset`): stages of the set like a file's, in
+    // the pairs `GameSet::add_eboot` lists. A stage of them in no listed pair is named `eboot_graphics_unpaired`.
+    {
+        let eboot = super::ebootset::read(game);
+        let in_pair: BTreeSet<usize> = set.all_pairs().iter().flat_map(|&(v, p)| [v, p]).collect();
+        let unpaired = set.eboot.iter().filter(|i| !in_pair.contains(i)).count();
+        println!("A7 COVER_EBOOT_GRAPHICS objects={} stages_new={} also_in_files={} adjacent_pairs={} join_refused_by_interface={} stages_in_no_listed_pair={unpaired} (`eboot_graphics_unpaired`) placed_by_slot={} by_code={} by_both={} layout_agrees={} layout_differs={}",
+            eboot.graphics.len(), set.eboot.len(), set.eboot_in_files, set.eboot_adjacent, set.eboot_join_refused(),
+            eboot.by_slot, eboot.by_code, eboot.by_both, eboot.layout_agrees, eboot.layout_differs);
+    }
 
     // The open items of the gate, with numbers.
     {
@@ -439,7 +453,7 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
             g.compute.len(), counts(&c_tally), counts(&c_named));
         let mut s_tally: BTreeMap<String, u32> = BTreeMap::new();
         for (&hash, sources) in &g.stages {
-            let class = if stage_hashes.contains_key(&hash) { "file" } else if eboot_graphics.contains(&hash) { "eboot_graphics_not_built" } else {
+            let class = if eboot_stages.contains(&hash) && !file_stage(&all, &set, hash) { "eboot" } else if stage_hashes.contains_key(&hash) { "file" } else {
                 not_found += 1;
                 println!("A7 COVER_NOT_FOUND group={name} kind=graphics_stage code={hash:016x} sources=[{}]", sources.iter().take(4).cloned().collect::<Vec<_>>().join(","));
                 "not_found"
@@ -457,7 +471,6 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
                     println!("A7 COVER_NOT_FOUND group={name} kind=graphics_pair vs={:016x} ps={:016x} sources=[{}] (both stages are in the files; no listed pair holds them)", key.0, key.1, sources.iter().take(4).cloned().collect::<Vec<_>>().join(","));
                     "pair_not_listed".to_owned()
                 }
-                None if eboot_graphics.contains(&key.0) || eboot_graphics.contains(&key.1) => "eboot_graphics_not_built".to_owned(),
                 None => "stage_not_found".to_owned(),
             };
             *p_tally.entry(class).or_default() += 1;

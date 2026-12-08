@@ -106,11 +106,19 @@ pub(super) fn load_set(game: &Path) -> Result<GameSet, String> {
     let mut set = GameSet::default();
     let files = wholeset::scan(game, |folder, bytes| set.add_bundle(folder, bytes))?;
     println!("A7 WHOLE_FILES files={files} bundles={} distinct_vertex={} distinct_pixel={} pairs={} vertex_only={} pixel_unpaired={} compute_programs={} seconds={:.1}",
-        set.bundles,
-        set.stages.iter().filter(|s| s.kind == wholeset::BUNDLE_VERTEX).count(),
-        set.stages.iter().filter(|s| s.kind == wholeset::BUNDLE_PIXEL).count(),
+        set.bundles, set.file_stages(wholeset::BUNDLE_VERTEX), set.file_stages(wholeset::BUNDLE_PIXEL),
         set.pairs.len(), set.vertex_only.len(), set.pixel_unpaired.len(),
         set.programs_by_kind.get(&wholeset::BUNDLE_COMPUTE).copied().unwrap_or(0), start.elapsed().as_secs_f64());
+    // The executable's built-in vertex and pixel objects, as stages and pairs (the two lines above counted the files' alone).
+    let eboot = super::ebootset::read(game);
+    let (files_vertex_only, files_pixel_unpaired) = (set.vertex_only.len(), set.pixel_unpaired.len());
+    set.add_eboot(&eboot);
+    println!("A7 WHOLE_EBOOT_GRAPHICS objects={} stages_new={} also_in_files={} vertex={} pixel={} adjacent_pairs={} join_listed={} join_refused_by_interface={} unresolved={} layout_only={} (vertex_only {}->{}, pixel_unpaired {}->{})",
+        eboot.graphics.len(), set.eboot.len(), set.eboot_in_files,
+        set.eboot.iter().filter(|&&i| set.stages[i].kind == wholeset::BUNDLE_VERTEX).count(),
+        set.eboot.iter().filter(|&&i| set.stages[i].kind == wholeset::BUNDLE_PIXEL).count(),
+        set.eboot_adjacent, set.all_pairs().len() - set.pairs.len() - join_of_files(&set), set.eboot_join_refused(),
+        eboot.graphics_unresolved, eboot.graphics_layout_only, files_vertex_only, set.vertex_only.len(), files_pixel_unpaired, set.pixel_unpaired.len());
     let kinds: Vec<String> = set.programs_by_kind.iter().map(|(k, n)| format!("{k}={n}")).collect();
     println!("A7 WHOLE_PROGRAMS_BY_STAGE {}", kinds.join(","));
     let refused: Vec<String> = set.refused.iter().map(|(k, n)| format!("{k}={n}")).collect();
@@ -119,6 +127,12 @@ pub(super) fn load_set(game: &Path) -> Result<GameSet, String> {
         println!("A7 WHOLE_FOLDER {folder} files={files}");
     }
     Ok(set)
+}
+
+/// The join pairs of the files' stages alone (a vertex stage that stands alone in its bundle with a pixel stage that does): a vertex-only
+/// stage is in no pair, so none of these is also a pair a bundle names.
+fn join_of_files(set: &GameSet) -> usize {
+    set.vertex_only.iter().filter(|i| !set.eboot.contains(i)).count() * set.pixel_unpaired.iter().filter(|i| !set.eboot.contains(i)).count()
 }
 
 /// Every distinct stage's entry (facts, forms, resource variants), made on `threads` threads.
@@ -245,11 +259,18 @@ pub(super) fn run_dry(game: &Path, existing: Option<&Path>, device: DeviceFacts)
         }
         // The executable's built-in programs, each lowered in its one form as the file's are (a separate census: the lines above
         // count the files' programs only).
-        println!("A7 WHOLE_EBOOT_SET programs={} unresolved={} graphics_objects_not_built={} also_in_files={} unread={} refused=[{}]",
-            compute.eboot_programs, compute.eboot_unresolved, compute.eboot_graphics_objects, compute.eboot_also_in_files,
+        println!("A7 WHOLE_EBOOT_SET programs={} unresolved={} layout_only={} graphics_objects={} also_in_files={} unread={} refused=[{}]",
+            compute.eboot_programs, compute.eboot_unresolved, compute.eboot_layout_only, compute.eboot_graphics_objects, compute.eboot_also_in_files,
             compute.eboot_unread.unwrap_or("-"), compute.eboot_refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
+        {
+            let e = super::ebootset::read(game);
+            println!("A7 WHOLE_EBOOT_PLACED objects_by_slot={} by_code={} by_both={} layout_agrees={} layout_differs={} (every object the game's own slots or code place; the layout only checks)", e.by_slot, e.by_code, e.by_both, e.layout_agrees, e.layout_differs);
+        }
         if compute.eboot_unresolved != 0 {
             println!("A7 WHOLE_EBOOT_REFUSED name={} count={}", super::ebootset::UNRESOLVED, compute.eboot_unresolved);
+        }
+        if compute.eboot_layout_only != 0 {
+            println!("A7 WHOLE_EBOOT_REFUSED name={} count={}", super::ebootset::LAYOUT_ONLY, compute.eboot_layout_only);
         }
         let start = Instant::now();
         let records: Vec<&ComputeRecord> = compute.eboot.iter().collect();
@@ -811,6 +832,7 @@ pub(super) struct ComputeSet {
     /// not compute, the programs that are a file program too (the same capture), and why the executable was not read.
     pub eboot_programs: u32,
     pub eboot_unresolved: u32,
+    pub eboot_layout_only: u32,
     pub eboot_graphics_objects: u32,
     pub eboot_also_in_files: u32,
     pub eboot_unread: Option<&'static str>,
@@ -865,6 +887,7 @@ pub(super) fn compute_set(game: &Path) -> Result<ComputeSet, String> {
     let eboot = super::ebootset::read(game);
     set.eboot_unread = eboot.unread;
     set.eboot_unresolved = eboot.unresolved;
+    set.eboot_layout_only = eboot.layout_only;
     set.eboot_graphics_objects = eboot.graphics_objects;
     let mut caps = Vec::new();
     for p in &eboot.programs {

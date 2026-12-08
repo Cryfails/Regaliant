@@ -2350,6 +2350,12 @@ fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, par
     }
 }
 
+/// The wave as one subgroup's lean form (`Spec::w2_lean`): on unless `DS_NATIVE_W2_LEAN=0`.
+fn w2_lean() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_W2_LEAN").ok().as_deref() != Some("0"))
+}
+
 /// A compute pipeline's spec (`Run::pipe_spec`; the preparation's, `build_prepared`).
 pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, partitioned: bool) -> rdna::translate::Spec {
     let mut spec = prog.spec.clone();
@@ -2361,6 +2367,9 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     // (The programs lockstep mode takes run each wave as one subgroup where every compute
     // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10.)
     spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed);
+    // (Those programs' lean form, `Spec::w2_lean`: their writes selected, their scalar loads read
+    // whole, on by default since 2026-12-08; `DS_NATIVE_W2_LEAN=0` the earlier form, for A/Bs.)
+    spec.w2_lean = spec.wave_sg && w2_lean();
     // (Alone mode's exact write-backs: its stores set their dwords' bits, NATIVE-DESIGN.md 7k.)
     exact_marks(&mut spec, partitioned);
     spec
@@ -3343,7 +3352,8 @@ fn nolock_for(hash: u64) -> bool {
 /// `Spec::lane_guards` off, writes selected on the lane's EXEC bit instead of a branch around
 /// each run; `nolod`, `Spec::lod_stats` off, a bound, the title's streaming feedback not counted
 /// while on; `nolock`, `Spec::lockstep_off`, a bound; `nonest`, `Spec::dom_nest` off;
-/// `smemwide`, `Spec::smem_wide`, scalar buffer loads read whole where they lie inside). Each form
+/// `smemwide`, `Spec::smem_wide`, scalar buffer loads read whole where they lie inside; `w2full`,
+/// `Spec::w2_lean` off, the wave as one subgroup's earlier form). Each form
 /// a pipeline of its own (`FORM_KEY`), made at its first use: a run uses every form once first.
 pub static AB_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The dispatches made through those forms.
@@ -3376,7 +3386,8 @@ fn apply_form(spec: &mut rdna::translate::Spec, n: u8) {
             "nolock" => spec.lockstep_off = true,
             "nonest" => spec.dom_nest = false,
             "smemwide" => spec.smem_wide = true,
-            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide)"),
+            "w2full" => spec.w2_lean = false,
+            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide, w2full)"),
         }
     }
 }

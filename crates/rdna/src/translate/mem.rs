@@ -1055,7 +1055,7 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         let size = if unchecked { None } else { Some(tr.res_info(r, 2)?) };
         let addr = e(tr.b.i_add(u, None, off, bias))?;
         match size {
-            Some(size) if tr.spec.smem_wide && n >= 2 => {
+            Some(size) if tr.smem_whole() && n >= 2 => {
                 // (Every dword read before any is written: the operands were read first.)
                 let vals = smem_wide(tr, var, off, addr, size, n)?;
                 for (j, v) in (0..n).zip(vals) {

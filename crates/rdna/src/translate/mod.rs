@@ -378,6 +378,13 @@ pub struct Spec {
     /// vector, one 8/16-byte read for every two or four dwords with one check for the load,
     /// uniform (the wave's scalar registers); otherwise dword by dword with each one's checks.
     pub smem_wide: bool,
+    /// The wave as one subgroup's lean form (NATIVE-DESIGN.md 10, step 6): in a program the
+    /// translation runs as one subgroup (`wave_sg`, `Output::wave_sg`), register writes are
+    /// selected (no lane guards) and scalar buffer loads of two or more dwords read whole, as
+    /// `lane_guards` off and `smem_wide` on give. Other programs translate as without it. In one
+    /// run at the main walk's heaviest spot the lighting program took 21% less GPU time with
+    /// it, the 11 heaviest compute programs ~0.25 ms a flip less (NATIVE-FINDINGS.md 2026-12-08).
+    pub w2_lean: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -683,6 +690,9 @@ impl std::hash::Hash for Spec {
         }
         if self.smem_wide {
             0x534D_5744u32.hash(state);
+        }
+        if self.w2_lean {
+            0x5732_4C4Eu32.hash(state);
         }
     }
 }
@@ -1460,6 +1470,16 @@ impl<'a> T<'a> {
         let old = self.vreg(idx)?;
         let nv = e(self.b.select(self.t.u32, None, act, v, old))?;
         self.set_vreg_raw(idx, nv)
+    }
+    /// Whether runs of lane-local vector instructions get lane guards (`Spec::lane_guards`; not
+    /// in the wave as one subgroup's lean form, `Spec::w2_lean`).
+    pub fn lane_guards_on(&self) -> bool {
+        self.spec.lane_guards && !(self.w2 && self.spec.w2_lean)
+    }
+    /// Whether scalar buffer loads of two or more dwords read whole (`Spec::smem_wide`, or the
+    /// wave as one subgroup's lean form, `Spec::w2_lean`).
+    pub fn smem_whole(&self) -> bool {
+        self.spec.smem_wide || (self.w2 && self.spec.w2_lean)
     }
     pub fn active(&mut self) -> R<Word> {
         if self.lane_guard || self.known_active.contains(&self.cur_pc) {
@@ -4049,7 +4069,7 @@ fn emit_block_body(tr: &mut T, code: &[Inst], start: u32, end: u32) -> R<()> {
         }
         let first = *first.get_or_insert(k);
         tr.cur_pc = ins.pc;
-        if tr.spec.lane_guards && lane_local(ins) {
+        if tr.lane_guards_on() && lane_local(ins) {
             let mut j = k;
             while j < code.len() && code[j].pc < end && lane_local(&code[j]) && !code[j].is_endpgm() && code[j].branch_target().is_none() {
                 j += 1;
@@ -4890,6 +4910,7 @@ impl Spec {
             outlier,
             dyn_classes,
             smem_wide,
+            w2_lean,
         } = self;
         let flags = [
             *wave64,
@@ -4928,6 +4949,7 @@ impl Spec {
             *dyn_classes,
             *wave_sg,
             *smem_wide,
+            *w2_lean,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5193,6 +5215,7 @@ impl Spec {
             dyn_classes: f(33),
             wave_sg: f(34),
             smem_wide: f(35),
+            w2_lean: f(36),
         })
     }
 }
@@ -5271,6 +5294,7 @@ mod tests {
         s.dyn_classes = b();
         s.wave_sg = b();
         s.smem_wide = b();
+        s.w2_lean = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5364,6 +5388,7 @@ mod tests {
             dyn_classes: false,
             wave_sg: false,
             smem_wide: false,
+            w2_lean: false,
         }
     }
 

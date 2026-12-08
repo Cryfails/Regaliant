@@ -76,8 +76,20 @@ pub(in crate::gpu) fn load_shared_compute(
     c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
+    let opened = Instant::now();
     let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c), false)?;
-    super::computevk::load_shared(c, d, &root, &keys.compute)
+    let root_us = opened.elapsed().as_micros();
+    let (index, mut report) = super::computevk::load_shared(c, d, &root, &keys.compute)?;
+    report.root_us = root_us;
+    Ok((index, report))
+}
+
+/// What the graphics half of a shared load spent, in ms, for the live store line: [key lists read, store root and conflicts, threaded
+/// stage passes (wall), in-order admission, P7 validation, the whole `load_shared_keys`], plus the sums over threads of the record
+/// read, module index, binary read and object creation.
+pub(in crate::gpu) fn graphics_load_ms() -> ([u64; 6], [u64; 4]) {
+    let ms = |slot: usize| LOAD_US[slot].load(Relaxed) / 1000;
+    ([ms(5), ms(7), ms(6), ms(4), ms(8), ms(9)], [ms(0), ms(1), ms(2), ms(3)])
 }
 
 /// The lax store's compute programs for the keys of a save, and the forms each entry records (`lax.txt`; test side only,
@@ -117,7 +129,9 @@ pub(crate) fn stamp_enabled() -> bool {
 
 /// Microseconds the shared load spent per phase (record read and decode, module index, binary read, object creation,
 /// the rest of the admission): one row in the load line, so a slow load names its phase.
-static LOAD_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Slots 5 to 9 are the graphics half's own clocks: the key lists read, the threaded stage passes' wall, the store root opened and its
+/// conflict list read, the P7 validation, and the whole `load_shared_keys`.
+static LOAD_US: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 fn phase(slot: usize, since: Instant) { LOAD_US[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed); }
 
 static STAMP_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -707,7 +721,9 @@ impl NativeStore {
     /// `load_shared` for every key any save's list names (`<root>/saves/*.keys`): the live engine's store (no save, so no one
     /// list). Reads the store only; a key with no entry under this driver and translator is `missing`, as in a save's list.
     pub(in crate::gpu) fn load_shared_all(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<(NativeStore, super::shared::KeyList), String> {
+        let t = Instant::now();
         let keys = super::shared::KeyList::read_all(shared_root)?;
+        phase(5, t);
         if keys.graphics.is_empty() && keys.compute.is_empty() {
             return Err("the shared store has no key list".to_string());
         }
@@ -722,6 +738,7 @@ impl NativeStore {
         let mut store = Self::default();
         store.cap = Some(SHARED_MAX_PROGRAMS);
         store.note_conflicts(root.conflict_keys()?);
+        phase(7, start);
         let (mut incompatible, mut missing) = (0, 0);
         // The first half of each key's load (its files read, its objects made) runs on threads, a batch of keys at a
         // time; the second half (handles, recipes, lowering) runs here in key order, so the store is what a
@@ -729,7 +746,9 @@ impl NativeStore {
         let threads = load_threads();
         let ordered: Vec<u64> = keys.graphics.iter().copied().collect();
         for batch in ordered.chunks(LOAD_BATCH) {
+            let staged_at = Instant::now();
             let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key));
+            phase(6, staged_at);
             for (&key, out) in batch.iter().zip(outs) {
                 incompatible += out.incompatible;
                 missing += out.missing;
@@ -754,7 +773,10 @@ impl NativeStore {
                 store.key_refused.insert(key, why);
             }
         }
+        let p7_at = Instant::now();
         store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered);
+        phase(8, p7_at);
+        phase(9, start);
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("NATIVE SHARED keys={} loaded={} refused={} conflicts={} incompatible={incompatible} missing={missing} lowered={lowered} us={} phase_us(record={} modules={} read={} create={} rest={})",
             keys.graphics.len(), store.programs.len(), store.key_refused.len(), store.conflicts.len(), start.elapsed().as_micros(),

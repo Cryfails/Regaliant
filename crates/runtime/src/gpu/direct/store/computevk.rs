@@ -238,16 +238,28 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
 
 /// The object of a stored program from its saved binary (checked against the record).
 fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<ComputeObject, Refusal> {
+    reload_timed(c, d, folder, program, &mut [0; 3])
+}
+
+/// `reload`, with its time split into `us`: the binary file read, the recipe check, the driver's object creation.
+fn reload_timed(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram, us: &mut [u128; 3]) -> Result<ComputeObject, Refusal> {
+    let t = Instant::now();
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))?;
     let (rows, binary) = read_binary(&path, &folder.identity, header(c, program), program.id())
         .map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, match e {
             super::BinaryReadError::Version => "version".to_string(),
             super::BinaryReadError::Record(why) => why,
         }))?;
+    us[0] = t.elapsed().as_micros();
+    let t = Instant::now();
     let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
     recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
+    us[1] = t.elapsed().as_micros();
+    let t = Instant::now();
     let aligned = Aligned::from_bytes(&binary);
-    create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes())
+    let made = create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes());
+    us[2] = t.elapsed().as_micros();
+    made
 }
 
 /// Builds every shape of `input`'s `compute` directory into `store` (records) and `folder` (binaries). One
@@ -293,6 +305,16 @@ pub(crate) struct LoadReport {
     pub create_us: u128,
     /// The wall time of the threaded read, check and create pass (`create_us` is the sum over threads).
     pub wall_us: u128,
+    /// Where the rest of the compute half went (the live store line prints every phase): the store root opened, the record
+    /// paths found (one stat per key), the records read and lowered again (`RecordPhases`), the objects' file read, recipe check
+    /// and creation summed over threads, the index filled in order.
+    pub root_us: u128,
+    pub paths_us: u128,
+    pub records: compute::RecordPhases,
+    pub binary_read_us: u128,
+    pub recipe_us: u128,
+    pub driver_us: u128,
+    pub index_us: u128,
 }
 
 /// The store's compute programs with their device objects (no compile): the records lowered again, the
@@ -307,17 +329,23 @@ pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Pat
 pub(super) fn load_shared(
     c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>,
 ) -> Result<(ComputeIndex, LoadReport), String> {
+    let start = Instant::now();
     let mut paths = Vec::new();
     for &k in keys {
         if root.has_entry(k) {
             paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
         }
     }
-    let start = Instant::now();
-    let (programs, census) = compute::load_programs_at(paths)?;
-    let lowered_ms = start.elapsed().as_millis();
-    let out = load_with(c, d, programs, census, &|id| root.entry_folder(id))?;
-    crate::info!("compute load: {} records read and lowered again in {} ms, objects in {} ms", out.1.loaded + out.1.failed.len(), lowered_ms, out.1.wall_us / 1000);
+    let paths_us = start.elapsed().as_micros();
+    let (programs, census, records) = compute::load_programs_timed(paths, super::startup::load_threads())?;
+    let mut out = load_with(c, d, programs, census, &|id| root.entry_folder(id))?;
+    out.1.paths_us = paths_us;
+    out.1.records = records;
+    crate::info!(
+        "compute load: {} records, paths {} ms; records read {} ms + lowered again {} ms + compared {} ms of work, {} ms wall on {} threads; objects: file {} ms + recipe {} ms + driver {} ms of work, {} ms wall; index {} ms",
+        out.1.loaded + out.1.failed.len(), paths_us / 1000, records.read_us / 1000, records.lower_us / 1000, records.compare_us / 1000,
+        records.wall_us / 1000, records.threads, out.1.binary_read_us / 1000, out.1.recipe_us / 1000, out.1.driver_us / 1000, out.1.wall_us / 1000, out.1.index_us / 1000
+    );
     Ok(out)
 }
 
@@ -332,14 +360,19 @@ fn load_with(
     let wall = Instant::now();
     let made = super::wholetool::parallel(&programs, super::startup::load_threads(), |lowered| {
         let start = Instant::now();
+        let mut parts = [0u128; 3];
         let object = folder_of(lowered.program.id()).map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))
-            .and_then(|folder| reload(c, d, &folder, &lowered.program));
-        (object, start.elapsed().as_micros())
+            .and_then(|folder| reload_timed(c, d, &folder, &lowered.program, &mut parts));
+        (object, start.elapsed().as_micros(), parts)
     });
     report.wall_us = wall.elapsed().as_micros();
-    for (lowered, (object, us)) in programs.iter().zip(made) {
+    let fill = Instant::now();
+    for (lowered, (object, us, parts)) in programs.iter().zip(made) {
         let program = &lowered.program;
         report.create_us += us;
+        report.binary_read_us += parts[0];
+        report.recipe_us += parts[1];
+        report.driver_us += parts[2];
         match object {
             Ok(object) => {
                 match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {
@@ -356,5 +389,6 @@ fn load_with(
             Err(r) => report.failed.push((program.id(), r)),
         }
     }
+    report.index_us = fill.elapsed().as_micros();
     Ok((index, report))
 }

@@ -295,6 +295,8 @@ impl SavedStore {
             root.display(), keys.graphics.len(), report.loaded, report.failed.len(), t.elapsed().as_millis(),
             report.wall_us / 1000, startup::load_threads(), report.create_us / 1000
         );
+        // Every phase of the load on its own line (the sum over threads where a phase runs on several): a slow start names the phase.
+        crate::info!("{}", live_phases_line(t.elapsed().as_millis() as u64, &report));
         // The key spec this process asks the store with (a store miss is named with it: the saved stores were built with the
         // write-back marks off, `replay_cli.rs`, and this process reads the old front end's switches for them, `stagedecode.rs`
         // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
@@ -312,6 +314,22 @@ impl SavedStore {
     pub fn miss_counts(&self) -> Option<(u64, u64)> {
         self.misses.as_ref().map(MissLog::counts)
     }
+}
+
+/// The live store's phase line: the total and every phase of the graphics and compute halves in ms (`total` is the clock of the whole
+/// load; the compute half's phases are in `report`, the graphics half's in `startup::graphics_load_ms`).
+fn live_phases_line(total_ms: u64, report: &crate::gpu::native_pass::direct::store::computevk::LoadReport) -> String {
+    let (g, gwork) = startup::graphics_load_ms();
+    let r = &report.records;
+    let compute_ms = ((report.root_us + report.paths_us + r.wall_us + report.wall_us + report.index_us) / 1000) as u64;
+    let other = total_ms.saturating_sub(g[0] + g[5] + compute_ms);
+    format!(
+        "live store phases (ms): total {total_ms} = key lists {} + graphics half {} (store root and conflicts {}, threaded stage wall {} of {} work [record {} modules {} binaries {} objects {}], admission in order {}, P7 {}) + compute half {compute_ms} (root {}, paths {},          records wall {} on {} threads of {} work [read {} lowered again {} compared {}], objects wall {} of {} work [file {} recipe {} driver {}], index {}) + other {other}",
+        g[0], g[5], g[1], g[2], gwork[0] + gwork[1] + gwork[2] + gwork[3], gwork[0], gwork[1], gwork[2], gwork[3], g[3], g[4],
+        report.root_us / 1000, report.paths_us / 1000, r.wall_us / 1000, r.threads, (r.read_us + r.lower_us + r.compare_us) / 1000,
+        r.read_us / 1000, r.lower_us / 1000, r.compare_us / 1000, report.wall_us / 1000, report.create_us / 1000,
+        report.binary_read_us / 1000, report.recipe_us / 1000, report.driver_us / 1000, report.index_us / 1000
+    )
 }
 
 impl ComputeStore for SavedStore {
@@ -426,5 +444,42 @@ mod tests {
         assert_eq!(named_miss(&refused, &id(5, false), refusal::STORE_MISS), refusal::STORE_MISS);
         assert_eq!(named_miss(&refused, &id(6, true), refusal::STORE_MISS), refusal::STORE_MISS);
         assert_eq!(named_miss(&refused, &id(5, true), refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_AMBIGUOUS);
+    }
+
+    /// Not a check of the suite (needs the device and a store folder): the live store's load run OFF the game, so its phases have numbers
+    /// without a boot. `DS_LIVE_LOAD_STORE=<shared store root> cargo test ... live_store_load_phases_off_the_game -- --ignored --nocapture`.
+    /// It makes the shader-object device as the replay does, loads every graphics key and compute program of the store's key lists as
+    /// `open_live` does, prints each phase (`live_phases_line`, the line the boot prints), then loads every twelfth compute program on
+    /// one thread and all of them on the load threads, so the cost of one lowering and the gain of the threads are both numbers.
+    /// Nothing in the shipping path reads it; the store is read only.
+    #[test]
+    #[ignore = "reads the store named by DS_LIVE_LOAD_STORE and needs the device"]
+    fn live_store_load_phases_off_the_game() {
+        let root = PathBuf::from(std::env::var_os("DS_LIVE_LOAD_STORE").expect("DS_LIVE_LOAD_STORE names a shared store root"));
+        crate::gpu::native_pass::direct::device::enable_tool();
+        crate::gpu::vk::init().unwrap();
+        let c = crate::gpu::vk::ctx();
+        crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(&root));
+        let t = std::time::Instant::now();
+        let (_store, keys) = NativeStore::load_shared_all(c, &root).unwrap();
+        let graphics_ms = t.elapsed().as_millis();
+        let (compute, report) = startup::load_shared_compute(c, &root, &keys).unwrap();
+        let total = t.elapsed().as_millis() as u64;
+        println!("{}", live_phases_line(total, &report));
+        println!("graphics half {graphics_ms} ms; compute half {} ms; {} compute programs loaded, {} failed", total as u128 - graphics_ms, report.loaded, report.failed.len());
+        drop(compute);
+        // One lowering's cost on one thread, over a twelfth of the programs; the threaded pass above is the whole set.
+        let mut few = keys.clone();
+        few.compute = keys.compute.iter().copied().step_by(12).collect();
+        // SAFETY of the test process: no other thread reads the variable while this runs.
+        unsafe { std::env::set_var("DS_LOAD_THREADS", "1") };
+        let (_one, one) = startup::load_shared_compute(c, &root, &few).unwrap();
+        let r = &one.records;
+        println!(
+            "one thread, {} of {} programs: records wall {} ms (read {} lowered again {} compared {} ms), objects wall {} ms (file {} recipe {} driver {} ms)",
+            one.loaded + one.failed.len(), keys.compute.len(), r.wall_us / 1000, r.read_us / 1000, r.lower_us / 1000, r.compare_us / 1000,
+            one.wall_us / 1000, one.binary_read_us / 1000, one.recipe_us / 1000, one.driver_us / 1000
+        );
+        assert!(report.loaded > 0);
     }
 }

@@ -751,6 +751,20 @@ impl crate::gpu::native_pass::direct::capture::MemRead for View<'_> {
     }
 }
 
+/// A view that notes whether a read fell outside the saved blocks (the record is then unread, not laid out wrongly).
+struct Tracked<'a> {
+    view: View<'a>,
+    missed: bool,
+}
+
+impl crate::gpu::native_pass::direct::capture::MemRead for Tracked<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()> {
+        let got = self.view.read(addr, out);
+        self.missed |= got.is_none();
+        got
+    }
+}
+
 /// The header laid out after a stage's code.
 struct Header {
     /// Its address.
@@ -947,9 +961,10 @@ impl StageObjects for SavedRegistry {
         self.staged(addr).object
     }
 
-    fn record(&self, header: u64, program_lo: u32) -> Option<Vec<u8>> {
+    fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
         let table = self.table.read().clone();
-        crate::gpu::native_pass::direct::capture::saved_header_with(header, program_lo, &mut View { host: &self.host, table: &table })
+        let mut reads = Tracked { view: View { host: &self.host, table: &table }, missed: false };
+        crate::gpu::native_pass::direct::capture::saved_header_with(header, program_lo, &mut reads).ok_or(if reads.missed { refusal::SHADER_HEADER_UNREAD } else { "store_miss" })
     }
 }
 
@@ -1312,7 +1327,7 @@ mod tests {
         // The records are the bytes the same layout code makes over a plain slice of the same memory.
         for (h, lo) in [(OB + 0x100, 0xC8u32), (OB + 0x500, 0x8)] {
             let want = crate::gpu::native_pass::direct::capture::saved_header_with(h, lo, &mut SliceMem(OB, &mem)).expect("the slice holds the record");
-            assert_eq!(reg.record(h, lo), Some(want));
+            assert_eq!(reg.record(h, lo), Ok(want));
         }
         // The dispatch lookup is compute-only: a graphics header is not a dispatch's program.
         assert_eq!(reg.lookup(OB), Lookup::Absent);
@@ -1325,7 +1340,10 @@ mod tests {
         assert_eq!(reg.object(OB + 0x800), StageObject::Hole(refusal::SHADER_HEADER_UNREAD));
         assert_eq!(DrawPrograms(reg.clone()).lookup(OB + 0x800), Lookup::Absent);
         // A record whose registers lie outside the blocks is unreadable, not zeros.
-        assert_eq!(reg.record(OB + 0x900, 0xC8), None);
+        assert_eq!(reg.record(OB + 0x900, 0xC8), Err(refusal::SHADER_HEADER_UNREAD));
+        // Words that are all there but do not lay out as the stage's record (a pixel header asked for as the vertex stage) are no record
+        // either, and not an unread header.
+        assert_eq!(reg.record(OB + 0x500, 0xC8), Err("store_miss"));
         // An address in no listed block, and a code address with no header after it: nothing found, and the host holds no hole.
         assert_eq!(reg.object(OB + 0x4_0000), StageObject::Absent);
         assert_eq!(reg.object(OB + 0xB00), StageObject::Absent);

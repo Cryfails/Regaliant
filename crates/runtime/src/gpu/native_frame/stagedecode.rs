@@ -635,7 +635,9 @@ pub trait StageObjects: Send + Sync {
     /// The shader object beside the code at `addr`.
     fn object(&self, addr: u64) -> StageObject;
     /// The header record (`capture::saved_header`) of the header at `header` for a stage whose program register is `program_lo`.
-    fn record(&self, header: u64, program_lo: u32) -> Option<Vec<u8>>;
+    /// Err names why there is none: `refusal::SHADER_HEADER_UNREAD` when a word the record is made of is not in the memory, `store_miss`
+    /// when the words are there and do not lay out as a record.
+    fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str>;
 }
 
 /// The shader objects of the process's mapped frame (`census::map_frame`), as the test tools read them: registered with the
@@ -656,8 +658,8 @@ impl StageObjects for MappedObjects {
         })
     }
 
-    fn record(&self, header: u64, program_lo: u32) -> Option<Vec<u8>> {
-        crate::gpu::native_pass::direct::capture::saved_header(header, program_lo)
+    fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
+        crate::gpu::native_pass::direct::capture::saved_header(header, program_lo).ok_or("store_miss")
     }
 }
 
@@ -734,14 +736,14 @@ impl Book {
         if let Some(found) = self.keys.get(&inputs) {
             return *found;
         }
-        let records = |h: u64, program_lo: u32| objects.record(h, program_lo);
+        let records = |h: u64, program_lo: u32| objects.record(h, program_lo).ok();
         let mut made = fromsave::shared_key_origin_with(
             push_fits, prim, &Stage { prepared: vs, header: vs_header.map(|h| h.0) },
             ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file, &records,
         );
         // A pair with no record because a header's words are not in the saved memory is named so (not a store miss).
         if made == Err("store_miss")
-            && [(vs_header, NGG_PROGRAM_LO), (ps_header.filter(|_| ps.is_some()), PS_PROGRAM_LO)].into_iter().any(|(h, lo)| h.is_some_and(|(h, _)| objects.record(h, lo).is_none()))
+            && [(vs_header, NGG_PROGRAM_LO), (ps_header.filter(|_| ps.is_some()), PS_PROGRAM_LO)].into_iter().any(|(h, lo)| h.is_some_and(|(h, _)| objects.record(h, lo) == Err(refusal::SHADER_HEADER_UNREAD)))
         {
             made = Err(refusal::SHADER_HEADER_UNREAD);
         }
@@ -753,7 +755,7 @@ impl Book {
     /// pair of headers.
     pub fn presence(&mut self, objects: &dyn StageObjects, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>) -> u32 {
         let key = (vs_header.map(|h| h.0), ps_header.map(|h| h.0));
-        *self.presence.entry(key).or_insert_with(|| fromsave::semantic_presence_with(key.0, key.1, &|h, lo| objects.record(h, lo)))
+        *self.presence.entry(key).or_insert_with(|| fromsave::semantic_presence_with(key.0, key.1, &|h, lo| objects.record(h, lo).ok()))
     }
 
     pub fn begin_frame(&mut self) {

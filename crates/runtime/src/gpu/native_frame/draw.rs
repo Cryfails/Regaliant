@@ -1559,6 +1559,13 @@ impl StageIo {
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+        // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
+        // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
+        // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
+        // names it, so a swizzled V# is refused here by name, whatever the form, never read as a linear one.
+        if matches!(self.resources.get(res), Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v)) {
+            return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+        }
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
             Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),

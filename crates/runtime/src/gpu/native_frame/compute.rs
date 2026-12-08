@@ -2076,6 +2076,10 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
+                        // (AMD's swizzled layout has another address formula than the linear one the translated accesses compute: `StageIo::buffer`.)
+                        if super::fmtbuf::swizzled(&v) {
+                            return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_ADDRESSING, v.base));
+                        }
                         (v.base, buffer_bytes(&v, res), v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)

@@ -1086,8 +1086,12 @@ mod tests {
         assert_eq!(texel_view(&l, &none, &vsharp(53), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
         // A format the translator has no layout for (a packed one with no Vulkan format maps nowhere): refused by name.
         assert_eq!(texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
-        // The class check stays: a code that uses the value as an integer against a float format is the mismatch.
-        assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
+        // A code that uses the value as an integer against a float format is the class mismatch of a view: the raw route moves the converted
+        // bits untyped, so a format with a raw layout takes it (`what_a_view_cannot_serve_is_the_raw_route_by_rule`); the sRGB formats, which
+        // have none, keep the name.
+        let (bind, _, _) = texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap();
+        assert!(matches!(bind, TexelBind::Raw { view_refusal: refusal::TEXEL_CLASS_MISMATCH, .. }));
+        assert_eq!(texel_view(&l, &none, &vsharp(130), &[&access(false, 4)], NumClass::Uint, false, 4, 400, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
     }
 
     #[test]

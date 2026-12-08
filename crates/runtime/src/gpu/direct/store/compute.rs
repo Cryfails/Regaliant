@@ -365,6 +365,23 @@ pub(crate) struct Resource {
     pub writes: bool,
 }
 
+/// The resource list of a stored program, read from its recipe's Resource rows (`recipe::resource_rows`), as `lower_with` lists it
+/// from the translation's plan: the same indices, kinds and write flags. None when the rows are not in plan order (index 0, 1, ...).
+pub(crate) fn resources_of_recipe(rows: &[RecipeRow]) -> Option<Vec<Resource>> {
+    recipe::resource_rows(rows).into_iter().enumerate().map(|(i, (index, kind, writes))| {
+        (index as usize == i).then_some(Resource {
+            res: index,
+            kind: match kind {
+                recipe::RowKind::Buffer => contract::BindKind::Buffer,
+                recipe::RowKind::Image => contract::BindKind::Image,
+                recipe::RowKind::ImageTable => contract::BindKind::ImageTable,
+                recipe::RowKind::Sampler => contract::BindKind::Sampler,
+            },
+            writes,
+        })
+    }).collect()
+}
+
 /// The result of lowering one compute registration for one wave size and resource spec.
 pub(crate) struct Lowered {
     pub program: ComputeProgram,
@@ -618,6 +635,17 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
 // The built record
 // ---------------------------------------------------------------------------------------------
 
+/// What `ComputeProgram::peek` names of a stored program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Peek {
+    pub code_hash: u64,
+    /// None when the record's spec text is not one this translator reads.
+    pub wave64: Option<bool>,
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+    pub modifier: u32,
+}
+
 /// A built compute program: the stage record (header, code, canonical spec, SPIR-V hash, write bits)
 /// and the layout the translation needs. Its own magic and files; never the graphics `.a7p`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -779,6 +807,31 @@ impl ComputeProgram {
         Ok(program)
     }
 
+    /// What a record names of its program, read for a report and nothing else (the cover verb): the sealed file, its registered
+    /// content hash, header registers and wave size, with no check of the translator that made it (a record of an earlier
+    /// translator still says which program it is). Never a store lookup: the loader reads `decode`.
+    pub(crate) fn peek(bytes: &[u8]) -> Result<Peek, String> {
+        let mut input = Bytes::checked(bytes, PROGRAM_MAGIC)?;
+        input.bytes(128)?;
+        input.u64()?;
+        for _ in 0..3 {
+            input.boolean()?;
+        }
+        input.u32()?;
+        let modifier = input.u32()?;
+        let count = input.len(MAX_BINDINGS)?;
+        input.take(count * 16)?;
+        input.u32()?;
+        let header: Vec<u8> = input.bytes(MAX_HEADER_BYTES)?.into();
+        let words = input.len(MAX_CODE_WORDS)?;
+        input.take(words * 4)?;
+        let code_hash = input.u64()?;
+        let spec = std::str::from_utf8(input.bytes(256 * 1024)?).map_err(|_| "invalid spec text")?.to_owned();
+        let regs = ComputeRegs::read(&header).map_err(|e| e.to_string())?;
+        let record = StageRecord { header, code: Vec::new(), code_hash, spec, spirv_hash: 0, original_modules: Vec::new(), write_bits: None };
+        Ok(Peek { code_hash, wave64: record.key_spec().ok().map(|s| s.wave64), rsrc2: regs.rsrc2, local: regs.num_thread, modifier })
+    }
+
     pub(crate) fn write(&self, store: &Path) -> Result<(), String> {
         let dir = child(store, "compute")?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -854,10 +907,10 @@ impl Census {
 /// The contract types, the ones the dispatch consumer declares (`native_frame::compute`, merged from
 /// rperf-s2-dispatch f05d908f): this module implements that trait, it does not copy it.
 pub(crate) mod contract {
-    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchSpecs, ResSlot};
+    pub use crate::gpu::native_frame::compute::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeSpec, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 }
 
-use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs, ResSlot};
+use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, ResSlot};
 
 /// What the store knows of one stored compute program, without a device.
 #[derive(Clone, Debug)]
@@ -905,6 +958,8 @@ pub(crate) mod lookup {
     /// contract's `ComputeId` carries no header, so the lookup cannot tell which the game's dispatch
     /// means. The dispatch consumer's header check (`cs_regs_differ_header`) cannot help: it runs after.
     pub const STORE_HEADER_AMBIGUOUS: &str = "store_header_ambiguous";
+    /// The id has stored programs, none with the dispatch's own RSRC2 and thread counts (`ComputeIndex::facts_by_header`).
+    pub const STORE_HEADER_UNMATCHED: &str = "store_header_unmatched";
     /// More than one stored program of one header for one (content hash, wave size), differing in the
     /// resource facts their translations were made for: `ComputeId` carries no resource facts.
     pub const STORE_SPEC_AMBIGUOUS: &str = "store_resource_spec_ambiguous";
@@ -979,6 +1034,23 @@ impl ComputeIndex {
             // contract's `ComputeId` carries none. Never the first of them by chance.
             _ => Err(lookup::STORE_SPEC_AMBIGUOUS),
         }
+    }
+
+    /// The stored program of `id` whose header is the dispatch's own: the stored programs of the id are compared by (RSRC2, thread
+    /// counts) with the dispatch's registers, and the ones that agree must be one program (`one_of`: the same translation under
+    /// several record ids is one). None that agree is `STORE_HEADER_UNMATCHED`, which is never a guess of the nearest. The cost is one
+    /// compare per stored program of the id (two for the two ids of the game's files that have more than one); the lookup by id alone
+    /// (`facts`) is unchanged and is what a dispatch asks first.
+    pub(crate) fn facts_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<&Facts, &'static str> {
+        let many: Vec<&Facts> = self.by_id.get(id).into_iter().flatten().collect();
+        if many.is_empty() {
+            return Err(lookup::STORE_MISS);
+        }
+        let same: Vec<&Facts> = many.into_iter().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).collect();
+        if same.is_empty() {
+            return Err(lookup::STORE_HEADER_UNMATCHED);
+        }
+        Self::one_of(&same)
     }
 
     /// `facts`, and when the id is ambiguous in resource specs (`STORE_SPEC_AMBIGUOUS`), the one stored program whose
@@ -1063,6 +1135,10 @@ impl ComputeStore for ComputeIndex {
         self.program_of(self.facts(id)?)
     }
 
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        self.program_of(self.facts_by_header(id, header)?)
+    }
+
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.program_of(self.facts_for(id, specs, addresses)?)
     }
@@ -1071,6 +1147,10 @@ impl ComputeStore for ComputeIndex {
 impl ComputeSlotSource for ComputeIndex {
     fn slots(&self, id: &ComputeId) -> Result<ComputeSlots, &'static str> {
         self.slots_of(self.facts(id)?)
+    }
+
+    fn slots_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<ComputeSlots, &'static str> {
+        self.slots_of(self.facts_by_header(id, header)?)
     }
 
     fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
@@ -1098,24 +1178,27 @@ pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), Stri
 pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Census), String> {
     let mut loaded = Vec::new();
     let mut census = Census::default();
-    for path in paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1) {
+    let paths: Vec<PathBuf> = paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1).collect();
+    // Each record is lowered again on its own thread (the lowering is a pure function of the record); the outcomes are folded in
+    // path order, so the store is what a serial load made.
+    let outcomes = super::wholetool::parallel(&paths, super::startup::load_threads(), |path| (|| -> Result<Lowered, Refusal> {
+        let program = ComputeProgram::read(path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
+        let capture = ComputeCapture {
+            header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
+            modifier: program.modifier, from_registers: program.from_registers,
+        };
+        let spec = program.cs.key_spec().map_err(Refusal::new)?;
+        let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
+        if again.program != program {
+            return Err(Refusal::new("compute_record_differs"));
+        }
+        Ok(again)
+    })());
+    for outcome in outcomes {
         if loaded.len() == MAX_COMPUTE_PROGRAMS {
             census.note(&Err(Refusal::new("compute_bound")));
             break;
         }
-        let outcome = (|| -> Result<Lowered, Refusal> {
-            let program = ComputeProgram::read(&path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
-            let capture = ComputeCapture {
-                header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
-                modifier: program.modifier, from_registers: program.from_registers,
-            };
-            let spec = program.cs.key_spec().map_err(Refusal::new)?;
-            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
-            if again.program != program {
-                return Err(Refusal::new("compute_record_differs"));
-            }
-            Ok(again)
-        })();
         match outcome {
             Ok(again) => {
                 census.items += 1;
@@ -1421,6 +1504,57 @@ mod tests {
         assert!(index.facts(&id).is_ok());
         index.insert(&b.program, &b.resources).unwrap();
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_HEADER_AMBIGUOUS));
+    }
+
+    #[test]
+    fn a_stored_programs_resource_list_is_read_from_its_recipe_rows_as_the_lowering_made_it() {
+        // S4: the load does not lower again, so the list the index takes must be the one the lowering made.
+        for specs in [Some(vec![buffer(20, 4), buffer(20, 4)]), None] {
+            let Ok(lowered) = lower(&loop_capture(), true, specs.as_deref()) else { continue };
+            let read = resources_of_recipe(&lowered.recipe).expect("rows in plan order");
+            assert_eq!(read.iter().map(|r| (r.res, r.kind, r.writes)).collect::<Vec<_>>(),
+                lowered.resources.iter().map(|r| (r.res, r.kind, r.writes)).collect::<Vec<_>>());
+            assert!(!read.is_empty());
+        }
+        let empty = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
+        assert_eq!(resources_of_recipe(&empty.recipe).unwrap().len(), empty.resources.len());
+        // Rows out of plan order are not a resource list.
+        let mut rows = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(20, 4)])).ok().unwrap().recipe;
+        let at: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.op == recipe::RecipeOp::Resource).map(|(i, _)| i).collect();
+        rows.swap(at[0], at[1]);
+        assert!(resources_of_recipe(&rows).is_none());
+    }
+
+    #[test]
+    fn the_dispatchs_own_header_picks_among_two_stored_headers_and_no_equal_header_is_named() {
+        use crate::gpu::native_frame::regs::{Regs, Space};
+        let mut index = ComputeIndex::new();
+        let a = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
+        let b = lower(&capture(rsrc2(3, 0), [64, 1, 1]), true, None).ok().unwrap();
+        let c = lower(&capture(rsrc2(2, 0), [32, 2, 1]), true, None).ok().unwrap();
+        for l in [&a, &b, &c] {
+            index.insert(&l.program, &l.resources).unwrap();
+        }
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        // The lookup by id alone is ambiguous by name, as it was.
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_HEADER_AMBIGUOUS));
+        let by = |rsrc, local| index.facts_by_header(&id, &DispatchHeader { rsrc2: rsrc, local }).map(|f| f.program_id);
+        assert_eq!(by(rsrc2(2, 0), [64, 1, 1]), Ok(a.program.id()));
+        assert_eq!(by(rsrc2(3, 0), [64, 1, 1]), Ok(b.program.id()));
+        assert_eq!(by(rsrc2(2, 0), [32, 2, 1]), Ok(c.program.id()));
+        // A header no stored program has is named, never the nearest; an id that is not stored is a miss.
+        assert_eq!(by(rsrc2(4, 0), [64, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
+        let miss = ComputeId { cs: std::num::NonZeroU64::new(1).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.facts_by_header(&miss, &DispatchHeader { rsrc2: 0, local: [1, 1, 1] }).err(), Some(lookup::STORE_MISS));
+        // The header is read from the dispatch's own registers; a partial group is named.
+        let mut regs = Regs::new();
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X, 64);
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X + 1, 1);
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X + 2, 1);
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_RSRC2, rsrc2(3, 0));
+        assert_eq!(DispatchHeader::read(&regs), Ok(DispatchHeader { rsrc2: rsrc2(3, 0), local: [64, 1, 1] }));
+        regs.set(Space::Sh, crate::gpu::native_frame::compute::REG_NUM_THREAD_X, 0x1_0040);
+        assert_eq!(DispatchHeader::read(&regs), Err(crate::gpu::native_frame::compute::refusal::PARTIAL_GROUP));
     }
 
     #[test]

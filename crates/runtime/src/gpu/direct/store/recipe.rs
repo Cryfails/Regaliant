@@ -303,6 +303,27 @@ pub(super) fn binding_rows(rows: &[RecipeRow]) -> Vec<(u32, u32, BindingClass)> 
     })).collect()
 }
 
+/// The kind a Resource row says its resource is (`project`: the plan's `ResKind`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RowKind {
+    Buffer,
+    Image,
+    ImageTable,
+    Sampler,
+}
+
+/// The Resource rows of a stage's recipe in plan order: (the plan's resource index, its kind, whether the program writes it). The
+/// rows hold what `compute::Resource` holds (`project` writes them from the same plan), so a stored program's resource list
+/// needs no translation again (S4: the load trusts a verified record).
+pub(super) fn resource_rows(rows: &[RecipeRow]) -> Vec<(u32, RowKind, bool)> {
+    rows.iter().filter(|row| row.op == RecipeOp::Resource).map(|row| (row.a, match row.flags & 3 {
+        BUFFER | GLOBAL => RowKind::Buffer,
+        IMAGE if row.flags & IMAGE_TABLE_RES != 0 => RowKind::ImageTable,
+        IMAGE => RowKind::Image,
+        _ => RowKind::Sampler,
+    }, row.flags & WRITTEN != 0)).collect()
+}
+
 /// What a compute dispatch needs of a stored program's recipe (lane G's `ComputeSlots`): the SGPR block's slot, and
 /// each Binding row as (descriptor slot, resource index, the reason a dispatch cannot fill it, whether it is the per-mip
 /// array of a storage image, whether it is read by address). None when the rows have no Sgpr row.

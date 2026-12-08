@@ -35,8 +35,32 @@ impl SeamCompute {
         let mut specs: Option<(Vec<Option<ResSpec>>, bool)> = None;
         // `--run-all`: the lax store's program stands in for a strict miss, as `run` takes it (its slots are used below).
         let mut lax_slots: Option<ComputeSlots> = None;
+        let mut by_header: Option<DispatchHeader> = None;
         let prog = match cx.shaders.compute(&id) {
             Ok(p) => Some(p),
+            // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose, as `run` does.
+            Err(refusal::STORE_HEADER_AMBIGUOUS) => match DispatchHeader::read(regs) {
+                Ok(header) => match cx.shaders.compute_by_header(&id, &header) {
+                    Ok(p) => {
+                        by_header = Some(header);
+                        Some(p)
+                    }
+                    Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                        Some(l) => {
+                            lax_slots = Some(l.slots);
+                            Some(l.program)
+                        }
+                        None => {
+                            out.push(Reason::own(if n == refusal::STORE_MISS { cx.shaders.compute_refusal(at.packet).unwrap_or(n) } else { n }));
+                            None
+                        }
+                    },
+                },
+                Err(n) => {
+                    out.push(Reason::own(n));
+                    None
+                }
+            },
             Err(refusal::STORE_SPEC_AMBIGUOUS) => match self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program) {
                 Ok((s, addresses)) => {
                     let r = cx.shaders.compute_for(&id, &s[..], addresses);
@@ -151,7 +175,10 @@ impl SeamCompute {
         let slots = match (&lax_slots, &specs) {
             (Some(l), _) => Ok(l.clone()),
             (None, Some((s, addresses))) => self.slots.slots_for(&id, &s[..], *addresses),
-            (None, None) => self.slots.slots(&id),
+            (None, None) => match &by_header {
+                Some(h) => self.slots.slots_by_header(&id, h),
+                None => self.slots.slots(&id),
+            },
         };
         let slots = match slots {
             Ok(s) => Some(s),

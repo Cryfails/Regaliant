@@ -40,14 +40,14 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(args: &mut impl Iterator<Item = String>) -> Result<Self, String> {
-        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name> | whole-dry <game-folder> [<shared-root>] | whole <game-folder> <new-root> | lax <lax-input> <new-lax-root> <save-name>";
+        let usage = "usage: --native-objects build|reload <input> <store> <family> | prepare <input> <store> | compute <input> <store> | shared <input> <shared-root> <save-name> | whole-dry <game-folder> [<shared-root>] | whole <game-folder> <new-root> | whole-cover <game-folder> <list-file> | lax <lax-input> <new-lax-root> <save-name>";
         let first = args.next();
         if let Some(verb) = first.as_deref().and_then(super::wholetool::Verb::parse) {
             let input: PathBuf = args.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or(usage)?.into();
             let store: PathBuf = match (verb, args.next().filter(|p| !p.is_empty() && !p.starts_with("--"))) {
                 (_, Some(p)) => p.into(),
                 (super::wholetool::Verb::Dry, None) => PathBuf::new(),
-                (super::wholetool::Verb::Build | super::wholetool::Verb::Compute, None) => return Err(usage.into()),
+                (super::wholetool::Verb::Build | super::wholetool::Verb::Compute | super::wholetool::Verb::Cover, None) => return Err(usage.into()),
             };
             return Ok(Self { build: false, prepare: false, compute: false, shared: None, whole: Some(verb), lax: false, input, store, family: Family(0, 0) });
         }

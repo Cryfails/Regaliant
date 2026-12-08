@@ -238,6 +238,11 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
 
 /// The object of a stored program from its saved binary (checked against the record).
 fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<ComputeObject, Refusal> {
+    reload_with_rows(c, d, folder, program).map(|(object, _)| object)
+}
+
+/// `reload`, and the recipe rows the binary holds (read, and validated against the record by `recipe::validate`).
+fn reload_with_rows(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputeProgram) -> Result<(ComputeObject, Vec<recipe::RecipeRow>), Refusal> {
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))?;
     let (rows, binary) = read_binary(&path, &folder.identity, header(c, program), program.id())
         .map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, match e {
@@ -247,7 +252,7 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, program: &ComputePro
     let spec = program.cs.key_spec().map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
     recipe::validate(&rows, &spec, &program.cs, &program.recipe_bindings()).map_err(|e| Refusal::with(refusal::RECIPE_DIFFERS, e))?;
     let aligned = Aligned::from_bytes(&binary);
-    create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes())
+    create(c, d, program, vk::ShaderCodeTypeEXT::BINARY, aligned.bytes()).map(|object| (object, rows))
 }
 
 /// Builds every shape of `input`'s `compute` directory into `store` (records) and `folder` (binaries). One
@@ -291,6 +296,8 @@ pub(crate) struct LoadReport {
     pub loaded: usize,
     pub failed: Vec<(u64, Refusal)>,
     pub create_us: u128,
+    /// Programs loaded from a verified record with no lowering again (`load_shared` with `trusted`).
+    pub trusted: usize,
 }
 
 /// The store's compute programs with their device objects (no compile): the records lowered again, the
@@ -302,8 +309,14 @@ pub(crate) fn load(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, store: &Pat
 
 /// The shared store's compute programs for the keys of a save: each entry's record and binary sit in a folder
 /// of their own (`entries/<K>`), so the folder of a program is asked for by its id.
+///
+/// `trusted`: the set's completion record is valid for this card and driver (`startup::whole_set_record`), so each record is read,
+/// its binary checked against it (`reload_with_rows`: the card's identity, the SPIR-V and bindings hashes, the program id, the
+/// recipe against the record) and its resource list read from the binary's own recipe rows; nothing is lowered again. A record or
+/// binary that does not check is not trusted: it is counted by name and left out, and a dispatch of it is a named miss, never a
+/// compile. Not trusted: each record is lowered again as a load check (`compute::load_programs_at`), as before.
 pub(super) fn load_shared(
-    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>,
+    c: &runtime_vk::Ctx, d: &Device, root: &super::shared::SharedRoot, keys: &BTreeSet<u64>, trusted: bool,
 ) -> Result<(ComputeIndex, LoadReport), String> {
     let mut paths = Vec::new();
     for &k in keys {
@@ -311,22 +324,103 @@ pub(super) fn load_shared(
             paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
         }
     }
+    if trusted {
+        return load_trusted(c, d, paths, &|id| root.entry_folder(id));
+    }
     let (programs, census) = compute::load_programs_at(paths)?;
     load_with(c, d, programs, census, &|id| root.entry_folder(id))
 }
 
+type FolderOf<'a> = &'a (dyn Fn(u64) -> Result<Folder, String> + Sync);
+
+/// A progress line a screen can show (RPERF-G006): the phase, how many of how many.
+fn progress(phase: &str, done: usize, total: usize) {
+    crate::info!("STORE LOAD {phase} done={done} total={total}");
+}
+
+/// The step of the progress lines: about twenty per phase.
+fn progress_step(total: usize) -> usize {
+    (total / 20).max(64)
+}
+
+fn load_trusted(c: &runtime_vk::Ctx, d: &Device, paths: Vec<std::path::PathBuf>, folder_of: FolderOf<'_>) -> Result<(ComputeIndex, LoadReport), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut report = LoadReport::default();
+    let total = paths.len();
+    let (done, step) = (AtomicUsize::new(0), progress_step(total));
+    let made = super::wholetool::parallel(&paths, super::startup::load_threads(), |path| {
+        let start = Instant::now();
+        let out = (|| -> Result<(ComputeProgram, ComputeObject, Vec<compute::Resource>, Vec<recipe::RecipeRow>), (u64, Refusal)> {
+            let program = ComputeProgram::read(path).map_err(|e| (0, Refusal::with("compute_record_unreadable", e)))?;
+            let id = program.id();
+            let folder = folder_of(id).map_err(|e| (id, Refusal::with(refusal::BINARY_UNREADABLE, e)))?;
+            let (object, rows) = reload_with_rows(c, d, &folder, &program).map_err(|r| (id, r))?;
+            match compute::resources_of_recipe(&rows) {
+                Some(resources) => Ok((program, object, resources, rows)),
+                None => {
+                    destroy(c, d, object);
+                    Err((id, Refusal::new("compute_recipe_resources_unordered")))
+                }
+            }
+        })();
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % step == 0 || n == total {
+            progress("compute", n, total);
+        }
+        (out, start.elapsed().as_micros())
+    });
+    let mut index = ComputeIndex::new();
+    for (out, us) in made {
+        match out {
+            Ok((program, object, resources, rows)) => {
+                report.create_us += us;
+                report.census.items += 1;
+                match index.insert(&program, &resources).and_then(|()| index.set_recipe(program.id(), &rows).map_err(String::from)) {
+                    Ok(()) => {
+                        index.set_object(program.id(), object);
+                        report.loaded += 1;
+                        report.trusted += 1;
+                    }
+                    Err(e) => {
+                        destroy(c, d, object);
+                        report.failed.push((program.id(), Refusal::with("compute_index_refused", e)));
+                    }
+                }
+            }
+            Err((0, refusal)) => report.census.note(&Err(refusal)),
+            Err((id, refusal)) => {
+                report.census.items += 1;
+                report.failed.push((id, refusal));
+            }
+        }
+    }
+    Ok((index, report))
+}
+
 fn load_with(
-    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, folder_of: &dyn Fn(u64) -> Result<Folder, String>,
+    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, folder_of: FolderOf<'_>,
 ) -> Result<(ComputeIndex, LoadReport), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut report = LoadReport { census, ..Default::default() };
     let mut index = ComputeIndex::new();
-    for lowered in &programs {
-        let program = &lowered.program;
+    // The objects are made on the threads (the driver creates them side by side, as the graphics load does); the index is filled
+    // here in program order, so it is what a serial load made.
+    let total = programs.len();
+    let (done, step) = (AtomicUsize::new(0), progress_step(total));
+    let made = super::wholetool::parallel(&programs, super::startup::load_threads(), |lowered| {
         let start = Instant::now();
-        let folder = folder_of(program.id())?;
-        match reload(c, d, &folder, program) {
+        let out = folder_of(lowered.program.id()).map_err(|e| e.to_string()).map(|folder| reload(c, d, &folder, &lowered.program));
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % step == 0 || n == total {
+            progress("compute", n, total);
+        }
+        (out, start.elapsed().as_micros())
+    });
+    for (lowered, (out, us)) in programs.iter().zip(made) {
+        let program = &lowered.program;
+        match out? {
             Ok(object) => {
-                report.create_us += start.elapsed().as_micros();
+                report.create_us += us;
                 match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {
                     Ok(()) => {
                         index.set_object(program.id(), object);

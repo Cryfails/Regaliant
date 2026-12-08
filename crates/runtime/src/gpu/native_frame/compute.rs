@@ -84,6 +84,11 @@ pub mod refusal {
     /// The id has stored programs but the dispatch's own resource specs match none of them: the store holds no
     /// translation for those specs.
     pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
+    /// More than one stored header (RSRC2, thread counts) for one id: the dispatch's own registers choose
+    /// (`ComputeStore::compute_by_header`).
+    pub const STORE_HEADER_AMBIGUOUS: &str = "store_header_ambiguous";
+    /// The id has stored programs but none has the dispatch's own RSRC2 and thread counts.
+    pub const STORE_HEADER_UNMATCHED: &str = "store_header_unmatched";
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
@@ -767,6 +772,36 @@ pub trait ComputeStore: Send + Sync {
         self.compute(id)
     }
 
+    /// `compute` for an id the store holds under more than one header (`STORE_HEADER_AMBIGUOUS`): the stored program whose RSRC2
+    /// and thread counts are the dispatch's own (`DispatchHeader`). One compare per stored program of the id, only for an id that
+    /// is ambiguous; no stored header equal is `STORE_HEADER_UNMATCHED`. The default ignores the header.
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        let _ = header;
+        self.compute(id)
+    }
+}
+
+/// The registers a dispatch carries that the registered object also holds: COMPUTE_PGM_RSRC2 and COMPUTE_NUM_THREAD_X/Y/Z (low 16
+/// bits each). The consumer reads them from its own register file (`regs.get`), no memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchHeader {
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+}
+
+impl DispatchHeader {
+    /// The header of a dispatch's registers, or `PARTIAL_GROUP` when a thread count has bits above 16 (a partial group).
+    pub fn read(regs: &Regs) -> Result<Self, &'static str> {
+        let mut local = [0u32; 3];
+        for (k, l) in local.iter_mut().enumerate() {
+            let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
+            if w >> 16 != 0 {
+                return Err(refusal::PARTIAL_GROUP);
+            }
+            *l = w & 0xFFFF;
+        }
+        Ok(Self { rsrc2: regs.get(Space::Sh, REG_RSRC2), local })
+    }
 }
 
 /// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
@@ -899,7 +934,15 @@ impl ComputeConsumer {
         let cs = NonZeroU64::new(program).ok_or(Verdict::Skip(refusal::PGM_EMPTY))?;
         let wave64 = d.initiator & INITIATOR_W32 == 0;
         let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
-        let prog = self.store.compute(&id).map_err(Verdict::Skip)?;
+        let prog = match self.store.compute(&id) {
+            Ok(p) => p,
+            // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose.
+            Err(refusal::STORE_HEADER_AMBIGUOUS) => {
+                let header = DispatchHeader::read(regs).map_err(Verdict::Skip)?;
+                self.store.compute_by_header(&id, &header).map_err(Verdict::Skip)?
+            }
+            Err(n) => return Err(Verdict::Skip(n)),
+        };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, unknown));
@@ -1094,6 +1137,12 @@ pub trait ComputeSlotSource: Send + Sync {
     /// `slots` of the program `ComputeStore::compute_for` returned for `id` and `specs`. The default ignores them.
     fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
         let _ = (specs, addresses);
+        self.slots(id)
+    }
+
+    /// `slots` of the program `ComputeStore::compute_by_header` returned for `id` and `header`. The default ignores the header.
+    fn slots_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<ComputeSlots, &'static str> {
+        let _ = header;
         self.slots(id)
     }
 }
@@ -1829,9 +1878,29 @@ impl SeamCompute {
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
         // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
         // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
+        let mut by_header: Option<DispatchHeader> = None;
         let (prog, specs) = {
             match cx.shaders.compute(&id) {
                 Ok(p) => (p, None),
+                // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose (one compare per stored
+                // program of the id, only for such an id).
+                Err(refusal::STORE_HEADER_AMBIGUOUS) => {
+                    let header = DispatchHeader::read(regs).map_err(Why::new)?;
+                    match cx.shaders.compute_by_header(&id, &header) {
+                        Ok(p) => {
+                            by_header = Some(header);
+                            (p, None)
+                        }
+                        Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                            Some(l) => {
+                                let covers = missed(cx, n).hole;
+                                stand_in = Some((l.clone(), intern_name(&covers)));
+                                (l.program, None)
+                            }
+                            None => return Err(missed(cx, n)),
+                        },
+                    }
+                }
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
                     let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
@@ -1974,7 +2043,10 @@ impl SeamCompute {
         let slots = match (&stand_in, &specs) {
             (Some((l, _)), _) => Ok(l.slots.clone()),
             (None, Some((s, addresses))) => self.slots.slots_for(&id, s, *addresses),
-            (None, None) => self.slots.slots(&id),
+            (None, None) => match &by_header {
+                Some(h) => self.slots.slots_by_header(&id, h),
+                None => self.slots.slots(&id),
+            },
         }.map_err(Why::new)?;
         let addressed = prog.object.addresses;
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table

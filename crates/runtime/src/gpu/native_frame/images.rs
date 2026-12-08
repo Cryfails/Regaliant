@@ -1400,6 +1400,19 @@ static BURIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 static FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Surfaces and parked images retired because the game gave their memory back.
+static DECOMMIT_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn decommit_retired() -> u64 {
+    DECOMMIT_RETIRED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether guest [start, end) meets a range of `gone` (sorted by start, no two overlapping): one binary search.
+fn meets_sorted(gone: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let i = gone.partition_point(|&(_, e)| e <= start);
+    gone.get(i).is_some_and(|&(s, _)| s < end)
+}
+
 /// (surfaces retired, images freed, retired images still waiting) of a live engine since the process began.
 pub fn retire_counts() -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2061,6 +2074,31 @@ impl NativeImages {
         } else {
             self.graveyard.push(e);
         }
+    }
+
+    /// The game gave back guest `gone` (sorted, joined): the memory of every surface that meets it, and of every parked image, is no
+    /// longer the surface's, so each is retired (`bury`). A native engine's resource goes with the memory it was made over. One
+    /// binary search per held surface per flip that had a decommit; nothing otherwise.
+    fn retire_gone(&mut self, gone: &[(u64, u64)]) {
+        let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
+        let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| meets(e.range) || meets(e.stencil)).map(|(b, _)| *b).collect();
+        let mut n = bases.len() as u64;
+        for b in bases {
+            self.retire(b);
+        }
+        let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| meets(p.e.range) || meets(p.e.stencil))).map(|(b, _)| *b).collect();
+        for b in parked_bases {
+            let Some(list) = self.parked.remove(&b) else { continue };
+            let (go, keep): (Vec<Parked>, Vec<Parked>) = list.into_iter().partition(|p| meets(p.e.range) || meets(p.e.stencil));
+            if !keep.is_empty() {
+                self.parked.insert(b, keep);
+            }
+            n += go.len() as u64;
+            for p in go {
+                self.bury(p.e);
+            }
+        }
+        DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Frees the retired images the device is finished with. One pass over the retired list, which is short (images retired and
@@ -3938,6 +3976,10 @@ impl ImageStore for NativeImages {
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
         self.reap_retired(gate);
+    }
+
+    fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
+        self.retire_gone(gone);
     }
 
     fn written_bases(&self) -> BTreeSet<u64> {

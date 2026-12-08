@@ -1045,6 +1045,11 @@ pub trait ImageStore {
     /// A live engine's store frees the surfaces it retires (replaced, grown, their plane taken) once the device is finished with
     /// them, instead of keeping them until the store goes. Called once before the first frame. Nothing by default.
     fn set_live_retire(&mut self) {}
+    /// A live engine's flip: the game gave back these guest ranges (sorted, joined, `[start, end)`): every surface whose memory meets one
+    /// is retired (`set_live_retire`). Nothing by default.
+    fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
+        let _ = gone;
+    }
     /// A live engine's flip: free the retired surfaces whose last use on every queue has completed (`RetireGate`). Nothing by default.
     fn reap(&mut self, gate: &dyn RetireGate) {
         let _ = gate;

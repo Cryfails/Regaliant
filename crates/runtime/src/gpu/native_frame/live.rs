@@ -852,6 +852,41 @@ impl Epochs {
     }
 }
 
+/// Guest ranges the game gave back (decommitted) since the engine's last flip, and whether there were too many to keep. The memory
+/// manager pushes under its own lock, so this is a leaf lock held for one push or one take, never across a call.
+static GONE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static GONE_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static GONE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The most ranges kept between two flips; past it the rest are counted (`decommit_ranges_dropped`) and their surfaces stay (a named gap).
+const GONE_MAX: usize = 1 << 16;
+
+/// The game's memory manager gave back guest [base, base+len): a live engine retires the surfaces over it at its next flip
+/// (`ImageStore::retire_ranges`). Nothing without a live engine.
+pub fn note_decommit(base: u64, len: u64) {
+    if !GONE_ON.load(Ordering::Acquire) || len == 0 {
+        return;
+    }
+    let mut g = GONE.lock();
+    if g.len() < GONE_MAX {
+        g.push((base, base.saturating_add(len)));
+    } else {
+        GONE_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `ranges` sorted by start with overlapping and touching ranges joined: what `ImageStore::retire_ranges` is given.
+pub(crate) fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
 /// What the image store asks of the device when it frees retired surfaces: every queue's last use of the image is finished
 /// (`imagelife`: the batch values of each queue's last use against each queue's done value).
 struct RetireGate<'a> {
@@ -925,7 +960,14 @@ impl LiveShared {
         // per flip (the flip's own `flip()` takes it too) and one pass over the retired list.
         let done = |s: usize| spine.done_value(s);
         let gate = RetireGate { life: self.arena.life(), done: &done };
-        self.inner.lock().0.images.reap(&gate);
+        let gone = std::mem::take(&mut *GONE.lock());
+        let mut g = self.inner.lock();
+        if !gone.is_empty() {
+            // Surfaces over memory the game gave back are retired (their views leave the table, the image is freed once the queues are
+            // done with it).
+            g.0.images.retire_ranges(&merged(gone));
+        }
+        g.0.images.reap(&gate);
     }
 
     /// What the unrun book says of the word at `addr`: `refused_writer=` the command (seq) a skipped or refused command noted a
@@ -1532,8 +1574,9 @@ pub fn row() -> Option<String> {
     // The image store's retirement (surfaces retired, images freed, retired images waiting for their queues) and the bindless table's
     // arrays by use (size, in use, peak, requests refused for want of a slot): the numbers that say what filled an array.
     let (buried, freed, waiting) = super::images::retire_counts();
+    let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
-    HOOKS.get().map(|h| h.row() + &misses + &format!(" surfaces_retired={buried} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row())
+    HOOKS.get().map(|h| h.row() + &misses + &format!(" surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1572,6 +1615,7 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
+    GONE_ON.store(true, Ordering::Release);
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Box::new(draw));
     // The device side of a batch ends in a host barrier, and WRITE_DATA waits for the GPU work ahead of it.
     super::submit::device::set_host_barrier(true);
@@ -2230,6 +2274,14 @@ mod tests {
         life.close_batch(0, vk::CommandBuffer::from_raw(1));
         life.close_batch(2, vk::CommandBuffer::from_raw(1));
         assert_eq!(life.enter(1, image, vk::ImageAspectFlags::COLOR, Use::Write, 1).unwrap().old, vk::ImageLayout::UNDEFINED);
+    }
+
+    /// The ranges a decommit gave back are joined before the image store looks at them: sorted, overlapping and touching ones one.
+    #[test]
+    fn decommitted_ranges_are_joined_before_the_store_looks() {
+        assert_eq!(merged(vec![]), vec![]);
+        assert_eq!(merged(vec![(30, 40), (10, 20), (20, 25), (12, 14), (50, 60), (41, 42)]), vec![(10, 25), (30, 40), (41, 42), (50, 60)]);
+        assert_eq!(merged(vec![(0, 100), (10, 20)]), vec![(0, 100)]);
     }
 
     #[test]

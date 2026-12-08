@@ -656,7 +656,7 @@ mod tests {
     #[test]
     fn next_record_pairs_same_shape_only() {
         use super::super::savefmt::{GimgMeta, GimgRec};
-        let rec = |base, fmt, w| GimgRec { base, vkformat: fmt, width: w, height: 4, layers: 1, depth: 1, levels: 1, offset: 0, bytes: 64, fnv: 0 };
+        let rec = |base, fmt, w| GimgRec { base, vkformat: fmt, width: w, height: 4, layers: 1, depth: 1, levels: 1, offset: 0, bytes: 64, fnv: 0, from: None };
         let r = rec(0x1000, 37, 4);
         let m = GimgMeta { bytes: 128, recs: vec![rec(0x1000, 37, 4), rec(0x2000, 37, 4)] };
         assert!(next_record(Some(&m), 3, &r).is_ok());
@@ -681,7 +681,7 @@ mod tests {
         compare_sub(El::F16, 2, 1, &a, &b, 2, 0, 0, &mut st);
         assert_eq!((st.texels, st.differing, st.beyond), (2, 1, 1));
         assert!((st.max - 0.25).abs() < 1e-9);
-        assert_eq!(st.first.as_ref().map(|f| (f.2, f.3)), Some((1, 0)));
+        assert_eq!(st.first_beyond.as_ref().map(|f| (f.2, f.3)), Some((1, 0)));
         // A match and a zero count.
         let z = [0u8; 4];
         let mut st = Stat::default();

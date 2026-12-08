@@ -424,6 +424,13 @@ pub trait Recorder {
     fn settle(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
+    /// Replay test tool (`--compare-gimg`): the image just made at guest `base` holds its first contents (the recorded clear or
+    /// upload); records a copy of all its levels and layers into a snapshot of the frame-start state (`VkRecorder::read_snapshot`).
+    /// Nothing by default and without the tool.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_start_snapshot(&mut self, base: u64, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32) {
+        let _ = (base, image, format, aspect, width, height, levels, layers);
+    }
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}

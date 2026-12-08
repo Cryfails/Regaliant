@@ -941,6 +941,9 @@ mod tests {
                     fn gpu_written_none_newer(&self, r: GuestRange, stamp: u64) -> bool {
                         self.w.none_newer_than(r.base, r.base + r.len, stamp)
                     }
+                    fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+                        self.w.newer_pieces(r.base, r.base + r.len, stamp)
+                    }
                 }
                 let dev = Dev { buf: abuf, w: written, synced: Default::default(), hole: (BASE, "gpu_image_contents"), total };
                 // Upload through the recorder (the image in TRANSFER_DST).

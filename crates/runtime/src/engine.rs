@@ -789,8 +789,8 @@ fn extents_note() {
 /// copies in the arena; the missed pages below their MiB's allocation mark, those of them whose
 /// MiB's entry is as at the last submission, those above the mark, those of them in a MiB the
 /// frame allocators never allocated in. The marks of the pages it copies are taken.
-pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 10] {
-    let mut out = [0u64; 10];
+pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 12] {
+    let mut out = [0u64; 12];
     let arena = arena_owner();
     if arena == 0 {
         return out;
@@ -814,6 +814,16 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
     for p in read {
         if owner(p << 12) != arena {
             continue;
+        }
+        // (A page in an allocation made after the last submission: no submitted command's data,
+        // so a take of it reads memory the title has reused since, or reaches past its data.)
+        let (e, l) = (alloc_entry(p >> 8), last.as_ref().and_then(|l| l.get(&(p >> 8)).copied()).unwrap_or(0));
+        let (off, h, h0) = ((p << 12) & 0xF_FFFF, e & 0x1F_FFFF, l & 0x1F_FFFF);
+        if if e >> 32 != l >> 32 { off < h } else { off >= h0 && off < h } {
+            out[10] += 1;
+            if all.binary_search(&p).is_ok() {
+                out[11] += 1;
+            }
         }
         if all.binary_search(&p).is_ok() {
             let marked = m.remove(&p);

@@ -38,6 +38,7 @@ mod guest;
 pub mod images;
 pub mod issue;
 pub mod live;
+pub(crate) mod importrule;
 pub mod metaclear;
 pub mod mipproof;
 pub(crate) mod offscreen;

@@ -21,6 +21,7 @@
 //! to the game's CPU once the completion thread has seen the batch's value. A label the game waits on is written by the
 //! CPU after that (`submit/mod.rs`), never before the work it follows.
 
+use super::importrule::{self, Class};
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
@@ -46,6 +47,10 @@ pub mod name {
     pub const IMPORT_FAILED: &str = "live_import_failed";
     /// More windows than the engine keeps.
     pub const IMPORT_LIMIT: &str = "live_import_limit";
+    /// The range is code (executable pages): the GPU never reads it (`importrule`).
+    pub const IMPORT_CODE_PAGES: &str = super::super::importrule::IMPORT_CODE_PAGES;
+    /// The range crosses from one class of memory (writable, read-only, code) to another: no one buffer holds it (`importrule`).
+    pub const IMPORT_MIXED_PROTECTION: &str = super::super::importrule::IMPORT_MIXED_PROTECTION;
     /// The live recorder never reads GPU memory back.
     pub const LIVE_NO_READ_BACK: &str = "live_no_read_back";
     /// A draw: slice 1 does not run draws.
@@ -1120,6 +1125,9 @@ struct Win {
     buffer: vk::Buffer,
     // (Never freed in slice 1: the memory handle is kept so the import stays alive.)
     _memory: vk::DeviceMemory,
+    /// `Writable`: the game's pages imported in place. `ReadOnly`: a copy of pages the CPU cannot write, made once (`importrule`);
+    /// it is used while the memory map still shows those pages read-only.
+    class: Class,
 }
 
 #[derive(Default)]
@@ -1127,6 +1135,9 @@ struct WinState {
     by_start: BTreeMap<u64, Win>,
     by_buffer: HashMap<u64, u64>,
     bytes: u64,
+    /// Windows (start, end) the driver refused to import, with the refusal's name: asked for again, they are answered from here
+    /// (a refused import is a driver call that fails, and a command asks for its range again at every dispatch).
+    failed: HashMap<(u64, u64), &'static str>,
 }
 
 /// [`Windows`] on the process's Vulkan device: the game's memory imported in place (`VK_EXT_external_memory_host`), coherent
@@ -1139,31 +1150,19 @@ pub struct VkWindows {
 static IMPORTS: AtomicU64 = AtomicU64::new(0);
 static IMPORT_BYTES: AtomicU64 = AtomicU64::new(0);
 static IMPORT_FAILS: AtomicU64 = AtomicU64::new(0);
+/// Windows served by a copy of read-only pages, their bytes, and ranges refused by the rule (`importrule`).
+static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT_BYTES: AtomicU64 = AtomicU64::new(0);
+static REFUSED_CODE: AtomicU64 = AtomicU64::new(0);
+static REFUSED_MIXED: AtomicU64 = AtomicU64::new(0);
 
-/// The usable mapping run around `addr` inside [lo, hi): the old core's `mapping_run` (gpu/exec.rs), ported.
-fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
-    use crate::mem::VmaKind;
+/// The run of one class (`importrule`) around `addr` inside [lo, hi): the old core's `mapping_run` (gpu/exec.rs), ported, with the
+/// class of the run and the class of what follows it.
+fn mapping_run(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64, Class, Option<Class>)> {
     let (lo, hi) = crate::mem::same_backing(addr, lo, hi);
     let st = crate::mem::MEM.lock();
-    let v = st.find(addr)?;
-    if v.kind == VmaKind::Reserved {
-        return None;
-    }
-    let usable = |p: &crate::mem::Vma| p.kind != VmaKind::Reserved && p.prot != 0;
-    let (mut start, mut end) = (v.start, v.end());
-    while start > lo {
-        match st.vmas.range(..start).next_back().map(|(_, p)| p).filter(|p| p.end() == start && usable(p)) {
-            Some(p) => start = p.start,
-            None => break,
-        }
-    }
-    while end < hi {
-        match st.vmas.get(&end).filter(|p| usable(p)) {
-            Some(p) => end = p.end(),
-            None => break,
-        }
-    }
-    Some((start.max(lo), end.min(hi)))
+    let (start, end, class) = importrule::run_around(&st.vmas, addr, lo, hi)?;
+    Some((start, end, class, importrule::class_at(&st.vmas, end)))
 }
 
 impl VkWindows {
@@ -1175,18 +1174,51 @@ impl VkWindows {
         VkWindows { align: host.min_imported_host_pointer_alignment.max(4096), state: Mutex::new(WinState::default()) }
     }
 
-    /// Imports the window around [base, end): the old core's `import_once` rule (the mapping run clamps it, section-backed
-    /// memory imports its alias views), with a coherent memory type only.
-    fn import(&self, base: u64, end: u64) -> Result<(u64, u64, vk::Buffer, vk::DeviceMemory), &'static str> {
+    /// Makes the window around [base, end): the old core's `import_once` rule (the mapping run clamps it, section-backed memory
+    /// imports its alias views), by the class of the run (`importrule`): writable pages are imported in place with a coherent memory
+    /// type only; read-only pages are copied once (the driver does not import them); code pages and a range that crosses classes are
+    /// refused by name.
+    fn import(&self, base: u64, end: u64) -> Result<(u64, u64, vk::Buffer, vk::DeviceMemory, Class), &'static str> {
         let a = self.align;
         let (lo, hi) = (base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
-        let (vs, ve) = mapping_run(base, lo, hi).ok_or(hole::ARENA_GAP)?;
-        if end > ve {
-            return Err(hole::ARENA_GAP);
-        }
+        let (vs, ve, class, next) = mapping_run(base, lo, hi).ok_or(hole::ARENA_GAP)?;
+        let class = match importrule::serve(class, ve, end, next) {
+            Ok(class) => class,
+            Err(n) => {
+                if n == name::IMPORT_CODE_PAGES {
+                    REFUSED_CODE.fetch_add(1, Ordering::Relaxed);
+                } else if n == name::IMPORT_MIXED_PROTECTION {
+                    REFUSED_MIXED.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(n);
+            }
+        };
         let (mut start, mut stop) = (vs & !(a - 1), ve.next_multiple_of(a).min(ve));
         if start < vs || stop <= start {
             return Err(hole::ARENA_GAP);
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        if class == Class::ReadOnly {
+            // Pages the CPU cannot write: the bytes are what they will be, so the device reads a copy made now (a system-memory buffer
+            // the CPU fills once; the GPU reads it across the bus). The copy is of the run, not of the request.
+            let n = stop - start;
+            let read_usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            return match crate::gpu::vk::ctx().upload_buffer(n, read_usage) {
+                Ok((buffer, memory, ptr)) => {
+                    // SAFETY: [start, stop) is one run of mapped, readable pages (`run_around` found it in the memory map under its lock); the
+                    // buffer holds `n` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, ptr, n as usize) };
+                    SNAPSHOTS.fetch_add(1, Ordering::Relaxed);
+                    SNAPSHOT_BYTES.fetch_add(n, Ordering::Relaxed);
+                    Ok((start, stop, buffer, memory, Class::ReadOnly))
+                }
+                Err(e) => {
+                    if IMPORT_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::warn!("native_frame live: copy of read-only {start:#x}..{stop:#x} refused: {e}");
+                    }
+                    Err(name::IMPORT_FAILED)
+                }
+            };
         }
         // Section-backed memory: the import is of the alias views (contiguous in one slot), the window narrowed to the
         // binding when the run is not (gpu/exec.rs `import_once`, "Section-backed memory").
@@ -1199,12 +1231,11 @@ impl VkWindows {
             let Some(slot) = slot else { return Err(hole::ARENA_GAP) };
             alias = crate::sections::alias_of(0, slot);
         }
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
         match crate::gpu::vk::ctx().import_host_coherent(start + alias, stop - start, usage) {
             Ok((buffer, memory, _)) => {
                 IMPORTS.fetch_add(1, Ordering::Relaxed);
                 IMPORT_BYTES.fetch_add(stop - start, Ordering::Relaxed);
-                Ok((start, stop, buffer, memory))
+                Ok((start, stop, buffer, memory, Class::Writable))
             }
             Err(e) => {
                 if IMPORT_FAILS.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -1213,6 +1244,12 @@ impl VkWindows {
                 Err(if e == name::IMPORT_NOT_COHERENT { name::IMPORT_NOT_COHERENT } else { name::IMPORT_FAILED })
             }
         }
+    }
+
+    /// Whether the pages of a copy made of [start, end) are still read-only (the memory map is asked under its lock).
+    fn still_read_only(start: u64, end: u64) -> bool {
+        let st = crate::mem::MEM.lock();
+        importrule::run_around(&st.vmas, start, start, end).is_some_and(|(s, e, class)| s == start && e >= end && class == Class::ReadOnly)
     }
 }
 
@@ -1226,16 +1263,36 @@ impl Windows for VkWindows {
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> {
         let end = r.base + r.len;
         let mut st = self.state.lock();
+        let mut stale = None;
         if let Some((&start, w)) = st.by_start.range(..=r.base).rev().take(LOOKBACK).find(|(_, w)| w.end >= end) {
-            return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
+            // A copy of read-only pages is the game's memory only while the pages stay read-only.
+            if w.class == Class::Writable || Self::still_read_only(start, w.end) {
+                return Ok(BufRef { buffer: w.buffer, offset: r.base - start, len: r.len });
+            }
+            stale = Some(start);
+        }
+        if let Some(start) = stale {
+            // (The old copy is kept alive, never freed: a command already recorded may still read it.)
+            st.by_start.remove(&start);
         }
         if st.by_start.len() >= WINDOWS_MAX {
             return Err(name::IMPORT_LIMIT);
         }
-        let (start, stop, buffer, memory) = self.import(r.base, end)?;
+        if let Some(&n) = st.failed.get(&(r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW))) {
+            return Err(n);
+        }
+        let (start, stop, buffer, memory, class) = match self.import(r.base, end) {
+            Ok(w) => w,
+            Err(n) if n == name::IMPORT_FAILED || n == name::IMPORT_NOT_COHERENT => {
+                // The driver's answer for this window: not asked again.
+                let key = (r.base & !(WINDOW - 1), end.next_multiple_of(WINDOW));
+                return Err(*st.failed.entry(key).or_insert(n));
+            }
+            Err(n) => return Err(n),
+        };
         st.bytes += stop - start;
         st.by_buffer.insert(buffer.as_raw(), start);
-        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory });
+        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class });
         Ok(BufRef { buffer, offset: r.base - start, len: r.len })
     }
 
@@ -1247,7 +1304,7 @@ impl Windows for VkWindows {
 impl VkWindows {
     /// The imported windows as sorted `(start, end)` (the write-watch probe's runs, `wwprobe`).
     fn ranges(&self) -> Vec<(u64, u64)> {
-        self.state.lock().by_start.iter().map(|(&s, w)| (s, w.end)).collect()
+        self.state.lock().by_start.iter().filter(|(_, w)| w.class == Class::Writable).map(|(&s, w)| (s, w.end)).collect()
     }
 }
 
@@ -1263,7 +1320,7 @@ pub fn windows_may_cover(base: u64, len: u64) -> bool {
     let Some(w) = LIVE_WINDOWS.get() else { return false };
     let Some(st) = w.state.try_lock() else { return true };
     let end = base.saturating_add(len);
-    st.by_start.range(..end).any(|(_, w)| base < w.end)
+    st.by_start.range(..end).any(|(_, w)| base < w.end && w.class == Class::Writable)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1322,7 +1379,7 @@ impl Hooks {
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={}",
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
             IMPORTS.load(Ordering::Relaxed),
             IMPORT_BYTES.load(Ordering::Relaxed),
             IMPORT_FAILS.load(Ordering::Relaxed),
@@ -1334,6 +1391,10 @@ impl Hooks {
             WORLD_CONTENDED.load(Ordering::Relaxed),
             WORLD_WAIT_US.load(Ordering::Relaxed) / 1000,
             WORLD_WAIT_MAX_US.load(Ordering::Relaxed),
+            SNAPSHOTS.load(Ordering::Relaxed),
+            SNAPSHOT_BYTES.load(Ordering::Relaxed),
+            REFUSED_CODE.load(Ordering::Relaxed),
+            REFUSED_MIXED.load(Ordering::Relaxed),
         )
     }
 }
@@ -1396,6 +1457,9 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // ranges), or one that may have written anywhere is on the book: the evidence for a wait no native write can end.
     let noted = shared.clone();
     spine.set_wait_note(Box::new(move |addr| noted.wait_note(addr)));
+    // L2: a wait on a word a recorded shader writes has a known writer (the arena's pending GPU writes).
+    let writers = arena.clone();
+    spine.set_shader_writes(Box::new(move |addr, len| writers.writers(GuestRange { base: addr, len })));
     let _ = HOOKS.set(Arc::new(Hooks::new(spine.clone(), arena)));
     Ok(Arc::new(Global { shared, slots: Arc::new(store) }))
 }

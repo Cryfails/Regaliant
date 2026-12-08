@@ -279,6 +279,9 @@ pub enum Lookup {
     Absent,
     /// The entry changed while it was read.
     Moving,
+    /// A shader object names the program but the game's registry would not register it: the refusal's name
+    /// (`draw::refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE`, `SHADER_STAGE_WITHOUT_PROGRAM_REGISTER`).
+    Refused(&'static str),
 }
 
 pub trait ProgramRegistry: Send + Sync {
@@ -569,6 +572,10 @@ impl ComputeBook {
                 Err(refusal::PGM_UNREGISTERED)
             }
             Lookup::Moving => Err(refusal::PGM_REGISTRATION_MOVED),
+            Lookup::Refused(name) => {
+                self.cache.remove(&addr);
+                Err(name)
+            }
             Lookup::Registered { number, size } => {
                 if let Some(e) = self.cache.get_mut(&addr) {
                     if e.number == number {

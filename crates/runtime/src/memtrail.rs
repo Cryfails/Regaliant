@@ -19,6 +19,13 @@
 //! The ring keeps the last 4096 records; the fatal-fault report prints, for the fault address and for each register that points
 //! into guest memory, every record whose range holds that address (newest first, at most 12 each).
 //!
+//! `DS_MEM_TRAIL=ring` (the quiet trail): the same records, the same ring and the same fault lines, but NO log line per call. Boot 10's
+//! `=1` wrote up to 1200 lines a second during the 1-1 load (5964 lines in 5 s) and the load ended 7 s later than boot 9's, so the line
+//! itself (the log's lock and write) is what this mode drops. What it keeps costs as `=1` does apart from the log write: the map lock,
+//! the frame walk and the formatted line per call. Because the log no longer holds the older calls, the quiet ring is larger (65536
+//! records, about 30 MiB at the lines' usual length) and the records made before the first frame (the game's start-up maps, the ones
+//! that name a heap's own chunks) are kept for good (the first 2048 of them move to a pinned list when the ring drops them).
+//!
 //! Cost. Off: one relaxed flag read per memory call (no lock, no allocation). On: per call one lock of the memory map (a map's lock
 //! the call takes anyway, here taken once more before the call to read what overlaps and to check the guest frame chain), one frame
 //! walk (about a microsecond for host frames from the unwind tables, plus the guest chain), one formatted line, one log write and
@@ -32,6 +39,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// `DS_MEM_TRAIL=ring`: no log line per call.
+static QUIET: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Records kept for the fault report.
@@ -42,20 +51,31 @@ const COVERING_MAX: usize = 12;
 const OVERLAPS_MAX: usize = 6;
 /// Guest return addresses kept per record.
 const FRAMES: usize = 6;
+/// Records the quiet trail keeps (the log holds no copy), and how many start-up records (flip 0) it keeps for good.
+const RING_CAP_QUIET: usize = 1 << 16;
+const PINNED_MAX: usize = 2048;
 
 struct Rec {
     lo: u64,
     hi: u64,
     line: String,
+    /// The frame the call was made at (only the quiet trail pins by it).
+    flip: u64,
 }
 
 static RING: Mutex<VecDeque<Rec>> = Mutex::new(VecDeque::new());
+/// The quiet trail's oldest records (flip 0) that the ring dropped, oldest first.
+static PINNED: Mutex<Vec<Rec>> = Mutex::new(Vec::new());
 
 /// Reads the switch once (called at the start of `main`).
 pub fn init() {
     if crate::mem::env_is("DS_MEM_TRAIL", "1") {
         ON.store(true, Ordering::Relaxed);
         crate::info!("mem trail: on; every guest memory call and engine map change is logged (ring of {RING_CAP} for the fault report)");
+    } else if crate::mem::env_is("DS_MEM_TRAIL", "ring") {
+        QUIET.store(true, Ordering::Relaxed);
+        ON.store(true, Ordering::Relaxed);
+        crate::info!("mem trail: on, quiet (DS_MEM_TRAIL=ring); no log line per call, ring of {RING_CAP_QUIET} (the first {PINNED_MAX} start-up records kept) for the fault report");
     }
 }
 
@@ -114,12 +134,28 @@ fn flip() -> u64 {
 }
 
 fn push(lo: u64, hi: u64, line: String) {
-    crate::info!("{line}");
-    let mut g = RING.lock();
-    if g.len() >= RING_CAP {
-        g.pop_front();
+    if !QUIET.load(Ordering::Relaxed) {
+        crate::info!("{line}");
     }
-    g.push_back(Rec { lo, hi, line });
+    push_at(lo, hi, line, flip());
+}
+
+/// `push` without the log line, for a call made at frame `f`.
+fn push_at(lo: u64, hi: u64, line: String, f: u64) {
+    let quiet = QUIET.load(Ordering::Relaxed);
+    let cap = if quiet { RING_CAP_QUIET } else { RING_CAP };
+    let mut g = RING.lock();
+    if g.len() >= cap
+        && let Some(old) = g.pop_front()
+        && quiet
+        && old.flip == 0
+    {
+        let mut pin = PINNED.lock();
+        if pin.len() < PINNED_MAX {
+            pin.push(old);
+        }
+    }
+    g.push_back(Rec { lo, hi, line, flip: f });
 }
 
 /// A guest call in progress: what it saw before it ran.
@@ -193,13 +229,26 @@ pub fn engine(st: &MemState, op: &'static str, lo: u64, hi: u64, detail: std::fm
 /// trail is off; never waits (the fault report must not).
 pub fn covering(addr: u64) -> Vec<String> {
     let Some(g) = RING.try_lock() else { return vec!["(trail busy)".into()] };
-    g.iter().rev().filter(|r| r.lo <= addr && addr < r.hi).take(COVERING_MAX).map(|r| r.line.clone()).collect()
+    let mut v: Vec<String> = g.iter().rev().filter(|r| r.lo <= addr && addr < r.hi).take(COVERING_MAX).map(|r| r.line.clone()).collect();
+    // The quiet trail's pinned start-up records are older than every record the ring still holds.
+    if v.len() < COVERING_MAX
+        && let Some(pin) = PINNED.try_lock()
+    {
+        v.extend(pin.iter().rev().filter(|r| r.lo <= addr && addr < r.hi).take(COVERING_MAX - v.len()).map(|r| r.line.clone()));
+    }
+    v
 }
 
 /// Test helper for other modules' tests: one record over `[lo, hi)`, serialised with this module's own ring tests.
 #[cfg(test)]
 pub(crate) fn test_record(lo: u64, hi: u64, line: &str) {
-    RING.lock().push_back(Rec { lo, hi, line: line.to_string() });
+    RING.lock().push_back(Rec { lo, hi, line: line.to_string(), flip: 0 });
+}
+
+/// Test helper for other modules' tests: the trail's switch (hold `TEST_LOCK` while it is on).
+#[cfg(test)]
+pub(crate) fn test_set_on(on: bool) {
+    ON.store(on, Ordering::Relaxed);
 }
 
 /// Serialises every test that fills or clears the one ring.
@@ -212,7 +261,7 @@ mod tests {
 
     fn rec(lo: u64, hi: u64, tag: &str) {
         let mut g = RING.lock();
-        g.push_back(Rec { lo, hi, line: tag.to_string() });
+        g.push_back(Rec { lo, hi, line: tag.to_string(), flip: 0 });
     }
 
     /// The ring answers every record over an address, newest first, capped, and the off switch answers nothing.
@@ -235,6 +284,28 @@ mod tests {
         assert_eq!(c[0], "call 19");
         assert!(begin("x", String::new, 0, 0, false).is_none(), "off: no record, no lock");
         RING.lock().clear();
+    }
+
+    /// The quiet trail keeps a larger ring and pins the start-up (flip 0) records the ring drops, and answers from both.
+    #[test]
+    fn the_quiet_trail_pins_the_startup_records_the_ring_drops() {
+        let _t = TEST_LOCK.lock();
+        RING.lock().clear();
+        PINNED.lock().clear();
+        QUIET.store(true, Ordering::Relaxed);
+        push_at(0x1000, 0x2000, "start-up map".to_string(), 0);
+        push_at(0x1000, 0x1100, "start-up protect".to_string(), 0);
+        for i in 0..RING_CAP_QUIET + 10 {
+            push_at(0x9000, 0x9100, format!("later call {i}"), 1);
+        }
+        assert_eq!(RING.lock().len(), RING_CAP_QUIET, "the ring is the quiet size");
+        assert_eq!(PINNED.lock().len(), 2, "of the 12 dropped records only the 2 made at flip 0 are pinned");
+        assert_eq!(covering(0x1000), vec!["start-up protect", "start-up map"], "answered from the pinned list, newest first");
+        assert_eq!(covering(0x9000).len(), COVERING_MAX);
+        assert_eq!(covering(0x9000)[0], format!("later call {}", RING_CAP_QUIET + 9));
+        QUIET.store(false, Ordering::Relaxed);
+        RING.lock().clear();
+        PINNED.lock().clear();
     }
 
     /// The overlap text names the mappings over a range and says `nothing` over a hole; a physical query lists the blocks.

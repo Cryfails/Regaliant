@@ -182,6 +182,12 @@ pub mod refusal {
     pub const SHADER_HEADER_UNREAD: &str = "shader_header_unread";
     /// A stage's shader object header names another program address than the code it follows.
     pub const SHADER_HEADER_PROGRAM_DIFFERS: &str = "shader_header_program_differs";
+    /// A stage's shader object declares a program of 1 MiB or more (or none): the game's registry keeps a program size of 1 byte
+    /// to 1 MiB less one only (`agc::shader_code_size`: `n > 0 && n < 1 << 20`), so a size outside that is no registration.
+    pub const SHADER_PROGRAM_SIZE_OUT_OF_RANGE: &str = "shader_program_size_out_of_range";
+    /// A stage's shader object is of a kind with no program register (`agc::shader::program_register`): the game's
+    /// `sceAgcCreateShader` makes no program registration for it, so the program's size is not the game's to give.
+    pub const SHADER_STAGE_WITHOUT_PROGRAM_REGISTER: &str = "shader_stage_without_program_register";
     /// A skipped command may have written the argument records.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.

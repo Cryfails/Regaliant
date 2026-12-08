@@ -1234,6 +1234,7 @@ impl NativeStages {
                 words[..n].to_vec()
             }
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
+            Lookup::Refused(name) => return Err(name),
             Lookup::Absent => Self::unregistered_words(arena, addr)?,
         };
         let hash = content_hash(&words);

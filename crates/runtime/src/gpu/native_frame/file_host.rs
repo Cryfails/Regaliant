@@ -198,6 +198,43 @@ impl Meta {
 // The save on disk
 // ---------------------------------------------------------------------------------------------
 
+/// What loading the save costs: the files it read, their bytes, the wall time in those reads, and the blocks' inflating and
+/// hashing (the replay prints one line from it, `replay_cli`). Per file and per block, never per command: one clock read and
+/// three relaxed adds each.
+pub(super) mod load {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static READ_NS: AtomicU64 = AtomicU64::new(0);
+    static INFLATE_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// A whole save file, counted.
+    pub fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        let t = Instant::now();
+        let r = std::fs::read(path);
+        READ_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        FILES.fetch_add(1, Relaxed);
+        if let Ok(b) = &r {
+            BYTES.fetch_add(b.len() as u64, Relaxed);
+        }
+        r
+    }
+
+    /// One block's compressed bytes read from `blocks.bin` and the inflate and hash check after it (`read_ns` the read alone).
+    pub fn block(clen: u64, read_ns: u64, total_ns: u64) {
+        BYTES.fetch_add(clen, Relaxed);
+        READ_NS.fetch_add(read_ns, Relaxed);
+        INFLATE_NS.fetch_add(total_ns.saturating_sub(read_ns), Relaxed);
+    }
+
+    /// (files, bytes, seconds in file reads, seconds inflating and hashing blocks).
+    pub fn totals() -> (u64, u64, f64, f64) {
+        (FILES.load(Relaxed), BYTES.load(Relaxed), READ_NS.load(Relaxed) as f64 * 1e-9, INFLATE_NS.load(Relaxed) as f64 * 1e-9)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct IdxEntry {
     len: u32,
@@ -211,6 +248,11 @@ pub fn block_hash(raw: &[u8]) -> u64 {
     u64::from_le_bytes(d[..8].try_into().unwrap())
 }
 
+/// The threads that inflate blocks together: the machine's, up to 8 (a block inflates and checks by itself).
+pub(super) fn inflate_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8)
+}
+
 /// A save opened for reading. Cheap to open (meta and the block index); blocks are read and inflated when first touched.
 pub struct Save {
     pub dir: PathBuf,
@@ -220,15 +262,21 @@ pub struct Save {
     bin_len: u64,
     /// Per frame: its block list (address of the block to the block's hash), read when first asked for.
     frames: Mutex<HashMap<usize, Arc<HashMap<u64, u64>>>>,
-    /// Inflated blocks by hash (Err: why the block is unreadable). Kept for the life of the save.
-    raw: Mutex<HashMap<u64, Result<Arc<Vec<u8>>, String>>>,
+    /// Inflated blocks by hash (Err: the hole's name and why the block is unreadable), for the test tools' `raw_block` only: the
+    /// replay's own reads go through `inflate_block` and keep nothing here.
+    raw: Mutex<HashMap<u64, Result<Arc<Vec<u8>>, (&'static str, String)>>>,
     /// Blocks inflated so far (a run that touches no new block adds none).
     pub inflated: AtomicU64,
+    /// Time spent inflating and checking blocks, added up over every thread (nanoseconds): what the replay's load costs on the CPU.
+    pub inflate_ns: AtomicU64,
+    /// Blocks a reset inflated again from the file (`reinflate_block`), and the time that took (nanoseconds, over every thread).
+    pub reinflated: AtomicU64,
+    pub reinflate_ns: AtomicU64,
 }
 
 impl Save {
     pub fn open(dir: &Path) -> Result<Save, String> {
-        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
+        let read = |name: &str| load::read(&dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
         let meta = Meta::parse(&String::from_utf8(read("meta.txt")?).map_err(|_| "meta.txt is not UTF-8".to_string())?)?;
         let idx_bytes = read("blocks.idx")?;
         if idx_bytes.len() % IDX_RECORD != 0 {
@@ -246,7 +294,7 @@ impl Save {
         let bin_path = dir.join("blocks.bin");
         let bin = std::fs::File::open(&bin_path).map_err(|e| format!("{}: {e}", bin_path.display()))?;
         let bin_len = bin.metadata().map_err(|e| format!("{}: {e}", bin_path.display()))?.len();
-        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0) })
+        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0), inflate_ns: AtomicU64::new(0), reinflated: AtomicU64::new(0), reinflate_ns: AtomicU64::new(0) })
     }
 
     /// Each queue's registers at the start of frame `i` (`regs-<i>.bin`): None for an NFSAVE1 save (the replay then
@@ -301,7 +349,7 @@ impl Save {
             return Ok(m.clone());
         }
         let path = self.dir.join(format!("frame-{i}.blocks"));
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if bytes.len() % LIST_RECORD != 0 {
             return Err(format!("{}: {} bytes is not a whole number of {LIST_RECORD}-byte records", path.display(), bytes.len()));
         }
@@ -318,33 +366,105 @@ impl Save {
         Ok(m)
     }
 
-    /// The raw bytes of the block with this hash, inflated on first use. A block is accepted only when it inflates
-    /// (zlib or raw deflate) to exactly its recorded length and its hash checks.
+    /// The raw bytes of the block with this hash, inflated on first use and kept for the life of the save (the test tools
+    /// that walk every block of a frame, `census.rs`; the replay itself holds no copy: `inflate_block`). A block is accepted
+    /// only when it inflates (zlib or raw deflate) to exactly its recorded length and its hash checks.
     pub(super) fn raw_block(&self, hash: u64) -> Result<Arc<Vec<u8>>, (&'static str, String)> {
         if let Some(r) = self.raw.lock().get(&hash) {
-            return r.clone().map_err(|e| (HOLE_BLOCK_UNREADABLE, e));
+            return r.clone();
         }
+        let r = self.inflate_block(hash).map(Arc::new);
+        self.raw.lock().insert(hash, r.clone());
+        r
+    }
+
+    /// The length of the block with this hash, from `blocks.idx`: no byte of `blocks.bin` is read (the arena sizes its runs
+    /// and the host knows how much a block holds before either inflates it).
+    pub(super) fn block_len(&self, hash: u64) -> Result<u32, (&'static str, String)> {
+        let Some(e) = self.idx.get(&hash) else {
+            return Err((HOLE_BLOCK_MISSING, format!("hash {hash:016x} is not in blocks.idx")));
+        };
+        if e.len == 0 || e.len as u64 > BLOCK_BYTES {
+            return Err((HOLE_BLOCK_UNREADABLE, format!("hash {hash:016x}: block length {} is outside 1..={BLOCK_BYTES}", e.len)));
+        }
+        Ok(e.len)
+    }
+
+    /// The block with this hash inflated and checked, owned by the caller: nothing of it stays here. The replay takes a
+    /// block's bytes into the place that uses them (the host's block memory, the arena's staging) and goes back to the file
+    /// for them when it needs them again (`reset`), so the save holds no second copy of the saved memory.
+    pub(super) fn inflate_block(&self, hash: u64) -> Result<Vec<u8>, (&'static str, String)> {
         let Some(e) = self.idx.get(&hash).copied() else {
             return Err((HOLE_BLOCK_MISSING, format!("hash {hash:016x} is not in blocks.idx")));
         };
+        let t = std::time::Instant::now();
         let r = self.inflate(hash, e);
+        self.inflate_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.inflated.fetch_add(1, Ordering::Relaxed);
-        self.raw.lock().insert(hash, r.clone());
         r.map_err(|e| (HOLE_BLOCK_UNREADABLE, e))
     }
 
-    fn inflate(&self, hash: u64, e: IdxEntry) -> Result<Arc<Vec<u8>>, String> {
+    /// Inflates each of the blocks `hashes` names (no hash twice: the caller groups the addresses that list the same block) once,
+    /// by up to `inflate_threads()` threads, and hands the bytes of `hashes[k]` to `sink(k, bytes)` where the caller wants them
+    /// (the arena's staging). Nothing is kept here. Returns the blocks that did not inflate: (k, the hole's name, why), in order
+    /// of k; the sink is not called for them.
+    pub(super) fn inflate_each<F: Fn(usize, &[u8]) + Sync>(&self, hashes: &[u64], sink: F) -> Vec<(usize, &'static str, String)> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let bad: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
+        let work = || {
+            loop {
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= hashes.len() {
+                    break;
+                }
+                match self.inflate_block(hashes[k]) {
+                    Ok(d) => sink(k, &d),
+                    Err((kind, why)) => bad.lock().push((k, kind, why)),
+                }
+            }
+        };
+        let threads = inflate_threads().min(hashes.len());
+        if threads > 1 {
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(work);
+                }
+            });
+        } else {
+            work();
+        }
+        let mut v = bad.into_inner();
+        v.sort_by_key(|b| b.0);
+        v
+    }
+
+    /// `inflate_block` for a block already counted (a reset puts the pages a write touched back from the file). A block that
+    /// does not inflate any more (the file changed or went bad since) is an error with its reason: the reset names a hole.
+    pub(super) fn reinflate_block(&self, hash: u64) -> Result<Vec<u8>, String> {
+        let Some(e) = self.idx.get(&hash).copied() else {
+            return Err(format!("hash {hash:016x} is not in blocks.idx"));
+        };
+        let t = std::time::Instant::now();
+        let r = self.inflate(hash, e);
+        self.reinflate_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.reinflated.fetch_add(1, Ordering::Relaxed);
+        r
+    }
+
+    fn inflate(&self, hash: u64, e: IdxEntry) -> Result<Vec<u8>, String> {
         if e.len == 0 || e.len as u64 > BLOCK_BYTES {
             return Err(format!("hash {hash:016x}: block length {} is outside 1..={BLOCK_BYTES}", e.len));
         }
         if e.offset.checked_add(e.clen as u64).is_none_or(|end| end > self.bin_len) {
             return Err(format!("hash {hash:016x}: bytes {}+{} are past the end of blocks.bin ({})", e.offset, e.clen, self.bin_len));
         }
+        let t0 = std::time::Instant::now();
         let mut z = vec![0u8; e.clen as usize];
         {
             let mut f = self.bin.lock();
             f.seek(SeekFrom::Start(e.offset)).and_then(|_| f.read_exact(&mut z)).map_err(|err| format!("hash {hash:016x}: blocks.bin: {err}"))?;
         }
+        let read_ns = t0.elapsed().as_nanos() as u64;
         let limit = e.len as usize;
         let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&z, limit)
             .ok()
@@ -355,7 +475,8 @@ impl Save {
         if got != hash {
             return Err(format!("hash {hash:016x}: the inflated bytes hash to {got:016x}"));
         }
-        Ok(Arc::new(raw))
+        load::block(e.clen as u64, read_ns, t0.elapsed().as_nanos() as u64);
+        Ok(raw)
     }
 }
 
@@ -403,14 +524,23 @@ pub struct FileHost {
     pub eops: AtomicU64,
     /// Flips accepted this run, in order: (handle, index, arg).
     pub flip_log: Mutex<Vec<(i32, i32, i64)>>,
-    /// The frame's blocks are mapped in this process (`census::map_frame`, which the old core's stage preparation
-    /// reads descriptors and code through): every write the walk makes is copied there too.
+    /// Whether the guest ranges the walk writes are noted (`set_mirror`, `take_mirrored`).
     mirror: std::sync::atomic::AtomicBool,
-    /// The guest ranges written into the mapped copy since the last `take_mirrored`.
+    /// The guest ranges written since the last `take_mirrored`, while writes are noted.
     mirrored: Mutex<super::issue::arena::RangeSet>,
+    /// While set (`set_adopt_inflated`): the frame's addresses by the hash they list, for the upload to put each block it inflates
+    /// into the host's own block memory too.
+    adopt: Mutex<Option<Arc<HashMap<u64, Vec<u64>>>>>,
     /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
     /// remember what they read.
     vers: Arc<super::issue::arena::PageVersions>,
+    /// The pages the CPU wrote in the frame (`cpuw-<i>.pages`), read once per frame (`frame_start_stale`).
+    cpuw: Mutex<Option<(usize, Arc<std::collections::HashSet<u64>>)>>,
+    /// What the walk wrote this run (`wr32`, `wr64`, fills and copies): a word in it holds the frame's own value.
+    wrote: Mutex<super::issue::arena::RangeSet>,
+    /// What the reader-only pass of the frame wrote (`keep_planned_writes`): the words the frame's own commands set. A wait on
+    /// such a word on a page the CPU rewrote waits for that write (`frame_start_stale`).
+    planned: Mutex<super::issue::arena::RangeSet>,
 }
 
 impl FileHost {
@@ -426,7 +556,11 @@ impl FileHost {
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
+            adopt: Mutex::new(None),
             vers: Arc::new(Default::default()),
+            cpuw: Mutex::new(None),
+            wrote: Mutex::new(Default::default()),
+            planned: Mutex::new(Default::default()),
         })
     }
 
@@ -435,21 +569,54 @@ impl FileHost {
         self.vers.clone()
     }
 
-    /// Whether the walk's writes are copied into the frame's mapped blocks as well (see `mirror`). A session has it on only around the frame's issue: the reader-only pass of the replay's text
-    /// (`run_frame`) must not write into the mapped copy, which the recorder's dirty set would not see.
+    /// Whether the walk's writes are noted for the next frame's upload (see `mirror`). A session has it on only around the frame's issue: the reader-only pass of the replay's text
+    /// (`run_frame`) writes nowhere but the host's overlay, which the recorder's dirty set would not see.
     pub fn set_mirror(&self, on: bool) {
         self.mirror.store(on, Ordering::Relaxed);
     }
 
-    fn mirror_bytes(&self, a: u64, data: &[u8]) {
-        if self.mirror.load(Ordering::Relaxed) && crate::mem::readable(a, data.len() as u64) {
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
-            self.mirrored.lock().add(a, a + data.len() as u64);
+    /// Turns on (or off) the host taking the blocks the arena's upload inflates: each block the upload inflates for the device is put,
+    /// from that same inflate, into the host's own block memory at every address the frame lists it at, so the walk's first reads of
+    /// it inflate nothing (on the walk's thread, one block at a time). Only blocks the host holds none of are put (a block the walk
+    /// wrote is never replaced). Cost: the host's block memory holds every listed address, not only the ones the walk reads; one copy of
+    /// the block per address, made by the thread that inflated it. It is the one copy of the saved memory the replay keeps.
+    pub fn set_adopt_inflated(&self, on: bool) {
+        let index = on.then(|| {
+            let st = self.st.lock();
+            let mut by_hash: HashMap<u64, Vec<u64>> = HashMap::new();
+            for (&addr, &hash) in st.list.iter() {
+                by_hash.entry(hash).or_default().push(addr);
+            }
+            Arc::new(by_hash)
+        });
+        *self.adopt.lock() = index;
+    }
+
+    /// The index `set_adopt_inflated` made, None while it is off.
+    pub(super) fn adopt_index(&self) -> Option<Arc<HashMap<u64, Vec<u64>>>> {
+        self.adopt.lock().clone()
+    }
+
+    /// Puts the block with this hash, as the upload inflated it, into the host's memory at the addresses `index` gives for it.
+    pub(super) fn adopt_block(&self, index: &HashMap<u64, Vec<u64>>, hash: u64, data: &[u8]) {
+        for &baddr in index.get(&hash).into_iter().flatten() {
+            if self.mem.find(baddr).is_some() {
+                continue;
+            }
+            let b = self.mem.get_or_insert(baddr, || Blk::new(Some(hash), HOLE_UNSAVED_READ));
+            b.resolve_slice(data, HOLE_UNSAVED_READ);
         }
     }
 
-    /// The guest ranges written into the mapped copy since the last call (and forgets them): the save's bytes go back
-    /// there for the next frame of a session.
+    /// Notes the guest range the walk wrote (while `set_mirror` is on): the next frame of a session sends the save's bytes there again.
+    fn mirror_bytes(&self, a: u64, data: &[u8]) {
+        if self.mirror.load(Ordering::Relaxed) {
+            self.mirrored.lock().add(a, a.saturating_add(data.len() as u64));
+        }
+    }
+
+    /// The guest ranges written since the last call (and forgets them): the save's bytes go back there for the next frame
+    /// of a session.
     pub fn take_mirrored(&self) -> super::issue::arena::RangeSet {
         std::mem::take(&mut *self.mirrored.lock())
     }
@@ -464,7 +631,7 @@ impl FileHost {
         let mut st = self.st.lock();
         // The same frame: its blocks are put back (the pages a write touched). Another frame: another list, so none stay.
         if Arc::ptr_eq(&st.list, &list) {
-            self.mem.restore();
+            self.mem.restore(&|hash| self.save.reinflate_block(hash));
         } else {
             self.mem.clear();
         }
@@ -472,6 +639,7 @@ impl FileHost {
         st.list = list;
         st.holes.clear();
         st.clock = 0;
+        *self.wrote.lock() = Default::default();
         self.flips.store(0, Ordering::Relaxed);
         self.eops.store(0, Ordering::Relaxed);
         self.flip_log.lock().clear();
@@ -505,7 +673,29 @@ impl FileHost {
 
     fn write_bytes(&self, a: u64, data: &[u8]) {
         self.scatter(a, data, None);
+        self.wrote.lock().add(a, a.saturating_add(data.len() as u64));
         self.mirror_bytes(a, data);
+    }
+
+    /// Keeps what the walk wrote so far as the frame's own writes (`planned`): called at the end of the reader-only pass, which
+    /// walks every queue's commands once and so knows every word the frame sets before the session's walk waits on one.
+    pub fn keep_planned_writes(&self) {
+        let w = self.wrote.lock().clone();
+        *self.planned.lock() = w;
+    }
+
+    /// The pages the CPU wrote during frame `frame` (`cpuw-<i>.pages`); empty for a save that lists none (the CPU's writes are
+    /// then unknown and a word is taken as the save holds it).
+    fn cpu_written_pages(&self, frame: usize) -> Arc<std::collections::HashSet<u64>> {
+        let mut g = self.cpuw.lock();
+        if let Some((f, s)) = g.as_ref() {
+            if *f == frame {
+                return s.clone();
+            }
+        }
+        let set: Arc<std::collections::HashSet<u64>> = Arc::new(if self.save.dir.join(format!("cpuw-{frame}.pages")).exists() { super::savefmt::read_cpuw_pages(&self.save.dir, frame).unwrap_or_default().into_iter().collect() } else { Default::default() });
+        *g = Some((frame, set.clone()));
+        set
     }
 
     /// A read of `N` bytes inside one block whose bytes are all known: by pointer, no lock.
@@ -534,7 +724,7 @@ impl FileHost {
         };
         if !b.resolved() {
             let got = match b.hash {
-                Some(h) => self.save.raw_block(h),
+                Some(h) => self.save.inflate_block(h),
                 None => Err((HOLE_UNSAVED_READ, String::new())),
             };
             b.resolve(got, HOLE_UNSAVED_READ);
@@ -703,8 +893,35 @@ impl Host for FileHost {
             while i < n && known[i] {
                 i += 1;
             }
+            self.wrote.lock().add(dst + start as u64, dst + i as u64);
             self.mirror_bytes(dst + start as u64, &data[start..i]);
         }
+    }
+
+    /// The save's `cpuw` pages are the pages the CPU wrote during the frame; a wait's word is read from the frame-start block
+    /// (never from a version of the page), so a word of such a page that the frame's own commands set (`planned`) is the value
+    /// from before the CPU's reset until the walk writes it (see [`Host::frame_start_stale`]). A word no command of the frame
+    /// sets has no later value to wait for: it stays as the save holds it. Cost: a set lookup per page of each wait, replay only.
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let frame = self.st.lock().frame;
+        let pages = self.cpu_written_pages(frame);
+        if pages.is_empty() {
+            return false;
+        }
+        let end = a.saturating_add(len);
+        let mut p = a & !0xFFF;
+        let mut on_cpu_page = false;
+        while p < end {
+            if pages.contains(&p) {
+                on_cpu_page = true;
+                break;
+            }
+            p += 0x1000;
+        }
+        on_cpu_page && !self.wrote.lock().covers(a, end) && self.planned.lock().overlaps(a, end)
     }
 
     fn clock(&self) -> u64 {
@@ -1169,6 +1386,96 @@ gpu.0.1=target_dcc 7000
         assert!(open(&dir).frame_blocks(0).unwrap_err().contains("aligned"));
         std::fs::write(dir.join("frame-0.blocks"), &list[..list.len() - 3]).unwrap();
         assert!(open(&dir).frame_blocks(0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where it matters: a block that inflated for the first read and no longer inflates at a reset (the file went bad since) is
+    /// a named hole (`block_unreadable`) from then on, never zeros made up for it, while a block that still inflates is put back.
+    #[test]
+    fn a_block_that_does_not_inflate_again_at_a_reset_is_a_named_hole() {
+        let dir = temp_dir("reinflate");
+        let (a, b) = (vec![0x31u8; 65536], vec![0x32u8; 65536]);
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, a), (B + 0x1_0000, b)] }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        // Both blocks inflate for their first read, and the walk writes into each.
+        assert_eq!(host.rd32(B), 0x3131_3131);
+        assert_eq!(host.rd32(B + 0x1_0000), 0x3232_3232);
+        host.wr32(B + 0x20, 0xDEAD_BEEF);
+        host.wr32(B + 0x1_0020, 0xDEAD_BEEF);
+        // The second block's bytes go bad in blocks.bin (the first record's compressed length is where the second starts).
+        let idx = std::fs::read(dir.join("blocks.idx")).unwrap();
+        let second_off = u64::from_le_bytes(idx[IDX_RECORD + 16..IDX_RECORD + 24].try_into().unwrap()) as usize;
+        let mut bin = std::fs::read(dir.join("blocks.bin")).unwrap();
+        for x in &mut bin[second_off + 4..second_off + 12] {
+            *x ^= 0xFF;
+        }
+        std::fs::write(dir.join("blocks.bin"), &bin).unwrap();
+        host.reset(0).unwrap();
+        assert!(host.holes().is_empty());
+        assert_eq!(host.rd32(B + 0x20), 0x3131_3131, "the block that still inflates is put back");
+        assert!(host.holes().is_empty());
+        assert_eq!(host.rd32(B + 0x1_0020), 0, "the block that does not is unknown, not made up");
+        let h = host.holes();
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].kind, h[0].start), (HOLE_BLOCK_UNREADABLE, B + 0x1_0000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where it matters: blocks the upload inflated and the host adopted are read without another inflate, at every address that
+    /// lists them; where it must change nothing: a block the walk already wrote into keeps its write, and what the host reads is
+    /// the same bytes either way.
+    #[test]
+    fn a_block_the_upload_inflated_is_adopted_by_the_host_and_read_without_inflating() {
+        let dir = temp_dir("adopt");
+        let (a, b) = (vec![0x51u8; 65536], vec![0x52u8; 65536]);
+        // The same block listed at two addresses, and one more.
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, a.clone()), (B + 0x1_0000, a.clone()), (B + 0x2_0000, b)] }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        host.wr32(B + 0x2_0020, 0xCAFE_F00D);
+        host.set_adopt_inflated(true);
+        let index = host.adopt_index().expect("on");
+        let hashes: Vec<u64> = index.keys().copied().collect();
+        let lost = host.save().inflate_each(&hashes, |k, d| host.adopt_block(&index, hashes[k], d));
+        assert!(lost.is_empty());
+        host.set_adopt_inflated(false);
+        assert!(host.adopt_index().is_none());
+        let inflated = host.save().inflated.load(Ordering::Relaxed);
+        assert_eq!(inflated, 2, "one inflate per distinct block");
+        assert_eq!(host.rd32(B + 0x40), 0x5151_5151);
+        assert_eq!(host.rd32(B + 0x1_0040), 0x5151_5151, "the second address of the same block");
+        assert_eq!(host.rd32(B + 0x2_0020), 0xCAFE_F00D, "the walk's write over an adopted address stays");
+        assert_eq!(host.rd32(B + 0x2_0040), 0x5252_5252);
+        assert!(host.holes().is_empty());
+        assert_eq!(host.save().inflated.load(Ordering::Relaxed), inflated + 1, "only the block the walk had written into was inflated for its read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The blocks are inflated once each and handed to the sink by their place in the list; one that does not inflate is returned
+    /// by name and the sink never sees it.
+    #[test]
+    fn inflate_each_gives_every_block_once_and_names_the_one_that_fails() {
+        let dir = temp_dir("each");
+        let blocks: Vec<(u64, Vec<u8>)> = (0..6u64).map(|i| (B + i * 0x1_0000, vec![0x40 + i as u8; 65536])).collect();
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: blocks.clone() }], Deflate::Zlib);
+        let idx = std::fs::read(dir.join("blocks.idx")).unwrap();
+        let off = u64::from_le_bytes(idx[IDX_RECORD + 16..IDX_RECORD + 24].try_into().unwrap()) as usize;
+        let mut bin = std::fs::read(dir.join("blocks.bin")).unwrap();
+        for x in &mut bin[off + 4..off + 12] {
+            *x ^= 0xFF;
+        }
+        std::fs::write(dir.join("blocks.bin"), &bin).unwrap();
+        let save = open(&dir);
+        let list = save.frame_blocks(0).unwrap();
+        let hashes: Vec<u64> = blocks.iter().map(|(a, _)| list[a]).collect();
+        let seen: Mutex<Vec<(usize, u8, usize)>> = Mutex::new(Vec::new());
+        let lost = save.inflate_each(&hashes, |k, d| seen.lock().push((k, d[0], d.len())));
+        let mut seen = seen.into_inner();
+        seen.sort_unstable();
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].0, lost[0].1), (1, HOLE_BLOCK_UNREADABLE));
+        let want: Vec<(usize, u8, usize)> = (0..6).filter(|&k| k != 1).map(|k| (k, 0x40 + k as u8, 65536)).collect();
+        assert_eq!(seen, want);
+        assert_eq!(save.inflated.load(Ordering::Relaxed), 6, "each block was inflated once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

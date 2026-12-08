@@ -123,15 +123,33 @@ impl Targets {
     }
 }
 
-/// The depth and stencil registers of a draw as `DsRegs` takes them, for the bound format's aspects.
+/// The planes the draw's depth view makes read-only: DB_DEPTH_VIEW (0x28008) bit 24 `Z_READ_ONLY` and bit 25
+/// `STENCIL_READ_ONLY` (AMD's register database, `gfx10.json` `DB_DEPTH_VIEW`). A read-only plane is tested and never written,
+/// whatever DB_DEPTH_CONTROL and DB_STENCIL_CONTROL say: it is Vulkan's read-only attachment layout for that plane. Pure.
+pub(in crate::gpu) fn depth_view_read_only(regs: &Regs) -> (bool, bool) {
+    let view = ctx(regs, 0x28008);
+    (view & (1 << 24) != 0, view & (1 << 25) != 0)
+}
+
+/// DB_STENCIL_CONTROL (0x2842C) as the draw's stencil operations: every operation KEEP (0) when the view makes the stencil
+/// plane read-only (the test still runs; no operation writes).
+pub(in crate::gpu) fn stencil_control(regs: &Regs) -> u32 {
+    if depth_view_read_only(regs).1 { 0 } else { ctx(regs, 0x2842C) }
+}
+
+/// The depth and stencil registers of a draw as `DsRegs` takes them, for the bound format's aspects. A plane the depth view
+/// makes read-only is not written: the depth write enable (DB_DEPTH_CONTROL bit 2) reads clear and the stencil operations
+/// read KEEP.
 pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: bool) -> DsRegs {
+    let (z_ro, _) = depth_view_read_only(regs);
+    let dctl = ctx(regs, 0x28800);
     DsRegs {
         depth_aspect,
         stencil_aspect,
         zinfo: ctx(regs, 0x28040),
-        dctl: ctx(regs, 0x28800),
+        dctl: if z_ro { dctl & !4 } else { dctl },
         db_render: ctx(regs, 0x28000),
-        sctl: ctx(regs, 0x2842C),
+        sctl: stencil_control(regs),
         refm: ctx(regs, 0x28430),
         refm_bf: ctx(regs, 0x28434),
         shader_control: ctx(regs, 0x2880C),
@@ -212,7 +230,7 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
     // Otherwise the draw is refused: the NVIDIA device has no VK_EXT_shader_stencil_export, and the translation ignores the export.
-    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), ctx(regs, 0x2842C)) {
+    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
         return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
     }
     let size = ctx(regs, 0x2801C);
@@ -255,18 +273,73 @@ pub struct PassViews {
     pub area: (u32, u32),
     pub colors: Vec<Option<vk::ImageView>>,
     pub depth: Option<(vk::ImageView, bool, bool)>,
-    /// The depth attachment is read-only (its image is also sampled by the draws: `DescWrite::DepthRead`): the
-    /// attachment's layout is DEPTH_STENCIL_READ_ONLY_OPTIMAL, the form `depth_ro_probe` measured.
-    pub depth_read_only: bool,
+    /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
+    pub depth_form: DepthForm,
+}
+
+/// How a rendering instance holds its depth and stencil attachment, by the planes the group samples of its own depth target.
+/// Vulkan (Synchronization, "Depth/Stencil and Input Attachments"): "to read from depth while writing stencil, the attachment must
+/// be in VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL (or equivalent), and depth write enable must be VK_FALSE";
+/// to read stencil while writing depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL and a zero stencil write mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DepthForm {
+    /// No plane of the depth target is sampled: the layout every use of a surface leaves it in (GENERAL).
+    Attachment,
+    /// A plane is sampled and the group writes neither plane: DEPTH_STENCIL_READ_ONLY_OPTIMAL, the form `depth_ro_probe` measured.
+    ReadOnly,
+    /// The depth plane is sampled, depth is not written, stencil is: DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL.
+    StencilWritable,
+    /// The stencil plane is sampled, stencil is not written, depth is: DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL.
+    DepthWritable,
+}
+
+impl DepthForm {
+    /// The form a group that samples `sampled` planes of its depth target is begun in, for a first draw writing the planes
+    /// `(depth, stencil)`. A plane both sampled and written is no form (the caller refused it).
+    pub fn of(sampled: vk::ImageAspectFlags, writes: (bool, bool)) -> DepthForm {
+        if sampled.is_empty() {
+            DepthForm::Attachment
+        } else if sampled == vk::ImageAspectFlags::DEPTH && writes.1 {
+            DepthForm::StencilWritable
+        } else if sampled == vk::ImageAspectFlags::STENCIL && writes.0 {
+            DepthForm::DepthWritable
+        } else {
+            DepthForm::ReadOnly
+        }
+    }
+
+    /// Whether a draw writing the planes `(depth, stencil)` may join a group in this form: a plane the layout holds read-only is not written.
+    pub fn admits(self, writes: (bool, bool)) -> bool {
+        match self {
+            DepthForm::Attachment => true,
+            DepthForm::ReadOnly => !(writes.0 || writes.1),
+            DepthForm::StencilWritable => !writes.0,
+            DepthForm::DepthWritable => !writes.1,
+        }
+    }
+
+    /// The layout the attachment info of the rendering instance names (None: GENERAL, as every other attachment).
+    pub fn layout(self) -> Option<vk::ImageLayout> {
+        match self {
+            DepthForm::Attachment => None,
+            DepthForm::ReadOnly => Some(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+            DepthForm::StencilWritable => Some(vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL),
+            DepthForm::DepthWritable => Some(vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL),
+        }
+    }
 }
 
 /// The `VkRenderingAttachmentInfo` of an attachment: contents are loaded and stored (the surface holds the frame's
-/// work so far), layout GENERAL (the layout every use of a surface leaves it in, see `draw.rs`).
-pub fn attachment(view: Option<vk::ImageView>) -> vk::RenderingAttachmentInfo<'static> {
+/// work so far). `layout` is the layout the recorder has the image in for this use (`issue::barrier::layout_of`: the one
+/// source of an image's layout), so the rendering info and the barriers never disagree.
+/// VUID-vkCmdBeginRendering-pRenderingInfo-09592: "For each element of pRenderingInfo->pColorAttachments, if imageView is not
+/// VK_NULL_HANDLE, when that image view is accessed it must be in the layout specified by the imageLayout member of that same
+/// element of pRenderingInfo->pColorAttachments" (the same rule holds for the depth and stencil attachments).
+pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
     match view {
         Some(v) => vk::RenderingAttachmentInfo::default()
             .image_view(v)
-            .image_layout(vk::ImageLayout::GENERAL)
+            .image_layout(layout)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE),
         None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
@@ -435,6 +508,59 @@ mod tests {
     }
 
     #[test]
+    fn a_plane_the_depth_view_makes_read_only_is_not_written() {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (511 << 16) | 1023);
+        set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        // Depth test and write, stencil enabled with a REPLACE operation (ZPASS) and a write mask: both planes are written.
+        set(&mut r, 0x28800, 2 | 4 | 1);
+        set(&mut r, 0x2842C, 3 << 4);
+        set(&mut r, 0x28430, 0xFF << 16);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.z_write && f.s_write);
+        // Z_READ_ONLY (DB_DEPTH_VIEW bit 24): the depth plane is tested, not written; the stencil plane still is.
+        set(&mut r, 0x28008, 1 << 24);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.z_test && !f.z_write && f.s_write);
+        // STENCIL_READ_ONLY (bit 25): the stencil plane is tested, every operation reads KEEP, depth is written.
+        set(&mut r, 0x28008, 1 << 25);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.z_write && f.s_test && !f.s_write);
+        assert_eq!(stencil_control(&r), 0);
+        set(&mut r, 0x28008, 0);
+        assert_eq!(stencil_control(&r), 3 << 4);
+    }
+
+    /// The registers of a draw of the 1-1 frame that samples a stencil plane while it writes it (`texture_is_target:depth_written`): the
+    /// back face has its own operations (BACKFACE_ENABLE), every operation ZERO, with write mask 0x80; the front face keeps. The
+    /// back faces are not culled (CULL_FRONT only), the colour write mask is empty, depth is tested and not written. The registers
+    /// say the stencil plane is written (no read-only view): the named refusal stands, it is a feedback loop the game asks for.
+    #[test]
+    fn a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write() {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 0xA000_0183);
+        set(&mut r, 0x28044, 0x2000_0181);
+        set(&mut r, 0x2801C, (2159 << 16) | 3839);
+        set(&mut r, 0x28048, 0x10c7_8800);
+        set(&mut r, 0x2804C, 0x10c9_8600);
+        set(&mut r, 0x28800, 0x0060_07B3);
+        set(&mut r, 0x2842C, 0x0011_1000);
+        set(&mut r, 0x28430, 0x0180_C343);
+        set(&mut r, 0x28434, 0x0180_C343);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.s_test && f.s_write && f.z_test && !f.z_write);
+        // The front face's operations are all KEEP, the back face's are ZERO.
+        assert_eq!(stencil_control(&r) & 0xFFF, 0);
+        assert_eq!(stencil_control(&r) >> 12, 0x111);
+        // A read-only stencil view is the only register that makes it a read.
+        set(&mut r, 0x28008, 1 << 25);
+        assert!(!decode(&r, ColorSelect::of(&r, 0)).unwrap().1.s_write);
+    }
+
+    #[test]
     fn depth_clears_and_stencil_exports_and_msaa_refuse_by_name() {
         let mut r = Regs::new();
         color0(&mut r);
@@ -484,10 +610,10 @@ mod tests {
     }
 
     #[test]
-    fn attachments_load_and_store_in_general() {
+    fn attachments_load_and_store_in_the_layout_given() {
         let v = vk::ImageView::null();
-        let a = attachment(Some(v));
-        assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::GENERAL));
-        assert_eq!(attachment(None).image_view, vk::ImageView::null());
+        let a = attachment(Some(v), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
+        assert_eq!(attachment(None, vk::ImageLayout::GENERAL).image_view, vk::ImageView::null());
     }
 }

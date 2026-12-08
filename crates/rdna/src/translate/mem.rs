@@ -284,13 +284,32 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
             (u64_of(tr, lo, hi)?, range)
         }
     };
-    // off + bytes <= range without wrapping: range >= bytes, off <= range - bytes.
-    let nb = tr.u(bytes);
-    let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
-    let lim = e(tr.b.i_sub(u, None, range, nb))?;
-    let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
-    let inr = e(tr.b.logical_and(b, None, fits, le))?;
-    let o = e(tr.b.u_convert(u64t, None, off))?;
+    // A swizzled instruction's offset is virtual (`Swz`): the byte it names is `p0 + dword * mult` of the range, 64-bit so no sum wraps, and it is
+    // inside when its whole access is below the range's end and the lane's own checks held. `off` below is then that byte's low 32 bits.
+    let (o, inr, off) = if let Some(sw) = tr.swz.filter(|x| x.r == r) {
+        let two = tr.u(2);
+        let vdw = e(tr.b.shift_right_logical(u, None, off, two))?;
+        let vdw64 = e(tr.b.u_convert(u64t, None, vdw))?;
+        let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
+        let step = e(tr.b.i_mul(u64t, None, vdw64, mult64))?;
+        let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
+        let nb64 = tr.u64c(u64::from(bytes));
+        let end = e(tr.b.i_add(u64t, None, ph, nb64))?;
+        let range64 = e(tr.b.u_convert(u64t, None, range))?;
+        let fit = e(tr.b.u_less_than_equal(b, None, end, range64))?;
+        let inr = e(tr.b.logical_and(b, None, fit, sw.ok))?;
+        let off32 = e(tr.b.u_convert(u, None, ph))?;
+        (ph, inr, off32)
+    } else {
+        // off + bytes <= range without wrapping: range >= bytes, off <= range - bytes.
+        let nb = tr.u(bytes);
+        let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
+        let lim = e(tr.b.i_sub(u, None, range, nb))?;
+        let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
+        let inr = e(tr.b.logical_and(b, None, fits, le))?;
+        let o = e(tr.b.u_convert(u64t, None, off))?;
+        (o, inr, off)
+    };
     let a = e(tr.b.i_add(u64t, None, base, o))?;
     let z = match tr.zero_addr {
         Some(z) => z,
@@ -311,6 +330,32 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let out = e(tr.b.logical_and(b, None, out, act))?;
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
+    }
+    // A buffer whose V# does not check the byte offset (`ADDR_RANGE_UNCHECKED`, known when the command runs; RDNA2 ISA 8.1, Table 35,
+    // OOB_SELECT 1 and 2): the engine binds the arena run behind its base, where the hardware reads memory past the bytes the V# states, so
+    // only a lane past what was bound is no access the engine can make, and it names itself (`CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`: its
+    // byte offset from the base and the resource). A structured access past the V#'s index limit is out of range by the V#'s own check
+    // (it reads 0 and writes nothing, as the hardware does): `buf_index_ok`, no hole. The range-kind word is read only by a lane that is
+    // out of range: an access inside the bound range costs nothing more. A scalar load (SMEM) takes the same rule: it uses only the V#'s
+    // base, stride and record count and ignores the other fields, OOB_SELECT included (ISA 7.2.1, "Reads using Buffer Constant"), and the
+    // ISA states no byte bound for it (m_size is a count the load hands to the cache read), so a dword past what was bound is a byte nothing
+    // proves: the lane names itself and reads 0.
+    if tr.ring_push.is_some() && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer) {
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = match tr.buf_index_ok {
+            Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
+            None => out,
+        };
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| {
+            let kind = tr.addr_info(r, 4)?;
+            let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
+            let kind = e(tr.b.bitwise_and(tr.t.u32, None, kind, unchecked))?;
+            let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
+            tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
+        })?;
     }
     Ok((p, inr))
 }
@@ -599,6 +644,8 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
         let range = tr.addr_info(r, 2)?;
         let base = u64_of(tr, lo, hi)?;
         tr.addr_vals.insert(r, (base, range));
+        let kind = tr.addr_info(r, 4)?;
+        tr.addr_kinds.insert(r, kind);
     }
     let zlo = tr.addr_header(0)?;
     let zhi = tr.addr_header(1)?;
@@ -659,7 +706,8 @@ enum VecAccess {
 }
 
 fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>> {
-    if n != 2 && n != 4 {
+    // (The dwords of a swizzled instruction are not adjacent: no vector access.)
+    if (n != 2 && n != 4) || tr.swz_side {
         return Ok(None);
     }
     if let Some(r) = addressed(tr, var) {
@@ -827,6 +875,16 @@ fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()>
     let mask = e(tr.b.shift_left_logical(u, None, m, sh))?;
     let vm = e(tr.b.bitwise_and(u, None, v, m))?;
     let vs = e(tr.b.shift_left_logical(u, None, vm, sh))?;
+    store_masked(tr, var, idx, vs, mask)
+}
+
+/// Replaces the bits of `mask` of dword `idx` of `var` with those of `vs` (`vs` has no bit outside `mask`) without touching any other
+/// bit of the dword: an atomic AND that clears the bits of `mask` and an atomic OR that sets those of `vs`, each atomic at device scope
+/// (a plain read-modify-write of the dword is not atomic across invocations and would tear the bytes a neighbouring invocation
+/// writes). Another invocation's bits are never changed; the bits of `mask` are in between cleared, which only an invocation writing
+/// those same bits could see.
+fn store_masked(tr: &mut T, var: Word, idx: Word, vs: Word, mask: Word) -> R<()> {
+    let u = tr.t.u32;
     let (p, inr) = dword_ref(tr, var, idx)?;
     let scope = tr.u(spirv::Scope::Device as u32);
     let sem = tr.u(0);
@@ -1639,6 +1697,9 @@ fn atomic_op_in(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: 
 
 /// Byte address (relative to the binding) of a MUBUF/MTBUF access.
 fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
+    if tr.swz_side {
+        return buffer_addr_swz(tr, ins, r);
+    }
     let u = tr.t.u32;
     let mut addr = tr.u(ins.buf_offset());
     let mut vreg = ins.buf_vaddr() as u32;
@@ -1661,7 +1722,9 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
             Some(v) => v.limit,
             None => tr.res_info(r, 3)?,
         };
-        in_range = Some(e(tr.b.u_less_than(tr.t.bool_, None, idx, limit))?);
+        let ok = e(tr.b.u_less_than(tr.t.bool_, None, idx, limit))?;
+        tr.buf_index_ok = Some(ok);
+        in_range = Some(ok);
     }
     if ins.buf_offen() {
         let off = tr.vreg(vreg)?;
@@ -1685,6 +1748,134 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     }
 }
 
+/// The address of a MUBUF/MTBUF access for the lanes whose V# is swizzled or adds the thread id (the kind word's `ADDR_SWIZZLED`,
+/// `ADDR_ADD_TID`; `swz_branch`): the virtual offset, and in `tr.swz` where the dwords of the offset space lie in the bound range.
+///
+/// RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing": `Index = (inst_idxen ? vgpr_index : 0) + (const_add_tid_enable ? thread_id[5:0] : 0)`,
+/// `Offset = (inst_offen ? vgpr_offset : 0) + inst_offset`, `index_msb = index / const_index_stride`, `index_lsb = index % const_index_stride`,
+/// `offset_msb = offset / element_size`, `offset_lsb = offset % element_size`, `buffer_offset = (index_msb * const_stride + offset_msb *
+/// element_size) * const_index_stride + index_lsb * element_size + offset_lsb`, `Final Address = const_base + sgpr_offset + buffer_offset`
+/// ("Remember that the "sgpr_offset" is not a part of the "offset" term"), with `element_size` "fixed at 4 bytes" (8.1.5) and the index stride
+/// 8, 16, 32 or 64 (Table 37). So the byte of dword `j = offset / 4` of the access is at `sgpr_offset + (index_msb * stride) * IS + 4 * index_lsb +
+/// 4 * IS * j`: `p0` and `mult = 4 * IS` of the `Swz`, the virtual offset being `Offset`. A lane whose start is not dword aligned is out of
+/// range ("Swizzled addressing also requires Dword-aligned accesses", 8.1.5): it reads 0 and drops its write.
+///
+/// A V# with ADD_TID and no SWIZZLE_ENABLE is "else linear (stride * index + offset)" (Table 37) with the thread id in the index ("Add thread ID to
+/// the index ... when true", Table 33): the virtual offset is the whole linear address and the layout is `p0` 0, `mult` 4. The index is checked
+/// against the V#'s index limit (Table 35: `index >= NumRecords` is out of range, OOB_SELECT 0 and 1) and, for OOB_SELECT 0 (`ADDR_OFFSET_CHECKED`),
+/// the offset against the stride (`offset >= stride`); the bytes past what the draw or dispatch bound are the funnel's (`addr_ref`).
+///
+/// Cost per access: about 25 integer instructions (two selects between the layouts, a 64-bit multiply, the index and offset checks) and the
+/// funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled (`swz_branch`).
+fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let kind = *tr.addr_kinds.get(&r).ok_or("a swizzled access of a resource without its address entry")?;
+    let z = tr.u(0);
+    let test = |tr: &mut T, m: u32| -> R<Word> {
+        let k = tr.u(m);
+        let x = e(tr.b.bitwise_and(u, None, kind, k))?;
+        e(tr.b.i_not_equal(b, None, x, z))
+    };
+    let sw = test(tr, super::ADDR_SWIZZLED)?;
+    let tid = test(tr, super::ADDR_ADD_TID)?;
+    let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
+    let mut vreg = ins.buf_vaddr() as u32;
+    let idx_v = if ins.buf_idxen() {
+        let i = tr.vreg(vreg)?;
+        vreg += 1;
+        i
+    } else {
+        z
+    };
+    let lane = tr.lane()?;
+    let tid_v = e(tr.b.select(u, None, tid, lane, z))?;
+    let idx = e(tr.b.i_add(u, None, idx_v, tid_v))?;
+    let mut off = tr.u(ins.buf_offset());
+    if ins.buf_offen() {
+        let o = tr.vreg(vreg)?;
+        off = e(tr.b.i_add(u, None, off, o))?;
+    }
+    let stride = tr.res_info(r, 1)?;
+    let limit = tr.res_info(r, 3)?;
+    let bias = tr.res_info(r, 0)?;
+    let soff = tr.operand(ins, ins.buf_soffset())?;
+    let idx_ok = e(tr.b.u_less_than(b, None, idx, limit))?;
+    let off_in = e(tr.b.u_less_than(b, None, off, stride))?;
+    let not_oc = e(tr.b.logical_not(b, None, oc))?;
+    let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
+    let checks = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
+    tr.buf_index_ok = Some(checks);
+    // The swizzled layout (64-bit: the sum is not wrapped).
+    let k2 = tr.u(2);
+    let k3 = tr.u(3);
+    let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
+    let code = e(tr.b.bitwise_and(u, None, code, k3))?;
+    let sh = e(tr.b.i_add(u, None, code, k3))?;
+    let one = tr.u(1);
+    let is = e(tr.b.shift_left_logical(u, None, one, sh))?;
+    let is_m1 = e(tr.b.i_sub(u, None, is, one))?;
+    let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
+    let sh64 = e(tr.b.u_convert(u64t, None, sh))?;
+    let msb = e(tr.b.shift_right_logical(u64t, None, idx64, sh64))?;
+    let rec = e(tr.b.i_mul(u64t, None, msb, stride64))?;
+    let rec = e(tr.b.shift_left_logical(u64t, None, rec, sh64))?;
+    let lsb = e(tr.b.bitwise_and(u, None, idx, is_m1))?;
+    let lsb = e(tr.b.shift_left_logical(u, None, lsb, k2))?;
+    let lsb64 = e(tr.b.u_convert(u64t, None, lsb))?;
+    let (soff64, bias64) = (e(tr.b.u_convert(u64t, None, soff))?, e(tr.b.u_convert(u64t, None, bias))?);
+    let p_sw = e(tr.b.i_add(u64t, None, rec, lsb64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, soff64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, bias64))?;
+    // The linear layout (the existing address, 32 bits: `buffer_addr`).
+    let m = e(tr.b.i_mul(u, None, idx, stride))?;
+    let lin = e(tr.b.i_add(u, None, off, m))?;
+    let lin = e(tr.b.i_add(u, None, lin, soff))?;
+    let lin = e(tr.b.i_add(u, None, lin, bias))?;
+    let virt = e(tr.b.select(u, None, sw, off, lin))?;
+    let z64 = tr.u64c(0);
+    let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
+    let k4 = tr.u(4);
+    let mult_sw = e(tr.b.shift_left_logical(u, None, k4, sh))?;
+    let mult = e(tr.b.select(u, None, sw, mult_sw, k4))?;
+    let low = e(tr.b.u_convert(u, None, p_sw))?;
+    let low = e(tr.b.bitwise_and(u, None, low, k3))?;
+    let aligned_ = e(tr.b.i_equal(b, None, low, z))?;
+    let not_sw = e(tr.b.logical_not(b, None, sw))?;
+    let aligned_ = e(tr.b.logical_or(b, None, not_sw, aligned_))?;
+    let ok_ = e(tr.b.logical_and(b, None, checks, aligned_))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    Ok(virt)
+}
+
+/// Emits `body` twice for the instruction of address-mode resource `r`: for the lanes whose V# is swizzled or adds the thread id (the address
+/// entry's kind word has `ADDR_SWIZZLED` or `ADDR_ADD_TID`: the resource's V# is known when the command runs) with `buffer_addr_swz`'s
+/// layout, and for every other lane as it was. One uniform branch on a word loaded once in the entry block; the V# is one value of the
+/// command, so the branch is uniform. A resource not read by address has no word and no second side.
+fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+    let Some(&kind) = tr.addr_kinds.get(&r) else { return body(tr) };
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let mask = tr.u(super::ADDR_SWIZZLED | super::ADDR_ADD_TID);
+    let x = e(tr.b.bitwise_and(u, None, kind, mask))?;
+    let z = tr.u(0);
+    let any = e(tr.b.i_not_equal(b, None, x, z))?;
+    let (merge, b_sw, b_lin) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(any, b_sw, b_lin, []))?;
+    e(tr.b.begin_block(Some(b_sw)))?;
+    tr.swz_side = true;
+    let res = body(tr);
+    tr.swz_side = false;
+    tr.swz = None;
+    tr.buf_index_ok = None;
+    res?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(b_lin)))?;
+    body(tr)?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(())
+}
+
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
@@ -1698,7 +1889,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     if matches!(tr.spec.resources.get(r), Some(ResSpec::Buffer { format: super::FORMAT_NATIVE, .. })) && name.contains("_format_") {
         let unpacked = tr.fmt_plan.as_ref().and_then(|p| p.unpacked.iter().find(|u| u.pc == ins.pc)).copied();
         if let Some(u) = unpacked {
-            return native_unpacked(tr, ins, r, var, u);
+            return swz_branch(tr, r, &mut |tr| native_unpacked(tr, ins, r, var, u));
         }
         return native_formatted(tr, ins, r);
     }
@@ -1706,7 +1897,13 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
         check_rt_base(tr, v)?;
         tr.rt_vsharp = Some(v);
+        return buffer_tail(tr, ins, name, r, var);
     }
+    swz_branch(tr, r, &mut |tr| buffer_tail(tr, ins, name, r, var))
+}
+
+/// The rest of `buffer`: the address and the access, for the layout `tr.swz_side` names.
+fn buffer_tail(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word) -> R<()> {
     let addr = buffer_addr(tr, ins, r)?;
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
@@ -1720,6 +1917,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
     tr.rt_vsharp = None;
     tr.rt_word3 = None;
+    tr.buf_index_ok = None;
     res
 }
 
@@ -1783,40 +1981,72 @@ fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtpla
 fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     // (A V# can have vertex attribute loads and texel buffer accesses: each access is one or the other, by its own plan row.)
     if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc)) {
-        // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
-        // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
-        // translated for that class, as a resource of that class would have it.
-        if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
-            // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
-            let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
-            let class = tr.sgpr_data(at)?;
-            // (Bits 0 to 3: the class code; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
-            let mask = tr.u(0xF);
-            let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
-            let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        // A format the card offers no texel buffer for, for the use (the draw or dispatch found it: `fmtbuf::texel_view`), is read and
+        // written as a raw buffer by device address, with the format's own unpack and pack (`raw_texel_access`): the bind block's
+        // `FMT_RAW` bit says so. One uniform branch per access; the other side is the access as it was (a view of the table).
+        if tr.spec.addresses && tr.spec.bindless && ir.bind.is_some() {
+            let bind = ir.bind.unwrap();
+            let word = tr.sgpr_data(bind + 1)?;
+            let flag = tr.u(super::FMT_RAW);
+            let raw = e(tr.b.bitwise_and(tr.t.u32, None, word, flag))?;
+            let z = tr.u(0);
+            let is_raw = e(tr.b.i_not_equal(tr.t.bool_, None, raw, z))?;
+            let (merge, b_raw, b_view) = (tr.b.id(), tr.b.id(), tr.b.id());
             ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-            ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
-            for (block, variant) in [(b_float, ir), (b_sint, sint), (b_uint, uint)] {
-                e(tr.b.begin_block(Some(block)))?;
-                texel_access(tr, ins, r, variant)?;
-                ok(tr.b.branch(merge))?;
-            }
+            ok(tr.b.branch_conditional(is_raw, b_raw, b_view, []))?;
+            e(tr.b.begin_block(Some(b_raw)))?;
+            raw_texel_access(tr, ins, r, word)?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(b_view)))?;
+            native_texel(tr, ins, r, ir)?;
+            ok(tr.b.branch(merge))?;
             e(tr.b.begin_block(Some(merge)))?;
             return Ok(());
         }
-        return texel_access(tr, ins, r, ir);
+        return native_texel(tr, ins, r, ir);
     }
     if !tr.attr_vars.contains_key(&ins.pc) {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
-    let (var, vty) = tr.attr_vars[&ins.pc];
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied().ok_or("an attribute without its plan")?;
+    // A vertex fetch the card's vertex input unit cannot serve (a limit of Vulkan's vertex input, a format with no vertex buffer feature, a
+    // class the code does not use the value as, an id that reaches before the V#'s range: `vtxin`) is pulled by device address, as a native
+    // engine pulls vertices: the bind block's `FMT_RAW` bit says so, chosen per resource by the draw, as a texel buffer's is. The element is
+    // the one the instruction's own index register names at the instruction's byte offset (the register holds the game's own id plus its
+    // user word), read by the raw route's byte position (`raw_access`). One uniform branch per attribute load; the other side is the load as
+    // it was (the input variable the vertex input state feeds).
+    if tr.spec.addresses && tr.spec.bindless {
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let word = tr.sgpr_data(at)?;
+        let flag = tr.u(super::FMT_RAW);
+        let raw = e(tr.b.bitwise_and(tr.t.u32, None, word, flag))?;
+        let z = tr.u(0);
+        let is_raw = e(tr.b.i_not_equal(tr.t.bool_, None, raw, z))?;
+        let (merge, b_raw, b_unit) = (tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.branch_conditional(is_raw, b_raw, b_unit, []))?;
+        e(tr.b.begin_block(Some(b_raw)))?;
+        raw_access(tr, ins, r, word, &RawAcc { store: false, comps: acc.comps, idxen: true, offset: acc.offset, dynamic: false, own_format: acc.own_format })?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(b_unit)))?;
+        unit_attribute(tr, ins, r, &acc)?;
+        ok(tr.b.branch(merge))?;
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
+    }
+    unit_attribute(tr, ins, r, &acc)
+}
+
+/// A vertex attribute load through the input variable the draw's vertex input state feeds (the card's vertex input unit converts).
+fn unit_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<()> {
+    let (var, vty) = tr.attr_vars[&ins.pc];
+    let acc = *acc;
     // A class the code does not say: the float, sint or uint input by the class word of the resource's bind block (0, 1, 2; another
     // value takes the float one), as a texel buffer's variable is. One uniform switch; each path is the load of that class's input.
     if let Some([sint, uint]) = tr.attr_alts.get(&ins.pc).copied() {
         let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
         let class = tr.sgpr_data(at)?;
-        let mask = tr.u(0xF);
+        let mask = tr.u(0x7);
         let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
         let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
@@ -1832,8 +2062,36 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     attribute_load(tr, ins, r, &acc, var, vty)
 }
 
+/// A formatted access of a texel buffer resource through a view of the bindless table (`texel_access`), in the variable of the
+/// class the resource's bind block names when the code gave none.
+fn native_texel(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+    // A class the code does not say: the float, sint or uint variable by the class dword the draw wrote in the resource's bind
+    // block (0, 1, 2; another value takes the float one). One uniform switch per instruction, the path that runs is the instruction
+    // translated for that class, as a resource of that class would have it.
+    if let Some([sint, uint]) = tr.texel_alts.get(&r).copied() {
+        // (The plain form has no bind block; its class word is the resource's own info block's, never run.)
+        let at = ir.bind.map_or(tr.res_info + super::RES_INFO_DWORDS * r as u32 + super::IMAGE_CLASS_INFO, |b| b + 1);
+        let class = tr.sgpr_data(at)?;
+        // (Bits 0 to 2: the class code, bit 3 `FMT_RAW`; the word's upper bits are the V#'s swizzle, `FMT_SWIZZLE_SHIFT`.)
+        let mask = tr.u(0x7);
+        let class = e(tr.b.bitwise_and(tr.t.u32, None, class, mask))?;
+        let (merge, b_float, b_sint, b_uint) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.switch(class, b_float, [(Operand::LiteralBit32(1), b_sint), (Operand::LiteralBit32(2), b_uint)]))?;
+        for (block, variant) in [(b_float, ir), (b_sint, sint), (b_uint, uint)] {
+            e(tr.b.begin_block(Some(block)))?;
+            texel_access(tr, ins, r, variant)?;
+            ok(tr.b.branch(merge))?;
+        }
+        e(tr.b.begin_block(Some(merge)))?;
+        return Ok(());
+    }
+    texel_access(tr, ins, r, ir)
+}
+
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
 fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+    let past_index = name_unchecked_attribute(tr, ins, r, acc)?;
     let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
     let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
@@ -1841,11 +2099,27 @@ fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFe
     for (k, slot) in bits.iter_mut().enumerate() {
         let c = e(tr.b.composite_extract(scalar, None, val, [k as u32]))?;
         *slot = tr.to_u(c)?;
+        // (A lane of a V# that does not check the byte offset whose index the V#'s own check puts out of range reads 0 there as on the
+        // console, whatever the binding holds behind it; the DST_SEL's constants below still stand, RDNA2 ISA 8.1, Table 35, note 1.)
+        if let Some(past) = past_index {
+            let z = tr.u(0);
+            *slot = e(tr.b.select(tr.t.u32, None, past, z, *slot))?;
+        }
     }
     let one = if vty == tr.t.v4f { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
-    // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31).
+    // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31). An sRGB V#'s value is the UNORM unit's, decoded
+    // with the swizzle (`FMT_SRGB_BIT`, the same one branch: the plain path is the load as it was); an access with a format of its own
+    // is never one.
     let swz = if acc.own_format.is_some() { None } else { fmt_swizzle_word(tr, r)? };
-    set_components(tr, ins.vdst() as u32, &bits, n, swz, one, None)
+    let srgb = if acc.own_format.is_none() && vty == tr.t.v4f && tr.spec.bindless {
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let w = tr.sgpr_data(at)?;
+        let sh = tr.u(super::FMT_SRGB_BIT);
+        Some(e(tr.b.shift_right_logical(tr.t.u32, None, w, sh))?)
+    } else {
+        None
+    };
+    set_components(tr, ins.vdst() as u32, &bits, n, swz, one, None, srgb)
 }
 
 /// The V# swizzle word of formatted resource `r` (`FMT_SWIZZLE_SHIFT`, the bind block's dword 1), when the program has a bind block.
@@ -1868,16 +2142,24 @@ fn swizzle_of_word(tr: &mut T, w: Word) -> R<Word> {
 /// The `n` components a formatted load takes, from the unit's four (`bits`: raw 32-bit words), into the registers from `vd`: as they
 /// are, or (`swz`: the V#'s DST_SEL xor the identity, not 0) selected by DST_SEL (RDNA 2 ISA, Table 37: 0 the constant 0, 1 the constant
 /// `one`, 4 to 7 the unit's R, G, B, A; `valid`: false reads 0 in every component). One uniform branch on the word; the plain side is the load as it was.
-fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>) -> R<()> {
-    let Some(swz) = swz else {
+fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>, srgb: Option<Word>) -> R<()> {
+    // (`srgb`: 1 where the first three components are an sRGB V#'s UNORM values to decode, else 0; it is in the one test of the plain path.)
+    if swz.is_none() && srgb.is_none() {
         for k in 0..n {
             tr.set_vreg(vd + k as u32, bits[k])?;
         }
         return Ok(());
-    };
+    }
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let zero = tr.u(0);
-    let plain = e(tr.b.i_equal(b, None, swz, zero))?;
+    let swz = swz.unwrap_or(zero);
+    let plain = match srgb {
+        Some(flag) => {
+            let any = e(tr.b.bitwise_or(u, None, swz, flag))?;
+            e(tr.b.i_equal(b, None, any, zero))?
+        }
+        None => e(tr.b.i_equal(b, None, swz, zero))?,
+    };
     let (merge, b_plain, b_swz) = (tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
     ok(tr.b.branch_conditional(plain, b_plain, b_swz, []))?;
@@ -1887,6 +2169,18 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     }
     ok(tr.b.branch(merge))?;
     e(tr.b.begin_block(Some(b_swz)))?;
+    // The sRGB transfer function of R, G and B (Khronos Data Format Specification, "sRGB transfer functions"; alpha is linear).
+    let mut dec = *bits;
+    if let Some(flag) = srgb {
+        let on = e(tr.b.i_not_equal(b, None, flag, zero))?;
+        for k in 0..3 {
+            let c = tr.to_f(bits[k])?;
+            let l = srgb_to_linear(tr, c)?;
+            let d = tr.to_u(l)?;
+            dec[k] = e(tr.b.select(u, None, on, d, bits[k]))?;
+        }
+    }
+    let bits = &dec;
     let ident = tr.u(super::FMT_IDENTITY_SEL);
     let sel = e(tr.b.bitwise_xor(u, None, swz, ident))?;
     let v4 = e(tr.b.composite_construct(tr.t.v4u, None, *bits))?;
@@ -1913,30 +2207,1033 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     Ok(())
 }
 
-/// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
-/// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
-/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
-/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
-/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
-fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
-    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (res_ty, comp_ty) = match ir.class {
-        NumClass::Float => (tr.t.v4f, tr.t.f32),
-        NumClass::Sint => (tr.t.v4i, tr.t.i32),
-        NumClass::Uint => (tr.t.v4u, u),
-        NumClass::Any => return Err("a texel buffer with no class".into()),
-    };
+// --- the raw texel buffer's pack and unpack: small helpers over 32-bit words ---
+
+fn r_add(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_add(tr.t.u32, None, a, b))
+}
+fn r_sub(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_sub(tr.t.u32, None, a, b))
+}
+fn r_mul(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_mul(tr.t.u32, None, a, b))
+}
+fn r_shl(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.shift_left_logical(tr.t.u32, None, a, b))
+}
+fn r_shr(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.shift_right_logical(tr.t.u32, None, a, b))
+}
+fn r_and(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.bitwise_and(tr.t.u32, None, a, b))
+}
+fn r_or(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.bitwise_or(tr.t.u32, None, a, b))
+}
+fn r_eq(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_equal(tr.t.bool_, None, a, b))
+}
+fn r_lt(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.u_less_than(tr.t.bool_, None, a, b))
+}
+fn r_gt(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.u_greater_than(tr.t.bool_, None, a, b))
+}
+fn r_sel(tr: &mut T, c: Word, a: Word, b: Word) -> R<Word> {
+    e(tr.b.select(tr.t.u32, None, c, a, b))
+}
+fn r_self(tr: &mut T, c: Word, a: Word, b: Word) -> R<Word> {
+    e(tr.b.select(tr.t.f32, None, c, a, b))
+}
+/// `1 << n` less one (the low `n` bits), for `n` of 0 to 31.
+fn r_low_bits(tr: &mut T, n: Word) -> R<Word> {
     let one = tr.u(1);
-    // The info block: the element's size, the count of elements an access can reach and the index scale (`fmtbuf::TexelInfo`).
+    let x = r_shl(tr, one, n)?;
+    r_sub(tr, x, one)
+}
+
+/// The 32-bit operations of the raw texel buffer's conversions (`small_float_decode` to `raw_encode`), so that the one body of each
+/// conversion is both what the shader runs (`T`) and what the unit tests evaluate (`eval::Ev`, values in Rust). A bool is a `W` too.
+pub(super) trait Alu {
+    type W: Copy;
+    fn a_u(&mut self, v: u32) -> Self::W;
+    fn a_f(&mut self, v: f32) -> Self::W;
+    fn a_add(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_sub(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_shl(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_shr(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_sar(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_and(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_or(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_eq(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_ne(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_lt(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_gt(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_ge(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_lor(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_land(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// `c ? x : y` of two 32-bit integers / of two floats.
+    fn a_sel(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_self(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// The float of the integer's bits / the integer of the float's bits.
+    fn a_bitf(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_bitu(&mut self, x: Self::W) -> R<Self::W>;
+    /// The float of an unsigned integer / of the integer's bits as a signed one; the unsigned integer of a float / the bits of the signed
+    /// one (OpConvertFToU, OpConvertFToS).
+    fn a_u2f(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_s2f(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_f2u(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_f2s(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_fmul(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_fdiv(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_fmax(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// GLSL.std.450 `NClamp`.
+    fn a_nclamp(&mut self, x: Self::W, lo: Self::W, hi: Self::W) -> R<Self::W>;
+    fn a_round_even(&mut self, x: Self::W) -> R<Self::W>;
+    /// The low half of `UnpackHalf2x16` as a float; the low 16 bits of `PackHalf2x16(vec2(x, 0))`.
+    fn a_unpack_half(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_pack_half(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_umin(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+}
+
+impl Alu for T<'_> {
+    type W = Word;
+    fn a_u(&mut self, v: u32) -> Word {
+        self.u(v)
+    }
+    fn a_f(&mut self, v: f32) -> Word {
+        self.f(v)
+    }
+    fn a_add(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_add(self.t.u32, None, x, y))
+    }
+    fn a_sub(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_sub(self.t.u32, None, x, y))
+    }
+    fn a_shl(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.shift_left_logical(self.t.u32, None, x, y))
+    }
+    fn a_shr(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.shift_right_logical(self.t.u32, None, x, y))
+    }
+    fn a_sar(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.shift_right_arithmetic(self.t.u32, None, x, y))
+    }
+    fn a_and(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.bitwise_and(self.t.u32, None, x, y))
+    }
+    fn a_or(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.bitwise_or(self.t.u32, None, x, y))
+    }
+    fn a_eq(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_equal(self.t.bool_, None, x, y))
+    }
+    fn a_ne(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_not_equal(self.t.bool_, None, x, y))
+    }
+    fn a_lt(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.u_less_than(self.t.bool_, None, x, y))
+    }
+    fn a_gt(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.u_greater_than(self.t.bool_, None, x, y))
+    }
+    fn a_ge(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.u_greater_than_equal(self.t.bool_, None, x, y))
+    }
+    fn a_lor(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.logical_or(self.t.bool_, None, x, y))
+    }
+    fn a_land(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.logical_and(self.t.bool_, None, x, y))
+    }
+    fn a_sel(&mut self, c: Word, x: Word, y: Word) -> R<Word> {
+        e(self.b.select(self.t.u32, None, c, x, y))
+    }
+    fn a_self(&mut self, c: Word, x: Word, y: Word) -> R<Word> {
+        e(self.b.select(self.t.f32, None, c, x, y))
+    }
+    fn a_bitf(&mut self, x: Word) -> R<Word> {
+        e(self.b.bitcast(self.t.f32, None, x))
+    }
+    fn a_bitu(&mut self, x: Word) -> R<Word> {
+        e(self.b.bitcast(self.t.u32, None, x))
+    }
+    fn a_u2f(&mut self, x: Word) -> R<Word> {
+        e(self.b.convert_u_to_f(self.t.f32, None, x))
+    }
+    fn a_s2f(&mut self, x: Word) -> R<Word> {
+        let i = e(self.b.bitcast(self.t.i32, None, x))?;
+        e(self.b.convert_s_to_f(self.t.f32, None, i))
+    }
+    fn a_f2u(&mut self, x: Word) -> R<Word> {
+        e(self.b.convert_f_to_u(self.t.u32, None, x))
+    }
+    fn a_f2s(&mut self, x: Word) -> R<Word> {
+        let i = e(self.b.convert_f_to_s(self.t.i32, None, x))?;
+        e(self.b.bitcast(self.t.u32, None, i))
+    }
+    fn a_fmul(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_mul(self.t.f32, None, x, y))
+    }
+    fn a_fdiv(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_div(self.t.f32, None, x, y))
+    }
+    fn a_fmax(&mut self, x: Word, y: Word) -> R<Word> {
+        self.glsl2(self.t.f32, GLOp::FMax, x, y)
+    }
+    fn a_nclamp(&mut self, x: Word, lo: Word, hi: Word) -> R<Word> {
+        self.glsl3(self.t.f32, GLOp::NClamp, x, lo, hi)
+    }
+    fn a_round_even(&mut self, x: Word) -> R<Word> {
+        self.glsl1(self.t.f32, GLOp::RoundEven, x)
+    }
+    fn a_unpack_half(&mut self, x: Word) -> R<Word> {
+        let v = self.glsl1(self.t.v2f, GLOp::UnpackHalf2x16, x)?;
+        e(self.b.composite_extract(self.t.f32, None, v, [0]))
+    }
+    fn a_pack_half(&mut self, x: Word) -> R<Word> {
+        let z = self.f(0.0);
+        let v = e(self.b.composite_construct(self.t.v2f, None, [x, z]))?;
+        let p = self.glsl1(self.t.u32, GLOp::PackHalf2x16, v)?;
+        let m = self.u(0xFFFF);
+        e(self.b.bitwise_and(self.t.u32, None, p, m))
+    }
+    fn a_umin(&mut self, x: Word, y: Word) -> R<Word> {
+        self.glsl2(self.t.u32, GLOp::UMin, x, y)
+    }
+}
+
+/// `1 << n` less one (the low `n` bits), for `n` of 0 to 31.
+fn a_low_bits<A: Alu>(a: &mut A, n: A::W) -> R<A::W> {
+    let one = a.a_u(1);
+    let x = a.a_shl(one, n)?;
+    a.a_sub(x, one)
+}
+
+/// The value of an unsigned 11 or 10-bit floating-point number of `mb + 5` bits (`mb` the mantissa bits, 6 or 5; any other value of `mb`
+/// gives a value nobody reads), as a 32-bit float. Khronos Data Format Specification, 10.2 and 10.3: a 5-bit exponent E and a mantissa M of
+/// `mb` bits; V = 0 for E = 0 and M = 0, `2^-14 * M / 2^mb` for E = 0 and M not 0, `2^(E-15) * (1 + M / 2^mb)` for 0 < E < 31, infinity
+/// for E = 31 and M = 0, NaN for E = 31 and M not 0. (A normal value is the binary32 with exponent E + 112 and the mantissa M left
+/// aligned; E = 31 is the binary32 infinity or NaN with the same M.)
+pub(super) fn small_float_decode<A: Alu>(a: &mut A, raw: A::W, mb: A::W) -> R<A::W> {
+    let ex = a.a_shr(raw, mb)?;
+    let low = a_low_bits(a, mb)?;
+    let m = a.a_and(raw, low)?;
+    let k23 = a.a_u(23);
+    let ms = a.a_sub(k23, mb)?;
+    let mant = a.a_shl(m, ms)?;
+    let (k112, k255, k31, zero) = (a.a_u(112), a.a_u(255), a.a_u(31), a.a_u(0));
+    let e112 = a.a_add(ex, k112)?;
+    let is31 = a.a_eq(ex, k31)?;
+    let e32 = a.a_sel(is31, k255, e112)?;
+    let eb = a.a_shl(e32, k23)?;
+    let nb = a.a_or(eb, mant)?;
+    let normal = a.a_bitf(nb)?;
+    // The denormal range: M * 2^(-14 - mb).
+    let k113 = a.a_u(113);
+    let sb = a.a_sub(k113, mb)?;
+    let sbits = a.a_shl(sb, k23)?;
+    let scale = a.a_bitf(sbits)?;
+    let mf = a.a_u2f(m)?;
+    let dn = a.a_fmul(mf, scale)?;
+    let is0 = a.a_eq(ex, zero)?;
+    a.a_self(is0, dn, normal)
+}
+
+/// The unsigned 11 or 10-bit floating-point number (`small_float_decode`) of the float bits `vbits`, in `mb + 5` bits. Vulkan,
+/// "Floating-Point Format Conversions": "For unsigned destination formats any negative values are converted to zero. Positive infinity
+/// is converted to positive infinity; negative infinity is converted to negative infinity in signed formats and to zero in unsigned
+/// formats; and any NaN is converted to a NaN", finite values between two representable ones are rounded to one of them (here to
+/// nearest, ties to even) and one larger than any representable finite value "may be rounded either to the closest representable
+/// finite value or to the appropriately signed infinity" (here the largest finite value).
+pub(super) fn small_float_encode<A: Alu>(a: &mut A, vbits: A::W, mb: A::W) -> R<A::W> {
+    let (k23, k31, zero, one) = (a.a_u(23), a.a_u(31), a.a_u(0), a.a_u(1));
+    let absm = a.a_u(0x7FFF_FFFF);
+    let abs = a.a_and(vbits, absm)?;
+    let sign = a.a_shr(vbits, k31)?;
+    let neg = a.a_ne(sign, zero)?;
+    let inf_bits = a.a_u(0x7F80_0000);
+    let isnan = a.a_gt(abs, inf_bits)?;
+    let isinf = a.a_eq(abs, inf_bits)?;
+    let exp32 = a.a_shr(abs, k23)?;
+    let m23 = a.a_u(0x7F_FFFF);
+    let mant23 = a.a_and(abs, m23)?;
+    // A value of 2^-14 or more: E = exp32 - 112, the mantissa rounded to `mb` bits.
+    let shift = a.a_sub(k23, mb)?;
+    let m = a.a_shr(mant23, shift)?;
+    let rmask = a_low_bits(a, shift)?;
+    let rem = a.a_and(mant23, rmask)?;
+    let sm1 = a.a_sub(shift, one)?;
+    let half = a.a_shl(one, sm1)?;
+    let above = a.a_gt(rem, half)?;
+    let tie = a.a_eq(rem, half)?;
+    let odd = a.a_and(m, one)?;
+    let odd = a.a_ne(odd, zero)?;
+    let tie_up = a.a_land(tie, odd)?;
+    let up = a.a_lor(above, tie_up)?;
+    let upn = a.a_sel(up, one, zero)?;
+    let k112 = a.a_u(112);
+    let e5 = a.a_sub(exp32, k112)?;
+    let eshift = a.a_shl(e5, mb)?;
+    let n = a.a_add(eshift, m)?;
+    let n = a.a_add(n, upn)?;
+    let k30 = a.a_u(30);
+    let e30 = a.a_shl(k30, mb)?;
+    let mlow = a_low_bits(a, mb)?;
+    let maxfin = a.a_or(e30, mlow)?;
+    let k143 = a.a_u(143);
+    let too_big = a.a_ge(exp32, k143)?;
+    let n_norm = a.a_umin(n, maxfin)?;
+    let n_norm = a.a_sel(too_big, maxfin, n_norm)?;
+    // A value below 2^-14: M = value * 2^(14 + mb), to nearest even (M = 2^mb is the smallest normal number).
+    let k113 = a.a_u(113);
+    let small = a.a_lt(exp32, k113)?;
+    let k141 = a.a_u(141);
+    let sb = a.a_add(k141, mb)?;
+    let sbits = a.a_shl(sb, k23)?;
+    let scale = a.a_bitf(sbits)?;
+    let absf = a.a_bitf(abs)?;
+    let fz = a.a_f(0.0);
+    let absf = a.a_self(small, absf, fz)?;
+    let scaled = a.a_fmul(absf, scale)?;
+    let scaled = a.a_round_even(scaled)?;
+    let n_small = a.a_f2u(scaled)?;
+    let n = a.a_sel(small, n_small, n_norm)?;
+    let infv = a.a_shl(k31, mb)?;
+    let nanm = a.a_sub(mb, one)?;
+    let nanm = a.a_shl(one, nanm)?;
+    let nanv = a.a_or(infv, nanm)?;
+    let r = a.a_sel(isinf, infv, n)?;
+    let r = a.a_sel(neg, zero, r)?;
+    a.a_sel(isnan, nanv, r)
+}
+
+/// The register value of one component of a raw texel buffer element (`raw`: its `width` bits, zero extended) of number format `kind`
+/// (`fmtplan::RawKind`): the 32-bit float or integer bits a buffer format load returns. Vulkan, "Conversion from Normalized
+/// Fixed-Point to Floating-Point": unorm `c / (2^b - 1)`, snorm `max(c / (2^(b-1) - 1), -1)`; the scaled formats are the integer converted to
+/// a float; the integer ones are the integer, signed ones sign extended; a float one is a half (16 bits), a single (32 bits) or an
+/// unsigned 11 or 10-bit float (`small_float_decode`).
+pub(super) fn raw_decode<A: Alu>(a: &mut A, raw: A::W, width: A::W, kind: A::W) -> R<A::W> {
+    let k32 = a.a_u(32);
+    let un = a.a_sub(k32, width)?;
+    let all = a.a_u(u32::MAX);
+    let mask = a.a_shr(all, un)?;
+    let one_u = a.a_u(1);
+    let smax = a.a_shr(mask, one_u)?;
+    let (maskf, smaxf) = (a.a_u2f(mask)?, a.a_u2f(smax)?);
+    let minus_one = a.a_f(-1.0);
+    // Sign extended (shift left then arithmetic right by 32 - w).
+    let sl = a.a_shl(raw, un)?;
+    let sx = a.a_sar(sl, un)?;
+    let (rawf, sxf) = (a.a_u2f(raw)?, a.a_s2f(sx)?);
+    let unorm = a.a_fdiv(rawf, maskf)?;
+    let snorm = a.a_fdiv(sxf, smaxf)?;
+    let snorm = a.a_fmax(snorm, minus_one)?;
+    let half = a.a_unpack_half(raw)?;
+    let single = a.a_bitf(raw)?;
+    let k5 = a.a_u(5);
+    let mb = a.a_sub(width, k5)?;
+    let six = a.a_u(6);
+    let mb = a.a_umin(mb, six)?;
+    let small = small_float_decode(a, raw, mb)?;
+    let is32 = a.a_eq(width, k32)?;
+    let k16 = a.a_u(16);
+    let is16 = a.a_eq(width, k16)?;
+    let float = a.a_self(is16, half, small)?;
+    let float = a.a_self(is32, single, float)?;
+    let cands = [a.a_bitu(unorm)?, a.a_bitu(snorm)?, a.a_bitu(rawf)?, a.a_bitu(sxf)?, raw, sx, a.a_bitu(float)?];
+    let mut v = cands[6];
+    for c in (0..6u32).rev() {
+        let cc = a.a_u(c);
+        let is = a.a_eq(kind, cc)?;
+        v = a.a_sel(is, cands[c as usize], v)?;
+    }
+    Ok(v)
+}
+
+/// The `width` low bits of the stored form of one component value `vbits` (the register's 32 bits) of number format `kind`: the
+/// inverse of `raw_decode`. Vulkan, "Conversion from Floating-Point to Normalized Fixed-Point": unorm clamps to [0, 1] and takes
+/// `f * (2^b - 1)` to the closest integer, snorm clamps to [-1, 1] and takes `f * (2^(b-1) - 1)` to the closest (round to nearest, ties
+/// to even; a NaN is taken as 0); a float one is the half (`PackHalf2x16`), the single or the unsigned 11 or 10-bit float
+/// (`small_float_encode`); an integer one keeps the low `b` bits of the integer (a value outside the format's range is not defined by
+/// Vulkan or the RDNA 2 ISA; every value inside it is exact). The scaled formats are not stored (`fmtbuf::refusal::TEXEL_SCALED_STORE_UNDEFINED`).
+pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W) -> R<A::W> {
+    let k32 = a.a_u(32);
+    let un = a.a_sub(k32, width)?;
+    let all = a.a_u(u32::MAX);
+    let mask = a.a_shr(all, un)?;
+    let one_u = a.a_u(1);
+    let smax = a.a_shr(mask, one_u)?;
+    let (maskf, smaxf) = (a.a_u2f(mask)?, a.a_u2f(smax)?);
+    let vf = a.a_bitf(vbits)?;
+    let (zf, onef, mone) = (a.a_f(0.0), a.a_f(1.0), a.a_f(-1.0));
+    let cu = a.a_nclamp(vf, zf, onef)?;
+    let cu = a.a_fmul(cu, maskf)?;
+    let cu = a.a_round_even(cu)?;
+    let unorm = a.a_f2u(cu)?;
+    let cs = a.a_nclamp(vf, mone, onef)?;
+    let cs = a.a_fmul(cs, smaxf)?;
+    let cs = a.a_round_even(cs)?;
+    let snorm = a.a_f2s(cs)?;
+    let snorm = a.a_and(snorm, mask)?;
+    let int = a.a_and(vbits, mask)?;
+    let half = a.a_pack_half(vf)?;
+    let k5 = a.a_u(5);
+    let mb = a.a_sub(width, k5)?;
+    let six = a.a_u(6);
+    let mb = a.a_umin(mb, six)?;
+    let small = small_float_encode(a, vbits, mb)?;
+    let is32 = a.a_eq(width, k32)?;
+    let k16 = a.a_u(16);
+    let is16 = a.a_eq(width, k16)?;
+    let float = a.a_sel(is16, half, small)?;
+    let float = a.a_sel(is32, vbits, float)?;
+    // (Kinds 2 and 3, the scaled ones, are refused before a store: they take the integer's bits here and are never run.)
+    let cands = [unorm, snorm, int, int, int, int, float];
+    let mut v = cands[6];
+    for c in (0..6u32).rev() {
+        let cc = a.a_u(c);
+        let is = a.a_eq(kind, cc)?;
+        v = a.a_sel(is, cands[c as usize], v)?;
+    }
+    Ok(v)
+}
+
+/// The conversions evaluated on Rust values (the unit tests of the raw texel buffer): the same bodies the shader is built from.
+#[cfg(test)]
+pub(super) mod eval {
+    use super::{Alu, R};
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum V {
+        U(u32),
+        F(f32),
+        B(bool),
+    }
+
+    pub struct Ev;
+
+    impl V {
+        fn u(self) -> u32 {
+            match self {
+                V::U(x) => x,
+                other => panic!("an integer was expected, not {other:?}"),
+            }
+        }
+        fn f(self) -> f32 {
+            match self {
+                V::F(x) => x,
+                other => panic!("a float was expected, not {other:?}"),
+            }
+        }
+        fn b(self) -> bool {
+            match self {
+                V::B(x) => x,
+                other => panic!("a bool was expected, not {other:?}"),
+            }
+        }
+    }
+
+    /// The half of SPIR-V's `UnpackHalf2x16` the Data Format Specification defines (10.1), and the round to nearest even `PackHalf2x16`
+    /// is allowed to be (Vulkan leaves the rounding mode undefined).
+    fn half_decode(raw: u32) -> f32 {
+        let (s, ex, m) = (raw >> 15 & 1, raw >> 10 & 31, raw & 1023);
+        let v = match ex {
+            0 => m as f32 * 2f32.powi(-24),
+            31 if m == 0 => f32::INFINITY,
+            31 => f32::NAN,
+            _ => (1.0 + m as f32 / 1024.0) * 2f32.powi(ex as i32 - 15),
+        };
+        if s == 1 { -v } else { v }
+    }
+
+    fn half_encode(v: f32) -> u32 {
+        let b = v.to_bits();
+        let s = b >> 16 & 0x8000;
+        let a = f32::from_bits(b & 0x7FFF_FFFF);
+        if a.is_nan() {
+            return s | 0x7E00;
+        }
+        if a >= 65520.0 {
+            return s | 0x7C00;
+        }
+        let ex = if a < 2f32.powi(-14) { -14 } else { a.log2().floor() as i32 };
+        let q = 2f32.powi(ex - 10);
+        let n = (a / q).round_ties_even() as u32;
+        let bits = if a < 2f32.powi(-14) { n } else { (((ex + 15) as u32) << 10) + (n - 1024) };
+        s | bits
+    }
+
+    impl Alu for Ev {
+        type W = V;
+        fn a_u(&mut self, v: u32) -> V {
+            V::U(v)
+        }
+        fn a_f(&mut self, v: f32) -> V {
+            V::F(v)
+        }
+        fn a_add(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().wrapping_add(y.u())))
+        }
+        fn a_sub(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().wrapping_sub(y.u())))
+        }
+        fn a_shl(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().checked_shl(y.u()).unwrap_or(0)))
+        }
+        fn a_shr(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().checked_shr(y.u()).unwrap_or(0)))
+        }
+        fn a_sar(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(((x.u() as i32) >> y.u().min(31)) as u32))
+        }
+        fn a_and(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u() & y.u()))
+        }
+        fn a_or(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u() | y.u()))
+        }
+        fn a_eq(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() == y.u()))
+        }
+        fn a_ne(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() != y.u()))
+        }
+        fn a_lt(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() < y.u()))
+        }
+        fn a_gt(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() > y.u()))
+        }
+        fn a_ge(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() >= y.u()))
+        }
+        fn a_lor(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.b() || y.b()))
+        }
+        fn a_land(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.b() && y.b()))
+        }
+        fn a_sel(&mut self, c: V, x: V, y: V) -> R<V> {
+            Ok(V::U(if c.b() { x.u() } else { y.u() }))
+        }
+        fn a_self(&mut self, c: V, x: V, y: V) -> R<V> {
+            Ok(V::F(if c.b() { x.f() } else { y.f() }))
+        }
+        fn a_bitf(&mut self, x: V) -> R<V> {
+            Ok(V::F(f32::from_bits(x.u())))
+        }
+        fn a_bitu(&mut self, x: V) -> R<V> {
+            Ok(V::U(x.f().to_bits()))
+        }
+        fn a_u2f(&mut self, x: V) -> R<V> {
+            Ok(V::F(x.u() as f32))
+        }
+        fn a_s2f(&mut self, x: V) -> R<V> {
+            Ok(V::F(x.u() as i32 as f32))
+        }
+        fn a_f2u(&mut self, x: V) -> R<V> {
+            Ok(V::U(x.f() as u32))
+        }
+        fn a_f2s(&mut self, x: V) -> R<V> {
+            Ok(V::U(x.f() as i32 as u32))
+        }
+        fn a_fmul(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::F(x.f() * y.f()))
+        }
+        fn a_fdiv(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::F(x.f() / y.f()))
+        }
+        fn a_fmax(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::F(x.f().max(y.f())))
+        }
+        fn a_nclamp(&mut self, x: V, lo: V, hi: V) -> R<V> {
+            let (x, lo, hi) = (x.f(), lo.f(), hi.f());
+            let m = if x.is_nan() { lo } else { x.max(lo) };
+            Ok(V::F(m.min(hi)))
+        }
+        fn a_round_even(&mut self, x: V) -> R<V> {
+            Ok(V::F(x.f().round_ties_even()))
+        }
+        fn a_unpack_half(&mut self, x: V) -> R<V> {
+            Ok(V::F(half_decode(x.u() & 0xFFFF)))
+        }
+        fn a_pack_half(&mut self, x: V) -> R<V> {
+            Ok(V::U(half_encode(x.f()) & 0xFFFF))
+        }
+        fn a_umin(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().min(y.u())))
+        }
+    }
+
+    pub fn decode(raw: u32, width: u32, kind: u32) -> u32 {
+        super::raw_decode(&mut Ev, V::U(raw), V::U(width), V::U(kind)).unwrap().u()
+    }
+    pub fn encode(v: u32, width: u32, kind: u32) -> u32 {
+        super::raw_encode(&mut Ev, V::U(v), V::U(width), V::U(kind)).unwrap().u()
+    }
+    pub fn small_decode(raw: u32, mb: u32) -> f32 {
+        super::small_float_decode(&mut Ev, V::U(raw), V::U(mb)).unwrap().f()
+    }
+    pub fn small_encode(v: u32, mb: u32) -> u32 {
+        super::small_float_encode(&mut Ev, V::U(v), V::U(mb)).unwrap().u()
+    }
+    pub fn half_decode_ref(raw: u32) -> f32 {
+        half_decode(raw)
+    }
+    pub fn half_encode_ref(v: f32) -> u32 {
+        half_encode(v)
+    }
+}
+
+/// Where component `k` of a raw texel buffer element lies in the element, as `(bit offset, width in bits)`: a plain layout (`plain_bits`,
+/// the component's size) has them one after the other, a packed one (`fmtplan::RawPacked`) at its own fields (`packed`: the layout is a
+/// packed one, `is_f`: the 10_11_11 one, else the 2_10_10_10 one).
+fn raw_field(tr: &mut T, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> R<(Word, Word)> {
+    use super::fmtplan::RawPacked;
+    let kk = tr.u(k);
+    let plain_off = r_mul(tr, kk, plain_bits)?;
+    let (ao, aw) = RawPacked::A2_10_10_10.field(k as usize).unwrap_or((0, 1));
+    let (fo, fw) = RawPacked::F10_11_11.field(k as usize).unwrap_or((ao, aw));
+    let (ao, aw, fo, fw) = (tr.u(ao), tr.u(aw), tr.u(fo), tr.u(fw));
+    let po = r_sel(tr, is_f, fo, ao)?;
+    let pw = r_sel(tr, is_f, fw, aw)?;
+    let off = r_sel(tr, packed, po, plain_off)?;
+    let width = r_sel(tr, packed, pw, plain_bits)?;
+    Ok((off, width))
+}
+
+/// A formatted access of a texel buffer resource the card has no texel buffer for (the bind block's `FMT_RAW` bit, `fmtbuf::texel_view`):
+/// the element is read or written as a raw buffer by device address, with the format's own unpack or pack, as a native engine does
+/// for a typed element the card's texel units do not offer. The element's position and range rule are the ISA's own, by byte
+/// (`raw_texel_position`): it lies at `stride * index + offset` bytes of the V#'s range, at any byte. The layout of the format is the bind word's field
+/// (`fmtplan::raw_word`, `raw_word_packed`): components (1 to 4), their size (8, 16 or 32 bits) and number format, or a packed layout
+/// (10_11_11 unsigned floats, 2_10_10_10 of any integer number format: one dword, the components bit fields of it).
+///
+/// * A load takes the five dwords from the dword the element starts in (an element of up to 16 bytes at any byte lies in them), takes
+///   component `k` from its bit field, which may cross a dword boundary (a 64-bit shift of the two dwords it lies in), and converts it
+///   (`raw_decode`). A component the format lacks is 0, 0, 0 and 1 (1.0
+///   for a float-valued format), as a texel buffer gives. An element past the range reads 0 in every component.
+/// * A store packs the components (`raw_encode`) into the element's bits and writes them, nothing for an element past the range.
+///   The element's bits and their mask are placed at its byte (up to five dwords). A dword the element fills (mask all ones) has no other
+///   element's bit: a plain dword store (`fmtbuf::texel_view` makes the range's start a multiple of 4). A dword it shares (an element of 8 or
+///   16 bits: R8, R8G8, R16, or any element a stride or offset puts off a dword boundary) is written with the atomic AND and OR of
+///   `store_masked`, which change only its own bits, so no neighbour another invocation writes is torn.
+///
+/// Cost: the branch on the word per access; on the raw side five dword loads and about 70 arithmetic instructions per
+/// component for a load (the float, normalized and integer conversions are all evaluated and selected: no branch), about 80 and one dword
+/// store (or two atomics) per element for a store; nothing on the view side.
+fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
+    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
+    raw_access(tr, ins, r, word, &RawAcc { store: acc.store, comps: acc.comps, idxen: acc.idxen, offset: acc.offset, dynamic: acc.dynamic, own_format: acc.own_format })
+}
+
+/// The access a raw route serves, from the plan row of a texel buffer access (`fmtplan::TexelAccess`) or of a vertex attribute load
+/// (`fmtplan::AttrFetch`: a load, indexed by the id register the code made, with the instruction's constant offset and no register
+/// part). The route reads the V#'s own layout, so what the code uses the value as does not matter to it.
+#[derive(Clone, Copy)]
+struct RawAcc {
+    store: bool,
+    comps: u8,
+    idxen: bool,
+    offset: u32,
+    dynamic: bool,
+    own_format: Option<u16>,
+}
+
+fn raw_access(tr: &mut T, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
+    let res = raw_access_in(tr, ins, r, word, acc);
+    // (`raw_texel_position` leaves the swizzled layout of its lanes for the dword accesses of the element.)
+    tr.swz = None;
+    res
+}
+
+fn raw_access_in(tr: &mut T, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let var = tr.buffers[&r];
+    let (ea, inr, below) = raw_texel_position(tr, ins, r, acc)?;
+    let two = tr.u(2);
+    let k3 = tr.u(3);
+    // A V# that does not check the byte offset (the word's `FMT_UNCHECKED`, bit 30; the layout field ends below it): a lane outside what
+    // is held names itself, as on the view side.
+    name_unchecked_lane(tr, word, inr, below, ea, r)?;
+    let dw = r_shr(tr, ea, two)?;
+    let vd = ins.vdst() as u32;
+    let zero = tr.u(0);
+    if acc.store {
+        let RawLayout { comps, packed, plain_bits, kind, is_f } = raw_layout(tr, word)?;
+        let act = tr.active()?;
+        let go = e(tr.b.logical_and(b, None, act, inr))?;
+        // The element's bits as up to four dwords: component `k` is the field at its bit offset.
+        let mut d = [zero; 4];
+        for k in 0..4u32 {
+            if k >= u32::from(acc.comps) {
+                break;
+            }
+            let kk = tr.u(k);
+            let has = r_lt(tr, kk, comps)?;
+            let (off, width) = raw_field(tr, k, plain_bits, packed, is_f)?;
+            let v = tr.store_vreg(vd + k)?;
+            let field = raw_encode(tr, v, width, kind)?;
+            let k5 = tr.u(5);
+            let j = r_shr(tr, off, k5)?;
+            let k31 = tr.u(31);
+            let s = r_and(tr, off, k31)?;
+            let placed = r_shl(tr, field, s)?;
+            for jj in 0..=k {
+                let jc = tr.u(jj);
+                let at_j = r_eq(tr, j, jc)?;
+                let hit = e(tr.b.logical_and(b, None, at_j, has))?;
+                let part = r_sel(tr, hit, placed, zero)?;
+                d[jj as usize] = r_or(tr, d[jj as usize], part)?;
+            }
+        }
+        // The element's size in bits (a packed one is one dword).
+        let k32 = tr.u(32);
+        let k31 = tr.u(31);
+        let plain_total = r_mul(tr, comps, plain_bits)?;
+        let elem_bits = r_sel(tr, packed, k32, plain_total)?;
+        // The element lies at byte position `ea`, so it starts `low` bytes into its first dword and its bits, and the mask of them, move up by
+        // `low * 8` and spill into the next dword (the byte-position address of the ISA: `stride * index + offset`, any byte). `placed_d[j]`
+        // is the value and `placed_m[j]` the mask of the bits of the element in dword `dw + j` (up to five dwords: 16 bytes at byte 3).
+        let low = r_and(tr, ea, k3)?;
+        let sh = r_shl(tr, low, k3)?;
+        let all = tr.u(u32::MAX);
+        let u64t = tr.t.u64;
+        let mut placed_d = [zero; 5];
+        let mut placed_m = [zero; 5];
+        let (mut carry_d, mut carry_m) = (zero, zero);
+        for j in 0..4u32 {
+            // The bits of the element in its own dword `j`: all 32, the low `elem_bits - 32 * j`, or none.
+            let base = tr.u(32 * j);
+            let some = r_gt(tr, elem_bits, base)?;
+            let rem = r_sub(tr, elem_bits, base)?;
+            let rem = r_sel(tr, some, rem, zero)?;
+            let n = tr.glsl2(u, GLOp::UMin, rem, k32)?;
+            let n31 = tr.glsl2(u, GLOp::UMin, n, k31)?;
+            let low_mask = r_low_bits(tr, n31)?;
+            let whole = r_eq(tr, n, k32)?;
+            let mj = r_sel(tr, whole, all, low_mask)?;
+            for (v, placed, carry) in [(d[j as usize], &mut placed_d, &mut carry_d), (mj, &mut placed_m, &mut carry_m)] {
+                let wide = e(tr.b.u_convert(u64t, None, v))?;
+                let moved = e(tr.b.shift_left_logical(u64t, None, wide, sh))?;
+                let lo = e(tr.b.u_convert(u, None, moved))?;
+                let up = e(tr.b.shift_right_logical(u64t, None, moved, k32))?;
+                let hi = e(tr.b.u_convert(u, None, up))?;
+                placed[j as usize] = r_or(tr, lo, *carry)?;
+                *carry = hi;
+            }
+        }
+        placed_d[4] = carry_d;
+        placed_m[4] = carry_m;
+        // A dword the element fills is written by one store (no other element has a bit of it); a dword it shares with a neighbour (a part of
+        // an element, or an element a stride puts off a dword boundary) is written with the atomic AND and OR of `store_masked`, which change
+        // only the element's own bits, so no neighbour another invocation writes is torn.
+        for j in 0..5u32 {
+            let jj = tr.u(j);
+            let m = placed_m[j as usize];
+            let t = placed_d[j as usize];
+            let whole = r_eq(tr, m, all)?;
+            let any = e(tr.b.i_not_equal(b, None, m, zero))?;
+            let not_whole = e(tr.b.logical_not(b, None, whole))?;
+            let part = e(tr.b.logical_and(b, None, any, not_whole))?;
+            let g_whole = e(tr.b.logical_and(b, None, go, whole))?;
+            let g_part = e(tr.b.logical_and(b, None, go, part))?;
+            let idx = r_add(tr, dw, jj)?;
+            tr.guarded(g_whole, &mut |tr| store_dword(tr, var, idx, t))?;
+            let vs = r_and(tr, t, m)?;
+            tr.guarded(g_part, &mut |tr| store_masked(tr, var, idx, vs, m))?;
+        }
+        return Ok(());
+    }
+    // The five dwords from the element's first (an element of up to 16 bytes at any byte lies in them), one dword access each (an access of
+    // `Aligned 4`: the range's base is a multiple of 4 here (`fmtbuf::texel_view`), not necessarily of 16, so no 16-byte vector access, whose
+    // alignment the range's own address may not have). The element is in the range when it is entirely, and reads 0 past it.
+    // (The dwords name no hole of their own: the element is what the access is, named once above (`name_unchecked_lane`); the dwords past
+    // the element's end are read only to fill the five and are not the program's bytes.)
+    let ring = tr.ring_push.take();
+    let mut dws = Vec::with_capacity(5);
+    for j in 0..5u32 {
+        let jj = tr.u(j);
+        let at = r_add(tr, dw, jj)?;
+        let d = load_dword(tr, var, at);
+        if d.is_err() {
+            tr.ring_push = ring;
+        }
+        dws.push(d?);
+    }
+    tr.ring_push = ring;
+    // The conversion is the one function of the module (`raw_load_function`): its body is large and every load site calls it.
+    let low = r_and(tr, ea, k3)?;
+    let f = tr.raw_fn.ok_or("a raw access without the module's raw load function")?;
+    let v4u = tr.t.v4u;
+    let args = [dws[0], dws[1], dws[2], dws[3], dws[4], low, word];
+    let got = e(tr.b.function_call(v4u, None, f, args))?;
+    let mut out = [zero; 4];
+    for (k, o) in out.iter_mut().enumerate() {
+        let c = e(tr.b.composite_extract(u, None, got, [k as u32]))?;
+        *o = r_sel(tr, inr, c, zero)?;
+    }
+    // The constant 1 of DST_SEL: 1.0 for a float-valued format, 1 for an integer one.
+    let RawLayout { kind, .. } = raw_layout(tr, word)?;
+    let one_bits = raw_one_bits(tr, kind)?;
+    let swz = if acc.own_format.is_none() { Some(swizzle_of_word(tr, word)?) } else { None };
+    set_components(tr, vd, &out, acc.comps as usize, swz, one_bits, Some(inr), None)
+}
+
+/// The fields of a raw layout word (`fmtplan::raw_word`, from `FMT_RAW_SHIFT` up in the bind word).
+struct RawLayout {
+    comps: Word,
+    packed: Word,
+    plain_bits: Word,
+    kind: Word,
+    is_f: Word,
+}
+
+fn raw_layout(tr: &mut T, word: Word) -> R<RawLayout> {
+    let (two, k3) = (tr.u(2), tr.u(3));
+    let lsh = tr.u(super::FMT_RAW_SHIFT);
+    let lw = r_shr(tr, word, lsh)?;
+    let one_u = tr.u(1);
+    let comps_m1 = r_and(tr, lw, k3)?;
+    let comps = r_add(tr, comps_m1, one_u)?;
+    let l2 = r_shr(tr, lw, two)?;
+    let l2 = r_and(tr, l2, k3)?;
+    let packed = r_eq(tr, l2, k3)?;
+    let cb = r_shl(tr, one_u, l2)?;
+    let k8 = tr.u(8);
+    let plain_bits = r_mul(tr, cb, k8)?;
+    let four = tr.u(4);
+    let kind = r_shr(tr, lw, four)?;
+    let seven = tr.u(7);
+    let kind = r_and(tr, kind, seven)?;
+    let pk = tr.u(super::fmtplan::RAW_PACKED_SHIFT);
+    let pk = r_shr(tr, lw, pk)?;
+    let pk = r_and(tr, pk, k3)?;
+    let is_f = r_eq(tr, pk, one_u)?;
+    Ok(RawLayout { comps, packed, plain_bits, kind, is_f })
+}
+
+/// The default of a component the format lacks, W: 1.0 for a float-valued format (not UINT or SINT), else 1.
+fn raw_one_bits(tr: &mut T, kind: Word) -> R<Word> {
+    let (k4, k5k, one_u, one_f) = (tr.u(4), tr.u(5), tr.u(1), tr.f(1.0));
+    let is_uint = r_eq(tr, kind, k4)?;
+    let is_sint = r_eq(tr, kind, k5k)?;
+    let integer = e(tr.b.logical_or(tr.t.bool_, None, is_uint, is_sint))?;
+    let fb = tr.to_u(one_f)?;
+    r_sel(tr, integer, one_u, fb)
+}
+
+/// The module's one function that converts a raw element: the five dwords from the element's first, the element's byte position in its first
+/// dword (0 to 3) and the bind word, to the four components' register bits (the format's own conversion, `raw_decode`, with the
+/// default of a component the format lacks; not yet zeroed for an element out of range, which the caller does). Defined once before the
+/// program's own function and called by every raw load site, so a program with many attribute or texel loads does not carry the conversion's
+/// body once for each (`DontInline` asks the driver to keep it so; the body is a function of its arguments alone).
+pub fn raw_load_function(tr: &mut T) -> R<Word> {
+    let (u, v4u) = (tr.t.u32, tr.t.v4u);
+    let fn_ty = tr.b.type_function(v4u, [u; 7]);
+    let f = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let mut p = [0; 7];
+    for x in p.iter_mut() {
+        *x = e(tr.b.function_parameter(u))?;
+    }
+    e(tr.b.begin_block(None))?;
+    let out = raw_decode_body(tr, [p[0], p[1], p[2], p[3]], p[4], p[5], p[6])?;
+    let v = e(tr.b.composite_construct(v4u, None, out))?;
+    ok(tr.b.ret_value(v))?;
+    ok(tr.b.end_function())?;
+    Ok(f)
+}
+
+/// The conversion of `raw_load_function`: the component fields of the element read from the dwords `d` and `fifth` (the dword after the
+/// four), `low` the element's first byte in its dword, `word` the bind word.
+fn raw_decode_body(tr: &mut T, d: [Word; 4], fifth: Word, low: Word, word: Word) -> R<[Word; 4]> {
+    let u = tr.t.u32;
+    let (k3, k4, one_u) = (tr.u(3), tr.u(4), tr.u(1));
+    let RawLayout { comps, packed, plain_bits, kind, is_f } = raw_layout(tr, word)?;
+    let one_bits = raw_one_bits(tr, kind)?;
+    let v4 = e(tr.b.composite_construct(tr.t.v4u, None, d))?;
+    let low_bits = r_shl(tr, low, k3)?;
+    let zero = tr.u(0);
+    let mut out = [zero; 4];
+    for k in 0..4u32 {
+        let kk = tr.u(k);
+        let has = r_lt(tr, kk, comps)?;
+        let (off, width) = raw_field(tr, k, plain_bits, packed, is_f)?;
+        // The bit of the four dwords where the component starts: (address & 3) * 8 + its offset in the element.
+        let pos = r_add(tr, low_bits, off)?;
+        let k5 = tr.u(5);
+        let j = r_shr(tr, pos, k5)?;
+        // The component's bits start at bit `pos` of the five dwords and may cross into the next one (a byte position that is not a multiple
+        // of the component's size): the two dwords it can lie in are taken as one 64-bit word and shifted.
+        let lo_i = tr.glsl2(u, GLOp::UMin, j, k3)?;
+        let lo = e(tr.b.vector_extract_dynamic(u, None, v4, lo_i))?;
+        let j1 = r_add(tr, j, one_u)?;
+        let hi_i = tr.glsl2(u, GLOp::UMin, j1, k3)?;
+        let hi_in = e(tr.b.vector_extract_dynamic(u, None, v4, hi_i))?;
+        let at_fifth = r_eq(tr, j1, k4)?;
+        let hi = r_sel(tr, at_fifth, fifth, hi_in)?;
+        let pair = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+        let wide = e(tr.b.bitcast(tr.t.u64, None, pair))?;
+        let k31 = tr.u(31);
+        let sh = r_and(tr, pos, k31)?;
+        let moved = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
+        let raw = e(tr.b.u_convert(u, None, moved))?;
+        let k32 = tr.u(32);
+        let un = r_sub(tr, k32, width)?;
+        let all = tr.u(u32::MAX);
+        let mask = r_shr(tr, all, un)?;
+        let raw = r_and(tr, raw, mask)?;
+        let v = raw_decode(tr, raw, width, kind)?;
+        let dflt = if k == 3 { one_bits } else { zero };
+        let v = r_sel(tr, has, v, dflt)?;
+        out[k as usize] = v;
+    }
+    Ok(out)
+}
+
+/// The element of a raw texel buffer access (`raw_texel_access`) by byte position: the ISA's own linear address, `stride * index + offset`
+/// in bytes (RDNA 2 ISA 8.1, Table 37: the V# "stride" and, with the swizzle off, "else linear (stride * index + offset)"; the offset is the
+/// instruction's constant, plus a VGPR offset and an SGPR offset when it has them: Table 34), whatever the stride and the offset are to the
+/// element's size. Returns the byte position of the element's first
+/// byte in the V#'s range (32 bits: only meaningful where the access is in), whether it is in range, and whether its index passes the V#'s
+/// own index check. The element is in range when it is entirely inside the bytes the engine bound ("Load/store-format-* instruction and
+/// atomics are range-checked "all or nothing" - either entirely in or out": Table 35, note 3), so an element that straddles the end of the
+/// range is out as a whole; an element whose start passes the V#'s index check (`index >= NumRecords` is out: Table 35, OOB_SELECT 0 and 1)
+/// is checked against the range alone. The bind block is `fmtbuf::raw_texel_info`: dword 0 the bytes the range holds, 1 the V# stride, 2 the
+/// records the index check allows (`u32::MAX` for a stride of 0, which has no index term), 3 the element's bytes. 64-bit arithmetic: an index
+/// times a stride of 18 bits does not fit in 32.
+/// Cost: about 20 integer instructions per access (two 64-bit multiply-adds and compares); the view side of the access has its own.
+fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word, Word, Word)> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let held = tr.res_info(r, 0)?;
+    let stride = tr.res_info(r, 1)?;
+    let records = tr.res_info(r, 2)?;
+    let element = tr.res_info(r, 3)?;
+    let zero = tr.u(0);
+    let mut idx = if acc.idxen { tr.vreg(ins.buf_vaddr() as u32)? } else { zero };
+    // The V#'s layout (the address entry's kind word, known when the command runs): with ADD_TID the thread id is in the index, and with
+    // SWIZZLE_ENABLE the address is the swizzled one (below; `buffer_addr_swz` states the formula). Both are selected by the word, as the
+    // view-or-raw choice is: no second copy of the access.
+    let kind = tr.addr_kinds.get(&r).copied();
+    let flags = match kind {
+        Some(kind) => {
+            let test = |tr: &mut T, m: u32| -> R<Word> {
+                let k = tr.u(m);
+                let x = e(tr.b.bitwise_and(u, None, kind, k))?;
+                e(tr.b.i_not_equal(b, None, x, zero))
+            };
+            let (sw, tid, oc) = (test(tr, super::ADDR_SWIZZLED)?, test(tr, super::ADDR_ADD_TID)?, test(tr, super::ADDR_OFFSET_CHECKED)?);
+            let lane = tr.lane()?;
+            let t = e(tr.b.select(u, None, tid, lane, zero))?;
+            idx = e(tr.b.i_add(u, None, idx, t))?;
+            Some((kind, sw, oc))
+        }
+        None => None,
+    };
+    let no_index = e(tr.b.i_equal(b, None, stride, zero))?;
+    let idx_ok = e(tr.b.u_less_than(b, None, idx, records))?;
+    let below_lin = e(tr.b.logical_or(b, None, no_index, idx_ok))?;
+    let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
+    let start = e(tr.b.i_mul(u64t, None, idx64, stride64))?;
+    let k = tr.u64c(u64::from(acc.offset));
+    let mut start = e(tr.b.i_add(u64t, None, start, k))?;
+    // The offset term (the instruction's constant and the VGPR offset) apart from the SGPR offset, which the swizzled address adds unscaled.
+    let mut off_v = tr.u(acc.offset);
+    let mut soff64 = tr.u64c(0);
+    // The register parts of the offset (RDNA 2 ISA 8.1, Table 34: the SGPR offset, and the VGPR offset after the index's register).
+    if acc.dynamic {
+        if ins.buf_offen() {
+            let at = ins.buf_vaddr() as u32 + u32::from(acc.idxen);
+            let v = tr.vreg(at)?;
+            off_v = e(tr.b.i_add(u, None, off_v, v))?;
+            let v = e(tr.b.u_convert(u64t, None, v))?;
+            start = e(tr.b.i_add(u64t, None, start, v))?;
+        }
+        if ins.buf_soffset() != 128 {
+            let so = tr.operand(ins, ins.buf_soffset())?;
+            let so = e(tr.b.u_convert(u64t, None, so))?;
+            soff64 = so;
+            start = e(tr.b.i_add(u64t, None, start, so))?;
+        }
+    }
+    let element64 = e(tr.b.u_convert(u64t, None, element))?;
+    let end = e(tr.b.i_add(u64t, None, start, element64))?;
+    let held64 = e(tr.b.u_convert(u64t, None, held))?;
+    let fits = e(tr.b.u_less_than_equal(b, None, end, held64))?;
+    let inr = e(tr.b.logical_and(b, None, below_lin, fits))?;
+    let at = e(tr.b.u_convert(u, None, start))?;
+    let Some((kind, sw, oc)) = flags else { return Ok((at, inr, below_lin)) };
+    // The swizzled address of dword `j` of the offset space: `p0 + j * mult` (`Swz`), the element's dwords from `off_v / 4` to its last byte's.
+    let (k2, k3, one) = (tr.u(2), tr.u(3), tr.u(1));
+    let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
+    let code = e(tr.b.bitwise_and(u, None, code, k3))?;
+    let sh = e(tr.b.i_add(u, None, code, k3))?;
+    let is = e(tr.b.shift_left_logical(u, None, one, sh))?;
+    let is_m1 = e(tr.b.i_sub(u, None, is, one))?;
+    let sh64 = e(tr.b.u_convert(u64t, None, sh))?;
+    let msb = e(tr.b.shift_right_logical(u64t, None, idx64, sh64))?;
+    let rec = e(tr.b.i_mul(u64t, None, msb, stride64))?;
+    let rec = e(tr.b.shift_left_logical(u64t, None, rec, sh64))?;
+    let lsb = e(tr.b.bitwise_and(u, None, idx, is_m1))?;
+    let lsb = e(tr.b.shift_left_logical(u, None, lsb, k2))?;
+    let lsb64 = e(tr.b.u_convert(u64t, None, lsb))?;
+    let p_sw = e(tr.b.i_add(u64t, None, rec, lsb64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, soff64))?;
+    let k4 = tr.u(4);
+    let mult_sw = e(tr.b.shift_left_logical(u, None, k4, sh))?;
+    let mult64 = e(tr.b.u_convert(u64t, None, mult_sw))?;
+    let one_e = e(tr.b.i_sub(u, None, element, one))?;
+    let last = e(tr.b.i_add(u, None, off_v, one_e))?;
+    let jl = e(tr.b.shift_right_logical(u, None, last, k2))?;
+    let jl64 = e(tr.b.u_convert(u64t, None, jl))?;
+    let step = e(tr.b.i_mul(u64t, None, jl64, mult64))?;
+    let top = e(tr.b.i_add(u64t, None, p_sw, step))?;
+    let four64 = tr.u64c(4);
+    let top = e(tr.b.i_add(u64t, None, top, four64))?;
+    let range = tr.addr_info(r, 2)?;
+    let range64 = e(tr.b.u_convert(u64t, None, range))?;
+    let fits_sw = e(tr.b.u_less_than_equal(b, None, top, range64))?;
+    let low = e(tr.b.u_convert(u, None, p_sw))?;
+    let low = e(tr.b.bitwise_and(u, None, low, k3))?;
+    let aligned_ = e(tr.b.i_equal(b, None, low, zero))?;
+    let off_in = e(tr.b.u_less_than(b, None, off_v, stride))?;
+    let not_oc = e(tr.b.logical_not(b, None, oc))?;
+    let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
+    let below_sw = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
+    let inr_sw = e(tr.b.logical_and(b, None, below_sw, fits_sw))?;
+    let inr_sw = e(tr.b.logical_and(b, None, inr_sw, aligned_))?;
+    let z64 = tr.u64c(0);
+    let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
+    let four = tr.u(4);
+    let mult = e(tr.b.select(u, None, sw, mult_sw, four))?;
+    let tru = tr.bool_c(true);
+    let ok_ = e(tr.b.select(b, None, sw, aligned_, tru))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    let inr = e(tr.b.select(b, None, sw, inr_sw, inr))?;
+    let below = e(tr.b.select(b, None, sw, below_sw, below_lin))?;
+    let at = e(tr.b.select(u, None, sw, off_v, at))?;
+    Ok((at, inr, below))
+}
+
+/// The element a texel buffer access reads or writes (the view route and the raw route alike): its index (`idx * index scale + offset /
+/// element size`), whether it lies in what the engine bound for the access, whether its index passes the V#'s own index check, and the
+/// element's size in bytes. The info block is `fmtbuf::TexelInfo`: dword 2 the elements the V#'s own check lets an access reach (an index
+/// at or past it is no element, as an access past NUM_RECORDS is none, RDNA 2 ISA, Table 35).
+///
+/// A V# that does not check the byte offset (`bind_word` has `FMT_UNCHECKED`; RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2): what the
+/// hardware reads is the memory at the base plus the offsets the program forms, so the engine binds the bytes the program's own address
+/// math reaches (the proven reach, or the arena run behind the base where the reach is not proven: `fmtbuf::unchecked_binding`), `held`
+/// elements, the info block's dword 0. `count` stays the elements the V#'s own index check lets an access reach (select 1: `index >=
+/// NumRecords` is out of range, reads 0 and is no hole; select 2: no index check, `count` is the run). The access is inside when its
+/// index passes the V#'s check and the element is inside what is held; any other V# holds `count`.
+/// Cost: one flag test and the compares, per access, on both routes.
+fn texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::TexelAccess, bind_word: Option<Word>) -> R<(Word, Word, Word, Word)> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let one = tr.u(1);
     let stride = tr.res_info(r, 1)?;
     let stride = tr.glsl2(u, GLOp::UMax, stride, one)?;
     let count = tr.res_info(r, 2)?;
-    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
-    let bind_word = match ir.bind {
-        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
-        None => None,
-    };
     // The index scale (the info block's fourth word: 1, or 0 for a V# of stride 0, whose address has no index term).
     let idx = if acc.idxen {
         let idx = tr.vreg(ins.buf_vaddr() as u32)?;
@@ -1951,16 +3248,137 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     } else {
         tr.u(0)
     };
-    // idx + off < count without wrapping.
+    let bound = match bind_word {
+        Some(w) => {
+            let flag = tr.u(super::FMT_UNCHECKED);
+            let bits = e(tr.b.bitwise_and(u, None, w, flag))?;
+            let flagged = e(tr.b.i_equal(b, None, bits, flag))?;
+            let held = tr.res_info(r, 0)?;
+            e(tr.b.select(u, None, flagged, held, count))?
+        }
+        None => count,
+    };
+    // idx + off < bound without wrapping (the index below `count`, the V#'s own check; then the element inside what is held).
     let below = e(tr.b.u_less_than(b, None, idx, count))?;
-    let room = e(tr.b.i_sub(u, None, count, idx))?;
-    let fits = e(tr.b.u_greater_than(b, None, room, off))?;
+    let held_idx = e(tr.b.u_less_than(b, None, idx, bound))?;
+    let room = e(tr.b.i_sub(u, None, bound, idx))?;
+    let room_ok = e(tr.b.u_greater_than(b, None, room, off))?;
+    let fits = e(tr.b.logical_and(b, None, held_idx, room_ok))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    Ok((at, inr, below, stride))
+}
+
+/// A lane of a formatted access (`inr`: it is inside the range the engine bound) of a V# whose bind word has `FMT_UNCHECKED` that is outside
+/// it appends `buffer_unchecked_out_of_extent` to the refusal ring (`bytes`: its byte offset from the V#'s base, `r` the plan's resource).
+/// RDNA2 ISA 8.1, Table 35: OOB_SELECT 1 and 2 do not check the byte offset, so the console reads memory the engine did not bind (the
+/// arena run behind the base is what it binds). A lane the V#'s own index check puts out of range (`index_ok` false: select 1,
+/// `index >= NumRecords`) reads 0 on the console as here, and is no hole.
+/// Cost: one compare per access, and for a lane outside the range one flag test.
+fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, index_ok: Word, bytes: Word, r: usize) -> R<()> {
+    if tr.ring_push.is_none() {
+        return Ok(());
+    }
+    let b = tr.t.bool_;
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(b, None, inr))?;
+    let out = e(tr.b.logical_and(b, None, out, act))?;
+    let out = e(tr.b.logical_and(b, None, out, index_ok))?;
+    let rc = tr.u(r as u32);
+    tr.guarded(out, &mut |tr| {
+        let flag = tr.u(super::FMT_UNCHECKED);
+        let bits = e(tr.b.bitwise_and(tr.t.u32, None, bind_word, flag))?;
+        let set = e(tr.b.i_equal(tr.t.bool_, None, bits, flag))?;
+        tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, bytes, rc))
+    })
+}
+
+/// A vertex attribute of a V# whose bind word has `FMT_UNCHECKED` (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2): the engine binds the arena run
+/// behind the V#'s base as the vertex binding, the card's vertex input unit reads zero past it (Vulkan robust buffer access), where the console
+/// reads memory, so a lane whose element ends past the run names itself. The element is the instruction's index register (the hardware id,
+/// plus the user word the game adds: `fmtplan::AttrFetch::base`), the stride, the bound bytes and the element's bytes come from the info block
+/// (dwords 1, 2 and 3, written by the draw for such a V#; an MTBUF load's element is its own format's). A lane whose index the V#'s own check
+/// puts out of range (select 1, `index >= NumRecords`: the info block's dword 0) reads 0 on the console and is no hole: it returns the
+/// bool the load zeroes the lane by (None: no ring, nothing to name). Cost: per attribute load one flag test, and for a flagged V# the
+/// index compare and the byte arithmetic of the element.
+fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<Option<Word>> {
+    if tr.ring_push.is_none() || !tr.spec.bindless {
+        return Ok(None);
+    }
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+    let w = tr.sgpr_data(at)?;
+    let flag = tr.u(super::FMT_UNCHECKED);
+    let bits = e(tr.b.bitwise_and(u, None, w, flag))?;
+    let flagged = e(tr.b.i_equal(b, None, bits, flag))?;
+    let own = acc.own_format.and_then(|f| crate::format::gfx10(f)).map(|f| f.bytes());
+    let (offset, vaddr) = (acc.offset, ins.buf_vaddr() as u32);
+    // The index and the V#'s own index limit (the info block's dword 0 for a flagged V#: records, `u32::MAX` where it checks none).
+    let idx32 = tr.vreg(vaddr)?;
+    let limit = tr.res_info(r, 0)?;
+    let at_or_past = e(tr.b.u_greater_than_equal(b, None, idx32, limit))?;
+    let past = e(tr.b.logical_and(b, None, flagged, at_or_past))?;
+    let not_past = e(tr.b.logical_not(b, None, past))?;
+    tr.guarded(flagged, &mut |tr| {
+        let idx = e(tr.b.u_convert(u64t, None, idx32))?;
+        let stride = tr.res_info(r, 1)?;
+        let stride = e(tr.b.u_convert(u64t, None, stride))?;
+        let extent = tr.res_info(r, 2)?;
+        let extent = e(tr.b.u_convert(u64t, None, extent))?;
+        let start = e(tr.b.i_mul(u64t, None, idx, stride))?;
+        let bytes = match own {
+            Some(n) => tr.u64c(u64::from(n)),
+            None => {
+                let n = tr.res_info(r, 3)?;
+                e(tr.b.u_convert(u64t, None, n))?
+            }
+        };
+        let k = tr.u64c(u64::from(offset));
+        let end = e(tr.b.i_add(u64t, None, start, k))?;
+        let end = e(tr.b.i_add(u64t, None, end, bytes))?;
+        let inr = e(tr.b.u_less_than_equal(b, None, end, extent))?;
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = e(tr.b.logical_and(b, None, out, not_past))?;
+        let at_byte = e(tr.b.u_convert(u, None, start))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, at_byte, rc))
+    })?;
+    Ok(Some(past))
+}
+
+/// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
+/// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
+/// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
+/// index plus its constant byte offset over the stride, and an index at or past the range's texel count reads zero in every
+/// component and writes nothing, as a buffer access past NUM_RECORDS does (RDNA 2 ISA, Table 35).
+fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> {
+    let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let (res_ty, comp_ty) = match ir.class {
+        NumClass::Float => (tr.t.v4f, tr.t.f32),
+        NumClass::Sint => (tr.t.v4i, tr.t.i32),
+        NumClass::Uint => (tr.t.v4u, u),
+        NumClass::Any => return Err("a texel buffer with no class".into()),
+    };
+    // The bind block's word: the swizzle, and the elements the view starts before the V#'s range (`FMT_LEAD_SHIFT`).
+    let bind_word = match ir.bind {
+        Some(bind) => Some(tr.sgpr_data(bind + 1)?),
+        None => None,
+    };
+    let (at, inr, below, stride) = texel_position(tr, ins, r, &acc, bind_word)?;
+    // A V# that does not check the byte offset (`FMT_UNCHECKED`): a lane the V#'s index check passes that is outside what the view holds names itself.
+    if let Some(w) = bind_word {
+        let bytes = e(tr.b.i_mul(u, None, at, stride))?;
+        name_unchecked_lane(tr, w, inr, below, bytes, r)?;
+    }
     let at = match bind_word {
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);
             let lead = e(tr.b.shift_right_logical(u, None, w, sh))?;
+            let mask = tr.u(super::FMT_LEAD_MASK);
+            let lead = e(tr.b.bitwise_and(u, None, lead, mask))?;
             e(tr.b.i_add(u, None, at, lead))?
         }
         None => at,
@@ -2001,7 +3419,7 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
             (Some(_), None) => Some(swizzle_of_word(tr, bind_word.unwrap())?),
             _ => None,
         };
-        return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr));
+        return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr), None);
     }
     if !ir.storage {
         return Err("a texel store through a sampled view".into());
@@ -2049,6 +3467,30 @@ pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
 /// the resource is marked and the dwords lie inside its bound bytes. Run it
 /// where the store happens (active lanes). (`Spec::mark_twice`: twice.)
 fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
+    // A swizzled instruction's dwords are not adjacent in the range: each is marked at its own physical dword (a lane whose access was out of
+    // range wrote nothing and marks nothing).
+    if let Some(sw) = tr.swz.filter(|x| x.r == r) {
+        let (u, u64t) = (tr.t.u32, tr.t.u64);
+        let d064 = e(tr.b.u_convert(u64t, None, d0))?;
+        let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
+        let two = tr.u(2);
+        for k in 0..n {
+            let kk = tr.u64c(u64::from(k));
+            let d = e(tr.b.i_add(u64t, None, d064, kk))?;
+            let step = e(tr.b.i_mul(u64t, None, d, mult64))?;
+            let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
+            let ph32 = e(tr.b.u_convert(u, None, ph))?;
+            let dw = e(tr.b.shift_right_logical(u, None, ph32, two))?;
+            tr.guarded(sw.ok, &mut |tr| {
+                mark_dwords_once(tr, r, dw, 1)?;
+                if tr.spec.mark_twice {
+                    mark_dwords_once(tr, r, dw, 1)?;
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
     mark_dwords_once(tr, r, d0, n)?;
     if tr.spec.mark_twice {
         mark_dwords_once(tr, r, d0, n)?;
@@ -3352,6 +4794,72 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     Ok(slot)
 }
 
+/// The sampler a sampling instruction of image resource `ri` takes when its pair with sampler resource `smp` has a row of its own
+/// (`super::sampler_pairs`; `None` otherwise: the sampler resource's bind block row is the sampler). The pair's row of the SGPR data holds
+/// the bindless sampler index the command that bound the image chose for it (the sampler object that carries the border colour mapping of
+/// this image's view): one dword for an image resource, and for an image table the dword of the entry the lane selects, so each entry
+/// of a table gets the sampler its own T# needs. Cost: one scalar dword load per sample (a table: the index arithmetic of `table_entry` and one
+/// load); nothing for a sampler resource used with one image resource.
+fn pair_sampler(tr: &mut T, ins: &Inst, smp: usize, compare: bool) -> R<Option<Word>> {
+    let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(None) };
+    let Some(k) = tr.pairs.iter().position(|&p| p == (ri, smp)) else { return Ok(None) };
+    let var = tr.bindless_sampler_array(smp, compare)?;
+    let sty = tr.sampler_ty;
+    let row = super::pair_row_offset(tr.plan, &tr.pairs, k);
+    match tr.image_tables.get(&ri).copied() {
+        Some(pc) => {
+            let idx = table_pair_slot(tr, ins, pc, ri, k, compare, row)?;
+            tr.b.extension("SPV_EXT_descriptor_indexing");
+            tr.b.capability(Capability::ShaderNonUniform);
+            tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+            tr.b.decorate(idx, Decoration::NonUniform, []);
+            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, sty);
+            let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
+            tr.b.decorate(p, Decoration::NonUniform, []);
+            let s = e(tr.b.load(sty, None, p, None, []))?;
+            tr.b.decorate(s, Decoration::NonUniform, []);
+            Ok(Some(s))
+        }
+        None => {
+            let p = tr.bindless_element(var, sty, row + u32::from(compare))?;
+            Ok(Some(e(tr.b.load(sty, None, p, None, []))?))
+        }
+    }
+}
+
+/// The sampler index of pair `k` (`row`: its first dword in the pair block) for the table entry a lane selects: the same entry index
+/// `table_entry` computes (clamped to the table's own count), read from the pair's plain or comparing column, in the fixed part of the
+/// block for the first `IMAGE_TABLE_LEN` entries and in the pair's column of the table's overflow area after them
+/// (`super::table_pair_over_column`).
+fn table_pair_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize, k: usize, compare: bool, row: u32) -> R<Word> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    let k5 = tr.u(5);
+    let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
+    let brow = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32;
+    let len = tr.sgpr_data(brow + super::TABLE_ROW_LEN)?;
+    let over = tr.sgpr_data(brow + super::TABLE_ROW_OVERFLOW)?;
+    let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
+    let z = tr.u(0);
+    let safe = e(tr.b.select(u, None, inr, raw, z))?;
+    let fixed = tr.u(super::IMAGE_TABLE_LEN);
+    let in_fixed = e(tr.b.u_less_than(bt, None, safe, fixed))?;
+    let base = tr.u(row + super::IMAGE_TABLE_LEN * u32::from(compare));
+    let near = e(tr.b.i_add(u, None, base, safe))?;
+    // The entries past the fixed part: the pair's column starts `column * (len - IMAGE_TABLE_LEN)` after the overflow place.
+    let past = e(tr.b.i_sub(u, None, safe, fixed))?;
+    let n_over = e(tr.b.i_sub(u, None, len, fixed))?;
+    let column = tr.u(super::table_pair_over_column(&tr.pairs, k, compare));
+    let skip = e(tr.b.i_mul(u, None, n_over, column))?;
+    let far_at = e(tr.b.i_add(u, None, over, skip))?;
+    let far_at = e(tr.b.i_add(u, None, far_at, past))?;
+    let at = e(tr.b.select(u, None, in_fixed, near, far_at))?;
+    let at = tr.sgpr_index(at)?;
+    tr.sgpr_raw(at)
+}
+
 /// The slot and the class of the entry a lane selects in a table of no one class (`NumClass::Any`): the entry holds the index in
 /// its low [`super::TABLE_CLASS_SHIFT`] bits and the class (0 float, 1 sint, 2 uint) above them. Both are per lane (the lanes of a
 /// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
@@ -3467,7 +4975,8 @@ impl Layers {
 /// the rounded slice (a sample's float is rounded to nearest even, as the layer of a Vulkan array coordinate is; a load's is an
 /// integer) lies in `0..layers` of the bound view, `layers` read from the image at run time (`OpImageQuerySizeLod`), so one
 /// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
-/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
+/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess; a lane on a null descriptor
+/// (no layers: an image table entry already named by its own hole) is not named twice. Cost: one size query, three
 /// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
 /// Returns the lane's in-range condition when the check is emitted: a store takes it as its write condition, so a lane the ring
 /// names writes nothing (the texel it would hit is one nothing defines) instead of relying on the device's out-of-bounds rule.
@@ -3506,6 +5015,11 @@ fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, vi
     let act = tr.active()?;
     let out = e(tr.b.logical_not(bt, None, in_range))?;
     let out = e(tr.b.logical_and(bt, None, out, act))?;
+    // A view of no layers is a null descriptor (robustness2 `nullDescriptor`: its size query returns 0; no image has fewer than one
+    // layer): a table entry the CPU left at the null slot, which the lane that selected it has already named (`table_entry`,
+    // `image_table_entry`). The guard names a slice outside an image there is, so it names nothing for no image.
+    let has_image = e(tr.b.i_not_equal(bt, None, layers, z))?;
+    let out = e(tr.b.logical_and(bt, None, out, has_image))?;
     let bits = tr.to_u(slice)?;
     let lu = tr.to_u(layers)?;
     tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))?;
@@ -3765,7 +5279,11 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let sampler = tr.sampler_value(sidx, has_c && !manual_cmp && !get_lod)?;
+    let compare = has_c && !manual_cmp && !get_lod;
+    let sampler = match pair_sampler(tr, ins, sidx, compare)? {
+        Some(s) => s,
+        None => tr.sampler_value(sidx, compare)?,
+    };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
     if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {

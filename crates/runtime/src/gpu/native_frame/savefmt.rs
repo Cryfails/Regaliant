@@ -165,7 +165,7 @@ pub fn write_cpuw_pages(dir: &Path, i: usize, pages: &[u64]) -> std::io::Result<
 /// Reads `cpuw-<i>.pages`.
 pub fn read_cpuw_pages(dir: &Path, i: usize) -> Result<Vec<u64>, String> {
     let path = dir.join(format!("cpuw-{i}.pages"));
-    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if raw.len() % 8 != 0 {
         return Err(format!("{} is truncated", path.display()));
     }
@@ -232,7 +232,7 @@ pub fn write_cpuv(dir: &Path, i: usize, vers: &[CpuVer]) -> std::io::Result<()> 
 /// Reads `cpuv-<i>.bin`.
 pub fn read_cpuv(dir: &Path, i: usize) -> Result<Vec<CpuVer>, String> {
     let path = dir.join(format!("cpuv-{i}.bin"));
-    decode_cpuv(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+    decode_cpuv(&super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -497,7 +497,11 @@ pub fn read_gimg(dir: &Path, i: usize, meta: &GimgMeta) -> Result<Vec<SavedTexel
         let (f, len) = files.get_mut(&src).unwrap();
         let end = r.offset.checked_add(r.bytes).filter(|&e| e <= *len).ok_or_else(|| format!("{}: image {k} lies outside the file", path.display()))?;
         let mut data = vec![0u8; (end - r.offset) as usize];
+        let t0 = std::time::Instant::now();
         f.seek(SeekFrom::Start(r.offset)).and_then(|_| f.read_exact(&mut data)).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The save-load line counts these bytes and this read time (one clock read per image, never per command).
+        let ns = t0.elapsed().as_nanos() as u64;
+        super::file_host::load::block(r.bytes, ns, ns);
         let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, depth: r.depth, levels: r.levels, data };
         if t.texel_bytes().is_none() {
             return Err(format!("{}: image {k} ({:x}) holds {} bytes, not a whole number of texels of {}x{} x{} layers x{} levels", path.display(), r.base, r.bytes, r.width, r.height, r.layers, r.levels));
@@ -660,7 +664,7 @@ pub fn write_regs(dir: &Path, i: usize, seeds: &[(u32, RegSeed)]) -> std::io::Re
 /// Reads `regs-<i>.bin`.
 pub fn read_regs(dir: &Path, i: usize) -> Result<Vec<(u32, RegSeed)>, String> {
     let path = dir.join(format!("regs-{i}.bin"));
-    decode_regs(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+    decode_regs(&super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// What one frame adds to `meta.txt`.

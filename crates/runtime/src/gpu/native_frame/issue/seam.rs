@@ -277,6 +277,24 @@ pub trait Arena {
     fn save_hole_at(&self, base: u64) -> Option<&str> {
         self.save_hole(GuestRange { base, len: 1 })
     }
+    /// The lowest base at or above `base` of a save hole that names GPU-image memory (`gpu_image_contents`, a target's contents, DCC,
+    /// HTILE, depth or stencil): the first guest address from `base` whose bytes the arena does not hold as the memory's contents. A
+    /// pointer the program does not bound (a global read by address with the refusal ring) is bound where this ends: the device names
+    /// a lane that goes past it (`global_out_of_extent`) and reads 0, instead of reading the arena's stale bytes of an image. None
+    /// (the default: an arena that names none): no cut.
+    fn gpu_image_from(&self, _base: u64) -> Option<u64> {
+        None
+    }
+    /// The image store wrote the guest-layout bytes of the image at `base` into the arena's device copy (`ImageStore::sync_to_arena`):
+    /// the save's GPU-image holes at `base` no longer describe the device copy, and the arena's bytes there are the memory's contents
+    /// again (until a later write of the image). Nothing by default (an arena that names no hole).
+    fn note_synced(&self, _base: u64) {}
+    /// Whether no byte of `r` was written through a buffer by recorded device work after the write stamped `stamp` (a write of unknown
+    /// extent counts as after): the bytes the arena holds are then the same as at `stamp` or older. False by default (an arena that keeps
+    /// no stamps).
+    fn gpu_written_none_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
+        false
+    }
     /// The first save hole that overlaps the range and is not of kind `kind`. The default is the strict one: any hole.
     fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
         self.save_hole(r)
@@ -287,8 +305,9 @@ pub trait Arena {
     fn gpu_image(&self, _base: u64) -> Option<&SavedTexels> {
         None
     }
-    /// The saved image at `base` that `fits` (a base may hold several images: a second shape of the same memory); `fits` is
-    /// asked of each, in the order the save lists them. Same rules as [`Arena::gpu_image`].
+    /// The saved texels at `base` that `fits` accepts: the old core held one image per shape and several shapes can lie at one
+    /// base, so the image of the shape asked for is the one that fits it (None: the save holds no image of that shape there).
+    /// `fits` is asked of each, in the order the save lists them. Same rules as [`Arena::gpu_image`].
     fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
         self.gpu_image(base).filter(|t| fits(t))
     }
@@ -326,6 +345,23 @@ pub trait Arena {
     /// optimal tiling is a separate allocation, and Vulkan does not mirror a buffer write into it. The default says no
     /// (an arena that keeps no such record).
     fn gpu_written(&self, _r: GuestRange) -> bool {
+        false
+    }
+    /// Whether every byte of `r` was written through a buffer by recorded device work with a stamp (`arena::write_stamp`) above
+    /// `stamp`, a write of unknown extent never counting: the buffer write is then newer than a write recorded at `stamp`. The
+    /// default says no (an arena that keeps no stamps).
+    fn gpu_written_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
+        false
+    }
+    /// The parts of `r` written through a buffer by recorded device work with a stamp above `stamp`, sorted and merged: the bytes a
+    /// write recorded after `stamp` left in the buffer's hands. None when a write of unknown extent may have touched `r` (no part can
+    /// be told from another). The default says none (an arena that keeps no stamps).
+    fn gpu_written_newer_pieces(&self, _r: GuestRange, _stamp: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
+    /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
+    /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
+    fn non_resident(&self, _r: GuestRange) -> bool {
         false
     }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
@@ -369,6 +405,10 @@ pub enum Use {
     Color,
     /// Depth or stencil target; `write` false for a read-only depth test.
     Depth { write: bool },
+    /// Depth or stencil target whose one plane a shader of the draw samples (so it is read-only) while the other plane is written:
+    /// `depth_writes` false is a sampled depth plane with stencil written (DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL), true a
+    /// sampled stencil plane with depth written (DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL).
+    DepthSplit { depth_writes: bool },
     /// Arguments of an indirect draw or dispatch.
     Indirect,
     TransferSrc,
@@ -419,6 +459,13 @@ pub trait Recorder {
     fn settle(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
+    /// Replay test tool (`--compare-gimg`): the image just made at guest `base` holds its first contents (the recorded clear or
+    /// upload); records a copy of all its levels and layers into a snapshot of the frame-start state (`VkRecorder::read_snapshot`).
+    /// Nothing by default and without the tool.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_start_snapshot(&mut self, base: u64, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32) {
+        let _ = (base, image, format, aspect, width, height, levels, layers);
+    }
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}
@@ -466,8 +513,8 @@ pub struct Unrun {
     /// The number (`At::seq`) of the command the walk is at: the command a `note` or `note_image` is made for. [`Unrun::NO_CMD`]
     /// for a CP write, fill or copy (no command of the consumers).
     pub cmd: u64,
-    /// Each noted range with the command that noted it: (start, end, command). `writer` answers from it.
-    pub log: Vec<(u64, u64, u64)>,
+    /// Each noted range with the command that noted it: (start, end, command, whether it is an image's memory). `writer` answers from it.
+    pub log: Vec<(u64, u64, u64, bool)>,
     /// The replay runs every command it can (`--run-all`): input data nothing proved taints a command instead of refusing it.
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
@@ -535,7 +582,7 @@ impl Unrun {
     /// an unknown writer (`unknown_cmds`) are not in it: they may have written anywhere.
     pub fn roots(&self, r: GuestRange) -> Vec<u64> {
         let end = r.base.saturating_add(r.len);
-        let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _)| s < end && r.base < e).map(|&(_, _, c)| c).collect();
+        let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -557,21 +604,21 @@ impl Unrun {
     pub fn note(&mut self, r: GuestRange) {
         let end = r.base.saturating_add(r.len);
         self.ranges.add(r.base, end);
-        self.log.push((r.base, end, self.cmd));
+        self.log.push((r.base, end, self.cmd, false));
     }
 
     /// A skipped command would have written this image's memory.
     pub fn note_image(&mut self, r: GuestRange) {
         let end = r.base.saturating_add(r.len);
         self.images.add(r.base, end);
-        self.log.push((r.base, end, self.cmd));
+        self.log.push((r.base, end, self.cmd, true));
     }
 
     /// The first command (the lowest number) that noted a range meeting `r`, buffer or image, if any. `Unrun::NO_CMD` when
     /// only a CP operation did.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
         let end = r.base.saturating_add(r.len);
-        self.log.iter().filter(|&&(s, e, _)| s < end && r.base < e).map(|&(_, _, c)| c).min()
+        self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).min()
     }
 
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
@@ -828,6 +875,9 @@ pub struct ImageUses {
     /// two bindings of the draw read in the two forms, which one view cannot be (`image_view_forms_differ`).
     pub array_form: bool,
     pub plain_form: bool,
+    /// The stage samples or gathers the resource with depth comparison (`images::is_compare_sample`): the image's home is a depth
+    /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
+    pub compared: bool,
 }
 
 impl ImageUses {
@@ -841,6 +891,7 @@ impl ImageUses {
             forms: self.forms | o.forms,
             array_form: self.array_form || o.array_form,
             plain_form: self.plain_form || o.plain_form,
+            compared: self.compared || o.compared,
         }
     }
 }
@@ -977,8 +1028,30 @@ pub trait ImageStore {
     fn memory_written(&mut self, r: GuestRange) {
         let _ = r;
     }
+    /// A skipped command (one that did not run) would have written the guest memory `r`: through an image's own target or
+    /// storage binding (`image`: a write of that image, which a stencil plane's earlier buffer write stays under) or a buffer
+    /// store. A fill proven earlier no longer holds where `r` lies. `over`: the pieces of `r` a recorded command had already
+    /// written as a buffer: their bytes are now the skipped command's, which the walk does not hold. As `memory_written` by
+    /// default.
+    fn skipped_wrote(&mut self, r: GuestRange, image: bool, over: &[(u64, u64)]) {
+        let _ = (image, over);
+        self.memory_written(r);
+    }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}
+    /// A command that was not recorded (a skipped or refused dispatch or draw) would have stored through this T#: when it
+    /// has DCC, the metadata fills pending over its metadata no longer describe the image, as for a recorded store
+    /// (`images::texture_dcc_write_void`). Nothing by default.
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        let _ = tsharp;
+    }
+    /// A draw that was not recorded (skipped, refused, or run-all tainted) would have written the colour target of slot
+    /// `color_slot` (or, `None`, the depth and stencil target): the metadata fills pending over that target's DCC (or HTILE)
+    /// no longer describe the image, as for a target a recorded draw binds (`images::color_meta_write_void`,
+    /// `images::depth_meta_write_void`). Nothing by default.
+    fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
+        let _ = (regs, color_slot);
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
@@ -1115,6 +1188,38 @@ pub trait ImageStore {
     /// The guest memory of those surfaces ([`ImageStore::written_bases`]): another surface that shares it holds what they wrote.
     fn written_ranges(&self) -> super::arena::RangeSet {
         super::arena::RangeSet::default()
+    }
+    /// The lowest guest address above `base` where the bytes of an image the store holds are newer than the arena's (an image a command of
+    /// this frame wrote, or the contents the save holds of one): a read by address that starts at `base` is bound to end there
+    /// (`compute::unbounded_cap`). The engine's own registry of images, from the ledger's stamps; no save is needed. None (the default): no
+    /// image of the store is newer than the arena's bytes above `base`.
+    fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
+        arena.gpu_image_from(base)
+    }
+    /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
+    /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.
+    fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        let _ = (arena, r);
+        false
+    }
+    /// Report only: the name [`ImageStore::sync_to_arena`] of `r` would refuse by, or None when it would serve every image that meets
+    /// `r` (or none does). Nothing is recorded. None by default.
+    fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        let _ = (arena, r);
+        None
+    }
+    /// Puts the guest-layout bytes of every image whose newest copy is the image's and whose guest memory meets `r` into the arena's device
+    /// copy, in the recorder's order, before a buffer reader of `r` (an indirect argument, a V#, a texel buffer, a pointer, an index or a
+    /// vertex fetch): `vkCmdCopyImageToBuffer` of each level and layer, then the engine's tile kernel into the arena run, then the memory is
+    /// declared written. Returns the images synced. Err: the name the reader is refused by (the image's bytes cannot be given exactly:
+    /// compressed, a layout the engine has none for, two homes, unproven contents). Not inside a rendering instance. Ok(0) by default.
+    fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        let _ = (io, r);
+        Ok(0)
+    }
+    /// The syncs of this frame so far: (images, guest bytes written). Zero by default.
+    fn guest_syncs(&self) -> (u64, u64) {
+        (0, 0)
     }
 }
 
@@ -1279,6 +1384,11 @@ pub trait DispatchConsumer {
     fn skipped_before(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
         cx.unrun.raise("dispatch_not_identified");
     }
+    /// `skipped_before` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did
+    /// not decode. By default the same as a dispatch not identified.
+    fn packet_refused_before(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str, cx: &mut Ctx<'_>) {
+        self.skipped_before(at, addr, regs, why, cx);
+    }
     /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.
     fn frame_end(&mut self, _cx: &mut Ctx<'_>) {}
@@ -1336,6 +1446,10 @@ pub(crate) mod fakes {
 
         fn save_hole(&self, r: GuestRange) -> Option<&str> {
             self.save_holes.iter().find(|(h, _)| h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+        }
+
+        fn gpu_image_from(&self, base: u64) -> Option<u64> {
+            self.save_holes.iter().filter(|(h, n)| h.base >= base && crate::gpu::native_frame::images::is_gpu_kind(n)).map(|(h, _)| h.base).min()
         }
 
         /// A run table with no run (the fake has no device memory): a resolver job can be recorded, and finds nothing.

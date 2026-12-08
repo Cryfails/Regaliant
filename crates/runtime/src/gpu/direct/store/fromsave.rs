@@ -125,7 +125,11 @@ fn absent_header() -> Vec<u8> {
     vec![0; 0x1e]
 }
 
-fn stage_record(stage: &Stage, program_lo: u32) -> Result<(StageRecord, bool), &'static str> {
+/// Reads the header record of the shader object at an address for a stage whose program register is `program_lo`
+/// (`capture::saved_header`'s record): from the process's mapped frame, or from a saved frame's own memory.
+pub(crate) type HeaderRecords<'a> = &'a dyn Fn(u64, u32) -> Option<Vec<u8>>;
+
+fn stage_record(stage: &Stage, program_lo: u32, header_of: HeaderRecords) -> Result<(StageRecord, bool), &'static str> {
     let p = stage.prepared;
     let code = capture::code_words(p.insts(), p.code_hash()).ok_or("code_words_unread")?;
     let spec = p.spec();
@@ -133,7 +137,7 @@ fn stage_record(stage: &Stage, program_lo: u32) -> Result<(StageRecord, bool), &
         return Err("spec_code_base");
     }
     let (header, read) = match stage.header {
-        Some(h) => (capture::saved_header(h, program_lo).ok_or("header_unreadable")?, true),
+        Some(h) => (header_of(h, program_lo).ok_or("header_unreadable")?, true),
         None => (absent_header(), false),
     };
     Ok((StageRecord {
@@ -286,15 +290,9 @@ impl SavedInput {
         self.add_family(push_fits, Family(at, 0), prim, vs, ps, ctx, instance_slot)
     }
 
-    /// `add` for the dyn_buffers form of the same draw's pair (the stages' buffers read by device address, `Spec::addresses`): a
-    /// family of its own, so the plain form's row and counts stay. The stages must have been translated in that form.
-    pub(crate) fn add_address_form(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        self.add_family(crate::gpu::exec::push_fits_out, Family(at, 1), prim, vs, ps, ctx, instance_slot)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn add_family(&mut self, push_fits: PushFits, family: Family, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)?;
+        let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot, &capture::saved_header)?;
         let id = program.id();
         let row = PairRow {
             id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws: 1, store_ids: program.store_ids.clone(),
@@ -373,7 +371,7 @@ impl SavedCompute {
 /// how many pixel input controls came from the draw's registers, and whether the descriptors fit a push layout.
 /// Nothing is kept here. Err: the draw has no native record, by name.
 fn record_of(
-    push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>,
+    push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, header_of: HeaderRecords,
 ) -> Result<(Program, bool, bool, usize, bool), &'static str> {
     if prim & 0x3F == RECT_LIST {
         return Err("rect_list_gs");
@@ -384,10 +382,10 @@ fn record_of(
     if ps.is_some_and(|ps| ps.prepared.output().bary_gs.is_some()) {
         return Err("bary_gs");
     }
-    let (vs_record, vs_header) = stage_record(vs, NGG_PGM_LO)?;
+    let (vs_record, vs_header) = stage_record(vs, NGG_PGM_LO, header_of)?;
     let (mut ps_record, ps_header) = match ps {
         Some(ps) => {
-            let (record, read) = stage_record(ps, PS_PGM_LO)?;
+            let (record, read) = stage_record(ps, PS_PGM_LO, header_of)?;
             (Some(record), read)
         }
         None => (None, false),
@@ -412,8 +410,13 @@ fn record_of(
 /// shader objects' saved headers (the same words the canonical program's semantic interface is made from). All ones when either
 /// stage has no header or no semantic arrays: the registers' interface then holds no input chosen by presence.
 pub(crate) fn semantic_presence(vs_header: Option<u64>, ps_header: Option<u64>) -> u32 {
+    semantic_presence_with(vs_header, ps_header, &capture::saved_header)
+}
+
+/// `semantic_presence`, with the header records read by `header_of` (a saved frame's own memory, or the mapped frame).
+pub(crate) fn semantic_presence_with(vs_header: Option<u64>, ps_header: Option<u64>, header_of: HeaderRecords) -> u32 {
     let (Some(vs), Some(ps)) = (vs_header, ps_header) else { return u32::MAX };
-    let (Some(vs), Some(ps)) = (capture::saved_header(vs, NGG_PGM_LO), capture::saved_header(ps, PS_PGM_LO)) else { return u32::MAX };
+    let (Some(vs), Some(ps)) = (header_of(vs, NGG_PGM_LO), header_of(ps, PS_PGM_LO)) else { return u32::MAX };
     match (super::super::store_id::recorded_semantics(&vs), super::super::store_id::recorded_semantics(&ps)) {
         (Some(outputs), Some(inputs)) => rdna::translate::semantic::presence(&outputs, &inputs),
         _ => u32::MAX,
@@ -439,7 +442,16 @@ pub(crate) fn shared_key_with(
 pub(crate) fn shared_key_origin(
     push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, game_file: bool,
 ) -> Result<u64, &'static str> {
-    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot).map_err(|_| "store_miss")?;
+    shared_key_origin_with(push_fits, prim, vs, ps, ctx, instance_slot, game_file, &capture::saved_header)
+}
+
+/// `shared_key_origin`, with the stages' header records read by `header_of`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shared_key_origin_with(
+    push_fits: PushFits, prim: u32, vs: &Stage, ps: Option<&Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>, game_file: bool,
+    header_of: HeaderRecords,
+) -> Result<u64, &'static str> {
+    let (program, ..) = record_of(push_fits, prim, vs, ps, ctx, instance_slot, header_of).map_err(|_| "store_miss")?;
     let canon = super::tool::canonical_program(program).map_err(|reason| {
         match reason.as_str() {
             super::tool::PIXEL_INPUT_CONTROL => super::tool::PIXEL_INPUT_CONTROL,

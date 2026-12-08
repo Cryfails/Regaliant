@@ -95,7 +95,7 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Dwords per entry of `shadow_merge_many`'s table.
@@ -243,7 +243,7 @@ fn build_merge_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The written-bit map's layout (`Spec::write_marks`), in u32 words of its
@@ -465,7 +465,7 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [GATHER_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Counters of `mirror_scatter` (binding 1): pages written back, dwords,
@@ -1253,7 +1253,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SCATTER_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size of `zero_store`: invocation t stores dwords t, t + 256,
@@ -1487,7 +1487,7 @@ fn build_zero_store() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [ZERO_STORE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// A GPU timestamp stored in the title's GPU clock (an end-of-pipe
@@ -1571,7 +1571,7 @@ fn build_timestamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Timestamps `timestamp_store_many` stores per dispatch (its push
@@ -1681,7 +1681,7 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [16, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 #[cfg(test)]
@@ -1693,6 +1693,26 @@ mod tests {
         if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
             let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("sharpen.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn detile_native_kernel_assembles() {
+        let w = super::detile_native();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("detile_native.spv"), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn tile_native_kernel_assembles() {
+        let w = super::tile_native();
+        assert_eq!(w[0], 0x0723_0203);
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("tile_native.spv"), bytes).unwrap();
         }
     }
 
@@ -1888,6 +1908,158 @@ mod tests {
         let w = super::upscale_mask();
         assert_eq!(w[0], 0x0723_0203);
     }
+    /// The SPIR-V logical-instruction type rule the validation layer applies to every module (SPIR-V 1.6, "Logical Instructions":
+    /// OpLogicalOr, OpLogicalAnd, OpLogicalEqual and OpLogicalNotEqual take two operands of the Result Type, a boolean scalar or
+    /// vector; OpLogicalNot one; "Select" and OpBranchConditional take a boolean condition): the type errors found in `w`.
+    fn logic_errors(w: &[u32]) -> Vec<String> {
+        use std::collections::HashMap;
+        let mut bool_types: Vec<u32> = Vec::new();
+        let mut of: HashMap<u32, u32> = HashMap::new();
+        let mut errors = Vec::new();
+        let mut at = 5;
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            let i = &w[at..at + wc];
+            if op == 20 {
+                bool_types.push(i[1]);
+            }
+            if op == 23 && bool_types.contains(&i[2]) {
+                bool_types.push(i[1]);
+            }
+            // Instructions that carry a result type and a result id (not the types, labels, decorations, branches, stores).
+            let typed = !matches!(op, 0 | 2..=8 | 10 | 11 | 14..=17 | 19..=39 | 56 | 62..=64 | 71..=76 | 246..=255);
+            if typed && wc >= 3 {
+                of.insert(i[2], i[1]);
+            }
+            let ty = |id: u32| of.get(&id).copied();
+            match op {
+                164..=167 if wc == 5 && (!bool_types.contains(&i[1]) || ty(i[3]) != Some(i[1]) || ty(i[4]) != Some(i[1])) => {
+                    errors.push(format!("op {op} %{}: operands %{} and %{} are not both of Result Type %{}", i[2], i[3], i[4], i[1]));
+                }
+                168 if wc == 4 && (!bool_types.contains(&i[1]) || ty(i[3]) != Some(i[1])) => {
+                    errors.push(format!("OpLogicalNot %{}: operand %{} is not of Result Type %{}", i[2], i[3], i[1]));
+                }
+                169 if wc == 6 && !ty(i[3]).is_some_and(|t| bool_types.contains(&t)) => {
+                    errors.push(format!("OpSelect %{}: condition %{} is not a boolean", i[2], i[3]));
+                }
+                250 if wc >= 4 && !ty(i[1]).is_some_and(|t| bool_types.contains(&t)) => {
+                    errors.push(format!("OpBranchConditional: condition %{} is not a boolean", i[1]));
+                }
+                _ => {}
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// SPIR-V (spirv-val): inside a function every OpVariable is among the first instructions of the first block, only OpVariable
+    /// before it (after the block's OpLabel). Returns one line per OpVariable that is not.
+    fn variable_errors(w: &[u32]) -> Vec<String> {
+        let (mut errors, mut at) = (Vec::new(), 5);
+        let (mut in_fn, mut first_block, mut head) = (false, false, true);
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            match op {
+                54 => (in_fn, first_block, head) = (true, false, true),
+                56 => in_fn = false,
+                248 if in_fn => {
+                    // The function's first label opens the first block; any later label closes the head.
+                    if !first_block { first_block = true } else { head = false }
+                }
+                59 if in_fn => {
+                    if !(first_block && head) {
+                        errors.push(format!("OpVariable %{} is not at the head of its function's first block", w[at + 2]));
+                    }
+                }
+                55 | 0 => {}
+                _ if in_fn && first_block && op != 248 => head = false,
+                _ => {}
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// SPIR-V (spirv-val): OpLoopMerge and OpSelectionMerge must immediately precede the block's terminating branch ("OpLoopMerge must
+    /// immediately precede either an OpBranch or OpBranchConditional instruction. OpLoopMerge must be the second-to-last instruction
+    /// in its block"). Returns one line per merge instruction followed by anything else.
+    fn merge_errors(w: &[u32]) -> Vec<String> {
+        let (mut errors, mut at) = (Vec::new(), 5);
+        let mut pending: Option<u32> = None;
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            if let Some(m) = pending.take() {
+                // OpBranch, OpBranchConditional, OpSwitch
+                if !matches!(op, 249..=251) {
+                    errors.push(format!("merge op {m} at word {at} is followed by op {op}, not a branch"));
+                }
+            }
+            if op == 246 || op == 247 {
+                pending = Some(op);
+            }
+            at += wc;
+        }
+        errors
+    }
+
+    /// The checker names the shape that broke: an OpLogicalOr whose operands are integers.
+    #[test]
+    fn the_logic_check_names_a_logical_or_of_integers() {
+        let ins = |op: u32, a: &[u32]| {
+            let mut v = vec![(((a.len() + 1) as u32) << 16) | op];
+            v.extend_from_slice(a);
+            v
+        };
+        let mut m = vec![0x0723_0203, 0x0001_0600, 0, 100, 0];
+        for i in [ins(20, &[1]), ins(21, &[2, 32, 0]), ins(43, &[2, 3, 1]), ins(43, &[2, 4, 2]), ins(166, &[1, 5, 3, 4])] {
+            m.extend(i);
+        }
+        let errors = logic_errors(&m);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("op 166 %5"), "{errors:?}");
+    }
+
+    /// Every kernel the runtime builds passes the logical-instruction type rules, the descriptor resolver (whose class-tagged slot
+    /// was an OpLogicalOr of two integers) included.
+    #[test]
+    fn every_kernel_passes_the_logical_instruction_type_rules() {
+        let kernels: Vec<(&str, Vec<u32>)> = vec![
+            ("desc_resolve", super::desc_resolve()),
+            ("shadow_merge", super::shadow_merge()),
+            ("shadow_merge_many", super::shadow_merge_many()),
+            ("mirror_gather", super::mirror_gather()),
+            ("mirror_scatter", super::mirror_scatter()),
+            ("mirror_scatter_reset", super::mirror_scatter_reset()),
+            ("mirror_scatter_counting", super::mirror_scatter_counting()),
+            ("mirror_scatter_hold_census", super::mirror_scatter_hold_census()),
+            ("mirror_scatter_same_census", super::mirror_scatter_same_census()),
+            ("mirror_scatter_same_skip", super::mirror_scatter_same_skip()),
+            ("mirror_scatter_split", super::mirror_scatter_split()),
+            ("mirror_scatter_held", super::mirror_scatter_held()),
+            ("zero_store", super::zero_store()),
+            ("timestamp_store", super::timestamp_store()),
+            ("timestamp_store_many", super::timestamp_store_many()),
+            ("detile", super::detile()),
+            ("rgb_merge", super::rgb_merge()),
+            ("rgb_merge_up", super::rgb_merge_up()),
+            ("exposure_copy", super::exposure_copy()),
+            ("upscale_mask", super::upscale_mask()),
+            ("sharpen", super::sharpen()),
+            ("latency_test", super::latency_test(0)),
+        ];
+        for (name, w) in &kernels {
+            let errors = logic_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let errors = variable_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let errors = merge_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
     #[test]
     fn merge_many_kernel_assembles() {
         let w = super::shadow_merge_many();
@@ -2093,7 +2265,420 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [DETILE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
+}
+
+/// Workgroup size of `detile_native`. (The constants of this kernel are `static`s: a `const` line of this file is part of the translator source hash, see
+/// `RESOLVE_HEADER_DWORDS`.)
+pub static DETILE_NATIVE_LOCAL_SIZE: u32 = 64;
+/// Push-constant dwords of `detile_native` (128 bytes, the guaranteed limit).
+pub static DETILE_NATIVE_PC_WORDS: usize = 32;
+/// Output dwords one row of the dispatch covers (a dispatch of `groups_x` of at most 65535 groups, then `groups_y` rows).
+pub static DETILE_NATIVE_ROW: u32 = 65535 * 64;
+/// Bit of the shifts word that makes the layout a thick 3D volume.
+pub static DETILE_NATIVE_THICK: u32 = 1 << 31;
+
+/// The engine's own device detiler: one (mip, layer) of a surface laid out in the console's address order (linear, a thin
+/// patterned mode with mip tails and slice XOR, or a thick 3D volume), read from guest memory as the device holds it (a buffer
+/// device address) and written as the tightly packed rows (volume: slices one after another) `NativeLayout::detile_mip_into` and
+/// `detile_volume_into` write, to a buffer device address. Bytes are moved, never converted.
+///
+/// The address of an element is the CPU detiler's full-coordinate rule, which is XOR-linear in the coordinates: block base `((y >> lh)
+/// * pitch_blocks + (x >> lw)) << block_log2` (plus a volume's slab `(z >> bd_log2) * slab_bytes`), then the XOR over address bits i
+/// of the parities of `x & mask_x[i]`, `y & mask_y[i]` and `z & mask_z[i]`, then the slice word, with x and y the element's
+/// coordinates plus the mip tail's (the masks are the whole coordinate, not the in-block part, so a pattern bit that takes a
+/// coordinate bit above the block is the same as on the CPU). A linear surface is the block of one element (`block_log2` =
+/// `elem_log2`, `pitch_blocks` = the pitch, masks 0). One invocation writes one output dword, so 1 and 2 byte elements pack exactly.
+/// Bytes outside [lo, hi) of the layer read as zero (the CPU path reads only that interval).
+///
+/// Push constants: {src (low, high): the address of byte 0 of the layer, dst (low, high): the output, src_off: the mip's byte
+/// offset in the layer, w, h: the mip's size in elements, tx | depth, ty | log2 block depth: the mip tail's coordinates (a volume: its
+/// depth and its block depth's log2), pitch_blocks, block_log2 | lw << 8 | lh << 16 | elem_log2 << 24 | THICK << 31, count: output
+/// dwords, slice word (the pattern's slice bits XORed into every offset), lo, hi, slab_bytes, then per address bit i < 16 one mask
+/// word: x | y << 16 (a volume: x | y << 8 | z << 16)}. `src` is a multiple of 4.
+pub fn detile_native() -> Vec<u32> {
+    build_native(false).expect("native detile kernel")
+}
+
+/// The inverse of [`detile_native`]: one (mip, layer) of tightly packed rows (volume: slices one after another) written into the
+/// console's address order, at the same addresses `detile_native` reads them from. It takes the same 32 push-constant words with the
+/// two addresses exchanged: `src` is the tight rows, `dst` is byte 0 of the layer; `count` is the tight rows' dwords, `lo`, `hi` the
+/// bytes of the layer it may write. The address rule is one function of the element's coordinates and is injective over the elements
+/// (a block swizzle is a bijection, the mip tails' coordinates are distinct, the slice XOR is one constant of the layer), so every
+/// element's bytes are written by exactly one invocation: the scatter is the exact inverse of the gather. Bytes of the layer that
+/// are no element's (padding, the other mips) and bytes outside [lo, hi) are never written. Elements of 4, 8 or 16 bytes are stored a
+/// dword at a time when the dword is aligned and inside [lo, hi), else byte by byte; elements of 1 or 2 bytes are stored byte by byte
+/// (8-bit storage through a physical storage buffer pointer: a memory location is 8 bits in the Vulkan memory model, so two
+/// invocations that write neighbouring bytes of a dword do not race). Bytes are moved, never converted.
+pub fn tile_native() -> Vec<u32> {
+    build_native(true).expect("native tile kernel")
+}
+
+fn build_native(tile: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    let lit = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    if tile {
+        b.capability(Capability::Int8);
+        b.capability(Capability::StorageBuffer8BitAccess);
+        b.extension("SPV_KHR_8bit_storage");
+    }
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let u64t = b.type_int(64, 0);
+    let v3 = b.type_vector(u32t, 3);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let (u8t, p_dev8) = if tile {
+        let t = b.type_int(8, 0);
+        (t, b.type_pointer(None, StorageClass::PhysicalStorageBuffer, t))
+    } else {
+        (0, 0)
+    };
+    let p_fn = b.type_pointer(None, StorageClass::Function, u32t);
+    let pc = b.type_struct(vec![u32t; DETILE_NATIVE_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..DETILE_NATIVE_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let p_in = b.type_pointer(None, StorageClass::Input, v3);
+    let gid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let k: Vec<Word> = (0..=32).map(|i| b.constant_bit32(u32t, i)).collect();
+    let k_row = b.constant_bit32(u32t, DETILE_NATIVE_ROW);
+    let k_ff = b.constant_bit32(u32t, 0xFF);
+    let k_ffff = b.constant_bit32(u32t, 0xFFFF);
+    let k_all = b.constant_bit32(u32t, 0xFFFF_FFFF);
+    let k_not3 = b.constant_bit32(u32t, !3);
+    let k32_64 = b.constant_bit64(u64t, 32);
+    let k2_64 = b.constant_bit64(u64t, 2);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::with_capacity(DETILE_NATIVE_PC_WORDS);
+    for i in 0..DETILE_NATIVE_PC_WORDS {
+        let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let addr64 = |b: &mut Builder, lo: Word, hi: Word| -> Result<Word, rspirv::dr::Error> {
+        let l = b.u_convert(u64t, None, lo)?;
+        let h = b.u_convert(u64t, None, hi)?;
+        let h = b.shift_left_logical(u64t, None, h, k32_64)?;
+        b.bitwise_or(u64t, None, l, h)
+    };
+    let src = addr64(&mut b, pcw[0], pcw[1])?;
+    let dst = addr64(&mut b, pcw[2], pcw[3])?;
+    let (src_off, w, h, tx, ty, pitch, shifts, count, zxor, lo_b, hi_b, slab) = (pcw[4], pcw[5], pcw[6], pcw[7], pcw[8], pcw[9], pcw[10], pcw[11], pcw[12], pcw[13], pcw[14], pcw[15]);
+    let g = b.load(v3, None, gid, None, [])?;
+    let gx = b.composite_extract(u32t, None, g, [0])?;
+    let gy = b.composite_extract(u32t, None, g, [1])?;
+    let row = b.i_mul(u32t, None, gy, k_row)?;
+    let o = b.i_add(u32t, None, row, gx)?;
+    let inside = b.u_less_than(bool_, None, o, count)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    let bl = b.bitwise_and(u32t, None, shifts, k_ff)?;
+    let s8 = b.shift_right_logical(u32t, None, shifts, k[8])?;
+    let lw = b.bitwise_and(u32t, None, s8, k_ff)?;
+    let s16 = b.shift_right_logical(u32t, None, shifts, k[16])?;
+    let lh = b.bitwise_and(u32t, None, s16, k_ff)?;
+    let s24 = b.shift_right_logical(u32t, None, shifts, k[24])?;
+    let e = b.bitwise_and(u32t, None, s24, k[7])?;
+    let thick_bit = b.shift_right_logical(u32t, None, shifts, k[31])?;
+    let thick = b.i_not_equal(bool_, None, thick_bit, k[0])?;
+    // The elements of the part: w * h (* depth of a volume).
+    let depth = b.select(u32t, None, thick, tx, k[1])?;
+    let wh = b.i_mul(u32t, None, w, h)?;
+    let total = b.i_mul(u32t, None, wh, depth)?;
+    // The pattern's masks of each address bit: a layer (x 16 bits, y 16 bits) or a volume (x, y, z 8 bits each).
+    let (mxs, mys, mzs) = {
+        let (mut mxs, mut mys, mut mzs) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..16 {
+            let m = pcw[16 + i];
+            let thin_x = b.bitwise_and(u32t, None, m, k_ffff)?;
+            let thick_x = b.bitwise_and(u32t, None, m, k_ff)?;
+            mxs.push(b.select(u32t, None, thick, thick_x, thin_x)?);
+            let thin_y = b.shift_right_logical(u32t, None, m, k[16])?;
+            let m8 = b.shift_right_logical(u32t, None, m, k[8])?;
+            let thick_y = b.bitwise_and(u32t, None, m8, k_ff)?;
+            mys.push(b.select(u32t, None, thick, thick_y, thin_y)?);
+            let m16 = b.shift_right_logical(u32t, None, m, k[16])?;
+            let thick_z = b.bitwise_and(u32t, None, m16, k_ff)?;
+            mzs.push(b.select(u32t, None, thick, thick_z, k[0])?);
+        }
+        (mxs, mys, mzs)
+    };
+    // The byte offset in the layer of element `el` of the part.
+    let offset = |b: &mut Builder, el: Word| -> Result<Word, rspirv::dr::Error> {
+        let x = b.u_mod(u32t, None, el, w)?;
+        let t = b.u_div(u32t, None, el, w)?;
+        let y = b.u_mod(u32t, None, t, h)?;
+        let z = b.u_div(u32t, None, t, h)?;
+        let tx_e = b.select(u32t, None, thick, k[0], tx)?;
+        let ty_e = b.select(u32t, None, thick, k[0], ty)?;
+        let x = b.i_add(u32t, None, x, tx_e)?;
+        let y = b.i_add(u32t, None, y, ty_e)?;
+        let by = b.shift_right_logical(u32t, None, y, lh)?;
+        let bx = b.shift_right_logical(u32t, None, x, lw)?;
+        let r = b.i_mul(u32t, None, by, pitch)?;
+        let blk = b.i_add(u32t, None, r, bx)?;
+        let blk = b.shift_left_logical(u32t, None, blk, bl)?;
+        let bd = b.select(u32t, None, thick, ty, k[0])?;
+        let zs = b.shift_right_logical(u32t, None, z, bd)?;
+        let slabs = b.i_mul(u32t, None, zs, slab)?;
+        let slabs = b.select(u32t, None, thick, slabs, k[0])?;
+        let mut inner = k[0];
+        for i in 0..16 {
+            let ax = b.bitwise_and(u32t, None, mxs[i], x)?;
+            let ay = b.bitwise_and(u32t, None, mys[i], y)?;
+            let az = b.bitwise_and(u32t, None, mzs[i], z)?;
+            let cx = b.bit_count(u32t, None, ax)?;
+            let cy = b.bit_count(u32t, None, ay)?;
+            let cz = b.bit_count(u32t, None, az)?;
+            let c = b.i_add(u32t, None, cx, cy)?;
+            let c = b.i_add(u32t, None, c, cz)?;
+            let p = b.bitwise_and(u32t, None, c, k[1])?;
+            let p = b.shift_left_logical(u32t, None, p, k[i])?;
+            inner = b.bitwise_or(u32t, None, inner, p)?;
+        }
+        let inner = b.bitwise_xor(u32t, None, inner, zxor)?;
+        let off = b.i_add(u32t, None, src_off, blk)?;
+        let off = b.i_add(u32t, None, off, slabs)?;
+        b.i_add(u32t, None, off, inner)
+    };
+    // The dword at byte `off` (a multiple of 4) of the layer, its bytes outside [lo, hi) zero, 0 when `ok` is false.
+    let word_at = |b: &mut Builder, off: Word, ok: Word| -> Result<Word, rspirv::dr::Error> {
+        let w0 = b.bitwise_and(u32t, None, off, k_not3)?;
+        let lo_gt = b.u_greater_than(bool_, None, lo_b, w0)?;
+        let lo_d = b.i_sub(u32t, None, lo_b, w0)?;
+        let a = b.select(u32t, None, lo_gt, lo_d, k[0])?;
+        let a_lt = b.u_less_than(bool_, None, a, k[4])?;
+        let vl = b.select(u32t, None, a_lt, a, k[4])?;
+        let hi_gt = b.u_greater_than(bool_, None, hi_b, w0)?;
+        let hi_d = b.i_sub(u32t, None, hi_b, w0)?;
+        let hh = b.select(u32t, None, hi_gt, hi_d, k[0])?;
+        let hh_lt = b.u_less_than(bool_, None, hh, k[4])?;
+        let vh = b.select(u32t, None, hh_lt, hh, k[4])?;
+        let some = b.u_less_than(bool_, None, vl, vh)?;
+        let inr = b.logical_and(bool_, None, some, ok)?;
+        // The bytes vl..vh of the dword.
+        let vh_full = b.u_greater_than_equal(bool_, None, vh, k[4])?;
+        let vh8 = b.shift_left_logical(u32t, None, vh, k[3])?;
+        let vh_sh = b.select(u32t, None, vh_full, k[0], vh8)?;
+        let one_h = b.shift_left_logical(u32t, None, k[1], vh_sh)?;
+        let mh = b.i_sub(u32t, None, one_h, k[1])?;
+        let mh = b.select(u32t, None, vh_full, k_all, mh)?;
+        let vl_full = b.u_greater_than_equal(bool_, None, vl, k[4])?;
+        let vl8 = b.shift_left_logical(u32t, None, vl, k[3])?;
+        let vl_sh = b.select(u32t, None, vl_full, k[0], vl8)?;
+        let one_l = b.shift_left_logical(u32t, None, k[1], vl_sh)?;
+        let ml = b.i_sub(u32t, None, one_l, k[1])?;
+        let ml = b.select(u32t, None, vl_full, k_all, ml)?;
+        let nml = b.not(u32t, None, ml)?;
+        let m = b.bitwise_and(u32t, None, mh, nml)?;
+        let res = b.variable(p_fn, None, StorageClass::Function, None);
+        b.store(res, k[0], None, [])?;
+        let (l_t, l_m) = (b.id(), b.id());
+        b.selection_merge(l_m, SelectionControl::NONE)?;
+        b.branch_conditional(inr, l_t, l_m, [])?;
+        b.begin_block(Some(l_t))?;
+        let w64 = b.u_convert(u64t, None, w0)?;
+        let at = b.i_add(u64t, None, src, w64)?;
+        let p = b.convert_u_to_ptr(p_dev, None, at)?;
+        let v = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let v = b.bitwise_and(u32t, None, v, m)?;
+        b.store(res, v, None, [])?;
+        b.branch(l_m)?;
+        b.begin_block(Some(l_m))?;
+        b.load(u32t, None, res, None, [])
+    };
+    if tile {
+        // The tight dword `o`, and where each of its elements goes.
+        let o64 = b.u_convert(u64t, None, o)?;
+        let o4 = b.shift_left_logical(u64t, None, o64, k2_64)?;
+        let at = b.i_add(u64t, None, src, o4)?;
+        let p = b.convert_u_to_ptr(p_dev, None, at)?;
+        let tv = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        // One byte `val` (low 8 bits) of the layer at byte `off`, when `cond`.
+        let store_byte = |b: &mut Builder, off: Word, val: Word, cond: Word| -> Result<(), rspirv::dr::Error> {
+            let (l_t, l_m) = (b.id(), b.id());
+            b.selection_merge(l_m, SelectionControl::NONE)?;
+            b.branch_conditional(cond, l_t, l_m, [])?;
+            b.begin_block(Some(l_t))?;
+            let off64 = b.u_convert(u64t, None, off)?;
+            let at = b.i_add(u64t, None, dst, off64)?;
+            let p = b.convert_u_to_ptr(p_dev8, None, at)?;
+            let v8 = b.u_convert(u8t, None, val)?;
+            b.store(p, v8, Some(spirv::MemoryAccess::ALIGNED), [lit(1)])?;
+            b.branch(l_m)?;
+            b.begin_block(Some(l_m))?;
+            Ok(())
+        };
+        // Whether byte `off` of the layer is inside [lo, hi).
+        let in_range = |b: &mut Builder, off: Word| -> Result<Word, rspirv::dr::Error> {
+            let a = b.u_greater_than_equal(bool_, None, off, lo_b)?;
+            let c = b.u_less_than(bool_, None, off, hi_b)?;
+            b.logical_and(bool_, None, a, c)
+        };
+        let wide = b.u_greater_than_equal(bool_, None, e, k[2])?;
+        let (l_wide, l_narrow, l_join) = (b.id(), b.id(), b.id());
+        b.selection_merge(l_join, SelectionControl::NONE)?;
+        b.branch_conditional(wide, l_wide, l_narrow, [])?;
+        // Elements of 4, 8 or 16 bytes: dword (o mod n) of element o / n goes to the element's address plus 4 * (o mod n).
+        b.begin_block(Some(l_wide))?;
+        {
+            let q = b.i_sub(u32t, None, e, k[2])?;
+            let el = b.shift_right_logical(u32t, None, o, q)?;
+            let n = b.shift_left_logical(u32t, None, k[1], q)?;
+            let nm = b.i_sub(u32t, None, n, k[1])?;
+            let kd = b.bitwise_and(u32t, None, o, nm)?;
+            let kb = b.shift_left_logical(u32t, None, kd, k[2])?;
+            let base = offset(&mut b, el)?;
+            let off = b.i_add(u32t, None, base, kb)?;
+            let ok = b.u_less_than(bool_, None, el, total)?;
+            // A whole dword: aligned, and [off, off + 4) inside [lo, hi).
+            let low2 = b.bitwise_and(u32t, None, off, k[3])?;
+            let aligned = b.i_equal(bool_, None, low2, k[0])?;
+            let end = b.i_add(u32t, None, off, k[4])?;
+            let a = b.u_greater_than_equal(bool_, None, off, lo_b)?;
+            let c = b.u_less_than_equal(bool_, None, end, hi_b)?;
+            let inside = b.logical_and(bool_, None, a, c)?;
+            let whole = b.logical_and(bool_, None, aligned, inside)?;
+            let whole = b.logical_and(bool_, None, whole, ok)?;
+            let (l_fast, l_slow, l_done) = (b.id(), b.id(), b.id());
+            b.selection_merge(l_done, SelectionControl::NONE)?;
+            b.branch_conditional(whole, l_fast, l_slow, [])?;
+            b.begin_block(Some(l_fast))?;
+            let off64 = b.u_convert(u64t, None, off)?;
+            let at = b.i_add(u64t, None, dst, off64)?;
+            let p = b.convert_u_to_ptr(p_dev, None, at)?;
+            b.store(p, tv, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+            b.branch(l_done)?;
+            b.begin_block(Some(l_slow))?;
+            for j in 0..4 {
+                let a = b.i_add(u32t, None, off, k[j])?;
+                let inr = in_range(&mut b, a)?;
+                let cond = b.logical_and(bool_, None, inr, ok)?;
+                let sh = b.shift_right_logical(u32t, None, tv, k[8 * j])?;
+                store_byte(&mut b, a, sh, cond)?;
+            }
+            b.branch(l_done)?;
+            b.begin_block(Some(l_done))?;
+        }
+        b.branch(l_join)?;
+        // Elements of 1 or 2 bytes: the 4 >> e elements of dword o, each stored byte by byte.
+        b.begin_block(Some(l_narrow))?;
+        {
+            let per = b.shift_right_logical(u32t, None, k[4], e)?;
+            let sh = b.i_sub(u32t, None, k[2], e)?;
+            let first = b.shift_left_logical(u32t, None, o, sh)?;
+            let bits = b.shift_left_logical(u32t, None, k[8], e)?;
+            let one_bits = b.shift_left_logical(u32t, None, k[1], bits)?;
+            let emask = b.i_sub(u32t, None, one_bits, k[1])?;
+            let e3 = b.i_add(u32t, None, e, k[3])?;
+            let esz = b.shift_left_logical(u32t, None, k[1], e)?;
+            for j in 0..4 {
+                let el = b.i_add(u32t, None, first, k[j])?;
+                let in_word = b.u_less_than(bool_, None, k[j], per)?;
+                let in_part = b.u_less_than(bool_, None, el, total)?;
+                let ok = b.logical_and(bool_, None, in_word, in_part)?;
+                let off = offset(&mut b, el)?;
+                let at = b.shift_left_logical(u32t, None, k[j], e3)?;
+                let at = b.select(u32t, None, in_word, at, k[0])?;
+                let v = b.shift_right_logical(u32t, None, tv, at)?;
+                let v = b.bitwise_and(u32t, None, v, emask)?;
+                for bi in 0..2 {
+                    let in_el = b.u_less_than(bool_, None, k[bi], esz)?;
+                    let a = b.i_add(u32t, None, off, k[bi])?;
+                    let inr = in_range(&mut b, a)?;
+                    let cond = b.logical_and(bool_, None, inr, ok)?;
+                    let cond = b.logical_and(bool_, None, cond, in_el)?;
+                    let byte = b.shift_right_logical(u32t, None, v, k[8 * bi])?;
+                    store_byte(&mut b, a, byte, cond)?;
+                }
+            }
+        }
+        b.branch(l_join)?;
+        b.begin_block(Some(l_join))?;
+        b.branch(l_end)?;
+    } else {
+    let out = b.variable(p_fn, None, StorageClass::Function, None);
+    b.store(out, k[0], None, [])?;
+    let wide = b.u_greater_than_equal(bool_, None, e, k[2])?;
+    let (l_wide, l_narrow, l_join) = (b.id(), b.id(), b.id());
+    b.selection_merge(l_join, SelectionControl::NONE)?;
+    b.branch_conditional(wide, l_wide, l_narrow, [])?;
+    // Elements of 4, 8 or 16 bytes: dword (o mod n) of element o / n, n their dwords.
+    b.begin_block(Some(l_wide))?;
+    {
+        let q = b.i_sub(u32t, None, e, k[2])?;
+        let el = b.shift_right_logical(u32t, None, o, q)?;
+        let n = b.shift_left_logical(u32t, None, k[1], q)?;
+        let nm = b.i_sub(u32t, None, n, k[1])?;
+        let kd = b.bitwise_and(u32t, None, o, nm)?;
+        let kb = b.shift_left_logical(u32t, None, kd, k[2])?;
+        let base = offset(&mut b, el)?;
+        let off = b.i_add(u32t, None, base, kb)?;
+        let ok = b.u_less_than(bool_, None, el, total)?;
+        let v = word_at(&mut b, off, ok)?;
+        b.store(out, v, None, [])?;
+    }
+    b.branch(l_join)?;
+    // Elements of 1 or 2 bytes: the 4 >> e elements from o << (2 - e).
+    b.begin_block(Some(l_narrow))?;
+    {
+        let per = b.shift_right_logical(u32t, None, k[4], e)?;
+        let sh = b.i_sub(u32t, None, k[2], e)?;
+        let first = b.shift_left_logical(u32t, None, o, sh)?;
+        let bits = b.shift_left_logical(u32t, None, k[8], e)?;
+        let one_bits = b.shift_left_logical(u32t, None, k[1], bits)?;
+        let emask = b.i_sub(u32t, None, one_bits, k[1])?;
+        let e3 = b.i_add(u32t, None, e, k[3])?;
+        let mut acc = k[0];
+        for j in 0..4 {
+            let el = b.i_add(u32t, None, first, k[j])?;
+            let in_word = b.u_less_than(bool_, None, k[j], per)?;
+            let in_part = b.u_less_than(bool_, None, el, total)?;
+            let ok = b.logical_and(bool_, None, in_word, in_part)?;
+            let off = offset(&mut b, el)?;
+            let wd = word_at(&mut b, off, ok)?;
+            let lo = b.bitwise_and(u32t, None, off, k[3])?;
+            let lo = b.shift_left_logical(u32t, None, lo, k[3])?;
+            let v = b.shift_right_logical(u32t, None, wd, lo)?;
+            let v = b.bitwise_and(u32t, None, v, emask)?;
+            let at = b.shift_left_logical(u32t, None, k[j], e3)?;
+            let at = b.select(u32t, None, in_word, at, k[0])?;
+            let v = b.shift_left_logical(u32t, None, v, at)?;
+            acc = b.bitwise_or(u32t, None, acc, v)?;
+        }
+        b.store(out, acc, None, [])?;
+    }
+    b.branch(l_join)?;
+    b.begin_block(Some(l_join))?;
+    let v = b.load(u32t, None, out, None, [])?;
+    let o64 = b.u_convert(u64t, None, o)?;
+    let o4 = b.shift_left_logical(u64t, None, o64, k2_64)?;
+    let at = b.i_add(u64t, None, dst, o4)?;
+    let p = b.convert_u_to_ptr(p_dev, None, at)?;
+    b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+    b.branch(l_end)?;
+    }
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [DETILE_NATIVE_LOCAL_SIZE, 1, 1]);
+    Ok(finish(b))
 }
 
 /// Workgroup size of `latency_test`.
@@ -2158,8 +2743,9 @@ fn build_latency(salt: u32) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.begin_block(Some(l_head))?;
     let i = b.phi(u32t, None, [(c0, l_entry), (i_next, l_cont)])?;
     let x = b.phi(u32t, None, [(x0, l_entry), (x_next, l_cont)])?;
-    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
+    // OpLoopMerge is the second-to-last instruction of its block (spirv-val): the condition comes first.
     let more = b.u_less_than(bool_, None, i, iters)?;
+    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
     b.branch_conditional(more, l_body, l_merge, [])?;
     b.begin_block(Some(l_body))?;
     let m = b.i_mul(u32t, None, x, cm)?;
@@ -2176,7 +2762,7 @@ fn build_latency(salt: u32) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [LATENCY_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size (each axis) of `sharpen`.
@@ -2329,7 +2915,7 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The upscalers' output made ready for the title's composite at the output's size
@@ -2449,7 +3035,7 @@ fn build_rgb_merge_up() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The game's exposure for the upscalers (`gpu::upmerge::exposure`): the first float of binding 0
@@ -2505,7 +3091,7 @@ fn build_exposure_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Push-constant bytes of `upscale_mask` (w, h: u32; gain, cap: f32).
@@ -2603,7 +3189,7 @@ fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 pub fn sharpen() -> Vec<u32> {
@@ -2728,7 +3314,7 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 
@@ -2769,6 +3355,12 @@ pub static JOB_FLAG_TABLE_ENTRY: u32 = 2;
 /// Job flag: the entry is of a table of no one class (`translate::TABLE_CLASS_SHIFT`): the view found need only be of the dimension
 /// the job's `out2` names (any array of it), and the written word is its index with its class above the class shift.
 pub static JOB_FLAG_TABLE_CLASSED: u32 = 4;
+/// Job flag (a sampler job): the job's `out2` is the component mapping word of the sampler key (`bindless::Key::ssharp`); an S# whose
+/// border colour type is opaque black is looked up under it. (A `static`: see `RESOLVE_HEADER_DWORDS`.)
+pub static JOB_FLAG_BORDER_MAP: u32 = 8;
+/// Job flag (a sampler job): the view is an integer format, so the S#'s border colour takes its INT form when the S# addresses with its border
+/// (see `JOB_FLAG_BORDER_MAP`). (A `static`: see `RESOLVE_HEADER_DWORDS`.)
+pub static JOB_FLAG_BORDER_INT: u32 = 16;
 /// Chain op codes (the top two bits of an op dword; the low 30 bits are the operand).
 pub const OP_DEREF64: u32 = 0;
 pub const OP_DEREF32: u32 = 1;
@@ -2972,7 +3564,13 @@ impl K {
         let (h, bd, ct, m) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
         self.b.branch(h)?;
         self.b.begin_block(Some(h))?;
+        // SPIR-V: "OpLoopMerge must immediately precede either an OpBranch or OpBranchConditional instruction" (spirv-val; Vulkan
+        // VUID-VkShaderModuleCreateInfo-pCode-08737). The condition is computed in a block of its own, so the header is the merge
+        // and one branch.
+        let cb = self.b.id();
         self.b.loop_merge(m, ct, spirv::LoopControl::NONE, [])?;
+        self.b.branch(cb)?;
+        self.b.begin_block(Some(cb))?;
         let c = cond(self)?;
         self.b.branch_conditional(c, bd, m, [])?;
         self.b.begin_block(Some(bd))?;
@@ -3622,6 +4220,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let (entry_v, found_v) = (k.var64(z64)?, k.var64(z64)?);
     let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
+    // The address entry's range kind (`translate::ADDR_RANGE_UNCHECKED`): 1 for a V# that does not check the byte offset.
+    let kind_v = k.var32(zero)?;
     let g = k.b.load(v3, None, gid_v, None, [])?;
     let gx = k.b.composite_extract(u32t, None, g, [0])?;
     // The batch header (written by the host before the submit, the count grows while the batch is open): `{groups, 1, 1, jobs}`;
@@ -3778,6 +4378,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 k.if_else(
                     unbounded,
                     |k| {
+                        // (The run is what was bound: a lane past it names itself, `translate::ADDR_RANGE_UNCHECKED`.)
+                        k.put32(kind_v, one)?;
                         let one64 = k.k64(1);
                         let d = k.b.function_call(k.u64t, None, k.f_dev, [base, one64])?;
                         let ok = k.clean()?;
@@ -3825,14 +4427,49 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         let img_or_smp = k.or(is_img, is_smp)?;
         let do_key = k.and(img_or_smp, ok)?;
         k.if_(do_key, |k| {
-            // An S# is 4 words: the key's other words are zero.
+            // An S# is 4 words: the key's other words are zero, except the border colour mapping word (`bindless::border_word`; the CPU's
+            // `images::border_map`): with `JOB_FLAG_BORDER_MAP` an S# whose border colour type (word 3 bits 31:30) is opaque black (1) takes the
+            // job's component mapping word (`out2`); with `JOB_FLAG_BORDER_INT` an S# that addresses with its border (a clamp mode of 4 to 7 on an
+            // axis of word 0) and whose colour type is not the custom one (3) takes the integer class, bit 12 of the word (with the identity
+            // mapping when it has no component mapping).
             k.if_(is_smp, |k| {
                 for j in 4..8u32 {
                     let kj = k.c(j);
                     let z = k.c(0);
                     k.set_w(kj, z)?;
                 }
-                Ok(())
+                let (c0, c3, c4) = (k.c(0), k.c(3), k.c(4));
+                let (w0, w3) = (k.w(c0)?, k.w(c3)?);
+                let (z, one, three) = (k.c(0), k.c(1), k.c(3));
+                let ty = k.shr(w3, 30)?;
+                let opaque = k.eq(ty, one)?;
+                let custom = k.eq(ty, three)?;
+                let fmap = k.mask(flags, 8)?;
+                let has_map = k.ne(fmap, z)?;
+                let swz_on = k.and(has_map, opaque)?;
+                let swz = k.b.select(k.u32t, None, swz_on, out2, z)?;
+                let fint = k.mask(flags, 16)?;
+                let has_int = k.ne(fint, z)?;
+                // Modes 4 to 7 (ClampHalfBorder, MirrorOnceHalfBorder, ClampBorder, MirrorOnceBorder: RDNA2 ISA Table 46) all read the border
+                // colour, and they are the modes with bit 2 set (`images::uses_border`).
+                let mut any_border = k.eq(z, one)?;
+                for axis in 0..3u32 {
+                    let f = k.shr(w0, 3 * axis)?;
+                    let f = k.mask(f, 4)?;
+                    let reads = k.ne(f, z)?;
+                    any_border = k.or(any_border, reads)?;
+                }
+                let uses = any_border;
+                let not_custom = k.b.logical_not(k.bool_, None, custom)?;
+                let int_on = k.and(has_int, uses)?;
+                let int_on = k.and(int_on, not_custom)?;
+                let identity_word = k.c(0x1_0000 | 0xfac);
+                let has_swz = k.ne(swz, z)?;
+                let base = k.b.select(k.u32t, None, has_swz, swz, identity_word)?;
+                let int_bit = k.c(0x1000);
+                let with_int = k.b.bitwise_or(k.u32t, None, base, int_bit)?;
+                let w4 = k.b.select(k.u32t, None, int_on, with_int, swz)?;
+                k.set_w(c4, w4)
             })?;
             let z64 = k.k64(0);
             k.b.store(entry_v, z64, None, [])?;
@@ -3910,7 +4547,9 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                     let wrong = k.b.select(k.bool_, None, classed, bad_dim, bad_bind)?;
                     let cshift = k.c(30);
                     let cbits = k.b.shift_left_logical(k.u32t, None, vclass, cshift)?;
-                    let tagged = k.or(index, cbits)?;
+                    // The class bits above the index are an integer OR: SPIR-V OpLogicalOr takes boolean operands only
+                    // (VUID-VkShaderModuleCreateInfo-pCode-08737: "Expected both operands to be of Result Type: LogicalOr").
+                    let tagged = k.b.bitwise_or(k.u32t, None, index, cbits)?;
                     let index = k.b.select(k.u32t, None, classed, tagged, index)?;
                     k.if_else(
                         wrong,
@@ -4024,7 +4663,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                     }
                     let (dl, dh) = (k.lo(dev)?, k.hi(dev)?);
                     let none = k.c(u32::MAX);
-                    for (i, v) in [dl, dh, size, none].into_iter().enumerate() {
+                    let kind = k.get32(kind_v)?;
+                    for (i, v) in [dl, dh, size, none, kind].into_iter().enumerate() {
                         let d = k.c(i as u32);
                         let d = k.add(out2, d)?;
                         let a = k.dw(blk, d)?;
@@ -4072,5 +4712,34 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     k.b.end_function()?;
     k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
     k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
-    Ok(k.b.module().assemble())
+    Ok(finish(k.b))
+}
+
+/// The one place every kernel is finished: the module is taken out of the builder, its function-scope variables are placed as the
+/// SPIR-V rule requires, and it is assembled. Every kernel built now or later ends here.
+fn finish(b: Builder) -> Vec<u32> {
+    let mut module = b.module();
+    hoist_function_variables(&mut module);
+    module.assemble()
+}
+
+/// Every function-scope OpVariable of every function goes to the head of its first block, as the SPIR-V rule requires (spirv-val:
+/// "All OpVariable instructions in a function must be the first instructions in the first block", Vulkan
+/// VUID-VkShaderModuleCreateInfo-pCode-08737). `Kern::var32` and `var64` declare a variable where the code needs one, after
+/// stores and loads, so the declarations are gathered here once, when the kernel is finished: a variable has no initializer,
+/// its first value is the store that follows the declaration, which stays where it is, and the storage of a Function variable
+/// is one per invocation wherever the declaration stood. Cost: one pass over the kernel's instructions when it is built once.
+fn hoist_function_variables(module: &mut rspirv::dr::Module) {
+    for f in &mut module.functions {
+        let mut vars = Vec::new();
+        for block in &mut f.blocks {
+            let (v, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut block.instructions).into_iter().partition(|i| i.class.opcode == Op::Variable);
+            vars.extend(v);
+            block.instructions = rest;
+        }
+        if let Some(first) = f.blocks.first_mut() {
+            vars.append(&mut first.instructions);
+            first.instructions = vars;
+        }
+    }
 }

@@ -168,13 +168,15 @@ fn stats(ms: &[f64]) -> Option<(f64, f64, f64)> {
 pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRun, String> {
     let save = host.save().clone();
     let path = save.trace_path(i);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let records = trace::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     // Each queue starts from the registers the old core had at the frame's start; an NFSAVE1 save has none (a named hole).
     let seeds = save.regs(i)?;
     let one = |host: &Arc<FileHost>| -> Result<trace::ReplayReport, String> {
         host.reset(i)?;
-        Ok(trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), seeds.as_deref().unwrap_or(&[])))
+        let report = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), seeds.as_deref().unwrap_or(&[]));
+        host.keep_planned_writes();
+        Ok(report)
     };
     let t = Instant::now();
     let report = one(host)?;
@@ -245,6 +247,38 @@ fn keep_previous(p: &Path) -> std::io::Result<()> {
     std::fs::rename(p, prev)
 }
 
+/// The save load as one line (like the store's): wall seconds from opening the save to the first frame's issue, split into the
+/// open (meta and indexes), the setup between (Vulkan, the host, the store, the lanes), the first frame's read pass (trace and
+/// registers, the blocks it inflates) and the mapping of its blocks into the process; what the reads cost (files and bytes read,
+/// seconds in them) and what the blocks cost to inflate and hash (count, seconds). Per file and per block, not per command.
+fn save_load_line(laps: &Laps, save: &Save) -> String {
+    let (files, bytes, read_s, inflate_s) = super::file_host::load::totals();
+    let blocks = save.inflated.load(std::sync::atomic::Ordering::Relaxed);
+    let phases = laps.0.iter().map(|(n, s)| format!("{n} {s:.1} s")).collect::<Vec<_>>().join(", ");
+    let total: f64 = laps.0.iter().map(|(_, s)| s).sum();
+    format!(
+        "save load {total:.1} s: {phases}; read {files} files and {bytes} bytes in {read_s:.1} s (summed over threads), {blocks} blocks inflated and hashed in {inflate_s:.1} s (summed)"
+    )
+}
+
+/// The save load's phases in order, each the seconds since the one before it.
+struct Laps(Vec<(&'static str, f64)>, Instant);
+
+impl Laps {
+    fn new() -> Laps {
+        Laps(Vec::new(), Instant::now())
+    }
+
+    fn lap(&mut self, name: &'static str) {
+        self.0.push((name, self.1.elapsed().as_secs_f64()));
+        self.1 = Instant::now();
+    }
+
+    fn add(&mut self, name: &'static str, secs: f64) {
+        self.0.push((name, secs));
+    }
+}
+
 /// The command line's run. Returns the exit code.
 pub fn replay_main(args: &[String]) -> i32 {
     if let Some(code) = super::images::sheet_hook(args) {
@@ -267,7 +301,10 @@ pub fn replay_main(args: &[String]) -> i32 {
 }
 
 fn replay(a: &ReplayArgs) -> Result<(), String> {
+    // The save load's phases (one line after the first frame's map, `save_load_line`).
+    let mut laps = Laps::new();
     let save = Arc::new(Save::open(&a.save)?);
+    laps.lap("open");
     let frames: Vec<usize> = match a.frame {
         Some(i) if i < save.meta.frames => vec![i],
         Some(i) => return Err(format!("frame {i} is not in this save ({} frames)", save.meta.frames)),
@@ -278,16 +315,11 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     // The native draws use the shader-object device (`direct::device`): its switch is set before Vulkan comes up.
     crate::gpu::native_pass::direct::device::enable_tool();
-    // Stage translations leave out front end 2's written-bit map (`Spec::write_marks`, `BindingKind::Marks`): it is the
-    // emulator's map for writing GPU results back to guest memory, which the PS5 does not have and the replay does not
-    // do. With it the store would refuse the pairs as `binding_marks` and the draw lane as `address_mode`. Read when a
-    // stage is prepared: set before the first one.
-    if !crate::gpu::tune::set("write_marks", 0) {
-        return Err("tune write_marks is not a switch".into());
-    }
     crate::gpu::vk::init().map_err(|e| format!("Vulkan: {e}"))?;
     super::memstat::start_trace();
+    laps.lap("vulkan");
     let host = Arc::new(FileHost::new(save.clone(), frames[0])?);
+    laps.lap("host");
     // The native store of the saved frame, if its folders exist (else every draw is `store_miss`, named).
     // (The census and the store input map the frame themselves and need it untouched: they run without draws.)
     let draws = a.store_input.is_none() && !a.census;
@@ -316,16 +348,20 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         }
         (None, None) => None,
     };
+    laps.lap("store");
     // The frames are issued as one session: the arena, the recorder, the image store and the draw and dispatch lanes live
     // from frame to frame (no `--frame`: every frame in order; `--frame i`: that one alone, as it always ran).
     let mut consumers = Consumers::not_drawn_yet();
+    // The registry of the saved frame's shader objects (one for the replay): the store's headerless compute programs are known now.
+    let headerless = shaders.as_ref().map_or_else(Vec::new, |s| super::issue::seam::ShaderStore::headerless_compute(s));
+    let registry = Arc::new(issue::sched::SavedRegistry::unframed(host.clone(), headerless));
     if draws {
         let mut images = super::images::NativeImages::new();
         if !a.dump.is_empty() || a.compare_gimg {
             images.log_writers();
         }
         consumers.images = Box::new(images);
-        let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared() } else { super::draw::DrawLane::live() }.map_err(|e| format!("draw lane: {e}"))?;
+        let mut lane = if shared.is_some() { super::draw::DrawLane::live_shared(registry.clone()) } else { super::draw::DrawLane::live(registry.clone()) }.map_err(|e| format!("draw lane: {e}"))?;
         lane.set_run_all(a.run_all);
         consumers.draw = Box::new(lane);
         if let Some(s) = &shaders {
@@ -333,7 +369,13 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
         }
     }
-    let mut session = issue::Session::new(&host, &frames, consumers).map_err(|e| format!("native issue: {e}"))?;
+    // The shader objects of the saved frame, for the dispatch and the draw lanes alike: found through the host's saved memory
+    // (nothing of the frame is mapped into this process), on each frame's own blocks.
+    // The host's block memory takes the same inflate (the walk's first reads of a block then inflate nothing).
+    host.set_adopt_inflated(true);
+    let session = issue::Session::new(&host, &frames, consumers, registry);
+    host.set_adopt_inflated(false);
+    let mut session = session.map_err(|e| format!("native issue: {e}"))?;
     session.set_run_all(a.run_all);
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
@@ -341,30 +383,40 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     if a.compare_gimg {
         session.set_compare(super::gimgcmp::ComparePlan { out: a.out.clone() });
     }
-    // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
-    // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
-    let mut map = super::census::FrameMap::new();
+    laps.lap("lanes");
+    let mut load_logged = false;
     for &i in &frames {
         let frame_start = Instant::now();
         // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)
         host.set_mirror(false);
+        let run_t = Instant::now();
         let run = run_frame(&host, i, a.loops)?;
+        let run_ms = run_t.elapsed().as_secs_f64() * 1e3;
+        let text_s = frame_start.elapsed().as_secs_f64();
         // Nothing is drawn without a store (census and store input): every command stays `not_drawn_yet`.
         if draws {
-            let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
-            if !problems.is_empty() {
-                println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
-            }
+            // The ranges the walk writes are noted, for the next frame's upload.
             host.set_mirror(true);
         }
+        if !load_logged {
+            load_logged = true;
+            // The first frame's load is over (its trace read): the line before the first frame's issue.
+            laps.add("first frame read pass", text_s);
+            let line = save_load_line(&laps, &save);
+            println!("frame {i}: {line}");
+            crate::info!("NATIVE SAVE_LOAD {line}");
+        }
+        let issue_t = Instant::now();
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
+        println!("frame {i}: the reader-only walk took {run_ms:.0} ms, the native issue {:.0} ms", issue_t.elapsed().as_secs_f64() * 1e3);
         let native = native?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
+        println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread); blocks inflated again at a reset {} ({:.0} ms)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, save.reinflated.load(std::sync::atomic::Ordering::Relaxed), save.reinflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         let cost = super::resolve::take_stats();
         println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         if a.census {

@@ -36,6 +36,7 @@ pub mod copyproof;
 pub mod fillproof;
 mod guest;
 pub mod images;
+pub mod gpudetile;
 pub mod issue;
 pub mod memstat;
 pub mod metaclear;
@@ -310,6 +311,10 @@ pub mod name {
     /// A wait that timed out on a word no reader queue ever wrote: only the CPU or shader work can write it.
     pub const WAIT_WORD_NO_WRITER: &str = "wait_word_no_writer";
     pub const WAIT_WORD_SHADER_WRITTEN: &str = "wait_word_shader_written";
+    /// A wait on a word whose page the CPU wrote during the frame and that nothing the walk wrote since set: the frame-start
+    /// value is the one before the CPU's write (a label the CPU resets before the GPU signals it), so the wait cannot pass on
+    /// it and no write of the frame's own came.
+    pub const WAIT_WORD_CPU_REWRITTEN: &str = "wait_word_cpu_rewritten";
     pub const CPU_READ_SHADER_WRITTEN: &str = "cpu_read_shader_written";
     pub const DISPLAY_BUFFER_WAIT_TIMEOUT: &str = "display_buffer_wait_timeout";
     pub const FLIP_FAILED: &str = "flip_failed";
@@ -704,3 +709,7 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 mod tests;
 #[cfg(test)]
 mod compute_tests;
+#[cfg(test)]
+mod source_wall;
+#[cfg(test)]
+mod fmtbuf_device_tests;

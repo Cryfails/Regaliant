@@ -50,6 +50,8 @@ pub const KIND_UNSUPPORTED: &str = "bindless_kind_unsupported";
 /// A resource's view is of another array than the stored translation declared (dimension or numeric class).
 pub const BINDING_DIFFERS: &str = "bindless_binding_differs";
 pub const WRITE_FAILED: &str = "bindless_write_failed";
+/// A texel buffer view's format does not support the texel buffer usage of the binding it is made for (`Table::texel`).
+pub const TEXEL_FORMAT_UNSUPPORTED: &str = "bindless_texel_format_unsupported";
 
 /// The fixed push constant range every program's layout has, vertex, fragment and compute stages alike:
 /// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, queue u32, ring address u64, device address of
@@ -238,6 +240,13 @@ impl Purpose {
     }
 }
 
+/// The key word (word 4 of a sampler key) that names a border colour mapping: bit 16 set, the T# DST_SEL in the low 12 bits, the sRGB flag in
+/// bit 17. A job of the descriptor resolver carries it for a sampler the device reads (`JOB_FLAG_BORDER_MAP`), which looks the S# up under
+/// it when its border colour is opaque black.
+pub fn border_word((dst, srgb): (u16, bool)) -> u32 {
+    0x1_0000 | u32::from(dst) | (u32::from(srgb) << 17)
+}
+
 /// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -250,9 +259,14 @@ impl Key {
         Key { words: *t, purpose }
     }
 
-    pub fn ssharp(s: &[u32; 4], compare: bool) -> Key {
+    /// A sampler's key: the S# words, the compare flag and the border colour mapping its object carries (the T# DST_SEL and the sRGB flag,
+    /// `SampleUses::border_dst_sel`): the same S# under two mappings is two sampler objects.
+    pub fn ssharp(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
+        if let Some(m) = border {
+            words[4] = border_word(m);
+        }
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }
 
@@ -385,6 +399,20 @@ pub struct ViewInfo {
     pub base: u64,
     pub levels: (u32, u32),
     pub layers: (u32, u32),
+    /// The view's aspects (raw `VkImageAspectFlags`): a depth or stencil view names one plane.
+    pub aspect: u32,
+}
+
+/// Whether a descriptor that names `slot` is valid for an image now in `image`, for a view of `aspect`. Vulkan, "Image Layouts":
+/// "Descriptors referring just to the depth aspect of a depth/stencil image only need to match in the image layout of the depth
+/// aspect, thus VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL and VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL are
+/// considered to match" (the stencil aspect: DEPTH_STENCIL_READ_ONLY_OPTIMAL and DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL).
+fn layouts_match(slot: vk::ImageLayout, image: vk::ImageLayout, aspect: u32) -> bool {
+    use vk::ImageLayout as L;
+    slot == image
+        || (slot == L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            && ((aspect == vk::ImageAspectFlags::DEPTH.as_raw() && image == L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL)
+                || (aspect == vk::ImageAspectFlags::STENCIL.as_raw() && image == L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)))
 }
 
 static VIEWS: OnceLock<Mutex<HashMap<vk::ImageView, ViewInfo>>> = OnceLock::new();
@@ -483,6 +511,8 @@ pub struct Table {
     views: HashMap<(vk::ImageView, vk::ImageLayout), Slot>,
     /// The texel buffer views made (`texel`): by (buffer, offset, range, format, array binding) to the view and its slot.
     texels: HashMap<(vk::Buffer, u64, u64, vk::Format, u32), (vk::BufferView, Slot)>,
+    /// The buffer features of the formats a texel view was asked for (the card's answer, asked once per format).
+    texel_features: HashMap<vk::Format, vk::FormatFeatureFlags>,
     samplers: HashMap<vk::Sampler, Slot>,
     /// The frame being recorded (the number `frame_start` was given).
     frame: u64,
@@ -785,6 +815,7 @@ impl Table {
                 null_sampler,
                 views: HashMap::new(),
                 texels: HashMap::new(),
+                texel_features: HashMap::new(),
                 samplers: HashMap::new(),
                 frame: 0,
                 key_buffer,
@@ -912,7 +943,7 @@ impl Table {
     fn layout_event(&mut self, image: vk::Image, layout: vk::ImageLayout) {
         let slots = self.by_image.get(&image).cloned().unwrap_or_default();
         for slot in slots {
-            let ok = self.slot_meta.get(&slot).is_some_and(|m| m.1 == layout);
+            let ok = self.slot_meta.get(&slot).is_some_and(|m| layouts_match(m.1, layout, m.0.aspect));
             self.set_layout_ok(slot, u32::from(ok));
         }
     }
@@ -1004,7 +1035,34 @@ impl Table {
             return Ok(s);
         }
         let c = ctx();
-        let view = unsafe { c.device.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range), None) }.map_err(|_| WRITE_FAILED)?;
+        // The view serves one binding kind: a sampled texel array reads it as a uniform texel buffer, a storage one as a storage
+        // texel buffer. The arena's buffers have both usages, and a view takes the buffer's usage unless it names its own:
+        // VUID-VkBufferViewCreateInfo-format-08779 "If the buffer view usage contains VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+        // then format features of format must contain VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT" (and the uniform one the same),
+        // so the view names the one usage it is used for (`VkBufferUsageFlags2CreateInfo`, VK_KHR_maintenance5), and a format that
+        // does not support that usage is refused by name (Vulkan, "Format Features": bufferFeatures).
+        let sampled = array_kind(binding) == Some(ArrayKind::Sampled);
+        let (usage, feature) = if sampled {
+            (vk::BufferUsageFlags2KHR::UNIFORM_TEXEL_BUFFER, vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER)
+        } else {
+            (vk::BufferUsageFlags2KHR::STORAGE_TEXEL_BUFFER, vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER)
+        };
+        let features = self.texel_features.entry(format).or_insert_with(|| unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.buffer_features);
+        if !features.contains(feature) {
+            crate::info!("bindless texel view refused: {format:?} binding {binding} (sampled {sampled}) needs {feature:?}, the card's buffer features {features:?}");
+            return Err(TEXEL_FORMAT_UNSUPPORTED);
+        }
+        // Without maintenance5 the view has the buffer's usage (both): refused unless the format serves both.
+        if !c.maintenance5 && !features.contains(vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER) {
+            crate::info!("bindless texel view refused: {format:?} binding {binding}: no maintenance5 and the card's buffer features {features:?} lack one of the two texel usages");
+            return Err(TEXEL_FORMAT_UNSUPPORTED);
+        }
+        let mut view_usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage);
+        let mut info = vk::BufferViewCreateInfo::default().buffer(buffer).format(format).offset(offset).range(range);
+        if c.maintenance5 {
+            info = info.push_next(&mut view_usage);
+        }
+        let view = unsafe { c.device.create_buffer_view(&info, None) }.map_err(|_| WRITE_FAILED)?;
         let index = match self.slots[binding as usize].alloc(frame) {
             Some(i) => i,
             None => {
@@ -1080,7 +1138,7 @@ impl Table {
         // An image entry is `layout_ok` when its image is in its descriptor's layout now; a slot of a view the image store did not
         // name (no image to track) is not ok, so a GPU lookup refuses it by name rather than read it in an unknown layout.
         let layout_ok = match self.slot_meta.get(&slot) {
-            Some((info, layout)) => u32::from(layout_of(info.image) == *layout),
+            Some((info, layout)) => u32::from(layouts_match(*layout, layout_of(info.image), info.aspect)),
             None => u32::from(slot.binding == tr::BINDLESS_SAMPLERS),
         };
         let value = Value { index: slot.index, dim, class, binding: slot.binding, layout_ok };
@@ -1162,6 +1220,21 @@ pub fn note() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A descriptor made for a depth-stencil read-only layout stays valid while the image is in the split layout that keeps the
+    /// viewed aspect read-only (Vulkan, "Image Layouts"); it is not valid for the other aspect's split layout or an attachment.
+    #[test]
+    fn a_depth_stencil_read_descriptor_matches_the_split_layout_of_its_own_aspect_only() {
+        use vk::ImageLayout as L;
+        let (d, s) = (vk::ImageAspectFlags::DEPTH.as_raw(), vk::ImageAspectFlags::STENCIL.as_raw());
+        assert!(layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, d));
+        assert!(layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, d), "depth view, stencil written");
+        assert!(layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, s), "stencil view, depth written");
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, d), "the viewed depth is written");
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, s), "the viewed stencil is written");
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, d));
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, d | s), "a view of both aspects needs both read-only");
+    }
+
     /// A read-only sampled view and a `GENERAL` one are twins: each is the other's other layout; a depth read and anything else has none.
     #[test]
     fn a_sampled_color_view_has_a_slot_in_each_layout_it_can_be_read_in() {
@@ -1170,6 +1243,17 @@ mod tests {
         assert_eq!(sampled_twin(L::GENERAL, Purpose::Sampled), Some((L::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly)));
         assert_eq!(sampled_twin(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead), None);
         assert_eq!(sampled_twin(L::GENERAL, Purpose::Storage), None);
+    }
+
+    /// The same S# under two border colour mappings is two sampler keys (two sampler objects); no mapping is the plain key.
+    #[test]
+    fn a_sampler_key_names_its_border_mapping() {
+        let s = [1, 2, 3, 4];
+        let plain = Key::ssharp(&s, false, None);
+        assert_ne!(plain, Key::ssharp(&s, false, Some((0x3a4, false))));
+        assert_ne!(Key::ssharp(&s, false, Some((0x3a4, false))), Key::ssharp(&s, false, Some((0x3a4, true))));
+        assert_ne!(Key::ssharp(&s, false, Some((0x3a4, false))), Key::ssharp(&s, false, Some((0x3a5, false))));
+        assert_eq!(plain, Key::ssharp(&s, false, None));
     }
 
     #[test]

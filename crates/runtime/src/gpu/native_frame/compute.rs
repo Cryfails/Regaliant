@@ -199,6 +199,11 @@ pub fn table_entries(ptr_form: bool, written: bool, bytes: Option<u64>) -> Resul
     }
 }
 
+/// The entries a table of a pointer whose length no code proves is resolved over: the translation's own table length. The table's
+/// real end is not known, so an entry the CPU cannot prove (a word the save does not hold, one a skipped command may have written)
+/// is left at the null slot and a lane that selects it appends `image_table_entry` to the ring: nothing past the real end is a guess.
+pub const UNPROVEN_TABLE_ENTRIES: u64 = tr::IMAGE_TABLE_LEN as u64;
+
 /// The detail of a refusal name that has none.
 pub const NO_DETAIL: u32 = u32::MAX;
 
@@ -278,6 +283,9 @@ pub enum Lookup {
     Absent,
     /// The entry changed while it was read.
     Moving,
+    /// A shader object names the program but the game's registry would not register it: the refusal's name
+    /// (`draw::refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE`, `SHADER_STAGE_WITHOUT_PROGRAM_REGISTER`).
+    Refused(&'static str),
 }
 
 pub trait ProgramRegistry: Send + Sync {
@@ -466,6 +474,16 @@ pub fn cmd_name(key: u64) -> String {
     }
 }
 
+/// The bytes a dispatch wrote through a written buffer binding `placed`: the whole of its range, unless the dataflow proved the
+/// dispatch a fill (`fill`, `fillproof`: its one store lands exactly on the filled range), which then is as far as it wrote
+/// when it starts where the binding does and stays inside it.
+pub(super) fn bytes_written(placed: GuestRange, fill: Option<GuestRange>) -> GuestRange {
+    match fill {
+        Some(f) if f.base == placed.base && f.len <= placed.len => f,
+        _ => placed,
+    }
+}
+
 /// A range of guest memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestRange {
@@ -501,6 +519,11 @@ pub trait DispatchSink: Send {
     /// A dispatch the book skipped before the sink (the program is not identified, or the packet is short): `addr` is
     /// the program's address, `why` the book's name. The sink notes what the dispatch may have written.
     fn skipped(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str) {}
+    /// `skipped` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did not
+    /// decode: the sink names it (it has no verdict of its own).
+    fn packet_refused(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str) {
+        self.skipped(at, addr, regs, why);
+    }
 }
 
 struct Cached {
@@ -553,6 +576,10 @@ impl ComputeBook {
                 Err(refusal::PGM_UNREGISTERED)
             }
             Lookup::Moving => Err(refusal::PGM_REGISTRATION_MOVED),
+            Lookup::Refused(name) => {
+                self.cache.remove(&addr);
+                Err(name)
+            }
             Lookup::Registered { number, size } => {
                 if let Some(e) = self.cache.get_mut(&addr) {
                     if e.number == number {
@@ -580,8 +607,12 @@ impl ComputeBook {
         self.pending.note(id, indirect);
         if let Some(sink) = self.sink.as_mut() {
             let verdict = match (id, packet) {
-                (Err(n), _) | (_, Err(n)) => {
+                (Err(n), _) => {
                     sink.skipped(at, addr, regs, n);
+                    Verdict::Skip(n)
+                }
+                (Ok(h), Err(n)) => {
+                    sink.packet_refused(at, addr, h, regs, n);
                     Verdict::Skip(n)
                 }
                 (Ok(h), Ok(d)) => sink.dispatch(at, &d, h, regs),
@@ -941,7 +972,7 @@ impl ComputeConsumer {
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
@@ -956,9 +987,51 @@ pub const LAYOUT_WRITE: vk::ImageLayout = vk::ImageLayout::GENERAL;
 /// An unbounded base pointer is bound as far as the arena holds bytes behind it, at most this many.
 pub const UNBOUNDED_MAX: u64 = 256 << 20;
 
+/// The bytes an unbounded pointer at `base` may be bound to: up to the lowest base at or above it of memory that holds a GPU image
+/// (`Arena::gpu_image_from`), rounded down to whole dwords; `u64::MAX` when the arena names none. Zero: the pointer is at the base
+/// of such memory. One binary search per unbounded global of a dispatch or draw.
+pub(super) fn unbounded_cap(arena: &dyn Arena, images: &dyn ImageStore, base: u64) -> u64 {
+    match images.guest_cut(arena, base) {
+        Some(h) => (h - base) & !3,
+        None => u64::MAX,
+    }
+}
+
+/// Before a buffer reader of `r` (an indirect argument, a V#, a texel buffer, a pointer, an index or a vertex fetch): the guest-layout
+/// bytes of every image whose newest copy meets `r` are put into the arena's device copy (`ImageStore::sync_to_arena`, recorded into the
+/// open command buffer, so not inside a rendering instance). Nothing is recorded, and nothing costs more than one sorted lookup, when no
+/// image meets `r` with newer bytes than the arena's. Err: the name the reader is refused by.
+pub(super) fn serve_images_in(images: &mut dyn ImageStore, io: &mut super::issue::seam::Io<'_>, r: GuestRange) -> Result<(), &'static str> {
+    if r.len == 0 || !images.guest_sync_owed(io.arena, r) {
+        return Ok(());
+    }
+    images.sync_to_arena(io, r).map(|_| ())
+}
+
+/// [`serve_images_in`] for a reader that holds no borrow of the context: `--run-all` taints the reader by the refusal instead and goes on
+/// with what the arena holds.
+pub(super) fn serve_images(cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
+    match serve_images_in(&mut *cx.images, &mut cx.io, r) {
+        Err(n) if cx.unrun.run_all() => {
+            cx.unrun.taint_note(n, r.base, &[]);
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 /// The span from the global base that contains every access of it.
 pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
+}
+
+/// The bytes a buffer V# is bound as: what its own range check bounds (`Vsharp::isa_bytes`), else, for a V# that checks no byte offset
+/// (OOB_SELECT 1 or 2 with records, RDNA2 ISA 8.1, Table 35) and is in the linear layout, the bytes from its base that the program's own
+/// address math reaches (`Resource::reach` of a buffer: SOFFSET, the instruction offset, the VGPR offset and the VGPR index times the V#'s stride that the
+/// analysis bounds, ISA 8.1.5, Buffer Addressing): the device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout has another
+/// address formula and gets no such bound; without a proof the result is None, as before.
+pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option<u64> {
+    v.isa_bytes().or_else(|| if v.unchecked() && !super::fmtbuf::swizzled(v) { res.reach(v.stride) } else { None })
 }
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
@@ -1188,12 +1261,13 @@ pub(super) struct Placed {
 enum Bound {
     /// `texel`: a formatted buffer read or written through a texel buffer view of the bindless table (its Vulkan format and the
     /// view's range in bytes); it has no descriptor and no address entry.
-    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(vk::Format, u64, u32)> },
+    Buffer { res: usize, binding: u32, placed: Placed, stride: u32, limit: u32, count: u32, back: u64, written: bool, texel: Option<(Option<(vk::Format, u64)>, u32)> },
     Image { res: usize, binding: u32, surface: Surface, written: bool, words: [u32; 8] },
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4] },
+    /// `border`: the border colour mapping the sampler object carries (`images::border_map`).
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)> },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
@@ -1207,6 +1281,14 @@ pub(super) enum TableRead {
     Cpu(Vec<Option<Tsharp>>, Vec<(u32, &'static str)>),
     /// The eight words of each entry: known, or the chain the device follows to them.
     Device(Vec<[Src; 8]>),
+}
+
+/// The bytes an image table through V# `v` holds. A V# that checks its range says them (`Vsharp::byte_size`); one that does not
+/// (OOB_SELECT 1 and 2, RDNA2 ISA 8.1, Table 35) states `NumRecords`, and the table is read over the bytes it states: an entry past them
+/// is the null slot, and a lane that selects it names itself to the refusal ring (`image_table_entry`), so no entry past the stated
+/// bytes is guessed.
+pub(super) fn table_vsharp_bytes(v: &Vsharp) -> Option<u64> {
+    if v.unchecked() { Some(v.extent()) } else { v.byte_size() }
 }
 
 /// The entries of the image table resource `res`: T#s of 32 bytes from the table's base, as many as `table_entries` proves (a
@@ -1229,13 +1311,18 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
             }
         }
         let v = Vsharp::decode(&w);
-        (Addr::Known(v.base), 0, v.byte_size())
+        (Addr::Known(v.base), 0, table_vsharp_bytes(&v))
     };
     let first_addr = match &addr {
         Addr::Known(a) => *a + bias,
         Addr::Gpu(c) => c.base,
     };
-    let n = table_entries(ptr_form, res.written, bytes).map_err(|name| Why::at(name, first_addr))?;
+    // (A pointer table no code bounds is read leniently: see `UNPROVEN_TABLE_ENTRIES`.)
+    let (n, lenient) = match table_entries(ptr_form, res.written, bytes) {
+        Ok(n) => (n, false),
+        Err(refusal::IMAGE_TABLE_EXTENT) => (UNPROVEN_TABLE_ENTRIES, true),
+        Err(name) => return Err(Why::at(name, first_addr)),
+    };
     // The device's own limits for a table of this many entries (`nonuniform_indexing_missing`, `table_over_update_after_bind_limit`).
     super::bindless::table_gate(n).map_err(|name| Why::at(name, first_addr))?;
     let on_device = match &addr {
@@ -1276,7 +1363,7 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
         for (j, dw) in d.iter_mut().enumerate() {
             match guest.word(a + 4 * j as u64) {
                 Ok(v) => *dw = v,
-                Err(e) if strict || e.verdict == refusal::DESC_NOT_PROVEN => return Err(e),
+                Err(e) if !lenient && (strict || e.verdict == refusal::DESC_NOT_PROVEN) => return Err(e),
                 Err(e) => {
                     why = Some(e.verdict);
                     break;
@@ -1325,7 +1412,9 @@ pub(super) fn table_rows(block: &mut Vec<u32>, plan: &Plan, res: usize, n: usize
     let row = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * res;
     let over = if n > tr::IMAGE_TABLE_LEN as usize {
         let at = block.len();
-        block.resize(at + n - tr::IMAGE_TABLE_LEN as usize, 0);
+        // Column 0 holds the table's entries, then two columns for each sampler pair on the table (`tr::table_pair_over_column`).
+        let columns = tr::table_over_columns(&tr::sampler_pairs(plan), res) as usize;
+        block.resize(at + (n - tr::IMAGE_TABLE_LEN as usize) * columns, 0);
         at as u32
     } else {
         0
@@ -1613,6 +1702,12 @@ impl SeamCompute {
     /// The bytes behind `base` as the arena holds them: `size` of them, or (unbounded) as many as it holds up to
     /// `UNBOUNDED_MAX`.
     pub(super) fn place(&self, arena: &dyn Arena, base: u64, size: Option<u64>) -> Result<Placed, Why> {
+        self.place_capped(arena, base, size, u64::MAX)
+    }
+
+    /// [`Self::place`] with a bound: an unbounded range (`size` None) is at most `cap` bytes (the guess of the span ends where the
+    /// arena stops holding the memory's contents, `unbounded_cap`).
+    pub(super) fn place_capped(&self, arena: &dyn Arena, base: u64, size: Option<u64>, cap: u64) -> Result<Placed, Why> {
         let max = self.gpu.max_range();
         let len = match size {
             Some(0) => {
@@ -1621,7 +1716,7 @@ impl SeamCompute {
             Some(n) if n <= max => n,
             Some(_) => return Err(Why::named(refusal::BUFFER_UNRESOLVED, "buffer_over_device_range", base)),
             None => {
-                let mut n = UNBOUNDED_MAX.min(max);
+                let mut n = UNBOUNDED_MAX.min(max).min(cap);
                 loop {
                     if arena.locate(GuestRange { base, len: n }).is_ok() {
                         break n;
@@ -1720,7 +1815,8 @@ impl SeamCompute {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
-        let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
+        let wave64 = d.initiator & INITIATOR_W32 == 0;
+        let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
         // One id under several stored programs of different resource facts (`STORE_SPEC_AMBIGUOUS`): the store's lookup
         // chooses by the dispatch's own descriptors, by the equality the loop below checks again against what it chose.
         // A store with no program for it (`STORE_MISS`) is the store input's own refusal of this dispatch, when it recorded one.
@@ -1795,6 +1891,8 @@ impl SeamCompute {
         let mut groups = match (d.groups, d.indirect) {
             (Some(g), None) => g,
             (None, Some(r)) => {
+                // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).
+                serve_images(cx, r).map_err(|n| Why::at(n, r.base))?;
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
                 if cx.unrun.covers(r) {
@@ -1935,6 +2033,11 @@ impl SeamCompute {
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        // The sampler resources the device reads that have pair rows (`sampler_pairs`).
+        // The pair rows of the samplers the device reads: (the job's place in `jobs`, the S# resource, the image resource, the pair).
+        let mut gpu_pair_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        // The bind rows of the samplers the device reads that have one: (the job's place in `jobs`, the S# resource).
+        let mut gpu_bind_jobs: Vec<(usize, usize)> = Vec::new();
         // The pages of this submission's version to put on the device before the dispatch reads them (`swap_pages`).
         let mut swaps: Vec<(u64, u32)> = std::mem::take(&mut args_pages);
         let mut grown = cx.images.grown();
@@ -2004,6 +2107,19 @@ impl SeamCompute {
                             return Err(Why::named(refusal::STORAGE_MIPS, "storage_mips_gpu_words", first));
                         }
                         let out = (tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * i) as u32;
+                        // A sampler the device reads that the program holds per pair: the resolver writes the pair's row too, under the mapping
+                        // its image's view needs: the job is made with the image's T# below (`Job::sampler_mapped`; for an image table one job for
+                        // each entry), and an image whose T# the device reads gives none (`sampler_border_map_gpu_resolved`).
+                        if res.kind == ResKind::Sampler && bindless {
+                            let pairs = tr::sampler_pairs(plan);
+                            for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == i) {
+                                gpu_pair_jobs.push((jobs.len(), i, img, pk));
+                                jobs.push(Job::sampler(gpu_words.clone(), tr::pair_row_offset(plan, &pairs, pk), slot.binding));
+                            }
+                        }
+                        if res.kind == ResKind::Sampler && !(bindless && tr::sampler_pairs(plan).iter().any(|p| p.1 == i)) {
+                            gpu_bind_jobs.push((jobs.len(), i));
+                        }
                         jobs.push(match (res.kind, res.written) {
                             (ResKind::Image, true) => Job::storage_image(gpu_words, out, slot.binding),
                             (ResKind::Image, false) => Job::image(gpu_words, out, slot.binding),
@@ -2034,7 +2150,22 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        (v.base, v.isa_bytes(), v.stride, v.index_limit())
+                        // (AMD's swizzled layout, served by the swizzled side of the translated accesses where the program reads its buffers by
+                        // address, `rdna::translate::mem::swz_branch`; its bound is `fmtbuf::swizzled_bytes`, as `StageIo::buffer` has it. A scalar
+                        // read does not support the layout, and a program that reads through bindings has no swizzled side.)
+                        let size = if super::fmtbuf::swizzled(&v) {
+                            if !addressed {
+                                return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_ADDRESSING, v.base));
+                            }
+                            if res.scalar {
+                                return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
+                            }
+                            let u = super::fmtbuf::SwzUse::of(res);
+                            super::fmtbuf::swizzled_bytes(&v, u.reach, if wave64 { 64 } else { 32 }).map_err(|n| Why::at(n, v.base))?
+                        } else {
+                            buffer_bytes(&v, res)
+                        };
+                        (v.base, size, v.stride, v.index_limit())
                     } else {
                         (super::guest::pointer_address(w[0] as u64 | (w[1] as u64) << 32)?, global_extent(res), 0, u32::MAX)
                     };
@@ -2042,12 +2173,35 @@ impl SeamCompute {
                     // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound
                     // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
                     // fixed layout has no ring: it keeps the refusal.
-                    let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
+                    // (A buffer V# that does not check the byte offset (`Vsharp::unchecked`, `isa_bytes` None; RDNA2 ISA 8.1, Table 35) takes the
+                    // same: the hardware reads memory past the bytes it states, so the run is what is bound, whatever the access form (a vector
+                    // or scalar access by address, a texel view's range), and the translation of a program with such a V# carries the ring,
+                    // `translate::buffer_ring`: a lane past the run names `buffer_unchecked_out_of_extent`, the address entry's kind word
+                    // `ADDR_RANGE_UNCHECKED` and the bind word's `FMT_UNCHECKED`.)
+                    let by_address = size.is_none() && bindless && addressed && cx.ring != 0 && (res.kind == ResKind::Global || tr::maybe_unchecked_buffer(res));
+                    // A pointer or a V# with no memory behind it in the arena (not even four bytes) holds no byte the engine can bind: its extent
+                    // is zero, every lane that reaches through it names itself to the ring (`global_out_of_extent`, `buffer_unchecked_out_of_extent`)
+                    // and reads 0, and the range is the zero page's (as an empty V#'s is). Nothing is guessed about what the console has there.
+                    let size = if by_address && cx.io.arena.locate(GuestRange { base, len: 4 }).is_err() { Some(0) } else { size };
+                    // The guess of the span stops where the memory stops being the arena's (a GPU image's base the save names): a lane
+                    // past it names itself to the ring and reads 0, as past the run's end (`unbounded_cap`). Nothing before it is a
+                    // read of an image.
+                    let cap = if by_address && size.is_none() { unbounded_cap(cx.io.arena, &*cx.images, base) } else { u64::MAX };
+                    let size = if cap == 0 { Some(0) } else { size };
                     if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));
                     }
-                    let placed = self.place(cx.io.arena, base, size)?;
+                    let placed = self.place_capped(cx.io.arena, base, size, cap)?;
+                    // A buffer the program reads over an image's memory reads the image's bytes: put in the arena first.
+                    if res.read {
+                        if let Err(n) = serve_images_in(&mut *cx.images, &mut cx.io, placed.range) {
+                            if !run_all {
+                                return Err(Why::at(n, base));
+                            }
+                            taints.push((n, base, Vec::new()));
+                        }
+                    }
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     // Read by address, the range starts at the address itself: no bias.
                     block[info] = if addressed { 0 } else { placed.bias as u32 };
@@ -2069,6 +2223,11 @@ impl SeamCompute {
                                 match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), placed.range) {
                                     Some(pages) => swaps.extend(pages),
                                     None => {
+                                        // (Once per refused dispatch: the program and what bound the range, for the census.)
+                                        crate::warn!(
+                                            "native_frame: dispatch save hole {kind} at {base:#x} q{} #{} program {program:016x} resource {i} {:?} bound {} bytes ({})",
+                                            at.queue, at.seq, res.kind, placed.range.len, if size.is_some() { "the program's own address math or the V#'s range" } else { "the arena run behind the base" }
+                                        );
                                         notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
                                         // (Run, with the hole named; under `--run-all` it is also a taint, as any read of what the save does not prove.)
                                         if run_all {
@@ -2090,6 +2249,7 @@ impl SeamCompute {
                         block[ai + 1] = (va >> 32) as u32;
                         block[ai + 2] = len as u32;
                         block[ai + 3] = u32::MAX;
+                        block[ai + 4] = vsharp.map_or(0, |v| (if v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(&v));
                     }
                     // A formatted buffer is a texel buffer view (`fmtplan::Form::Texel`; a dispatch has no vertex input): the V#'s range in
                     // the V#'s format, checked by name before any view is made.
@@ -2108,25 +2268,57 @@ impl SeamCompute {
                         (Err(n), _, true) => return Err(Why::at(n, base)),
                         (Ok(f), Some(v), true) if f.has_form(i, rdna::translate::fmtplan::Form::Texel) => {
                             let (class, _) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
-                            let storage = super::bindless::array_kind(slot.binding) == Some(super::bindless::ArrayKind::Storage);
-                            let buf = placed.buf.ok_or(Why::at(super::fmtbuf::refusal::TEXEL_RANGE_EMPTY, base))?;
+                            // (Storage when the code stores through the resource: the translator's rule, `fmtplan::FormatPlan::texel_of`; every row
+                            // of the resource is of that kind, which the row of the view's class is checked against below.)
+                            let (_, storage) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
+                            // (An empty range has no buffer: no view is made, the table's null slot is bound, `texel_view`.)
+                            let buf_offset = placed.buf.map_or(0, |b| b.offset);
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
+                            let (bind, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
+                                // (A texel buffer refusal names its V# and accesses once, where the dispatch is refused: the census gives the name only.)
+                                crate::info!(
+                                    "DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {}",
+                                    v.format,
+                                    v.dst_sel,
+                                    v.stride,
+                                    v.num_records,
+                                    mine.iter().map(|t| format!("{}{}{}{}", if t.store { "store" } else { "load" }, t.comps, t.own_format.map_or(String::new(), |f| format!("@fmt{f}")), if t.idxen { "" } else { "@noidx" })).collect::<Vec<_>>().join(",")
+                                );
+                                Why::at(n, base)
+                            })?;
                             // (The info block's stride and index limit words, as the shader's texel access reads them.)
-                            texel_words = Some((info.stride, info.index_scale, info.count));
+                            texel_words = Some((info.stride, info.index_scale, info.count, info.bound));
                             texel_back = info.back;
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
                             texel_binding = slots.res.iter().filter(|s| s.res as usize == i).map(|s| s.binding).find(|&b| super::bindless::array_dim_class(b).is_some_and(|(_, k)| k == view_class.code()));
-                            Some((format, range, super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead)))
+                            match bind {
+                                super::fmtbuf::TexelBind::View { format, range } => {
+                                    // The row of the view's class is of the kind the view is made for (a mismatch is the store's own).
+                                    if texel_binding.is_some_and(|b| super::bindless::array_kind(b) != Some(if storage { super::bindless::ArrayKind::Storage } else { super::bindless::ArrayKind::Sampled })) {
+                                        return Err(Why::at(super::draw::refusal::STORE_BINDINGS_DIFFER, base));
+                                    }
+                                    Some((Some((format, range)), super::fmtbuf::bind_word((class == NumClass::Any).then(|| view_class.code()), info.swizzle, info.lead, v.unchecked())))
+                                }
+                                // A raw texel buffer is read by the resource's device address: a program that reads its buffers through
+                                // descriptors has no such access.
+                                super::fmtbuf::TexelBind::Raw { layout, view_refusal } => {
+                                    if !addressed {
+                                        return Err(Why::at(view_refusal, base));
+                                    }
+                                    Some((None, super::fmtbuf::bind_word_raw((class == NumClass::Any).then(|| view_class.code()), info.swizzle, layout, v.unchecked())))
+                                }
+                            }
                         }
                         (Ok(_), _, true) => None,
                     };
-                    let (stride, limit, count) = texel_words.unwrap_or((stride, limit, placed.range.len.min(u32::MAX as u64) as u32));
-                    // A texel buffer's info block: the element's size, the count of elements, the index scale (`fmtbuf::TexelInfo`).
+                    let (stride, limit, count, held) = texel_words.map_or((stride, limit, placed.range.len.min(u32::MAX as u64) as u32, 0), |(a, b, c, d)| (a, b, c, d));
+                    // A texel buffer's info block: the elements an unchecked V# holds (`rdna::translate::FMT_UNCHECKED`, else 0), the element's
+                    // size, the count of elements, the index scale (`fmtbuf::TexelInfo`).
                     if texel_words.is_some() {
+                        block[info] = held;
                         block[info + 1] = stride;
                         block[info + 2] = count;
                         block[info + 3] = limit;
@@ -2175,7 +2367,7 @@ impl SeamCompute {
                         cx.images.sampler(&s)
                     }
                     .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s });
+                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s, border: None });
                 }
                 ResKind::ImageTable => {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
@@ -2240,6 +2432,143 @@ impl SeamCompute {
             }
         }
 
+        // The border colour mapping each sampler needs (`images::border_map`: an opaque black S# under a T# whose DST_SEL is not the
+        // identity), the sampler objects that carry them, and the pair rows of the samplers the program holds per pair
+        // (`rdna::translate::sampler_pairs`). One S# resource with one image resource has its bind row's sampler made with that image's
+        // mapping; a pair's row holds the sampler of its own image (an image table: of each entry's T#). A use whose T# the device
+        // reads is a mapping nothing here can choose: the named refusal when the S# border is opaque black.
+        let pairs = if bindless { tr::sampler_pairs(plan) } else { Vec::new() };
+        let mut pair_samplers: Vec<(u32, vk::Sampler, Key)> = Vec::new();
+        let mut pair_fills: Vec<(usize, usize)> = Vec::new();
+        {
+            let image_t = |bound: &[Bound], res: usize| bound.iter().find_map(|b| match b {
+                Bound::Image { res: r, words, .. } if *r == res => Some(*words),
+                _ => None,
+            });
+            // The samplers the device reads, under the mapping their image's view needs (`Job::sampler_mapped`: the kernel applies it only to an
+            // S# whose border colour is opaque black). A pair row of an image table takes one job for each entry (an entry with no T# none);
+            // an image, or a table, whose T# the device reads has no mapping to give.
+            for (ji, _res, img, pk) in gpu_pair_jobs.iter().copied() {
+                let (words, binding, row) = (jobs[ji].words.clone(), jobs[ji].expect, jobs[ji].out as usize);
+                if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
+                    let Some(entries) = bound.iter().find_map(|b| match b {
+                        Bound::Table { res: r, entries, .. } if *r == img => Some(entries),
+                        _ => None,
+                    }) else {
+                        return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet));
+                    };
+                    let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
+                    let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
+                    let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
+                    let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
+                    // The first entry's job takes the pair row's place, the rest follow.
+                    let mut made = super::resolve::sampler_table_jobs(&words, binding, (0..n).map(|e| (at_of(e) as u32, entries.iter().find(|(x, _, _)| *x as usize == e).map(|(_, t, _)| t)))).into_iter();
+                    if let Some(first) = made.next() {
+                        jobs[ji] = first;
+                        jobs.extend(made);
+                    }
+                } else {
+                    let Some(t) = image_t(&bound, img) else { return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)) };
+                    jobs[ji] = Job::sampler_mapped(words, row as u32, binding, Some(&t));
+                }
+            }
+            for (ji, res) in gpu_bind_jobs.iter().copied() {
+                let imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
+                let t = super::resolve::sampler_view(imgs, |img| image_t(&bound, img)).map_err(|n| Why::at(n, at.packet))?;
+                let (words, binding, out) = (jobs[ji].words.clone(), jobs[ji].expect, jobs[ji].out);
+                jobs[ji] = Job::sampler_mapped(words, out, binding, t.as_ref());
+            }
+            for k in 0..bound.len() {
+                let (res, words, binding) = match &bound[k] {
+                    Bound::Sampler { res, words, binding, .. } => (*res, *words, *binding),
+                    _ => continue,
+                };
+                let named = |n: &'static str| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet);
+                // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
+                // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
+                let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
+                    match t {
+                        Some(t) => super::images::border_check(&words, &t).map_err(|n| Why::at(n, at.packet)),
+                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && words[3] >> 30 != 3) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
+                        None => Ok(None),
+                    }
+                };
+                if !pairs.iter().any(|p| p.1 == res) {
+                    let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
+                    for &(img, smp) in plan.inst_res.values() {
+                        if smp != Some(res) {
+                            continue;
+                        }
+                        let t = image_t(&bound, img);
+                        let m = unresolved(t)?;
+                        if !maps.contains(&m) {
+                            maps.push(m);
+                        }
+                    }
+                    let map = match maps.as_slice() {
+                        [] => None,
+                        [m] => *m,
+                        _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
+                    };
+                    if map.is_some() {
+                        let made = cx.images.sampler_compare(&words, false, super::images::SampleUses { border_dst_sel: map, ..Default::default() }).map_err(named)?;
+                        if let Bound::Sampler { sampler, border, .. } = &mut bound[k] {
+                            *sampler = made;
+                            *border = map;
+                        }
+                    }
+                    continue;
+                }
+                // The pair rows of this sampler: the sampler objects made once for each distinct mapping.
+                let mut made: Vec<(Option<(u16, bool)>, usize)> = Vec::new();
+                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, m: Option<(u16, bool)>, pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
+                    if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == m) {
+                        return Ok(s);
+                    }
+                    let s = if m.is_some() {
+                        images.sampler_compare(&words, false, super::images::SampleUses { border_dst_sel: m, ..Default::default() })
+                    } else {
+                        images.sampler(&words)
+                    }
+                    .map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp(&words, false, m)));
+                    made.push((m, pair_samplers.len() - 1));
+                    Ok(pair_samplers.len() - 1)
+                };
+                for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
+                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize;
+                    if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
+                        // One dword for each entry of the table: the unmapped sampler for an entry with no T# (its image is the null slot),
+                        // the entry's own mapping otherwise. A table the device resolves has no T# the CPU knows: the border must need none.
+                        let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
+                        let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
+                        let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
+                        let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
+                        let entries = bound.iter().find_map(|b| match b {
+                            Bound::Table { res: r, entries, .. } if *r == img => Some(entries),
+                            _ => None,
+                        });
+                        let none_map = if entries.is_some() { None } else { unresolved(None)? };
+                        let none = sampler_for(&mut *cx.images, none_map, &mut pair_samplers)?;
+                        for e in 0..n {
+                            pair_fills.push((at_of(e), none));
+                        }
+                        for (e, t, _) in entries.into_iter().flatten() {
+                            let m = unresolved(Some(*t))?;
+                            if m.is_some() {
+                                let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                                pair_fills.push((at_of(*e as usize), s));
+                            }
+                        }
+                    } else {
+                        let t = image_t(&bound, img);
+                        let m = unresolved(t)?;
+                        let s = sampler_for(&mut *cx.images, m, &mut pair_samplers)?;
+                        pair_fills.push((row, s));
+                    }
+                }
+            }
+        }
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {
@@ -2342,6 +2671,18 @@ impl SeamCompute {
         // a table is the null slot with that name (the shader's refusal ring names it when a lane selects the entry).
         if bindless {
             let bind_at = tr::bind_info_offset(plan) as usize;
+            // The pair rows: the slot of each sampler object once, written to every dword that takes it.
+            let mut pair_slots = Vec::with_capacity(pair_samplers.len());
+            for (binding, sampler, key) in &pair_samplers {
+                let slot = self.gpu.slot_sampler(*sampler, *key).map_err(Why::new)?;
+                if slot.binding != *binding {
+                    return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                }
+                pair_slots.push(slot.index);
+            }
+            for &(at_dword, s) in &pair_fills {
+                block[at_dword] = pair_slots[s];
+            }
             let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
             let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8]| {
                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
@@ -2356,8 +2697,8 @@ impl SeamCompute {
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false, *border)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -2387,14 +2728,23 @@ impl SeamCompute {
                             }
                         }
                     }
-                    Bound::Buffer { res, binding, placed, back, texel: Some((format, range, class_word)), .. } => {
+                    Bound::Buffer { res, binding, placed, back, texel: Some((view, class_word)), .. } => {
                         // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
-                        let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
-                        let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
-                        if slot.binding != *binding {
-                            return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                        // A raw texel buffer has none: its bind word says so and the shader reads the range by its address.
+                        // (An empty range, `range` 0: slot 0 of the array, the null descriptor: reads 0, stores are dropped.)
+                        if let Some((format, range)) = view {
+                            let index = if *range == 0 {
+                                0
+                            } else {
+                                let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
+                                let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
+                                if slot.binding != *binding {
+                                    return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                                }
+                                slot.index
+                            };
+                            block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = index;
                         }
-                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *class_word;
                     }
                     // A storage image bound per mip level: each level's view is an element of the table's storage array, and the mip block
@@ -2557,13 +2907,22 @@ impl SeamCompute {
                 }
             }
         }
+        // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
+        // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
+        // as far as the launch reaches into the descriptor's range. (The proof is run once; the fill below uses its answer.)
+        let filled = match &analysed.fill {
+            Ok(shape) if whole_groups => Some(super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)),
+            Ok(_) => None,
+            Err(_) => None,
+        };
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
                     self.written.push(placed.range);
                     self.stale.add(placed.range.base, placed.range.base + placed.range.len);
-                    // A fill proven earlier no longer holds where this dispatch wrote.
-                    cx.images.memory_written(placed.range);
+                    // A fill proven earlier no longer holds where this dispatch wrote. The bytes a proven fill dispatch wrote are
+                    // its range, not the whole of its descriptor's range: an earlier proven fill of the rest stands.
+                    cx.images.memory_written(bytes_written(placed.range, filled.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.range)));
                 }
             }
         }
@@ -2591,8 +2950,8 @@ impl SeamCompute {
         }
         // A dispatch the dataflow proves fills memory with one word of its user data: the surfaces that memory holds are
         // that value (a clear), when the word is one repeated byte.
-        match &analysed.fill {
-            Ok(shape) if whole_groups => match super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups) {
+        match (&analysed.fill, filled) {
+            (Ok(_), Some(proof)) => match proof {
                 Ok(f) => {
                     // A target that binds this memory as its DCC or HTILE may be cleared by the word (`metaclear.rs`); the
                     // word need not be one repeated byte for that (an HTILE clear word is not).
@@ -2604,8 +2963,8 @@ impl SeamCompute {
                 }
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
             },
-            Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
-            Err(_) => {}
+            (Ok(_), None) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
+            (Err(_), _) => {}
         }
         Ok(())
     }
@@ -2688,6 +3047,7 @@ impl SeamCompute {
                 Store::Image(w) => {
                     let t = Tsharp::decode(&w);
                     cx.images.refused_write_levels(t.base, t.base_level, t.last_level, super::images::texture_layers(&w));
+                    cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
@@ -2747,6 +3107,13 @@ impl DispatchConsumer for SeamCompute {
 
     fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
         self.note_writes(at, addr, 0, regs, cx);
+    }
+
+    /// A dispatch whose program identified and whose packet did not decode writes what that program writes: its plan is the
+    /// registered program's (`program`: the content hash a code read must match), not the shortest prefix of the code at the address
+    /// that decodes (`program` 0, which cuts a longer program at its first end and so notes fewer writes than it makes).
+    fn packet_refused_before(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
+        self.note_writes(at, addr, program, regs, cx);
     }
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the
@@ -3092,7 +3459,12 @@ impl CsGpu for VkGpu {
 
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
         let c = crate::gpu::vk::ctx();
+        super::fmtbuf::log_card_buffer_formats();
         let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
+        // A texel buffer view has the usage of its buffer unless it names its own (VK_KHR_maintenance5), and the arena's buffers have
+        // both texel usages: without maintenance5 the format must serve both (VUID-VkBufferViewCreateInfo-format-08779, see `bindless::texel`).
+        let both = vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER;
+        let features = if !c.maintenance5 && features.intersects(both) { features | both } else { features };
         p.buffer_features.contains(features)
     }
 }

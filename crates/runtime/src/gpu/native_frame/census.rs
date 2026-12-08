@@ -2,8 +2,8 @@
 //!
 //! No game and no boot. The save's blocks are mapped into this process's guest range (the frame-start contents; the
 //! reader's own writes are mirrored into them as the reader walks), the native reader walks every queue's commands on
-//! the file host, and at each draw and dispatch the census hook reads the register file and runs the old core's stage
-//! preparation (`shaders::prepare_*`, the resolver the save collector uses) over it. Registers the frame never wrote
+//! the file host, and at each draw and dispatch the census hook reads the register file and runs the native stage decode
+//! (`stagedecode::NativeStages`, the one the replay uses) over it and the mapped blocks. Registers the frame never wrote
 //! are named `reg_not_in_frame` (the walk starts them at a marker value that no packet wrote; CLEAR_STATE and the
 //! context pop are writes). Shader headers are found next to the code (as the game lays them out) and registered
 //! with their sizes, as the game's own registration did before the save. A resource the resolver cannot reach or
@@ -23,7 +23,10 @@ use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
 use super::trace;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::shaders::{self, Prepared, RegRead, Resolved};
+use super::draw::StageMem;
+use super::issue::seam::{Arena, BufRef, ImageStore, Io, Surface, hole};
+use super::stagedecode::{self, NativeStage, NativeStages, Refuse};
+use crate::gpu::desc::Resolved;
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -83,137 +86,6 @@ pub fn map_frame(save: &Save, frame: usize) -> Result<(u64, u64, Vec<String>), S
         }
     }
     Ok((n, bytes, problems))
-}
-
-/// What a session changes in the process's mapped copy of the save's blocks to go from one frame to the next.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct MapPlan {
-    /// Mapped blocks the new frame does not list.
-    pub unmap: Vec<u64>,
-    /// Listed blocks not mapped yet.
-    pub map: Vec<u64>,
-    /// Mapped and listed blocks whose bytes are copied again: another hash, or written since (`dirty`: the walk's CP
-    /// writes were mirrored into the copy, and the save's bytes win).
-    pub copy: Vec<u64>,
-}
-
-/// The pure part of [`FrameMap::update`]: `mapped` is block address to the hash it was filled from. Sorted by address.
-pub fn map_plan(mapped: &BTreeMap<u64, u64>, list: &HashMap<u64, u64>, dirty: &super::issue::arena::RangeSet) -> MapPlan {
-    let block = super::file_host::BLOCK_BYTES;
-    let mut plan = MapPlan::default();
-    for (&addr, &hash) in mapped {
-        match list.get(&addr) {
-            None => plan.unmap.push(addr),
-            Some(&h) if h != hash || dirty.overlaps(addr, addr + block) => plan.copy.push(addr),
-            Some(_) => {}
-        }
-    }
-    plan.map = list.keys().filter(|a| !mapped.contains_key(a)).copied().collect();
-    plan.map.sort_unstable();
-    plan
-}
-
-/// The save's blocks as a session of several frames has them mapped in this process (the old core's stage preparation
-/// reads descriptors and code through the mapping): frame after frame only what differs is unmapped, mapped or copied.
-#[derive(Default)]
-pub struct FrameMap {
-    /// Block address to the hash its bytes were copied from.
-    mapped: BTreeMap<u64, u64>,
-    /// Block address to its length.
-    lens: HashMap<u64, u64>,
-}
-
-impl FrameMap {
-    pub fn new() -> FrameMap {
-        FrameMap::default()
-    }
-
-    fn unmap(&mut self, addrs: &[u64]) {
-        // Adjacent blocks go in one call.
-        let mut at = 0;
-        while at < addrs.len() {
-            let start = addrs[at];
-            let mut end = start + self.lens[&start];
-            at += 1;
-            while at < addrs.len() && addrs[at] == end {
-                end += self.lens[&addrs[at]];
-                at += 1;
-            }
-            crate::mem::MEM.lock().unmap_range(start, end);
-        }
-        for a in addrs {
-            self.mapped.remove(a);
-            self.lens.remove(a);
-        }
-    }
-
-    /// Makes the mapping the blocks frame `frame` lists, from the save. `dirty`: guest ranges the walk wrote since the last
-    /// update (copied again from the save). Returns (blocks mapped, bytes mapped, problems), as [`map_frame`].
-    pub fn update(&mut self, save: &Save, frame: usize, dirty: &super::issue::arena::RangeSet) -> Result<(u64, u64, Vec<String>), String> {
-        crate::mem::reserve_guest_range().map_err(|e| format!("guest range: {e}"))?;
-        crate::hle::kernel::time::init();
-        let list = save.frame_blocks(frame)?;
-        let plan = map_plan(&self.mapped, &list, dirty);
-        let mut problems = Vec::new();
-        self.unmap(&plan.unmap);
-        let mut fresh: Vec<(u64, Arc<Vec<u8>>)> = Vec::new();
-        let mut again: Vec<(u64, Arc<Vec<u8>>)> = Vec::new();
-        let mut gone: Vec<u64> = Vec::new();
-        for &addr in &plan.map {
-            match save.raw_block(list[&addr]) {
-                Ok(d) => fresh.push((addr, d)),
-                Err((kind, why)) => problems.push(format!("{kind} {addr:#x} ({why})")),
-            }
-        }
-        for &addr in &plan.copy {
-            match save.raw_block(list[&addr]) {
-                Ok(d) if d.len() as u64 == self.lens[&addr] => again.push((addr, d)),
-                // Another length: mapped anew.
-                Ok(d) => {
-                    gone.push(addr);
-                    fresh.push((addr, d));
-                }
-                Err((kind, why)) => {
-                    gone.push(addr);
-                    problems.push(format!("{kind} {addr:#x} ({why})"));
-                }
-            }
-        }
-        gone.sort_unstable();
-        self.unmap(&gone);
-        fresh.sort_by_key(|b| b.0);
-        // Runs of adjacent blocks, a short block ending its run (as `map_frame` maps them).
-        let mut runs: Vec<(u64, Vec<(u64, Arc<Vec<u8>>)>)> = Vec::new();
-        let mut end = 0u64;
-        for (addr, data) in fresh {
-            match runs.last_mut() {
-                Some(r) if end == addr => r.1.push((addr, data.clone())),
-                _ => runs.push((addr, vec![(addr, data.clone())])),
-            }
-            end = addr + data.len() as u64;
-            if data.len() as u64 != super::file_host::BLOCK_BYTES {
-                end = 0;
-            }
-        }
-        for (start, parts) in runs {
-            let size: u64 = parts.iter().map(|p| p.1.len() as u64).sum();
-            let r = crate::mem::MEM.lock().map(start, size, crate::mem::VmaKind::Flexible, 3, 0, 0, "census");
-            if let Err(e) = r {
-                problems.push(format!("map_failed {start:#x}+{size:#x} ({e:?})"));
-                continue;
-            }
-            for (a, data) in parts {
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
-                self.mapped.insert(a, list[&a]);
-                self.lens.insert(a, data.len() as u64);
-            }
-        }
-        for (a, data) in again {
-            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
-            self.mapped.insert(a, list[&a]);
-        }
-        Ok((self.mapped.len() as u64, self.lens.values().sum(), problems))
-    }
 }
 
 /// The file host, with the reader's memory writes mirrored into the mapped copy (where it is mapped).
@@ -295,13 +167,64 @@ impl Host for MirrorHost {
 
 pub(super) struct CleanRegs(pub(super) Regs);
 
-impl RegRead for CleanRegs {
-    fn sh(&self, i: u32) -> u32 {
+impl CleanRegs {
+    pub(super) fn sh(&self, i: u32) -> u32 {
         self.0.sh.get(i as usize).copied().unwrap_or(0)
     }
-    fn ctx(&self, a: u32) -> u32 {
+    pub(super) fn ctx(&self, a: u32) -> u32 {
         a.checked_sub(0x28000).and_then(|o| self.0.ctx.get((o / 4) as usize)).copied().unwrap_or(0)
     }
+}
+
+/// What the native stage decode reads in a tool that opens no device: the frame's blocks as `map_frame` mapped them and the walk
+/// has changed them (the CPU's view of memory, as the arena of the replay gives it), and no surface (a texture the stage samples
+/// is a colour image from its T#, as in a replay that holds none). One reading of a descriptor word is the mapped word; a range
+/// no block maps is `arena_gap`.
+pub(super) struct MappedBlocks;
+
+impl Arena for MappedBlocks {
+    fn locate(&self, _r: super::compute::GuestRange) -> Result<BufRef, &'static str> {
+        Err(hole::ARENA_GAP)
+    }
+    fn read(&self, r: super::compute::GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        if !crate::mem::readable(r.base, r.len) {
+            return Err(hole::ARENA_GAP);
+        }
+        unsafe { std::ptr::copy_nonoverlapping(r.base as *const u8, out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+    fn save_hole(&self, _r: super::compute::GuestRange) -> Option<&str> {
+        None
+    }
+}
+
+/// No surface of the frame is held (a tool with no device).
+pub(super) struct NoSurfaces;
+
+impl ImageStore for NoSurfaces {
+    fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+        Err("image_unresolved")
+    }
+    fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {
+        Err("image_unresolved")
+    }
+    fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> {
+        Err("image_unresolved")
+    }
+    fn sampler(&mut self, _s: &[u32; 4]) -> Result<ash::vk::Sampler, &'static str> {
+        Err("sampler_unresolved")
+    }
+    fn written(&self, _base: u64) -> Option<Surface> {
+        None
+    }
+}
+
+/// The memory a tool's stage decode reads (`NativeStages::vertex_stage`, `pixel_stage`, `dispatch_stage`).
+pub(super) const STAGE_MEM: StageMem<'static> = StageMem { arena: &MappedBlocks, images: &NoSurfaces, sub: None, shaders: None };
+
+/// A refusal of the stage decode as a tool names it: the draw's name and the branch.
+pub(super) fn refusal_text(r: Refuse) -> String {
+    format!("{}:{}", r.name, r.detail)
 }
 
 pub(super) fn clean_copy(r: &Regs) -> CleanRegs {
@@ -630,7 +553,21 @@ fn tex_of(index: usize, t: &Tsharp, written: bool, gpu_holes: &BTreeSet<u64>) ->
     }
 }
 
-fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Prepared, String>, gpu_holes: &BTreeSet<u64>) -> StageFacts {
+/// What the census reads of a decoded stage: its program, its plan's resource facts, the descriptors read and the ranges they came from.
+struct Decoded {
+    code_hash: u64,
+    plan: Arc<rdna::analysis::Plan>,
+    resources: Vec<Resolved>,
+    reads: Vec<(u64, u64)>,
+}
+
+impl Decoded {
+    fn of_stage(s: &NativeStage) -> Decoded {
+        Decoded { code_hash: s.code.hash, plan: s.tr.plan.clone(), resources: s.resources.clone(), reads: s.reads.clone() }
+    }
+}
+
+fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decoded, String>, gpu_holes: &BTreeSet<u64>) -> StageFacts {
     let mut f = StageFacts { name, addr, header, ..Default::default() };
     let p = match prep {
         Ok(p) => p,
@@ -640,10 +577,10 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Prepa
         }
     };
     f.code_hash = p.code_hash;
-    f.unread = p.unread.clone();
-    f.descriptor_words_read = p.words.len();
+    // The stage decode refuses a range it cannot read (the stage then has `prepare_error`), so no stage carries an unread range.
+    f.descriptor_words_read = p.reads.iter().map(|(_, n)| (*n / 4) as usize).sum();
     for (i, r) in p.resources.iter().enumerate() {
-        let used = &p.tr.plan.resources[i];
+        let used = &p.plan.resources[i];
         let written = used.written;
         match r {
             Resolved::Buffer(v) => {
@@ -700,7 +637,7 @@ pub(super) fn header_instance_slot(h: u64) -> Result<Option<u8>, &'static str> {
     })
 }
 
-fn instance_slot_with(h: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<()>) -> Result<Option<u8>, &'static str> {
+pub(super) fn instance_slot_with(h: u64, mut read: impl FnMut(u64, &mut [u8]) -> Option<()>) -> Result<Option<u8>, &'static str> {
     let mut pointer = [0u8; 8];
     read(h + 0x28, &mut pointer).ok_or("header_specials_unreadable")?;
     let specials = u64::from_le_bytes(pointer);
@@ -741,6 +678,8 @@ fn find_header(code: u64) -> String {
 // ---------------------------------------------------------------------------------------------
 
 struct Census {
+    /// The native stage decode (no device: `DeviceFacts::default()`), over the frame's mapped blocks (`STAGE_MEM`).
+    stages: NativeStages,
     cmds: Vec<Cmd>,
     headers: HashMap<u64, String>,
     gpu_holes: BTreeSet<u64>,
@@ -756,27 +695,27 @@ impl Census {
         let clean = clean_copy(c.regs);
         let mut cmd = Cmd { queue: queue.to_string(), index, kind, form, at: c.at, stages: Vec::new(), not_set: Vec::new(), targets: Targets::default(), others: Vec::new() };
         if kind == "dispatch" {
-            let p = |i: usize| c.payload.get(i).copied().unwrap_or(0);
-            let initiator = if c.opcode == op::DISPATCH_DIRECT { p(3) } else if c.payload.len() >= 3 { p(2) } else { p(1) };
             cmd.not_set = dispatch_regs_not_in_frame(c.regs);
-            let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
+            let addr = stagedecode::compute_addr(&clean.0);
             if addr != 0 {
                 let header = self.header(addr);
-                let prep = shaders::prepare_compute(&clean, initiator & (1 << 15) == 0);
+                let prep = self.stages.dispatch_stage(&clean.0, &STAGE_MEM).map(|d| Decoded { code_hash: d.code.hash, plan: d.plan, resources: d.resources, reads: d.reads }).map_err(refusal_text);
                 cmd.stages.push(stage_facts("cs", addr, header, prep, &self.gpu_holes));
             }
         } else {
             cmd.targets = targets_of(c.regs);
             cmd.not_set = draw_regs_not_in_frame(c.regs, &cmd.targets);
-            let es = shaders::ngg_addr_of(&clean);
-            let ps = shaders::ps_addr_of(&clean);
+            let es = stagedecode::vertex_addr(&clean.0);
+            let ps = stagedecode::pixel_addr(&clean.0);
             if es != 0 {
                 let header = self.header(es);
-                cmd.stages.push(stage_facts("es", es, header, shaders::prepare_ngg(&clean), &self.gpu_holes));
+                let prep = self.stages.vertex_stage(&clean.0, &STAGE_MEM, None).map(|s| Decoded::of_stage(&s)).map_err(refusal_text);
+                cmd.stages.push(stage_facts("es", es, header, prep, &self.gpu_holes));
             }
             if ps != 0 {
                 let header = self.header(ps);
-                cmd.stages.push(stage_facts("ps", ps, header, shaders::prepare_ps(&clean), &self.gpu_holes));
+                let prep = self.stages.pixel_stage(&clean.0, &STAGE_MEM).map(|s| s.map(|s| Decoded::of_stage(&s)).ok_or_else(|| "no_pixel_program".to_string())).map_err(refusal_text).and_then(|r| r);
+                cmd.stages.push(stage_facts("ps", ps, header, prep, &self.gpu_holes));
             }
             for (n, lo) in [("vs", 0x48u32), ("gs", 0x88), ("hs", 0x108), ("ls", 0x148)] {
                 let a = ((clean.sh(lo) as u64) | ((clean.sh(lo + 1) as u64 & 0xFF) << 32)) << 8;
@@ -921,7 +860,7 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, a7: Option<&Pat
     let (blocks, bytes, problems) = map_frame(save, frame)?;
     let map_ms = t0.elapsed().as_secs_f64() * 1e3;
     let gpu_holes: BTreeSet<u64> = save.meta.holes[frame].iter().filter(|(n, _)| n == "gpu_image_contents").map(|(_, a)| *a).collect();
-    let shared = Arc::new(Mutex::new(Census { cmds: Vec::new(), headers: HashMap::new(), gpu_holes }));
+    let shared = Arc::new(Mutex::new(Census { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), cmds: Vec::new(), headers: HashMap::new(), gpu_holes }));
     let bytes_trace = std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?;
     let records = trace::parse(&bytes_trace)?;
     host.reset(frame)?;
@@ -1243,25 +1182,6 @@ mod tests {
         assert_eq!(kind_of(op::DRAW_INDEX_2).0, "indexed");
         assert_eq!(kind_of(op::DRAW_INDEX_INDIRECT_MULTI).0, "indirect");
         assert_eq!(kind_of(op::DISPATCH_INDIRECT).0, "dispatch");
-    }
-
-    #[test]
-    fn map_plan_unmaps_maps_and_copies() {
-        use super::super::issue::arena::RangeSet;
-        let b = super::super::file_host::BLOCK_BYTES;
-        // Mapped: 1, 2, 3, 4 (hashes 10, 20, 30, 40).
-        let mapped: BTreeMap<u64, u64> = [(b, 10), (2 * b, 20), (3 * b, 30), (4 * b, 40)].into_iter().collect();
-        // The new frame lists 1 (same), 2 (another hash), 3 (same but written since), 5 (new); not 4.
-        let list: HashMap<u64, u64> = [(b, 10), (2 * b, 21), (3 * b, 30), (5 * b, 50)].into_iter().collect();
-        let mut dirty = RangeSet::default();
-        dirty.add(3 * b + 8, 3 * b + 16);
-        let plan = map_plan(&mapped, &list, &dirty);
-        assert_eq!(plan, MapPlan { unmap: vec![4 * b], map: vec![5 * b], copy: vec![2 * b, 3 * b] });
-        // The first frame maps everything and unmaps nothing.
-        assert_eq!(map_plan(&BTreeMap::new(), &list, &RangeSet::default()).map.len(), 4);
-        // The same frame again, nothing written: no work.
-        let same: HashMap<u64, u64> = mapped.iter().map(|(a, h)| (*a, *h)).collect();
-        assert_eq!(map_plan(&mapped, &same, &RangeSet::default()), MapPlan::default());
     }
 
     #[test]

@@ -231,6 +231,10 @@ pub(in crate::gpu::native_pass) fn pc_filter_fields(s: [u32; 4]) -> Vec<(&'stati
 pub(in crate::gpu) struct SampleUses {
     /// Every use is a plain `image_sample*` (no gather, no get_lod) of a 2D (type 9) T# with MIMG dim 2D.
     pub plain_2d_only: bool,
+    /// The T# DST_SEL (12 bits) of the image the S# is used with when its border colour is opaque black and that DST_SEL is not the
+    /// identity: the sampler then carries the view's component mapping for its border colour (`VkSamplerBorderColorComponentMappingCreateInfoEXT`,
+    /// `images.rs`) with the flag that the view's format is sRGB encoded; None when the border is not opaque black or the mapping is the identity (the sampler needs none).
+    pub border_dst_sel: Option<(u16, bool)>,
 }
 
 /// Whether a nonzero value of an `UNMAPPED` field maps exactly, so the decode may take it. Only `z_filter` does: PAL
@@ -686,6 +690,36 @@ mod tests {
         assert_eq!(ci.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
     }
 
+    /// Each S# clamp mode (RDNA2 ISA Table 46) on each axis takes the Vulkan address mode that is exactly its own (Vulkan spec, "Wrapping
+    /// Operation": repeat, mirrored repeat, clamp to edge, clamp to border, mirror clamp to edge) or the named refusal, field `clamp_x`, `clamp_y`
+    /// or `clamp_z`: the half-border modes (4, 5: Mesa `si_tex_wrap` maps `PIPE_TEX_WRAP_CLAMP` and `_MIRROR_CLAMP` to them) and mirror once
+    /// border (7) have no Vulkan address mode.
+    #[test]
+    fn every_s_sharp_clamp_mode_takes_its_vulkan_mode_or_a_named_refusal() {
+        let want = [
+            Some(vk::SamplerAddressMode::REPEAT),
+            Some(vk::SamplerAddressMode::MIRRORED_REPEAT),
+            Some(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+            Some(vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE),
+            None,
+            None,
+            Some(vk::SamplerAddressMode::CLAMP_TO_BORDER),
+            None,
+        ];
+        for (axis, lo) in [(0usize, 0u32), (1, 3), (2, 6)] {
+            for (mode, want) in want.iter().enumerate() {
+                let r = decode(with(plain(), 0, (mode as u32) << lo), false, CAPS);
+                match want {
+                    Some(v) => {
+                        let ci = create_info(&r.unwrap());
+                        assert_eq!([ci.address_mode_u, ci.address_mode_v, ci.address_mode_w][axis], *v, "mode {mode} axis {axis}");
+                    }
+                    None => assert_eq!(refusal(r), (ADDR_MODE, ["clamp_x", "clamp_y", "clamp_z"][axis]), "mode {mode} axis {axis}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn rres_sampler_addr_mode_refuses_by_name() {
         for mode in [4u32, 5, 7] {
@@ -974,7 +1008,7 @@ mod tests {
         }
         // The words the three saves' refused draws use (title S#, 4-2 and 1-1): 4:1 aniso-linear, z_filter 2, trunc_coord.
         // trunc_coord is the card's own filter now, so they decode, with or without the draw's proof.
-        let proof = SampleUses { plain_2d_only: true };
+        let proof = SampleUses { plain_2d_only: true, border_dst_sel: None };
         for words in [[0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000], [0x0800_7400, 0x00ff_f000, 0x0af0_0000, 0x4000_0000]] {
             for uses in [SampleUses::default(), proof] {
                 assert!(decode_for(words, false, CAPS, uses).is_ok(), "{words:08x?}");

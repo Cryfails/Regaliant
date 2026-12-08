@@ -300,6 +300,10 @@ impl PageVersions {
 pub struct Written {
     any: AtomicBool,
     set: Mutex<RangeSet>,
+    /// The same bytes as `set`, split by the write that last covered them: start to (end, stamp of [`write_stamp`]). Disjoint, not
+    /// merged across stamps. A stamp of 0 is a write of unknown extent (`add_unbounded`): it proves no byte newer than anything.
+    /// 48 bytes or so per entry, one entry per recorded write that nothing newer covered.
+    stamped: Mutex<BTreeMap<u64, (u64, u64)>>,
     /// The parts of `set` a proven copy made from other memory (`copyproof.rs`): by destination start, with the watch (`PageVersions::watch`)
     /// of its source. A later write over a destination drops it; a change to its source ends the watch and voids it.
     fwd: Mutex<BTreeMap<u64, (super::super::copyproof::Copied, u64)>>, // by destination start: the copy and the watch id of its source
@@ -315,8 +319,23 @@ impl Written {
     }
 
     pub fn add(&self, start: u64, end: u64) {
+        self.add_stamped(start, end, write_stamp());
+    }
+
+    /// A write of unknown extent over `start..end` (a write by a device address: any byte of the range may have been written, none is
+    /// known to be). Its stamp is 0: no image write is proven older than it.
+    pub fn add_unbounded(&self, start: u64, end: u64) {
+        self.add_stamped(start, end, 0);
+    }
+
+    fn add_stamped(&self, start: u64, end: u64, stamp: u64) {
         self.drop_forwards(start, end);
         self.set.lock().add(start, end);
+        if start < end {
+            let mut m = self.stamped.lock();
+            stamped_cut(&mut m, start, end);
+            m.insert(start, (end, stamp));
+        }
         self.any.store(true, Ordering::Release);
         if let Some(v) = &self.versions {
             v.changed(start, end);
@@ -392,12 +411,106 @@ impl Written {
         self.set.lock().pieces(start, end)
     }
 
+    /// Whether every byte of `start..end` was written by recorded work with a stamp above `stamp` (a write of unknown extent never
+    /// counts). Work: one map walk over the entries inside the range, at most one per write that left bytes in it.
+    pub fn newer_than(&self, start: u64, end: u64, stamp: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        let mut at = start;
+        for (&s, &(e, st)) in m.range(from..end) {
+            if e <= at {
+                continue;
+            }
+            if s > at || st <= stamp {
+                return false;
+            }
+            at = e;
+            if at >= end {
+                return true;
+            }
+        }
+        at >= end
+    }
+
+    /// The parts of `start..end` written by recorded work with a stamp above `stamp`, sorted and merged, each cut to the range; None
+    /// when a write of unknown extent (stamp 0) touched the range, since any byte of it may then be newer and no part can be told from
+    /// another. Work: one map walk over the entries inside the range.
+    pub fn newer_pieces(&self, start: u64, end: u64, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        if start >= end || !self.any.load(Ordering::Acquire) {
+            return Some(out);
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        for (&s, &(e, st)) in m.range(from..end) {
+            if e <= start {
+                continue;
+            }
+            if st == 0 {
+                return None;
+            }
+            if st > stamp {
+                let (a, b) = (s.max(start), e.min(end));
+                match out.last_mut() {
+                    Some(l) if l.1 == a => l.1 = b,
+                    _ => out.push((a, b)),
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether no byte of `start..end` was written by recorded work with a stamp above `stamp` (a write of unknown extent counts as newer:
+    /// its stamp is 0 and it may have written any byte). Every write that touched the range is then older than `stamp`, or none did.
+    /// Work: one map walk over the entries inside the range.
+    pub fn none_newer_than(&self, start: u64, end: u64, stamp: u64) -> bool {
+        if start >= end || !self.any.load(Ordering::Acquire) {
+            return true;
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        m.range(from..end).all(|(_, &(e, st))| e <= start || (st != 0 && st <= stamp))
+    }
+
     /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
     pub fn clear(&self, start: u64, end: u64) {
         self.drop_forwards(start, end);
         self.set.lock().remove(start, end);
+        stamped_cut(&mut self.stamped.lock(), start, end);
         if let Some(v) = &self.versions {
             v.changed(start, end);
+        }
+    }
+}
+
+/// The stamp of the next recorded write (buffer or image, in the order the walk records them): every call returns a greater number
+/// than the one before, 1 first. One relaxed atomic add.
+pub fn write_stamp() -> u64 {
+    WRITE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+static WRITE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes `start..end` out of the stamped ranges; a range that straddles an edge is cut.
+fn stamped_cut(m: &mut BTreeMap<u64, (u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+    let hit: Vec<(u64, u64, u64)> = m.range(from..end).filter(|&(_, &(e, _))| e > start).map(|(&s, &(e, st))| (s, e, st)).collect();
+    for (s, e, st) in hit {
+        m.remove(&s);
+        if s < start {
+            m.insert(s, (start, st));
+        }
+        if e > end {
+            m.insert(end, (e, st));
         }
     }
 }
@@ -638,6 +751,24 @@ fn hole_overlaps(name: &str, a: u64, r: GuestRange) -> bool {
     }
 }
 
+/// Whether the save hole `name` at `a` is one of GPU-image memory whose bytes the device copy holds since an image sync (`GpuArena::synced`).
+fn is_synced(synced: &BTreeSet<u64>, name: &str, a: u64) -> bool {
+    synced.contains(&a) && super::super::images::is_gpu_kind(name)
+}
+
+/// The sorted, distinct bases of the save holes that name GPU-image memory (`images::is_gpu_kind`).
+pub fn gpu_hole_bases_of(holes: &[(String, u64)]) -> Vec<u64> {
+    let mut v: Vec<u64> = holes.iter().filter(|(n, _)| super::super::images::is_gpu_kind(n)).map(|(_, a)| *a).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// The least base of `sorted` that is `base` or above (one binary search).
+pub fn first_at_or_above(sorted: &[u64], base: u64) -> Option<u64> {
+    sorted.get(sorted.partition_point(|b| *b < base)).copied()
+}
+
 /// The first save hole that overlaps the range.
 pub fn save_hole_of<'a>(holes: &'a [(String, u64)], r: GuestRange) -> Option<&'a str> {
     holes.iter().find(|(n, a)| hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
@@ -770,6 +901,13 @@ pub struct GpuArena {
     /// frame space and the frame's own load).
     vers: Arc<PageVersions>,
     save_holes: Vec<(String, u64)>,
+    /// The bases of the save holes that name GPU-image memory (`images::is_gpu_kind`), sorted: where the arena's bytes stop being the
+    /// memory's contents (`Arena::gpu_image_from`).
+    gpu_hole_bases: Vec<u64>,
+    /// The bases of the GPU-image holes whose memory the device copy holds as the image's own bytes since this frame began: the image
+    /// store wrote the image's guest-layout bytes into the arena (`ImageStore::sync_to_arena`), so the save's stale bytes are gone from the
+    /// device and the hole no longer applies there. Empty at a frame's start.
+    synced: Mutex<BTreeSet<u64>>,
     /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero.
     nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
@@ -828,9 +966,9 @@ impl GpuArena {
         let mut longest: BTreeMap<u64, u64> = BTreeMap::new();
         for &f in frames {
             for (&addr, &hash) in save.frame_blocks(f)?.iter() {
-                if let Ok(d) = save.raw_block(hash) {
+                if let Ok(len) = save.block_len(hash) {
                     let e = longest.entry(addr).or_default();
-                    *e = (*e).max(d.len() as u64);
+                    *e = (*e).max(len as u64);
                 }
             }
         }
@@ -863,6 +1001,8 @@ impl GpuArena {
             host: host.clone(),
             vers: host.versions(),
             save_holes: Vec::new(),
+            gpu_hole_bases: Vec::new(),
+            synced: Mutex::new(BTreeSet::new()),
             nonres: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
@@ -900,36 +1040,52 @@ impl GpuArena {
         }
         let list = save.frame_blocks(frame)?;
         let mut stats = ArenaStats { runs: self.runs_table.len(), ..ArenaStats::default() };
-        // The blocks the save can give, and where this frame's live ones lie.
-        let mut live = RangeSet::default();
-        let mut data: HashMap<u64, Arc<Vec<u8>>> = HashMap::with_capacity(list.len());
+        // The blocks the save can give (the index has them: no byte of a block is inflated for this), and where this frame's live
+        // ones lie. A block that is in the index but does not inflate is found when it is sent, and then is not live.
+        let mut known: HashMap<u64, u32> = HashMap::with_capacity(list.len());
         let mut listed: Vec<(u64, u64)> = list.iter().map(|(&a, &h)| (a, h)).collect();
         listed.sort_unstable();
         for (addr, hash) in listed {
-            match save.raw_block(hash) {
-                Ok(d) => {
+            match save.block_len(hash) {
+                Ok(len) => {
                     if !self.places.contains_key(&addr) {
                         return Err(format!("frame {frame} lists block {addr:#x}, which is not in this arena's frames"));
                     }
-                    live.add(addr, addr + d.len() as u64);
-                    stats.blocks += 1;
-                    stats.bytes += d.len() as u64;
-                    data.insert(addr, d);
+                    known.insert(addr, len);
                 }
                 Err((kind, why)) => stats.problems.push((kind.to_string(), addr, why)),
             }
         }
-        let send: Vec<u64> = upload_plan(&self.uploaded, &list, dirty).into_iter().filter(|a| data.contains_key(a)).collect();
+        let send: Vec<u64> = upload_plan(&self.uploaded, &list, dirty).into_iter().filter(|a| known.contains_key(a)).collect();
         // A block device work wrote no longer holds what was uploaded, whether or not this frame lists it.
         self.uploaded.retain(|a, _| !dirty.overlaps(*a, *a + BLOCK_BYTES));
-        let blocks: Vec<(u64, Arc<Vec<u8>>)> = send.iter().map(|a| (*a, data[a].clone())).collect();
-        let places: Vec<(usize, u64)> = send.iter().map(|a| self.places[a]).collect();
-        upload(&self.runs, &blocks, &places)?;
-        for a in &send {
-            self.uploaded.insert(*a, list[a]);
+        let jobs: Vec<SendJob> = send.iter().map(|a| SendJob { addr: *a, hash: list[a], len: known[a], place: self.places[a] }).collect();
+        // The blocks are inflated into the staging buffer a chunk at a time (nothing of the frame's saved memory is held
+        // on the host for the upload).
+        let failed = upload(&self.runs, &jobs, &save, &self.host)?;
+        let mut sent = jobs.len() as u64;
+        let mut sent_bytes = jobs.iter().map(|j| j.len as u64).sum::<u64>();
+        for (k, kind, why) in &failed {
+            let j = &jobs[*k];
+            known.remove(&j.addr);
+            stats.problems.push((kind.to_string(), j.addr, why.clone()));
+            sent -= 1;
+            sent_bytes -= j.len as u64;
         }
-        stats.uploaded_blocks = send.len() as u64;
-        stats.uploaded_bytes = blocks.iter().map(|b| b.1.len() as u64).sum();
+        let failed_at: std::collections::HashSet<usize> = failed.iter().map(|f| f.0).collect();
+        for (k, j) in jobs.iter().enumerate() {
+            if !failed_at.contains(&k) {
+                self.uploaded.insert(j.addr, j.hash);
+            }
+        }
+        stats.uploaded_blocks = sent;
+        stats.uploaded_bytes = sent_bytes;
+        let mut live = RangeSet::default();
+        for (&addr, &len) in &known {
+            live.add(addr, addr + len as u64);
+            stats.blocks += 1;
+            stats.bytes += len as u64;
+        }
         // (The first frame an arena loads starts the session.)
         let first_load = self.prev_list.is_none();
         let changed = match &self.prev_list {
@@ -939,6 +1095,9 @@ impl GpuArena {
         self.table = Arc::new(LiveTable::new(self.runs_table.clone(), live));
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
+        self.gpu_hole_bases = gpu_hole_bases_of(&self.save_holes);
+        // (The frame's blocks were sent again where device work wrote them: the save's bytes are on the device, the holes apply again.)
+        self.synced.lock().clear();
         self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
         self.nonres.sort_unstable();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
@@ -1012,6 +1171,12 @@ impl GpuArena {
     /// The current frame's submission numbering (`submission_map` of its trace's records).
     pub fn set_submissions(&mut self, subs: HashMap<(u32, u64), u32>) {
         self.subs = subs;
+    }
+
+    /// The pages the CPU rewrote in the current frame, as each submission sees them, for the readers' command-processor reads
+    /// (`reader::CpuPages`); None when the frame has none.
+    pub fn cpu_pages(&self) -> Option<Arc<super::super::reader::CpuPages>> {
+        super::super::reader::CpuPages::new(self.cpu_vers.clone(), &self.save_holes, self.subs.clone()).map(Arc::new)
     }
 
     /// The runs seen through the current frame's blocks.
@@ -1175,12 +1340,26 @@ impl Arena for GpuArena {
         Ok(())
     }
 
+    fn non_resident(&self, r: GuestRange) -> bool {
+        let end = r.base.saturating_add(r.len);
+        let first = self.nonres.partition_point(|s| s.1 <= r.base);
+        self.nonres.get(first).is_some_and(|s| s.0 < end)
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.written.overlaps(r.base, r.base.saturating_add(r.len))
     }
 
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.written.pieces(r.base, r.base.saturating_add(r.len))
+    }
+
+    fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
+        self.written.newer_than(r.base, r.base.saturating_add(r.len), stamp)
+    }
+
+    fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        self.written.newer_pieces(r.base, r.base.saturating_add(r.len), stamp)
     }
 
     fn forward_source(&self, addr: u64) -> Option<u64> {
@@ -1200,15 +1379,42 @@ impl Arena for GpuArena {
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
-        save_hole_of(&self.save_holes, r)
+        let synced = self.synced.lock();
+        if synced.is_empty() {
+            return save_hole_of(&self.save_holes, r);
+        }
+        self.save_holes.iter().find(|(n, a)| !is_synced(&synced, n, *a) && hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
     }
 
     fn save_hole_at(&self, base: u64) -> Option<&str> {
-        self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base).map(|(n, _)| n.as_str())
+        let synced = self.synced.lock();
+        self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base && !is_synced(&synced, n, *a)).map(|(n, _)| n.as_str())
+    }
+
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        let synced = self.synced.lock();
+        let mut from = base;
+        // (The bases the device copy holds as the image's own bytes are not where the arena's bytes stop being the memory's.)
+        while let Some(b) = first_at_or_above(&self.gpu_hole_bases, from) {
+            if !synced.contains(&b) {
+                return Some(b);
+            }
+            from = b.checked_add(1)?;
+        }
+        None
+    }
+
+    fn note_synced(&self, base: u64) {
+        self.synced.lock().insert(base);
     }
 
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
-        save_hole_besides_of(&self.save_holes, r, kind)
+        let synced = self.synced.lock();
+        self.save_holes.iter().find(|(n, a)| n != kind && !is_synced(&synced, n, *a) && hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
+    }
+
+    fn gpu_written_none_newer(&self, r: GuestRange, stamp: u64) -> bool {
+        self.written.none_newer_than(r.base, r.base.saturating_add(r.len), stamp)
     }
 
     fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
@@ -1258,17 +1464,64 @@ impl Arena for GpuArena {
     }
 }
 
-/// Copies the blocks into their runs through one staging buffer, `CHUNK` bytes per submission.
-fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)]) -> Result<(), String> {
-    if blocks.is_empty() {
-        return Ok(());
+/// One block to send to the device: where it goes (`place`: run and offset) and what the index says of it.
+struct SendJob {
+    addr: u64,
+    hash: u64,
+    len: u32,
+    place: (usize, u64),
+}
+
+/// A write-once view of the staging buffer for the threads that inflate blocks into it (each block has its own bytes).
+struct StageBytes(*mut u8);
+unsafe impl Send for StageBytes {}
+unsafe impl Sync for StageBytes {}
+
+impl StageBytes {
+    fn at(&self, off: u64) -> *mut u8 {
+        unsafe { self.0.add(off as usize) }
     }
+}
+
+/// Sends the blocks to the device in submissions of at most [`CHUNK`] bytes of staging. A block that several addresses list
+/// (the same bytes at many places: a frame lists 13050 addresses for 5813 different blocks) is inflated once and sits once in
+/// the staging buffer; each address it goes to is a copy region from it. The blocks of a chunk are inflated straight into the
+/// staging buffer, by as many threads as the machine has up to 8, and nothing of them is kept. Returns the jobs that did not
+/// inflate (their index in `jobs`, the hole's name, why): they are not copied.
+fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, host: &FileHost) -> Result<Vec<(usize, &'static str, String)>, String> {
+    let mut failed: Vec<(usize, &'static str, String)> = Vec::new();
+    if jobs.is_empty() {
+        return Ok(failed);
+    }
+    // The distinct blocks (in the order their first address comes) and the jobs each one goes to.
+    let mut distinct: Vec<u64> = Vec::new();
+    let mut users: Vec<Vec<usize>> = Vec::new();
+    {
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(jobs.len());
+        for (k, j) in jobs.iter().enumerate() {
+            let g = *at.entry(j.hash).or_insert_with(|| {
+                distinct.push(j.hash);
+                users.push(Vec::new());
+                distinct.len() - 1
+            });
+            users[g].push(k);
+        }
+    }
+    let len_of = |g: usize| jobs[users[g][0]].len as u64;
+    let adopt = host.adopt_index();
     let c = ctx();
     let (staging, staging_mem, ptr) = c.host_buffer(CHUNK, vk::BufferUsageFlags::TRANSFER_SRC)?;
     unsafe {
         let pool = c
             .device
-            .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None)
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(c.queue_family)
+                    // VUID-vkResetCommandBuffer-commandBuffer-00046: a command buffer reset on its own (the loop below resets
+                    // it once per staging chunk) must come from a pool created with RESET_COMMAND_BUFFER.
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
             .map_err(|e| format!("upload command pool: {e}"))?;
         let cmd = c
             .device
@@ -1277,24 +1530,66 @@ fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)])
         let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("upload fence: {e}"))?;
         let result = (|| -> Result<(), String> {
             let mut i = 0usize;
-            while i < blocks.len() {
-                // (staging offset, run, run offset, length), merged while the next block follows the last.
-                let mut regions: Vec<(u64, usize, u64, u64)> = Vec::new();
+            while i < distinct.len() {
+                // The chunk: the distinct blocks from `i` that fit the staging buffer, each at its offset in it.
+                let mut offsets: Vec<u64> = Vec::new();
                 let mut fill = 0u64;
-                while i < blocks.len() {
-                    let data = &blocks[i].1;
-                    let n = data.len() as u64;
+                let mut j = i;
+                while j < distinct.len() {
+                    let n = len_of(j);
                     if fill + n > CHUNK {
                         break;
                     }
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(fill as usize), data.len());
-                    let (run, off) = places[i];
-                    match regions.last_mut() {
-                        Some(r) if r.1 == run && r.2 + r.3 == off && r.0 + r.3 == fill => r.3 += n,
-                        _ => regions.push((fill, run, off, n)),
-                    }
+                    offsets.push(fill);
                     fill += n;
-                    i += 1;
+                    j += 1;
+                }
+                if j == i {
+                    let job = &jobs[users[i][0]];
+                    return Err(format!("upload: block {:#x} of {} bytes does not fit the {CHUNK}-byte staging buffer", job.addr, job.len));
+                }
+                let stage = StageBytes(ptr);
+                // Each distinct block is inflated once, straight into the staging, and from the same inflate into the host's block memory
+                // while the host adopts (`FileHost::set_adopt_inflated`); the upload never reads from the host's copy.
+                let lost = save.inflate_each(&distinct[i..j], |k, d| {
+                    if d.len() as u64 == len_of(i + k) {
+                        std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len());
+                        if let Some(ix) = &adopt {
+                            host.adopt_block(ix, distinct[i + k], d);
+                        }
+                    }
+                });
+                let mut lost_at: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                for (k, kind, why) in lost {
+                    lost_at.insert(k);
+                    for &u in &users[i + k] {
+                        failed.push((u, kind, why.clone()));
+                    }
+                }
+                // (staging offset, run, run offset, length): one per address the chunk's blocks go to, by run and offset so that
+                // blocks that follow each other (in the run and in the staging) are one copy.
+                let mut regions: Vec<(u64, usize, u64, u64)> = Vec::new();
+                for g in i..j {
+                    if lost_at.contains(&(g - i)) {
+                        continue;
+                    }
+                    for &u in &users[g] {
+                        let (run, off) = jobs[u].place;
+                        regions.push((offsets[g - i], run, off, jobs[u].len as u64));
+                    }
+                }
+                regions.sort_unstable_by_key(|r| (r.1, r.2));
+                let mut merged: Vec<(u64, usize, u64, u64)> = Vec::with_capacity(regions.len());
+                for r in regions {
+                    match merged.last_mut() {
+                        Some(m) if m.1 == r.1 && m.2 + m.3 == r.2 && m.0 + m.3 == r.0 => m.3 += r.3,
+                        _ => merged.push(r),
+                    }
+                }
+                let regions = merged;
+                i = j;
+                if regions.is_empty() {
+                    continue;
                 }
                 c.device.reset_fences(&[fence]).map_err(|e| format!("upload fence: {e}"))?;
                 c.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("upload reset: {e}"))?;
@@ -1321,7 +1616,7 @@ fn upload(runs: &[Run], blocks: &[(u64, Arc<Vec<u8>>)], places: &[(usize, u64)])
         c.device.destroy_command_pool(pool, None);
         c.device.destroy_buffer(staging, None);
         c.device.free_memory(staging_mem, None);
-        result
+        result.map(|_| failed)
     }
 }
 
@@ -1373,6 +1668,39 @@ mod tests {
         // A save with no page list of the CPU's writes: nothing is known to be clean.
         c.cpu_unknown = true;
         assert!(c.dirty(r(0x90_0000, 0x10)) && c.memory().overlaps(0x90_0000, 0x90_0001));
+    }
+
+    /// The written set keeps the stamp of the write that last covered each byte: newer writes win, a part left over keeps its own.
+    #[test]
+    fn written_bytes_keep_the_stamp_of_the_write_that_last_covered_them() {
+        let w = Written::default();
+        assert!(!w.newer_than(0x10, 0x20, 0), "nothing written");
+        assert!(w.newer_than(0x20, 0x20, 5), "an empty range is vacuously covered");
+        w.add_stamped(0x1000, 0x3000, 10);
+        w.add_stamped(0x2000, 0x2800, 20);
+        // 0x1000..0x2000 is 10, 0x2000..0x2800 is 20, 0x2800..0x3000 is 10.
+        assert!(w.newer_than(0x1000, 0x3000, 9) && !w.newer_than(0x1000, 0x3000, 10));
+        assert!(w.newer_than(0x2000, 0x2800, 19) && !w.newer_than(0x2000, 0x2800, 20));
+        assert!(!w.newer_than(0x1f00, 0x2100, 10), "the first part is stamp 10, not above 10");
+        assert!(w.newer_than(0x1f00, 0x2100, 9));
+        // A gap, or bytes past the end, are not covered.
+        assert!(!w.newer_than(0x2f00, 0x3100, 0) && !w.newer_than(0x800, 0x1100, 0));
+        w.add_stamped(0x3800, 0x4000, 30);
+        assert!(!w.newer_than(0x2800, 0x4000, 0), "a gap between two writes");
+        // Unknown extent counts as no stamp at all, and replaces what it covers.
+        w.add_unbounded(0x1000, 0x1800);
+        assert!(!w.newer_than(0x1000, 0x1800, 0), "a write of unknown extent proves nothing newer");
+        // The plain set is the same bytes it always was.
+        assert!(w.overlaps(0x1000, 0x1001) && w.pieces(0x1000, 0x4000) == vec![(0x1000, 0x3000), (0x3800, 0x4000)]);
+        // A cleared range is no longer covered, its neighbours are.
+        w.clear(0x2400, 0x2600);
+        assert!(!w.newer_than(0x2000, 0x2800, 0) && w.newer_than(0x2000, 0x2400, 0) && w.newer_than(0x2600, 0x2800, 19));
+    }
+
+    #[test]
+    fn the_write_clock_only_grows() {
+        let (a, b) = (write_stamp(), write_stamp());
+        assert!(a >= 1 && b > a);
     }
 
     #[test]
@@ -1619,6 +1947,24 @@ mod tests {
         let list: HashMap<u64, u64> = [(1 * B, 10), (2 * B, 21), (4 * B, 40)].into_iter().collect();
         assert_eq!(changed_blocks(&prev, &list).into_iter().collect::<Vec<_>>(), vec![2 * B, 3 * B, 4 * B]);
         assert!(changed_blocks(&list, &list).is_empty());
+    }
+
+    #[test]
+    fn the_gpu_image_bases_are_sorted_and_found_from_a_base() {
+        let holes: Vec<(String, u64)> = vec![
+            ("gpu_image_contents".into(), 0x3000),
+            ("cpu_write_during_frame".into(), 0x1000),
+            ("target_contents".into(), 0x2000),
+            ("gpu_image_contents".into(), 0x3000),
+            ("target_htile".into(), 0x5000),
+        ];
+        let b = gpu_hole_bases_of(&holes);
+        assert_eq!(b, vec![0x2000, 0x3000, 0x5000]);
+        assert_eq!(first_at_or_above(&b, 0), Some(0x2000));
+        assert_eq!(first_at_or_above(&b, 0x2000), Some(0x2000));
+        assert_eq!(first_at_or_above(&b, 0x2001), Some(0x3000));
+        assert_eq!(first_at_or_above(&b, 0x5001), None);
+        assert_eq!(first_at_or_above(&[], 7), None);
     }
 
     #[test]

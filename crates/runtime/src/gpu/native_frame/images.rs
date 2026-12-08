@@ -1072,6 +1072,8 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     }
     names.extend(read_names);
     if saved.is_some() {
+        eprintln!("SPECDIAG base {:#x} made {:?} fmt {:?} {}x{} lv{} ly{} d{} view {:?} kind {:?}", p.base, p.made, p.format, p.width, p.height, p.levels, p.layers, p.depth, p.view.as_ref().map(|v| (v.base_level, v.last_level)), kind);
+        arena.gpu_image_where(p.base, &|t| { eprintln!("SPECDIAG   rec vk{} {}x{} lv{} ly{} d{} bytes {}", t.vkformat, t.width, t.height, t.levels, t.layers, t.depth, t.data.len()); false });
         names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
     }
     (done, None)

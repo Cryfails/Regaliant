@@ -118,7 +118,7 @@ impl SeamCompute {
             out.push(Reason::unknown("plan"));
             return;
         }
-        let analysed = match self.plan(cx.io.arena, program, code_base, user_sgprs) {
+        let analysed = match self.plan(cx.io.arena, program, code_base, regs.get(Space::Sh, REG_RSRC2)) {
             Ok(a) => a,
             Err(w) => {
                 out.push(hole_of(&w));

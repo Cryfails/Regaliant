@@ -636,6 +636,12 @@ impl<'a> UnrunBook<'a> {
         self.0.as_deref().map(|u| u.roots(r)).unwrap_or_default()
     }
 
+    /// Debug only (PSURF_DBG): every noted write meeting `r`.
+    pub fn dbg_log(&self, r: GuestRange) -> Vec<(u64, u64, u64, bool)> {
+        let end = r.base.saturating_add(r.len);
+        self.0.as_deref().map(|u| u.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).copied().collect()).unwrap_or_default()
+    }
+
     /// The commands whose writes (noted or unknown) a read of `r` may see (empty without a book).
     pub fn roots_or_unknown(&self, r: GuestRange) -> Vec<u64> {
         self.0.as_deref().map(|u| u.roots_or_unknown(r)).unwrap_or_default()

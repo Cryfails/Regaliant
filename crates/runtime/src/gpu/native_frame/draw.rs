@@ -1735,7 +1735,16 @@ fn bind_texture(
             }
         }
     }
-    let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
+    let s = match cx.images.texture_used(&mut cx.io, &t, false, uses) {
+        Ok(s) => s,
+        Err(e) => {
+            if e == super::images::name::SURFACE_ALIAS && std::env::var_os("PSURF_DBG").is_some() {
+                let base = GuestRange { base: ((t[1] as u64 & 0xFF) << 40) | ((t[0] as u64) << 8), len: 0x500000 };
+                eprintln!("PSURFDBG alias unrun {:#x}: {:?}", base.base, cx.unrun.dbg_log(base));
+            }
+            return Err(e);
+        }
+    };
     // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
     // this draw holds on that base is the image that was replaced.
     if cx.images.grown() != *grown {
@@ -1790,6 +1799,9 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// Cost: a few comparisons per texture bound, nothing per draw otherwise.
 fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
     if sampled_plane_written(aspect, facts) {
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG depth_written aspect {aspect:?} writes {:?} z_write {} s_write {} clear_z {} clear_s {}", ds_writes(facts), facts.z_write, facts.s_write, facts.clear_z, facts.clear_s);
+        }
         return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
     }
     // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
@@ -3734,7 +3746,13 @@ impl DrawLane {
                     }
                     Item::Image { res, .. } => {
                         let t = io.texture(res)?;
-                        bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, ImageUses::default())?;
+                        if let Err(e) = bind_texture(cx, &mut g, &mut grown, facts, pair, v_items, p_items, t, ImageUses::default()) {
+                            if e == refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN && std::env::var_os("PSURF_DBG").is_some() {
+                                let c = |a: u32| targets::ctx(regs, a);
+                                eprintln!("PSURFDBG dwregs view {:#x} dctl {:#x} sctl {:#x} refm {:#x} refm_bf {:#x} render {:#x} shader {:#x} zinfo {:#x} sinfo {:#x} t {:x?}", c(0x28008), c(0x28800), c(0x2842C), c(0x28430), c(0x28434), c(0x28000), c(0x2880C), c(0x28040), c(0x28044), t);
+                            }
+                            return Err(e);
+                        }
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });

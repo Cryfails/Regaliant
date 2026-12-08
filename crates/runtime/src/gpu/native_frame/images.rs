@@ -1077,7 +1077,7 @@ fn diag11(line: impl FnOnce() -> String) {
     if *ON.get_or_init(|| std::env::var_os("DS_DESC11_DIAG").is_some()) {
         let line = line();
         let mut d = DIAG11.lock();
-        if d.len() < 900 && !d.contains(&line) {
+        if d.len() < 3000 && !d.contains(&line) {
             d.push(line);
         }
     }
@@ -2886,7 +2886,9 @@ impl NativeImages {
             // A texture is made by its first read: its holes are named now.
             named_any = !names.is_empty();
             let names = defer_dcc_hole(names, defer_dcc);
-            diag11(|| format!("diag11 event {:#x} texture made, holes named {} {:?}", p.base, name_holes, names));
+            if !names.is_empty() {
+                diag11(|| format!("diag11 event {:#x} texture made, holes named {} {:?}", p.base, name_holes, names));
+            }
             if name_holes {
                 if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
                     self.ledger.named.insert(p.base);
@@ -4760,7 +4762,11 @@ impl ImageStore for NativeImages {
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete);
+        if let Some((n, l, refused)) = r {
+            diag11(|| format!("diag11 read {image:#x} {n} level {l} refused-writer {refused}: {:?} {:?} {}x{} L{} created_holes {} prior_shape_wrote {} incomplete {} native_made {} saved_gpu {} pending {:?} recorded {} partners {:x?}", e.made, e.format, e.width, e.height, e.layers, e.created_holes, e.prior_shape_wrote, e.incomplete, e.native_made, e.saved_gpu, e.pending, self.ledger.is_recorded(image), self.overlap.get(&image)));
+        }
+        r
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {

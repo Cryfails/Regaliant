@@ -1998,11 +1998,53 @@ pub fn rb_census_on() -> bool {
 /// (caller, owner) -> [calls, bytes] since the last reset.
 static RB_CENSUS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u8), [u64; 2]>>> = parking_lot::Mutex::new(None);
 
+/// The live engine's rule for a CPU read of GPU output at the readback helper (eboot+0x909970): the range the helper reads is the V#'s
+/// own (`base + offset`, `min(size, stride * records - offset)`, the helper's bound as `rb_census_hook` and `rb_observe_hook` read it),
+/// and the read is answered only after the readers have taken every earlier submission and the range's pending writers are done
+/// (`live::Hooks::wait_for_writers`); a newest writer that was refused or skipped, an unknown writer, a timeout or a reader that cannot
+/// catch up is a STOP (`live::refuse_cpu_read`). Nothing without a live engine (one `OnceLock` read). A V# that cannot be read, or whose
+/// bound does not fit the helper's 32-bit product, names no range: counted (`readback_range_unresolved`, a named gap), not checked.
+pub(crate) fn rb_live_check(vs: u64, size: u64, off: u64) {
+    use crate::gpu::native_frame::live;
+    if !live::installed() {
+        return;
+    }
+    let (Some(w0), Some(w2)) = (rd64(vs), rd64(vs.wrapping_add(8))) else {
+        live::READ_RANGE_UNRESOLVED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let base = w0 & 0xFFFF_FFFF_FFFF;
+    let stride = (w0 >> 48) & 0x3FFF;
+    let records = w2 & 0xFFFF_FFFF;
+    let total = stride.max(1) * records;
+    if total > u64::from(u32::MAX) || base.checked_add(off).is_none() {
+        live::READ_RANGE_UNRESOLVED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let n = if off < total { size.min(total - off) } else { 0 };
+    if n == 0 {
+        return;
+    }
+    let start = base + off;
+    match live::wait_for_writers(start, n) {
+        Some(live::Wait::NoWriter | live::Wait::Done) | None => {}
+        Some(stop) => live::refuse_cpu_read(0x909970, start, n, stop),
+    }
+}
+
+/// The title-fix hook of a live boot at the readback helper's entry (`rb_live_check`; installed only when no observation or census
+/// hook holds the site: those call the same check).
+pub(crate) extern "sysv64" fn rb_live_hook(regs: *const u64, _arg: u32) {
+    let r = |i: usize| unsafe { *regs.add(i) };
+    rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF);
+}
+
 /// The hook at the readback helper's entry (eboot+0x909970: rdi the V#,
 /// esi the size, ecx the offset, [rsp] the return address).
 pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let (vs, size, off, rsp) = (r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
+    rb_live_check(vs, size, off);
     let (Some(w0), Some(w2)) = (rd64(vs), rd64(vs + 8)) else { return };
     let base = w0 & 0xFFFF_FFFF_FFFF;
     let stride = (w0 >> 48) & 0x3FFF;
@@ -2022,6 +2064,10 @@ pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
 pub(crate) extern "sysv64" fn rb_observe_hook(regs: *const u64, _arg: u32) {
     use crate::gpu::native_observe::{self as obs, Tag, U, code::{disposition, kind}, upper, visibility as vis};
 
+    {
+        let r = |i: usize| unsafe { *regs.add(i) };
+        rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF);
+    }
     if !obs::capture(obs::group::VISIBILITY) {
         return;
     }

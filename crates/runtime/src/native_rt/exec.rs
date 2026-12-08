@@ -2356,6 +2356,21 @@ fn lean_loads() -> bool {
     *V.get_or_init(|| std::env::var("DS_NATIVE_LEAN_LOADS").ok().as_deref() != Some("0"))
 }
 
+/// Whether program `hash` counts its instructions' executions (`Spec::exec_counts`,
+/// `DS_NATIVE_COUNT_PROGS=<hash>+...`, diagnosis: read by `native counts`).
+fn counted(hash: u64) -> bool {
+    static SET: OnceLock<Vec<u64>> = OnceLock::new();
+    SET.get_or_init(|| std::env::var("DS_NATIVE_COUNT_PROGS").unwrap_or_default().split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()).contains(&hash)
+}
+
+/// `native counts` (control): the execution counts so far (`Spec::exec_counts`) taken at the
+/// executor's next flip into `exec-counts-<flip>.tsv` in the run folder, and started again.
+pub fn request_counts() {
+    COUNTS_REQ.store(true, Ordering::Relaxed);
+}
+
+static COUNTS_REQ: AtomicBool = AtomicBool::new(false);
+
 /// A compute pipeline's spec (`Run::pipe_spec`; the preparation's, `build_prepared`).
 pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, partitioned: bool) -> rdna::translate::Spec {
     let mut spec = prog.spec.clone();
@@ -2371,6 +2386,9 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     // or per lane read whole, on by default since 2026-12-08; `DS_NATIVE_LEAN_LOADS=0` the
     // earlier form, for A/Bs.)
     spec.lean_loads = lean_loads();
+    // (Diagnosis: the programs `DS_NATIVE_COUNT_PROGS` names count their instructions'
+    // executions, `Spec::exec_counts`, read by `native counts`.)
+    spec.exec_counts = counted(prog.hash);
     // (Alone mode's exact write-backs: its stores set their dwords' bits, NATIVE-DESIGN.md 7k.)
     exact_marks(&mut spec, partitioned);
     spec
@@ -3354,7 +3372,9 @@ fn nolock_for(hash: u64) -> bool {
 /// each run; `nolod`, `Spec::lod_stats` off, a bound, the title's streaming feedback not counted
 /// while on; `nolock`, `Spec::lockstep_off`, a bound; `nonest`, `Spec::dom_nest` off;
 /// `smemwide`, `Spec::smem_wide`, scalar buffer loads read whole where they lie inside; `nolean`,
-/// `Spec::lean_loads` off, the scalar loads as before 2026-12-08). Each form
+/// `Spec::lean_loads` off, the scalar loads as before 2026-12-08; `noperlane`, `Spec::per_lane`
+/// and `Spec::lane_votes` off, main's per-lane programs translated in the form their code gives,
+/// as one subgroup where lockstep mode takes them). Each form
 /// a pipeline of its own (`FORM_KEY`), made at its first use: a run uses every form once first.
 pub static AB_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The dispatches made through those forms.
@@ -3388,7 +3408,11 @@ fn apply_form(spec: &mut rdna::translate::Spec, n: u8) {
             "nonest" => spec.dom_nest = false,
             "smemwide" => spec.smem_wide = true,
             "nolean" => spec.lean_loads = false,
-            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide, nolean)"),
+            "noperlane" => {
+                spec.per_lane = false;
+                spec.lane_votes = false;
+            }
+            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide, nolean, noperlane)"),
         }
     }
 }
@@ -15970,6 +15994,9 @@ impl Run {
                 if GPROF_REQ.swap(false, Ordering::Relaxed) {
                     GPROF_AT.store(self.flips + 2, Ordering::Relaxed);
                 }
+                if COUNTS_REQ.swap(false, Ordering::Relaxed) {
+                    self.counts_report();
+                }
                 let gp = gpu_profile_flip();
                 if gp != 0 && self.flips + 1 == gp {
                     if let Err(e) = self.ex.gprof_begin() {
@@ -18652,6 +18679,32 @@ impl Run {
         self.stats.draws += 1;
         self.stats.t_draws += t0.elapsed();
         Ok(())
+    }
+
+    /// `native counts`: the execution counts since the last take (`Spec::exec_counts`), each slot
+    /// with any to `exec-counts-<flip>.tsv` (the instruction's address, the subgroups' executions,
+    /// their lanes; the counted programs' slots overlap: count one program at a time).
+    fn counts_report(&mut self) {
+        let v = match self.ex.counts_take(true) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::warn!("native exec: the execution counts not read: {e}");
+                return;
+            }
+        };
+        let mut t = String::from("pc\tsubgroups\tlanes\n");
+        let (mut n, mut sum) = (0u64, 0u64);
+        for (k, c) in v.chunks(2).enumerate() {
+            if c[0] != 0 || c[1] != 0 {
+                t.push_str(&format!("{:#x}\t{}\t{}\n", 4 * k, c[0], c[1]));
+                n += 1;
+                sum += c[0] as u64;
+            }
+        }
+        if let Some(dir) = crate::run_dir() {
+            let _ = std::fs::write(dir.join(format!("exec-counts-{}.tsv", self.flips)), t);
+        }
+        crate::info!("native exec: execution counts to flip {}: {n} instructions ran, {sum} subgroup executions (form {})", self.flips, AB_FORM.load(Ordering::Relaxed));
     }
 
     /// The GPU profile's report (`gpu_profile_flip`): its time by kind of command and the programs

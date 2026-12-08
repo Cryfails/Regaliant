@@ -3303,6 +3303,37 @@ fn lod_stats_ptr(tr: &mut T, stats: Option<Word>, idx: Word) -> R<Word> {
     e(tr.b.convert_u_to_ptr(pt, None, a))
 }
 
+/// `Spec::exec_counts` (diagnosis): the instruction at `pc` counts this execution of it by the
+/// subgroup and the lanes that run it, by its subgroup's elected invocation (two atomics a
+/// subgroup and instruction), at slot `pc / 4` past the LOD statistics
+/// (`native::NATIVE_COUNTS_AT`). Call at an instruction's top level (it opens a block).
+pub(super) fn count_exec(tr: &mut T, pc: u32) -> R<()> {
+    let slot = pc / 4;
+    if slot >= super::native::COUNT_SLOTS {
+        return Ok(());
+    }
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    tr.b.capability(spirv::Capability::GroupNonUniform);
+    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
+    let sg = tr.u(spirv::Scope::Subgroup as u32);
+    let one = tr.u(1);
+    let lanes = e(tr.b.group_non_uniform_i_add(u, None, sg, spirv::GroupOperation::Reduce, one, None))?;
+    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+    tr.guarded(el, &mut |tr| {
+        let z = zero_page(tr)?;
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let sem = tr.u(0);
+        let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+        for (k, v) in [(0u64, one), (4, lanes)] {
+            let off = tr.u64c(super::native::NATIVE_COUNTS_AT as u64 + 8 * slot as u64 + k);
+            let a = e(tr.b.i_add(u64t, None, z, off))?;
+            let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+            e(tr.b.atomic_i_add(u, None, p, scope, sem, v))?;
+        }
+        Ok(())
+    })
+}
+
 /// The LOD-statistics count slot of this invocation (`Spec::lod_lean`):
 /// from its position, 8-pixel tiles (pixel stage), its workgroup and wave
 /// (compute), its vertex (vertex stage), so that neighbouring subgroups add

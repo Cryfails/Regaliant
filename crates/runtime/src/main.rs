@@ -857,6 +857,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_gpu_profile();
                         Ok(())
                     }
+                    // (`native counts`: the execution counts of the programs `DS_NATIVE_COUNT_PROGS`
+                    // names, taken at the executor's next flip into the run folder, diagnosis.)
+                    (Some("counts"), _) => {
+                        native_rt::exec::request_counts();
+                        Ok(())
+                    }
                     // (`native dumpframe`: the next frame's images the executor wrote, dumped.)
                     (Some("dumpframe"), _) => {
                         native_rt::exec::request_frame_dump();

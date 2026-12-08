@@ -387,6 +387,11 @@ pub struct Spec {
     /// heaviest compute programs (NATIVE-FINDINGS.md 2026-12-08). Until 2026-12-08 evening only
     /// the programs run as one subgroup took them, which left the lighting program out.
     pub lean_loads: bool,
+    /// Diagnosis (NATIVE-DESIGN.md 10, step 6): each guest instruction counts the subgroup's
+    /// executions of it and their lanes, two dwords a slot by its address past the LOD
+    /// statistics (`native::NATIVE_COUNTS_AT`; the native binding model only), so a program's
+    /// machine code by guest instruction (sassmap.py) can be weighed by what runs.
+    pub exec_counts: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -697,6 +702,9 @@ impl std::hash::Hash for Spec {
         // keyed under the earlier one are not taken for the new form.)
         if self.lean_loads {
             0x4C4E_4C44u32.hash(state);
+        }
+        if self.exec_counts {
+            0x4558_4543u32.hash(state);
         }
     }
 }
@@ -4696,6 +4704,9 @@ fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
         };
         tr.b.line(f, ins.pc, tr.half);
     }
+    if tr.spec.exec_counts && tr.native.is_some() && tr.half == 0 && tr.b.selected_block().is_some() {
+        mem::count_exec(tr, ins.pc)?;
+    }
     translate_one(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
@@ -4910,6 +4921,7 @@ impl Spec {
             dyn_classes,
             smem_wide,
             lean_loads,
+            exec_counts,
         } = self;
         let flags = [
             *wave64,
@@ -4949,6 +4961,7 @@ impl Spec {
             *wave_sg,
             *smem_wide,
             *lean_loads,
+            *exec_counts,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5215,6 +5228,7 @@ impl Spec {
             wave_sg: f(34),
             smem_wide: f(35),
             lean_loads: f(36),
+            exec_counts: f(37),
         })
     }
 }
@@ -5294,6 +5308,7 @@ mod tests {
         s.wave_sg = b();
         s.smem_wide = b();
         s.lean_loads = b();
+        s.exec_counts = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5388,6 +5403,7 @@ mod tests {
             wave_sg: false,
             smem_wide: false,
             lean_loads: false,
+            exec_counts: false,
         }
     }
 

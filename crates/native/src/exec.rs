@@ -359,6 +359,11 @@ const LOD_MIN_BYTES: u64 = 256 * 4;
 /// GetLodStats readback slots (as main's `lodstats::RING`).
 pub const LOD_SLOTS: u64 = 16;
 const _: () = assert!(ZERO_BYTES == rdna::translate::native::NATIVE_LOD_STATS_AT as u64);
+/// The execution counts past the LOD statistics (`Spec::exec_counts`, diagnosis: two dwords a
+/// slot, `rdna::translate::native::COUNT_SLOTS` slots), zero at the start and read back by
+/// `counts_take`.
+pub const COUNTS_BYTES: u64 = rdna::translate::native::COUNT_SLOTS as u64 * 8;
+const _: () = assert!(ZERO_BYTES + LOD_STATS_BYTES == rdna::translate::native::NATIVE_COUNTS_AT as u64);
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
@@ -1893,7 +1898,7 @@ impl Exec {
         let staging = gpu.buffer(staging_bytes(), true)?;
         // (In video memory: the LOD statistics' atomics past it. Zeroed, and the statistics started,
         // by the first command buffer, `cb_in`.)
-        let zero = gpu.buffer(ZERO_BYTES + LOD_STATS_BYTES, false)?;
+        let zero = gpu.buffer(ZERO_BYTES + LOD_STATS_BYTES + COUNTS_BYTES, false)?;
         let lod_rb = gpu.buffer(LOD_SLOTS * LOD_STATS_BYTES, true)?;
         let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true)?;
         let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true)?;
@@ -3362,6 +3367,7 @@ impl Exec {
                 d.cmd_fill_buffer(cb, self.zero.buffer, 0, ZERO_BYTES, 0);
                 d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES, LOD_MIN_BYTES, 15);
                 d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES + LOD_MIN_BYTES, LOD_STATS_BYTES - LOD_MIN_BYTES, 0);
+                d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES + LOD_STATS_BYTES, COUNTS_BYTES, 0);
             }
             self.zero_ready = true;
         }
@@ -4270,6 +4276,34 @@ impl Exec {
         self.need_full();
         self.stats.copies += 1;
         Ok(())
+    }
+
+    /// The execution counts so far (`Spec::exec_counts`, diagnosis): copied after the work recorded
+    /// so far into a host buffer, waited for (all of the executor's work), read, and with `reset`
+    /// started again. Two dwords a slot: the subgroups' executions of the instruction at 4 * slot
+    /// and their lanes.
+    pub fn counts_take(&mut self, reset: bool) -> Result<Vec<u32>, String> {
+        let rb = self.gpu.buffer(COUNTS_BYTES, true)?;
+        let r = (|| {
+            self.need_full();
+            let cb = self.cb()?;
+            unsafe {
+                let d = &self.rc;
+                d.cmd_copy_buffer(cb, self.zero.buffer, rb.buffer, &[vk::BufferCopy { src_offset: ZERO_BYTES + LOD_STATS_BYTES, dst_offset: 0, size: COUNTS_BYTES }]);
+                if reset {
+                    d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[]);
+                    d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES + LOD_STATS_BYTES, COUNTS_BYTES, 0);
+                }
+                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &mb, &[], &[]);
+            }
+            self.need_full();
+            self.wait_idle()?;
+            let n = (COUNTS_BYTES / 4) as usize;
+            Ok(unsafe { std::slice::from_raw_parts(rb.ptr as *const u32, n) }.to_vec())
+        })();
+        self.gpu.free_buffer(rb);
+        r
     }
 
     /// The host address of readback slot `slot`'s words (`lod_stats_copy`; `LOD_STATS_BYTES` of

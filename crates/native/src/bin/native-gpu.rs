@@ -50,7 +50,7 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,perlane,votes] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,perlane,votes,counts] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
 //!   subgroup, `nest`: blocks nested by dominators as the runtime has them, `lean`: the lean
@@ -853,6 +853,11 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     // (`depth`: compared images bound to depth views, the runtime's variant there.)
                     if has("depth") {
                         native::compile::compare_on_depth(&mut q);
+                    }
+                    // (`counts`: the instructions' executions counted, `Spec::exec_counts`, the
+                    // runtime's `DS_NATIVE_COUNT_PROGS`.)
+                    if has("counts") {
+                        q.spec.exec_counts = true;
                     }
                     let (out, _) = match native::compile::compile(&q) {
                         Ok(x) => x,

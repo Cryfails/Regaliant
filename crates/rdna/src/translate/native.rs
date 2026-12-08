@@ -277,6 +277,12 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
 /// larger), copies them out at the title's GetLodStats and starts them again.
 pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
 
+/// `Spec::exec_counts` (diagnosis): the execution counts past the LOD statistics, two dwords a
+/// slot (the subgroup's executions of the instruction at 4 * slot, and their lanes).
+pub const NATIVE_COUNTS_AT: u32 = NATIVE_LOD_STATS_AT + super::LOD_STATS_DWORDS * 4;
+/// Instructions past these slots' addresses (64 KiB of code) are not counted.
+pub const COUNT_SLOTS: u32 = 16384;
+
 /// Native translations of programs that sample with `Spec::lod_stats`: [measuring, pixel stages
 /// left without the statistics as their tests run after them] (diagnosis).
 pub static LOD_TRANSLATIONS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];

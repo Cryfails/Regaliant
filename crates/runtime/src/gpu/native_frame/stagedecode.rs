@@ -805,9 +805,10 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
 /// The spec of a vertex stage of the game's own shader file (no draw): the engine's options and the device as a draw's
 /// stage has them, the stage's own user data count and wave size, and its form (`instance_slot`: the plain form, or the
 /// base-instance form of an indirect draw, which takes the start instance from user SGPR `NGG_USER_BASE + slot`).
-pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, wave64: bool, instance_slot: Option<u8>) -> Spec {
+pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool, instance_slot: Option<u8>) -> Spec {
     let mut spec = common_spec_of(device, StageKind::Vertex);
     spec.user_sgprs = user_sgprs;
+    spec.cs_rsrc2 = trap_present;
     spec.user_base = NGG_USER_BASE;
     spec.wave64 = wave64;
     spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + u16::from(k));
@@ -819,11 +820,12 @@ pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, wave64: bo
 /// export format names its own, the 32-bit ones the render target's), the interpolants, the early test bit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn file_pixel_spec(
-    device: &DeviceFacts, user_sgprs: u16, wave64: bool, input_addr: u32, early_tests: bool, export_formats: u32,
+    device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool, input_addr: u32, early_tests: bool, export_formats: u32,
     classes: [u8; 8], ps_inputs: Vec<PsInput>,
 ) -> Spec {
     let mut spec = common_spec_of(device, StageKind::Fragment);
     spec.user_sgprs = user_sgprs;
+    spec.cs_rsrc2 = trap_present;
     spec.user_base = 0;
     spec.wave64 = wave64;
     spec.ps_input_addr = input_addr;
@@ -1206,6 +1208,7 @@ impl NativeStages {
         let rsrc2 = sh(regs, GS_RSRC2);
         let mut spec = self.common_spec(StageKind::Vertex);
         spec.user_sgprs = user_count(rsrc2);
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
@@ -1220,6 +1223,7 @@ impl NativeStages {
         let in_control = ctx(SPI_PS_IN_CONTROL);
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
+        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
@@ -1806,7 +1810,7 @@ mod tests {
     #[test]
     fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_slice_is_checked() {
         // (unproven, unguarded)
-        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded };
+        let facts = |dims: &[u8], unproven: bool, unguarded: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_unproven: unproven, slice_unguarded: unguarded, atomic: None };
         let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
         let run = |dim, f, ring| {
             let mut r = spec(dim);

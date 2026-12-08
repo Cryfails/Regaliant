@@ -2683,6 +2683,17 @@ impl DrawLane {
         }
     }
 
+    /// [`super::compute::serve_images`] for a range a draw reads through a buffer (an index range, an indirect argument record, a stage's
+    /// V# or pointer): the copy and the kernel cannot be recorded inside a rendering instance, so one that is open ends first, and only when
+    /// a sync is owed (`ImageStore::guest_sync_owed`, one sorted lookup).
+    fn serve_images(&mut self, cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
+        if r.len == 0 || !cx.images.guest_sync_owed(cx.io.arena, r) {
+            return Ok(());
+        }
+        self.pause_group();
+        super::compute::serve_images(cx, r)
+    }
+
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
             if g.rendering {
@@ -2817,7 +2828,7 @@ impl DrawLane {
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
-    fn plan_offset(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -2835,7 +2846,9 @@ impl DrawLane {
         }
         index_state_ok(regs, width)?;
         let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let range = GuestRange { base, len: u64::from(count) * width };
+        self.serve_images(cx, range)?;
+        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -2843,7 +2856,7 @@ impl DrawLane {
     /// `radv_cs_emit_draw_indexed_packet` writes it as `max_index_count, index_va, index_va >> 32, index_count`, and the
     /// initiator `DI_SRC_SEL_DMA` | NOT_EOP): the same checks as `plan_offset` over an index base the packet carries itself. A
     /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
-    fn plan_index2(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -2861,7 +2874,9 @@ impl DrawLane {
             return Ok(None);
         }
         index_state_ok(regs, width)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let range = GuestRange { base, len: u64::from(count) * width };
+        self.serve_images(cx, range)?;
+        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -2958,9 +2973,14 @@ impl DrawLane {
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
+        let args_range = GuestRange { base: args_base, len: args_len };
+        self.serve_images(cx, args_range)?;
+        let args = place(cx, args_range, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
         let count_word = match count_addr {
-            Some(a) => Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?),
+            Some(a) => {
+                self.serve_images(cx, GuestRange { base: a, len: 4 })?;
+                Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?)
+            }
             None => None,
         };
         let index = if indexed {
@@ -2968,6 +2988,7 @@ impl DrawLane {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
+            self.serve_images(cx, range)?;
             Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
         } else {
             None
@@ -3823,10 +3844,7 @@ impl DrawLane {
                         match io.resources.get(p.img) {
                             Some(Resolved::Image(t)) if p.plain => stage_jobs.push(Job::sampler_mapped(g.words.clone(), p.at as u32, expect, Some(&t.raw))),
                             Some(Resolved::ImageTable(entries)) if p.plain => {
-                                for k in 0..tr::IMAGE_TABLE_LEN as usize {
-                                    let t = entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw);
-                                    stage_jobs.push(Job::sampler_mapped(g.words.clone(), (p.at + k) as u32, expect, t));
-                                }
+                                stage_jobs.extend(resolve::sampler_table_jobs(&g.words, expect, (0..tr::IMAGE_TABLE_LEN as usize).map(|k| ((p.at + k) as u32, entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw)))));
                             }
                             Some(Resolved::Image(_) | Resolved::ImageTable(_)) => {}
                             _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
@@ -3836,17 +3854,11 @@ impl DrawLane {
                 // A sampler the device reads that has its own bind row (one image resource): its sampler object carries the mapping that image's
                 // view needs, looked up under the mapped key (`Job::sampler_mapped`); an image whose T# the device reads gives none to look up.
                 let smap = if g.kind == resolve::Kind::Sampler && !io.paired(program.bindless, g.res) {
-                    let mut imgs: Vec<usize> = io.sample_uses.iter().filter(|u| u.1 == g.res).map(|u| u.0).collect();
-                    imgs.sort_unstable();
-                    imgs.dedup();
-                    match imgs.as_slice() {
-                        [] => None,
-                        [img] => match io.resources.get(*img) {
-                            Some(Resolved::Image(t)) => Some(&t.raw),
-                            _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
-                        },
-                        _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
-                    }
+                    let imgs: Vec<usize> = io.sample_uses.iter().filter(|u| u.1 == g.res).map(|u| u.0).collect();
+                    resolve::sampler_view(imgs, |img| match io.resources.get(img) {
+                        Some(Resolved::Image(t)) => Some(t.raw),
+                        _ => None,
+                    })?
                 } else {
                     None
                 };
@@ -3866,7 +3878,7 @@ impl DrawLane {
                         match (g.kind, g.written) {
                             (resolve::Kind::Image, true) => Job::storage_image(g.words.clone(), out, expect),
                             (resolve::Kind::Image, false) => Job::image(g.words.clone(), out, expect),
-                            _ => Job::sampler_mapped(g.words.clone(), out, expect, smap),
+                            _ => Job::sampler_mapped(g.words.clone(), out, expect, smap.as_ref()),
                         }
                     }
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),
@@ -4260,6 +4272,11 @@ impl DrawLane {
                             }
                             null_buffer()
                         } else {
+                            // (Read through a descriptor over an image's memory: its guest bytes are put in the arena first. No rendering
+                            // instance is open here: the draw begins a group.)
+                            if io.is_read(res) {
+                                self.serve_images(cx, r)?;
+                            }
                             cx.io.arena.locate(r)?
                         };
                         g.buffers.push(((r.base, r.len), placed));
@@ -4481,8 +4498,9 @@ const STAND_IN_EXTENT_MAX: u64 = 1 << 27;
 fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool) {
     let mut found: Vec<u64> = Vec::new();
     // The longest range from the base the arena places in one buffer (a range grows by dwords; the run is contiguous).
-    let run_at = |cx: &Ctx<'_>, base: u64| {
-        let (mut lo, mut hi) = (0u64, STAND_IN_EXTENT_MAX / 4);
+    // `cap` ends it early (a pointer read by address stops where the memory stops being the arena's).
+    let run_at = |cx: &Ctx<'_>, base: u64, cap: u64| {
+        let (mut lo, mut hi) = (0u64, (STAND_IN_EXTENT_MAX / 4).min(cap / 4));
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
             if cx.io.arena.locate(GuestRange { base, len: mid * 4 }).is_ok() {
@@ -4510,7 +4528,7 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                         if let Some(n) = io.proven_reach(i, v) {
                             runs.push((i, n));
                         } else if ring && io.names_unchecked(i) {
-                            runs.push((i, run_at(cx, v.base) * 4));
+                            runs.push((i, run_at(cx, v.base, u64::MAX) * 4));
                         }
                     }
                 }
@@ -4523,7 +4541,9 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         }
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
-            let lo = run_at(cx, *base);
+            // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
+            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
+            let lo = run_at(cx, *base, cap);
             if lo > 0 {
                 *extent = Some(lo * 4);
                 if !by_address {

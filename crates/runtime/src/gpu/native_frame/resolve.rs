@@ -301,6 +301,25 @@ impl Job {
     }
 }
 
+/// The jobs of a device-read S# used with the entries of an image table: one for each (row dword, the entry's T# or None for an entry
+/// the CPU holds no T# of), each under the mapping its own view needs (`Job::sampler_mapped`).
+pub fn sampler_table_jobs<'a>(words: &[Src], binding: u32, rows: impl IntoIterator<Item = (u32, Option<&'a [u32; 8]>)>) -> Vec<Job> {
+    rows.into_iter().map(|(out, t)| Job::sampler_mapped(words.to_vec(), out, binding, t)).collect()
+}
+
+/// The one view a device-read S# with its own bind row is used with: the T# of the image resources (`imgs`, repeats allowed) that sample it.
+/// None: it samples no image. An image whose T# `t_of` cannot give (the device reads it) is `sampler_border_map_gpu_resolved`, and more than
+/// one image is `sampler_border_fixed_layout` (one sampler object cannot carry two mappings).
+pub fn sampler_view(mut imgs: Vec<usize>, t_of: impl Fn(usize) -> Option<[u32; 8]>) -> Result<Option<[u32; 8]>, &'static str> {
+    imgs.sort_unstable();
+    imgs.dedup();
+    match imgs.as_slice() {
+        [] => Ok(None),
+        [img] => t_of(*img).map(Some).ok_or(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+        _ => Err(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT),
+    }
+}
+
 /// The words of `job` as the kernel reads them, for the command `seq` of `queue` (the ring entries name it). Err: a chain the
 /// record cannot hold.
 pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u32>, &'static str> {
@@ -980,6 +999,41 @@ mod tests {
         assert_eq!(Key::ssharp(&[1, 2, 3, 4], false, Some((0x1a4, false))).words[4], both.out2);
     }
 
+    /// The three places a device-read S# job is made carry the view's mapping the same way: a draw's or a dispatch's own bind row (`sampler_view`:
+    /// the one image the S# samples), a pair row for an image (`Job::sampler_mapped`) and the entries of an image table
+    /// (`sampler_table_jobs`: each entry its own T#, an entry with none the plain job). The integer class flag reaches the job (and so the key,
+    /// `a_device_read_sampler_job_carries_its_views_mapping`) for an S# of every border-reading clamp mode.
+    #[test]
+    fn a_device_read_sampler_job_carries_its_views_mapping_in_a_draw_a_dispatch_and_a_table() {
+        use rdna::kernels::{JOB_FLAG_BORDER_INT, JOB_FLAG_BORDER_MAP};
+        let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+        let words = || vec![Src::Known(1), Src::Known(2), Src::Known(3), Src::Known(4)];
+        let (id_f, swz_f, id_i, swz_i) = (t(0xfac, 1), t(0x1a4, 1), t(0xfac, 5), t(0x1a4, 5));
+        // An image table: entries 0 (identity float), 1 (swizzled integer), 2 (none), 3 (identity integer); one job per row, each its own view's.
+        let entries = [Some(id_f), Some(swz_i), None, Some(id_i)];
+        let rows = entries.iter().enumerate().map(|(k, e)| (10 + k as u32, e.as_ref()));
+        let jobs = sampler_table_jobs(&words(), 7, rows);
+        assert_eq!(jobs.len(), 4);
+        for (k, e) in entries.iter().enumerate() {
+            assert_eq!(jobs[k], Job::sampler_mapped(words(), 10 + k as u32, 7, e.as_ref()), "entry {k}");
+        }
+        assert_eq!(jobs[0].flags, 0, "an identity float view needs nothing");
+        assert_eq!(jobs[1].flags, JOB_FLAG_BORDER_MAP | JOB_FLAG_BORDER_INT);
+        assert_eq!(jobs[2].flags, 0, "no T#: the plain job");
+        assert_eq!(jobs[3].flags, JOB_FLAG_BORDER_INT);
+        assert!(sampler_table_jobs(&words(), 7, std::iter::empty()).is_empty());
+        // The bind row of a sampler: the one image it samples (listed twice is one), none, the device's own T# (not known), two images.
+        let view = |imgs: Vec<usize>| sampler_view(imgs, |i| [None, Some(swz_f), Some(id_i)].get(i).copied().flatten());
+        assert_eq!(view(vec![]), Ok(None));
+        assert_eq!(view(vec![1, 1]), Ok(Some(swz_f)));
+        assert_eq!(view(vec![2]), Ok(Some(id_i)));
+        assert_eq!(view(vec![0]), Err("sampler_border_map_gpu_resolved"));
+        assert_eq!(view(vec![1, 2]), Err("sampler_border_fixed_layout"));
+        let one = view(vec![2]).unwrap();
+        assert_eq!(Job::sampler_mapped(words(), 3, 1, one.as_ref()).flags, JOB_FLAG_BORDER_INT);
+        assert_eq!(Job::sampler_mapped(words(), 3, 1, view(vec![]).unwrap().as_ref()), Job::sampler(words(), 3, 1));
+    }
+
     #[test]
     fn a_range_is_found_in_one_run_only() {
         let r = runs();
@@ -1226,7 +1280,10 @@ mod tests {
         // The S#s (B + 0x40 + 0x10 * j): opaque black without border addressing, opaque black with it, transparent black with it, transparent
         // black without it, a custom border with it.
         let clamp = 6 | 6 << 3 | 6 << 6;
-        let ss: [[u32; 4]; 5] = [[0x11, 0, 0, 1 << 30], [clamp | 0x22, 0, 0, 1 << 30], [clamp | 0x33, 0, 0, 0], [0x44, 0, 0, 0], [clamp | 0x55, 0, 0, 3 << 30]];
+        // Then the S#s whose clamp modes the card cannot serve (4 ClampHalfBorder, 5 MirrorOnceHalfBorder, 7 MirrorOnceBorder: no sampler object of them
+        // is ever made, so none is registered under any key): they read the border, so an integer view looks under the INT key and misses.
+        // (Each S# is told apart by its word 1, the lods: word 0 holds the clamp modes, which a lookup reads.)
+        let ss: [[u32; 4]; 8] = [[0, 0x11, 0, 1 << 30], [clamp, 0x22, 0, 1 << 30], [clamp, 0x33, 0, 0], [0, 0x44, 0, 0], [clamp, 0x55, 0, 3 << 30], [4, 0x66, 0, 0], [5 << 3, 0x77, 0, 0], [7 << 6, 0x88, 0, 0]];
         for (j, s) in ss.iter().enumerate() {
             put(bp, 0x10 + 4 * j, s);
         }
@@ -1244,13 +1301,14 @@ mod tests {
             tb.test_key(reg(&ss[2], None, 0), v(25));
             tb.test_key(reg(&ss[3], None, 0), v(26));
             tb.test_key(reg(&ss[4], None, 0), v(27));
+            // (The unservable ones are registered under nothing: only their lookups under the INT key are asked.)
         }
         assert_eq!(Key::ssharp(&ss[1], false, Some((0x1a4 | BORDER_INT, false))).words[4], border_word((0x1a4 | BORDER_INT, false)));
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |j: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(0x10 * j + 4 * k)] });
         let job = |j: u32, out: u32, t: Option<&[u32; 8]>| Job { block: (block, 0), ..Job::sampler_mapped((0..4).map(|k| word(j, k)).collect(), out, 0, t) };
         // (S#, view, the slot the lookup must take).
-        let cases: [(u32, Option<&[u32; 8]>, u32); 12] = [
+        let cases: [(u32, Option<&[u32; 8]>, u32); 18] = [
             (0, None, 20),
             (0, Some(&id_f), 20),
             (0, Some(&swz_f), 21),
@@ -1263,6 +1321,12 @@ mod tests {
             (3, Some(&swz_i), 26),
             (4, Some(&id_i), 27),
             (0, Some(&swz_i), 21),
+            (5, Some(&id_i), 0),
+            (6, Some(&id_i), 0),
+            (7, Some(&id_i), 0),
+            (5, Some(&id_f), 0),
+            (6, None, 0),
+            (7, Some(&swz_f), 0),
         ];
         let jobs: Vec<Job> = cases.iter().enumerate().map(|(i, (j, t, _))| job(*j, i as u32, *t)).collect();
         let cb = rec.cmd();

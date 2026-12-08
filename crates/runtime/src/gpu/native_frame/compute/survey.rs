@@ -240,8 +240,18 @@ impl SeamCompute {
                             if replay && res.read && placed.range.len > 0 && cx.unrun.covers(placed.range) {
                                 out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, cx.unrun.roots_or_unknown(placed.range)));
                             }
+                            // A read over an image's memory is served by a sync of the image's guest bytes into the arena
+                            // (`ImageStore::sync_to_arena`): the reason is what that would refuse by, and the save's GPU-image holes it serves
+                            // are no reason.
+                            let owed = res.read && placed.range.len > 0 && cx.images.guest_sync_owed(cx.io.arena, placed.range);
+                            if owed {
+                                if let Some(n) = cx.images.guest_sync_refusal(cx.io.arena, placed.range) {
+                                    out.push(Reason::own(n));
+                                }
+                            }
                             if run_all && !res.written && placed.range.len > 0 {
-                                if let Some(kind) = cx.io.arena.save_hole(placed.range) {
+                                let hole = cx.io.arena.save_hole(placed.range).filter(|k| !owed || !crate::gpu::native_frame::images::is_gpu_kind(k));
+                                if let Some(kind) = hole {
                                     if !covered(&self.written, placed.range) {
                                         out.push(Reason::own(crate::gpu::native_frame::draw::save_kind_name(kind)));
                                     }

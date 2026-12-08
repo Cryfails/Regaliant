@@ -32,6 +32,7 @@
 #![allow(dead_code)]
 
 mod envelope;
+mod guestsync;
 mod sheet;
 mod standin;
 
@@ -131,6 +132,17 @@ pub mod name {
     /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
     /// device's copy of the memory is not the one true contents.
     pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
+    /// A buffer reader meets memory whose newest bytes are an image's, and the image's guest-layout bytes cannot be given exactly: the
+    /// memory is DCC, HTILE, FMASK/CMASK or MSAA-metadata compressed and no recorded decompress made it plain (the console's compressor
+    /// produced those bytes; the engine cannot reproduce them).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED: &str = "image_guest_bytes_compressed";
+    /// A buffer reader meets memory the save names GPU-image memory (`gpu_image_contents`, a target's contents) at a base no image of the
+    /// store covers yet, so no layout (swizzle, pitch, mip chain) says where its texels lie: the save's `gimg` lines carry none.
+    pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
+    /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
+    pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
+    pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -511,11 +523,18 @@ pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
     }
 }
 
-/// Whether the S# addresses outside the texture with the border colour (CLAMP_BORDER, 6, on any of its three axes; RDNA2 ISA S# word 0, CLAMP_X
-/// bits 2:0, CLAMP_Y 5:3, CLAMP_Z 8:6). Vulkan (`VkSamplerCreateInfo::borderColor`): the border colour is read only for `VK_SAMPLER_ADDRESS_MODE_
-/// CLAMP_TO_BORDER`, so the class of the border matters only then.
+/// Whether the S# addresses with the border colour on any of its three axes: a clamp mode of 4 to 7 (RDNA2 ISA Table 46, S# word 0, CLAMP_X
+/// bits 2:0, CLAMP_Y 5:3, CLAMP_Z 8:6: 0 Wrap, 1 Mirror, 2 ClampLastTexel, 3 MirrorOnceLastTexel, 4 ClampHalfBorder, 5 MirrorOnceHalfBorder,
+/// 6 ClampBorder, 7 MirrorOnceBorder). Mesa's `si_tex_wrap` (AMD-authored, radeonsi) makes the same four the modes that take the border
+/// colour: `is_wrap_mode_legal` lists `PIPE_TEX_WRAP_CLAMP` (-> CLAMP_HALF_BORDER), `_CLAMP_TO_BORDER` (-> CLAMP_BORDER), `_MIRROR_CLAMP`
+/// (-> MIRROR_ONCE_HALF_BORDER) and `_MIRROR_CLAMP_TO_BORDER` (-> MIRROR_ONCE_BORDER) together. The Vulkan wrapping operation (spec,
+/// "Wrapping Operation": only "clamp to border" gives `clamp(i, -1, size)`, every other mode an `i` inside `[0, size - 1]`; "Border
+/// Replacement": "out of bounds texels are replaced with a value based on the image format and the borderColor") reads the border for
+/// `VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER` alone, the only one of the card's modes this gate sees served (`rres_sampler::decode_for` refuses
+/// 4, 5 and 7 by name, `rres_sampler_addr_mode`, before any sampler object exists); the gate names all four, so the class of the border is
+/// decided for every S# that can read one. Cost: three shifts and masks, on the CPU once per S# use and in the resolver kernel once per S#.
 pub fn uses_border(s: &[u32; 4]) -> bool {
-    (0..3).any(|axis| (s[0] >> (3 * axis)) & 7 == 6)
+    (0..3).any(|axis| (s[0] >> (3 * axis)) & 4 != 0)
 }
 
 /// [`border_map`], or the named refusal `sampler_border_custom_mapped` for an S# whose border colour is the custom one (BORDER_COLOR_TYPE 3: the
@@ -1314,9 +1333,18 @@ fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, 
     Some(out)
 }
 
-/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range) and the ledger's recorded writes.
-fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, base: u64, lo: u64, hi: u64) -> bool {
-    surfaces.into_iter().any(|(b, (rb, rl))| b != base && rb < hi && lo < rb.saturating_add(rl) && any_layer(recorded, b))
+/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
+/// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
+/// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
+/// newer than it do not cover the memory it meets.
+fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> bool {
+    surfaces.into_iter().any(|(b, (rb, rl))| {
+        if b == base || rb >= hi || lo >= rb.saturating_add(rl) || !any_layer(recorded, b) {
+            return false;
+        }
+        let stamp = latest.get(&b).copied().unwrap_or(u64::MAX);
+        !buffer_newer(rb.max(lo), rb.saturating_add(rl).min(hi), stamp)
+    })
 }
 
 /// One layer of an image over GPU-written memory, ready for the device detiler: its source in the arena and, for each mip of the view,
@@ -1449,6 +1477,9 @@ struct WriteLedger {
     attempted: BTreeSet<(u64, u32)>,
     /// A (level, layer) work was recorded to.
     recorded: BTreeSet<(u64, u32, u32)>,
+    /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
+    /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
+    latest: BTreeMap<u64, u64>,
     /// A (level, layer) a refused or skipped writer would have written since the last recorded write of it (a recorded
     /// write clears it: that command ran, and the contents are what the commands that ran left).
     refused: BTreeSet<(u64, u32, u32)>,
@@ -1496,6 +1527,7 @@ impl WriteLedger {
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
     fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.latest.insert(base, super::issue::arena::write_stamp());
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -1763,6 +1795,13 @@ pub struct NativeImages {
     alias_last: u64,
     /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
     stand: standin::State,
+    /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
+    /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
+    surf_epoch: u64,
+    /// The sorted index of the surfaces' guest ranges, for the buffer readers' queries (`guestsync`).
+    homes: parking_lot::Mutex<guestsync::Homes>,
+    /// This frame's syncs of image bytes into the arena (`guestsync`): images, layers, guest bytes written.
+    syncs: [u64; 3],
 }
 
 impl Default for NativeImages {
@@ -2246,7 +2285,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2336,7 +2375,7 @@ impl NativeImages {
     /// Parks the image at `base` with its ledger rows. A writer of it overwrote the memory of every image parked before.
     fn park_current(&mut self, base: u64) {
         let wrote = self.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
-        let Some(cur) = self.surfaces.remove(&base) else { return };
+        let Some(cur) = self.surf_remove(&base) else { return };
         let rows = self.ledger.take_rows(base);
         let list = self.parked.entry(base).or_default();
         if wrote {
@@ -2373,7 +2412,7 @@ impl NativeImages {
                 let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
                 self.park_current(base);
                 self.ledger.put_rows(base, p.rows);
-                self.surfaces.insert(base, p.e);
+                self.surf_insert(base, p.e);
                 Ok(None)
             }
             Reshape::Replace(i) => {
@@ -2397,7 +2436,7 @@ impl NativeImages {
             if reshaped.is_some() {
                 if let Some(p) = self.parked.get_mut(&base).and_then(Vec::pop) {
                     self.ledger.put_rows(base, p.rows);
-                    self.surfaces.insert(base, p.e);
+                    self.surf_insert(base, p.e);
                 }
             }
             return Err(why);
@@ -2436,7 +2475,7 @@ impl NativeImages {
 
     /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
     fn retire(&mut self, base: u64) {
-        if let Some(old) = self.surfaces.remove(&base) {
+        if let Some(old) = self.surf_remove(&base) {
             // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
             // fence of the last frame that used it (`bindless::Slots`).
             if let Some(mut table) = super::bindless::existing() {
@@ -2675,7 +2714,7 @@ impl NativeImages {
         if !entry.volume {
             io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
         }
-        self.surfaces.insert(p.base, entry);
+        self.surf_insert(p.base, entry);
         if cleared {
             // A clear of the whole surface wrote every level: the one per-level ledger records them all.
             self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
@@ -3069,12 +3108,15 @@ impl NativeImages {
         Ok((names.into_iter().collect(), uploaded))
     }
 
-    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)`. The arena holds
-    /// buffer writes only, and its written set has no stamps, so which of an image's store and a buffer write is the newer is not
-    /// known; the device's copy of the memory is then not the one true contents (`image_two_homes`). Cost: one pass over the surfaces,
+    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is
+    /// not older than the buffer writes over the part it meets. The arena holds buffer writes only; each carries the stamp of its
+    /// place in the recording order (`arena::write_stamp`), as does each image's latest write (`WriteLedger::latest`). An image write
+    /// older than the buffer writes that cover its overlap with the range was overwritten by them: the device's copy is the one true
+    /// contents there. Any other (newer, or over bytes no buffer wrote, or a buffer write of unknown extent) is `image_two_homes`.
+    /// Cost: one pass over the surfaces, and for each that meets the range one walk of the arena's stamped writes inside the overlap,
     /// once per image made over written memory.
-    fn two_homes(&self, base: u64, lo: u64, hi: u64) -> bool {
-        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, base, lo, hi)
+    fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
+        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, &self.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi)
     }
 
     /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
@@ -3093,7 +3135,7 @@ impl NativeImages {
                 names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
                 continue;
             }
-            if self.two_homes(p.base, start + lo, start + hi) {
+            if self.two_homes(io.arena, p.base, start + lo, start + hi) {
                 names.insert(name::IMAGE_TWO_HOMES.to_string());
                 continue;
             }
@@ -3390,7 +3432,7 @@ impl NativeImages {
     /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
     /// entry): like [`NativeImages::retire`], which sends it to the graveyard, but the caller still needs it.
     fn take_surface(&mut self, base: u64) -> Option<Entry> {
-        let old = self.surfaces.remove(&base)?;
+        let old = self.surf_remove(&base)?;
         self.stencil_of.retain(|_, d| *d != base);
         Some(old)
     }
@@ -3402,7 +3444,7 @@ impl NativeImages {
             if plane == PlaneOf::Depth {
                 self.retire(base);
             }
-            self.surfaces.insert(base, old);
+            self.surf_insert(base, old);
         }
         why
     }
@@ -3525,7 +3567,7 @@ impl NativeImages {
             for b in made {
                 this.retire(*b);
             }
-            this.surfaces.insert(base, old_entry);
+            this.surf_insert(base, old_entry);
             if let Some(sbase) = stencil_at {
                 this.stencil_of.insert(sbase, base);
             }
@@ -3718,7 +3760,7 @@ impl NativeImages {
         if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
-        let Some(old) = self.surfaces.remove(&base) else { return Ok(()) };
+        let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
         let old_layers = old.layers;
@@ -3762,7 +3804,7 @@ impl NativeImages {
             skip_layers: old_layers.min(layers),
         };
         if let Err(e) = self.create(io, plan) {
-            self.surfaces.insert(base, old);
+            self.surf_insert(base, old);
             return Err(e);
         }
         for k in of_old(&self.ledger.recorded) {
@@ -4578,7 +4620,27 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().collect()
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect()
+    }
+
+    fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
+        self.guest_cut_of(arena, base)
+    }
+
+    fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        self.guest_sync_owed_of(arena, r)
+    }
+
+    fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        self.guest_sync_refusal_of(arena, r)
+    }
+
+    fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        self.sync_to_arena_of(io, r)
+    }
+
+    fn guest_syncs(&self) -> (u64, u64) {
+        (self.syncs[0], self.syncs[2])
     }
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
@@ -4816,6 +4878,7 @@ impl ImageStore for NativeImages {
         self.meta = metaclear::Pending::default();
         self.fill_lines.clear();
         self.target_lines.clear();
+        self.syncs = [0; 3];
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

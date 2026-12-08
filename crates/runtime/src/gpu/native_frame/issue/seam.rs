@@ -817,6 +817,9 @@ pub struct ImageUses {
     /// two bindings of the draw read in the two forms, which one view cannot be (`image_view_forms_differ`).
     pub array_form: bool,
     pub plain_form: bool,
+    /// The stage samples or gathers the resource with depth comparison (`images::is_compare_sample`): the image's home is a depth
+    /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
+    pub compared: bool,
 }
 
 impl ImageUses {
@@ -830,6 +833,7 @@ impl ImageUses {
             forms: self.forms | o.forms,
             array_form: self.array_form || o.array_form,
             plain_form: self.plain_form || o.plain_form,
+            compared: self.compared || o.compared,
         }
     }
 }

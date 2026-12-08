@@ -288,10 +288,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -646,7 +646,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
 #[test]
 fn image_op_kinds_by_name() {
     // The kinds only: the forms have their own test (`round3_forms_by_name`).
-    let k = |n: &str| ImageUses { forms: 0, ..envelope::kind_of(Some(n)) };
+    let k = |n: &str| ImageUses { forms: 0, compared: false, ..envelope::kind_of(Some(n)) };
     for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_cl", "image_sample_d"] {
         assert_eq!(k(n), S, "{n}");
     }
@@ -664,6 +664,13 @@ fn image_op_kinds_by_name() {
         assert_eq!(k(n), other, "{n}");
     }
     assert_eq!(envelope::kind_of(None), ImageUses { other: true, forms: envelope::F_OTHER, ..Default::default() });
+    // A depth-comparison sample or gather (the modifier `c`) is a compared use; no other form is.
+    for n in ["image_sample_c", "image_sample_c_l", "image_sample_c_lz", "image_gather4_c", "image_gather4_c_lz_o"] {
+        assert!(envelope::kind_of(Some(n)).compared, "{n}");
+    }
+    for n in ["image_sample", "image_sample_cl", "image_gather4_cl", "image_load", "image_store", "image_get_lod"] {
+        assert!(!envelope::kind_of(Some(n)).compared, "{n}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

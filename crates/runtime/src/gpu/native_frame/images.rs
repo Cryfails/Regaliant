@@ -986,6 +986,12 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
             upload_saved(t, 0..=0, staging, regions);
             ((0..p.layers).collect(), Some((0, 0)))
         }
+        // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its one level as a depth
+        // image does: the same bytes, copied through the depth aspect (`saved_depth_fits`).
+        Some(t) if p.made == Made::Texture && old::is_depth(p.format) && p.levels == 1 && p.depth <= 1 && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
+            upload_saved(t, 0..=0, staging, regions);
+            ((0..p.layers).collect(), Some((0, 0)))
+        }
         Some(t) if p.made != Made::Depth && saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
             // The saved image holds every level the plan has: upload them all, so no view of this image reads a level
             // nothing filled.
@@ -1620,6 +1626,20 @@ struct SurfaceFacts {
 /// image's depth aspect.
 fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
     !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
+}
+
+/// The depth format whose bytes are the colour format's, for an image that is sampled with depth comparison: D16_UNORM holds
+/// 16-bit unorm texels (R16_UNORM's bytes) and D32_SFLOAT 32-bit float texels (R32_SFLOAT's). Vulkan: "VK_FORMAT_D16_UNORM: a
+/// one-component, 16-bit unsigned normalized format that has a single 16-bit depth component", "VK_FORMAT_D32_SFLOAT: a
+/// one-component, 32-bit signed floating-point format that has 32-bits in the depth component"; `vkCmdCopyBufferToImage` on the
+/// depth aspect of either reads those texels as they are (`saved_depth_fits`). The same family `old::Images::depth_family` reads.
+/// Any other colour format has no depth twin: its compare read is the named refusal `compare_on_color_format`.
+fn depth_twin(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::R16_UNORM => Some(vk::Format::D16_UNORM),
+        vk::Format::R32_SFLOAT => Some(vk::Format::D32_SFLOAT),
+        _ => None,
+    }
 }
 
 /// A depth bind over a surface an earlier read made: the read made a colour image (R32 over the depth plane) because no
@@ -3397,6 +3417,23 @@ impl NativeImages {
                 };
             }
         }
+        // The image's home by use: an image the stage samples with depth comparison lives as the depth format of its bytes (a
+        // shadow map is a depth image whether the frame wrote it or an earlier frame did). Vulkan makes a Dref sample valid on
+        // the depth aspect of a depth format (`SAMPLED_IMAGE_DEPTH_COMPARISON`), and the compare sampler reads that aspect with the
+        // card's own comparison, so no copy and no shader work. A plain 2D or 2D-array T# of one level without DCC and a colour
+        // format with a depth twin only; any other compared T# stays a colour image and the draw's named refusal.
+        let twin = (uses.compared && !write && !s.dcc && s.levels == 1 && matches!(s.dim, Dim::D2 | Dim::D2Array))
+            .then(|| depth_twin(s.format))
+            .flatten()
+            .filter(|f| self.depth_compare_format(*f));
+        // A colour image of this shape an earlier read of the frame made from the save, which nothing wrote: its bytes are the
+        // save's, so the depth image made from the same save replaces it (the earlier reads used the old image, still alive).
+        if twin.is_some()
+            && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, 1, s.layers))
+            && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
+        {
+            self.retire(t.base);
+        }
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
         let family = family_of_spec(&s);
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
@@ -3462,26 +3499,7 @@ impl NativeImages {
                 if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
-                let (image, format, image_aspect) = (e.image, e.format, e.aspect);
-                let ty = match s.dim {
-                    Dim::D2 => vk::ImageViewType::TYPE_2D,
-                    // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
-                    Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
-                    _ => vk::ImageViewType::TYPE_2D_ARRAY,
-                };
-                let key = ViewKey {
-                    ty: ty.as_raw(),
-                    format: format.as_raw(),
-                    aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
-                    comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
-                    levels: (s.base_level, s.view_levels),
-                    layers: (s.base_layer, s.view_layers),
-                    min_lod,
-                    purpose: Purpose::Sampled,
-                };
-                let view = self.view(t.base, key)?;
-                let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
-                return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false));
+                return self.depth_plane_surface(t.base, &s, min_lod);
             }
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
@@ -3504,7 +3522,7 @@ impl NativeImages {
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
             let plan = Plan {
                 base: t.base,
-                format: s.format,
+                format: twin.unwrap_or(s.format),
                 width: t.width,
                 height: t.height,
                 levels: s.levels,
@@ -3523,6 +3541,10 @@ impl NativeImages {
                 dcc_clear,
             };
             self.create_reshaped(io, plan, unproven)?;
+            if twin.is_some() {
+                // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
+                return self.depth_plane_surface(t.base, &s, min_lod);
+            }
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
@@ -3552,6 +3574,33 @@ impl NativeImages {
         let image = self.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
         Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, write))
+    }
+
+    /// The view of the depth plane of the depth image held at `base` that a T# reads (R32 over D32, R16 over D16): the image's own
+    /// format and its depth aspect, the T#'s swizzle, levels and layers.
+    fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
+        let t = &s.t;
+        let e = self.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+        let (image, format, image_aspect) = (e.image, e.format, e.aspect);
+        let ty = match s.dim {
+            Dim::D2 => vk::ImageViewType::TYPE_2D,
+            // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
+            Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+            _ => vk::ImageViewType::TYPE_2D_ARRAY,
+        };
+        let key = ViewKey {
+            ty: ty.as_raw(),
+            format: format.as_raw(),
+            aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
+            comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
+            levels: (s.base_level, s.view_levels),
+            layers: (s.base_layer, s.view_layers),
+            min_lod,
+            purpose: Purpose::Sampled,
+        };
+        let view = self.view(base, key)?;
+        let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
+        Ok(self.remember(Surface { base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false))
     }
 
     /// The stencil plane of the depth image at `dbase` read through the T# `s` at the plane's base: a stencil-aspect view

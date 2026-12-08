@@ -5721,25 +5721,36 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
 mod native_stage_tests {
     use super::*;
 
-    /// A native stage's spec carries no write-back marks, whatever the old core's switches say: every spec builder (compute,
-    /// pixel, NGG and the three the precompile and capture paths use) gives a spec with no marks field set inside `native_stages`.
+    /// A native stage's spec carries no write-back marks, whatever the old core's switches say. Every marks field of every spec
+    /// builder (compute, pixel, NGG and the three the precompile and capture paths use) is one of these decisions (the builders
+    /// themselves read the device, which a unit test has not got): inside `native_stages` each is false, and so are the ballasts
+    /// that are gated on them.
     #[test]
     fn a_native_stage_spec_has_no_marks() {
         native_stages(|| {
-            let specs = [
-                cs_spec(0, 0, [8, 8, 1], true, 1),
-                ps_spec(0, 0, &|_| 0),
-                ngg_spec(0, 0, 0, &[]),
-                compute_spec(0, 1, 0, [8, 8, 1], true, Vec::new(), false),
-                pixel_spec(0, 0, true, 0, Vec::new(), [MrtSpec::default(); 8], false, false, Vec::new(), false),
-                vertex_spec(0, 0, true, None, Vec::new()).expect("vertex spec"),
-            ];
-            for spec in specs {
-                assert!(!spec.has_marks(), "{:?} spec has a marks field set", spec.stage);
-            }
+            assert!(!marks_wanted());
+            assert!(!marks_untouched_wanted());
+            assert!(!marks_part_wanted());
+            assert!(!marks_held_wanted());
+            assert!(!touch_test_wanted());
         });
         // The scope ends with the call.
         assert!(!NATIVE_STAGES.with(|c| c.get()));
+    }
+
+    /// Every spec builder takes its marks fields from those decisions and nothing else (no tune, no environment read of its own).
+    #[test]
+    fn the_spec_builders_take_marks_from_the_scoped_decisions_only() {
+        let src = include_str!("shaders.rs");
+        let production = src.split("#[cfg(test)]
+mod native_stage_tests").next().unwrap();
+        for line in production.lines().filter(|l| l.trim_start().starts_with("write_marks:") || l.trim_start().starts_with("marks_untouched:") || l.trim_start().starts_with("touch_test:") || l.trim_start().starts_with("marks_part:") || l.trim_start().starts_with("marks_held:")) {
+            let l = line.trim();
+            assert!(
+                matches!(l, "write_marks: marks_wanted()," | "marks_untouched: marks_untouched_wanted()," | "touch_test: touch_test_wanted()," | "marks_part: marks_part_wanted()," | "marks_held: marks_held_wanted(),"),
+                "a spec builder reads its marks outside the scoped decisions: {l}"
+            );
+        }
     }
 
     /// The scope nests and restores: an inner native call does not end an outer one.

@@ -82,6 +82,9 @@ pub struct Meta {
     /// Per frame: the GPU image texels `gimg-<i>.bin` holds (`frame.<i>.gimg=...` and its `gimg.<i>.<k>` lines); `None`: the
     /// save has no such file for the frame.
     pub gimg: Vec<Option<super::savefmt::GimgMeta>>,
+    /// Per frame: the spans of texture memory that were not mapped and lie in a PRT aperture (`nonres.<i>.<k>=<start hex> <end hex>`):
+    /// non-resident pages, which a GPU read returns zero for.
+    pub nonres: Vec<Vec<(u64, u64)>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -119,6 +122,7 @@ impl Meta {
         let mut holes = Vec::new();
         let mut cpuv = Vec::new();
         let mut gimg = Vec::new();
+        let mut nonres = Vec::new();
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -147,22 +151,89 @@ impl Meta {
                     Some(n.ok_or_else(|| format!("meta.txt: frame.{i}.cpuv={v:?} is not cpuv-<i>.bin versions=<count>"))?)
                 }
             });
-            gimg.push(super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?);
+            let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
             let mut hs = Vec::new();
             for k in 0.. {
                 let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
                 let (name, addr) = v.split_once(' ').ok_or_else(|| format!("meta.txt: hole.{i}.{k}={v:?} is not <name> <address hex>"))?;
                 hs.push((name.trim().to_string(), parse_hex(addr).ok_or_else(|| format!("meta.txt: hole.{i}.{k}={v:?} has a bad address"))?));
             }
+            // What the device holds and the save has the texels of (`gpu.<i>.<k>`): the reader names it as the save named it
+            // before it held the texels, so a surface the texels do not fit is refused as it was.
+            for k in 0.. {
+                let Some(v) = kv.get(format!("gpu.{i}.{k}").as_str()) else { break };
+                let (name, addr) = v.split_once(' ').ok_or_else(|| format!("meta.txt: gpu.{i}.{k}={v:?} is not <name> <address hex>"))?;
+                hs.push((name.trim().to_string(), parse_hex(addr).ok_or_else(|| format!("meta.txt: gpu.{i}.{k}={v:?} has a bad address"))?));
+            }
+            // The device's image at a base the frame's file holds the texels of is GPU contents there: where no line names it, the
+            // frame names it `gpu_image_contents` (the guest bytes at the base are not its contents, the texels in `gimg-<i>.bin`
+            // are). A save written before the `gpu.<i>.<k>` lines, or one that lost them, reads the same.
+            if let Some(g) = &g {
+                for r in &g.recs {
+                    if r.base != 0 && !hs.iter().any(|(n, a)| *a == r.base && matches!(n.as_str(), "gpu_image_contents" | "target_contents" | "target_depth" | "target_stencil")) {
+                        hs.push(("gpu_image_contents".to_string(), r.base));
+                    }
+                }
+            }
+            gimg.push(g);
             holes.push(hs);
+            let mut spans = Vec::new();
+            for k in 0.. {
+                let Some(v) = kv.get(format!("nonres.{i}.{k}").as_str()) else { break };
+                let bad = || format!("meta.txt: nonres.{i}.{k}={v:?} is not <start hex> <end hex>");
+                let (lo, hi) = v.split_once(' ').ok_or_else(bad)?;
+                let (lo, hi) = (parse_hex(lo).ok_or_else(bad)?, parse_hex(hi).ok_or_else(bad)?);
+                if lo >= hi {
+                    return Err(bad());
+                }
+                spans.push((lo, hi));
+            }
+            nonres.push(spans);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres })
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // The save on disk
 // ---------------------------------------------------------------------------------------------
+
+/// What loading the save costs: the files it read, their bytes, the wall time in those reads, and the blocks' inflating and
+/// hashing (the replay prints one line from it, `replay_cli`). Per file and per block, never per command: one clock read and
+/// three relaxed adds each.
+pub(super) mod load {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static READ_NS: AtomicU64 = AtomicU64::new(0);
+    static INFLATE_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// A whole save file, counted.
+    pub fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        let t = Instant::now();
+        let r = std::fs::read(path);
+        READ_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        FILES.fetch_add(1, Relaxed);
+        if let Ok(b) = &r {
+            BYTES.fetch_add(b.len() as u64, Relaxed);
+        }
+        r
+    }
+
+    /// One block's compressed bytes read from `blocks.bin` and the inflate and hash check after it (`read_ns` the read alone).
+    pub fn block(clen: u64, read_ns: u64, total_ns: u64) {
+        BYTES.fetch_add(clen, Relaxed);
+        READ_NS.fetch_add(read_ns, Relaxed);
+        INFLATE_NS.fetch_add(total_ns.saturating_sub(read_ns), Relaxed);
+    }
+
+    /// (files, bytes, seconds in file reads, seconds inflating and hashing blocks).
+    pub fn totals() -> (u64, u64, f64, f64) {
+        (FILES.load(Relaxed), BYTES.load(Relaxed), READ_NS.load(Relaxed) as f64 * 1e-9, INFLATE_NS.load(Relaxed) as f64 * 1e-9)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct IdxEntry {
@@ -194,7 +265,7 @@ pub struct Save {
 
 impl Save {
     pub fn open(dir: &Path) -> Result<Save, String> {
-        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
+        let read = |name: &str| load::read(&dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
         let meta = Meta::parse(&String::from_utf8(read("meta.txt")?).map_err(|_| "meta.txt is not UTF-8".to_string())?)?;
         let idx_bytes = read("blocks.idx")?;
         if idx_bytes.len() % IDX_RECORD != 0 {
@@ -267,7 +338,7 @@ impl Save {
             return Ok(m.clone());
         }
         let path = self.dir.join(format!("frame-{i}.blocks"));
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if bytes.len() % LIST_RECORD != 0 {
             return Err(format!("{}: {} bytes is not a whole number of {LIST_RECORD}-byte records", path.display(), bytes.len()));
         }
@@ -306,11 +377,13 @@ impl Save {
         if e.offset.checked_add(e.clen as u64).is_none_or(|end| end > self.bin_len) {
             return Err(format!("hash {hash:016x}: bytes {}+{} are past the end of blocks.bin ({})", e.offset, e.clen, self.bin_len));
         }
+        let t0 = std::time::Instant::now();
         let mut z = vec![0u8; e.clen as usize];
         {
             let mut f = self.bin.lock();
             f.seek(SeekFrom::Start(e.offset)).and_then(|_| f.read_exact(&mut z)).map_err(|err| format!("hash {hash:016x}: blocks.bin: {err}"))?;
         }
+        let read_ns = t0.elapsed().as_nanos() as u64;
         let limit = e.len as usize;
         let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&z, limit)
             .ok()
@@ -321,6 +394,7 @@ impl Save {
         if got != hash {
             return Err(format!("hash {hash:016x}: the inflated bytes hash to {got:016x}"));
         }
+        load::block(e.clen as u64, read_ns, t0.elapsed().as_nanos() as u64);
         Ok(Arc::new(raw))
     }
 }
@@ -377,6 +451,13 @@ pub struct FileHost {
     /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
     /// remember what they read.
     vers: Arc<super::issue::arena::PageVersions>,
+    /// The pages the CPU wrote in the frame (`cpuw-<i>.pages`), read once per frame (`frame_start_stale`).
+    cpuw: Mutex<Option<(usize, Arc<std::collections::HashSet<u64>>)>>,
+    /// What the walk wrote this run (`wr32`, `wr64`, fills and copies): a word in it holds the frame's own value.
+    wrote: Mutex<super::issue::arena::RangeSet>,
+    /// What the reader-only pass of the frame wrote (`keep_planned_writes`): the words the frame's own commands set. A wait on
+    /// such a word on a page the CPU rewrote waits for that write (`frame_start_stale`).
+    planned: Mutex<super::issue::arena::RangeSet>,
 }
 
 impl FileHost {
@@ -393,6 +474,9 @@ impl FileHost {
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
             vers: Arc::new(Default::default()),
+            cpuw: Mutex::new(None),
+            wrote: Mutex::new(Default::default()),
+            planned: Mutex::new(Default::default()),
         })
     }
 
@@ -438,6 +522,7 @@ impl FileHost {
         st.list = list;
         st.holes.clear();
         st.clock = 0;
+        *self.wrote.lock() = Default::default();
         self.flips.store(0, Ordering::Relaxed);
         self.eops.store(0, Ordering::Relaxed);
         self.flip_log.lock().clear();
@@ -471,7 +556,29 @@ impl FileHost {
 
     fn write_bytes(&self, a: u64, data: &[u8]) {
         self.scatter(a, data, None);
+        self.wrote.lock().add(a, a.saturating_add(data.len() as u64));
         self.mirror_bytes(a, data);
+    }
+
+    /// Keeps what the walk wrote so far as the frame's own writes (`planned`): called at the end of the reader-only pass, which
+    /// walks every queue's commands once and so knows every word the frame sets before the session's walk waits on one.
+    pub fn keep_planned_writes(&self) {
+        let w = self.wrote.lock().clone();
+        *self.planned.lock() = w;
+    }
+
+    /// The pages the CPU wrote during frame `frame` (`cpuw-<i>.pages`); empty for a save that lists none (the CPU's writes are
+    /// then unknown and a word is taken as the save holds it).
+    fn cpu_written_pages(&self, frame: usize) -> Arc<std::collections::HashSet<u64>> {
+        let mut g = self.cpuw.lock();
+        if let Some((f, s)) = g.as_ref() {
+            if *f == frame {
+                return s.clone();
+            }
+        }
+        let set: Arc<std::collections::HashSet<u64>> = Arc::new(if self.save.dir.join(format!("cpuw-{frame}.pages")).exists() { super::savefmt::read_cpuw_pages(&self.save.dir, frame).unwrap_or_default().into_iter().collect() } else { Default::default() });
+        *g = Some((frame, set.clone()));
+        set
     }
 
     /// A read of `N` bytes inside one block whose bytes are all known: by pointer, no lock.
@@ -669,8 +776,35 @@ impl Host for FileHost {
             while i < n && known[i] {
                 i += 1;
             }
+            self.wrote.lock().add(dst + start as u64, dst + i as u64);
             self.mirror_bytes(dst + start as u64, &data[start..i]);
         }
+    }
+
+    /// The save's `cpuw` pages are the pages the CPU wrote during the frame; a wait's word is read from the frame-start block
+    /// (never from a version of the page), so a word of such a page that the frame's own commands set (`planned`) is the value
+    /// from before the CPU's reset until the walk writes it (see [`Host::frame_start_stale`]). A word no command of the frame
+    /// sets has no later value to wait for: it stays as the save holds it. Cost: a set lookup per page of each wait, replay only.
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let frame = self.st.lock().frame;
+        let pages = self.cpu_written_pages(frame);
+        if pages.is_empty() {
+            return false;
+        }
+        let end = a.saturating_add(len);
+        let mut p = a & !0xFFF;
+        let mut on_cpu_page = false;
+        while p < end {
+            if pages.contains(&p) {
+                on_cpu_page = true;
+                break;
+            }
+            p += 0x1000;
+        }
+        on_cpu_page && !self.wrote.lock().covers(a, end) && self.planned.lock().overlaps(a, end)
     }
 
     fn clock(&self) -> u64 {
@@ -929,6 +1063,23 @@ mod tests {
         let g = Meta::parse(&with).unwrap().gimg[0].clone().unwrap();
         assert_eq!((g.bytes, g.recs.len(), g.recs[0].base, g.recs[0].fnv), (64, 1, 0x4_0010_0000, 0xab));
         assert!(Meta::parse(&with.replace("images=1", "images=2")).is_err());
+        // The names the device's images cover (`gpu.<i>.<k>`) join the frame's holes after its hole lines, as the reader's markers.
+        let named = format!("{ok}hole.0.0=read_after_cpu_wait 1000
+gpu.0.0=target_depth 400100000
+gpu.0.1=target_dcc 7000
+");
+        let h = &Meta::parse(&named).unwrap().holes[0];
+        assert_eq!(h, &vec![("read_after_cpu_wait".to_string(), 0x1000), ("target_depth".to_string(), 0x4_0010_0000), ("target_dcc".to_string(), 0x7000)]);
+        assert!(Meta::parse(&format!("{ok}gpu.0.0=target_depth
+")).is_err());
+        // A frame whose file holds the texels of an image names its base GPU contents where no line does (`gpu_image_contents`).
+        let synth = Meta::parse(&with).unwrap();
+        assert_eq!(synth.holes[0], vec![("gpu_image_contents".to_string(), 0x4_0010_0000)]);
+        // The lines the save tool writes read back: `render` of a frame with covered names, `parse` of it.
+        let f = crate::gpu::native_frame::savefmt::FrameMeta { flip: 7, display: None, holes: vec![("cpu_rewrote_between_reads".into(), 0x2000)], gpu: vec![("target_depth".into(), 0x3000), ("target_dcc".into(), 0x4000)], cpuw: None, cpuv: None, nonres: vec![], gimg: None };
+        let text = crate::gpu::native_frame::savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f] }.render();
+        let back = Meta::parse(&text).unwrap();
+        assert_eq!(back.holes[0], vec![("cpu_rewrote_between_reads".to_string(), 0x2000), ("target_depth".to_string(), 0x3000), ("target_dcc".to_string(), 0x4000)]);
     }
 
     #[test]

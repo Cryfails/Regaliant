@@ -53,7 +53,7 @@ use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey,
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
-use super::targets::{self, ColorSelect, PassViews, Targets};
+use super::targets::{self, ColorSelect, DepthForm, PassViews, Targets};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
@@ -290,9 +290,11 @@ pub struct StageIo {
     /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
     /// not be guessed, the run reports what the arena did not hold.
     pub ring_global: bool,
-    /// The stage's translation carries the refusal ring for a buffer V# that checks no offset (`rdna::translate::buffer_ring`): such a
-    /// V# (OOB_SELECT 1 or 2) is bound as far as the arena run behind its base (`unchecked_runs`) and a lane past it names
-    /// `buffer_out_of_extent`.
+    /// The stage's translation carries the refusal ring for a buffer V# that does not check the byte offset (`rdna::translate::buffer_ring`):
+    /// such a V# (OOB_SELECT 1 or 2 with records, `Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound, in every access form (a vector or
+    /// scalar access by address, a texel view's range, a vertex binding's size), as far as the arena run behind its base (`unchecked_runs`),
+    /// and a lane past what was bound names itself (`buffer_unchecked_out_of_extent`: `ADDR_RANGE_UNCHECKED` in the address entry,
+    /// `FMT_UNCHECKED` in the bind word).
     pub ring_buffer: bool,
     /// Per resource of an unchecked V#: the bytes of the arena run the draw bound (`global_extent_stand_in`).
     pub unchecked_runs: Vec<(usize, u64)>,
@@ -1075,8 +1077,8 @@ impl DrawDevice for VkDraw {
         let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v)).collect();
         let depth = views.depth.map(|(v, d, s)| {
             let mut info = targets::attachment(Some(v));
-            if views.depth_read_only {
-                info = info.image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            if let Some(layout) = views.depth_form.layout() {
+                info = info.image_layout(layout);
             }
             (info, d, s)
         });
@@ -1348,7 +1350,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
-    let stencil = ds::stencil(dctl, ctx(regs, 0x2842C), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
+    let stencil = ds::stencil(dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
     let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
@@ -1526,6 +1528,16 @@ impl StageIo {
         }
         items
     }
+
+    /// Whether a lane of this stage that leaves what was bound for resource `res`'s V# names itself to the refusal ring, so that a V# that
+    /// does not check the byte offset (`Vsharp::unchecked`) is bound as far as the arena run behind its base (`unchecked_runs`): a stage that
+    /// reads buffers by address with the ring (`ring_buffer`, `addressing`) names the lane of every access form (a vector or scalar access by
+    /// address, a texel view's element, a vertex attribute's element). One V# with both a texel view and vertex attributes is the exception:
+    /// the two forms read the info block's dwords for different things, so that V# keeps its refusal.
+    pub(super) fn names_unchecked(&self, res: usize) -> bool {
+        self.ring_buffer && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
+    }
+
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
@@ -1849,7 +1861,7 @@ fn bind_texture(
         }
     }
     // `--run-all` stand-in `target_read_copy`: a read of a surface the draw renders into samples a copy of it.
-    let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && (facts.z_write || facts.s_write || facts.clear_z || facts.clear_s));
+    let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && sampled_plane_written(s.aspect, facts));
     if into_target && cx.unrun.run_all() {
         let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
         g.textures.push(((t, array), c));
@@ -1859,21 +1871,49 @@ fn bind_texture(
         return Err(refusal::TEXTURE_IS_TARGET);
     }
     if g.depth.iter().any(|a| a.image == s.image) {
-        // The draw's own depth target as a texture: read-only depth form, only when the draw writes neither depth nor
-        // stencil (no clear either) and the view is the depth plane.
-        if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
-            return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
-        }
-        // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
-        if s.aspect != vk::ImageAspectFlags::DEPTH && s.aspect != vk::ImageAspectFlags::STENCIL {
-            return Err(refusal::TEXTURE_IS_TARGET);
-        }
-        g.depth_read.push(t);
+        sample_own_depth(g, facts, t, s.aspect)?;
     }
     if g.storage.iter().any(|(_, w)| w.image == s.image) {
         return Err(refusal::STORAGE_IMAGE_ALIASED);
     }
     g.textures.push(((t, array), s));
+    Ok(())
+}
+
+/// The planes (depth, stencil) a draw writes, a clear of a plane included.
+fn ds_writes(f: &DsFacts) -> (bool, bool) {
+    (f.z_write || f.clear_z, f.s_write || f.clear_s)
+}
+
+/// Whether the plane `aspect` of the draw's own depth target is written by the draw (a view that is neither plane stands for
+/// the whole image: any write). A plane that is sampled and written in one draw is a feedback loop: the sampled values are
+/// undefined (Vulkan, Synchronization, "Feedback Loops"), so the draw does not take it.
+fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool {
+    let (z, s) = ds_writes(facts);
+    if aspect == vk::ImageAspectFlags::DEPTH {
+        z
+    } else if aspect == vk::ImageAspectFlags::STENCIL {
+        s
+    } else {
+        z || s
+    }
+}
+
+/// A texture that is a plane of the draw's own depth target. The plane the draw samples is read-only for it; the other
+/// plane keeps the draw's own writes (`DepthForm`: the layouts Vulkan names for a depth/stencil attachment whose one aspect is
+/// read through a descriptor while the other is written). A plane the draw samples and writes is
+/// `texture_is_target:depth_written`; a texture of the image that is neither plane is `texture_is_target`.
+/// Cost: a few comparisons per texture bound, nothing per draw otherwise.
+fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+    if sampled_plane_written(aspect, facts) {
+        return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
+    }
+    // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
+    if aspect != vk::ImageAspectFlags::DEPTH && aspect != vk::ImageAspectFlags::STENCIL {
+        return Err(refusal::TEXTURE_IS_TARGET);
+    }
+    g.depth_read.push(t);
+    g.depth_sampled |= aspect;
     Ok(())
 }
 
@@ -1887,8 +1927,12 @@ struct Group {
     /// By the T# and whether it is read as the one-layer 2D array of a 2D T# (`ImageUses::array_form`): a draw that reads one T# in both forms
     /// has a view of each of the one image (the two views are told apart in the bindless table by `bindless::Purpose::array_of`).
     textures: Vec<(([u32; 8], bool), Surface)>,
-    /// The `textures` that are the depth target's own image, read while the depth attachment is read-only.
+    /// The `textures` that are the depth target's own image, read while the plane they sample is read-only.
     depth_read: Vec<[u32; 8]>,
+    /// The planes of the depth target those textures sample.
+    depth_sampled: vk::ImageAspectFlags,
+    /// How the depth and stencil attachment is held, from the planes sampled and the planes the group's first draw writes.
+    form: DepthForm,
     /// The T#s the pixel stage stores to, resolved for writing.
     storage: Vec<(([u32; 8], bool), Surface)>,
     /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
@@ -3179,9 +3223,9 @@ impl DrawLane {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
-                // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
-                // depth or stencil opens its own.
-                && !(!g.depth_read.is_empty() && (facts.z_write || facts.s_write))
+                // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
+                // that plane opens its own.
+                && g.form.admits(ds_writes(facts))
                 && needs.iter().all(|n| g.declared.contains(n))
                 && uses.iter().all(|(k, b, u)| g.declared.contains(k) || !cx.io.rec.would_barrier(*b, *u))
         });
@@ -3273,14 +3317,22 @@ impl DrawLane {
                             let mine: Vec<_> = io.fmt.unpacked.iter().filter(|u| u.res == res).collect();
                             super::fmtbuf::unpacked_ok(v, &mine)?;
                         }
-                        let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                         // (An empty range: the zero page and no length, every access out of range.)
-                        let va = if is_null_buffer(placed) { self.dev.zero_page()? } else { self.dev.address_of(placed.buffer)? + placed.offset };
+                        let va = if r.len == 0 {
+                            self.dev.zero_page()?
+                        } else {
+                            let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                            self.dev.address_of(placed.buffer)? + placed.offset
+                        };
                         let len = r.len.min(u64::from(u32::MAX)) as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
-                        data.get_mut(ai..ai + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX]);
+                        let kind = match io.resources.get(res) {
+                            Some(Resolved::Buffer(v)) if v.unchecked() => tr::ADDR_RANGE_UNCHECKED,
+                            _ => 0,
+                        };
+                        data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);
                     }
                     Item::Formatted { res } => {
                         // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`); a texel buffer is a view
@@ -3293,7 +3345,7 @@ impl DrawLane {
                             let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                             // (A texel buffer's info block: the element size, the count of elements, the index scale: `fmtbuf::TexelInfo`.)
                             let _ = (limit, r);
-                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, info.stride, info.count, info.index_scale]);
+                            data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[info.bound, info.stride, info.count, info.index_scale]);
                             *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
                             // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
                             let mut class_word = class_word;
@@ -3310,15 +3362,26 @@ impl DrawLane {
                                 srgb = super::fmtbuf::srgb_word(v, &attrs);
                             }
                             // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
-                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead) | srgb;
+                            let unchecked = matches!(io.resources.get(res), Some(Resolved::Buffer(v)) if v.unchecked());
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead, unchecked) | srgb;
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).
                             let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                             let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
-                            let (swizzle, _, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
+                            let (swizzle, used, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
                             let srgb = super::fmtbuf::srgb_word(v, &mine);
-                            if swizzle != 0 || class_word.is_some() || srgb != 0 {
+                            // A V# that does not check the byte offset: the bind word flags it, and the info block gives the shader what it tests
+                            // each attribute's element against (the stride, the bytes bound, the bytes of the element of its format).
+                            let unchecked = v.unchecked();
+                            if unchecked {
+                                let (r, stride, _) = io.buffer(res)?;
+                                let bytes = super::fmtbuf::attribute_bytes(v, &mine, used)?;
+                                let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                                // (Dword 0: the V#'s own index limit in records, `u32::MAX` where it checks none: a lane past it reads 0 and is no hole.)
+                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[v.index_limit(), stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
+                            }
+                            if swizzle != 0 || class_word.is_some() || srgb != 0 || unchecked {
                                 if !program.bindless {
                                     // (No word to choose by: the float input only, an integer V# is the named mismatch; an sRGB one has no decode.)
                                     if srgb != 0 {
@@ -3331,7 +3394,7 @@ impl DrawLane {
                                         return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
                                     }
                                 }
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0) | srgb;
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0, unchecked) | srgb;
                             }
                         }
                     }
@@ -3832,7 +3895,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -3864,7 +3927,12 @@ impl DrawLane {
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
                         }
-                        // A V# of no records binds nothing: the null descriptor (`null_buffer`).
+                        // A range with no byte in it (a V# of no records, a V# or a pointer with no memory behind it): every lane is out of range,
+                        // reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2). Read by address its entry is the zero page's and
+                        // there is nothing to place; any other form binds the null descriptor (`null_buffer`) where the device has one.
+                        if r.len == 0 && matches!(*item, Item::Address { .. }) {
+                            continue;
+                        }
                         let placed = if r.len == 0 {
                             if !self.dev.null_descriptors() {
                                 return Err(refusal::BUFFER_EMPTY);
@@ -3896,8 +3964,14 @@ impl DrawLane {
                                 continue;
                             }
                             let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
-                                let aliased = g.colors.iter().flatten().chain(g.depth.iter()).chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image);
-                                if aliased { Err(refusal::TEXTURE_IS_TARGET) } else { Ok(s) }
+                                if g.colors.iter().flatten().chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image) {
+                                    return Err(refusal::TEXTURE_IS_TARGET);
+                                }
+                                // A plane of the draw's own depth target: sampled while read-only, as a plain binding of it is.
+                                if g.depth.iter().any(|a| a.image == s.image) {
+                                    sample_own_depth(&mut g, facts, t, s.aspect)?;
+                                }
+                                Ok(s)
                             });
                             match resolved {
                                 Ok(s) => g.textures.push(((t, array), s)),
@@ -3982,8 +4056,15 @@ impl DrawLane {
         for s in g.colors.iter().flatten() {
             cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
         }
+        g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
         if let Some(d) = &g.depth {
-            cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
+            let u = match g.form {
+                DepthForm::Attachment => Use::Depth { write: facts.z_write || facts.s_write },
+                DepthForm::ReadOnly => Use::Depth { write: false },
+                DepthForm::StencilWritable => Use::DepthSplit { depth_writes: false },
+                DepthForm::DepthWritable => Use::DepthSplit { depth_writes: true },
+            };
+            cx.io.rec.image_use(d.image, d.image_aspect, u);
         }
         self.group = Some(g);
         if open {
@@ -4002,7 +4083,7 @@ impl DrawLane {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
                 _ => None,
             },
-            depth_read_only: !g.depth_read.is_empty(),
+            depth_form: g.form,
         };
         self.dev.begin_rendering(g.cb, &views);
         g.rendering = true;
@@ -4036,18 +4117,17 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         lo
     };
     for io in std::iter::once(&mut pair.vertex).chain(pair.pixel.as_mut()) {
-        // A buffer V# that checks no offset (`isa_bytes` None: OOB_SELECT 1 or 2 with records) of a stage translated with the ring
-        // (`ring_buffer`) takes the arena run behind its base as its extent, as a global pointer with none does: a lane past the run
-        // names `buffer_out_of_extent`. A stage without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
+        // A buffer V# that checks no offset (`isa_bytes` None: OOB_SELECT 1 or 2 with records; RDNA2 ISA 8.1, Table 35: the hardware reads
+        // the memory behind it past the bytes it states) of a stage translated with the ring (`ring_buffer`) takes the arena run behind its
+        // base as its extent, whatever its access form, as a global pointer with none does: a lane past the run names
+        // `buffer_unchecked_out_of_extent`. With no memory behind the base the run is empty (every lane named, as for a pointer). A stage
+        // without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
         if io.ring_buffer && cx.ring != 0 {
             let mut runs = Vec::new();
             for (i, r) in io.resources.iter().enumerate() {
                 if let Resolved::Buffer(v) = r {
-                    if v.isa_bytes().is_none() {
-                        let lo = run_at(cx, v.base);
-                        if lo > 0 {
-                            runs.push((i, lo * 4));
-                        }
+                    if v.isa_bytes().is_none() && io.names_unchecked(i) {
+                        runs.push((i, run_at(cx, v.base) * 4));
                     }
                 }
             }
@@ -4065,6 +4145,10 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                 if !by_address {
                     found.push(*base);
                 }
+            } else if by_address {
+                // No memory behind the pointer in the arena: no byte to bind. The extent is zero, every lane that reaches through it names
+                // itself to the ring (`global_out_of_extent`) and reads 0, and the range is the zero page's (as an empty V#'s is).
+                *extent = Some(0);
             }
         }
     }

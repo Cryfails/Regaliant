@@ -69,8 +69,6 @@ const BUFFER_BYTES: u64 = 128 << 20;
 /// are touched only as the frame's batches fill it.
 /// A batch holds as many jobs as the area does (its group count is a 32-bit field; the job count of the header too).
 pub const MAX_JOBS: usize = 4096;
-/// A key of the pipeline cache file of the engine's own kernels ('i').
-const PIPELINE_KEY: u64 = 0x47_44_37_02;
 
 /// What the frame's resolves cost on the device and in the command stream (`take_stats`, printed by the replay): commands that
 /// recorded a resolve, their jobs, the bytes of job records sent with `vkCmdUpdateBuffer`, kernel dispatches and global barriers
@@ -453,7 +451,9 @@ fn pipe() -> Result<&'static Pipe, &'static str> {
             let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("desc resolve module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = crate::gpu::pcache::with_cache('i', PIPELINE_KEY, |cache| c.device.work_compute_pipelines(cache, &[ci], None, Site::Exec)).map_err(|(_, e)| format!("desc resolve pipeline: {e}"));
+            // The resolver makes and owns its pipeline, once, as a native engine makes its fixed pipelines at start: no pipeline
+            // cache file of the old front end (a cache is a start-up saving, never a thing the resolver's correctness leans on).
+            let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("desc resolve pipeline: {e}"));
             c.device.destroy_shader_module(module, None);
             Ok(Pipe { pipeline: pipeline?[0], layout })
         }
@@ -894,7 +894,7 @@ pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
             Some(m) => match u.code {
                 rc::USE_BUFFER | rc::USE_LOAD => {
                     let end = u.addr.saturating_add(u.extra);
-                    let writer = unrun.log[..m.log_len.min(unrun.log.len())].iter().filter(|&&(s, e, _)| s < end && u.addr < e).map(|&(_, _, c)| c).min();
+                    let writer = unrun.log[..m.log_len.min(unrun.log.len())].iter().filter(|&&(s, e, _, _)| s < end && u.addr < e).map(|&(_, _, c, _)| c).min();
                     match writer {
                         Some(c) => {
                             let mut h = Hole::new(super::compute::refusal::UNRUN_WRITER_READ, u.addr);

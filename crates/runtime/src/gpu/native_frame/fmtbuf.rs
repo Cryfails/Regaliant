@@ -403,12 +403,17 @@ pub fn texel_view(
         return Err(refusal::FORMAT_UNSUPPORTED);
     }
     let bytes = u64::from(m.bytes);
+    // A V# that does not check the byte offset (`Vsharp::unchecked`; RDNA2 ISA 8.1, Table 35) is bound as far as the arena run behind its
+    // base (`len`), which may be more than the device's most texel elements: the view holds the most it may (less the elements a view's
+    // offset alignment may start early, `view_lead`) and a lane past it names itself (`rdna::translate::FMT_UNCHECKED`). Any other V# whose
+    // range is over the limit is the named refusal `texel_binding` gives.
+    let len = if v.unchecked() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
     let range = len / bytes * bytes;
     // A range that holds no whole element has no view to make: every access of it is out of range (RDNA 2 ISA, Tables 33 and 35: a load
     // reads 0, 1 where DST_SEL is SEL_1; a store is dropped), which is what the table's null slot gives (Vulkan robustness2
     // `nullDescriptor`: reads return zero, writes are discarded; the shader's count word is 0). The caller binds that slot (`range` 0).
     if range == 0 {
-        let info = TexelInfo { stride: m.bytes, index_scale: if stride == 0 { 0 } else { stride / m.bytes }, count: 0, swizzle: m.swizzle, lead: 0, back: 0 };
+        let info = TexelInfo { stride: m.bytes, index_scale: if stride == 0 { 0 } else { stride / m.bytes }, count: 0, bound: 0, swizzle: m.swizzle, lead: 0, back: 0 };
         return Ok((m.format, 0, m.class, info));
     }
     let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
@@ -419,8 +424,13 @@ pub fn texel_view(
     // What the shader's bind block says of the resource: the element's size, the count of valid elements (the V#'s records, each
     // `index_scale` elements long; NUM_RECORDS in bytes for stride 0, RDNA 2 ISA Table 33), the index scale (0 for a V# of stride 0:
     // no index term in the address) and the elements before the range.
-    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, len / u64::from(stride) * u64::from(stride / m.bytes)) };
-    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, swizzle: m.swizzle, lead: lead as u32, back };
+    // (An unchecked V# whose select checks the index (1) counts the records its NumRecords says: an index past them is out of range on the
+    // console, reads 0 and is no hole, `Vsharp::index_limit`; the elements the view holds are `bound`, which the V#'s offset may reach past
+    // those records, as the console does.)
+    let records_in = |n: u64| if v.unchecked() { n.min(u64::from(v.index_limit())) } else { n };
+    let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, records_in(len / u64::from(stride)) * u64::from(stride / m.bytes)) };
+    let bound = if v.unchecked() { (range / bytes).min(u64::from(u32::MAX)) as u32 } else { 0 };
+    let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, bound, swizzle: m.swizzle, lead: lead as u32, back };
     Ok((m.format, range + back, m.class, info))
 }
 
@@ -435,6 +445,9 @@ pub struct TexelInfo {
     pub count: u32,
     /// The swizzle word the loads of the resource apply (`Mapped::swizzle`), written in the bind block (`bind_word`).
     pub swizzle: u16,
+    /// The elements the view holds from the V#'s base when the V# does not check the byte offset (`Vsharp::unchecked`: the arena run, cut to
+    /// the device's most), else 0: the shader's range test for such a V# (the info block's dword 0). `count` is then only the V#'s own index check.
+    pub bound: u32,
     /// The elements the view starts before the V#'s range (`view_lead`), added to the texel index by the shader (bind word,
     /// `rdna::translate::FMT_LEAD_SHIFT`), and the same in bytes: the view's offset is the range's minus these.
     pub lead: u32,
@@ -444,8 +457,19 @@ pub struct TexelInfo {
 /// Dword 1 of a formatted buffer resource's bind block: the number class of a view the code gave no class (bits 0 to 3, the class
 /// code `texel_access` switches on), the swizzle word the load applies (`rdna::translate::FMT_SWIZZLE_SHIFT`, 12 bits) and the
 /// elements the view starts before the range (`FMT_LEAD_SHIFT` and up). 0 is class float, no swizzle, no lead.
-pub fn bind_word(class_word: Option<u32>, swizzle: u16, lead: u32) -> u32 {
-    class_word.unwrap_or(0) | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | lead << rdna::translate::FMT_LEAD_SHIFT
+pub fn bind_word(class_word: Option<u32>, swizzle: u16, lead: u32, unchecked: bool) -> u32 {
+    class_word.unwrap_or(0) | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | (lead & rdna::translate::FMT_LEAD_MASK) << rdna::translate::FMT_LEAD_SHIFT
+        | if unchecked { rdna::translate::FMT_UNCHECKED } else { 0 }
+}
+
+/// The bytes of the element a vertex attribute of V# `v` reads (the info block's dword 3 for a V# that does not check the byte offset):
+/// the most of the V#'s own format's mapping over the loads that take it (`attribute_swizzle`'s `used` components); an MTBUF load's element
+/// is its own format's and is known to the translation.
+pub fn attribute_bytes(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch], used: u8) -> Result<u32, &'static str> {
+    if mine.iter().all(|a| a.own_format.is_some()) {
+        return Ok(0);
+    }
+    Ok(map_used(u16::from(v.format), v.dst_sel, used)?.bytes)
 }
 
 /// The UNORM format of the same layout as an sRGB one (the vertex unit's format for an sRGB V#): Vulkan gives a vertex buffer no sRGB
@@ -795,5 +819,83 @@ mod tests {
         assert_eq!(map_used(20, dst, 1).unwrap().format, map(20, IDENTITY).unwrap().format);
         // The component that is taken still has to select itself, or the load applies the word.
         assert_ne!(map_used(20, sel(1), 1).unwrap().swizzle, 0);
+    }
+}
+
+#[cfg(test)]
+mod unchecked_tests {
+    use super::*;
+
+    /// The bind word's fields never share a bit (RDNA-independent engine layout, `rdna::translate::FMT_*`): class bits 0 to 3, swizzle bits 4 to
+    /// 15, lead bits 16 to 29, bit 30 flags a V# that does not check the byte offset (`FMT_UNCHECKED`), bit 31 an sRGB vertex attribute
+    /// (`FMT_SRGB_BIT`). A lead past its field is cut, never let into a flag, and each flag moves nothing else.
+    #[test]
+    fn the_bind_words_fields_are_disjoint_and_the_unchecked_flag_is_bit_30() {
+        use rdna::translate::{FMT_LEAD_MASK, FMT_LEAD_SHIFT, FMT_SRGB_BIT, FMT_SWIZZLE_MASK, FMT_SWIZZLE_SHIFT, FMT_UNCHECKED};
+        let (class, swizzle, lead) = (0xFu32, FMT_SWIZZLE_MASK << FMT_SWIZZLE_SHIFT, FMT_LEAD_MASK << FMT_LEAD_SHIFT);
+        let srgb = 1u32 << FMT_SRGB_BIT;
+        assert_eq!(FMT_UNCHECKED, 1 << 30);
+        assert_eq!(FMT_SRGB_BIT, 31);
+        for (a, b) in [(class, swizzle), (class, lead), (class, FMT_UNCHECKED), (class, srgb), (swizzle, lead), (swizzle, FMT_UNCHECKED), (swizzle, srgb), (lead, FMT_UNCHECKED), (lead, srgb), (FMT_UNCHECKED, srgb)] {
+            assert_eq!(a & b, 0, "{a:#x} {b:#x}");
+        }
+        assert_eq!(class | swizzle | lead | FMT_UNCHECKED | srgb, u32::MAX);
+        let plain = bind_word(Some(2), 0x123, 5, false);
+        let flagged = bind_word(Some(2), 0x123, 5, true);
+        assert_eq!(plain & FMT_UNCHECKED, 0);
+        assert_eq!(flagged, plain | FMT_UNCHECKED);
+        for w in [plain, flagged] {
+            assert_eq!(w & 0xF, 2);
+            assert_eq!((w >> FMT_SWIZZLE_SHIFT) & FMT_SWIZZLE_MASK, 0x123);
+            assert_eq!((w >> FMT_LEAD_SHIFT) & FMT_LEAD_MASK, 5);
+            assert_eq!(w & srgb, 0);
+        }
+        // A lead past the field is cut, not let into either flag.
+        assert_eq!(bind_word(None, 0, u32::MAX, false) & (FMT_UNCHECKED | srgb), 0);
+        // The sRGB word of an attribute is ORed in beside the unchecked flag without touching it.
+        assert_eq!(bind_word(Some(0), 0x123, 0, true) | srgb, bind_word(Some(0), 0x123, 0, true) + srgb);
+    }
+
+    /// A texel view of a V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) holds the arena run behind its
+    /// base (`len`: more than the bytes the V# states), cut to the device's most elements; `bound` says so to the shader and `count` stays
+    /// the V#'s own index check (select 1: its records; select 2 checks no index: the run). A checked V# is as it was (`bound` 0).
+    #[test]
+    fn an_unchecked_v_sharps_texel_view_holds_the_run_and_counts_its_own_records() {
+        use rdna::translate::fmtplan::TexelAccess;
+        let access = TexelAccess { pc: 0, res: 0, store: false, class: NumClass::Any, comps: 4, idxen: true, offset: 0, own_format: None };
+        let supports = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let l = Limits::GUARANTEED;
+        let vsharp = |oob: u8| {
+            // 4 records of 4 bytes (format 56: 4 bytes an element), 16 bytes stated.
+            let mut v = crate::gpu::desc::Vsharp::decode(&[0, 4 << 16, 4, u32::from(oob) << 28]);
+            v.format = 56;
+            v
+        };
+        let view = |l: &Limits, oob: u8, len: u64| texel_view(l, &supports, &vsharp(oob), &[&access], NumClass::Any, false, 4, len, 0).map(|(_, range, _, i)| (range, i.count, i.bound));
+        // Select 1: the index check counts the 4 records; the view holds the 4096-byte run (1024 elements).
+        assert_eq!(view(&l, 1, 4096), Ok((4096, 4, 1024)));
+        // Select 2: no index check: the run is what is counted and held.
+        assert_eq!(view(&l, 2, 4096), Ok((4096, 1024, 1024)));
+        // A checked V# (select 0, 3): its stated bytes are the range and nothing is bound beyond them.
+        assert_eq!(view(&l, 0, 16), Ok((16, 4, 0)));
+        // A run over the device's most texel elements is cut, not refused (a lane past the cut names itself); a checked V# over it is refused.
+        let small = Limits { max_texel_elements: 100, ..Limits::GUARANTEED };
+        let align = view_alignment(&small, false, 4);
+        assert_eq!(view(&small, 2, 4096).map(|(r, _, b)| (r, b)), Ok(((100 - align) * 4, (100 - align) as u32)));
+        assert_eq!(view(&small, 0, 4096), Err(refusal::TEXEL_RANGE_OVER_LIMIT));
+    }
+
+    /// The bytes of an attribute's element: the V#'s format's, 0 when every load names its own format (the translation knows those).
+    #[test]
+    fn an_attribute_elements_bytes_are_the_v_sharps_formats_unless_every_load_names_its_own() {
+        use rdna::translate::fmtplan::AttrFetch;
+        use rdna::translate::NumClass;
+        let mut v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0]);
+        v.format = 77;
+        v.dst_sel = IDENTITY;
+        let a = |own: Option<u16>| AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Float, comps: 4, instance: false, base: None, offset: 0, own_format: own };
+        assert_eq!(attribute_bytes(&v, &[&a(None)], 4), Ok(16));
+        assert_eq!(attribute_bytes(&v, &[&a(Some(22))], 4), Ok(0));
+        assert_eq!(attribute_bytes(&v, &[&a(Some(22)), &a(None)], 4), Ok(16));
     }
 }

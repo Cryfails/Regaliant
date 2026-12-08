@@ -100,7 +100,12 @@ impl DrawDevice for FakeDev {
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, v: &PassViews) {
         let colors: Vec<String> = v.colors.iter().map(|c| c.map_or("-".into(), |c| c.as_raw().to_string())).collect();
-        let ro = if v.depth_read_only { " read_only" } else { "" };
+        let ro = match v.depth_form {
+            DepthForm::Attachment => "",
+            DepthForm::ReadOnly => " read_only",
+            DepthForm::StencilWritable => " stencil_writable",
+            DepthForm::DepthWritable => " depth_writable",
+        };
         self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}", cb.as_raw(), v.area.0, v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
     }
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
@@ -258,6 +263,8 @@ struct Imgs {
     fail_texture: Option<&'static str>,
     /// T# words 0 whose texture is a depth image (its depth plane, as the store's view of a depth target).
     depth_words: Vec<u32>,
+    /// T# words 0 whose texture is the stencil plane of a depth and stencil image.
+    stencil_words: Vec<u32>,
     /// What the lane told the store about writes: ("written" | "refused", base).
     writes: Vec<(&'static str, u64)>,
     /// The frame-start holes of targets: (base, name).
@@ -286,6 +293,11 @@ impl seam::ImageStore for Imgs {
         }
         if self.depth_words.contains(&t[0]) {
             return Ok(surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH));
+        }
+        if self.stencil_words.contains(&t[0]) {
+            let mut s = surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT_S8_UINT, vk::ImageAspectFlags::STENCIL);
+            s.image_aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            return Ok(s);
         }
         Ok(surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR))
     }
@@ -448,7 +460,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -1317,9 +1329,10 @@ fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
     assert!(!r.lane.is_open());
-    // s_write (the stencil bound, tested, with a write mask and an operation).
+    // s_write of the plane sampled: the stencil plane sampled while the stencil is written (the stencil bound, tested, with a write
+    // mask and an operation).
     let mut r = rig();
-    r.imgs.depth_words.push(DEPTH_WORD);
+    r.imgs.stencil_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
     // Where it must change nothing: the same stencil bound and tested but not written (a zero write mask) draws.
@@ -1368,6 +1381,41 @@ fn a_depth_read_group_is_joined_only_by_draws_that_write_no_depth() {
     assert_eq!((count(&log, "begin"), count(&log, "end"), count(&log, "draw")), (2, 2, 2), "{log:#?}");
     assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.ends_with(" read_only")).count(), 1, "{log:#?}");
     assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} Depth {{ write: true }}")), "{log:#?}");
+}
+
+#[test]
+fn a_sampled_depth_plane_with_stencil_written_is_the_split_layout_and_the_other_way_round() {
+    // The depth plane sampled, depth not written, stencil written (bound, tested, a write mask and an operation).
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Done);
+    // A second draw of the group that writes the stencil joins it; one that writes depth does not.
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin"), count(&log, "end"), count(&log, "draw")), (1, 1, 2), "{log:#?}");
+    assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} DepthSplit {{ depth_writes: false }}")), "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.ends_with(" stencil_writable")).count(), 1, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.contains("DepthRead")).count(), 2, "{log:#?}");
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Done);
+    // The depth plane sampled and depth written is the feedback loop that stays named.
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | 4 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    // The stencil plane sampled, stencil not written (a zero write mask), depth written: the other split layout.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    let mut regs = regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), true);
+    set(&mut regs, 0x28430, 0);
+    set(&mut regs, 0x28434, 0);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} DepthSplit {{ depth_writes: true }}")), "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.ends_with(" depth_writable")).count(), 1, "{log:#?}");
 }
 
 #[test]
@@ -3157,6 +3205,70 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
     set(&mut same, 0x28B88, (-32f32).to_bits());
     let (log, holes) = run(&same);
     assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
+}
+
+/// A V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is bound as far as the arena run behind its base
+/// (`unchecked_runs`, `global_extent_stand_in`) in every access form that names a lane past it (`ring_buffer` with address mode), whatever
+/// bytes it states: the hardware reads memory past them. Without the ring or address mode it keeps its refusal, and one V# with both a
+/// texel view and vertex attributes does too (the two forms read the info block's dwords for different things).
+#[test]
+fn an_unchecked_v_sharp_is_bound_by_its_arena_run_in_every_access_form_that_names_its_lanes() {
+    use rdna::translate::fmtplan::Form;
+    let unchecked = |oob: u8| Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] });
+    let stage = |oob: u8, forms: Vec<(usize, Form)>, ring: bool, on: bool| {
+        let mut s = io(1, Vec::new(), vec![unchecked(oob)]);
+        s.fmt = std::sync::Arc::new(rdna::translate::fmtplan::FormatPlan { forms, ..Default::default() });
+        s.ring_buffer = ring;
+        s.addressing.on = on;
+        s
+    };
+    let bound = |s: &StageIo| s.buffer(0).map(|(r, stride, _)| (r.base, r.len, stride));
+    for oob in [1u8, 2] {
+        for forms in [vec![], vec![(0, Form::Texel)], vec![(0, Form::Attribute)], vec![(0, Form::Unpacked)]] {
+            // The stage names the lanes: the run the draw found (4096 bytes here, past the 128 or 8 the V# states) is what is bound.
+            let mut s = stage(oob, forms.clone(), true, true);
+            assert!(s.names_unchecked(0), "oob {oob} {forms:?}");
+            assert_eq!(bound(&s), Err(refusal::BUFFER_UNBOUNDED), "no run found yet: oob {oob} {forms:?}");
+            s.unchecked_runs = vec![(0, 4096)];
+            assert_eq!(bound(&s), Ok((0x1000, 4096, 16)), "oob {oob} {forms:?}");
+            // No memory behind the base: the run is empty and every lane is named.
+            s.unchecked_runs = vec![(0, 0)];
+            assert_eq!(bound(&s), Ok((0x1000, 0, 16)), "empty run: oob {oob} {forms:?}");
+            assert!(!stage(oob, forms.clone(), false, true).names_unchecked(0), "no ring: oob {oob} {forms:?}");
+            assert!(!stage(oob, forms.clone(), true, false).names_unchecked(0), "no address mode: oob {oob} {forms:?}");
+            assert_eq!(bound(&stage(oob, forms.clone(), false, true)), Err(refusal::BUFFER_UNBOUNDED), "no ring: oob {oob} {forms:?}");
+        }
+        assert!(!stage(oob, vec![(0, Form::Texel), (0, Form::Attribute)], true, true).names_unchecked(0), "both forms: oob {oob}");
+    }
+    // A checked V# is bound as it was, whatever the stage names.
+    assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
+}
+
+/// The vertex binding of an attribute V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is the arena run
+/// the draw bound (`unchecked_runs`), whatever bytes the V# states; a V# that checks the offset binds its stated bytes.
+#[test]
+fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
+    use rdna::translate::fmtplan::{AttrFetch, Form, FormatPlan};
+    let stage = |oob: u8, run: Option<u64>| {
+        // Two records of 16 bytes (32 stated bytes for select 0 and 1), format 56 (4 bytes an element).
+        let v = Vsharp { base: 0x1000, stride: 16, num_records: 2, dst_sel: 0xFAC, format: 56, add_tid: false, oob_select: oob, raw: [0; 4] };
+        let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v)]);
+        let a = AttrFetch { pc: 0, res: 0, location: 0, class: rdna::translate::NumClass::Float, comps: 4, instance: false, base: None, offset: 0, own_format: None };
+        s.fmt = std::sync::Arc::new(FormatPlan { forms: vec![(0, Form::Attribute)], attrs: vec![a], ..Default::default() });
+        s.ring_buffer = true;
+        s.addressing.on = true;
+        s.unchecked_runs = run.map(|r| vec![(0, r)]).unwrap_or_default();
+        s
+    };
+    let placed = |base: u64, len: u64| (base == 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: 256, len });
+    let bound = |s: &StageIo| super::super::vtxin::of_stage(s, &super::super::fmtbuf::Limits::GUARANTEED, None, &placed, &|_| true).map(|i| i.buffers);
+    for oob in [1u8, 2] {
+        assert_eq!(bound(&stage(oob, Some(4096))), Ok(vec![(vk::Buffer::null(), 256, 4096)]), "oob {oob}");
+        // No memory behind the base: an empty binding (every lane named).
+        assert_eq!(bound(&stage(oob, Some(0))), Ok(vec![(vk::Buffer::null(), 256, 0)]), "oob {oob}");
+        assert_eq!(bound(&stage(oob, None)), Err(refusal::BUFFER_UNBOUNDED), "no run: oob {oob}");
+    }
+    assert_eq!(bound(&stage(0, None)), Ok(vec![(vk::Buffer::null(), 256, 32)]));
 }
 
 // ---------------------------------------------------------------------------------------------

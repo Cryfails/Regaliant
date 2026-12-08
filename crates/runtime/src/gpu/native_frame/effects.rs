@@ -91,6 +91,14 @@ pub trait Host: Send + Sync {
     }
     /// Copies bytes as memmove does.
     fn copy(&self, dst: u64, src: u64, bytes: u64);
+    /// Whether the value this host holds at `a..a+len` is not the word's value when the commands that read it run: the
+    /// CPU wrote the word's page during the frame (the save's `cpuw` pages; a wait reads the frame-start block, never a
+    /// version of the page) and no write of the walk covers the word since. The frame-start bytes are then the ones before the CPU's write (a label
+    /// the CPU resets before the GPU signals it), so a wait does not pass on them. The default (the running process: its
+    /// memory is the CPU's own) is false.
+    fn frame_start_stale(&self, _a: u64, _len: u64) -> bool {
+        false
+    }
     /// The GPU clock (100 MHz).
     fn clock(&self) -> u64;
     fn shutting_down(&self) -> bool;
@@ -106,6 +114,9 @@ pub trait Host: Send + Sync {
     fn pause(&self, spins: u32);
     /// How long a wait polls before it is refused by name.
     fn wait_budget(&self) -> Duration;
+    /// A WAIT_REG_MEM packet at `at` on the label `label` for `reference` was reached (`met`: its comparison holds). The
+    /// saved-frame tool counts the packets' executions and finds the release the CPU's takes know for the wait that does not pass.
+    fn wait_packet(&self, _at: u64, _label: u64, _reference: u64, _met: bool) {}
 }
 
 /// Addresses some reader queue has written (labels): tells a timed-out wait on a word another
@@ -259,6 +270,8 @@ pub struct SparseHost {
     /// Ends of the valid and the mapped address ranges (tests of the stream refusals).
     valid_end: AtomicU64,
     mapped_end: AtomicU64,
+    /// Words whose frame-start value is stale (tests of `Host::frame_start_stale`): a write of the walk clears one.
+    stale: Mutex<Vec<u64>>,
 }
 
 impl Default for SparseHost {
@@ -275,11 +288,17 @@ impl Default for SparseHost {
             busy_polls: Mutex::new(HashMap::new()),
             valid_end: AtomicU64::new(u64::MAX),
             mapped_end: AtomicU64::new(u64::MAX),
+            stale: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl SparseHost {
+    /// The word at `a` holds a value from before a CPU write of the frame (tests): waits do not pass on it until a write.
+    pub fn mark_stale(&self, a: u64) {
+        self.stale.lock().push(a & !3);
+    }
+
     pub fn new() -> SparseHost {
         Self::default()
     }
@@ -344,9 +363,14 @@ impl Host for SparseHost {
     }
 
     fn wr32(&self, a: u64, v: u32) {
+        self.stale.lock().retain(|&s| s != a & !3);
         for (i, b) in v.to_le_bytes().into_iter().enumerate() {
             self.set_byte(a + i as u64, b);
         }
+    }
+
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        self.stale.lock().iter().any(|&s| s < a.saturating_add(len) && a < s + 4)
     }
 
     fn wr64(&self, a: u64, v: u64) {
@@ -750,7 +774,12 @@ impl Reader {
                 .then(|| if wide { host.rd64(a) } else { host.rd32(a) as u64 })
         };
         let Some(mut value) = read() else { return Flow::Next };
-        if compare(func, value & mask, reference & mask) {
+        // A word the CPU rewrote in the frame holds the value from before its write: the wait does not pass on it
+        // (`wait_word_cpu_rewritten`); it passes on a write the walk makes of the word, which then holds the frame's own.
+        let mut stale = host.frame_start_stale(a, bytes);
+        let met = !stale && compare(func, value & mask, reference & mask);
+        host.wait_packet(self.cur_packet, a, reference, met);
+        if met {
             return Flow::Next;
         }
         let budget = host.wait_budget();
@@ -773,7 +802,8 @@ impl Reader {
                 break;
             };
             value = v;
-            if compare(func, value & mask, reference & mask) {
+            stale = host.frame_start_stale(a, bytes);
+            if !stale && compare(func, value & mask, reference & mask) {
                 passed = true;
                 break;
             }
@@ -791,7 +821,13 @@ impl Reader {
             return Flow::Stop;
         }
         if !passed {
-            let n = if self.book.known(a) { name::WAIT_TIMEOUT } else { name::WAIT_WORD_NO_WRITER };
+            let n = if stale {
+                name::WAIT_WORD_CPU_REWRITTEN
+            } else if self.book.known(a) {
+                name::WAIT_TIMEOUT
+            } else {
+                name::WAIT_WORD_NO_WRITER
+            };
             if self.skips.count(n) < 4 {
                 crate::warn!("native_frame[{}]: WAIT_REG_MEM at {:#x}: [{a:#x}] & {mask:#x} func {func} ref {reference:#x} not met after {} ms ({n}), value {value:#x}", self.name, self.cur_packet, waited / 1_000_000);
             }

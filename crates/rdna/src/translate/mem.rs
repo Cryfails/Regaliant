@@ -312,20 +312,30 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
-    // A buffer V# that checks no offset (`maybe_unchecked_buffer`; its OOB_SELECT and NumRecords as the program itself holds them,
-    // `buffer`) is bound as far as the arena holds memory behind its base: an access past that is no access the engine can make, so the
-    // lane says so in the refusal ring. A structured access past the V#'s index limit is out of range by the V#'s own check: no hole.
-    if let (true, Some(unchecked)) = (tr.ring_push.is_some(), tr.buf_unchecked) {
+    // A buffer whose V# does not check the byte offset (`ADDR_RANGE_UNCHECKED`, known when the command runs; RDNA2 ISA 8.1, Table 35,
+    // OOB_SELECT 1 and 2): the engine binds the arena run behind its base, where the hardware reads memory past the bytes the V# states, so
+    // only a lane past what was bound is no access the engine can make, and it names itself (`CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`: its
+    // byte offset from the base and the resource). A structured access past the V#'s index limit is out of range by the V#'s own check
+    // (it reads 0 and writes nothing, as the hardware does): `buf_index_ok`, no hole. The range-kind word is read only by a lane that is
+    // out of range: an access inside the bound range costs nothing more. A scalar load (SMEM) takes the same rule: it uses only the V#'s
+    // base, stride and record count and ignores the other fields, OOB_SELECT included (ISA 7.2.1, "Reads using Buffer Constant"), and the
+    // ISA states no byte bound for it (m_size is a count the load hands to the cache read), so a dword past what was bound is a byte nothing
+    // proves: the lane names itself and reads 0.
+    if tr.ring_push.is_some() && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer) {
         let act = tr.active()?;
         let out = e(tr.b.logical_not(b, None, inr))?;
         let out = e(tr.b.logical_and(b, None, out, act))?;
-        let out = e(tr.b.logical_and(b, None, out, unchecked))?;
         let out = match tr.buf_index_ok {
             Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
             None => out,
         };
         let rc = tr.u(r as u32);
-        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_OUT_OF_EXTENT, off, rc))?;
+        tr.guarded(out, &mut |tr| {
+            let kind = tr.addr_info(r, 4)?;
+            let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
+            let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
+            tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
+        })?;
     }
     Ok((p, inr))
 }
@@ -1702,28 +1712,6 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     }
 }
 
-/// For a buffer instruction of a V# that may check no offset (`maybe_unchecked_buffer`), in a translation with the refusal ring
-/// (`buffer_ring`): whether this V# checks none, from its own words as the program holds them: OOB_SELECT (word 3, bits 29:28) is 1
-/// (the index only) or 2 (`NumRecords == 0` only), and it has records (with none every access is out of range by its own check;
-/// RDNA 2 ISA, Table 35).
-fn note_unchecked(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
-    if tr.ring_push.is_none() || !tr.plan.resources.get(r).is_some_and(crate::translate::maybe_unchecked_buffer) {
-        return Ok(());
-    }
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let w2 = tr.sreg(ins.buf_srsrc() as u32 + 2)?;
-    let w3 = tr.sreg(ins.buf_srsrc() as u32 + 3)?;
-    let (s28, k3, one, two, zero) = (tr.u(28), tr.u(3), tr.u(1), tr.u(2), tr.u(0));
-    let sh = e(tr.b.shift_right_logical(u, None, w3, s28))?;
-    let sel = e(tr.b.bitwise_and(u, None, sh, k3))?;
-    let s1 = e(tr.b.i_equal(b, None, sel, one))?;
-    let s2 = e(tr.b.i_equal(b, None, sel, two))?;
-    let s12 = e(tr.b.logical_or(b, None, s1, s2))?;
-    let has = e(tr.b.i_not_equal(b, None, w2, zero))?;
-    tr.buf_unchecked = Some(e(tr.b.logical_and(b, None, s12, has))?);
-    Ok(())
-}
-
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
@@ -1746,9 +1734,6 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         check_rt_base(tr, v)?;
         tr.rt_vsharp = Some(v);
     }
-    if !gpu_resolved(tr, r) {
-        note_unchecked(tr, ins, r)?;
-    }
     let addr = buffer_addr(tr, ins, r)?;
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
@@ -1762,7 +1747,6 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let res = mem_access(tr, ins, name.trim_start_matches('t'), r, var, addr, fmt, dst_sel);
     tr.rt_vsharp = None;
     tr.rt_word3 = None;
-    tr.buf_unchecked = None;
     tr.buf_index_ok = None;
     res
 }
@@ -1878,6 +1862,7 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
 
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
 fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+    let past_index = name_unchecked_attribute(tr, ins, r, acc)?;
     let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
     let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
@@ -1885,6 +1870,12 @@ fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFe
     for (k, slot) in bits.iter_mut().enumerate() {
         let c = e(tr.b.composite_extract(scalar, None, val, [k as u32]))?;
         *slot = tr.to_u(c)?;
+        // (A lane of a V# that does not check the byte offset whose index the V#'s own check puts out of range reads 0 there as on the
+        // console, whatever the binding holds behind it; the DST_SEL's constants below still stand, RDNA2 ISA 8.1, Table 35, note 1.)
+        if let Some(past) = past_index {
+            let z = tr.u(0);
+            *slot = e(tr.b.select(tr.t.u32, None, past, z, *slot))?;
+        }
     }
     let one = if vty == tr.t.v4f { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
     // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31). An sRGB V#'s value is the UNORM unit's, decoded
@@ -1987,6 +1978,85 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     Ok(())
 }
 
+/// A lane of a formatted access (`inr`: it is inside the range the engine bound) of a V# whose bind word has `FMT_UNCHECKED` that is outside
+/// it appends `buffer_unchecked_out_of_extent` to the refusal ring (`bytes`: its byte offset from the V#'s base, `r` the plan's resource).
+/// RDNA2 ISA 8.1, Table 35: OOB_SELECT 1 and 2 do not check the byte offset, so the console reads memory the engine did not bind (the
+/// arena run behind the base is what it binds). A lane the V#'s own index check puts out of range (`index_ok` false: select 1,
+/// `index >= NumRecords`) reads 0 on the console as here, and is no hole.
+/// Cost: one compare per access, and for a lane outside the range one flag test.
+fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, index_ok: Word, bytes: Word, r: usize) -> R<()> {
+    if tr.ring_push.is_none() {
+        return Ok(());
+    }
+    let b = tr.t.bool_;
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(b, None, inr))?;
+    let out = e(tr.b.logical_and(b, None, out, act))?;
+    let out = e(tr.b.logical_and(b, None, out, index_ok))?;
+    let rc = tr.u(r as u32);
+    tr.guarded(out, &mut |tr| {
+        let flag = tr.u(super::FMT_UNCHECKED);
+        let bits = e(tr.b.bitwise_and(tr.t.u32, None, bind_word, flag))?;
+        let set = e(tr.b.i_equal(tr.t.bool_, None, bits, flag))?;
+        tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, bytes, rc))
+    })
+}
+
+/// A vertex attribute of a V# whose bind word has `FMT_UNCHECKED` (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2): the engine binds the arena run
+/// behind the V#'s base as the vertex binding, the card's vertex input unit reads zero past it (Vulkan robust buffer access), where the console
+/// reads memory, so a lane whose element ends past the run names itself. The element is the instruction's index register (the hardware id,
+/// plus the user word the game adds: `fmtplan::AttrFetch::base`), the stride, the bound bytes and the element's bytes come from the info block
+/// (dwords 1, 2 and 3, written by the draw for such a V#; an MTBUF load's element is its own format's). A lane whose index the V#'s own check
+/// puts out of range (select 1, `index >= NumRecords`: the info block's dword 0) reads 0 on the console and is no hole: it returns the
+/// bool the load zeroes the lane by (None: no ring, nothing to name). Cost: per attribute load one flag test, and for a flagged V# the
+/// index compare and the byte arithmetic of the element.
+fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<Option<Word>> {
+    if tr.ring_push.is_none() || !tr.spec.bindless {
+        return Ok(None);
+    }
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+    let w = tr.sgpr_data(at)?;
+    let flag = tr.u(super::FMT_UNCHECKED);
+    let bits = e(tr.b.bitwise_and(u, None, w, flag))?;
+    let flagged = e(tr.b.i_equal(b, None, bits, flag))?;
+    let own = acc.own_format.and_then(|f| crate::format::gfx10(f)).map(|f| f.bytes());
+    let (offset, vaddr) = (acc.offset, ins.buf_vaddr() as u32);
+    // The index and the V#'s own index limit (the info block's dword 0 for a flagged V#: records, `u32::MAX` where it checks none).
+    let idx32 = tr.vreg(vaddr)?;
+    let limit = tr.res_info(r, 0)?;
+    let at_or_past = e(tr.b.u_greater_than_equal(b, None, idx32, limit))?;
+    let past = e(tr.b.logical_and(b, None, flagged, at_or_past))?;
+    let not_past = e(tr.b.logical_not(b, None, past))?;
+    tr.guarded(flagged, &mut |tr| {
+        let idx = e(tr.b.u_convert(u64t, None, idx32))?;
+        let stride = tr.res_info(r, 1)?;
+        let stride = e(tr.b.u_convert(u64t, None, stride))?;
+        let extent = tr.res_info(r, 2)?;
+        let extent = e(tr.b.u_convert(u64t, None, extent))?;
+        let start = e(tr.b.i_mul(u64t, None, idx, stride))?;
+        let bytes = match own {
+            Some(n) => tr.u64c(u64::from(n)),
+            None => {
+                let n = tr.res_info(r, 3)?;
+                e(tr.b.u_convert(u64t, None, n))?
+            }
+        };
+        let k = tr.u64c(u64::from(offset));
+        let end = e(tr.b.i_add(u64t, None, start, k))?;
+        let end = e(tr.b.i_add(u64t, None, end, bytes))?;
+        let inr = e(tr.b.u_less_than_equal(b, None, end, extent))?;
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = e(tr.b.logical_and(b, None, out, not_past))?;
+        let at_byte = e(tr.b.u_convert(u, None, start))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, at_byte, rc))
+    })?;
+    Ok(Some(past))
+}
+
 /// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
 /// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
 /// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
@@ -2025,12 +2095,33 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     } else {
         tr.u(0)
     };
-    // idx + off < count without wrapping.
+    // A V# that does not check the byte offset (`FMT_UNCHECKED`, RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2): the view holds the arena run
+    // behind the V#'s base, `bound` elements (the info block's dword 0), while `count` stays the elements the V#'s own index check lets an
+    // access reach (select 1: `index >= NumRecords` is out of range, reads 0 and is no hole; select 2: no index check, `count` is the
+    // run). Any other V# holds `count`.
+    let bound = match bind_word {
+        Some(w) => {
+            let flag = tr.u(super::FMT_UNCHECKED);
+            let bits = e(tr.b.bitwise_and(u, None, w, flag))?;
+            let flagged = e(tr.b.i_equal(b, None, bits, flag))?;
+            let held = tr.res_info(r, 0)?;
+            e(tr.b.select(u, None, flagged, held, count))?
+        }
+        None => count,
+    };
+    // idx + off < bound without wrapping (the index below `count`, the V#'s own check; then the element inside what the view holds).
     let below = e(tr.b.u_less_than(b, None, idx, count))?;
-    let room = e(tr.b.i_sub(u, None, count, idx))?;
-    let fits = e(tr.b.u_greater_than(b, None, room, off))?;
+    let held_idx = e(tr.b.u_less_than(b, None, idx, bound))?;
+    let room = e(tr.b.i_sub(u, None, bound, idx))?;
+    let room_ok = e(tr.b.u_greater_than(b, None, room, off))?;
+    let fits = e(tr.b.logical_and(b, None, held_idx, room_ok))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    // A lane the V#'s index check passes that is outside what the view holds names itself.
+    if let Some(w) = bind_word {
+        let bytes = e(tr.b.i_mul(u, None, at, stride))?;
+        name_unchecked_lane(tr, w, inr, below, bytes, r)?;
+    }
     let at = match bind_word {
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);

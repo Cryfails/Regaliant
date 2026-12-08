@@ -168,6 +168,9 @@ fn native_specs(planned: &Planned, facts: &Facts, spec: &mut Spec) -> Result<(),
                 }
             }
         }
+        if let Ok(fmt) = &planned.fmt {
+            limit_vertex_inputs(spec, fmt);
+        }
     }
     for g in &facts.gpu {
         match g.kind {
@@ -887,6 +890,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        vertex_input_limit: None,
     }
 }
 
@@ -963,6 +967,24 @@ pub(crate) fn one_form_mrt_class(export_format: u8, exported: Option<u8>) -> u8 
 /// to: `rdna::translate::mrt_fit`); no limit where no device is up (a unit test, a tool that never opens one).
 pub(crate) fn output_location_limit() -> u32 {
     crate::gpu::vk::try_ctx().map_or(u32::MAX, |c| c.limits.max_fragment_output_attachments)
+}
+
+/// How many vertex input Locations the device has (`maxVertexInputAttributes`, Vulkan, "Shader Input and Output Locations": "The number of
+/// available vertex input Location slots is given by the maxVertexInputAttributes member of the VkPhysicalDeviceLimits structure"); no limit
+/// where no device is up (a unit test, a tool that never opens one).
+pub(crate) fn input_location_limit() -> u32 {
+    crate::gpu::vk::try_ctx().map_or(u32::MAX, |c| c.limits.max_vertex_input_attributes)
+}
+
+/// A vertex stage with attributes past the device's vertex input Locations declares no input variable for them and reads them by device
+/// address (`Spec::vertex_input_limit`): the spec carries the device's limit, one translation per device limit and only for such a stage. A
+/// stage whose attributes all fit has none, so its spec, key and translation are as they were. Translation time only; nothing per draw.
+pub(crate) fn limit_vertex_inputs(spec: &mut Spec, fmt: &translate::fmtplan::FormatPlan) {
+    spec.vertex_input_limit = None;
+    let limit = input_location_limit();
+    if spec.stage == translate::Stage::Vertex && limit != u32::MAX && fmt.any_past(limit) {
+        spec.vertex_input_limit = Some(limit);
+    }
 }
 
 /// The one form's classes of every slot of a pixel stage's code, for the export formats the spec holds, fitted to the device's
@@ -1137,8 +1159,10 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     }
     // The rules `native_specs` gives a draw's stage: a formatted buffer is converted by the card's own units, buffers are read by address.
     let formats = crate::gpu::desc::format_resources(&insts, &plan);
+    spec.vertex_input_limit = None;
     if formats != 0 {
-        translate::fmtplan::format_plan(&insts, &plan, vertex).map_err(str::to_string)?;
+        let fmt = translate::fmtplan::format_plan(&insts, &plan, vertex).map_err(str::to_string)?;
+        limit_vertex_inputs(spec, &fmt);
     }
     for (i, r) in spec.resources.iter_mut().enumerate() {
         if let ResSpec::Buffer { format, dst_sel } = r {

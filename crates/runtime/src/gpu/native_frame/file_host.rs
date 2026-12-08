@@ -538,40 +538,6 @@ impl FileHost {
         }
     }
 
-    /// Inflates, for the host's block memory, the listed blocks whose hash is in `hashes` (and that it holds no bytes for yet), each distinct block
-    /// once and by up to `inflate_threads()` threads, a chunk at a time: what a first read of each would inflate one at a time on the reading
-    /// thread. A block that does not inflate is left for its first read to name (`HOLE_BLOCK_UNREADABLE`). Reads see the same bytes with or without it.
-    pub fn warm(&self, hashes: &std::collections::HashSet<u64>) {
-        if hashes.is_empty() {
-            return;
-        }
-        let mut by_hash: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
-        {
-            let st = self.st.lock();
-            for (&a, h) in st.list.iter().filter(|(_, h)| hashes.contains(h)) {
-                if !self.mem.find(a).is_some_and(Blk::resolved) {
-                    by_hash.entry(*h).or_default().push(a);
-                }
-            }
-        }
-        let distinct: Vec<u64> = by_hash.keys().copied().collect();
-        // A chunk's bytes are held only until they are in the blocks (at most `CHUNK` blocks of 64 KiB at a time).
-        const CHUNK: usize = 256;
-        for part in distinct.chunks(CHUNK) {
-            let slots: Vec<Mutex<Option<Vec<u8>>>> = part.iter().map(|_| Mutex::new(None)).collect();
-            let _ = self.save.inflate_each(part, |k, d| *slots[k].lock() = Some(d.to_vec()));
-            let st = self.st.lock();
-            for (k, hash) in part.iter().enumerate() {
-                let Some(data) = slots[k].lock().take() else { continue };
-                for &a in &by_hash[hash] {
-                    let b = self.mem.get_or_insert(a, || Blk::new(Some(*hash), HOLE_UNSAVED_READ));
-                    b.resolve(Ok(data.clone()), HOLE_UNSAVED_READ);
-                }
-            }
-            drop(st);
-        }
-    }
-
     /// The guest ranges written since the last call (and forgets them): the save's bytes go back there for the next frame
     /// of a session.
     pub fn take_mirrored(&self) -> super::issue::arena::RangeSet {

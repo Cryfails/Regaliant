@@ -543,6 +543,15 @@ impl Spine {
         self.fatal.get().copied()
     }
 
+    /// A game thread's hook ends the session by `name` (the live engine's refusal of a CPU read of GPU output): the first name set stays,
+    /// every queue's next call into the spine sees it and every waiter wakes.
+    pub fn stop_session(&self, name: &'static str) {
+        if self.fatal.set(name).is_ok() {
+            crate::error!("native_frame submit: NFRAME STOP name={name}");
+        }
+        self.wake_all();
+    }
+
     fn wake_all(&self) {
         *self.wake.0.lock() += 1;
         self.wake.1.notify_all();

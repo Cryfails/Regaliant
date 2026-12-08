@@ -70,7 +70,7 @@ pub mod wwprobe;
 pub mod live5time;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use effects::{FlipInfo, Host, LabelBook, LiveHost, SparseHost};
@@ -697,11 +697,16 @@ pub(super) fn intake(queue_id: u32, buffers: Vec<(u64, u32)>) {
     enqueue(super::queue(queue_id), buffers);
 }
 
+/// Submissions the title has made in this process, all queues (one relaxed add each): what a live hook's cached verdict is keyed by
+/// (`live::Hooks`), so a verdict is not reused once the title has submitted work its readers have not yet taken.
+pub(crate) static SUBMIT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// Numbers and queues one submission; None for an empty one.
 fn enqueue(q: &super::Queue, buffers: Vec<(u64, u32)>) -> Option<u64> {
     if buffers.is_empty() {
         return None;
     }
+    SUBMIT_TOTAL.fetch_add(1, Ordering::Release);
     let mut g = q.pending.lock();
     let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
     g.push_back(super::Submission {

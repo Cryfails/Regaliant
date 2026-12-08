@@ -2166,6 +2166,9 @@ pub const EXIT_MEMORY: u32 = 7;
 /// No usable Vulkan device at start (told by `fatal_exit`): a lost GPU that
 /// needs Windows restarted, a missing or old driver.
 pub const EXIT_NO_GPU: u32 = 11;
+/// The live engine refused a CPU read of GPU output (`gpu::native_frame::live::refuse_cpu_read`): the STOP line and the heap watch's report
+/// are in the log and `crash.txt`; the game was handed no value.
+pub const EXIT_LIVE_STOP: u32 = 0xD503;
 
 /// Whether this run has no window (`--headless`): no message boxes then.
 pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

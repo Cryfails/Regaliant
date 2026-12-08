@@ -267,20 +267,3 @@ fn seeds_change_nothing_without_a_use() {
     assert_eq!(format!("{a:?}"), format!("{b:?}"));
     assert_eq!(format!("{:?}", analyze(&code, 2, 0)), format!("{a:?}"));
 }
-
-#[test]
-#[ignore]
-fn probe_real_stage() {
-    let path = std::env::var("PROBE_PS").unwrap();
-    let bytes = std::fs::read(path).unwrap();
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-    let code = decode_program(&words).unwrap();
-    for pcs in std::env::var("PROBE_PCS").unwrap().split(';') {
-        let mut plan = Plan::default();
-        for p in pcs.split(',') {
-            let pc = u32::from_str_radix(p, 16).unwrap();
-            plan.inst_res.insert(pc, (0, None));
-        }
-        println!("{pcs}: {:?}", fetched_bits(&code, 0, 0, &plan.inst_res, 0).map(|f| (f.bits.map(|b| format!("{b:#x}")), f.sampled, f.gathered)));
-    }
-}

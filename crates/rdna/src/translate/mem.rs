@@ -4874,11 +4874,124 @@ fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)
     Ok((slot, class))
 }
 
+/// Emits `f` in a block executed only when `cond` holds and gives its boolean, or `fallback` (a constant) when `cond` does not hold:
+/// the phi of the two ends. A value of the guarded block that other blocks need goes out this way, not through a variable.
+fn guarded_bool(tr: &mut T, cond: Word, fallback: Word, f: &mut dyn FnMut(&mut T) -> R<Word>) -> R<Word> {
+    let head = tr.current_label()?;
+    let (merge, body) = (tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(cond, body, merge, []))?;
+    e(tr.b.begin_block(Some(body)))?;
+    let v = f(tr)?;
+    // (The body may have opened blocks: the phi names the one that ends it.)
+    let end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    e(tr.b.phi(tr.t.bool_, None, [(v, end), (fallback, head)]))
+}
+
+/// One try of a refusal's claim (`super::ring::claim`, the same sequence): the slot's word is read; the key there is a refusal named
+/// already (skip); an empty slot is taken with one compare-exchange (the lane that swaps names the refusal; a lane that finds its own key
+/// there skips; a lane that finds another key, which took the slot in the same moment, names it: a name too many is read as one by the
+/// reader, a name too few would lose a refusal); another key goes on to the next slot. A plain read first, so that only the first lane
+/// of a refusal writes: every other lane reads. Returns whether the lane skips.
+fn ring_claim_probe(tr: &mut T, table: Word, key: Word, hash: Word, probe: u32) -> R<Word> {
+    use super::ring as rg;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let k = tr.u(probe);
+    let h = e(tr.b.i_add(u, None, hash, k))?;
+    let mask = tr.u(rg::CLAIM_SLOTS - 1);
+    let idx = e(tr.b.bitwise_and(u, None, h, mask))?;
+    let idx64 = e(tr.b.u_convert(u64t, None, idx))?;
+    let four = tr.u64c(4);
+    let off = e(tr.b.i_mul(u64t, None, idx64, four))?;
+    let at = e(tr.b.i_add(u64t, None, table, off))?;
+    let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let ptr = e(tr.b.convert_u_to_ptr(p32, None, at))?;
+    let (ma, ops) = aligned(4);
+    let cur = e(tr.b.load(u, None, ptr, ma, ops))?;
+    let zero = tr.u(0);
+    let same = e(tr.b.i_equal(bt, None, cur, key))?;
+    let empty = e(tr.b.i_equal(bt, None, cur, zero))?;
+    let no = tr.bool_c(false);
+    let swapped = guarded_bool(tr, empty, no, &mut |tr| {
+        let scope = tr.u(spirv::Scope::Device as u32);
+        let sem = tr.u(0);
+        let zero = tr.u(0);
+        let old = e(tr.b.atomic_compare_exchange(tr.t.u32, None, ptr, scope, sem, sem, key, zero))?;
+        e(tr.b.i_equal(tr.t.bool_, None, old, key))
+    })?;
+    let mut skip = e(tr.b.logical_or(bt, None, same, swapped))?;
+    if probe + 1 < rg::CLAIM_PROBES {
+        let other = e(tr.b.logical_not(bt, None, same))?;
+        let filled = e(tr.b.logical_not(bt, None, empty))?;
+        let other = e(tr.b.logical_and(bt, None, other, filled))?;
+        let next = guarded_bool(tr, other, no, &mut |tr| ring_claim_probe(tr, table, key, hash, probe + 1))?;
+        skip = e(tr.b.logical_or(bt, None, skip, next))?;
+    }
+    Ok(skip)
+}
+
+/// Whether this lane's refusal is named already in the ring (the claim table after the ring's entries: `super::ring::CLAIM_SLOTS`). The
+/// key is the command's sequence number and queue, the code and the code's detail (`super::ring::claim_key`: one word, so one atomic
+/// compare-exchange takes it); a refusal whose key does not fit is named by every lane that hits it.
+fn ring_claim(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word) -> R<Word> {
+    use super::ring as rg;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let no = tr.bool_c(false);
+    let Some(cnum) = rg::claim_code(code) else { return Ok(no) };
+    let lim = tr.u(1 << rg::CLAIM_SEQ_BITS);
+    let mut fits = e(tr.b.u_less_than(bt, None, seq, lim))?;
+    let qenc = match queue {
+        Some(q) => {
+            let gfx = tr.u(rg::QUEUE_GFX);
+            let is_gfx = e(tr.b.i_equal(bt, None, q, gfx))?;
+            let small = tr.u(rg::CLAIM_QUEUE_GFX);
+            let below = e(tr.b.u_less_than(bt, None, q, small))?;
+            let q_fits = e(tr.b.logical_or(bt, None, is_gfx, below))?;
+            fits = e(tr.b.logical_and(bt, None, fits, q_fits))?;
+            let g = tr.u(rg::CLAIM_QUEUE_GFX);
+            e(tr.b.select(u, None, is_gfx, g, q))?
+        }
+        None => tr.u(0),
+    };
+    let detail = if code == rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE { addr } else { extra };
+    let dlim = tr.u(256);
+    let d_fits = e(tr.b.u_less_than(bt, None, detail, dlim))?;
+    fits = e(tr.b.logical_and(bt, None, fits, d_fits))?;
+    let (sq, sc) = (tr.u(rg::CLAIM_QUEUE_SHIFT), tr.u(rg::CLAIM_DETAIL_SHIFT));
+    let qpart = e(tr.b.shift_left_logical(u, None, qenc, sq))?;
+    let dpart = e(tr.b.shift_left_logical(u, None, detail, sc))?;
+    let cpart = tr.u(cnum << rg::CLAIM_CODE_SHIFT);
+    let key = e(tr.b.bitwise_or(u, None, seq, qpart))?;
+    let key = e(tr.b.bitwise_or(u, None, key, cpart))?;
+    let key = e(tr.b.bitwise_or(u, None, key, dpart))?;
+    // The table: after the header and the `cap` entries (`cap` is the header's word 1).
+    let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let kcap = tr.u64c(4);
+    let a = e(tr.b.i_add(u64t, None, ring, kcap))?;
+    let cap_p = e(tr.b.convert_u_to_ptr(p32, None, a))?;
+    let (ma, ops) = aligned(4);
+    let cap = e(tr.b.load(u, None, cap_p, ma, ops))?;
+    let cap64 = e(tr.b.u_convert(u64t, None, cap))?;
+    let esz = tr.u64c(u64::from(rg::ENTRY_BYTES));
+    let span = e(tr.b.i_mul(u64t, None, cap64, esz))?;
+    let head = tr.u64c(u64::from(rg::HEADER_BYTES));
+    let span = e(tr.b.i_add(u64t, None, span, head))?;
+    let table = e(tr.b.i_add(u64t, None, ring, span))?;
+    let mul = tr.u(rg::CLAIM_MUL);
+    let hash = e(tr.b.i_mul(u, None, key, mul))?;
+    let shift = tr.u(32 - rg::CLAIM_SLOTS.trailing_zeros());
+    let hash = e(tr.b.shift_right_logical(u, None, hash, shift))?;
+    guarded_bool(tr, fits, no, &mut |tr| ring_claim_probe(tr, table, key, hash, 0))
+}
+
 /// Appends a HOLE entry to the GPU refusal ring (`super::ring`): one atomic add on the header's count takes a slot; a
 /// slot at or past the header's cap sets its overflow word instead (the ring's contract C1). The entry is `{seq, code,
-/// addr, detail 0, kind HOLE, extra}`. The ring's address and the sequence number come from the push constants.
+/// addr, detail 0, kind HOLE, extra}`. The ring's address and the sequence number come from the push constants. A refusal
+/// the ring names already (`ring_claim`) is not named again: the ring holds one entry for each distinct refusal, not one
+/// for each lane that hit it, so a draw whose every lane selects an empty table entry takes one slot, not a slot a lane.
 fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
-    use super::ring as rg;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
@@ -4897,6 +5010,16 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
     };
     let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;
     let ring = e(tr.b.load(u64t, None, pa, None, []))?;
+    let skip = ring_claim(tr, ring, seq, queue, code, addr, extra)?;
+    let go = e(tr.b.logical_not(bt, None, skip))?;
+    tr.guarded(go, &mut |tr| ring_append(tr, ring, seq, queue, code, addr, extra))
+}
+
+/// The append of `ring_hole`: the slot, the overflow word (the first sequence number that found the ring full, plus one: the reader
+/// names it) and the entry.
+fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word) -> R<()> {
+    use super::ring as rg;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
     let word = |tr: &mut T, ptr_ty: Word, at: u64| -> R<Word> {
@@ -4915,10 +5038,13 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
     let room = e(tr.b.u_less_than(bt, None, slot, cap))?;
     let full = e(tr.b.logical_not(bt, None, room))?;
     tr.guarded(full, &mut |tr| {
+        // The first lane to find the ring full leaves its command's sequence number plus one (the word is 0 until then).
         let o = word(tr, p32, 8)?;
-        let (ma, ops) = aligned(4);
+        let (scope, sem, zero) = (tr.u(spirv::Scope::Device as u32), tr.u(0), tr.u(0));
         let one = tr.u(1);
-        ok(tr.b.store(o, one, ma, ops))
+        let first = e(tr.b.i_add(tr.t.u32, None, seq, one))?;
+        e(tr.b.atomic_compare_exchange(tr.t.u32, None, o, scope, sem, sem, first, zero))?;
+        Ok(())
     })?;
     tr.guarded(room, &mut |tr| {
         let slot64 = e(tr.b.u_convert(u64t, None, slot))?;

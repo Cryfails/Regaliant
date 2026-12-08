@@ -1591,6 +1591,98 @@ pub mod ring {
     pub const PUSH_QUEUE: u32 = 12;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
+
+    /// The claim table: `CLAIM_SLOTS` words after the ring's entries (at `HEADER_BYTES + cap * ENTRY_BYTES`), zeroed with the header at
+    /// each frame start. A lane that is about to name a refusal first claims the refusal's key here (`claim_key`); a lane that finds
+    /// the key claimed already names nothing (the reader keeps one hole for each (command, code, entry) too: `ring.rs`
+    /// `holes_from_bytes_with`), so the ring holds one entry for each distinct refusal, not one for each lane that hit it.
+    pub const CLAIM_SLOTS: u32 = 8192;
+    /// Bytes of the claim table.
+    pub const CLAIM_BYTES: u32 = CLAIM_SLOTS * 4;
+    /// Slots a key may take, linear from its first one. A key whose slots all hold other keys is named by every lane that hits it (the
+    /// ring is then the one that overflows, and says so: `ring_overflow`).
+    pub const CLAIM_PROBES: u32 = 3;
+    /// The key is one word, so that a claim is one atomic compare-exchange and no lane can read a half-made key. Bits 0 to 16: the
+    /// command's sequence number; 17 to 19: its queue (`CLAIM_QUEUE_GFX` for the graphics queue, else the compute queue's index); 20
+    /// to 23: the code's number in `claim_code`; 24 to 31: the detail. A value that does not fit its field has no key: its refusal is
+    /// named by every lane that hits it, as before the claim table.
+    pub const CLAIM_SEQ_BITS: u32 = 17;
+    pub const CLAIM_QUEUE_SHIFT: u32 = 17;
+    pub const CLAIM_CODE_SHIFT: u32 = 20;
+    pub const CLAIM_DETAIL_SHIFT: u32 = 24;
+    /// The queue field of the graphics queue (`At::queue` 0xFFFF_FFFF); the compute queues 0 to 6 use their own index.
+    pub const CLAIM_QUEUE_GFX: u32 = 7;
+    /// The graphics queue's number in the ring entry's `detail`.
+    pub const QUEUE_GFX: u32 = u32::MAX;
+    /// The multiplier of the slot hash (Knuth's 2^32 / golden ratio).
+    pub const CLAIM_MUL: u32 = 0x9E37_79B1;
+
+    /// The number (1 to 15) of a code a shader names with `ring_hole` in the key's code field; None for a code that has no number (the
+    /// key then does not fit). A code of the resolver's kernels is no shader's.
+    pub fn claim_code(code: u32) -> Option<u32> {
+        match code {
+            CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => Some(1),
+            CODE_IMAGE_TABLE_ENTRY => Some(2),
+            CODE_GLOBAL_OUT_OF_EXTENT => Some(3),
+            CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT => Some(4),
+            CODE_IMAGE_SLICE_OUT_OF_RANGE => Some(5),
+            CODE_DESC_GPU_DST_SEL_ONE => Some(6),
+            _ => None,
+        }
+    }
+
+    /// The detail a refusal's key holds, and none when it does not fit (a value of 256 or more): for the out-of-range image table index
+    /// (`addr` is the index; the reader keeps one hole for each distinct index) the index; for every other code (the reader keeps one
+    /// hole for each entry or resource, `extra`) the `extra`. The first claimant's `addr` is the one the entry keeps for a code whose
+    /// key leaves it out.
+    pub fn claim_detail(code: u32, addr: u32, extra: u32) -> Option<u32> {
+        let d = if code == CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE { addr } else { extra };
+        (d < 256).then_some(d)
+    }
+
+    /// The claim key of a refusal (never 0: a code's number is at least 1), or None when a field does not fit.
+    pub fn claim_key(seq: u32, queue: Option<u32>, code: u32, addr: u32, extra: u32) -> Option<u32> {
+        let q = match queue {
+            None => 0,
+            Some(QUEUE_GFX) => CLAIM_QUEUE_GFX,
+            Some(q) if q < CLAIM_QUEUE_GFX => q,
+            Some(_) => return None,
+        };
+        if seq >> CLAIM_SEQ_BITS != 0 {
+            return None;
+        }
+        let c = claim_code(code)?;
+        let d = claim_detail(code, addr, extra)?;
+        Some(seq | q << CLAIM_QUEUE_SHIFT | c << CLAIM_CODE_SHIFT | d << CLAIM_DETAIL_SHIFT)
+    }
+
+    /// The slot of the `probe`th try of a key.
+    pub fn claim_slot(key: u32, probe: u32) -> u32 {
+        (key.wrapping_mul(CLAIM_MUL) >> 19).wrapping_add(probe) & (CLAIM_SLOTS - 1)
+    }
+
+    /// What a lane that is about to name a refusal does (the shader's own sequence, as plain code for the tests): true when the
+    /// refusal is named already (its key is in the table, or another lane claimed it a moment before) and the lane names nothing.
+    /// `table` is the claim table's words. A key with no fit, or whose slots all hold other keys, is named.
+    pub fn claim(table: &mut [u32], key: Option<u32>) -> bool {
+        let Some(key) = key else { return false };
+        for p in 0..CLAIM_PROBES {
+            let at = claim_slot(key, p) as usize;
+            let cur = table[at];
+            if cur == key {
+                return true;
+            }
+            if cur == 0 {
+                // One compare-exchange: the lane that swaps names the refusal, a lane that finds the key there does not.
+                let old = table[at];
+                if old == 0 {
+                    table[at] = key;
+                }
+                return old == key;
+            }
+        }
+        false
+    }
 }
 
 /// A buffer V# the program's own code does not show to check the byte offset: its word 3 is not a constant whose OOB_SELECT (bits 29:28)
@@ -6753,6 +6845,104 @@ mod tests {
         // The plain layout (not the fixed one) has no ring to write.
         let plain = make(base | 1 << 28, false);
         assert_eq!((plain.0, plain.1), (true, false));
+    }
+
+    /// The claim key (`ring::claim_key`): every code a shader names has its own number, the two queues of one sequence number have
+    /// their own keys, an image table index of 64 or more (the case the table's own length does not bound) keeps its index in its key, and
+    /// a value that does not fit has no key (its refusal is named by every lane, as before the claim table).
+    #[test]
+    fn a_refusals_claim_key_holds_what_the_reader_tells_refusals_apart_by() {
+        use super::ring as rg;
+        let codes = [rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, rg::CODE_IMAGE_TABLE_ENTRY, rg::CODE_GLOBAL_OUT_OF_EXTENT, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE, rg::CODE_DESC_GPU_DST_SEL_ONE];
+        let mut seen = std::collections::BTreeSet::new();
+        for &code in &codes {
+            let key = rg::claim_key(9, Some(rg::QUEUE_GFX), code, 70, 5).unwrap();
+            assert_ne!(key, 0);
+            assert!(seen.insert(key), "code {code} shares a key");
+        }
+        // Both queues number their commands alike: the graphics queue and compute queue 0 have different keys for one sequence number.
+        let gfx = rg::claim_key(9, Some(rg::QUEUE_GFX), rg::CODE_IMAGE_TABLE_ENTRY, 0, 5).unwrap();
+        let q0 = rg::claim_key(9, Some(0), rg::CODE_IMAGE_TABLE_ENTRY, 0, 5).unwrap();
+        let q6 = rg::claim_key(9, Some(6), rg::CODE_IMAGE_TABLE_ENTRY, 0, 5).unwrap();
+        assert!(gfx != q0 && q0 != q6 && gfx != q6);
+        // The entry (`extra`) tells two entries of one table apart; `addr` does not (the first claimant's is the one kept).
+        let e5 = rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_ENTRY, 0, 5).unwrap();
+        assert_ne!(e5, rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_ENTRY, 0, 6).unwrap());
+        assert_eq!(e5, rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_ENTRY, 123, 5).unwrap());
+        // An out-of-range index is the key (`addr`), 63 and 64 and 70 and 255 each their own; `extra` is not.
+        let ix = |i: u32| rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, i, 0).unwrap();
+        let all: std::collections::BTreeSet<u32> = [63, 64, 70, 255].into_iter().map(ix).collect();
+        assert_eq!(all.len(), 4);
+        assert_eq!(rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 7), rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0));
+        // No key: an index of 256 or more, a sequence number of 2^17 or more, a compute queue of 7 or more, a code with no number.
+        assert_eq!(rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 256, 0), None);
+        assert_eq!(rg::claim_key(1 << 17, None, rg::CODE_IMAGE_TABLE_ENTRY, 0, 5), None);
+        assert!(rg::claim_key((1 << 17) - 1, None, rg::CODE_IMAGE_TABLE_ENTRY, 0, 5).is_some());
+        assert_eq!(rg::claim_key(9, Some(7), rg::CODE_IMAGE_TABLE_ENTRY, 0, 5), None);
+        assert_eq!(rg::claim_key(9, None, rg::CODE_IMAGE_TABLE_ENTRY, 0, 256), None);
+        assert_eq!(rg::claim_key(9, None, rg::CODE_DESC_GPU_UNMAPPED, 0, 5), None);
+    }
+
+    /// The claim (`ring::claim`, the shader's own sequence): 100000 lanes of one refusal name it once, every distinct refusal names
+    /// itself once, a refusal the table has no slot left for is named by every lane (and the ring's own cap then says so), and a table
+    /// that holds other keys on the first slots of a key still takes it on a later one.
+    #[test]
+    fn a_refusal_is_named_once_however_many_lanes_hit_it() {
+        use super::ring as rg;
+        let mut table = vec![0u32; rg::CLAIM_SLOTS as usize];
+        let key = rg::claim_key(50006, Some(rg::QUEUE_GFX), rg::CODE_IMAGE_TABLE_ENTRY, 0, 3);
+        let named = (0..100_000).filter(|_| !rg::claim(&mut table, key)).count();
+        assert_eq!(named, 1);
+        // Distinct refusals: each names itself once, none is lost, and a second lane of each is silent.
+        let mut table = vec![0u32; rg::CLAIM_SLOTS as usize];
+        let keys: Vec<Option<u32>> = (0..1000u32).map(|i| rg::claim_key(i, Some(rg::QUEUE_GFX), rg::CODE_IMAGE_TABLE_ENTRY, 0, i % 64)).collect();
+        let first = keys.iter().filter(|k| !rg::claim(&mut table, **k)).count();
+        let second = keys.iter().filter(|k| !rg::claim(&mut table, **k)).count();
+        // (A key whose three slots hold other keys is named by every lane: it can only add names, never lose one.)
+        assert_eq!(first, 1000);
+        assert!(second <= 10, "{second} refusals were named a second time");
+        // A key with no fit is named every time; so is a refusal whose slots are all taken by other keys.
+        assert!((0..5).all(|_| !rg::claim(&mut table, None)));
+        let k = rg::claim_key(7, None, rg::CODE_IMAGE_TABLE_ENTRY, 0, 1).unwrap();
+        let mut full = vec![1u32; rg::CLAIM_SLOTS as usize];
+        assert!(!rg::claim(&mut full, Some(k)) && !rg::claim(&mut full, Some(k)));
+        // A key finds its own slot after other keys on the first ones.
+        let mut t = vec![0u32; rg::CLAIM_SLOTS as usize];
+        t[rg::claim_slot(k, 0) as usize] = k ^ 1;
+        assert!(!rg::claim(&mut t, Some(k)));
+        assert_eq!(t[rg::claim_slot(k, 1) as usize], k);
+        assert!(rg::claim(&mut t, Some(k)));
+    }
+
+    /// A bindless translation with the refusal ring (a V# that checks no offset) carries the claim: one `OpAtomicCompareExchange` for the
+    /// claim of each probe and one for the overflow word, more than the append of the plain ring has (which had none); the plain layout has no ring.
+    #[test]
+    fn the_refusal_ring_shader_claims_before_it_names() {
+        let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let make = |bindless: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.bindless = bindless;
+            spec.addresses = true;
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            translate(&code, &plan, &spec).unwrap().spirv
+        };
+        // OpAtomicCompareExchange is opcode 230 (SPIR-V 3.52.20).
+        let cmpxchg = |w: &[u32]| {
+            let mut n = 0;
+            let mut i = 5;
+            while i < w.len() {
+                let (len, op) = ((w[i] >> 16) as usize, w[i] & 0xFFFF);
+                n += usize::from(op == 230);
+                i += len.max(1);
+            }
+            n
+        };
+        assert_eq!(cmpxchg(&make(false)), 0);
+        // (one per probe, and the overflow word's, for each place the program names a refusal)
+        let n = cmpxchg(&make(true));
+        assert!(n > 0 && n % (super::ring::CLAIM_PROBES as usize + 1) == 0, "{n}");
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks

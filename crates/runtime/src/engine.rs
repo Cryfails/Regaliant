@@ -679,6 +679,20 @@ static EXT_MARKS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = p
 /// The pages the extents marked that were not marked already (`extents_on`; taken by
 /// `extents_marked`).
 static EXT_NEW: AtomicU64 = AtomicU64::new(0);
+/// The pages the extents missed (below their MiB's mark, above it) since the window report,
+/// kept with `DS_ALLOC_CENSUS=1` to name the call sites of the allocations holding them.
+static EXT_MISSED: parking_lot::Mutex<[Vec<u64>; 2]> = parking_lot::Mutex::new([Vec::new(), Vec::new()]);
+
+/// The extents' missed pages since the last call by the call site of the latest allocation
+/// holding them (`DS_ALLOC_CENSUS`'s log; "" without it).
+pub fn extents_missed_by_site() -> String {
+    if !alloc_census_on() {
+        return String::new();
+    }
+    let [below, above] = std::mem::take(&mut *EXT_MISSED.lock());
+    pages_by_site("the extents' misses below their MiB's mark by call site", &below)
+        + &pages_by_site("the extents' misses above their MiB's mark by call site", &above)
+}
 
 /// The pages the extents marked anew since the last call (`extents_on`).
 pub fn extents_marked() -> u64 {
@@ -746,6 +760,8 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
     let last = EXT_LAST.lock();
     let mut g = EXT_MARKS.lock();
     let m = g.get_or_insert_with(Default::default);
+    let mut miss: [Vec<u64>; 2] = Default::default();
+    let keep = alloc_census_on();
     for p in read {
         if owner(p << 12) != arena {
             continue;
@@ -756,6 +772,9 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
                 out[if marked { 0 } else { 1 }] += 1;
                 if !marked {
                     let e = alloc_entry(p >> 8);
+                    if keep {
+                        miss[usize::from(!arena_allocated(p << 12))].push(p << 12);
+                    }
                     if arena_allocated(p << 12) {
                         out[4] += 1;
                         if last.as_ref().and_then(|l| l.get(&(p >> 8)).copied()) == Some(e) {
@@ -773,6 +792,13 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
             }
         } else if m.contains(&p) {
             out[2] += 1;
+        }
+    }
+    if !miss[0].is_empty() || !miss[1].is_empty() {
+        let mut g = EXT_MISSED.lock();
+        for k in 0..2 {
+            let room = (1usize << 16).saturating_sub(g[k].len());
+            g[k].extend(miss[k].iter().take(room));
         }
     }
     out
@@ -1420,6 +1446,11 @@ fn alloc_census_lines() -> String {
 /// more passes after their last allocation or write) by the call site of the
 /// latest allocation holding them (`DS_ALLOC_CENSUS`'s log; "" without it).
 pub fn late_writes_by_site(pages: &[u64]) -> String {
+    pages_by_site("arena late writes by call site", pages)
+}
+
+/// Arena pages by the call site of the latest logged allocation holding them, one line.
+fn pages_by_site(label: &str, pages: &[u64]) -> String {
     if !alloc_census_on() || pages.is_empty() {
         return String::new();
     }
@@ -1446,7 +1477,7 @@ pub fn late_writes_by_site(pages: &[u64]) -> String {
     order.sort_by(|&a, &b| n[b].cmp(&n[a]));
     let site = |i: usize| format!("[frame allocator {:#x}] {}", c.sites[i][4], c.sites[i][..4].iter().filter(|&&a| a != 0).map(|&a| eboot_off(a)).collect::<Vec<_>>().join(" <- "));
     format!(
-        "    arena late writes by call site: {} pages ({} in no logged allocation), {} sites: {}\n",
+        "    {label}: {} pages ({} in no logged allocation), {} sites: {}\n",
         pages.len(),
         none,
         order.len(),

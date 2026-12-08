@@ -12883,6 +12883,10 @@ impl Run {
             if crate::engine::extents_on() {
                 let c = std::mem::take(&mut self.stats.ext_census);
                 crate::info!("native exec: the arena's takes against its bytes allocated since each submission, a flip over the last {} flips: pages copied for a write since their last copy {:.0} (the extents marked {:.0}, missed {:.0}: below their MiB's allocation mark {:.0} ({:.0} with its entry as at the last submission), above it {:.0} ({:.0} in a MiB the frame allocators never allocated in)), pages the takes read and left that the extents marked {:.0} (counted at each take), first copies {:.0}; the extents marked {:.0} pages a flip", fl as u64, (c[0] + c[1]) as f64 / fl, c[0] as f64 / fl, c[1] as f64 / fl, c[4] as f64 / fl, c[5] as f64 / fl, c[6] as f64 / fl, c[7] as f64 / fl, c[2] as f64 / fl, c[3] as f64 / fl, crate::engine::extents_marked() as f64 / fl);
+                let s = crate::engine::extents_missed_by_site();
+                if !s.is_empty() {
+                    crate::info!("native exec: the extents' misses over the last {} flips\n{}", fl as u64, s.trim_end());
+                }
             }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();

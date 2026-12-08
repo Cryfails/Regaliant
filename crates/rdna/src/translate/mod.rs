@@ -681,6 +681,9 @@ impl std::hash::Hash for Spec {
         if self.wave_sg {
             0x5741_5653u32.hash(state);
         }
+        if self.smem_wide {
+            0x534D_5744u32.hash(state);
+        }
     }
 }
 

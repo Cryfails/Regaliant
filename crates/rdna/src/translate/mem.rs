@@ -852,8 +852,10 @@ fn smem_dwords(name: &str) -> u32 {
 
 /// A scalar buffer load's `n` dwords one by one, from byte `addr` of its binding (`off` into its
 /// records): each read through `load_dword` (in address mode with its own check of the binding's
-/// range) and, unless unchecked (`size` none), read as 0 from `off + 4j` past the records.
-fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n: u32) -> R<Vec<Word>> {
+/// range) and, unless unchecked (`size` none), read as 0 from `off + 4j` past the records. With
+/// `dst` each is written to its SGPR as it is read (the translation as before `smem_wide`, so
+/// pipelines made from it stay as they were), else they are returned.
+fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n: u32, dst: Option<u32>) -> R<Vec<Word>> {
     let u = tr.t.u32;
     let two = tr.u(2);
     let idx0 = e(tr.b.shift_right_logical(u, None, addr, two))?;
@@ -862,7 +864,7 @@ fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n
         let kj = tr.u(j);
         let idx = e(tr.b.i_add(u, None, idx0, kj))?;
         let v = load_dword(tr, var, idx)?;
-        out.push(match size {
+        let v = match size {
             Some(size) => {
                 let kb = tr.u(4 * j);
                 let o = e(tr.b.i_add(u, None, off, kb))?;
@@ -871,7 +873,11 @@ fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n
                 e(tr.b.select(u, None, inr, v, z))?
             }
             None => v,
-        });
+        };
+        match dst {
+            Some(d) => tr.set_sreg(d + j, v)?,
+            None => out.push(v),
+        }
     }
     Ok(out)
 }
@@ -890,11 +896,11 @@ fn smem_wide(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32) -
     let mut base_range = None;
     let mut view = None;
     match addressed(tr, var) {
-        Some(r) if tr.rt_vsharp.is_some_and(|v| v.r == r) => return smem_each(tr, var, off, addr, Some(size), n),
+        Some(r) if tr.rt_vsharp.is_some_and(|v| v.r == r) => return smem_each(tr, var, off, addr, Some(size), n, None),
         Some(r) => base_range = Some(addr_base_range(tr, r)?),
         None => match tr.vec_view(var, w) {
             Some(v) => view = Some(v),
-            None => return smem_each(tr, var, off, addr, Some(size), n),
+            None => return smem_each(tr, var, off, addr, Some(size), n, None),
         },
     }
     // off + 4n <= size without wrapping: size >= 4n and off <= size - 4n (each dword's own
@@ -956,7 +962,7 @@ fn smem_wide(tr: &mut T, var: Word, off: Word, addr: Word, size: Word, n: u32) -
     }
     ok(tr.b.branch(merge))?;
     e(tr.b.begin_block(Some(else_b)))?;
-    let vs = smem_each(tr, var, off, addr, Some(size), n)?;
+    let vs = smem_each(tr, var, off, addr, Some(size), n, None)?;
     // (The phi names the block the dword-by-dword path ends in, as `load_dwords`'s does.)
     let else_end = tr.current_label()?;
     ok(tr.b.branch(merge))?;
@@ -1048,13 +1054,17 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         }
         let size = if unchecked { None } else { Some(tr.res_info(r, 2)?) };
         let addr = e(tr.b.i_add(u, None, off, bias))?;
-        // (Every dword read before any is written: the instruction's operands are read first.)
-        let vals = match size {
-            Some(size) if tr.spec.smem_wide && n >= 2 => smem_wide(tr, var, off, addr, size, n)?,
-            _ => smem_each(tr, var, off, addr, size, n)?,
-        };
-        for (j, v) in (0..n).zip(vals) {
-            tr.set_sreg(d + j, v)?;
+        match size {
+            Some(size) if tr.spec.smem_wide && n >= 2 => {
+                // (Every dword read before any is written: the operands were read first.)
+                let vals = smem_wide(tr, var, off, addr, size, n)?;
+                for (j, v) in (0..n).zip(vals) {
+                    tr.set_sreg(d + j, v)?;
+                }
+            }
+            _ => {
+                smem_each(tr, var, off, addr, size, n, Some(d))?;
+            }
         }
         return Ok(());
     }

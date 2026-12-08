@@ -1210,11 +1210,19 @@ fn user_count(kind: u8, rsrc2: u32) -> u16 {
 }
 
 /// Scalar buffer loads of two or more dwords read whole, one check for the load where it lies
-/// inside its records (`rdna::translate::Spec::smem_wide`, NATIVE-DESIGN.md 10 step 6), with
-/// `DS_NATIVE_SMEMWIDE=1` while measured.
-pub(super) fn smem_wide_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_SMEMWIDE").ok().as_deref() == Some("1"))
+/// inside its records (`rdna::translate::Spec::smem_wide`, NATIVE-DESIGN.md 10 step 6), while
+/// measured: `DS_NATIVE_SMEMWIDE=1` in every program, or in those of a `+` list of programs'
+/// hashes (only their pipelines made anew by the preparation).
+pub(super) fn smem_wide_for(hash: u64) -> bool {
+    static SET: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    let (all, set) = SET.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_SMEMWIDE").unwrap_or_default();
+        if v.trim() == "1" {
+            return (true, Vec::new());
+        }
+        (false, v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+    });
+    *all || set.contains(&hash)
 }
 
 /// Programs read their data-only scalar loads on the GPU, from the mirror (`make_prog`;
@@ -1353,8 +1361,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         }
     }
     // (Scalar buffer loads of two or more dwords read whole where they lie inside their records,
-    // `smem_wide_on`.)
-    spec.smem_wide = smem_wide_on();
+    // `smem_wide_for`.)
+    spec.smem_wide = smem_wide_for(hash);
     // (`DS_NATIVE_GPU_LOADS=1`: its data-only scalar loads read on the GPU from the mirror, where the
     // takes put the CPU's words and the GPU's own already are, instead of copied into each
     // command's record by the walk and read again by the executor, NATIVE-DESIGN.md 8.2.)

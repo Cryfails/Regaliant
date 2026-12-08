@@ -1029,10 +1029,6 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
         _ => {
             let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
             if saved.is_some() {
-                if std::env::var_os("PSURF_DBG").is_some() {
-                    let t = saved.unwrap();
-                    eprintln!("PSURFDBG specdiff {:#x} plan fmt {:?} {}x{} ly {} lv {} depth {} last {last} | saved vkfmt {} {}x{} ly {} lv {} depth {} tb {:?} kind {:?}", p.base, p.format, p.width, p.height, p.layers, p.levels, p.depth, t.vkformat, t.width, t.height, t.layers, t.levels, t.depth, t.texel_bytes(), kind);
-                }
                 names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
             }
             (done, None)
@@ -2066,10 +2062,6 @@ impl NativeImages {
         match reshape_of(&held, ask, &parked) {
             Reshape::Keep => Ok(None),
             Reshape::Refuse => {
-                if std::env::var_os("PSURF_DBG").is_some() {
-                    eprintln!("PSURFDBG alias refuse {:#x} held {:?} ask {:?} parked {:?}", base, held, ask, parked);
-                    eprintln!("PSURFDBG alias ledger cmd {} refused {:?} recorded {:?}", self.ledger.cmd, self.ledger.refused.iter().filter(|r| r.0 == base).collect::<Vec<_>>(), self.ledger.recorded.iter().filter(|r| r.0 == base).collect::<Vec<_>>());
-                }
                 Err(name::SURFACE_ALIAS)
             }
             Reshape::Restore(i) => {
@@ -2119,9 +2111,6 @@ impl NativeImages {
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are
     /// unproven (a read of it is `image_contents_unproven`, a draw's destination read names it).
     fn unprove(&mut self, base: u64) {
-        if std::env::var_os("PSURF_DBG").is_some() {
-            eprintln!("PSURFDBG unprove {base:#x} cmd {}", self.ledger.cmd);
-        }
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             e.prior_shape_wrote = true;
@@ -2370,9 +2359,6 @@ impl NativeImages {
         let free = p.slice_extent.map(|sz| ((p.base, sz * p.layers as u64), sz));
         // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
         // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
-        if std::env::var_os("PSURF_DBG").is_some() {
-            eprintln!("PSURFDBG create {:#x} {:?} {}x{} ly {} start_hole {:?} dcc_clear {} range {:?} free {:?} fill {:?}", p.base, p.format, p.width, p.height, p.layers, p.start_hole, p.dcc_clear.is_some(), range, free.map(|f| f.0), range.map(|(b, l)| self.fill_over(b, b + l)));
-        }
         let fill_byte = match range.or(free.map(|f| f.0)) {
             Some((base, len)) if p.start_hole.is_none() && p.dcc_clear.is_none() => match (p.skip_layers, slice) {
                 (0, _) => self.fill_over(base, base + len),
@@ -2381,9 +2367,6 @@ impl NativeImages {
             },
             _ => None,
         };
-        if std::env::var_os("PSURF_DBG").is_some() && p.skip_layers > 0 {
-            eprintln!("PSURFDBG grow-create {:#x} layers {} skip {} fill_byte {:?} fills {:?}", p.base, p.layers, p.skip_layers, fill_byte, self.fills.iter().filter(|f| range.is_some_and(|(b, l)| f.0 < b + l && b < f.1)).collect::<Vec<_>>());
-        }
         let filled_with = if p.dcc_clear.is_some() { p.dcc_clear } else { match fill_byte.map(|b| (b, fill_clear_value(p.format, b))) {
             Some((b, Ok(v))) => {
                 self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made by a clear", p.base, p.format));
@@ -2554,9 +2537,6 @@ impl NativeImages {
     /// `image_contents_unproven`) until a write of its own is recorded. It is not a same-base shape change, so its own
     /// base's reshape rule still sees the image as it was.
     fn unprove_shared(&mut self, base: u64) {
-        if std::env::var_os("PSURF_DBG").is_some() {
-            eprintln!("PSURFDBG unprove_shared {base:#x} cmd {}", self.ledger.cmd);
-        }
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
@@ -3366,9 +3346,6 @@ impl NativeImages {
         let f = match found {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {
-                if std::env::var_os("PSURF_DBG").is_some() {
-                    eprintln!("PSURFDBG metapartial {what} target {:#x} {}x{} ly {} slice {}..{} lo {lo:#x} size {size:#x} fill {:?} held layers {:?}", t.base, t.width, t.height, t.layers, t.slice, t.slice_count, f, self.surfaces.get(&t.base).map(|e| e.layers));
-                }
                 self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
                 self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
                 return;
@@ -3455,9 +3432,6 @@ impl NativeImages {
         unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
         e.stencil_fill = Some(byte);
         e.stencil_absorbed = true;
-        if std::env::var_os("PSURF_DBG").is_some() {
-            eprintln!("PSURFDBG clear_stencil_plane {base:#x} byte {byte} cmd {}", self.ledger.cmd);
-        }
         if e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
             e.pending.retain(|n| n != name::TARGET_STENCIL);
             e.created_holes = !e.pending.is_empty();
@@ -3514,9 +3488,6 @@ impl NativeImages {
             Err(why) => {
                 // Only a T# whose metadata a fill holds has a line (the survey of every other one is the hole itself).
                 let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };
-                if std::env::var_os("PSURF_DBG").is_some() {
-                    eprintln!("PSURFDBG dccclear {:#x} meta err {why} first {first:#x}", t.base);
-                }
                 if first != 0 {
                     if let metaclear::Found::Whole(f) | metaclear::Found::Partial(f) = self.meta.find(first, first + 1) {
                         self.fill_line(format!("meta fill #{} dcc {first:#x}: texture {:#x} {:?} {}x{} lv{} sw_mode {} not cleared ({why})", f.index, t.base, s.format, t.width, t.height, s.levels, t.sw_mode));
@@ -3526,9 +3497,6 @@ impl NativeImages {
             }
         };
         let hi = lo + size;
-        if std::env::var_os("PSURF_DBG").is_some() {
-            eprintln!("PSURFDBG dccclear {:#x} meta {lo:#x}+{size:#x} found {:?}", t.base, self.meta.find(lo, hi));
-        }
         let f = match self.meta.find(lo, hi) {
             metaclear::Found::None => return None,
             metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
@@ -3652,9 +3620,6 @@ impl NativeImages {
                 }
                 // A recorded buffer write over the plane's memory is not in the image.
                 if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
-                    if std::env::var_os("PSURF_DBG").is_some() {
-                        eprintln!("PSURFDBG depthplane {:#x} range {:?} fills {:?} pieces {:?}", t.base, e.range, self.fills.iter().filter(|f| e.range.is_some_and(|(b, l)| f.0 < b + l && b < f.1)).collect::<Vec<_>>(), e.range.map(|(base, len)| io.arena.gpu_written_pieces(GuestRange { base, len })));
-                    }
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
                 let (image, format, image_aspect) = (e.image, e.format, e.aspect);
@@ -3695,13 +3660,6 @@ impl NativeImages {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
             // A recorded one-byte fill over its memory keeps the DCC hole (the fill wrote the data bytes, not the DCC keys).
             let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some();
-            if s.dcc && !dcc_saved && std::env::var_os("PSURF_DBG").is_some() {
-                eprintln!("PSURFDBG dcc {:#x} fmt {:?} {}x{} lv {} ly {} sw {} layout_ok {} kind {:?} saved {:?}", t.base, s.format, t.width, t.height, s.levels, s.layers, t.sw_mode, s.layout.is_ok(), io.arena.save_hole_at(t.base), io.arena.gpu_image(t.base).map(|x| (x.vkformat, x.width, x.height, x.layers, x.levels)));
-                if let Ok((lo, size)) = texture_dcc_meta(&s) {
-                    let r = GuestRange { base: lo, len: size };
-                    eprintln!("PSURFDBG dccmeta {lo:#x}+{size:#x} save_hole {:?} gpu_written {} fill_over {:?}", io.arena.save_hole(r), io.arena.gpu_written(r), self.fill_over(t.base, t.base + 1));
-                }
-            }
             // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
             let plan = Plan {
@@ -3769,9 +3727,6 @@ impl NativeImages {
         // image's stencil aspect was cleared to (the title memsets the plane with a compute program).
         if let Some((base, len)) = e.stencil.filter(|(base, _)| *base == s.t.base) {
             let in_image = !e.stencil_tiled && e.stencil_absorbed;
-            if std::env::var_os("PSURF_DBG").is_some() {
-                eprintln!("PSURFDBG stencil {:#x}+{:#x} tiled {} absorbed {} fill {:?} gpu_written {} fills {:?}", base, len, e.stencil_tiled, e.stencil_absorbed, e.stencil_fill, io.arena.gpu_written(GuestRange { base, len }), self.fills.iter().filter(|f| f.0 < base + len && base < f.1).collect::<Vec<_>>());
-            }
             if let Some(n) = stencil_plane_refusal(io.arena.gpu_written(GuestRange { base, len }), in_image) {
                 return Err(n);
             }

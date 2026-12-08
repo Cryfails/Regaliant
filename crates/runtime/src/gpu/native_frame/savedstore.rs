@@ -386,8 +386,8 @@ mod tests {
     #[test]
     fn opening_the_whole_set_turns_the_whole_form_of_keys_on_and_a_per_save_list_off() {
         assert!(note_whole_set("whole"));
-        assert!(super::stagedecode::whole_rt());
+        assert!(crate::gpu::native_frame::stagedecode::whole_rt());
         assert!(!note_whole_set("title-97268901"));
-        assert!(!super::stagedecode::whole_rt());
+        assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
     }
 }

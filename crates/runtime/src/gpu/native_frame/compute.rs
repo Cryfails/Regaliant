@@ -1435,7 +1435,7 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
 
 /// Whether an image of spec `have` (the T#'s own, `image_spec`) is one the stored translation's spec `want` takes: the same spec, or a
 /// spec of no one class (`NumClass::Any`) of the same dimension (the shader picks the variable of the view's class).
-pub(super) fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
+pub fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
     // A cube T# is read through the cube array the one form names (the view of a cube is a cube array view: one layer of six faces).
     let have = match (want, have) {
         (ResSpec::Image { dim: ImageDim::CubeArray, .. }, ResSpec::Image { dim: ImageDim::Cube, class, depth }) => ResSpec::Image { dim: ImageDim::CubeArray, class, depth },
@@ -1444,6 +1444,39 @@ pub(super) fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
     match (want, have) {
         (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth == dp,
         _ => want == have,
+    }
+}
+
+/// How a plain image resource's T# fits the spec the stored program has for it (`plain_image_fit`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlainFit {
+    /// The T#'s own spec is the stored one, or one it fits (`spec_fits`).
+    Fits,
+    /// A 2D T# read by a stored 2D-array form: the one-layer 2D-array view of its layer (`ImageUses::array_form`).
+    ArrayOf2D,
+    /// A 2D T# the stored form reads as a 2D array where a slice of the code is neither proven 0 nor checked: `image_type_not_dim`.
+    Unguarded,
+    No,
+}
+
+/// Whether the T# of a plain image resource (`have`, `image_spec`) is one the stored program's spec `slot` takes. The same rule as an
+/// image table's entries (`spec_fits`: the same spec, a spec of no one class of the same dimension, a cube read as the cube array),
+/// and a 2D T# the stored program reads as a 2D array is the one-layer 2D-array view of its layer only where every slice of the code is
+/// proven 0 or checked at run time (`rdna::translate::array_view_of_2d`; `ring` is whether the stored translation has the refusal ring the
+/// check writes to, the bindless form). Any other pair is a different spec. Cost: a compare per image; the code's facts only for a
+/// 2D T# on a 2D-array spec.
+pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>, ring: bool) -> PlainFit {
+    if spec_fits(slot, have) {
+        return PlainFit::Fits;
+    }
+    match (slot, have) {
+        (ResSpec::Image { dim: ImageDim::D2Array, .. }, ResSpec::Image { dim: ImageDim::D2, class, depth }) if spec_fits(slot, ResSpec::Image { dim: ImageDim::D2Array, class, depth }) => {
+            match facts {
+                Some(f) if rdna::translate::array_view_of_2d(ImageDim::D2, f, ring) => PlainFit::ArrayOf2D,
+                _ => PlainFit::Unguarded,
+            }
+        }
+        _ => PlainFit::No,
     }
 }
 
@@ -1642,6 +1675,11 @@ pub struct Analysed {
     pub store_levels: Vec<Result<Vec<u32>, &'static str>>,
     /// How the program's formatted buffers reach the card's own units (`rdna::translate::fmtplan`), or the name of why they cannot.
     pub fmt: Result<rdna::translate::fmtplan::FormatPlan, &'static str>,
+    /// What the program's image instructions say of each image resource (`rdna::translate::mimg_facts`): the dimensions they name and
+    /// whether a slice of a 2D-array instruction is checked or proven (`plain_image_fit`).
+    pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
+    /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
+    pub class_agnostic: Vec<usize>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -1743,7 +1781,9 @@ impl SeamCompute {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt }));
+            let mimg = rdna::translate::mimg_facts(&insts, &plan);
+            let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt, mimg, class_agnostic }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2401,10 +2441,19 @@ impl SeamCompute {
                     let t = Tsharp::decode(&w);
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
-                    if want != slot.spec {
-                        return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
+                    let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i), bindless) {
+                        PlainFit::Fits => {}
+                        PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        PlainFit::ArrayOf2D => uses.array_form = true,
+                        PlainFit::Unguarded => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        PlainFit::No => return Err(Why::at(refusal::SPEC_DIFFERS, t.base)),
                     }
-                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    // A program of no one class for this image (`NumClass::Any`) reads the class of the bound T# from the resource's info block
+                    // (`tr::IMAGE_CLASS_INFO`, as a draw writes it, `draw::put_image_class`): one dword per such image.
+                    if matches!(slot.spec, ResSpec::Image { class: NumClass::Any, .. }) && analysed.class_agnostic.binary_search(&i).is_ok() {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = num_class(t.format).code();
+                    }
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's

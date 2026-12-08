@@ -511,11 +511,18 @@ pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
     }
 }
 
-/// Whether the S# addresses outside the texture with the border colour (CLAMP_BORDER, 6, on any of its three axes; RDNA2 ISA S# word 0, CLAMP_X
-/// bits 2:0, CLAMP_Y 5:3, CLAMP_Z 8:6). Vulkan (`VkSamplerCreateInfo::borderColor`): the border colour is read only for `VK_SAMPLER_ADDRESS_MODE_
-/// CLAMP_TO_BORDER`, so the class of the border matters only then.
+/// Whether the S# addresses with the border colour on any of its three axes: a clamp mode of 4 to 7 (RDNA2 ISA Table 46, S# word 0, CLAMP_X
+/// bits 2:0, CLAMP_Y 5:3, CLAMP_Z 8:6: 0 Wrap, 1 Mirror, 2 ClampLastTexel, 3 MirrorOnceLastTexel, 4 ClampHalfBorder, 5 MirrorOnceHalfBorder,
+/// 6 ClampBorder, 7 MirrorOnceBorder). Mesa's `si_tex_wrap` (AMD-authored, radeonsi) makes the same four the modes that take the border
+/// colour: `is_wrap_mode_legal` lists `PIPE_TEX_WRAP_CLAMP` (-> CLAMP_HALF_BORDER), `_CLAMP_TO_BORDER` (-> CLAMP_BORDER), `_MIRROR_CLAMP`
+/// (-> MIRROR_ONCE_HALF_BORDER) and `_MIRROR_CLAMP_TO_BORDER` (-> MIRROR_ONCE_BORDER) together. The Vulkan wrapping operation (spec,
+/// "Wrapping Operation": only "clamp to border" gives `clamp(i, -1, size)`, every other mode an `i` inside `[0, size - 1]`; "Border
+/// Replacement": "out of bounds texels are replaced with a value based on the image format and the borderColor") reads the border for
+/// `VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER` alone, the only one of the card's modes this gate sees served (`rres_sampler::decode_for` refuses
+/// 4, 5 and 7 by name, `rres_sampler_addr_mode`, before any sampler object exists); the gate names all four, so the class of the border is
+/// decided for every S# that can read one. Cost: three shifts and masks, on the CPU once per S# use and in the resolver kernel once per S#.
 pub fn uses_border(s: &[u32; 4]) -> bool {
-    (0..3).any(|axis| (s[0] >> (3 * axis)) & 7 == 6)
+    (0..3).any(|axis| (s[0] >> (3 * axis)) & 4 != 0)
 }
 
 /// [`border_map`], or the named refusal `sampler_border_custom_mapped` for an S# whose border colour is the custom one (BORDER_COLOR_TYPE 3: the
@@ -1314,9 +1321,18 @@ fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, 
     Some(out)
 }
 
-/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range) and the ledger's recorded writes.
-fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, base: u64, lo: u64, hi: u64) -> bool {
-    surfaces.into_iter().any(|(b, (rb, rl))| b != base && rb < hi && lo < rb.saturating_add(rl) && any_layer(recorded, b))
+/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
+/// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
+/// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
+/// newer than it do not cover the memory it meets.
+fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> bool {
+    surfaces.into_iter().any(|(b, (rb, rl))| {
+        if b == base || rb >= hi || lo >= rb.saturating_add(rl) || !any_layer(recorded, b) {
+            return false;
+        }
+        let stamp = latest.get(&b).copied().unwrap_or(u64::MAX);
+        !buffer_newer(rb.max(lo), rb.saturating_add(rl).min(hi), stamp)
+    })
 }
 
 /// One layer of an image over GPU-written memory, ready for the device detiler: its source in the arena and, for each mip of the view,
@@ -1449,6 +1465,9 @@ struct WriteLedger {
     attempted: BTreeSet<(u64, u32)>,
     /// A (level, layer) work was recorded to.
     recorded: BTreeSet<(u64, u32, u32)>,
+    /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
+    /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
+    latest: BTreeMap<u64, u64>,
     /// A (level, layer) a refused or skipped writer would have written since the last recorded write of it (a recorded
     /// write clears it: that command ran, and the contents are what the commands that ran left).
     refused: BTreeSet<(u64, u32, u32)>,
@@ -1496,6 +1515,7 @@ impl WriteLedger {
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
     fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.latest.insert(base, super::issue::arena::write_stamp());
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -3069,12 +3089,15 @@ impl NativeImages {
         Ok((names.into_iter().collect(), uploaded))
     }
 
-    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)`. The arena holds
-    /// buffer writes only, and its written set has no stamps, so which of an image's store and a buffer write is the newer is not
-    /// known; the device's copy of the memory is then not the one true contents (`image_two_homes`). Cost: one pass over the surfaces,
+    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is
+    /// not older than the buffer writes over the part it meets. The arena holds buffer writes only; each carries the stamp of its
+    /// place in the recording order (`arena::write_stamp`), as does each image's latest write (`WriteLedger::latest`). An image write
+    /// older than the buffer writes that cover its overlap with the range was overwritten by them: the device's copy is the one true
+    /// contents there. Any other (newer, or over bytes no buffer wrote, or a buffer write of unknown extent) is `image_two_homes`.
+    /// Cost: one pass over the surfaces, and for each that meets the range one walk of the arena's stamped writes inside the overlap,
     /// once per image made over written memory.
-    fn two_homes(&self, base: u64, lo: u64, hi: u64) -> bool {
-        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, base, lo, hi)
+    fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
+        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, &self.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi)
     }
 
     /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
@@ -3093,7 +3116,7 @@ impl NativeImages {
                 names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
                 continue;
             }
-            if self.two_homes(p.base, start + lo, start + hi) {
+            if self.two_homes(io.arena, p.base, start + lo, start + hi) {
                 names.insert(name::IMAGE_TWO_HOMES.to_string());
                 continue;
             }

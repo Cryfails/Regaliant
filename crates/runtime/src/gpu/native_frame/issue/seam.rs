@@ -329,6 +329,12 @@ pub trait Arena {
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
     }
+    /// Whether every byte of `r` was written through a buffer by recorded device work with a stamp (`arena::write_stamp`) above
+    /// `stamp`, a write of unknown extent never counting: the buffer write is then newer than a write recorded at `stamp`. The
+    /// default says no (an arena that keeps no stamps).
+    fn gpu_written_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
+        false
+    }
     /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
     /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
     fn non_resident(&self, _r: GuestRange) -> bool {

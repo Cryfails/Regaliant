@@ -300,6 +300,10 @@ impl PageVersions {
 pub struct Written {
     any: AtomicBool,
     set: Mutex<RangeSet>,
+    /// The same bytes as `set`, split by the write that last covered them: start to (end, stamp of [`write_stamp`]). Disjoint, not
+    /// merged across stamps. A stamp of 0 is a write of unknown extent (`add_unbounded`): it proves no byte newer than anything.
+    /// 48 bytes or so per entry, one entry per recorded write that nothing newer covered.
+    stamped: Mutex<BTreeMap<u64, (u64, u64)>>,
     /// The parts of `set` a proven copy made from other memory (`copyproof.rs`): by destination start, with the watch (`PageVersions::watch`)
     /// of its source. A later write over a destination drops it; a change to its source ends the watch and voids it.
     fwd: Mutex<BTreeMap<u64, (super::super::copyproof::Copied, u64)>>, // by destination start: the copy and the watch id of its source
@@ -315,8 +319,23 @@ impl Written {
     }
 
     pub fn add(&self, start: u64, end: u64) {
+        self.add_stamped(start, end, write_stamp());
+    }
+
+    /// A write of unknown extent over `start..end` (a write by a device address: any byte of the range may have been written, none is
+    /// known to be). Its stamp is 0: no image write is proven older than it.
+    pub fn add_unbounded(&self, start: u64, end: u64) {
+        self.add_stamped(start, end, 0);
+    }
+
+    fn add_stamped(&self, start: u64, end: u64, stamp: u64) {
         self.drop_forwards(start, end);
         self.set.lock().add(start, end);
+        if start < end {
+            let mut m = self.stamped.lock();
+            stamped_cut(&mut m, start, end);
+            m.insert(start, (end, stamp));
+        }
         self.any.store(true, Ordering::Release);
         if let Some(v) = &self.versions {
             v.changed(start, end);
@@ -392,12 +411,66 @@ impl Written {
         self.set.lock().pieces(start, end)
     }
 
+    /// Whether every byte of `start..end` was written by recorded work with a stamp above `stamp` (a write of unknown extent never
+    /// counts). Work: one map walk over the entries inside the range, at most one per write that left bytes in it.
+    pub fn newer_than(&self, start: u64, end: u64, stamp: u64) -> bool {
+        if start >= end {
+            return true;
+        }
+        if !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        let mut at = start;
+        for (&s, &(e, st)) in m.range(from..end) {
+            if e <= at {
+                continue;
+            }
+            if s > at || st <= stamp {
+                return false;
+            }
+            at = e;
+            if at >= end {
+                return true;
+            }
+        }
+        at >= end
+    }
+
     /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
     pub fn clear(&self, start: u64, end: u64) {
         self.drop_forwards(start, end);
         self.set.lock().remove(start, end);
+        stamped_cut(&mut self.stamped.lock(), start, end);
         if let Some(v) = &self.versions {
             v.changed(start, end);
+        }
+    }
+}
+
+/// The stamp of the next recorded write (buffer or image, in the order the walk records them): every call returns a greater number
+/// than the one before, 1 first. One relaxed atomic add.
+pub fn write_stamp() -> u64 {
+    WRITE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+static WRITE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes `start..end` out of the stamped ranges; a range that straddles an edge is cut.
+fn stamped_cut(m: &mut BTreeMap<u64, (u64, u64)>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+    let hit: Vec<(u64, u64, u64)> = m.range(from..end).filter(|&(_, &(e, _))| e > start).map(|(&s, &(e, st))| (s, e, st)).collect();
+    for (s, e, st) in hit {
+        m.remove(&s);
+        if s < start {
+            m.insert(s, (start, st));
+        }
+        if e > end {
+            m.insert(end, (e, st));
         }
     }
 }
@@ -1195,6 +1268,10 @@ impl Arena for GpuArena {
         self.written.pieces(r.base, r.base.saturating_add(r.len))
     }
 
+    fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
+        self.written.newer_than(r.base, r.base.saturating_add(r.len), stamp)
+    }
+
     fn forward_source(&self, addr: u64) -> Option<u64> {
         self.written.forward_source(addr)
     }
@@ -1392,6 +1469,39 @@ mod tests {
         // A save with no page list of the CPU's writes: nothing is known to be clean.
         c.cpu_unknown = true;
         assert!(c.dirty(r(0x90_0000, 0x10)) && c.memory().overlaps(0x90_0000, 0x90_0001));
+    }
+
+    /// The written set keeps the stamp of the write that last covered each byte: newer writes win, a part left over keeps its own.
+    #[test]
+    fn written_bytes_keep_the_stamp_of_the_write_that_last_covered_them() {
+        let w = Written::default();
+        assert!(!w.newer_than(0x10, 0x20, 0), "nothing written");
+        assert!(w.newer_than(0x20, 0x20, 5), "an empty range is vacuously covered");
+        w.add_stamped(0x1000, 0x3000, 10);
+        w.add_stamped(0x2000, 0x2800, 20);
+        // 0x1000..0x2000 is 10, 0x2000..0x2800 is 20, 0x2800..0x3000 is 10.
+        assert!(w.newer_than(0x1000, 0x3000, 9) && !w.newer_than(0x1000, 0x3000, 10));
+        assert!(w.newer_than(0x2000, 0x2800, 19) && !w.newer_than(0x2000, 0x2800, 20));
+        assert!(!w.newer_than(0x1f00, 0x2100, 10), "the first part is stamp 10, not above 10");
+        assert!(w.newer_than(0x1f00, 0x2100, 9));
+        // A gap, or bytes past the end, are not covered.
+        assert!(!w.newer_than(0x2f00, 0x3100, 0) && !w.newer_than(0x800, 0x1100, 0));
+        w.add_stamped(0x3800, 0x4000, 30);
+        assert!(!w.newer_than(0x2800, 0x4000, 0), "a gap between two writes");
+        // Unknown extent counts as no stamp at all, and replaces what it covers.
+        w.add_unbounded(0x1000, 0x1800);
+        assert!(!w.newer_than(0x1000, 0x1800, 0), "a write of unknown extent proves nothing newer");
+        // The plain set is the same bytes it always was.
+        assert!(w.overlaps(0x1000, 0x1001) && w.pieces(0x1000, 0x4000) == vec![(0x1000, 0x3000), (0x3800, 0x4000)]);
+        // A cleared range is no longer covered, its neighbours are.
+        w.clear(0x2400, 0x2600);
+        assert!(!w.newer_than(0x2000, 0x2800, 0) && w.newer_than(0x2000, 0x2400, 0) && w.newer_than(0x2600, 0x2800, 19));
+    }
+
+    #[test]
+    fn the_write_clock_only_grows() {
+        let (a, b) = (write_stamp(), write_stamp());
+        assert!(a >= 1 && b > a);
     }
 
     #[test]

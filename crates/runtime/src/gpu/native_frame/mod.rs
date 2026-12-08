@@ -769,3 +769,5 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 mod tests;
 #[cfg(test)]
 mod compute_tests;
+#[cfg(test)]
+mod source_wall;

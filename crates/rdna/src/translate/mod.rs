@@ -173,6 +173,12 @@ pub const FMT_LEAD_MASK: u32 = 0x7FFF;
 /// (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex attribute's lane is tested by the element it fetches: the stride, the stated bytes
 /// and the element's bytes are dwords 1, 2 and 3 of the resource's info block (written by the draw for such a V#).
 pub const FMT_UNCHECKED: u32 = 1 << 31;
+/// Bit 3 of the bind block's dword 1 (`fmtbuf::bind_word_raw`): the texel buffer resource is read and written as a raw buffer, by
+/// device address, with the format's own unpack and pack in the shader (`fmtplan::RawKind`; the card offers no texel buffer of the
+/// V#'s format for the use). The layout of the format is in bits `FMT_RAW_SHIFT` and up (`fmtplan::raw_word`); there are no view
+/// elements to start before (the lead field is not used).
+pub const FMT_RAW: u32 = 8;
+pub const FMT_RAW_SHIFT: u32 = 16;
 /// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
 pub const FMT_IDENTITY_SEL: u32 = 0xFAC;
 
@@ -5610,6 +5616,25 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
 /// store the compute step made again left ~330 compute pipelines to first sessions). Both take
 /// every field by name: a field added to `Spec` fails to compile here until it is written too.
 impl Spec {
+    /// The spec with no write-back marks: the written-bit map and every variant of it off. A native engine's stage
+    /// translation is of this form by construction (the map is the old core's way of writing GPU results back to guest
+    /// memory; the PS5 has none and a native engine needs none), so every native key spec and capture goes through it.
+    pub fn clear_marks(&mut self) {
+        self.write_marks = false;
+        self.marks_untouched = false;
+        self.touch_test = false;
+        self.mark_twice = false;
+        self.touch_twice = false;
+        self.part_twice = false;
+        self.marks_part = false;
+        self.marks_held = false;
+    }
+
+    /// Whether the spec has any write-back marks field set (`clear_marks` clears them all).
+    pub fn has_marks(&self) -> bool {
+        self.write_marks || self.marks_untouched || self.touch_test || self.mark_twice || self.touch_twice || self.part_twice || self.marks_part || self.marks_held
+    }
+
     pub fn to_words(&self) -> String {
         let Spec {
             stage,
@@ -6732,6 +6757,51 @@ mod tests {
                 let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
             }
+        }
+    }
+
+    /// A formatted buffer (`FORMAT_NATIVE`) read and stored through, bindless with addresses: the texel access has the raw side
+    /// (`mem::raw_texel_access`, the bind word's `FMT_RAW` bit) beside the view of the table; no warning, the table's texel arrays
+    /// (storage, as it is stored through) and the address entry, a module that parses. The first row a resource has in the bindings is its
+    /// address entry, not an array of the table: the kind of the texel arrays is the plan's (`FormatPlan::texel_of`), never the first
+    /// row's (the dispatch and the draw read it from the plan; the first row said "not storage" for every addressed resource).
+    #[test]
+    fn a_formatted_buffer_has_a_raw_side_with_addresses() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mubuf = |opc: u32, vaddr: u32, vdata: u32, srsrc: u32| [(0x38 << 26) | (opc << 18) | (1 << 13), vaddr | vdata << 8 | (srsrc / 4) << 16 | 0x80 << 24];
+        // buffer_load_format_xyz v[4:6], v0, s[0:3] idxen ; buffer_store_format_xyz v[4:6], v0, s[0:3] idxen ; s_endpgm
+        let mut words = Vec::new();
+        words.extend(mubuf(op(MUBUF, "buffer_load_format_xyz"), 0, 4, 0));
+        words.extend(mubuf(op(MUBUF, "buffer_store_format_xyz"), 0, 4, 0));
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        let res = plan.resources.iter().position(|r| r.formatted).unwrap();
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.user_sgprs = 8;
+        spec.bindless = true;
+        spec.addresses = true;
+        spec.resources = plan.resources.iter().map(|r| match r.kind {
+            ResKind::Global => ResSpec::Global,
+            _ if r.formatted => ResSpec::Buffer { format: FORMAT_NATIVE, dst_sel: 0xFAC },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        }).collect();
+        let o = translate(&code, &plan, &spec).unwrap();
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        let rows: Vec<&Binding> = o.bindings.iter().filter(|b| b.kind_resource() == Some(res)).collect();
+        // The three class variables of a resource the code gives no class, all storage arrays (it is stored through); the address entry first.
+        assert!(matches!(rows[0].kind, BindingKind::Address(_)), "{rows:?}");
+        let texel: Vec<_> = rows.iter().filter(|b| matches!(b.kind, BindingKind::TexelBuffer(_))).collect();
+        assert_eq!(texel.len(), 3);
+        for b in &texel {
+            assert_eq!(bindless_binding_shape(b.binding).map(|s| s.1), Some(2), "storage array: {b:?}");
+        }
+        // The module parses (the raw side is in it).
+        rspirv::dr::load_words(&o.spirv).expect("the module parses");
+        if let Ok(dir) = std::env::var("RDNA_RAW_TEXEL_DUMP") {
+            let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(std::path::Path::new(&dir).join("raw_texel.spv"), bytes).unwrap();
         }
     }
 

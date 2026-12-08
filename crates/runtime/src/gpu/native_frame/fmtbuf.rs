@@ -87,9 +87,19 @@ use rdna::translate::NumClass;
 ///   cannot serve the resource, the name above stays: a format with no raw layout (sRGB, the block formats, `buffer_format_unsupported`
 ///   above), the loads of one V# naming formats of different layouts (one layout word per resource), a V# range whose base is not a
 ///   multiple of 4 (the raw route loads dwords, SPIR-V `Aligned 4`), an empty range, a stage that does not read buffers by address
-///   (`Spec::addresses` and the bind block, which the raw side needs). `vertex_input_over_limit` for `maxVertexInputAttributes` stays: a raw
-///   resource's Locations are still described (above), so the attribute count does not fall (a translation that declares fewer inputs for
-///   a device with a small limit is not built).
+///   (`Spec::addresses` and the bind block, which the raw side needs).
+/// * `vertex_input_over_limit` for `maxVertexInputAttributes` (round 10: SERVED BY RULE, plan A3): Vulkan gives a vertex shader input a Location
+///   below the limit only ("Shader Input and Output Locations": "Each effective Location must have a value less than the number of Location
+///   slots available for the given interface", and for the vertex input "The number of available vertex input Location slots is given by the
+///   maxVertexInputAttributes member of the VkPhysicalDeviceLimits structure"; also VUID-VkVertexInputAttributeDescription2EXT-location-06228
+///   "location must be less than VkPhysicalDeviceLimits::maxVertexInputAttributes"). A vertex stage with attributes at or past the device's limit
+///   is translated for it (`Spec::vertex_input_limit`, set by `stagedecode::limit_vertex_inputs` from the format plan and the device: one
+///   translation per device limit, only for such a stage, never per draw): it declares input variables below the limit only and reads each
+///   attribute at or past it as a raw buffer by device address (`mem::native_formatted`). `vtxin::of_stage` reads every resource that has
+///   such an attribute raw (a resource's attributes are not split between the routes) and describes only the Locations below the limit (a
+///   raw resource's others have no input and so no description). KEPT, WITH THE SOURCE: a stage translated for no limit (or a larger one)
+///   that has an attribute past the device's, and one whose resource the raw route cannot serve (`buffer_format_unsupported` and the other
+///   names above; `raw_ok` false: a stage with no address block or bind block, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`) keep the name.
 /// * `vertex_input_unavailable`: the device lacks `VK_EXT_vertex_input_dynamic_state` (shader objects need it).
 pub mod refusal {
     pub const FORMAT_UNSUPPORTED: &str = "buffer_format_unsupported";

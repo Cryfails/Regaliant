@@ -339,6 +339,9 @@ pub struct StageIo {
     /// whether a scalar memory read touches it), and whether the stage runs 64-lane waves (ADD_TID's thread id: `fmtbuf::refusal::ADD_TID_WAVE64`).
     pub swz_use: Vec<super::fmtbuf::SwzUse>,
     pub wave64: bool,
+    /// A vertex stage translated with `Spec::vertex_input_limit`: it declares input variables below that Location only, and reads each
+    /// attribute past it by device address (`vtxin::of_stage` gives every resource that has one the raw route).
+    pub input_limit: Option<u32>,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -418,6 +421,7 @@ impl StageIo {
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: false,
+            input_limit: None,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -498,6 +502,7 @@ impl StageIo {
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: tr.spec.wave64,
+            input_limit: tr.spec.vertex_input_limit,
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,

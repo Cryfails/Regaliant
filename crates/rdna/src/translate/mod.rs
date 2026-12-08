@@ -866,6 +866,16 @@ pub struct Spec {
     /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
     /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
     pub lane_identity: bool,
+    /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
+    /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
+    /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
+    /// must have a value less than the number of Location slots available for the given interface" and for the vertex input "The number of
+    /// available vertex input Location slots is given by the maxVertexInputAttributes member of the VkPhysicalDeviceLimits structure". One
+    /// translation per device limit, for the stages that have such an attribute (the runtime sets it from the format plan and the device,
+    /// `stagedecode::limit_vertex_inputs`); a stage whose attributes all fit has `None` and its translation is as it was. Needs `bindless` and
+    /// `addresses` (else the stage is refused by name, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`). Part of the spec's words and hash only
+    /// when set.
+    pub vertex_input_limit: Option<u32>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1039,6 +1049,10 @@ impl std::hash::Hash for Spec {
         }
         if self.lane_identity {
             0x4C41_4944u32.hash(state);
+        }
+        if let Some(n) = self.vertex_input_limit {
+            0x5649_4C4Du32.hash(state);
+            n.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -4304,6 +4318,14 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {
+            // An attribute past the device's vertex input Locations (`Spec::vertex_input_limit`) has no input variable: its load reads the
+            // element by device address only (`mem::native_formatted`), so the stage needs the address block and the bind block.
+            if tr.spec.vertex_input_limit.is_some_and(|limit| a.past(limit)) {
+                if !(tr.spec.bindless && tr.spec.addresses) {
+                    return Err(fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT.to_string());
+                }
+                continue;
+            }
             let ty_of = |class: NumClass, tr: &T| match class {
                 NumClass::Float | NumClass::Any => tr.t.v4f,
                 NumClass::Sint => tr.t.v4i,
@@ -5923,6 +5945,7 @@ impl Spec {
             clip_planes,
             out_semantics,
             lane_identity,
+            vertex_input_limit,
         } = self;
         let flags = [
             *wave64,
@@ -6029,6 +6052,9 @@ impl Spec {
         });
         if !out_semantics.is_empty() {
             w.push(format!("o{}", out_semantics.iter().map(|(p, s)| format!("{p}.{s}")).collect::<Vec<_>>().join(",")));
+        }
+        if let Some(n) = vertex_input_limit {
+            w.push(format!("a{n}"));
         }
         w.join(" ")
     }
@@ -6182,6 +6208,11 @@ impl Spec {
                 .collect::<Option<Vec<(u8, u8)>>>()?;
             rest = t.next();
         }
+        let mut vertex_input_limit = None;
+        if let Some(n) = rest.and_then(|w| w.strip_prefix('a')) {
+            vertex_input_limit = Some(n.parse::<u32>().ok()?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6242,6 +6273,7 @@ impl Spec {
             clip_planes: f(34),
             out_semantics,
             lane_identity: f(35),
+            vertex_input_limit,
         })
     }
 }
@@ -6378,8 +6410,15 @@ mod tests {
         s.pkrtz_rtz = true;
         s.lane_identity = b();
         s.bindless = true;
+        s.out_semantics = vec![(1, 4), (2, 9)];
+        s.vertex_input_limit = Some(32);
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
+        // The device's vertex input limit is a word of its own only when set (a stage whose attributes all fit has the words it always had).
+        let mut unlimited = s.clone();
+        unlimited.vertex_input_limit = None;
+        assert!(w.ends_with(" a32") && !unlimited.to_words().contains(" a32"));
+        assert_eq!(Spec::from_words(&unlimited.to_words()).as_ref(), Some(&unlimited));
         // The flag is part of the words and the hash, and a spec without it is the words it always had.
         let mut off = s.clone();
         off.bindless = false;
@@ -6693,6 +6732,7 @@ mod tests {
             clip_planes: false,
             out_semantics: Vec::new(),
             lane_identity: false,
+            vertex_input_limit: None,
         }
     }
 

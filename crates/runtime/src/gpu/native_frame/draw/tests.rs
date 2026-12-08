@@ -603,6 +603,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         reach: Vec::new(),
         swz_use: Vec::new(),
         wave64: false,
+        input_limit: None,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         fixed_end: 0,
@@ -3649,16 +3650,68 @@ mod vertex_pulling {
         assert_eq!(i.bindings.len(), 2);
     }
 
-    /// The attributes count (`maxVertexInputAttributes`) is not lowered by the raw route in this build: a raw resource's Locations are still
-    /// described (a shader input with no attribute is undefined, Vulkan "Vertex Input Description"), so the refusal stays by name.
+    /// A stage translated for no device limit (`StageIo::input_limit` None, or one above the device's) that has an attribute past the device's
+    /// vertex input Locations is refused by name: its shader declares an input there, which Vulkan does not allow (Location below
+    /// `maxVertexInputAttributes`).
     #[test]
-    fn more_attributes_than_the_device_takes_stay_refused_by_name() {
+    fn a_stage_translated_for_no_limit_with_more_attributes_than_the_device_takes_is_refused_by_name() {
         let mut l = limits();
         l.max_attributes = 2;
-        let s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
-        for raw_ok in [false, true] {
-            assert_eq!(run(&s, &l, Some(0), 256, raw_ok).map(|_| ()), Err("vertex_input_over_limit"), "raw_ok {raw_ok}");
+        let mut s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        for limit in [None, Some(3)] {
+            s.input_limit = limit;
+            for raw_ok in [false, true] {
+                assert_eq!(run(&s, &l, Some(0), 256, raw_ok).map(|_| ()), Err("vertex_input_over_limit"), "limit {limit:?} raw_ok {raw_ok}");
+            }
         }
+    }
+
+    /// A stage translated for the device's limit (`Spec::vertex_input_limit`) has no input variable past it: the resources with such an
+    /// attribute are raw buffers (the whole resource), the ones whose attributes all fit keep the unit, and no Location at or past the limit
+    /// is described.
+    #[test]
+    fn attributes_past_the_device_locations_are_pulled_by_device_address() {
+        let mut l = limits();
+        l.max_attributes = 3;
+        // Resource 0 has Locations 0 and 1 (both under the limit), resource 1 has Locations 2 and 3 (the second is past it), resource 2 has
+        // Location 4 (past it).
+        let attrs = vec![attr(0, 0, NumClass::Float, 0), attr(0, 1, NumClass::Float, 4), attr(1, 2, NumClass::Float, 0), attr(1, 3, NumClass::Float, 4), attr(2, 4, NumClass::Float, 0)];
+        let mut s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), attrs);
+        s.input_limit = Some(3);
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_input_over_limit"));
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!(i.raw.iter().map(|r| r.res).collect::<Vec<_>>(), vec![1, 2]);
+        // The unit keeps resource 0 (Locations 0 and 1); the raw resource 1's Location 2 is described by a one-byte attribute on the shared
+        // binding of no bytes; Locations 3 and 4 are no input of the shader and so no description.
+        assert_eq!(i.attrs.iter().map(|a| a.location).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert!(i.attrs.iter().all(|a| a.location < 3));
+        assert_eq!(i.bindings.len(), 2);
+        assert_eq!(i.attrs[2].format, vk::Format::R8_UNORM);
+        // A stage whose attributes are all past the limit describes nothing for them and binds nothing extra.
+        let s2 = {
+            let mut s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 3, NumClass::Float, 0)]);
+            s.input_limit = Some(3);
+            s
+        };
+        let i = run(&s2, &l, Some(0), 256, true).unwrap();
+        assert_eq!((i.raw.len(), i.attrs.len(), i.bindings.len()), (1, 0, 0));
+        // A class of no one kind takes three Locations; one of them past the limit takes the whole access out of the inputs.
+        let mut s3 = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 1, NumClass::Any, 0)]);
+        s3.input_limit = Some(3);
+        let i = run(&s3, &l, Some(0), 256, true).unwrap();
+        assert_eq!((i.raw.len(), i.attrs.len()), (1, 0));
+    }
+
+    /// The same stage on a device with room for all of its attributes is the unit's, exactly as before (must change nothing).
+    #[test]
+    fn a_stage_whose_attributes_all_fit_is_unchanged_by_the_limit() {
+        let attrs: Vec<_> = (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect();
+        let mut s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), attrs);
+        let none = run(&s, &limits(), Some(0), 256, true).unwrap();
+        s.input_limit = Some(limits().max_attributes);
+        assert_eq!(run(&s, &limits(), Some(0), 256, true).unwrap(), none);
+        assert!(none.raw.is_empty());
+        assert_eq!(none.attrs.len(), 3);
     }
 
     #[test]

@@ -101,8 +101,28 @@ pub fn of_stage(
         Raw(RawAttr, BufRef),
     }
     let mut pieces: Vec<(usize, Piece)> = Vec::new();
+    // The Locations the translation declares an input variable at: below `StageIo::input_limit` (`Spec::vertex_input_limit`), all of them for
+    // a stage translated without one. The device has `limits.max_attributes` of them (Vulkan, "Shader Input and Output Locations": "Each
+    // effective Location must have a value less than the number of Location slots available for the given interface", and the vertex
+    // input's are `maxVertexInputAttributes`), so a stage with an attribute past them that the translation did not take out of the inputs (it
+    // was made for no device limit, or for a larger one) is refused by name.
+    if io.fmt.any_past(limits.max_attributes) && io.input_limit.is_none_or(|declared| declared > limits.max_attributes) {
+        return Err(fmtbuf::refusal::VERTEX_INPUT_OVER_LIMIT);
+    }
+    let declared = io.input_limit.unwrap_or(u32::MAX);
     for &(res, form) in &io.fmt.forms {
         if form != Form::Attribute {
+            continue;
+        }
+        // A resource with an attribute past the declared Locations has no input variable for it: the whole resource is read by device
+        // address (its attributes are not split between the routes), or the draw is refused (`raw_ok` false: a stage that does not read
+        // buffers by address; a resource the raw route has no layout for is refused by the name the raw route gives).
+        if io.fmt.attrs.iter().any(|a| a.res == res && a.past(declared)) {
+            if !raw_ok {
+                return Err(fmtbuf::refusal::VERTEX_INPUT_OVER_LIMIT);
+            }
+            let (raw, at) = raw_resource(io, limits, placed, res)?;
+            pieces.push((res, Piece::Raw(raw, at)));
             continue;
         }
         match unit_resource(io, limits, first_instance, placed, supports, res) {
@@ -117,6 +137,7 @@ pub fn of_stage(
     }
     // The device's counts: the attributes and bindings of the resources the unit serves, and (when a resource is raw) the fake attributes
     // of its Locations and the one binding they share.
+    // (A raw resource's attributes past the declared Locations have no input to describe.)
     let counts = |pieces: &[(usize, Piece)]| {
         let (mut attrs, mut bindings, mut any_raw) = (0u32, 0u32, false);
         for (res, p) in pieces {
@@ -126,8 +147,9 @@ pub fn of_stage(
                     bindings += v.bindings.len() as u32;
                 }
                 Piece::Raw(..) => {
-                    any_raw = true;
-                    attrs += io.fmt.attrs.iter().filter(|a| a.res == *res).map(|a| a.span()).sum::<u32>();
+                    let described = io.fmt.attrs.iter().filter(|a| a.res == *res && !a.past(declared)).map(|a| a.span()).sum::<u32>();
+                    any_raw |= described != 0;
+                    attrs += described;
                 }
             }
         }
@@ -163,10 +185,11 @@ pub fn of_stage(
     }
     if let Some(at) = first_raw {
         // The raw resources' Locations: a one-byte attribute of the input's class on one binding of no bytes and stride 0 (the shader's
-        // raw side never reads them).
+        // raw side never reads them). An attribute past the declared Locations has no input and so no description.
         let binding = out.bindings.len() as u32;
+        let before = out.attrs.len();
         for r in &out.raw {
-            for a in io.fmt.attrs.iter().filter(|a| a.res == r.res) {
+            for a in io.fmt.attrs.iter().filter(|a| a.res == r.res && !a.past(declared)) {
                 if a.class == NumClass::Any {
                     for k in 0..3 {
                         out.attrs.push(Attr { location: a.location + k, binding, format: fake_format(k), offset: 0 });
@@ -176,8 +199,10 @@ pub fn of_stage(
                 }
             }
         }
-        out.bindings.push(Binding { binding, stride: 0, instance: false });
-        out.buffers.push((at.buffer, at.offset, 0));
+        if out.attrs.len() > before {
+            out.bindings.push(Binding { binding, stride: 0, instance: false });
+            out.buffers.push((at.buffer, at.offset, 0));
+        }
     }
     out.attrs.sort_by_key(|a| a.location);
     Ok(out)

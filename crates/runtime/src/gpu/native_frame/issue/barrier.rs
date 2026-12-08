@@ -600,7 +600,7 @@ impl Drop for VkRecorder {
     fn drop(&mut self) {
         let c = ctx();
         unsafe {
-            c.device.device_wait_idle().ok();
+            c.wait_idle();
         }
         self.free_snapshots();
         self.free_staging();

@@ -1476,7 +1476,7 @@ pub(in crate::gpu) mod w2_begin_fixture {
                 device_addresses: false, robust2_null: false, draw_indirect_count: false,
                 sparse_buffers: false, draw_parameters: false, copy: None, compute: None,
                 g_progress: vk::Semaphore::null(), g_count: Default::default(), families: Vec::new(),
-                batches: vk::Semaphore::null(), cpu_done: vk::Semaphore::null(), pbin: None,
+                batches: vk::Semaphore::null(), cpu_done: vk::Semaphore::null(), pbin: None, maintenance5: false,
             }
         });
     }

@@ -684,6 +684,19 @@ static EXT_NEW: AtomicU64 = AtomicU64::new(0);
 static EXT_MISSED: parking_lot::Mutex<[Vec<u64>; 2]> = parking_lot::Mutex::new([Vec::new(), Vec::new()]);
 /// The pages the executor's own CP writes touched (`extents_on`; never cleared: a check).
 static EXT_OWN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+/// The extents' notes so far (`extents_note`): the number of the latest, which a submission
+/// carries from the title's hand-over to its takes (`shadow::CUR_NOTE`, `exec::Sub::note`).
+static EXT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Per MiB of the arena, the changes of its table entry the notes found, (note, entry), the last
+/// 16, and whether older ones were dropped (`extents_on`): a take's pages set against the table
+/// as it was at its own submission's note (`extents_census`).
+#[allow(clippy::type_complexity)]
+static EXT_HIST: parking_lot::Mutex<Option<std::collections::HashMap<u64, (bool, std::collections::VecDeque<(u64, u64)>)>>> = parking_lot::Mutex::new(None);
+
+/// The number of the extents' latest note (`extents_on`; 0 before the first and without them).
+pub fn extents_seq() -> u64 {
+    EXT_SEQ.load(Ordering::Acquire)
+}
 
 /// The executor's CP write into [a, a+n) (`extents_on`): its pages kept for `extents_census`.
 pub fn extents_own_write(a: u64, n: u64) {
@@ -762,6 +775,9 @@ fn extents_note() {
     let last = last.get_or_insert_with(Default::default);
     let mut marks = EXT_MARKS.lock();
     let marks = marks.get_or_insert_with(Default::default);
+    let mut hist = EXT_HIST.lock();
+    let hist = hist.get_or_insert_with(Default::default);
+    let seq = EXT_SEQ.load(Ordering::Relaxed) + 1;
     for m in (lo >> 20)..(hi >> 20) {
         let e = alloc_entry(m);
         let prev = last.get(&m).copied().unwrap_or(0);
@@ -772,6 +788,12 @@ fn extents_note() {
         if owner(m << 20) != arena {
             continue;
         }
+        let hv = hist.entry(m).or_default();
+        if hv.1.len() == 16 {
+            hv.1.pop_front();
+            hv.0 = true;
+        }
+        hv.1.push_back((seq, e));
         let (h, h0) = (e & 0x1F_FFFF, prev & 0x1F_FFFF);
         // (The same generation: the mark's advance; a new one: all its mark.)
         let from = if e >> 32 == prev >> 32 && h >= h0 { h0 } else { 0 };
@@ -781,6 +803,7 @@ fn extents_note() {
             }
         }
     }
+    EXT_SEQ.store(seq, Ordering::Release);
 }
 
 /// A take against the extents (`extents_on`; pages by number): of the arena's pages it copies for
@@ -788,9 +811,14 @@ fn extents_note() {
 /// missed; of the arena's pages its ranges read and it leaves, those the extents marked; its first
 /// copies in the arena; the missed pages below their MiB's allocation mark, those of them whose
 /// MiB's entry is as at the last submission, those above the mark, those of them in a MiB the
-/// frame allocators never allocated in. The marks of the pages it copies are taken.
-pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) -> [u64; 12] {
-    let mut out = [0u64; 12];
+/// frame allocators never allocated in. The marks of the pages it copies are taken. With `note`
+/// (the extents' note at the title's hand-over of the take's submission, 0 unknown), the pages
+/// its ranges read that were allocated at that note in a MiB started again since (its data
+/// reused, or a later allocation of that generation reached), of them copied and those a take
+/// range's first page; those not allocated at that note (reached past their data), of them
+/// copied; those whose MiB's entry at that note is no longer kept.
+pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)], note: u64) -> [u64; 18] {
+    let mut out = [0u64; 18];
     let arena = arena_owner();
     if arena == 0 {
         return out;
@@ -804,12 +832,15 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
     }
     read.sort_unstable();
     read.dedup();
+    let mut starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
+    starts.sort_unstable();
     // (The table's entries at the last submission locked before the marks, as `extents_note`
     // takes them: the other order deadlocked the title's submission against a take.)
     let last = EXT_LAST.lock();
     let mut g = EXT_MARKS.lock();
     let m = g.get_or_insert_with(Default::default);
     let own = EXT_OWN.lock();
+    let hist = EXT_HIST.lock();
     let mut miss: [Vec<u64>; 2] = Default::default();
     for p in read {
         if owner(p << 12) != arena {
@@ -823,6 +854,34 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
             out[10] += 1;
             if all.binary_search(&p).is_ok() {
                 out[11] += 1;
+            }
+        }
+        // (Against the table at the take's own submission: a page allocated then in a MiB started
+        // again since held its data, reused since, or lies past it in a later allocation of
+        // that generation; a page not allocated then lies past its data.)
+        if note != 0 {
+            let at = match hist.as_ref().and_then(|h| h.get(&(p >> 8))) {
+                None => Some(0),
+                Some((cut, v)) => match v.iter().rev().find(|x| x.0 <= note) {
+                    Some(x) => Some(x.1),
+                    None if *cut => None,
+                    None => Some(0),
+                },
+            };
+            let cp = u64::from(all.binary_search(&p).is_ok());
+            match at {
+                None => out[17] += 1,
+                Some(es) if off < (es & 0x1F_FFFF) => {
+                    if e >> 32 != es >> 32 {
+                        out[12] += 1;
+                        out[13] += cp;
+                        out[14] += u64::from(starts.binary_search(&p).is_ok());
+                    }
+                }
+                Some(_) => {
+                    out[15] += 1;
+                    out[16] += cp;
+                }
             }
         }
         if all.binary_search(&p).is_ok() {

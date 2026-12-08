@@ -1962,6 +1962,29 @@ mod tests {
         errors
     }
 
+    /// SPIR-V (spirv-val): OpLoopMerge and OpSelectionMerge must immediately precede the block's terminating branch ("OpLoopMerge must
+    /// immediately precede either an OpBranch or OpBranchConditional instruction. OpLoopMerge must be the second-to-last instruction
+    /// in its block"). Returns one line per merge instruction followed by anything else.
+    fn merge_errors(w: &[u32]) -> Vec<String> {
+        let (mut errors, mut at) = (Vec::new(), 5);
+        let mut pending: Option<u32> = None;
+        while at < w.len() {
+            let (wc, op) = ((w[at] >> 16) as usize, w[at] & 0xFFFF);
+            assert!(wc != 0 && at + wc <= w.len(), "malformed instruction at word {at}");
+            if let Some(m) = pending.take() {
+                // OpBranch, OpBranchConditional, OpSwitch
+                if !matches!(op, 249..=251) {
+                    errors.push(format!("merge op {m} at word {at} is followed by op {op}, not a branch"));
+                }
+            }
+            if op == 246 || op == 247 {
+                pending = Some(op);
+            }
+            at += wc;
+        }
+        errors
+    }
+
     /// The checker names the shape that broke: an OpLogicalOr whose operands are integers.
     #[test]
     fn the_logic_check_names_a_logical_or_of_integers() {
@@ -2005,11 +2028,14 @@ mod tests {
             ("exposure_copy", super::exposure_copy()),
             ("upscale_mask", super::upscale_mask()),
             ("sharpen", super::sharpen()),
+            ("latency_test", super::latency_test(0)),
         ];
         for (name, w) in &kernels {
             let errors = logic_errors(w);
             assert!(errors.is_empty(), "{name}: {errors:?}");
             let errors = variable_errors(w);
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let errors = merge_errors(w);
             assert!(errors.is_empty(), "{name}: {errors:?}");
         }
     }
@@ -2284,8 +2310,9 @@ fn build_latency(salt: u32) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.begin_block(Some(l_head))?;
     let i = b.phi(u32t, None, [(c0, l_entry), (i_next, l_cont)])?;
     let x = b.phi(u32t, None, [(x0, l_entry), (x_next, l_cont)])?;
-    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
+    // OpLoopMerge is the second-to-last instruction of its block (spirv-val): the condition comes first.
     let more = b.u_less_than(bool_, None, i, iters)?;
+    b.loop_merge(l_merge, l_cont, spirv::LoopControl::NONE, [])?;
     b.branch_conditional(more, l_body, l_merge, [])?;
     b.begin_block(Some(l_body))?;
     let m = b.i_mul(u32t, None, x, cm)?;
@@ -3098,7 +3125,13 @@ impl K {
         let (h, bd, ct, m) = (self.b.id(), self.b.id(), self.b.id(), self.b.id());
         self.b.branch(h)?;
         self.b.begin_block(Some(h))?;
+        // SPIR-V: "OpLoopMerge must immediately precede either an OpBranch or OpBranchConditional instruction" (spirv-val; Vulkan
+        // VUID-VkShaderModuleCreateInfo-pCode-08737). The condition is computed in a block of its own, so the header is the merge
+        // and one branch.
+        let cb = self.b.id();
         self.b.loop_merge(m, ct, spirv::LoopControl::NONE, [])?;
+        self.b.branch(cb)?;
+        self.b.begin_block(Some(cb))?;
         let c = cond(self)?;
         self.b.branch_conditional(c, bd, m, [])?;
         self.b.begin_block(Some(bd))?;

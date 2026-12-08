@@ -119,10 +119,8 @@ pub mod name {
     /// from the device's copy of that memory, by the layout it is read as. A `vkCmdCopyBufferToImage` from the arena's buffer takes a
     /// LINEAR layout of one level of an uncompressed 2D colour image (`linear_copies`); each other layout needs its bytes put in the
     /// image's order on the device first (a compute pass over the layout's tables, which the engine has not got yet), and is named:
-    /// a tiled (swizzled) layout,
+    /// a tiled (swizzled) layout (a linear layout has one level: `Refusal::LinearLevels`),
     pub const IMAGE_GPU_WRITTEN_TILED: &str = "image_gpu_written_tiled";
-    /// a linear layout of more than one level,
-    pub const IMAGE_GPU_WRITTEN_LINEAR_MIPS: &str = "image_gpu_written_linear_mips";
     /// a volume,
     pub const IMAGE_GPU_WRITTEN_VOLUME: &str = "image_gpu_written_volume";
     /// a block-compressed format,
@@ -1279,8 +1277,6 @@ fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, 
 fn gpu_written_case(p: &Plan, layout: &NativeLayout) -> &'static str {
     if !layout.linear {
         name::IMAGE_GPU_WRITTEN_TILED
-    } else if layout.mips.len() != 1 {
-        name::IMAGE_GPU_WRITTEN_LINEAR_MIPS
     } else if layout.thick.is_some() || p.depth > 1 {
         name::IMAGE_GPU_WRITTEN_VOLUME
     } else if is_compressed(p.format) {

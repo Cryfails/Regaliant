@@ -2041,7 +2041,6 @@ fn an_image_no_device_copy_takes_is_named_by_its_layout() {
     };
     let rgba = vk::Format::R8G8B8A8_UNORM;
     assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(27, 1)), name::IMAGE_GPU_WRITTEN_TILED);
-    assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(0, 3)), name::IMAGE_GPU_WRITTEN_LINEAR_MIPS);
     assert_eq!(gpu_written_case(&plan(rgba, 8, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_VOLUME);
     assert_eq!(gpu_written_case(&plan(vk::Format::BC7_UNORM_BLOCK, 1, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_COMPRESSED);
     assert_eq!(gpu_written_case(&plan(vk::Format::D32_SFLOAT, 1, Made::Depth), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_DEPTH);

@@ -2338,22 +2338,31 @@ impl NativeImages {
     /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
     fn retire(&mut self, base: u64) {
         if let Some(old) = self.surfaces.remove(&base) {
+            // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
+            // fence of the last frame that used it (`bindless::Slots`).
+            if let Some(mut table) = super::bindless::existing() {
+                for v in old.views.values() {
+                    table.release_view(*v);
+                }
+            }
             self.bury(old);
         }
         self.stencil_of.retain(|_, d| *d != base);
     }
 
-    /// A surface leaves the store for good (replaced, grown, its plane taken): its views take their table slots (and keys) out (a slot
-    /// is handed out again only after the last frame that used it is finished, `bindless::Slots`), and the image itself is
-    /// retired. A replay keeps it in the graveyard until the store goes (the recorder still knows its handles' layouts); a live
-    /// engine (`ImageStore::set_live_retire`) frees it in `reap` once every queue has finished its last use.
+    /// A surface leaves the store for good (replaced, grown, its plane taken). A replay keeps it in the graveyard until the store goes
+    /// (the recorder still knows its handles' layouts). A live engine (`ImageStore::set_live_retire`) takes its views' table slots (and
+    /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
+    /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
-        if let Some(mut table) = super::bindless::existing() {
-            for v in e.views.values() {
-                table.release_view(*v);
-            }
-        }
+        let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
+        super::memstat::made(super::memstat::Kind::Retired, bytes);
         if self.live_retire {
+            if let Some(mut table) = super::bindless::existing() {
+                for v in e.views.values() {
+                    table.release_view(*v);
+                }
+            }
             BURIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.doomed.push((e, self.reaps));
@@ -2504,13 +2513,6 @@ impl NativeImages {
             self.hold(super::memstat::Kind::PlaneCopy, b, m, old);
         }
         Ok(buffer)
-    }
-
-    /// A surface taken out of the store: kept until the store goes (the recorder still knows its handles).
-    fn bury(&mut self, e: Entry) {
-        let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
-        super::memstat::made(super::memstat::Kind::Retired, bytes);
-        self.graveyard.push(e);
     }
 
     /// The image behind a guest base (read back, copies).

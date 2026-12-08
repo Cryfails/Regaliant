@@ -978,7 +978,7 @@ impl LiveShared {
     fn wait_note(&self, addr: u64) -> String {
         let Some(g) = self.inner.try_lock_for(std::time::Duration::from_millis(400)) else { return "unrun_book=busy".into() };
         let u = &g.0.unrun;
-        let cover = u.log.iter().rev().find(|&&(s, e, _)| s <= addr && addr < e).map(|&(_, _, c)| c);
+        let cover = u.log.iter().rev().find(|&&(s, e, _, _)| s <= addr && addr < e).map(|&(_, _, c, _)| c);
         format!(
             "refused_writer={} ranges_cover={} unknown_writers={} first_unknown={}",
             cover.map_or("none".to_string(), |c| if c == Unrun::NO_CMD { "cp_op".to_string() } else { c.to_string() }),

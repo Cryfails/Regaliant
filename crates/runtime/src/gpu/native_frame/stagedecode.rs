@@ -1187,6 +1187,11 @@ pub fn set_whole_rt(on: bool) {
     WHOLE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the replay's keys are of the whole-game form (`set_whole_rt`).
+pub fn whole_rt() -> bool {
+    WHOLE_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Default for NativeStages {
     fn default() -> Self {
         NativeStages::new(false)

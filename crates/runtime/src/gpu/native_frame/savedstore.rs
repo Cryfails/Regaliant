@@ -177,6 +177,16 @@ pub(super) fn read_refusals_for_test(input: &Path) -> BTreeMap<u64, &'static str
     read_refusals(input)
 }
 
+/// Whether the shared store `name` is the whole-game set (`store::wholetool::SET_NAME`), which holds its typed buffers at run time and is
+/// keyed by the game file's origin: its draws are also keyed so (`stagedecode::set_whole_rt`), turned on here and off for a per-save
+/// list (asked as before). Every opener of a shared root (`open_shared`, and a live opener of the same set) calls this once, before its
+/// first draw: the form of each draw's key is one memoised lookup per stage (`stagedecode::rt_stage`), so a draw costs one probe more.
+pub fn note_whole_set(name: &str) -> bool {
+    let whole = name == crate::gpu::native_pass::direct::store::wholetool::SET_NAME;
+    super::stagedecode::set_whole_rt(whole);
+    whole
+}
+
 impl SavedStore {
     /// Loads the store at `store` made from the capture folder `input`. Vulkan is up (`enable_tool` before it).
     pub fn open(store: &Path, input: &Path) -> Result<SavedStore, String> {
@@ -192,10 +202,7 @@ impl SavedStore {
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
     /// compute, with no compile. Vulkan is up. The draws must carry their keys (`DrawLane::live_shared`).
     pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
-        // The whole-game set (`store::wholetool`) holds its typed buffers at run time and is keyed by the game file's origin:
-        // its draws are also keyed so (`stagedecode::set_whole_rt`). A per-save list is asked as before.
-        let whole = name == crate::gpu::native_pass::direct::store::wholetool::SET_NAME;
-        super::stagedecode::set_whole_rt(whole);
+        let whole = note_whole_set(name);
         let c = crate::gpu::vk::ctx();
         // The whole-game set is loaded only on its completion record for this card and driver (`wholetool::trusted_record`): its
         // programs were lowered, made and read back by the build, so the load does not lower them again; no record, or a stale or
@@ -373,5 +380,14 @@ mod tests {
         assert_eq!(named_miss(&refused, &id(5, false), refusal::STORE_MISS), refusal::STORE_MISS);
         assert_eq!(named_miss(&refused, &id(6, true), refusal::STORE_MISS), refusal::STORE_MISS);
         assert_eq!(named_miss(&refused, &id(5, true), refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_AMBIGUOUS);
+    }
+
+    /// Opening the whole-game set turns on the whole form of the draws' keys, and any per-save list turns it off.
+    #[test]
+    fn opening_the_whole_set_turns_the_whole_form_of_keys_on_and_a_per_save_list_off() {
+        assert!(note_whole_set("whole"));
+        assert!(super::stagedecode::whole_rt());
+        assert!(!note_whole_set("title-97268901"));
+        assert!(!super::stagedecode::whole_rt());
     }
 }

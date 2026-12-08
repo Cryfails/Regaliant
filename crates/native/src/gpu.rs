@@ -133,6 +133,10 @@ pub struct Gpu {
     /// where the device offers both): the pipeline store's binaries (NATIVE-DESIGN.md 9 step 3).
     /// `DS_NATIVE_PBIN_INTERNAL=0`: the driver's own cache off for the device.
     pub pbin: Option<std::sync::Arc<crate::pbin::Fns>>,
+    /// VK_KHR_pipeline_executable_properties, with `DS_NATIVE_PIPE_STATS=1` where the device has
+    /// it: the driver's statistics of a pipeline made with `CAPTURE_STATISTICS` (`native-gpu
+    /// pipe-stats`: its registers and instructions for each form of a translation).
+    pub exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
     pub pbin_internal_off: bool,
     /// The driver's answers about pipeline binaries (`pbin::supported`), for the log.
     pub pbin_said: String,
@@ -1913,6 +1917,11 @@ impl Gpu {
         let mut pb_feat = crate::pbin::Features { s_type: crate::pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = crate::pbin::CacheControl { s_type: crate::pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         let mut ucf_f = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
+        let want_stats = std::env::var("DS_NATIVE_PIPE_STATS").ok().as_deref() == Some("1") && has_ext(ash::khr::pipeline_executable_properties::NAME);
+        if want_stats {
+            ext_names.push(ash::khr::pipeline_executable_properties::NAME.as_ptr());
+        }
+        let mut stats_f = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
         let import_align = {
             let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
@@ -1971,6 +1980,9 @@ impl Gpu {
         if want_min_lod {
             dinfo = dinfo.push_next(&mut min_lod_f);
         }
+        if want_stats {
+            dinfo = dinfo.push_next(&mut stats_f);
+        }
         if want_pbin {
             dinfo = dinfo.push_next(&mut m5);
             // (The extension's own structures, chained by hand.)
@@ -1982,6 +1994,7 @@ impl Gpu {
             }
         }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        let exec_props = want_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
         if !want_abr {
             if let Some((du, m)) = book.take() {
                 unsafe { du.destroy_debug_utils_messenger(m, None) };
@@ -2032,7 +2045,7 @@ impl Gpu {
         } else {
             (None, gpl_said)
         };
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, devices, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, sparse_image: sparse_img, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, draw_params: have11.shader_draw_parameters == vk::TRUE, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, min_lod: want_min_lod, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pageable: want_pageable, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said, book, exec_props })
     }
 
     /// Whether the driver reports the device's address bindings to the book (`addrbook`).

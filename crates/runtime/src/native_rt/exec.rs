@@ -3320,14 +3320,14 @@ static NOLOCK_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 /// A nolock form's pipeline key: its class key with these bits flipped.
 const NOLOCK_KEY: u64 = 0x6e6f_6c6f_636b_0001;
 
-/// Whether `AB_NOLOCK` takes program `hash` (`DS_NATIVE_NOLOCK_PROGS`).
+/// Whether `AB_NOLOCK` takes program `hash` (`DS_NATIVE_NOLOCK_PROGS`, `all` for every program).
 fn nolock_for(hash: u64) -> bool {
-    static SET: OnceLock<Vec<u64>> = OnceLock::new();
-    let set = SET.get_or_init(|| {
+    static SET: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
+    let (all, set) = SET.get_or_init(|| {
         let v = std::env::var("DS_NATIVE_NOLOCK_PROGS").unwrap_or_else(|_| "b65ee39a31c6fa92+52d0f685f98e5777+61c638df4c69edb5+923c122b30d4a7d1+7761ec896045ec47+316f99af574ae9c2".into());
-        v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()
+        (v.trim() == "all", v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
     });
-    set.contains(&hash)
+    *all || set.contains(&hash)
 }
 
 /// `shadow::SKIPPED` at the last A/B phase's start.

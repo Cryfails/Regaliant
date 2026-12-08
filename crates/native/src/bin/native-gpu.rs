@@ -50,6 +50,12 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards] [<game folder>]` (diagnosis): the
+//!   compute programs with those hashes translated in each form (`nolock`: without lockstep
+//!   mode, `noguards`: without lane-guard branches; a comma list combines them, `+` between
+//!   forms), each pipeline made with the driver's statistics captured
+//!   (VK_KHR_pipeline_executable_properties): its registers, instructions and memory as the driver
+//!   reports them, beside the module's words. The translator's forms judged without the game.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -62,6 +68,7 @@ fn main() {
     let cwd = std::env::current_dir().expect("current directory");
     match cmd.as_str() {
         "compile-time" => compile_time(args.collect(), &cwd),
+        "pipe-stats" => pipe_stats(args.collect(), &cwd),
         "exec-check" => native::check::exec_check(args.collect(), &cwd),
         "exec-test" => native::check::exec_test(args.collect(), &cwd),
         "image-test" => native::check::image_test(),
@@ -706,6 +713,134 @@ fn translate_prog(args: Vec<String>) {
                 }
             }
             Err(e) => println!("{name}: not translated: {e:?}"),
+        }
+    }
+}
+
+/// `pipe-stats` (see the module documentation).
+fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
+    use ash::vk;
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut forms: Vec<String> = vec!["plain".to_string()];
+    let mut root = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--hash" => hashes = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
+            "--forms" => forms = it.next().unwrap_or_default().split('+').map(|s| s.trim().to_string()).collect(),
+            _ => root = Some(std::path::PathBuf::from(a)),
+        }
+    }
+    let Some(root) = root.or_else(|| native::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    // (Before the device is made: the extension is asked for by this switch.)
+    unsafe { std::env::set_var("DS_NATIVE_PIPE_STATS", "1") };
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    let Some(ep) = gpu.exec_props.as_ref() else {
+        eprintln!("native-gpu: the device has no VK_KHR_pipeline_executable_properties");
+        std::process::exit(1);
+    };
+    println!("device: {} (subgroups of {})", gpu.name, gpu.subgroup_size);
+    let (bundles, _) = shaderlib::read_game(&root);
+    for &want in &hashes {
+        let mut found = false;
+        'lib: for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+                if o.kind() != shaderlib::Kind::Compute {
+                    continue;
+                }
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+                if shaderlib::hash_words(&code[..end]) != want {
+                    continue;
+                }
+                found = true;
+                let pp = match native::compile::prepare(p) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        println!("{want:016x}: prepare: {e}");
+                        break 'lib;
+                    }
+                };
+                println!("{want:016x} {}: {} instructions, wave64 {}, local {:?}", b.path, pp.insts.len(), pp.spec.wave64, pp.spec.cs_local_size);
+                for f in &forms {
+                    let mut q = native::compile::Prepared { kind: pp.kind, insts: pp.insts.clone(), plan: pp.plan.clone(), spec: pp.spec.clone() };
+                    let has = |t: &str| f.split(',').any(|x| x.trim() == t);
+                    if has("nolock") {
+                        q.spec.lockstep_off = true;
+                    }
+                    if has("noguards") {
+                        q.spec.lane_guards = false;
+                    }
+                    let (out, _) = match native::compile::compile(&q) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            println!("  [{f}] compile: {e}");
+                            continue;
+                        }
+                    };
+                    let Ok((set0, layout)) = gpu.module_layout(&out.bindings) else {
+                        println!("  [{f}] no layout");
+                        continue;
+                    };
+                    let code = native::gpu::device_code(&out.spirv);
+                    let made = unsafe { gpu.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) };
+                    let Ok(sm) = made else {
+                        println!("  [{f}] no module");
+                        continue;
+                    };
+                    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+                    let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR)];
+                    let t0 = std::time::Instant::now();
+                    let r = unsafe { gpu.device.create_compute_pipelines(vk::PipelineCache::null(), &info, None) };
+                    let dt = t0.elapsed();
+                    unsafe { gpu.device.destroy_shader_module(sm, None) };
+                    match r {
+                        Ok(v) => {
+                            let pipe = v[0];
+                            let mut parts = vec![format!("{} words", out.spirv.len()), format!("lockstep {}", out.lockstep), format!("made in {:.2} s", dt.as_secs_f64())];
+                            let execs = unsafe { ep.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(pipe)) }.unwrap_or_default();
+                            for (i, x) in execs.iter().enumerate() {
+                                let stats = unsafe { ep.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(pipe).executable_index(i as u32)) }.unwrap_or_default();
+                                for s in &stats {
+                                    let name = s.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+                                    let v = unsafe {
+                                        match s.format {
+                                            vk::PipelineExecutableStatisticFormatKHR::BOOL32 => format!("{}", s.value.b32),
+                                            vk::PipelineExecutableStatisticFormatKHR::INT64 => format!("{}", s.value.i64),
+                                            vk::PipelineExecutableStatisticFormatKHR::UINT64 => format!("{}", s.value.u64),
+                                            vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => format!("{:.2}", s.value.f64),
+                                            _ => "?".to_string(),
+                                        }
+                                    };
+                                    parts.push(format!("{}{name} {v}", if execs.len() > 1 { format!("{}:", x.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()) } else { String::new() }));
+                                }
+                            }
+                            println!("  [{f}] {}", parts.join(", "));
+                            unsafe { gpu.device.destroy_pipeline(pipe, None) };
+                        }
+                        Err(e) => println!("  [{f}] no pipeline: {e:?}"),
+                    }
+                    unsafe {
+                        gpu.device.destroy_pipeline_layout(layout, None);
+                        gpu.device.destroy_descriptor_set_layout(set0, None);
+                    }
+                }
+                break 'lib;
+            }
+        }
+        if !found {
+            println!("{want:016x}: not in the library");
         }
     }
 }

@@ -1778,7 +1778,7 @@ fn texel_index(
             Ok((TexelWord::View { index, class_word }, info))
         }
         // No texel buffer of the format for the use: the shader reads the range by its address (`Item::Address`), by the layout word.
-        super::fmtbuf::TexelBind::Raw { layout } => Ok((TexelWord::Raw { layout, class_word }, info)),
+        super::fmtbuf::TexelBind::Raw { layout, view_refusal } => Ok((TexelWord::Raw { layout, class_word, view_refusal }, info)),
     }
 }
 
@@ -1788,7 +1788,7 @@ enum TexelWord {
     /// The index of the view in the table and the class word of a class the code did not say.
     View { index: u32, class_word: Option<u32> },
     /// A raw texel buffer: the layout field (`fmtplan::raw_word`) and the class word.
-    Raw { layout: u32, class_word: Option<u32> },
+    Raw { layout: u32, class_word: Option<u32>, view_refusal: &'static str },
 }
 
 /// The push set binding of a buffer resource in a bindless program's stored translation.
@@ -3392,8 +3392,10 @@ impl DrawLane {
                             let limits = self.dev.fmt_limits();
                             let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
                             // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
-                            if matches!(word, TexelWord::Raw { .. }) && !io.addressing.on {
-                                return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                            if let TexelWord::Raw { view_refusal, .. } = word {
+                                if !io.addressing.on {
+                                    return Err(view_refusal);
+                                }
                             }
                             let (class_word, index) = match word {
                                 TexelWord::View { index, class_word } => (class_word, Some(index)),

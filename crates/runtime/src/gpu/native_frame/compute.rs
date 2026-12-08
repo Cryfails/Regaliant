@@ -2201,9 +2201,9 @@ impl SeamCompute {
                                 }
                                 // A raw texel buffer is read by the resource's device address: a program that reads its buffers through
                                 // descriptors has no such access.
-                                super::fmtbuf::TexelBind::Raw { layout } => {
+                                super::fmtbuf::TexelBind::Raw { layout, view_refusal } => {
                                     if !addressed {
-                                        return Err(Why::at(super::fmtbuf::refusal::FORMAT_UNSUPPORTED, base));
+                                        return Err(Why::at(view_refusal, base));
                                     }
                                     Some((None, super::fmtbuf::bind_word_raw((class == NumClass::Any).then(|| view_class.code()), info.swizzle, layout, v.unchecked())))
                                 }

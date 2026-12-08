@@ -31,6 +31,42 @@ pub(crate) struct Capabilities {
     /// `VK_EXT_legacy_vertex_attributes` (`legacyVertexAttributes`, enabled): an attribute's address need not be a multiple of the
     /// component size (or of a packed format's size) and its numeric type need not match the input variable's.
     pub legacy_vertex_attributes: bool,
+    /// VK_EXT_depth_range_unrestricted is enabled: a viewport depth range and a depth bounds range outside [0, 1] are valid.
+    pub depth_range_unrestricted: bool,
+    /// VK_EXT_depth_clip_control with its dynamic state: the clip volume -w <= z <= w (`negativeOneToOne`).
+    pub depth_clip_control: bool,
+    /// VK_EXT_provoking_vertex with `provokingVertexLast` and its dynamic state.
+    pub provoking_last: bool,
+    /// VK_EXT_depth_clamp_control with `vkCmdSetDepthClampRangeEXT`: the depth clamp range of the draw's own.
+    pub depth_clamp_control: bool,
+}
+
+/// VkPhysicalDeviceDepthClampControlFeaturesEXT (VK_EXT_depth_clamp_control; the ash this port builds with has no binding for it).
+#[repr(C)]
+pub(in crate::gpu) struct DepthClampControlFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    depth_clamp_control: vk::Bool32,
+}
+// SAFETY: a plain feature structure of the specification's layout, chained only through `push_next`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for DepthClampControlFeatures {}
+unsafe impl vk::ExtendsDeviceCreateInfo for DepthClampControlFeatures {}
+unsafe impl Send for DepthClampControlFeatures {}
+unsafe impl Sync for DepthClampControlFeatures {}
+
+impl DepthClampControlFeatures {
+    /// VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT (Vulkan registry: 1000582000).
+    fn new(on: bool) -> Self {
+        Self { s_type: vk::StructureType::from_raw(1_000_582_000), p_next: std::ptr::null_mut(), depth_clamp_control: on.into() }
+    }
+}
+
+/// `vkCmdSetDepthClampRangeEXT(commandBuffer, depthClampMode, pDepthClampRange)`, loaded when the device enables the extension.
+pub(in crate::gpu) type SetDepthClampRange = unsafe extern "system" fn(vk::CommandBuffer, i32, *const [f32; 2]);
+static CLAMP_RANGE: std::sync::OnceLock<SetDepthClampRange> = std::sync::OnceLock::new();
+
+pub(in crate::gpu) fn set_depth_clamp_range() -> Option<SetDepthClampRange> {
+    CLAMP_RANGE.get().copied()
 }
 
 /// `VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT` (VK_EXT_legacy_vertex_attributes). The `ash` this port builds with predates the
@@ -76,6 +112,9 @@ pub(in crate::gpu) struct Enable {
     vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>,
     legacy_vertex: LegacyVertexAttributesFeatures,
     clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+    clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>,
+    provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    clamp_control: DepthClampControlFeatures,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
@@ -101,6 +140,9 @@ impl Enable {
         let mut vertex = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
         let mut legacy_vertex = LegacyVertexAttributesFeatures::default();
+        let mut clip_control = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
+        let mut provoking = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+        let mut clamp_control = DepthClampControlFeatures::new(false);
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         {
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut object);
@@ -122,6 +164,14 @@ impl Enable {
             // (Only with the vertex input state dynamic: the extension's rules are about it.)
             if has(LEGACY_VERTEX_ATTRIBUTES) && has(ext::vertex_input_dynamic_state::NAME) {
                 features = features.push_next(&mut legacy_vertex);
+            if has(c"VK_EXT_depth_clip_control") {
+                features = features.push_next(&mut clip_control);
+            }
+            if has(c"VK_EXT_provoking_vertex") {
+                features = features.push_next(&mut provoking);
+            }
+            if has(c"VK_EXT_depth_clamp_control") {
+                features = features.push_next(&mut clamp_control);
             }
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
         }
@@ -140,6 +190,10 @@ impl Enable {
             fill_mode_non_solid: core.fill_mode_non_solid != vk::FALSE,
             wide_lines: core.wide_lines != vk::FALSE,
             legacy_vertex_attributes: vertex.vertex_input_dynamic_state != vk::FALSE && legacy_vertex.legacy_vertex_attributes != vk::FALSE,
+            depth_range_unrestricted: has(c"VK_EXT_depth_range_unrestricted"),
+            depth_clip_control: has_eds3 && clip_control.depth_clip_control != vk::FALSE && eds3.extended_dynamic_state3_depth_clip_negative_one_to_one != vk::FALSE,
+            depth_clamp_control: has(c"VK_EXT_depth_clamp_control") && clamp_control.depth_clamp_control != vk::FALSE,
+            provoking_last: has_eds3 && provoking.provoking_vertex_last != vk::FALSE && eds3.extended_dynamic_state3_provoking_vertex_mode != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -160,10 +214,15 @@ impl Enable {
                 .extended_dynamic_state3_logic_op_enable(capabilities.logic_op && eds3.extended_dynamic_state3_logic_op_enable != vk::FALSE)
                 .extended_dynamic_state3_color_blend_enable(eds3.extended_dynamic_state3_color_blend_enable != vk::FALSE)
                 .extended_dynamic_state3_color_blend_equation(eds3.extended_dynamic_state3_color_blend_equation != vk::FALSE)
-                .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE),
+                .extended_dynamic_state3_color_write_mask(eds3.extended_dynamic_state3_color_write_mask != vk::FALSE)
+                .extended_dynamic_state3_depth_clip_negative_one_to_one(capabilities.depth_clip_control)
+                .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
             legacy_vertex: LegacyVertexAttributesFeatures { legacy_vertex_attributes: vk::Bool32::from(capabilities.legacy_vertex_attributes), ..Default::default() },
             clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(capabilities.depth_clip),
+            clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(capabilities.depth_clip_control),
+            provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(capabilities.provoking_last),
+            clamp_control: DepthClampControlFeatures::new(capabilities.depth_clamp_control),
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
@@ -180,6 +239,10 @@ impl Enable {
             (self.capabilities.depth_clip, ext::depth_clip_enable::NAME),
             (self.capabilities.legacy_vertex_attributes, LEGACY_VERTEX_ATTRIBUTES),
             (self.stencil_export, c"VK_EXT_shader_stencil_export"),
+            (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
+            (self.capabilities.depth_clip_control, c"VK_EXT_depth_clip_control"),
+            (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),
+            (self.capabilities.depth_clamp_control, c"VK_EXT_depth_clamp_control"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -213,6 +276,15 @@ impl Enable {
         if self.capabilities.legacy_vertex_attributes {
             info = info.push_next(&mut self.legacy_vertex);
         }
+        if self.capabilities.depth_clip_control {
+            info = info.push_next(&mut self.clip_control);
+        }
+        if self.capabilities.provoking_last {
+            info = info.push_next(&mut self.provoking);
+        }
+        if self.capabilities.depth_clamp_control {
+            info = info.push_next(&mut self.clamp_control);
+        }
         info
     }
 
@@ -231,6 +303,13 @@ impl Enable {
         let uuid: String = props.shader_binary_uuid.iter().map(|b| format!("{b:02x}")).collect();
         crate::info!("DIRECT DEVICE enabled={names} shader_binary_version={} shader_binary_uuid={uuid}", props.shader_binary_version);
         enabled.map(|features| {
+            if features.capabilities.depth_clamp_control {
+                // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetDepthClampRangeEXT".as_ptr()) };
+                if let Some(f) = f {
+                    let _ = CLAMP_RANGE.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), SetDepthClampRange>(f) });
+                }
+            }
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
             Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }

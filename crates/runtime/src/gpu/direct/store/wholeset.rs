@@ -93,6 +93,8 @@ pub(super) struct ObjectView {
     pub registered: RegisteredStage,
     /// The stage's user data dword count (its RSRC2 pair's USER_SGPR and USER_SGPR_MSB fields, `stagedecode::user_count`).
     pub user_sgprs: u16,
+    /// The RSRC2 pair's TRAP_PRESENT bit (`rdna::translate::RSRC2_TRAP_PRESENT`), the rest of the word cleared.
+    pub trap_present: u32,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -152,7 +154,7 @@ impl ObjectView {
             (Some(v), None) => v,
             _ => return Err(if pair == "vs_rsrc2" { "vs_rsrc2_pair" } else { "ps_rsrc2_pair" }),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value) })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -418,6 +420,8 @@ pub(super) struct ImageUse {
     pub filtered: bool,
     /// A depth-comparison sample or gather (`_c_`).
     pub compared: bool,
+    /// The image is the target of atomics: the class they need (`rdna::translate::MimgFacts::atomic`).
+    pub atomic: Option<NumClass>,
     /// The image is written (a storage image).
     pub written: bool,
 }
@@ -425,7 +429,7 @@ pub(super) struct ImageUse {
 impl ImageUse {
     /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
     pub(super) fn class_agnostic(&self) -> bool {
-        !self.filtered && !self.compared
+        !self.filtered && !self.compared && self.atomic.is_none()
     }
 }
 
@@ -497,7 +501,7 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
     }
     for (i, m) in rdna::translate::mimg_facts(&insts, &plan) {
         if let Some(use_) = f.images.get_mut(&i) {
-            (use_.dims, use_.filtered, use_.compared) = (m.dims, m.filtered, m.compared);
+            (use_.dims, use_.filtered, use_.compared, use_.atomic) = (m.dims, m.filtered, m.compared, m.atomic);
         }
     }
     for inst in &insts {
@@ -532,6 +536,9 @@ pub(super) struct Count {
 pub(super) fn image_classes(u: &ImageUse) -> &'static [NumClass] {
     if u.filtered || u.compared {
         &[NumClass::Float]
+    } else if let Some(c) = u.atomic {
+        // An atomic needs a 32-bit integer image: the class its operations name.
+        if c == NumClass::Sint { &[NumClass::Sint] } else { &[NumClass::Uint] }
     } else {
         &[NumClass::Float, NumClass::Sint, NumClass::Uint]
     }
@@ -561,14 +568,14 @@ pub(super) fn image_choices(u: &ImageUse, table: bool) -> Vec<ResSpec> {
             // One form for a table too: an unfiltered table is of no one class (`NumClass::Any`, each entry names its own,
             // `rdna::translate::TABLE_CLASS_SHIFT`), a filtered one is float, and a cube is a cube array (as for a plain image).
             let dim = if dim == ImageDim::Cube { ImageDim::CubeArray } else { dim };
-            let one = ResSpec::Image { dim, class: if u.class_agnostic() { NumClass::Any } else { NumClass::Float }, depth: false };
+            let one = ResSpec::Image { dim, class: if u.class_agnostic() { NumClass::Any } else { u.atomic.unwrap_or(NumClass::Float) }, depth: false };
             if !out.contains(&one) {
                 out.push(one);
             }
             continue;
         }
         let dim = if dim == ImageDim::Cube { ImageDim::CubeArray } else { dim };
-        let class = if u.class_agnostic() { NumClass::Any } else { NumClass::Float };
+        let class = if u.class_agnostic() { NumClass::Any } else { u.atomic.unwrap_or(NumClass::Float) };
         let one = ResSpec::Image { dim, class, depth: u.compared };
         if !out.contains(&one) {
             out.push(one);
@@ -627,15 +634,35 @@ pub(super) type MrtClasses = [u8; 8];
 /// two or three Locations) and the draw maps the attachment to the Location of its target's class, or refuses it as
 /// `mrt_class_mismatch`. A typed slot keeps its export format's class. One form per program.
 pub(super) fn mrt_variants(export_formats: u32, f: &Facts) -> Vec<MrtClasses> {
-    vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8, f.classes[slot]))]
+    vec![mrt_fitted(export_formats, f, crate::gpu::native_frame::stagedecode::output_location_limit())]
 }
 
-/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`): one per typed
-/// exported slot and per float, signed or unsigned untyped one, two for a signed and unsigned one, three for one the code does
-/// not type. More than the device's fragment outputs is the named refusal `mrt_untyped_over_locations` (the pair is not built;
-/// the draw names the same).
+/// The classes of a pixel stage's one form before its Locations are fitted to the device's (`rdna::translate::mrt_fit`): what the
+/// code gives each slot (the dry run's "after typing").
+pub(super) fn mrt_unfit(export_formats: u32, f: &Facts) -> MrtClasses {
+    std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8, f.classes[slot]))
+}
+
+/// The one form's classes fitted to `limit` fragment output Locations (`rdna::translate::mrt_fit`).
+pub(super) fn mrt_fitted(export_formats: u32, f: &Facts, limit: u32) -> MrtClasses {
+    let class = mrt_unfit(export_formats, f);
+    let mut mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    rdna::translate::mrt_fit(&mut mrt, u32::from(f.exports), limit);
+    std::array::from_fn(|n| mrt[n].class)
+}
+
+/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`) once fitted to the
+/// device's (`rdna::translate::mrt_fit`): one per typed exported slot and per float, signed or unsigned untyped one, two for a
+/// signed and unsigned one, three for one the code does not type, the signed class of a slot dropped where the stage would not
+/// fit otherwise. More than the device's fragment outputs after that (only a device with fewer Locations than the stage has
+/// exported slots) is the named refusal `mrt_untyped_over_locations` (the pair is not built; the draw names the same).
 pub(super) fn output_locations(export_formats: u32, f: &Facts) -> u32 {
-    let class = mrt_variants(export_formats, f)[0];
+    output_locations_at(export_formats, f, crate::gpu::native_frame::stagedecode::output_location_limit())
+}
+
+/// `output_locations` for a form fitted to `limit` Locations.
+pub(super) fn output_locations_at(export_formats: u32, f: &Facts, limit: u32) -> u32 {
+    let class = mrt_fitted(export_formats, f, limit);
     let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
     rdna::translate::mrt_location_count(&mrt, u32::from(f.exports))
 }
@@ -727,7 +754,7 @@ pub(super) fn build_program(
     use super::super::store_id::Unformed;
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
-    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vertex.wave64, form);
+    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -737,7 +764,7 @@ pub(super) fn build_program(
     let ps_record = match ps {
         Some((entry, classes, resources)) => {
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
-            let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
+            let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
             spec.resources = resources.to_vec();
             Some((record(&entry.stage, &spec), entry.stage.clone()))
         }
@@ -909,6 +936,21 @@ mod tests {
         assert_eq!(section(&object, 0x20, 8), Err("object_pointer"));
     }
 
+    /// A stage whose slots need more Locations than the device has is fitted (`rdna::translate::mrt_fit`): the decal pass's shape
+    /// (two untyped slots the code does not type, two unsigned ones, two typed floats) is ten Locations and takes eight with the signed
+    /// class of the two untyped slots dropped; a stage that fits is the one the code gives.
+    #[test]
+    fn a_stage_over_the_device_locations_is_fitted_and_one_that_fits_is_not() {
+        use rdna::translate::{MRT_FLOAT_UINT, MRT_SPLIT};
+        let formats = 1 | (1 << 4) | (1 << 8) | (1 << 12) | (4 << 16) | (4 << 20);
+        let mut c = [None; 8];
+        (c[0], c[1], c[2], c[3]) = (Some(MRT_SPLIT), Some(2), Some(MRT_SPLIT), Some(2));
+        let f = Facts { exports: 0b11_1111, classes: c, ..Facts::default() };
+        assert_eq!(output_locations_at(formats, &f, u32::MAX), 10);
+        assert_eq!(mrt_fitted(formats, &f, 8), [MRT_FLOAT_UINT, 2, MRT_FLOAT_UINT, 2, 0, 0, 0, 0]);
+        assert_eq!(mrt_fitted(formats, &f, 10), mrt_unfit(formats, &f));
+    }
+
     #[test]
     fn a_pixel_stage_has_one_render_target_form_whatever_its_slots_and_targets_are() {
         use rdna::translate::{MRT_INTS, MRT_SPLIT};
@@ -989,6 +1031,11 @@ mod tests {
         // A table read as cubes is one form, a cube array, as a plain cube image is.
         let cubes = ImageUse { dims: [3u8].into(), ..ImageUse::default() };
         assert_eq!(image_choices(&cubes, true), vec![ResSpec::Image { dim: ImageDim::CubeArray, class: NumClass::Any, depth: false }]);
+        // An image the code applies atomics to needs a 32-bit integer image: the class its operations name, never the T#'s.
+        let umax = ImageUse { dims: [0u8].into(), written: true, atomic: Some(NumClass::Uint), ..ImageUse::default() };
+        assert_eq!(image_choices(&umax, false), vec![ResSpec::Image { dim: ImageDim::D1, class: NumClass::Uint, depth: false }]);
+        assert_eq!(image_classes(&umax), &[NumClass::Uint]);
+        assert!(!umax.class_agnostic());
     }
 
     #[test]

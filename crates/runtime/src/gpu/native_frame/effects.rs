@@ -752,7 +752,41 @@ impl Reader {
     pub(super) fn wait_reg_mem(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64) -> Flow {
         self.counts.waits += 1;
         let func = control & 7;
-        let mem = (control >> 4) & 3 == 1;
+        // The control word, per AMD's PM4 packet headers (PAL `pm4` WAIT_REG_MEM for the three engines; the Linux amdgpu
+        // `nvd.h` WAIT_REG_MEM_* macros): bits 2:0 function, 5:4 memory space (0 register, 1 memory), 7:6 operation, 9:8
+        // engine select, 26:25 cache policy. A space or operation or engine the headers do not define for this queue is
+        // refused by name, the packet is not carried out and the walk goes on; no field is read as another value.
+        //  - operation 0 (`wait_reg_mem`): defined by the micro engine, the prefetch parser and the compute engine.
+        //  - operation 3 (`wait_mem_preemptable`): defined by all three; by its name a memory wait the engine may be preempted in; the compare is the
+        //    same one, so it runs as a plain memory wait with no note.
+        //  - operation 1 (`wr_wait_wr_reg`): defined for the prefetch parser and the compute engine; its dwords 2 and 3 are
+        //    register addresses, so no memory-space form of it exists: `wait_op_write_reg`.
+        //  - operation 2 (`wait_reg_mem_cond`): defined for the micro engine only; nothing says what it does:
+        //    `wait_op_cond`.
+        //  - engine 0 (micro engine) is defined everywhere; 1 (prefetch parser) only in the graphics ring's packet (the compute
+        //    engine's word has bits 9:8 reserved); 2 and 3 are defined by no engine.
+        let space = (control >> 4) & 3;
+        if space > 1 {
+            self.skips.note(name::WAIT_SPACE_UNKNOWN);
+            return Flow::Next;
+        }
+        match (control >> 6) & 3 {
+            0 | 3 => {}
+            1 => {
+                self.skips.note(name::WAIT_OP_WRITE_REG);
+                return Flow::Next;
+            }
+            _ => {
+                self.skips.note(name::WAIT_OP_COND);
+                return Flow::Next;
+            }
+        }
+        let engine = (control >> 8) & 3;
+        if engine > 1 || (engine == 1 && self.compute) {
+            self.skips.note(name::WAIT_ENGINE_UNKNOWN);
+            return Flow::Next;
+        }
+        let mem = space == 1;
         if !mem {
             let v = self.regs.by_addr(a as u32) as u64;
             if !compare(func, v & mask, reference & mask) {

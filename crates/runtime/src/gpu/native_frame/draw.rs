@@ -141,8 +141,11 @@ pub mod refusal {
     pub const DEPTH_WRITTEN_DEPTH_PLANE: &str = "texture_is_target:depth_written:depth_plane_bits_written";
     /// ...the stencil plane, and the stage fetches a bit the draw writes (the write masks of both faces, or every bit for a clear)...
     pub const DEPTH_WRITTEN_READ_BITS: &str = "texture_is_target:depth_written:read_bits_overlap_written";
-    /// ...the stencil plane, and what bits of the fetched value the stage's behaviour depends on is not proved (`StageIo::fetch_bits`).
+    /// ...the stencil plane, and what bits of the fetched value the stage's behaviour depends on is not proved (`StageIo::fetch`).
     pub const DEPTH_WRITTEN_PIXEL_READS_UNPROVEN: &str = "texture_is_target:depth_written:pixel_reads_unproven";
+    /// ...the stencil plane, and the stage reads it with a sample whose sampler filters (a linear filter returns a mix of texels, not a
+    /// bit of one), or whose filter is not read: the bits it fetches are not the plane's bits.
+    pub const DEPTH_WRITTEN_FILTERED_READ: &str = "texture_is_target:depth_written:filtered_read";
     pub const SGPR_RING_FULL: &str = "sgpr_ring_full";
     /// A bindless program's SGPR block, with its bind block, is past what a uniform block holds, and the block the stage
     /// was prepared with is one: the stored translation reads it as a storage buffer.
@@ -309,9 +312,10 @@ pub struct StageIo {
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
-    /// Per plan resource: the bits of a fetched value (`image_load`) the stage's behaviour depends on (what it stores, exports, branches
-    /// on or addresses with), or the name of why that is not proved (`images::fetch_bits`). A resource with no entry is not proved.
-    pub fetch_bits: Vec<Result<u32, &'static str>>,
+    /// Per plan resource, asked when a draw reads a plane of its own depth target that it also writes: the bits of a fetched value the
+    /// stage's behaviour depends on (what it stores, exports, branches on or addresses with), or the name of why that is not proved
+    /// (`rdna::analysis::fetched_bits`, made once per resource, on the first ask).
+    pub fetch: FetchProof,
     /// Distinct depth-comparison sampling pairs: (image res, sampler res).
     pub compare_pairs: Vec<(usize, usize)>,
     /// The (image, sampler) pairs whose sampler index the translation reads from a row of its own (`rdna::translate::sampler_pairs`):
@@ -373,6 +377,50 @@ pub struct StageIo {
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
 }
 
+/// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
+/// ask for a resource and kept (a stage that never samples a plane of its own depth target pays nothing).
+#[derive(Clone, Default)]
+pub struct FetchProof {
+    src: Option<(Arc<super::stagedecode::Code>, Arc<Translated>)>,
+    done: Arc<Vec<std::sync::OnceLock<Result<rdna::analysis::FetchedBits, &'static str>>>>,
+}
+
+impl FetchProof {
+    /// The proof of the stage whose program is `code` and whose translation (and plan) is `tr`.
+    pub fn of(code: Arc<super::stagedecode::Code>, tr: Arc<Translated>) -> FetchProof {
+        let n = tr.plan.resources.len();
+        FetchProof { src: Some((code, tr)), done: Arc::new((0..n).map(|_| std::sync::OnceLock::new()).collect()) }
+    }
+
+    /// A proof already made, by plan resource (a stage built by hand).
+    #[cfg(test)]
+    pub fn settled(v: Vec<Result<rdna::analysis::FetchedBits, &'static str>>) -> FetchProof {
+        FetchProof { src: None, done: Arc::new(v.into_iter().map(|r| { let c = std::sync::OnceLock::new(); let _ = c.set(r); c }).collect()) }
+    }
+
+    fn get(&self, res: usize) -> Result<rdna::analysis::FetchedBits, &'static str> {
+        let Some(cell) = self.done.get(res) else { return Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN) };
+        *cell.get_or_init(|| match &self.src {
+            Some((code, tr)) => rdna::analysis::fetched_bits(&code.insts, tr.spec.user_sgprs, tr.spec.user_base, &tr.plan.inst_res, res),
+            None => Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN),
+        })
+    }
+}
+
+impl std::fmt::Debug for FetchProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FetchProof({} resources)", self.done.len())
+    }
+}
+
+impl PartialEq for FetchProof {
+    fn eq(&self, o: &FetchProof) -> bool {
+        Arc::ptr_eq(&self.done, &o.done) || (self.done.is_empty() && o.done.is_empty())
+    }
+}
+
+impl Eq for FetchProof {}
+
 /// A stage that reads its buffers by device address (`Spec::addresses`): the lane writes each resource's address entry into the
 /// stage's SGPR data (`addr_info`, `tr::ADDR_HEADER_DWORDS` of header, then `tr::ADDR_INFO_DWORDS` a resource) and the resource
 /// info block, and the zero page's address into the header.
@@ -411,7 +459,7 @@ impl StageIo {
             batched: false,
             sample_uses: Vec::new(),
             image_uses: Vec::new(),
-            fetch_bits: Vec::new(),
+            fetch: FetchProof::default(),
             compare_pairs: Vec::new(),
             pairs: Vec::new(),
             unbounded_store: None,
@@ -480,7 +528,7 @@ impl StageIo {
             batched: tr.out.batched,
             sample_uses,
             image_uses: form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan),
-            fetch_bits: super::images::fetch_bits(insts, &tr.plan),
+            fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
             pairs: {
                 let list = tr::sampler_pairs(&tr.plan);
@@ -1830,8 +1878,21 @@ impl StageIo {
     }
 
     /// The bits of a value fetched through image resource `res` that the stage's behaviour depends on, or why that is not proved.
-    fn fetch_bits_of(&self, res: usize) -> Result<u32, &'static str> {
-        self.fetch_bits.get(res).copied().unwrap_or(Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN))
+    fn fetch_bits_of(&self, res: usize) -> Result<rdna::analysis::FetchedBits, &'static str> {
+        self.fetch.get(res)
+    }
+
+    /// Whether every sampler the stage samples image resource `res` with returns a texel as it is: its S# filters are both nearest
+    /// and its mip filter does not blend levels. Vulkan, VUID-vkCmdDraw-magFilter-04553 (a sampler with `magFilter` or
+    /// `minFilter` `VK_FILTER_LINEAR` and weighted-average reduction): "then the image view's format features must contain
+    /// VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT"; a linear filter weights the texels around the coordinate, so a fetched
+    /// value is a mix, not a texel's bits. The S# filter fields are the ones `rres_sampler::decode` maps.
+    fn samples_nearest(&self, res: usize) -> bool {
+        use crate::gpu::native_pass::rres_sampler as rs;
+        let caps = rs::SamplerCaps { mirror_once: true, max_lod_bias: f32::MAX, max_anisotropy: 16.0, anisotropy: true, non_seamless: true };
+        self.sample_uses.iter().filter(|u| u.0 == res).all(|u| {
+            self.sampler(u.1).ok().and_then(|s| rs::decode(s, false, caps).ok()).is_some_and(|d| !d.mag_linear && !d.min_linear && d.mip != rs::Mip::Linear)
+        })
     }
 
     fn is_written(&self, res: usize) -> bool {
@@ -2147,7 +2208,8 @@ fn bind_texture(
 }
 
 /// The bits of a fetched value the stages' behaviour depends on, over every binding of the T# `t` in both stages (a table's entries
-/// included): the union, or the first reason one of the bindings is not proved.
+/// included): the union, or the first reason one of the bindings is not proved. A component the T#'s DST_SEL sets to a constant
+/// (RDNA2 ISA, T# DST_SEL_X/Y/Z/W: 0 is 0, 1 is 1) carries no bit of the plane; the bits are those of the 8-bit plane.
 fn fetch_bits_of_texture(pair: &StagePair, v_items: &[Item], p_items: &[Item], t: [u32; 8]) -> Result<u32, &'static str> {
     let mut bits = 0u32;
     let mut seen = false;
@@ -2159,11 +2221,21 @@ fn fetch_bits_of_texture(pair: &StagePair, v_items: &[Item], p_items: &[Item], t
                 Item::ImageTable { res, .. } if o.table(res).is_ok_and(|e| e.iter().flatten().any(|x| x.raw == t)) => res,
                 _ => continue,
             };
-            bits |= o.fetch_bits_of(res)?;
+            let f = o.fetch_bits_of(res)?;
+            if f.sampled && !o.samples_nearest(res) {
+                return Err(refusal::DEPTH_WRITTEN_FILTERED_READ);
+            }
+            for c in 0..4usize {
+                // A gather returns four texels of one channel in its four registers: no component is the T#'s.
+                let sel = (t[3] >> (3 * c as u32)) & 7;
+                if f.gathered || sel > 1 {
+                    bits |= f.bits[c];
+                }
+            }
             seen = true;
         }
     }
-    if seen { Ok(bits) } else { Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN) }
+    if seen { Ok(bits & 0xFF) } else { Err(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN) }
 }
 
 /// The planes (depth, stencil) a draw writes, a clear of a plane included.

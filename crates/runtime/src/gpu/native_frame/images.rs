@@ -53,7 +53,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{fetch_bits, image_uses, is_compare_sample};
+pub use envelope::{image_uses, is_compare_sample};
 pub use sheet::hook as sheet_hook;
 
 // ---------------------------------------------------------------------------------------------

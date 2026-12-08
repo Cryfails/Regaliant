@@ -578,7 +578,7 @@ fn vsharp(base: u64, bytes: u32) -> Resolved {
 }
 
 fn tsharp(word0: u32) -> Resolved {
-    Resolved::Image(Tsharp::decode(&[word0, 0, 0, 9 << 28, 0, 0, 0, 0]))
+    Resolved::Image(Tsharp::decode(&[word0, 0, 0, 9 << 28 | 0x924, 0, 0, 0, 0]))
 }
 
 fn bind(binding: u32, kind: BindingKind) -> tr::Binding {
@@ -607,7 +607,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
-        fetch_bits: Vec::new(),
+        fetch: Default::default(),
         compare_pairs: Vec::new(),
         pairs: Vec::new(),
         unbounded_store: None,
@@ -1445,7 +1445,7 @@ fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     assert!(!r.lane.is_open());
     // s_write of the plane sampled: the stencil plane sampled while the stencil is written (the stencil bound, tested, with a write
-    // mask and an operation). The stage's fetched bits are not proved (`StageIo::fetch_bits` empty): the name says so.
+    // mask and an operation). The stage's fetched bits are not proved (`StageIo::fetch` has no proof): the name says so.
     let mut r = rig();
     r.imgs.stencil_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
@@ -1472,7 +1472,8 @@ fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
 /// The pixel stage's proof for the one texture of `script_textured`: the bits of the fetched value its behaviour depends on.
 fn fetch_proof(r: &mut Rig, bits: Result<u32, &'static str>) {
     if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
-        ps.fetch_bits = vec![bits];
+        // The proof of the one resource: every component of the stage's fetch has `bits` (the T# of `script_textured` selects X in every channel).
+        ps.fetch = FetchProof::settled(vec![bits.map(|b| rdna::analysis::FetchedBits { bits: [b; 4], sampled: false, gathered: false })]);
     }
 }
 
@@ -1587,6 +1588,63 @@ fn the_group_of_a_copy_is_not_joined_by_a_draw_that_reads_the_same_plane() {
     r.close();
     let log = r.take();
     assert_eq!((count(&log, "pre_draw_copy"), count(&log, "draw")), (1, 2), "{log:#?}");
+}
+
+/// The stage's one fetched resource: what its code fetches (`FetchedBits`), the T#'s DST_SEL (word 3 bits 11:0; 0x924 is X in every channel,
+/// RDNA2 ISA T# table: 0 is 0, 1 is 1, 4 to 7 are R, G, B, A) and, for a sample, the S# words and the instruction that samples it.
+fn fetch_case(r: &mut Rig, f: rdna::analysis::FetchedBits, dst_sel: u32, sampler: Option<[u32; 4]>) {
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        ps.fetch = FetchProof::settled(vec![Ok(f)]);
+        ps.resources[0] = Resolved::Image(Tsharp::decode(&[DEPTH_WORD, 0, 0, 9 << 28 | dst_sel, 0, 0, 0, 0]));
+        if let Some(s) = sampler {
+            ps.resources[1] = Resolved::Sampler(s);
+            ps.sample_uses = vec![(0, 1, true, 1)];
+        }
+    }
+}
+
+#[test]
+fn a_fetched_component_the_t_sharp_makes_a_constant_carries_no_bit_of_the_plane() {
+    // The stage fetches every bit of component 0 and bit 2 of component 1; the draw writes bit 7. DST_SEL X, 0, 0, 0 (0x004: X for channel
+    // x, constant 0 elsewhere): component 0 carries the plane, so every bit is read and the copy is refused; DST_SEL 0, X, 0, 0
+    // (0x020): component 0 is the constant 0, only component 1's bit 2 is read, and the copy is taken.
+    for (sel, ok) in [(0x004u32, false), (0x020, true)] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0xFF, 0x04, 0, 0], sampled: false, gathered: false }, sel, None);
+        let want = if ok { Verdict::Done } else { Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS) };
+        assert_eq!(r.auto(&regs_stencil_mask(0x80)), want, "dst_sel {sel:#x}");
+    }
+    // A gather returns four texels of one channel: no DST_SEL says which register is which, so all four count.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0, 0, 0, 0x80], sampled: false, gathered: true }, 0x004, None);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS));
+}
+
+#[test]
+fn a_sampled_stencil_plane_is_copied_only_for_a_nearest_sampler() {
+    let sampled = rdna::analysis::FetchedBits { bits: [0x04, 0, 0, 0], sampled: true, gathered: false };
+    // S# word 2 bits 21:20 are the magnification filter and 23:22 the minification filter (`rres_sampler::decode`): bit 0 of each is linear.
+    for (s, want) in [
+        ([2u32, 0, 0, 0], Verdict::Done),
+        ([2, 0, 1 << 20, 0], Verdict::Skip(refusal::DEPTH_WRITTEN_FILTERED_READ)),
+        ([2, 0, 1 << 22, 0], Verdict::Skip(refusal::DEPTH_WRITTEN_FILTERED_READ)),
+    ] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_case(&mut r, sampled, 0x924, Some(s));
+        assert_eq!(r.auto(&regs_stencil_mask(0x80)), want, "{s:?}");
+    }
+    // Must change nothing: a fetch that is not a sample needs no sampler at all.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0x04, 0, 0, 0], sampled: false, gathered: false }, 0x924, Some([2, 0, 1 << 20, 0]));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
 }
 
 #[test]

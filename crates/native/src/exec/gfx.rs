@@ -166,12 +166,11 @@ type Spare = (Vec<vk::BufferCopy>, Vec<super::guard::GuardJob>, Vec<BatchDraw>);
 static BATCH_BACK: std::sync::Mutex<Vec<Spare>> = std::sync::Mutex::new(Vec::new());
 const BATCH_BACK_MAX: usize = 16;
 
-/// A batch the recording worker recorded: its vectors emptied and given back (`BATCH_BACK`) while
-/// `LEAN_BATCHES` is set, else dropped here as before.
+/// A batch the recording worker recorded: its vectors emptied and given back (`BATCH_BACK`). Made
+/// for every batch and dropped on the worker, a batch's draws were reallocated draw by draw
+/// (`RawVec::grow_one`, ~0.75% of the executor's thread at the main walk's heaviest spot, pf2
+/// -022447) and freed across threads.
 pub(super) fn give_back(b: Batch) {
-    if !super::LEAN_BATCHES.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
     let Batch { mut copies, mut guards, mut draws, .. } = b;
     copies.clear();
     guards.clear();
@@ -1152,7 +1151,7 @@ impl Exec {
             let mut colors = [None; 8];
             colors[..ncol].copy_from_slice(&t.colors[..ncol]);
             // (The worker's given back first, `give_back`; none waits for its lock.)
-            if self.batch_spare.is_empty() && super::LEAN_BATCHES.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.batch_spare.is_empty() {
                 if let Ok(mut g) = BATCH_BACK.try_lock() {
                     self.batch_spare.append(&mut g);
                 }

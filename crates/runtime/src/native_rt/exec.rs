@@ -1692,45 +1692,6 @@ fn chunk_us() -> u64 {
 /// ACQUIRE_MEM (64).
 static EVENTS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 
-/// `native set lean 0|1` (`DS_NATIVE_EXEC_LEAN=0` off; section 10 step 4 in the executor): the
-/// per-command cuts that change no answer: the programs' write flags as kept (`Prog::writes`, not
-/// their plans' resources asked again an op), the image classes in vectors the executor keeps
-/// (`Run::cls_bufs`, not two made and freed a draw) and the batches' vectors given back by the
-/// recording worker (`native::exec::LEAN_BATCHES`). Live, for the A/B at the main walk's heaviest
-/// spot.
-pub static AB_LEAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-fn lean_on() -> bool {
-    ::native::exec::ab(&AB_LEAN, || std::env::var("DS_NATIVE_EXEC_LEAN").ok().as_deref() != Some("0"))
-}
-
-/// Whether a program writes buffers or storage images: its flag found once (`Prog::writes`) with
-/// `lean_on`, else its plan's resources asked again, as every op did before.
-#[inline]
-fn prog_writes(p: &Prog) -> bool {
-    if lean_on() { p.writes } else { p.plan.resources.iter().any(|r| r.written) }
-}
-
-/// `native set prefetch 0|1` (`DS_NATIVE_EXEC_PREFETCH=0` off; section 10 step 4): the next ops of
-/// the queue the executor runs asked of the memory while an op runs (`Run::prefetch_ahead`): their
-/// boxes, records, sources and the T#s' guest memory, written on other threads (the walk, the
-/// records' thread, the title's on the other CCD) and first read on the executor's.
-pub static AB_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-fn prefetch_on() -> bool {
-    ::native::exec::ab(&AB_PREFETCH, || std::env::var("DS_NATIVE_EXEC_PREFETCH").ok().as_deref() != Some("0"))
-}
-
-/// `native set flatall 0|1` (`DS_NATIVE_EXEC_FLAT_ALL=0` off; section 10 step 4): the T#s' check
-/// for GPU writes not in guest memory yet (`Run::redo_tsharps_guest`) and the records' load split
-/// (`Run::mirror_split`) asked of the flat summary (`Run::pend`, its 128-byte lines) instead of the
-/// written page sets' ordered maps, as the records' load words are (`loads_flat_why`).
-pub static AB_FLAT_ALL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-
-fn flat_all_on() -> bool {
-    ::native::exec::ab(&AB_FLAT_ALL, || std::env::var("DS_NATIVE_EXEC_FLAT_ALL").ok().as_deref() != Some("0"))
-}
-
 /// A prefetch of `n` bytes from `p` (at most 8 lines, `Run::prefetch_ahead`); it never faults.
 #[inline]
 fn pf_bytes(p: *const u8, n: usize) {
@@ -1802,15 +1763,9 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
-        "lean" => &AB_LEAN,
-        "prefetch" => &AB_PREFETCH,
-        "flatall" => &AB_FLAT_ALL,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, lean, prefetch, flatall)")),
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu)")),
     };
     v.store(on as u8, Ordering::Relaxed);
-    if name == "lean" {
-        ::native::exec::LEAN_BATCHES.store(on, Ordering::Relaxed);
-    }
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
     crate::info!("native exec: switch {name} {}", if on { "on" } else { "off" });
     Ok(())
@@ -11573,8 +11528,7 @@ struct Run {
     watch_lines: u64,
     /// Each queue's last passed wait, how it passed (the guard's line).
     last_wait: HashMap<u32, WaitHow>,
-    /// The image classes' vectors kept between commands (`lean_on`): a draw's two stages', a
-    /// dispatch's.
+    /// The image classes' vectors kept between commands: a draw's two stages', a dispatch's.
     cls_bufs: [Vec<(usize, rdna::translate::NumClass)>; 3],
     /// Queued CP writes by dword address: (walk sequence, queue) (`passes`).
     pending_writes: crate::gpu::fx::Map<u64, BTreeSet<(u64, u32)>>,
@@ -12988,9 +12942,8 @@ impl Run {
                 }
             }
         }
-        if prefetch_on() {
-            self.prefetch_ahead(q);
-        }
+        // (ab4 -031104: the executor 8.4% less a flip at the main walk's heaviest spot.)
+        self.prefetch_ahead(q);
         let t = Tick::now();
         self.run_op(q, o);
         // (`chunk_us`: the command buffer handed to the GPU once recorded that long, so the GPU
@@ -13016,8 +12969,7 @@ impl Run {
         }
     }
 
-    /// `prefetch_on`: queue `q`'s next ops asked of the memory while the op before them runs, by how
-    /// near they are, each level reading what the level before brought: four or five ops ahead a
+    /// Queue `q`'s next ops asked of the memory while the op before them runs, by how near they are, each level reading what the level before brought: four or five ops ahead a
     /// command's box, two or three ahead its records' headers (`PreRec`), the next but one its
     /// records' words, sources and programs' tables, the next the T#s' guest memory its
     /// `redo_tsharps` reads (and a take's ranges).
@@ -14980,10 +14932,7 @@ impl Run {
         self.settle_gathers();
         // (Each set's span first: most loads lie outside them all, and three interval lookups a
         // load were ~5% of the executor's thread in heavy views, run -020852.)
-        // (`flat_all_on`: the written pages asked of the flat summary by line, the DMA's alone here.)
-        let flat = flat_all_on();
-        let spans = if flat { [None, None, self.dma_dirty.span()] } else { [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()] };
-        let base = MARKS_BASE >> 12;
+        let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
         // (The last few answers by page range: a record's loads mostly lie in one to three pages, and
         // the sets' lookups were ~3.5% of the executor's thread in heavy views, run -045316.)
         // (`load_bytes`: a load on the pages GPU work wrote read from the mirror only where it lies
@@ -14996,17 +14945,6 @@ impl Run {
                 return false;
             }
             let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
-            if flat {
-                let e = a + 4 * n.max(1) as u64;
-                let mut pg = false;
-                for p in p0..p1 {
-                    if spans[2].is_some_and(|(lo, hi)| lo <= p && p < hi) && s.dma_dirty.overlaps(p, p + 1) {
-                        return true;
-                    }
-                    pg = pg || s.pend.pending((p - base) as usize, p, a, e);
-                }
-                return pg && (!bytes || s.bytes_written(a, e));
-            }
             let (pg, dma) = match memo.iter().find(|e| e.0 == p0 && e.1 == p1) {
                 Some(e) => (e.2, e.3),
                 None => {
@@ -15414,7 +15352,7 @@ impl Run {
                     let w: Vec<String> = n.iter().map(|(b, s)| format!("{b:#x}+{s:#x}")).collect();
                     self.order.push((self.seq, q, format!("{:08x} writes {}", d.prog.hash >> 32, w.join(","))));
                 }
-                if exact_wb() && prog_writes(d.prog) {
+                if exact_wb() && d.prog.writes {
                     self.gather_due = true;
                 }
                 let m0 = ITEM_RUNS_X[1].load(Ordering::Relaxed);
@@ -15586,7 +15524,7 @@ impl Run {
             }
             Op::Draw(d) => {
                 self.seq += 1;
-                if exact_wb() && (prog_writes(d.vs.0) || d.ps.as_ref().is_some_and(|p| prog_writes(p.0))) {
+                if exact_wb() && (d.vs.0.writes || d.ps.as_ref().is_some_and(|p| p.0.writes)) {
                     self.gather_due = true;
                 }
                 if d.plan.depth.as_ref().is_some_and(|(s, _)| trace_depth() != 0 && s.key.base == trace_depth()) {
@@ -16554,16 +16492,10 @@ impl Run {
     /// (`tsharp_same`); a changed one gets an index of the executor's own (`tsharp_changed`).
     fn redo_tsharps_guest(&mut self, rec: &mut RecRef, walk: &[(u32, u64, u8)]) {
         let mut guest = super::shadow::Guest;
-        let flat = flat_all_on();
-        if flat && !walk.is_empty() {
-            self.settle_gathers();
-        }
-        let dma = if flat { self.dma_dirty.span() } else { None };
         for &(at, a, kind) in walk {
             self.stats.tsharp_checked += 1;
             let mut now = [0u32; 8];
-            let unlanded = if flat { self.flat_unlanded(a, 32, dma) } else { self.gpu_unlanded(a, 32) };
-            if unlanded || !::native::record::Memory::read(&mut guest, a, &mut now) {
+            if self.gpu_unlanded(a, 32) || !::native::record::Memory::read(&mut guest, a, &mut now) {
                 self.stats.tsharp_walk += 1;
                 continue;
             }
@@ -16607,25 +16539,6 @@ impl Run {
             }
             None => self.stats.tsharp_full += 1,
         }
-    }
-
-    /// `gpu_unlanded` by the flat summary (`flat_all_on`): [a, a+n)'s 128-byte lines GPU work wrote
-    /// in sets not done yet (`Pend::pending`), or its pages DMA wrote that guest memory does not hold
-    /// yet (`dma`: their span). The caller settles the gathers first (`settle_gathers`).
-    fn flat_unlanded(&self, a: u64, n: u64, dma: Option<(u64, u64)>) -> bool {
-        if !in_window(a, n) {
-            return false;
-        }
-        let (e, base) = (a + n.max(1), MARKS_BASE >> 12);
-        for p in a >> 12..=(e - 1) >> 12 {
-            if self.pend.pending((p - base) as usize, p, a, e) {
-                return true;
-            }
-            if dma.is_some_and(|(lo, hi)| lo <= p && p < hi) && self.dma_dirty.overlaps(p, p + 1) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Whether guest [a, a+n) lies in pages GPU work wrote whose results guest memory does not
@@ -17048,10 +16961,9 @@ impl Run {
         !d.item_of.is_empty() && self.ex.gpu.draw_params
     }
 
-    /// A draw's stages' image classes as its pipeline's key and specs take them, each with its
-    /// variant's entries (`variant_entries`).
+    /// `stage_classes` into the kept vectors (`Run::cls_bufs`), given back by the draw: made and
+    /// freed a draw before.
     #[allow(clippy::type_complexity)]
-    /// `stage_classes` into the kept vectors (`lean_on`, `Run::cls_bufs`), given back by the draw.
     fn stage_classes_kept(&mut self, d: &DrawOp) -> (Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
         let (mut vclasses, mut pclasses) = (std::mem::take(&mut self.cls_bufs[0]), std::mem::take(&mut self.cls_bufs[1]));
         self.image_classes_into(&d.vs.0.layout, d.vs.2.words(), &mut vclasses);
@@ -17064,6 +16976,9 @@ impl Run {
         (vclasses, pclasses)
     }
 
+    /// A draw's stages' image classes as its pipeline's key and specs take them, each with its
+    /// variant's entries (`variant_entries`).
+    #[allow(clippy::type_complexity)]
     fn stage_classes(&self, d: &DrawOp) -> (Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
         let mut vclasses = self.image_classes(&d.vs.0.layout, d.vs.2.words());
         variant_entries(d.vs.0, d.vs.1, d.vs.2.words(), &d.vs.2.srcs().formats, d.vs.2.srcs().lod_counted, &mut vclasses);
@@ -17773,13 +17688,8 @@ impl Run {
         }
         // (The classes its images' views have, the T#s' own: the module typed by them, a
         // pipeline per signature.)
-        let mut classes = if lean_on() {
-            let mut v = std::mem::take(&mut self.cls_bufs[2]);
-            self.image_classes_into(&d.prog.layout, d.rec.words(), &mut v);
-            v
-        } else {
-            self.image_classes(&d.prog.layout, d.rec.words())
-        };
+        let mut classes = std::mem::take(&mut self.cls_bufs[2]);
+        self.image_classes_into(&d.prog.layout, d.rec.words(), &mut classes);
         variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
         let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes));
         // (Small direct dispatches of a program seen `STREAK_BATCH` times in a row: its batched
@@ -17908,9 +17818,7 @@ impl Run {
             };
             self.pipes.insert(key, p);
         }
-        if lean_on() {
-            self.cls_bufs[2] = classes;
-        }
+        self.cls_bufs[2] = classes;
         let Some(pipe) = self.pipes.get(&key).and_then(|p| p.as_ref()) else {
             self.stats.no_pipe += 1;
             return Ok(());
@@ -18158,7 +18066,7 @@ impl Run {
                 p.ds_clear
             );
         }
-        let (vclasses, pclasses) = if lean_on() { self.stage_classes_kept(&d) } else { self.stage_classes(&d) };
+        let (vclasses, pclasses) = self.stage_classes_kept(&d);
         // (The key's parts compared with the last draw's first: hashed for every draw they were ~2% of
         // the executor's thread in heavy views, run -025608, and a batch's draws share them.)
         let (vck, pck) = (class_key(&vclasses), class_key(&pclasses));
@@ -18257,10 +18165,8 @@ impl Run {
             };
             self.gfx.insert(key, pipe);
         }
-        if lean_on() {
-            self.cls_bufs[0] = vclasses;
-            self.cls_bufs[1] = pclasses;
-        }
+        self.cls_bufs[0] = vclasses;
+        self.cls_bufs[1] = pclasses;
         if self.gfx.get(&key).is_none_or(|x| x.is_none()) {
             self.stats.draws_no_pipe += 1;
             return Ok(());
@@ -18286,7 +18192,7 @@ impl Run {
             }
         }
         // (A draw whose stages store ends the batch of draws it joins, `Exec::draw_writes`.)
-        let writes = prog_writes(d.vs.0) || d.ps.as_ref().is_some_and(|x| prog_writes(x.0));
+        let writes = d.vs.0.writes || d.ps.as_ref().is_some_and(|x| x.0.writes);
         let t_key = Tick::now();
         // (`Front::join_items`: the op's own user words, its first draw's, beside its items'.)
         let own_user: Vec<u32> = if d.item_of.is_empty() { Vec::new() } else { d.vs.2.user().to_vec() };
@@ -19238,8 +19144,6 @@ fn run(rx: Receiver<Msg>) {
         }
     }
     let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
-    // (The recording worker gives the batches' vectors back as `lean` says, `set_switch`.)
-    ::native::exec::LEAN_BATCHES.store(lean_on(), Ordering::Relaxed);
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

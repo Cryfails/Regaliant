@@ -188,6 +188,9 @@ pub mod refusal {
     /// A stage's shader object is of a kind with no program register (`agc::shader::program_register`): the game's
     /// `sceAgcCreateShader` makes no program registration for it, so the program's size is not the game's to give.
     pub const SHADER_STAGE_WITHOUT_PROGRAM_REGISTER: &str = "shader_stage_without_program_register";
+    /// A dispatch's program address is a shader object of a stage kind other than compute (the game's registry holds the program of
+    /// every kind that has a program register, but a dispatch runs a compute program).
+    pub const SHADER_STAGE_NOT_COMPUTE: &str = "shader_stage_not_compute";
     /// A skipped command may have written the argument records.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.

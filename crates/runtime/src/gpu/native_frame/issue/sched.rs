@@ -711,13 +711,17 @@ pub struct SavedRegistry {
 
 /// The program size a registration holds: 1 byte to 1 MiB less one, as the game's registry keeps it (`agc::shader_code_size`
 /// answers a size only where `n > 0 && n < 1 << 20`). Any other is the named refusal, never a silent absent. (The header search
-/// ends 256 KiB after the code, so a header it finds never declares more; the rule is the registry's own all the same.)
+/// reaches 1 MiB after the code, so a header declaring exactly 1 MiB is found and refused here; one declaring more is out of the
+/// search and no registration, as in the game.)
 fn registered_size(bytes: u64) -> Result<usize, &'static str> {
     if bytes == 0 || bytes >= 1 << 20 {
         return Err(refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE);
     }
     Ok(bytes as usize)
 }
+
+/// How many 256-byte steps after a code address a header can lie: the registry's largest size (1 MiB, see `registered_size`).
+const HEADER_SEARCH_STEPS: u64 = (1 << 20) / 256;
 
 const HEADER_MAGIC: u32 = crate::hle::libs::agc::shader::MAGIC;
 const HEADER_VERSION: u32 = crate::hle::libs::agc::shader::VERSION;
@@ -836,10 +840,22 @@ impl SavedRegistry {
         Lookup::Absent
     }
 
-    /// The header laid out after the code at `code` (256-byte aligned, magic and version, a size that ends at it).
+    /// The header laid out after the code at `code` (256-byte aligned, magic and version, a size that ends at it). The search covers
+    /// every program size the game's registry holds: a header ends the code it follows (`code + (size rounded up to 256)`), and the
+    /// registry keeps a size of 1 byte to 1 MiB less one (`agc::shader_code_size`: `n > 0 && n < 1 << 20`), plus the 1 MiB itself,
+    /// which is found so that it is refused by its name (`registered_size`) and not read as no header. A program the registry
+    /// would not hold (a header more than 1 MiB on) is no registration in the game either (`shader_code_size` answers None).
+    /// Cost: up to `HEADER_SEARCH_STEPS` dword reads per code address and frame, the caller's per-frame cache holding the answer;
+    /// the time of the first 1024 steps (the search before) and of the rest is counted in `memstat` (test side).
     fn header_after(v: &View<'_>, code: u64) -> Option<Header> {
         use crate::hle::libs::agc::shader::*;
-        for k in 1..=0x400u64 {
+        let t0 = std::time::Instant::now();
+        let mut first = None;
+        let mut found = None;
+        for k in 1..=HEADER_SEARCH_STEPS {
+            if k == 0x401 {
+                first = Some(t0.elapsed());
+            }
             let h = code + 256 * k;
             if v.rd32(h) != Some(HEADER_MAGIC) || v.rd32(h + 4) != Some(HEADER_VERSION) {
                 continue;
@@ -848,29 +864,37 @@ impl SavedRegistry {
             if code + ((size as u64 + 255) & !255) != h {
                 continue;
             }
-            return Some(Header { at: h, kind: v.rd8(h + TYPE), size });
+            found = Some(Header { at: h, kind: v.rd8(h + TYPE), size });
+            break;
         }
-        None
+        let all = t0.elapsed();
+        crate::gpu::native_frame::memstat::header_search(first.unwrap_or(all), all);
+        found
     }
 
-    /// The compute stage's registration of a header (a dispatch's program), as `register_saved_shader` makes it.
+    /// The compute stage's registration of a header (a dispatch's program), as `register_saved_shader` makes it. That function reads the
+    /// header's words from mapped memory; here a word the saved blocks do not hold is a named refusal (`SHADER_HEADER_UNREAD`), never
+    /// an absent: the type byte, the SH register array, its count and every register pair up to the program register's.
     fn find(&self, code: u64) -> Lookup {
         use crate::hle::libs::agc::shader::*;
         self.with_view(|v| {
             let Some(hd) = Self::header_after(v, code) else { return Lookup::Absent };
             let h = hd.at;
+            let unread = Lookup::Refused(refusal::SHADER_HEADER_UNREAD);
+            let Some(kind) = hd.kind else { return unread };
             // A stage of a kind the game registers no program for (`program_register`): named, never a silent absent.
-            if hd.kind.is_some_and(|k| program_register(k).is_none()) {
-                return Lookup::Refused(refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER);
+            let Some(lo_reg) = program_register(kind) else { return Lookup::Refused(refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER) };
+            // The game's registry holds the program of a graphics stage under its address as well, but a dispatch runs a compute
+            // program (the stage kind 0, `COMPUTE_PGM_LO`): a dispatch on the program of another kind is not the game's to size.
+            if kind != 0 {
+                return Lookup::Refused(refusal::SHADER_STAGE_NOT_COMPUTE);
             }
-            // (Only the compute stage's program register is a dispatch's.)
-            let Some(lo_reg) = (hd.kind == Some(0)).then_some(0x20Cu32) else { return Lookup::Absent };
-            let Some(regs) = v.rd64(h + SH_REGS) else { return Lookup::Absent };
-            let Some(n) = v.rd8(h + NUM_SH).map(u64::from) else { return Lookup::Absent };
+            let (Some(regs), Some(n)) = (v.rd64(h + SH_REGS), v.rd8(h + NUM_SH).map(u64::from)) else { return unread };
             for i in 0..n.saturating_sub(1) {
                 let e = regs + 8 * i;
-                if v.rd32(e) == Some(lo_reg) {
-                    let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return Lookup::Absent };
+                let Some(reg) = v.rd32(e) else { return unread };
+                if reg == lo_reg {
+                    let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return unread };
                     let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
                     if program != code {
                         return Lookup::Absent;
@@ -901,7 +925,7 @@ impl SavedRegistry {
             let hole = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Absent };
             // A hole in the registration itself: the draw is refused by the name and so is the program's lookup.
             let refused = |name| Staged { object: StageObject::Hole(name), lookup: Lookup::Refused(name) };
-            let Some(kind) = hd.kind else { return hole(refusal::SHADER_HEADER_UNREAD) };
+            let Some(kind) = hd.kind else { return refused(refusal::SHADER_HEADER_UNREAD) };
             let instance = instance_of_header(h, kind, &|a| v.rd32(a));
             let slot_check = instance_slot_with(h, |a, out| v.read(a, out));
             // The registration the header makes: the size from the program address its program register pair names.
@@ -909,15 +933,15 @@ impl SavedRegistry {
                 // Not a stage the game registers a program for (`register_saved_shader`: "stage_without_program_register"): a named hole.
                 None => return refused(refusal::SHADER_STAGE_WITHOUT_PROGRAM_REGISTER),
                 Some(lo_reg) => {
-                    let (Some(regs), Some(n)) = (v.rd64(h + SH_REGS), v.rd8(h + NUM_SH).map(u64::from)) else { return hole(refusal::SHADER_HEADER_UNREAD) };
+                    let (Some(regs), Some(n)) = (v.rd64(h + SH_REGS), v.rd8(h + NUM_SH).map(u64::from)) else { return refused(refusal::SHADER_HEADER_UNREAD) };
                     let mut found = Lookup::Absent;
                     for i in 0..n.saturating_sub(1) {
                         let e = regs + 8 * i;
-                        let Some(reg) = v.rd32(e) else { return hole(refusal::SHADER_HEADER_UNREAD) };
+                        let Some(reg) = v.rd32(e) else { return refused(refusal::SHADER_HEADER_UNREAD) };
                         if reg != lo_reg {
                             continue;
                         }
-                        let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return hole(refusal::SHADER_HEADER_UNREAD) };
+                        let (Some(lo), Some(hi)) = (v.rd32(e + 4), v.rd32(e + 12)) else { return refused(refusal::SHADER_HEADER_UNREAD) };
                         let program = ((lo as u64) << 8) | (((hi & 0xFF) as u64) << 40);
                         if program != code {
                             return hole(refusal::SHADER_HEADER_PROGRAM_DIFFERS);
@@ -1269,7 +1293,7 @@ mod tests {
         fn put(mem: &mut [u8], at: usize, bytes: &[u8]) {
             mem[at..at + bytes.len()].copy_from_slice(bytes);
         }
-        let (lo_reg, hi_reg) = match kind { 1 => (0x8u32, 0x9u32), _ => (0xC8, 0xC9) };
+        let (lo_reg, hi_reg) = match kind { 0 => (0x20Cu32, 0x20Du32), 1 => (0x8, 0x9), 3 => (0x148, 0x149), 6 => (0x88, 0x89), 7 => (0x108, 0x109), _ => (0xC8, 0xC9) };
         let at = |a: u64| (a - base) as usize;
         put(mem, at(h), &crate::hle::libs::agc::shader::MAGIC.to_le_bytes());
         put(mem, at(h + 4), &crate::hle::libs::agc::shader::VERSION.to_le_bytes());
@@ -1353,8 +1377,9 @@ mod tests {
             let want = crate::gpu::native_pass::direct::capture::saved_header_with(h, lo, &mut SliceMem(OB, &mem)).expect("the slice holds the record");
             assert_eq!(reg.record(h, lo), Ok(want));
         }
-        // The dispatch lookup is compute-only: a graphics header is not a dispatch's program.
-        assert_eq!(reg.lookup(OB), Lookup::Absent);
+        // The dispatch lookup is compute-only: a graphics header is not a dispatch's program (named, see
+        // `a_dispatch_on_a_program_of_another_stage_kind_is_a_named_refusal`).
+        assert_eq!(reg.lookup(OB), Lookup::Refused(refusal::SHADER_STAGE_NOT_COMPUTE));
         assert!(host.holes().is_empty());
     }
 
@@ -1362,7 +1387,7 @@ mod tests {
     fn a_header_whose_words_are_not_in_the_saved_blocks_is_a_named_hole_and_a_search_makes_none() {
         let (host, reg, _) = object_rig("reghole");
         assert_eq!(reg.object(OB + 0x800), StageObject::Hole(refusal::SHADER_HEADER_UNREAD));
-        assert_eq!(DrawPrograms(reg.clone()).lookup(OB + 0x800), Lookup::Absent);
+        assert_eq!(DrawPrograms(reg.clone()).lookup(OB + 0x800), Lookup::Refused(refusal::SHADER_HEADER_UNREAD));
         // A record whose registers lie outside the blocks is unreadable, not zeros.
         assert_eq!(reg.record(OB + 0x900, 0xC8), Err(refusal::SHADER_HEADER_UNREAD));
         // Words that are all there but do not lay out as the stage's record (a pixel header asked for as the vertex stage) are no record
@@ -1411,6 +1436,97 @@ mod tests {
         }
         for bytes in [1u64, 256, (1 << 20) - 1] {
             assert_eq!(registered_size(bytes), Ok(bytes as usize));
+        }
+    }
+
+    /// A registry over `mem` (at `OB`) whose listed blocks are `runs` only (the save holds all of `mem`), and the host.
+    fn cut_rig(tag: &str, mem: &[u8], runs: Vec<(u64, u64)>) -> (Arc<FileHost>, Arc<SavedRegistry>) {
+        use crate::gpu::native_frame::file_host::testsave::{Deflate, TestFrame, display, temp_dir, write};
+        let blocks = mem.chunks(0x1_0000).enumerate().map(|(i, c)| (OB + 0x1_0000 * i as u64, c.to_vec())).collect();
+        let dir = temp_dir(tag);
+        write(&dir, "objects", &[TestFrame { flip: 1, display: display(), trace: Vec::new(), blocks }], Deflate::Zlib);
+        let save = Arc::new(crate::gpu::native_frame::file_host::Save::open(&dir).unwrap());
+        let host = Arc::new(FileHost::new(save, 0).unwrap());
+        let mut live = super::super::arena::RangeSet::default();
+        for &(b, l) in &runs {
+            live.add(b, b + l);
+        }
+        let table = Arc::new(LiveTable::new(Arc::new(super::super::arena::RunTable::new(runs)), live));
+        (host.clone(), Arc::new(SavedRegistry::new(host, table)))
+    }
+
+    #[test]
+    fn a_header_word_the_saved_blocks_do_not_hold_is_a_named_refusal_for_draws_and_dispatches_alike() {
+        // Code at OB, its header (kind `kind`, program register pair at +0x160) at OB + 0x100. Each case lists the blocks only up to
+        // the word the registration reads last: the type byte, the register count, the pair's high word. The game's registration
+        // reads these from mapped memory (`register_saved_shader`); here an unread word is never an absent.
+        let want = refusal::SHADER_HEADER_UNREAD;
+        assert_eq!(want, "shader_header_unread");
+        let h = OB + 0x100;
+        let cuts = [("type byte", h + 0x5A), ("register count", h + 0x5C), ("pair high word", OB + 0x160 + 12), ("pair register word", OB + 0x160)];
+        for (what, end) in cuts {
+            for kind in [0u8, 2] {
+                let mut mem = vec![0u8; 0x1_0000];
+                put_header(&mut mem, OB, h, kind, OB, 0x100, OB + 0x160, 0, 0);
+                let (host, reg) = cut_rig("regunread", &mem, vec![(OB, end - OB)]);
+                if kind == 0 {
+                    assert_eq!(reg.lookup(OB), Lookup::Refused(want), "dispatch, {what}");
+                } else {
+                    assert_eq!(DrawPrograms(reg.clone()).lookup(OB), Lookup::Refused(want), "draw, {what}");
+                    assert_eq!(reg.object(OB), StageObject::Hole(want), "draw, {what}");
+                }
+                assert!(host.holes().is_empty(), "a search makes no hole");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dispatch_on_a_program_of_another_stage_kind_is_a_named_refusal() {
+        let want = refusal::SHADER_STAGE_NOT_COMPUTE;
+        assert_eq!(want, "shader_stage_not_compute");
+        let mut mem = vec![0u8; 0x1_0000];
+        let kinds = [1u8, 2, 3, 6, 7];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let code = OB + 0x400 * i as u64;
+            put_header(&mut mem, OB, code + 0x100, kind, code, 0x100, code + 0x160, 0, 0);
+        }
+        // The compute stage's own program register is the dispatch's: registered.
+        let code = OB + 0x400 * kinds.len() as u64;
+        put_header(&mut mem, OB, code + 0x100, 0, code, 0x100, code + 0x160, 0, 0);
+        let (_, reg) = cut_rig("regnotcs", &mem, vec![(OB, 0x1_0000)]);
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let code = OB + 0x400 * i as u64;
+            assert_eq!(reg.lookup(code), Lookup::Refused(want), "dispatch, kind {kind}");
+            // The draw path takes the same header as the graphics stage it is.
+            assert_eq!(DrawPrograms(reg.clone()).lookup(code), Lookup::Registered { number: code + 0x100, size: 0x100 }, "draw, kind {kind}");
+        }
+        assert!(matches!(reg.lookup(code), Lookup::Registered { size: 0x100, .. }));
+    }
+
+    #[test]
+    fn the_header_search_covers_every_program_size_the_registry_holds() {
+        // Programs of 300 KiB (past the old 256 KiB search), 1 MiB less one (the largest the registry holds) and 1 MiB (the first it
+        // does not): the first two are served, the last is the named size refusal, for draws (kind 2) and dispatches (kind 0).
+        let want = refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE;
+        for kind in [0u8, 2] {
+            let (c300, c1m, c1m_plus) = (OB + 0x40_0000, OB + 0x50_0000, OB + 0x70_0000);
+            let mut mem = vec![0u8; 0x90_0000];
+            for (code, size) in [(c300, 300u32 << 10), (c1m, (1 << 20) - 1), (c1m_plus, 1 << 20)] {
+                let h = code + ((size as u64 + 255) & !255);
+                put_header(&mut mem, OB, h, kind, code, size, h + 0x60, 0, 0);
+            }
+            let (host, reg) = cut_rig("regbig", &mem, vec![(OB, 0x90_0000)]);
+            let lookup = |code: u64| if kind == 0 { reg.lookup(code) } else { DrawPrograms(reg.clone()).lookup(code) };
+            let Lookup::Registered { size, .. } = lookup(c300) else { panic!("300 KiB, kind {kind}: {:?}", lookup(c300)) };
+            assert_eq!(size, 300 << 10, "kind {kind}");
+            let Lookup::Registered { size, number: n } = lookup(c1m) else { panic!("1 MiB less one, kind {kind}: {:?}", lookup(c1m)) };
+            assert_eq!((size, kind == 0 || n == c1m + (1 << 20)), ((1 << 20) - 1, true), "kind {kind}");
+            assert_eq!(lookup(c1m_plus), Lookup::Refused(want), "1 MiB, kind {kind}");
+            if kind == 2 {
+                assert_eq!(reg.object(c1m_plus), StageObject::Hole(want));
+                assert!(matches!(reg.object(c300), StageObject::Found { .. }));
+            }
+            assert!(host.holes().is_empty());
         }
     }
 

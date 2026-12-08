@@ -171,7 +171,8 @@ fn final_copy(w: &mut World, d: Display) -> Result<(Vec<u8>, bool), String> {
 /// Issues frame `frame` of the save on the device: the arena, the walk over every queue, the final copy. The holes
 /// are named, never guessed. Needs Vulkan up (`gpu::vk::init`). One frame: a session of that frame alone.
 pub fn run(host: &Arc<FileHost>, frame: usize, consumers: Consumers) -> Result<IssueRun, String> {
-    Session::new(host, &[frame], consumers)?.frame(host, frame)
+    let registry = Arc::new(sched::SavedRegistry::unframed(host.clone(), consumers.shaders.headerless_compute()));
+    Session::new(host, &[frame], consumers, registry)?.frame(host, frame)
 }
 
 /// What a session keeps from one frame to the next.
@@ -202,15 +203,18 @@ pub struct Session {
     dump: Option<super::dump::DumpPlan>,
     /// `--compare-gimg` (the replay's test side): the saved images compared after each frame's final submit.
     compare: Option<super::gimgcmp::ComparePlan>,
+    /// The shader objects of the saved frame, for the dispatch and the draw lanes alike (one for the whole replay; each
+    /// frame starts it on its own blocks).
+    registry: Arc<sched::SavedRegistry>,
 }
 
 impl Session {
     /// A session over `frames` (in the order they will be issued): the arena holds the union of their blocks, with the
     /// first frame's sent to the device.
-    pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
+    pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers, registry: Arc<sched::SavedRegistry>) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None, compare: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None, compare: None, registry })
     }
 
     /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
@@ -285,7 +289,7 @@ impl Session {
         for (kind, addr, _) in &stats.problems {
             world.holes.0.push(Hole::new(kind.as_str(), *addr));
         }
-        let sh = Shared::new(world, host.clone(), plan.len());
+        let sh = Shared::new(world, host.clone(), plan.len(), self.registry.clone());
         let ends = walk(&sh, &plan, seeds.as_deref().unwrap_or(&[]));
         let display = save.meta.display[frame];
         let mut picture = None;
@@ -326,7 +330,7 @@ impl Session {
         }
         // The consumers, the recorder and the arena go on to the next frame.
         let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
-        // What the device work wrote, and what the walk mirrored into the process's mapped copy.
+        // What the device work wrote, and what the walk wrote into the host's memory.
         self.dirty = rec.take_dirty();
         self.dirty.union_with(&host.take_mirrored());
         // The writes the frame's refused and skipped commands may have made, for each surface's carry (`images.rs` `begin_frame`).

@@ -113,6 +113,24 @@ pub mod name {
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
     /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
+    /// A custom border colour (S# BORDER_COLOR_TYPE 3) under a view whose DST_SEL is not the identity or whose format is an integer one.
+    pub const SAMPLER_BORDER_CUSTOM_MAPPED: &str = "sampler_border_custom_mapped";
+    /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
+    pub const BORDER_SWIZZLE_UNSUPPORTED: &str = "sampler_border_swizzle_unsupported";
+    /// An image made over memory the GPU wrote as a buffer (`desc_gpu_written_load` when the CPU reads it) takes its first contents from
+    /// the device's copy of that memory, put in the image's order on the device (`gpudetile.rs`, every layout the upload path decodes:
+    /// linear, thin patterned modes with mip tails and slice XOR, thick 3D, element sizes 1 to 16 bytes, block formats). The cases the
+    /// rule cannot serve are named, each by its reason: the memory is not on the device in one buffer, the layout is past the kernel's
+    /// 32-bit arithmetic (a layer of 4 GiB or more), or the layer's device address is not a multiple of 4,
+    pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
+    /// bytes the save names non-resident (a partially resident texture's unmapped part reads as zero; the device copy holds other bytes there),
+    pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
+    /// the device has no buffer device addresses or the kernel's pipeline could not be made,
+    pub const IMAGE_GPU_DETILE_UNAVAILABLE: &str = "image_gpu_detile_unavailable";
+    /// and memory that has two homes: a recorded storage-image write to the same memory (another image's store) and a recorded buffer
+    /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
+    /// device's copy of the memory is not the one true contents.
+    pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -443,6 +461,72 @@ fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
         7 => vk::ComponentSwizzle::A,
         _ => return None,
     })
+}
+
+/// Whether the T#'s format makes a Vulkan view of an sRGB encoded format.
+pub fn view_format_is_srgb(t: &[u32; 8]) -> bool {
+    use vk::Format as F;
+    matches!(
+        old::vk_format(Tsharp::decode(t).format),
+        Some(F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_SRGB_BLOCK | F::BC7_SRGB_BLOCK)
+    )
+}
+
+/// What a sample use tells the sampler decode (`rres_sampler::SampleUses`), for the compute lane, which names no `native_pass` module.
+pub(in crate::gpu) type SampleUses = rres_sampler::SampleUses;
+
+/// Bit 12 of the DST_SEL field of a border mapping (`border_map`): the view is an integer format, so its sampler object takes the INT
+/// forms of the border colour. (A DST_SEL has 12 bits; the key word of a mapping, `bindless::border_word`, holds 16.)
+pub const BORDER_INT: u16 = 0x1000;
+
+/// Whether the T#'s format makes a Vulkan view of an integer format (UINT or SINT).
+pub fn view_format_is_int(t: &[u32; 8]) -> bool {
+    old::vk_format(Tsharp::decode(t).format).is_some_and(is_int)
+}
+
+/// The border colour mapping a sampler needs when the S# `s` is used with the image whose T# is `t`: None when the sampler object of the S#
+/// alone is the right one, else `Some((DST_SEL | BORDER_INT?, sRGB))`, the key of the sampler object that carries what this use needs:
+/// * the component mapping, when the S# border is opaque black (BORDER_COLOR_TYPE 1, RDNA2 ISA, S# word 3 bits 31:30) and the view's DST_SEL
+///   is not the identity (XYZW, 0xfac). Vulkan (VkSamplerBorderColorComponentMappingCreateInfoEXT, `borderColorSwizzle`): only an opaque black
+///   (or custom) border colour is remapped to the view's components, and a view of the identity components needs none; a transparent black
+///   or opaque white border holds one value in every component, so a selector of 0 or 1 gives its own constant whatever the border holds.
+///   `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none. The mapping is exactly the view's:
+///   the sampler key is (S# state, DST_SEL, sRGB), so two views share a sampler object only when their mappings are one.
+/// * the integer class (`BORDER_INT`), when the S# addresses with its border (`uses_border`), the view is an integer format and the border colour is one of the three predefined ones. Vulkan
+///   (Image Operations, "Instruction/Format/Sampler/Image View Validation"): a sampler whose `borderColor` is an integer type used with an
+///   image view whose format is not an integer one, and one whose `borderColor` is a float type used with a view that is not a float one,
+///   return poison; "Border Replacement" gives the INT and FLOAT forms of each colour (`VK_BORDER_COLOR_INT_OPAQUE_BLACK`: [0, 0, 0, 1]).
+///   A view of an integer format therefore takes the INT form of the border it states (transparent black, opaque black, opaque white).
+/// A custom border (type 3) is never mapped here: `border_check` names it.
+pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
+    const IDENTITY_DST_SEL: u16 = 0xfac;
+    let ty = s[3] >> 30;
+    let dst = (t[3] & 0xfff) as u16;
+    let int = ty != 3 && uses_border(s) && view_format_is_int(t);
+    let swizzle = ty == 1 && dst != IDENTITY_DST_SEL && !crate::gpu::vk::border_color_swizzle_from_image();
+    match (swizzle, int) {
+        (false, false) => None,
+        (true, _) => Some((dst | if int { BORDER_INT } else { 0 }, view_format_is_srgb(t))),
+        (false, true) => Some((IDENTITY_DST_SEL | BORDER_INT, false)),
+    }
+}
+
+/// Whether the S# addresses outside the texture with the border colour (CLAMP_BORDER, 6, on any of its three axes; RDNA2 ISA S# word 0, CLAMP_X
+/// bits 2:0, CLAMP_Y 5:3, CLAMP_Z 8:6). Vulkan (`VkSamplerCreateInfo::borderColor`): the border colour is read only for `VK_SAMPLER_ADDRESS_MODE_
+/// CLAMP_TO_BORDER`, so the class of the border matters only then.
+pub fn uses_border(s: &[u32; 4]) -> bool {
+    (0..3).any(|axis| (s[0] >> (3 * axis)) & 7 == 6)
+}
+
+/// [`border_map`], or the named refusal `sampler_border_custom_mapped` for an S# whose border colour is the custom one (BORDER_COLOR_TYPE 3: the
+/// colour comes from the border colour table the reader does not capture, TA_BC_BASE_ADDR) used with a view whose DST_SEL is not the identity
+/// or whose format is an integer one: the view would remap or reclass a colour nothing here knows. (Every S# of type 3 is refused when its
+/// sampler object is made, `rres_sampler_border_table`; this names it at the use, in graphics, compute and image tables alike.)
+pub fn border_check(s: &[u32; 4], t: &[u32; 8]) -> Result<Option<(u16, bool)>, &'static str> {
+    if s[3] >> 30 == 3 && ((t[3] & 0xfff) as u16 != 0xfac || view_format_is_int(t)) {
+        return Err(name::SAMPLER_BORDER_CUSTOM_MAPPED);
+    }
+    Ok(border_map(s, t))
 }
 
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
@@ -1152,6 +1236,14 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
             upload_saved_layers(t, 0..=0, p.skip_layers..p.layers, staging, regions);
             ((0..p.layers).collect(), Some((0, 0)))
         }
+        // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
+        // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
+        // holds them all, else the view's.
+        Some(t) if p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1 && t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
+            let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+            upload_saved(t, range.0..=range.1, staging, regions);
+            ((0..p.layers).collect(), Some(range))
+        }
         // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
         Some(t) if p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) => {
             let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
@@ -1220,6 +1312,48 @@ fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, 
         out.push((layer, b, copy));
     }
     Some(out)
+}
+
+/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range) and the ledger's recorded writes.
+fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, base: u64, lo: u64, hi: u64) -> bool {
+    surfaces.into_iter().any(|(b, (rb, rl))| b != base && rb < hi && lo < rb.saturating_add(rl) && any_layer(recorded, b))
+}
+
+/// One layer of an image over GPU-written memory, ready for the device detiler: its source in the arena and, for each mip of the view,
+/// the region to copy and the kernel's words.
+#[derive(Debug)]
+struct DeviceLayer {
+    layer: u32,
+    src: BufRef,
+    /// The first byte of the layer the kernel may read (the view's interval; the layer's byte 0 is `lo` before `src.offset`).
+    lo: u64,
+    mips: Vec<(Region, [u32; 28])>,
+}
+
+/// The plan of [`DeviceLayer`] for `layer`, or the name of the reason the device rule cannot serve it: the layer's bytes (the view's
+/// interval, as the CPU path reads) are not on the device in one buffer, the layout is past the kernel's arithmetic (`device_words`), the
+/// layer's address is not a multiple of 4 (the kernel loads dwords), or a part of it is non-resident. Nothing is converted.
+fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Option<&ViewFill>, layer: u32) -> Result<DeviceLayer, &'static str> {
+    let (lo, hi, mips) = match view {
+        Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
+        None => (0, layout.slice_size, 0..layout.mips.len()),
+    };
+    let range = GuestRange { base: base + layer as u64 * layout.slice_size + lo, len: hi - lo };
+    if arena.non_resident(range) {
+        return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
+    }
+    let src = arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+    if src.offset.wrapping_sub(lo) % 4 != 0 {
+        return Err(name::IMAGE_GPU_WRITTEN_RANGE);
+    }
+    let mut out = Vec::new();
+    for mip in mips {
+        let m = layout.mips.get(mip).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+        let words = layout.device_words(mip, layer, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+        let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+        out.push((Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth }, words));
+    }
+    Ok(DeviceLayer { layer, src, lo, mips: out })
 }
 
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
@@ -1580,10 +1714,10 @@ pub struct NativeImages {
     /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
     grown: u64,
     ledger: WriteLedger,
-    samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
-    sampler_states: HashMap<rres_sampler::SamplerSpec, vk::Sampler>,
+    sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
@@ -1878,6 +2012,20 @@ struct SurfaceFacts {
 /// image's depth aspect.
 fn reads_depth_plane(e: &SurfaceFacts, s: &TextureSpec) -> bool {
     !e.volume && s.dim != Dim::D3 && old::is_depth(e.format) && (e.width, e.height, e.sw_mode) == (s.t.width, s.t.height, s.t.sw_mode) && old::Images::depth_family(s.format).contains(&e.format)
+}
+
+/// The depth format whose bytes are the colour format's, for an image that is sampled with depth comparison: D16_UNORM holds
+/// 16-bit unorm texels (R16_UNORM's bytes) and D32_SFLOAT 32-bit float texels (R32_SFLOAT's). Vulkan: "VK_FORMAT_D16_UNORM: a
+/// one-component, 16-bit unsigned normalized format that has a single 16-bit depth component", "VK_FORMAT_D32_SFLOAT: a
+/// one-component, 32-bit signed floating-point format that has 32-bits in the depth component"; `vkCmdCopyBufferToImage` on the
+/// depth aspect of either reads those texels as they are (`saved_depth_fits`). The same family `old::Images::depth_family` reads.
+/// Any other colour format has no depth twin: its compare read is the named refusal `compare_on_color_format`.
+fn depth_twin(format: vk::Format) -> Option<vk::Format> {
+    match format {
+        vk::Format::R16_UNORM => Some(vk::Format::D16_UNORM),
+        vk::Format::R32_SFLOAT => Some(vk::Format::D32_SFLOAT),
+        _ => None,
+    }
 }
 
 /// A depth bind over a surface an earlier read made: the read made a colour image (R32 over the depth plane) because no
@@ -2431,7 +2579,8 @@ impl NativeImages {
     }
 
     fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
-        if let Some(&v) = self.samplers.get(&(*s, compare)) {
+        let border = uses.border_dst_sel;
+        if let Some(&v) = self.samplers.get(&(*s, compare, border)) {
             return Ok(v);
         }
         let c = ctx();
@@ -2441,8 +2590,8 @@ impl NativeImages {
             rres_sampler::refusal_name(r)
         })?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
-        if let Some(&v) = self.sampler_states.get(&spec) {
-            self.samplers.insert((*s, compare), v);
+        if let Some(&v) = self.sampler_states.get(&(spec, border)) {
+            self.samplers.insert((*s, compare, border), v);
             return Ok(v);
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
@@ -2450,13 +2599,40 @@ impl NativeImages {
         if self.sampler_states.len() as u64 >= u64::from(c.limits.max_sampler_allocation_count) {
             return Err(name::SAMPLER_ALLOCATION_LIMIT);
         }
-        let ci = rres_sampler::create_info(&spec);
+        let mut ci = rres_sampler::create_info(&spec);
+        let (dst, srgb, int) = match border {
+            Some((d, srgb)) => (d & 0xfff, srgb, d & BORDER_INT != 0),
+            None => (0xfac, false, false),
+        };
+        // The integer class of the border colour (`border_map`): the INT form of the colour the S# states (Vulkan, `VkBorderColor`:
+        // `VK_BORDER_COLOR_INT_TRANSPARENT_BLACK`, `_INT_OPAQUE_BLACK`, `_INT_OPAQUE_WHITE`).
+        if int {
+            ci = ci.border_color(match spec.border {
+                rres_sampler::Border::TransparentBlack => vk::BorderColor::INT_TRANSPARENT_BLACK,
+                rres_sampler::Border::OpaqueBlack => vk::BorderColor::INT_OPAQUE_BLACK,
+                rres_sampler::Border::OpaqueWhite => vk::BorderColor::INT_OPAQUE_WHITE,
+            });
+        }
+        // The border colour's remapping from the T# DST_SEL (`StageIo::uses_of`): the view's own components (Vulkan,
+        // VkSamplerBorderColorComponentMappingCreateInfoEXT: "a remapping from components of the border color to components of the vector
+        // returned by shader image instructions"; `srgb`: the sampler is combined with an image view of an sRGB encoded format).
+        let mut mapping;
+        let ci = if spec.border == rres_sampler::Border::OpaqueBlack && dst != 0xfac {
+            if !crate::gpu::vk::border_color_swizzle() {
+                return Err(name::BORDER_SWIZZLE_UNSUPPORTED);
+            }
+            let comps = swizzle_of(dst).ok_or(name::TEXTURE_DST_SEL)?;
+            mapping = vk::SamplerBorderColorComponentMappingCreateInfoEXT::default().components(comps).srgb(srgb);
+            ci.push_next(&mut mapping)
+        } else {
+            ci
+        };
         let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
-        self.sampler_states.insert(spec, sampler);
-        self.samplers.insert((*s, compare), sampler);
+        self.sampler_states.insert((spec, border), sampler);
+        self.samplers.insert((*s, compare, border), sampler);
         Ok(sampler)
     }
 
@@ -2772,6 +2948,7 @@ impl NativeImages {
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut uploaded: Option<(u32, u32)> = None;
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
+        let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
         match (&p.start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
@@ -2786,14 +2963,18 @@ impl NativeImages {
             (None, Ok(layout)) => {
                 (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
-                // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU.
+                // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
+                // put in the image's order on the device first (`gpudetile.rs`), then copied.
                 if names.contains(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) {
-                    if let Some(copies) = linear_device_copies(io.arena, p, layout, &done) {
-                        names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
-                        for (layer, b, copy) in copies {
-                            done.insert(layer);
-                            device_copies.push((b, copy));
+                    names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
+                    match linear_device_copies(io.arena, p, layout, &done) {
+                        Some(copies) => {
+                            for (layer, b, copy) in copies {
+                                done.insert(layer);
+                                device_copies.push((b, copy));
+                            }
                         }
+                        None => device_stage = self.device_layers(io, p, layout, &mut done, &mut names)?,
                     }
                 }
             }
@@ -2842,7 +3023,7 @@ impl NativeImages {
                 }
             }
         }
-        if cleared && (!regions.is_empty() || !device_copies.is_empty()) {
+        if cleared && (!regions.is_empty() || !device_copies.is_empty() || device_stage.is_some()) {
             // The clear and the copies both write the image.
             io.rec.image_use(image, aspect, Use::TransferDst);
         }
@@ -2871,7 +3052,87 @@ impl NativeImages {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
+        if let Some((buffer, regions)) = &device_stage {
+            // The layers the device put in the image's order (`device_layers`): the same regions, from the device's staging buffer.
+            let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
         Ok((names.into_iter().collect(), uploaded))
+    }
+
+    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)`. The arena holds
+    /// buffer writes only, and its written set has no stamps, so which of an image's store and a buffer write is the newer is not
+    /// known; the device's copy of the memory is then not the one true contents (`image_two_homes`). Cost: one pass over the surfaces,
+    /// once per image made over written memory.
+    fn two_homes(&self, base: u64, lo: u64, hi: u64) -> bool {
+        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, base, lo, hi)
+    }
+
+    /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
+    /// `gpudetile` dispatch per (mip, layer) from the arena's buffer into one device staging buffer (released at the frame's fence),
+    /// recorded here; the regions to copy from it are returned. Each layer the rule cannot serve is named by its reason and stays out
+    /// of `done` (`device_layer`, `two_homes`, `gpudetile::available`). A layer no buffer write touched keeps the name its own read gave.
+    fn device_layers(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<(vk::Buffer, Vec<Region>)>, &'static str> {
+        let mut layers: Vec<DeviceLayer> = Vec::new();
+        for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
+            let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
+            let start = p.base + layer as u64 * layout.slice_size;
+            if !io.arena.gpu_written(GuestRange { base: start + lo, len: hi - lo }) {
+                continue;
+            }
+            if !super::gpudetile::available() {
+                names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
+                continue;
+            }
+            if self.two_homes(p.base, start + lo, start + hi) {
+                names.insert(name::IMAGE_TWO_HOMES.to_string());
+                continue;
+            }
+            match device_layer(io.arena, p.base, layout, p.view.as_ref(), layer) {
+                Ok(l) => layers.push(l),
+                Err(n) => {
+                    names.insert(n.to_string());
+                }
+            }
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let c = ctx();
+        let mut at = 0u64;
+        for l in &mut layers {
+            for (r, w) in &mut l.mips {
+                r.buffer_offset = at;
+                at += super::gpudetile::slot_bytes(w[7]);
+            }
+        }
+        let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            crate::warn!("native images: device staging {at} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        self.hold(super::memstat::Kind::Upload, buffer, memory, at);
+        let mut jobs = Vec::new();
+        let mut regions = Vec::new();
+        for l in &layers {
+            io.rec.buffer_use(l.src, Use::Read);
+            let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
+            for (r, w) in &l.mips {
+                jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                regions.push(*r);
+            }
+            done.insert(l.layer);
+        }
+        super::gpudetile::record(io.rec.cmd(), &jobs)?;
+        Ok(Some((buffer, regions)))
     }
 
     fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {
@@ -3812,6 +4073,25 @@ impl NativeImages {
                 };
             }
         }
+        // The image's home by use: an image the stage samples with depth comparison lives as the depth format of its bytes (a
+        // shadow map is a depth image whether the frame wrote it or an earlier frame did). Vulkan makes a Dref sample valid on
+        // the depth aspect of a depth format (`SAMPLED_IMAGE_DEPTH_COMPARISON`), and the compare sampler reads that aspect with the
+        // card's own comparison, so no copy and no shader work. A 2D, 2D-array, cube or cube-array T# (every level the T# has) without
+        // DCC and a colour format with a depth twin only; a T# a storage view writes (a depth format has no storage use, so one
+        // image cannot be written as colour and read as depth: Vulkan leaves aliased images of different formats undefined), a
+        // 3D one, one with DCC and any other format stay colour images and the draw's named refusal.
+        let twin = (uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray))
+            .then(|| depth_twin(s.format))
+            .flatten()
+            .filter(|f| self.depth_compare_format(*f));
+        // A colour image of this shape an earlier read of the frame made from the save, which nothing wrote: its bytes are the
+        // save's, so the depth image made from the same save replaces it (the earlier reads used the old image, still alive).
+        if twin.is_some()
+            && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, s.levels, s.layers))
+            && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
+        {
+            self.retire(t.base);
+        }
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
         let family = family_of_spec(&s);
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
@@ -3877,26 +4157,7 @@ impl NativeImages {
                 if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
-                let (image, format, image_aspect) = (e.image, e.format, e.aspect);
-                let ty = match s.dim {
-                    Dim::D2 => vk::ImageViewType::TYPE_2D,
-                    // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
-                    Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
-                    _ => vk::ImageViewType::TYPE_2D_ARRAY,
-                };
-                let key = ViewKey {
-                    ty: ty.as_raw(),
-                    format: format.as_raw(),
-                    aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
-                    comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
-                    levels: (s.base_level, s.view_levels),
-                    layers: (s.base_layer, s.view_layers),
-                    min_lod,
-                    purpose: Purpose::Sampled,
-                };
-                let view = self.view(t.base, key)?;
-                let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
-                return Ok(self.remember(Surface { base: t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false));
+                return self.depth_plane_surface(t.base, &s, min_lod);
             }
             if family_of(e) != family || e.layers < s.layers {
                 return Err(name::SURFACE_ALIAS);
@@ -3923,7 +4184,7 @@ impl NativeImages {
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
             let plan = Plan {
                 base: t.base,
-                format: s.format,
+                format: twin.unwrap_or(s.format),
                 width: t.width,
                 height: t.height,
                 levels: s.levels,
@@ -3951,6 +4212,10 @@ impl NativeImages {
             if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {
                 // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
                 self.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));
+            }
+            if twin.is_some() {
+                // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
+                return self.depth_plane_surface(t.base, &s, min_lod);
             }
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
@@ -3981,6 +4246,33 @@ impl NativeImages {
         let image = self.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
         Ok(self.remember(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, write))
+    }
+
+    /// The view of the depth plane of the depth image held at `base` that a T# reads (R32 over D32, R16 over D16): the image's own
+    /// format and its depth aspect, the T#'s swizzle, levels and layers.
+    fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32) -> Result<Surface, &'static str> {
+        let t = &s.t;
+        let e = self.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+        let (image, format, image_aspect) = (e.image, e.format, e.aspect);
+        let ty = match s.dim {
+            Dim::D2 => vk::ImageViewType::TYPE_2D,
+            // The one form of a sampled cube is a cube array (`stagedecode`): a single cube is its layer 0.
+            Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+            _ => vk::ImageViewType::TYPE_2D_ARRAY,
+        };
+        let key = ViewKey {
+            ty: ty.as_raw(),
+            format: format.as_raw(),
+            aspect: vk::ImageAspectFlags::DEPTH.as_raw(),
+            comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
+            levels: (s.base_level, s.view_levels),
+            layers: (s.base_layer, s.view_layers),
+            min_lod,
+            purpose: Purpose::Sampled,
+        };
+        let view = self.view(base, key)?;
+        let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: 1 };
+        Ok(self.remember(Surface { base, image, view, format, extent, aspect: vk::ImageAspectFlags::DEPTH, image_aspect }, false))
     }
 
     /// The stencil plane of the depth image at `dbase` read through the T# `s` at the plane's base: a stencil-aspect view
@@ -4417,7 +4709,7 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.samplers.contains_key(&(*ssharp, compare)) {
+        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel)) {
             return None;
         }
         let c = ctx();

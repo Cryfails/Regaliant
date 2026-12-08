@@ -329,6 +329,11 @@ pub trait Arena {
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
     }
+    /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
+    /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
+    fn non_resident(&self, _r: GuestRange) -> bool {
+        false
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {
@@ -840,6 +845,9 @@ pub struct ImageUses {
     /// two bindings of the draw read in the two forms, which one view cannot be (`image_view_forms_differ`).
     pub array_form: bool,
     pub plain_form: bool,
+    /// The stage samples or gathers the resource with depth comparison (`images::is_compare_sample`): the image's home is a depth
+    /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
+    pub compared: bool,
 }
 
 impl ImageUses {
@@ -853,6 +861,7 @@ impl ImageUses {
             forms: self.forms | o.forms,
             array_form: self.array_form || o.array_form,
             plain_form: self.plain_form || o.plain_form,
+            compared: self.compared || o.compared,
         }
     }
 }

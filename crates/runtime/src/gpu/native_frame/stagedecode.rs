@@ -623,13 +623,86 @@ struct KeyInputs {
     game_file: bool,
 }
 
-/// The shader objects found beside stage code, the keys made, and the code hashes seen (shared by the native stages
-/// and the test-only comparison's old preparation).
+/// The shader object found beside a stage's code (as the game lays it out: a header after the code, 256-byte aligned).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageObject {
+    /// No header after the code (the eboot's own stages): the program is not registered.
+    Absent,
+    Found {
+        /// The header's address and its stage kind (1 pixel, 2 vertex, ...).
+        header: u64,
+        kind: u8,
+        /// The start-instance slot its specials name (`draw::instance_of_header`).
+        instance: Instance,
+        /// The same decode a second time (`census::instance_slot_with`), over the same memory.
+        slot_check: Result<Option<u8>, &'static str>,
+    },
+    /// A header is there but something its registration is made of cannot be read, or it names another program: named, and the
+    /// draw is refused by the name (`refusal::SHADER_HEADER_UNREAD`, `SHADER_HEADER_PROGRAM_DIFFERS`).
+    Hole(&'static str),
+}
+
+/// Where the stage decode finds the shader objects of its stages and reads their header records. A replay's is the saved
+/// memory through the host (`SavedRegistry`); the test tools' is the process's mapped frame (`MappedObjects`).
+pub trait StageObjects: Send + Sync {
+    /// The shader object beside the code at `addr`.
+    fn object(&self, addr: u64) -> StageObject;
+    /// The header record (`capture::saved_header`) of the header at `header` for a stage whose program register is `program_lo`.
+    /// Err names why there is none: `refusal::SHADER_HEADER_UNREAD` when a word the record is made of is not in the memory, `store_miss`
+    /// when the words are there and do not lay out as a record.
+    fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str>;
+}
+
+/// The shader objects of the process's mapped frame (`census::map_frame`), as the test tools read them: registered with the
+/// agc registry (`AgcRegistry` then gives the program sizes), found once per address. Never used by the replay.
+#[derive(Default)]
+pub struct MappedObjects {
+    found: std::sync::Mutex<HashMap<u64, StageObject>>,
+}
+
+impl StageObjects for MappedObjects {
+    fn object(&self, addr: u64) -> StageObject {
+        *self.found.lock().unwrap().entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
+            Some((h, kind, _)) => {
+                let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
+                StageObject::Found { header: h, kind, instance: instance_of_header(h, kind, &rd), slot_check: super::census::header_instance_slot(h) }
+            }
+            None => StageObject::Absent,
+        })
+    }
+
+    fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str> {
+        crate::gpu::native_pass::direct::capture::saved_header(header, program_lo).ok_or("store_miss")
+    }
+}
+
+/// A stage's shader object as the draw uses it: the instance decision, the header's address and kind, and the second decode.
+struct Registered {
+    instance: Instance,
+    header: Option<(u64, u8)>,
+    slot_check: Option<Result<Option<u8>, &'static str>>,
+}
+
+/// The shader object of the stage at `addr` (a stage address 0 has none): its header and the start-instance decisions. A header the
+/// memory could not be read for is the named hole.
+fn register(objects: &dyn StageObjects, addr: u64) -> Result<Registered, &'static str> {
+    if addr == 0 {
+        return Ok(Registered { instance: Instance::Unread, header: None, slot_check: None });
+    }
+    match objects.object(addr) {
+        StageObject::Found { header, kind, instance, slot_check } => Ok(Registered { instance, header: Some((header, kind)), slot_check: Some(slot_check) }),
+        StageObject::Absent => Ok(Registered { instance: Instance::Unread, header: None, slot_check: None }),
+        StageObject::Hole(name) => Err(name),
+    }
+}
+
+/// The program register a stage's header record is normalised for (the vertex stage is the NGG stage, the pixel stage the PS).
+const NGG_PROGRAM_LO: u32 = 0xC8;
+const PS_PROGRAM_LO: u32 = 0x8;
+
+/// The keys made, and the code hashes seen (shared by the native stages and the test-only comparison's old preparation).
 #[derive(Default)]
 pub struct Book {
-    /// Stage addresses whose shader object was registered, with the start-instance slot of the shader object found
-    /// next to the code and its address and stage kind.
-    registered: HashMap<u64, (Instance, Option<(u64, u8)>)>,
     /// The keys made so far, by everything the key is made from.
     keys: HashMap<KeyInputs, Result<u64, &'static str>>,
     /// The presence word of each pair of shader objects (`fromsave::semantic_presence`) by their header addresses.
@@ -641,23 +714,6 @@ pub struct Book {
 }
 
 impl Book {
-    /// Registers the shader object laid out after a stage's code, as the game's own registration did and as the store
-    /// input's walk did (`census::locate_header`): the program's size is then the registered one, which is what the
-    /// stage's code hash covers (and so what the store's `GraphicsKey` holds). A stage without a header next to its
-    /// code (the eboot's) stays unregistered.
-    pub fn register(&mut self, addr: u64) -> (Instance, Option<(u64, u8)>) {
-        if addr == 0 {
-            return (Instance::Unread, None);
-        }
-        *self.registered.entry(addr).or_insert_with(|| match super::census::locate_header(addr) {
-            Some((h, kind, _)) => {
-                let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
-                (instance_of_header(h, kind, &rd), Some((h, kind)))
-            }
-            None => (Instance::Unread, None),
-        })
-    }
-
     pub fn note_code(&mut self, addr: u64, hash: u64) -> Result<(), &'static str> {
         let seen = self.seen.get(&addr).copied();
         if code_changed(seen, hash, self.frame) {
@@ -670,8 +726,8 @@ impl Book {
     /// The draw's shared key, from the stages it prepared and the shader objects found beside their code.
     #[allow(clippy::too_many_arguments)]
     pub fn shared_key(
-        &mut self, push_fits: PushFits, regs: &Regs, vs: &dyn StageView, ps: Option<&dyn StageView>, vs_header: Option<(u64, u8)>,
-        ps_header: Option<(u64, u8)>, instance_slot: Option<u8>, game_file: bool,
+        &mut self, objects: &dyn StageObjects, push_fits: PushFits, regs: &Regs, vs: &dyn StageView, ps: Option<&dyn StageView>,
+        vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>, instance_slot: Option<u8>, game_file: bool,
     ) -> Result<u64, &'static str> {
         // A shader object of another stage kind beside the code would be a different program: it has no record.
         if vs_header.is_some_and(|(_, kind)| kind != 2) || ps_header.is_some_and(|(_, kind)| kind != 1) {
@@ -693,19 +749,26 @@ impl Book {
         if let Some(found) = self.keys.get(&inputs) {
             return *found;
         }
-        let made = fromsave::shared_key_origin(
+        let records = |h: u64, program_lo: u32| objects.record(h, program_lo).ok();
+        let mut made = fromsave::shared_key_origin_with(
             push_fits, prim, &Stage { prepared: vs, header: vs_header.map(|h| h.0) },
-            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file,
+            ps.map(|prepared| Stage { prepared, header: ps_header.map(|h| h.0) }).as_ref(), &ctx, instance_slot, game_file, &records,
         );
+        // A pair with no record because a header's words are not in the saved memory is named so (not a store miss).
+        if made == Err("store_miss")
+            && [(vs_header, NGG_PROGRAM_LO), (ps_header.filter(|_| ps.is_some()), PS_PROGRAM_LO)].into_iter().any(|(h, lo)| h.is_some_and(|(h, _)| objects.record(h, lo) == Err(refusal::SHADER_HEADER_UNREAD)))
+        {
+            made = Err(refusal::SHADER_HEADER_UNREAD);
+        }
         self.keys.insert(inputs, made);
         made
     }
 
     /// The presence word of the pair of shader objects (the pixel stage's inputs the vertex stage writes), read once for each
     /// pair of headers.
-    pub fn presence(&mut self, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>) -> u32 {
+    pub fn presence(&mut self, objects: &dyn StageObjects, vs_header: Option<(u64, u8)>, ps_header: Option<(u64, u8)>) -> u32 {
         let key = (vs_header.map(|h| h.0), ps_header.map(|h| h.0));
-        *self.presence.entry(key).or_insert_with(|| fromsave::semantic_presence(key.0, key.1))
+        *self.presence.entry(key).or_insert_with(|| fromsave::semantic_presence_with(key.0, key.1, &|h, lo| objects.record(h, lo).ok()))
     }
 
     pub fn begin_frame(&mut self) {
@@ -725,6 +788,8 @@ pub struct NativeStages {
     device: DeviceFacts,
     /// The game's own shader-object registrations: a program's size is what its `sceAgcCreateShader` call gave.
     registry: Arc<dyn ProgramRegistry>,
+    /// Where the shader object beside each stage's code is found and its header record read.
+    objects: Arc<dyn StageObjects>,
     /// Programs by address, read this frame (the arena holds the frame's words; the next frame reads again).
     code: HashMap<u64, ProgramRead>,
     /// Programs by content hash (decoding is kept across frames: the hash proves the words).
@@ -1098,11 +1163,22 @@ impl NativeStages {
     }
 
     pub fn with_registry(shared_keys: bool, device: DeviceFacts, registry: Arc<dyn ProgramRegistry>) -> NativeStages {
+        NativeStages::with_objects(shared_keys, device, registry, Arc::new(MappedObjects::default()))
+    }
+
+    /// The replay's stage decode: shader objects, program sizes and header records all from the saved memory through the host
+    /// (`SavedRegistry`), never from a mapped copy of it.
+    pub fn on_saved(shared_keys: bool, device: DeviceFacts, registry: Arc<super::issue::sched::SavedRegistry>) -> NativeStages {
+        NativeStages::with_objects(shared_keys, device, Arc::new(super::issue::sched::DrawPrograms(registry.clone())), registry)
+    }
+
+    pub fn with_objects(shared_keys: bool, device: DeviceFacts, registry: Arc<dyn ProgramRegistry>, objects: Arc<dyn StageObjects>) -> NativeStages {
         NativeStages {
             shared_keys,
             book: Book::default(),
             device,
             registry,
+            objects,
             code: HashMap::new(),
             decoded: HashMap::new(),
             plans: HashMap::new(),
@@ -1158,6 +1234,7 @@ impl NativeStages {
                 words[..n].to_vec()
             }
             Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
+            Lookup::Refused(name) => return Err(name),
             Lookup::Absent => Self::unregistered_words(arena, addr)?,
         };
         let hash = content_hash(&words);
@@ -1671,7 +1748,7 @@ impl NativeStages {
         let whole = |stage: &NativeStage| KeyStage { code: stage.code.clone(), tr: stage.tr.clone() };
         let vs_key = match self.rt_stage(vs) { Ok(s) => s.unwrap_or_else(|| whole(vs)), Err(name) => return Some(Err(name)) };
         let ps_key = match ps.map(|p| self.rt_stage(p).map(|s| s.unwrap_or_else(|| whole(p)))).transpose() { Ok(s) => s, Err(name) => return Some(Err(name)) };
-        Some(self.book.shared_key(push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
+        Some(self.book.shared_key(&*self.objects, push_fits, regs, &vs_key, ps_key.as_ref().map(|p| p as &dyn StageView), vs_header, ps_header, slot, true))
     }
 
     /// The start-instance form of the vertex stage (an indirect draw's): the same stage with user SGPR `slot` taking
@@ -1688,8 +1765,8 @@ impl NativeStages {
         self.stand_now.clear();
         let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
         let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
-        let (instance, vs_header) = self.book.register(vs_addr);
-        let (_, ps_header) = self.book.register(ps_addr);
+        let Registered { instance, header: vs_header, slot_check } = register(&*self.objects, vs_addr)?;
+        let ps_header = register(&*self.objects, ps_addr)?.header;
         let fail = |this: &mut Self, r: Refuse| {
             this.last_error = Some(r.detail);
             this.last_addr = r.addr;
@@ -1709,12 +1786,12 @@ impl NativeStages {
         let mut key_rt_indirect = None;
         let (key, key_indirect) = if self.shared_keys {
             let ps_view = ps.as_ref().map(|p| p as &dyn StageView);
-            let plain = self.book.shared_key(push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
+            let plain = self.book.shared_key(&*self.objects, push_fits, regs, &vs, ps_view, vs_header, ps_header, one_slot, false);
             // An indirect draw asks for the base-instance form of the vertex stage (the slot its header names).
             let indirect = match instance {
                 Instance::Slot(_) if one_slot.is_some() => Some(plain.clone()),
                 Instance::Slot(slot) => Some(match self.indirect_vertex(regs, mem, vs_addr, slot) {
-                    Ok(based) => self.book.shared_key(push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
+                    Ok(based) => self.book.shared_key(&*self.objects, push_fits, regs, &based, ps_view, vs_header, ps_header, Some(slot), false),
                     Err(r) => {
                         self.last_error = Some(r.detail);
                         Err(refusal::STAGE_PREPARE_FAILED)
@@ -1734,8 +1811,8 @@ impl NativeStages {
         } else {
             (None, None)
         };
-        let presence = if ps.is_some() { self.book.presence(vs_header, ps_header) } else { u32::MAX };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
+        let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
+        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence };
         Ok((pair, Some(vs), ps))
     }
 }

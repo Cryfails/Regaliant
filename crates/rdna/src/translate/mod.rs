@@ -1444,7 +1444,65 @@ pub fn table_block_offset(plan: &Plan) -> u32 {
 /// block, the table block and the mip block. A table of more than [`IMAGE_TABLE_LEN`] entries has the rest of its entries after
 /// these dwords (the command's block is as long as its tables need; [`TABLE_ROW_OVERFLOW`]).
 pub fn sgpr_data_dwords_bindless(plan: &Plan) -> u32 {
+    pair_block_offset(plan) + pair_block_dwords(plan)
+}
+
+/// The (image resource, sampler resource) pairs of a bindless program whose sampler index is held per pair, ascending by sampler resource
+/// then image resource: every pair of a sampler resource that the program uses with two or more image resources or with an image table.
+/// One S# then serves images whose views need different samplers (a sampler object carries the border colour mapping of its image view,
+/// `VkSamplerBorderColorComponentMappingCreateInfoEXT`), so the shader takes the sampler of each use from the pair's row of the SGPR data
+/// ([`pair_row_offset`]), written by the command that binds the images. A sampler resource used with one image resource keeps its bind
+/// block row (the program and its stored translation do not change).
+pub fn sampler_pairs(plan: &Plan) -> Vec<(usize, usize)> {
+    let mut by_sampler: std::collections::BTreeMap<usize, BTreeSet<usize>> = std::collections::BTreeMap::new();
+    for &(img, smp) in plan.inst_res.values() {
+        if let Some(smp) = smp {
+            by_sampler.entry(smp).or_default().insert(img);
+        }
+    }
+    let mut out = Vec::new();
+    for (smp, imgs) in by_sampler {
+        if imgs.len() >= 2 || imgs.iter().any(|&i| plan.resources.get(i).is_some_and(|r| r.kind == ResKind::ImageTable)) {
+            out.extend(imgs.into_iter().map(|img| (img, smp)));
+        }
+    }
+    out
+}
+
+/// Dword offset of the pair block of a bindless translation, after the mip block: for each pair of [`sampler_pairs`] (in that order) the
+/// bindless sampler index of its plain sampling and (the next dword) of its depth-comparing sampling; a pair whose image is an image table
+/// holds [`IMAGE_TABLE_LEN`] such dwords of each kind (plain, then comparing), one per table entry, indexed as the table's entries are
+/// (past [`IMAGE_TABLE_LEN`] entries, in the table's overflow area: [`table_pair_over_column`]). 0 is the null slot.
+pub fn pair_block_offset(plan: &Plan) -> u32 {
     mip_block_offset(plan) + mip_block_dwords(plan)
+}
+
+/// Dwords of one pair's row ([`pair_block_offset`]).
+pub fn pair_width(plan: &Plan, pair: (usize, usize)) -> u32 {
+    if plan.resources.get(pair.0).is_some_and(|r| r.kind == ResKind::ImageTable) { 2 * IMAGE_TABLE_LEN } else { 2 }
+}
+
+/// Dword offset of the row of pair `k` of `pairs` (`sampler_pairs`).
+pub fn pair_row_offset(plan: &Plan, pairs: &[(usize, usize)], k: usize) -> u32 {
+    pair_block_offset(plan) + pairs[..k].iter().map(|&p| pair_width(plan, p)).sum::<u32>()
+}
+
+/// Dwords of the pair block ([`pair_block_offset`]).
+pub fn pair_block_dwords(plan: &Plan) -> u32 {
+    sampler_pairs(plan).iter().map(|&p| pair_width(plan, p)).sum()
+}
+
+/// Which column of the overflow area of a table's entries past [`IMAGE_TABLE_LEN`] holds the sampler indices of pair `k` (`compare`: the
+/// depth-comparing ones): column 0 is the table's own entries, then two columns for each pair on the table in pair order (plain, comparing).
+/// A column is `len - IMAGE_TABLE_LEN` dwords, starting `column * (len - IMAGE_TABLE_LEN)` after the table row's overflow place.
+pub fn table_pair_over_column(pairs: &[(usize, usize)], k: usize, compare: bool) -> u32 {
+    let rank = pairs[..k].iter().filter(|p| p.0 == pairs[k].0).count() as u32;
+    1 + 2 * rank + u32::from(compare)
+}
+
+/// How many columns the overflow area of image table resource `table` has ([`table_pair_over_column`]).
+pub fn table_over_columns(pairs: &[(usize, usize)], table: usize) -> u32 {
+    1 + 2 * pairs.iter().filter(|p| p.0 == table).count() as u32
 }
 
 /// Position of the storage image resource `r` among the plan's written image resources (the mip block's rows).
@@ -1672,6 +1730,8 @@ pub(crate) struct T<'a> {
     pub sampler_res: BTreeSet<usize>,
     pub samplers: HashMap<usize, Word>,
     pub compare_sampler_vars: HashMap<usize, Word>,
+    /// The program's [`sampler_pairs`] (bindless only; none otherwise).
+    pub pairs: Vec<(usize, usize)>,
     /// `Spec::bindless`: the runtime array of samplers, declared at the first sampler use.
     pub sampler_array: Option<Word>,
     pub sampler_ty: Word,
@@ -2352,6 +2412,14 @@ impl<'a> T<'a> {
             let svar = self.sampler_var(i, compare)?;
             return e(self.b.load(self.sampler_ty, None, svar, None, []));
         }
+        let var = self.bindless_sampler_array(i, compare)?;
+        let at = bind_info_offset(self.plan) + BIND_INFO_DWORDS * i as u32 + compare as u32;
+        let p = self.bindless_element(var, self.sampler_ty, at)?;
+        e(self.b.load(self.sampler_ty, None, p, None, []))
+    }
+
+    /// The bindless array of samplers, with sampler resource `i` (plain or `compare`) recorded as a binding of the program.
+    pub fn bindless_sampler_array(&mut self, i: usize, compare: bool) -> R<Word> {
         if !self.sampler_res.contains(&i) {
             return Err(format!("resource {i} is not a sampler"));
         }
@@ -2368,9 +2436,7 @@ impl<'a> T<'a> {
             known.insert(i, var);
             self.bindings.push(Binding { binding: BINDLESS_SAMPLERS, kind: if compare { BindingKind::CompareSampler(i) } else { BindingKind::Sampler(i) } });
         }
-        let at = bind_info_offset(self.plan) + BIND_INFO_DWORDS * i as u32 + compare as u32;
-        let p = self.bindless_element(var, self.sampler_ty, at)?;
-        e(self.b.load(self.sampler_ty, None, p, None, []))
+        Ok(var)
     }
 
     /// The variable of sampler resource `i` for instructions with (`compare`)
@@ -3615,6 +3681,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
+        pairs: if spec.bindless { sampler_pairs(plan) } else { Vec::new() },
         sampler_array: None,
         sampler_ty,
         bindings: Vec::new(),
@@ -6905,6 +6972,83 @@ mod tests {
             let bytes: Vec<u8> = o.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
             std::fs::write(std::path::Path::new(&dir).join("d3or2d.spv"), bytes).unwrap();
         }
+    }
+
+    /// A sampler resource used with two image resources has a pair row for each (the shader takes the sampler of each use from the
+    /// SGPR data, so a sampler object that carries one view's border mapping serves only that view); one used with a single image
+    /// resource keeps its bind row, and the layout and the program are what they were without pairs.
+    #[test]
+    fn a_sampler_used_with_two_images_has_a_row_for_each_pair() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_sample v[4:7], v[0:1], s[<srsrc>], s[8:11] dmask 0xf dim 2D, once or twice; s_endpgm
+        let sample = |srsrc: u32| [(0x3C << 26) | (op(MIMG, "image_sample") << 18) | (0xF << 8) | (1 << 3), 4 << 8 | srsrc << 16 | 2 << 21];
+        let build = |images: &[u32]| {
+            let mut words: Vec<u32> = images.iter().flat_map(|&s| sample(s)).collect();
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 24, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            (code, plan)
+        };
+        let translate_bindless = |code: &[Inst], plan: &Plan| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 24;
+            spec.bindless = true;
+            spec.addresses = true;
+            spec.resources = plan
+                .resources
+                .iter()
+                .map(|r| match r.kind {
+                    ResKind::Image => ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+                    ResKind::Sampler => ResSpec::Sampler,
+                    _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+                })
+                .collect();
+            translate(code, plan, &spec)
+        };
+        let loads = |o: &Output| {
+            let m = rspirv::dr::load_words(&o.spirv).unwrap();
+            m.functions.iter().flat_map(|f| f.blocks.iter().flat_map(|b| b.instructions.iter())).filter(|i| i.class.opcode == Op::AccessChain).count()
+        };
+        // One image: no pair rows, the block ends where it did, and the bind row is the sampler's.
+        let (code, plan) = build(&[0]);
+        assert!(sampler_pairs(&plan).is_empty());
+        assert_eq!(pair_block_dwords(&plan), 0);
+        assert_eq!(sgpr_data_dwords_bindless(&plan), mip_block_offset(&plan) + mip_block_dwords(&plan));
+        let one = translate_bindless(&code, &plan).expect("one image, one sampler");
+        // Two images on one sampler: a pair for each, plain and comparing dword each.
+        let (code2, plan2) = build(&[0, 4]);
+        let pairs = sampler_pairs(&plan2);
+        assert_eq!(pairs.len(), 2, "{:?}", plan2.inst_res);
+        assert_eq!(pairs[0].1, pairs[1].1);
+        assert_ne!(pairs[0].0, pairs[1].0);
+        assert_eq!(pair_block_dwords(&plan2), 4);
+        assert_eq!(pair_row_offset(&plan2, &pairs, 0), pair_block_offset(&plan2));
+        assert_eq!(pair_row_offset(&plan2, &pairs, 1), pair_block_offset(&plan2) + 2);
+        assert_eq!(sgpr_data_dwords_bindless(&plan2), mip_block_offset(&plan2) + mip_block_dwords(&plan2) + 4);
+        let two = translate_bindless(&code2, &plan2).expect("two images, one sampler");
+        // The same bindings, and the sampler element of each sample is read at a row of the pair block (an access chain more than the
+        // plain form's one image and one sampler for each sample).
+        assert_eq!(one.bindings.iter().filter(|b| matches!(b.kind, BindingKind::Sampler(_))).count(), 1);
+        assert_eq!(two.bindings.iter().filter(|b| matches!(b.kind, BindingKind::Sampler(_))).count(), 1);
+        assert!(loads(&two) >= 2 * 2, "{}", loads(&two));
+    }
+
+    /// The overflow columns of an image table with pair rows: column 0 the table's entries, then plain and comparing for each pair.
+    #[test]
+    fn a_table_pair_has_its_own_columns_in_the_table_row() {
+        // Pairs (image, sampler): resource 1 is a table used with samplers 2 and 3, resource 4 an image with sampler 2.
+        let pairs = [(1, 2), (1, 3), (4, 2)];
+        assert_eq!(table_pair_over_column(&pairs, 0, false), 1);
+        assert_eq!(table_pair_over_column(&pairs, 0, true), 2);
+        assert_eq!(table_pair_over_column(&pairs, 1, false), 3);
+        assert_eq!(table_pair_over_column(&pairs, 1, true), 4);
+        assert_eq!(table_pair_over_column(&pairs, 2, false), 1);
+        assert_eq!(table_over_columns(&pairs, 1), 5);
+        assert_eq!(table_over_columns(&pairs, 4), 3);
+        assert_eq!(table_over_columns(&pairs, 7), 1);
     }
 
     /// `NumClass::Any`: an image_load whose class only the bound T# names gets a float, a sint and a uint variable on one

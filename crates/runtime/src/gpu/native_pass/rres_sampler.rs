@@ -231,6 +231,10 @@ pub(in crate::gpu::native_pass) fn pc_filter_fields(s: [u32; 4]) -> Vec<(&'stati
 pub(in crate::gpu) struct SampleUses {
     /// Every use is a plain `image_sample*` (no gather, no get_lod) of a 2D (type 9) T# with MIMG dim 2D.
     pub plain_2d_only: bool,
+    /// The T# DST_SEL (12 bits) of the image the S# is used with when its border colour is opaque black and that DST_SEL is not the
+    /// identity: the sampler then carries the view's component mapping for its border colour (`VkSamplerBorderColorComponentMappingCreateInfoEXT`,
+    /// `images.rs`) with the flag that the view's format is sRGB encoded; None when the border is not opaque black or the mapping is the identity (the sampler needs none).
+    pub border_dst_sel: Option<(u16, bool)>,
 }
 
 /// Whether a nonzero value of an `UNMAPPED` field maps exactly, so the decode may take it. Only `z_filter` does: PAL
@@ -974,7 +978,7 @@ mod tests {
         }
         // The words the three saves' refused draws use (title S#, 4-2 and 1-1): 4:1 aniso-linear, z_filter 2, trunc_coord.
         // trunc_coord is the card's own filter now, so they decode, with or without the draw's proof.
-        let proof = SampleUses { plain_2d_only: true };
+        let proof = SampleUses { plain_2d_only: true, border_dst_sel: None };
         for words in [[0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000], [0x0800_7400, 0x00ff_f000, 0x0af0_0000, 0x4000_0000]] {
             for uses in [SampleUses::default(), proof] {
                 assert!(decode_for(words, false, CAPS, uses).is_ok(), "{words:08x?}");

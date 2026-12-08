@@ -561,9 +561,9 @@ impl Reader {
                     return;
                 }
                 if wide {
-                    self.host.rd64(src_v)
+                    self.cpu_rd64(src_v)
                 } else {
-                    self.host.rd32(src_v) as u64
+                    self.cpu_rd32(src_v) as u64
                 }
             }
             5 => src_v,
@@ -644,7 +644,7 @@ impl Reader {
                     for i in 0..dwords {
                         let s = if saic { src } else { src + 4 * i };
                         let d = if daic { dst } else { dst + 4 * i };
-                        let v = self.host.rd32(s);
+                        let v = self.cpu_rd32(s);
                         self.host.wr32(d, v);
                     }
                 } else {

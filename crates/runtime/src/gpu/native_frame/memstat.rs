@@ -26,6 +26,7 @@ static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_N: AtomicU64 = AtomicU64::new(0);
 static PEAK_LIVE: AtomicU64 = AtomicU64::new(0);
 static SETTLES: AtomicU64 = AtomicU64::new(0);
+static SETTLE_NS: AtomicU64 = AtomicU64::new(0);
 
 /// `bytes` of `kind` were made and are held until the next submit has completed.
 pub fn held(kind: Kind, bytes: u64) {
@@ -53,6 +54,11 @@ pub fn settled() {
     SETTLES.fetch_add(1, Relaxed);
 }
 
+/// How long a mid-frame settle took (the walk waits for it).
+pub fn settle_time(d: std::time::Duration) {
+    SETTLE_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+}
+
 /// Bytes held now.
 pub fn live_bytes() -> u64 {
     LIVE_BYTES.load(Relaxed)
@@ -60,7 +66,7 @@ pub fn live_bytes() -> u64 {
 
 pub fn report() -> String {
     let kinds: Vec<String> = (0..KINDS.len()).map(|i| format!("{} {} ({} MiB)", KINDS[i], MADE_N[i].load(Relaxed), MADE_BYTES[i].load(Relaxed) >> 20)).collect();
-    format!("held now {} MiB in {}, peak {} MiB, mid-frame settles {}; made: {}", LIVE_BYTES.load(Relaxed) >> 20, LIVE_N.load(Relaxed), PEAK_LIVE.load(Relaxed) >> 20, SETTLES.load(Relaxed), kinds.join(", "))
+    format!("held now {} MiB in {}, peak {} MiB, mid-frame settles {} ({} ms); made: {}", LIVE_BYTES.load(Relaxed) >> 20, LIVE_N.load(Relaxed), PEAK_LIVE.load(Relaxed) >> 20, SETTLES.load(Relaxed), SETTLE_NS.load(Relaxed) / 1_000_000, kinds.join(", "))
 }
 
 /// The process's committed bytes and the Vulkan heaps' use now.

@@ -334,7 +334,10 @@ impl Save {
     /// by up to `inflate_threads()` threads, and hands the bytes of `hashes[k]` to `sink(k, bytes)` where the caller wants them
     /// (the arena's staging, the process's mapped copy). Nothing is kept here. Returns the blocks that did not inflate: (k, the
     /// hole's name, why), in order of k; the sink is not called for them.
-    pub(super) fn inflate_each<F: Fn(usize, &[u8]) + Sync>(&self, hashes: &[u64], sink: F) -> Vec<(usize, &'static str, String)> {
+    ///
+    /// `have(k)` is asked first: true says the caller already took block `k` from memory that holds it (the process's mapped
+    /// copy), and it is not inflated.
+    pub(super) fn inflate_each<H: Fn(usize) -> bool + Sync, F: Fn(usize, &[u8]) + Sync>(&self, hashes: &[u64], have: H, sink: F) -> Vec<(usize, &'static str, String)> {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let bad: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
         let work = || {
@@ -342,6 +345,9 @@ impl Save {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= hashes.len() {
                     break;
+                }
+                if have(k) {
+                    continue;
                 }
                 match self.inflate_block(hashes[k]) {
                     Ok(d) => sink(k, &d),
@@ -496,12 +502,18 @@ impl FileHost {
     /// The saved bytes of the block at `baddr` (hash `hash`) from the process's mapped copy of the frame, when it holds that block
     /// whole.
     fn mapped_bytes(&self, baddr: u64, hash: u64) -> Option<Vec<u8>> {
+        self.mapped_slice(baddr, hash).map(|s| s.to_vec())
+    }
+
+    /// The saved bytes of the block at `baddr` (hash `hash`) as the process's mapped copy holds them, in place (the arena's upload
+    /// copies them to its staging; the map is not changed while a frame loads).
+    pub(super) fn mapped_slice(&self, baddr: u64, hash: u64) -> Option<&[u8]> {
         let m = self.mapped_src.lock().clone()?;
         let &(h, len) = m.get(&baddr)?;
         if h != hash || len == 0 || len > BLOCK_BYTES || !crate::mem::readable(baddr, len) {
             return None;
         }
-        Some(unsafe { std::slice::from_raw_parts(baddr as *const u8, len as usize) }.to_vec())
+        Some(unsafe { std::slice::from_raw_parts(baddr as *const u8, len as usize) })
     }
 
     fn mirror_bytes(&self, a: u64, data: &[u8]) {

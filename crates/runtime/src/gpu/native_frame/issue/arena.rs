@@ -919,7 +919,7 @@ impl GpuArena {
         let jobs: Vec<SendJob> = send.iter().map(|a| SendJob { addr: *a, hash: list[a], len: known[a], place: self.places[a] }).collect();
         // The blocks are inflated into the staging buffer a chunk at a time (nothing of the frame's saved memory is held
         // on the host for the upload).
-        let failed = upload(&self.runs, &jobs, &save)?;
+        let failed = upload(&self.runs, &jobs, &save, &self.host)?;
         let mut sent = jobs.len() as u64;
         let mut sent_bytes = jobs.iter().map(|j| j.len as u64).sum::<u64>();
         for (k, kind, why) in &failed {
@@ -1261,7 +1261,7 @@ impl StageBytes {
 /// the staging buffer; each address it goes to is a copy region from it. The blocks of a chunk are inflated straight into the
 /// staging buffer, by as many threads as the machine has up to 8, and nothing of them is kept. Returns the jobs that did not
 /// inflate (their index in `jobs`, the hole's name, why): they are not copied.
-fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) -> Result<Vec<(usize, &'static str, String)>, String> {
+fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, host: &FileHost) -> Result<Vec<(usize, &'static str, String)>, String> {
     let mut failed: Vec<(usize, &'static str, String)> = Vec::new();
     if jobs.is_empty() {
         return Ok(failed);
@@ -1314,11 +1314,23 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) 
                     return Err(format!("upload: block {:#x} of {} bytes does not fit the {CHUNK}-byte staging buffer", job.addr, job.len));
                 }
                 let stage = StageBytes(ptr);
-                let lost = save.inflate_each(&distinct[i..j], |k, d| {
-                    if d.len() as u64 == len_of(i + k) {
-                        unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len()) }
-                    }
-                });
+                // A block the process already holds mapped from the save (the replay maps the frame before it loads it) is copied from
+                // there into the staging; only the others are inflated.
+                let lost = save.inflate_each(
+                    &distinct[i..j],
+                    |k| match host.mapped_slice(jobs[users[i + k][0]].addr, distinct[i + k]) {
+                        Some(b) if b.len() as u64 == len_of(i + k) => {
+                            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), stage.at(offsets[k]), b.len()) };
+                            true
+                        }
+                        _ => false,
+                    },
+                    |k, d| {
+                        if d.len() as u64 == len_of(i + k) {
+                            unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len()) }
+                        }
+                    },
+                );
                 let mut lost_at: std::collections::HashSet<usize> = std::collections::HashSet::new();
                 for (k, kind, why) in lost {
                     lost_at.insert(k);

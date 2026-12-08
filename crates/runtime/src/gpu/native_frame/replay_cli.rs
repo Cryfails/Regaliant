@@ -333,6 +333,15 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
         }
     }
+    // The process's mapped copy of the first frame's blocks is made before the arena loads them: the blocks are inflated once, into
+    // the mapping, and the arena's upload and the host's first reads take them from there.
+    let mut map = super::census::FrameMap::new();
+    if let (true, Some(&first)) = (draws, frames.first()) {
+        let map_t = Instant::now();
+        let (_, _, problems) = map.update(&save, first, &super::issue::arena::RangeSet::default())?;
+        host.set_mapped_blocks(Some(map.blocks()));
+        println!("frame {first}: the frame's blocks mapped before the arena loads them, in {:.0} ms ({} problems)", map_t.elapsed().as_secs_f64() * 1e3, problems.len());
+    }
     let mut session = issue::Session::new(&host, &frames, consumers).map_err(|e| format!("native issue: {e}"))?;
     session.set_run_all(a.run_all);
     if !a.dump.is_empty() {
@@ -343,7 +352,6 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     }
     // The old core's stage preparation reads the frame's code and descriptors from this process's memory: the frame's
     // blocks are mapped, and for the next frame only what differs is unmapped, mapped or copied.
-    let mut map = super::census::FrameMap::new();
     for &i in &frames {
         let frame_start = Instant::now();
         // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)

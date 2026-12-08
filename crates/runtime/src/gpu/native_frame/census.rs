@@ -227,7 +227,7 @@ impl FrameMap {
                 users[g].push(k);
             }
         }
-        let lost = save.inflate_each(&distinct, |g, data| {
+        let lost = save.inflate_each(&distinct, |_| false, |g, data| {
             for &k in &users[g] {
                 let (a, len, _) = targets[k];
                 if data.len() as u64 == len {

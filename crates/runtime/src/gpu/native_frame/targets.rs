@@ -530,6 +530,32 @@ mod tests {
         assert_eq!(stencil_control(&r), 3 << 4);
     }
 
+    /// The registers of a draw of the 1-1 frame that samples a stencil plane while it writes it (`texture_is_target:depth_written`): the
+    /// back face has its own operations (BACKFACE_ENABLE), every operation ZERO, with write mask 0x80; the front face keeps. The
+    /// back faces are not culled (CULL_FRONT only), the colour write mask is empty, depth is tested and not written. The registers
+    /// say the stencil plane is written (no read-only view): the named refusal stands, it is a feedback loop the game asks for.
+    #[test]
+    fn a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write() {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 0xA000_0183);
+        set(&mut r, 0x28044, 0x2000_0181);
+        set(&mut r, 0x2801C, (2159 << 16) | 3839);
+        set(&mut r, 0x28048, 0x10c7_8800);
+        set(&mut r, 0x2804C, 0x10c9_8600);
+        set(&mut r, 0x28800, 0x0060_07B3);
+        set(&mut r, 0x2842C, 0x0011_1000);
+        set(&mut r, 0x28430, 0x0180_C343);
+        set(&mut r, 0x28434, 0x0180_C343);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.s_test && f.s_write && f.z_test && !f.z_write);
+        // The front face's operations are all KEEP, the back face's are ZERO.
+        assert_eq!(stencil_control(&r) & 0xFFF, 0);
+        assert_eq!(stencil_control(&r) >> 12, 0x111);
+        // A read-only stencil view is the only register that makes it a read.
+        set(&mut r, 0x28008, 1 << 25);
+        assert!(!decode(&r, ColorSelect::of(&r, 0)).unwrap().1.s_write);
+    }
+
     #[test]
     fn depth_clears_and_stencil_exports_and_msaa_refuse_by_name() {
         let mut r = Regs::new();

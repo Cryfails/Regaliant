@@ -1882,7 +1882,10 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// A texture that is a plane of the draw's own depth target. The plane the draw samples is read-only for it; the other
 /// plane keeps the draw's own writes (`DepthForm`: the layouts Vulkan names for a depth/stencil attachment whose one aspect is
 /// read through a descriptor while the other is written). A plane the draw samples and writes is
-/// `texture_is_target:depth_written`; a texture of the image that is neither plane is `texture_is_target`.
+/// `texture_is_target:depth_written`; a texture of the image that is neither plane is `texture_is_target`. The case that stays: the
+/// 1-1 frame's colourless pass samples the stencil plane while its back faces (CULL_FRONT only, BACKFACE_ENABLE) apply ZERO with write
+/// mask 0x80 (`a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write`): the registers write the plane the shader reads, which
+/// Vulkan leaves undefined without a read-only layout, so it is refused, not given a copy that would show the pre-draw values.
 /// Cost: a few comparisons per texture bound, nothing per draw otherwise.
 fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
     if sampled_plane_written(aspect, facts) {

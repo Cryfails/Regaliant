@@ -1897,3 +1897,13 @@ fn gpu_written_rows_of_a_linear_surface_are_copied_from_the_device() {
     let tiled = NativeLayout::new(&SurfaceDesc { sw_mode: 27, format: 56, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None }, Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
     assert!(linear_copies(&arena, base, 1, vk::Format::R8G8B8A8_UNORM, false, &tiled, &none).is_none());
 }
+
+/// A texture made by a store-only view does not name `texture_dcc` for the storing command; a made-by-read one, and every other
+/// hole name, keep theirs.
+#[test]
+fn a_store_only_view_does_not_own_the_dcc_start_hole_of_the_image_it_makes() {
+    let names = || vec![name::TEXTURE_DCC.to_string(), hole::READ_BEFORE_WRITE.to_string()];
+    assert_eq!(defer_dcc_hole(names(), false), names());
+    assert_eq!(defer_dcc_hole(names(), true), vec![hole::READ_BEFORE_WRITE.to_string()]);
+    assert!(defer_dcc_hole(vec![name::TEXTURE_DCC.to_string()], true).is_empty());
+}

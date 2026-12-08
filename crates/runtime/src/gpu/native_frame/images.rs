@@ -363,6 +363,19 @@ pub fn filled_interval(view: Option<(u32, u32)>, layout_ok: bool, start_hole: bo
     }
 }
 
+/// The holes a new texture names for the command that makes it. The `texture_dcc` start hole of an image made by a store-only view
+/// (`defer`) is left out: the store reads none of the old bytes (the T#'s compression state decides how a read of them is
+/// decoded, and a store-only view reads nothing), so it is not the storing command's hole. The image still has its holes
+/// (`created_holes`): a later read of a level no recorded write covers is `read_before_write` (the one write ledger). Every
+/// other hole name stays. Pure; no cost beyond the creation.
+pub fn defer_dcc_hole(names: Vec<String>, defer: bool) -> Vec<String> {
+    if defer {
+        names.into_iter().filter(|n| n != name::TEXTURE_DCC).collect()
+    } else {
+        names
+    }
+}
+
 /// The refusal a view of an image whose levels `filled.0..=filled.1` were uploaded gets, or None when it may be made.
 /// `write`: the view is a storage view. `reads`: it also reads (a store-only view reads nothing). The levels checked are
 /// those the view reads: `base..=last` for a plain read, `base..=base` for a storage view that reads (it is one level),
@@ -1428,6 +1441,9 @@ struct Staging {
 pub struct NativeImages {
     /// Test tool only (`--textures`): textures with unread T# bits are made instead of refused. Off in the store.
     pub lax_unread: bool,
+    /// The image being made is made by a store-only view (a view that reads nothing): its `texture_dcc` start hole is not a hole of
+    /// the storing command, only of a later read of what the store did not write (`defer_dcc_hole`).
+    defer_dcc: bool,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -1950,7 +1966,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2361,6 +2377,7 @@ impl NativeImages {
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
     fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
         let c = ctx();
+        let defer_dcc = std::mem::take(&mut self.defer_dcc);
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
         let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
@@ -2478,6 +2495,7 @@ impl NativeImages {
         let pending = if p.made == Made::Texture {
             // A texture is made by its first read: its holes are named now.
             named_any = !names.is_empty();
+            let names = defer_dcc_hole(names, defer_dcc);
             if name_holes {
                 if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
                     self.ledger.named.insert(p.base);
@@ -3733,7 +3751,11 @@ impl NativeImages {
                 dcc_clear,
                 skip_layers: 0,
             };
-            self.create_reshaped(io, plan, unproven)?;
+            // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
+            self.defer_dcc = write && !reads;
+            let made = self.create_reshaped(io, plan, unproven);
+            self.defer_dcc = false;
+            made?;
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {

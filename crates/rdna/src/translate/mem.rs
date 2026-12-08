@@ -1882,9 +1882,19 @@ fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFe
         *slot = tr.to_u(c)?;
     }
     let one = if vty == tr.t.v4f { tr.u(1.0f32.to_bits()) } else { tr.u(1) };
-    // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31).
+    // The V#'s DST_SEL, where the draw gave one (MTBUF: the identity, RDNA 2 ISA Table 31). An sRGB V#'s value is the UNORM unit's, decoded
+    // with the swizzle (`FMT_SRGB_BIT`, the same one branch: the plain path is the load as it was); an access with a format of its own
+    // is never one.
     let swz = if acc.own_format.is_some() { None } else { fmt_swizzle_word(tr, r)? };
-    set_components(tr, ins.vdst() as u32, &bits, n, swz, one, None)
+    let srgb = if acc.own_format.is_none() && vty == tr.t.v4f && tr.spec.bindless {
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let w = tr.sgpr_data(at)?;
+        let sh = tr.u(super::FMT_SRGB_BIT);
+        Some(e(tr.b.shift_right_logical(tr.t.u32, None, w, sh))?)
+    } else {
+        None
+    };
+    set_components(tr, ins.vdst() as u32, &bits, n, swz, one, None, srgb)
 }
 
 /// The V# swizzle word of formatted resource `r` (`FMT_SWIZZLE_SHIFT`, the bind block's dword 1), when the program has a bind block.
@@ -1907,16 +1917,24 @@ fn swizzle_of_word(tr: &mut T, w: Word) -> R<Word> {
 /// The `n` components a formatted load takes, from the unit's four (`bits`: raw 32-bit words), into the registers from `vd`: as they
 /// are, or (`swz`: the V#'s DST_SEL xor the identity, not 0) selected by DST_SEL (RDNA 2 ISA, Table 37: 0 the constant 0, 1 the constant
 /// `one`, 4 to 7 the unit's R, G, B, A; `valid`: false reads 0 in every component). One uniform branch on the word; the plain side is the load as it was.
-fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>) -> R<()> {
-    let Some(swz) = swz else {
+fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<Word>, one: Word, valid: Option<Word>, srgb: Option<Word>) -> R<()> {
+    // (`srgb`: 1 where the first three components are an sRGB V#'s UNORM values to decode, else 0; it is in the one test of the plain path.)
+    if swz.is_none() && srgb.is_none() {
         for k in 0..n {
             tr.set_vreg(vd + k as u32, bits[k])?;
         }
         return Ok(());
-    };
+    }
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let zero = tr.u(0);
-    let plain = e(tr.b.i_equal(b, None, swz, zero))?;
+    let swz = swz.unwrap_or(zero);
+    let plain = match srgb {
+        Some(flag) => {
+            let any = e(tr.b.bitwise_or(u, None, swz, flag))?;
+            e(tr.b.i_equal(b, None, any, zero))?
+        }
+        None => e(tr.b.i_equal(b, None, swz, zero))?,
+    };
     let (merge, b_plain, b_swz) = (tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
     ok(tr.b.branch_conditional(plain, b_plain, b_swz, []))?;
@@ -1926,6 +1944,18 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     }
     ok(tr.b.branch(merge))?;
     e(tr.b.begin_block(Some(b_swz)))?;
+    // The sRGB transfer function of R, G and B (Khronos Data Format Specification, "sRGB transfer functions"; alpha is linear).
+    let mut dec = *bits;
+    if let Some(flag) = srgb {
+        let on = e(tr.b.i_not_equal(b, None, flag, zero))?;
+        for k in 0..3 {
+            let c = tr.to_f(bits[k])?;
+            let l = srgb_to_linear(tr, c)?;
+            let d = tr.to_u(l)?;
+            dec[k] = e(tr.b.select(u, None, on, d, bits[k]))?;
+        }
+    }
+    let bits = &dec;
     let ident = tr.u(super::FMT_IDENTITY_SEL);
     let sel = e(tr.b.bitwise_xor(u, None, swz, ident))?;
     let v4 = e(tr.b.composite_construct(tr.t.v4u, None, *bits))?;
@@ -2000,6 +2030,8 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);
             let lead = e(tr.b.shift_right_logical(u, None, w, sh))?;
+            let mask = tr.u(super::FMT_LEAD_MASK);
+            let lead = e(tr.b.bitwise_and(u, None, lead, mask))?;
             e(tr.b.i_add(u, None, at, lead))?
         }
         None => at,
@@ -2040,7 +2072,7 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
             (Some(_), None) => Some(swizzle_of_word(tr, bind_word.unwrap())?),
             _ => None,
         };
-        return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr));
+        return set_components(tr, vd, &bits, acc.comps as usize, swz, one, Some(inr), None);
     }
     if !ir.storage {
         return Err("a texel store through a sampled view".into());

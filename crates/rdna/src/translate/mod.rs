@@ -164,6 +164,12 @@ pub const FMT_SWIZZLE_SHIFT: u32 = 4;
 /// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
 pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
 pub const FMT_LEAD_SHIFT: u32 = 16;
+/// The elements a texel view starts early are the 15 bits from `FMT_LEAD_SHIFT`; the bit above them (`FMT_SRGB_BIT`) says the vertex
+/// attribute of the resource is the UNORM unit's value of an sRGB V# and the load decodes it (Vulkan has no sRGB vertex format: the
+/// card's vertex unit gives the UNORM value, the shader applies the sRGB transfer function of the Khronos Data Format Specification,
+/// section "sRGB transfer functions", to R, G and B).
+pub const FMT_LEAD_MASK: u32 = 0x7FFF;
+pub const FMT_SRGB_BIT: u32 = 31;
 /// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
 pub const FMT_IDENTITY_SEL: u32 = 0xFAC;
 

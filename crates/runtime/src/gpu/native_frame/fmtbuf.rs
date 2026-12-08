@@ -146,6 +146,12 @@ fn vulkan(id: u16) -> Option<vk::Format> {
         75 => V::R32G32B32A32_UINT,
         76 => V::R32G32B32A32_SINT,
         77 => V::R32G32B32A32_SFLOAT,
+        // The sRGB formats of 8-bit components (the unified ids 128 to 130): the unit converts as it does for an image, Vulkan "Format
+        // features": a buffer of these formats is a uniform texel buffer where `UNIFORM_TEXEL_BUFFER` is a feature of the format (the
+        // caller asks the device; a vertex buffer or a storage texel buffer of them is the named refusal where the device gives no feature).
+        128 => V::R8_SRGB,
+        129 => V::R8G8_SRGB,
+        130 => V::R8G8B8A8_SRGB,
         _ => return None,
     })
 }
@@ -160,6 +166,7 @@ fn bgra(f: vk::Format) -> Option<vk::Format> {
         V::R8G8B8A8_SSCALED => V::B8G8R8A8_SSCALED,
         V::R8G8B8A8_UINT => V::B8G8R8A8_UINT,
         V::R8G8B8A8_SINT => V::B8G8R8A8_SINT,
+        V::R8G8B8A8_SRGB => V::B8G8R8A8_SRGB,
         _ => return None,
     })
 }
@@ -184,9 +191,6 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
 /// `Mapped::swizzle` is the word the load applies when the unit's components are not the ones the V# selects.
 pub fn map_used(format: u16, dst_sel: u16, used: u8) -> Result<Mapped, &'static str> {
     let f = format::gfx10(format).filter(|f| !f.block && f.components() > 0).ok_or(refusal::FORMAT_UNSUPPORTED)?;
-    if f.num == Num::Srgb {
-        return Err(refusal::FORMAT_UNSUPPORTED);
-    }
     let mut vkf = vulkan(format).ok_or(refusal::FORMAT_UNSUPPORTED)?;
     let comps = f.components() as u8;
     // (A value of 2 or 3 selects nothing the ISA table defines.)
@@ -432,6 +436,26 @@ pub fn bind_word(class_word: Option<u32>, swizzle: u16, lead: u32) -> u32 {
     class_word.unwrap_or(0) | u32::from(swizzle) << rdna::translate::FMT_SWIZZLE_SHIFT | lead << rdna::translate::FMT_LEAD_SHIFT
 }
 
+/// The UNORM format of the same layout as an sRGB one (the vertex unit's format for an sRGB V#): Vulkan gives a vertex buffer no sRGB
+/// format feature on this device, so the unit converts the stored value as UNORM and the load decodes it (`FMT_SRGB_BIT`).
+pub fn srgb_unorm(f: vk::Format) -> Option<vk::Format> {
+    use vk::Format as V;
+    Some(match f {
+        V::R8_SRGB => V::R8_UNORM,
+        V::R8G8_SRGB => V::R8G8_UNORM,
+        V::R8G8B8A8_SRGB => V::R8G8B8A8_UNORM,
+        V::B8G8R8A8_SRGB => V::B8G8R8A8_UNORM,
+        _ => return None,
+    })
+}
+
+/// The bit of a bind word (`FMT_SRGB_BIT`) that says the resource's vertex attribute loads decode sRGB: its V# format is an sRGB one
+/// and an access takes the V#'s own format (an access with a format of its own is refused by name when it is sRGB, `vtxin`).
+pub fn srgb_word(v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::AttrFetch]) -> u32 {
+    let srgb = format::gfx10(u16::from(v.format)).is_some_and(|f| f.num == Num::Srgb);
+    u32::from(srgb && mine.iter().any(|a| a.own_format.is_none())) << rdna::translate::FMT_SRGB_BIT
+}
+
 /// The swizzle word of a vertex stage's V# whose accesses are the attributes `mine` (`fmtplan::AttrFetch`), the number of
 /// components the accesses that take the V#'s DST_SEL take at most (an MTBUF access has the identity), and the class word the
 /// resource's bind block needs when an access is of `NumClass::Any` (the V#'s own format's class, which input the load reads).
@@ -535,7 +559,7 @@ mod tests {
                         Num::Sint => "SINT",
                         Num::Float if name.contains("UFLOAT") => "UFLOAT",
                         Num::Float => "SFLOAT",
-                        Num::Srgb => unreachable!("sRGB maps nowhere"),
+                        Num::Srgb => "SRGB",
                     };
                     assert!(name.contains(num), "{id} {} -> {name}", f.name);
                     // The component widths, X first: the Vulkan name lists R, G, B, A with their widths.
@@ -605,8 +629,15 @@ mod tests {
         assert_eq!(map(63, IDENTITY).unwrap().class, NumClass::Sint);
         assert_eq!(map(55, IDENTITY).unwrap().class, NumClass::Sint);
         assert_eq!(map(36, IDENTITY).unwrap().class, NumClass::Float);
-        // Not mapped: sRGB, block, the 10_10_10_2 and 11_11_10 orders Vulkan has no format for, 3-component 8-bit data.
-        for id in [128, 129, 130, 131, 132, 133, 169, 181, 44, 37, 30, 78, 0, 127] {
+        // The 8-bit sRGB formats map to Vulkan's, with the class of a float.
+        assert_eq!(map(130, IDENTITY).unwrap().format, vk::Format::R8G8B8A8_SRGB);
+        assert_eq!(map(128, IDENTITY).unwrap().format, vk::Format::R8_SRGB);
+        assert_eq!(map(129, IDENTITY).unwrap().class, NumClass::Float);
+        // The vertex unit's format for an sRGB V# is its UNORM sibling (the load decodes); no other format has one.
+        assert_eq!(srgb_unorm(map(130, IDENTITY).unwrap().format), Some(vk::Format::R8G8B8A8_UNORM));
+        assert_eq!(srgb_unorm(map(56, IDENTITY).unwrap().format), None);
+        // Not mapped: block, the 10_10_10_2 and 11_11_10 orders Vulkan has no format for, 3-component 8-bit data.
+        for id in [131, 132, 133, 169, 181, 44, 37, 30, 78, 0, 127] {
             assert_eq!(map(id, IDENTITY), Err(refusal::FORMAT_UNSUPPORTED), "format {id}");
         }
     }

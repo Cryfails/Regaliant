@@ -3138,7 +3138,7 @@ impl DrawLane {
                         }
                         let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
                         // (An empty range: the zero page and no length, every access out of range.)
-                        let va = if placed.buffer == vk::Buffer::null() { self.dev.zero_page()? } else { self.dev.address_of(placed.buffer)? + placed.offset };
+                        let va = if is_null_buffer(placed) { self.dev.zero_page()? } else { self.dev.address_of(placed.buffer)? + placed.offset };
                         let len = r.len.min(u64::from(u32::MAX)) as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
@@ -3160,6 +3160,7 @@ impl DrawLane {
                             *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res).ok_or(refusal::BINDING_MISMATCH)? = index;
                             // A V# with vertex fetches and texel accesses has one swizzle word: the two must agree (one word, not two).
                             let mut class_word = class_word;
+                            let mut srgb = 0;
                             if io.fmt.has_form(res, Form::Attribute) {
                                 let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                                 let attrs: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
@@ -3169,18 +3170,23 @@ impl DrawLane {
                                 }
                                 // (Both read the class of the V#'s own format from the one word.)
                                 class_word = class_word.or(attr_class);
+                                srgb = super::fmtbuf::srgb_word(v, &attrs);
                             }
                             // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
-                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead);
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead) | srgb;
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).
                             let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                             let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
                             let (swizzle, _, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
-                            if swizzle != 0 || class_word.is_some() {
+                            let srgb = super::fmtbuf::srgb_word(v, &mine);
+                            if swizzle != 0 || class_word.is_some() || srgb != 0 {
                                 if !program.bindless {
-                                    // (No word to choose by: the float input only, an integer V# is the named mismatch.)
+                                    // (No word to choose by: the float input only, an integer V# is the named mismatch; an sRGB one has no decode.)
+                                    if srgb != 0 {
+                                        return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                                    }
                                     if swizzle != 0 {
                                         return Err(super::fmtbuf::refusal::SWIZZLE_UNSUPPORTED);
                                     }
@@ -3188,7 +3194,7 @@ impl DrawLane {
                                         return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
                                     }
                                 }
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0);
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0) | srgb;
                             }
                         }
                     }
@@ -3789,7 +3795,7 @@ impl DrawLane {
         for n in needs {
             match *n {
                 UseKey::Buffer { base, len, write } => {
-                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| b.buffer != vk::Buffer::null()) {
+                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
                         cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
                         if write {
                             cx.images.memory_written(GuestRange { base, len });
@@ -3933,6 +3939,12 @@ fn null_buffer() -> BufRef {
     BufRef { buffer: vk::Buffer::null(), offset: 0, len: 0 }
 }
 
+/// Whether a placed range is the null descriptor of an empty V# (`null_buffer`: no buffer and no length; a range of a buffer the arena
+/// gave as the null handle has its length).
+fn is_null_buffer(b: &BufRef) -> bool {
+    b.buffer == vk::Buffer::null() && b.len == 0
+}
+
 /// Places a buffer resource for the descriptor: the arena offset aligned down to the device's storage alignment,
 /// the bias that remains, and the resource's info block in the SGPR data (as the old core fills it:
 /// `[bias, stride, bound bytes, structured limit]`). Returns (buffer, offset, range).
@@ -3941,7 +3953,7 @@ fn place_buffer(
     io: &StageIo, res: usize, size: u64, placed: BufRef, align: u64, stride: u32, limit: u32, data: &mut [u32],
 ) -> Result<(vk::Buffer, u64, u64), &'static str> {
     // An empty range: the null descriptor (`null_buffer`) over the whole of nothing, the info block's size 0.
-    if placed.buffer == vk::Buffer::null() {
+    if is_null_buffer(&placed) {
         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, 0, limit]);
         return Ok((vk::Buffer::null(), 0, vk::WHOLE_SIZE));

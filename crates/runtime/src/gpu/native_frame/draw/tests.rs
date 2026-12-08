@@ -34,6 +34,9 @@ struct FakeDev {
 }
 
 impl DrawDevice for FakeDev {
+    fn null_descriptors(&self) -> bool {
+        true
+    }
     fn has_draw_indirect_count(&self) -> bool {
         self.count_feature.get()
     }
@@ -1221,6 +1224,23 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
+}
+
+#[test]
+fn a_buffer_v_sharp_of_no_records_binds_the_null_descriptor_and_a_size_of_zero() {
+    let mut r = rig();
+    // (Vulkan robustness2 `nullDescriptor`: reads return zero, writes are discarded; RDNA 2 ISA Tables 33 and 35: every access of a
+    // V# of no records is out of range.)
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0110);
+    vs.resources = vec![vsharp(0x10_0110, 0)];
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Done);
+    let log = r.take();
+    let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
+    assert!(desc.contains("binding: 1") && desc.contains("0x0") && desc.contains("range: 18446744073709551615"), "{desc}");
+    let up = r.uploads.borrow()[0].clone();
+    assert_eq!(&up[32..36], &[0, 4, 0, u32::MAX], "{up:?}");
 }
 
 #[test]

@@ -759,7 +759,7 @@ impl Reader {
     /// `set_zpass_predicate`, 2 `set_primcount_predicate`, 3 `DX12`, 4 `Vulkan`; Mesa `sid.h` names them `PREDICATION_OP_CLEAR`, `_ZPASS`,
     /// `_PRIMCOUNT`, `PREDICATION_OP_BOOL64 V_201_DX12` and `PREDICATION_OP_BOOL32 V_201_VULKAN`: 3 is a 64-bit value in memory and 4 a
     /// 32-bit one. The title's own command library (`sceAgcDcbSetPredication`, the module the game ships) writes exactly these four dwords;
-    /// a fourth payload dword (an older command writer's "dwords covered") is kept as `count` and is not in PAL's packet. A value with no
+    /// a fourth payload dword, which neither PAL's packet nor that library has (saves taken from an earlier port writer carry one), is kept as `count`. A value with no
     /// rule (an operation of 5 to 7, a control bit outside the four fields, an address with its low four bits set, an address missing or
     /// with a high dword past bit 47) is named `predication_field_unmodelled` with the field (the packet's state is still kept as
     /// written). A draw or dispatch under it still refuses as `draw_predicated`.

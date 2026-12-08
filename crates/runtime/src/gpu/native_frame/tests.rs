@@ -687,6 +687,67 @@ fn an_index_1_occlusion_dump_without_its_address_words_is_named() {
     }
 }
 
+/// One rule for every event type that carries an address (Mesa `radv_emit_event_write`: ZPASS_DONE and PIXEL_PIPE_STAT_DUMP index 1,
+/// SAMPLE_PIPELINESTAT index 2, SAMPLE_STREAMOUTSTATS and 1 to 3 index 3): with its index and under 3 payload dwords the missing address
+/// is named; with its words and a high dword past bit 47 the address is named; PIXEL_PIPE_STAT_CONTROL (0x38, control words, no address),
+/// PIXEL_PIPE_STAT_RESET (0x3a), and an event type with no address are never named for one. The streamout statistics events are named.
+#[test]
+fn every_event_type_that_carries_an_address_is_checked_by_one_rule() {
+    let at = BASE + 0x8_0000;
+    let wide = (0xFFFFu64 + 1) << 32;
+    for (event, index) in [(0x15u32, 1u32), (0x39, 1), (0x1E, 2), (0x01, 3), (0x02, 3), (0x03, 3), (0x20, 3)] {
+        let mut bare = Rig::new();
+        bare.run(&pkt(op::EVENT_WRITE, &[event | index << 8]));
+        assert_eq!(bare.skip(name::OCCLUSION_EVENT_NO_ADDRESS), 1, "{event:#x}");
+        let mut full = Rig::new();
+        full.run(&pkt(op::EVENT_WRITE, &[event | index << 8, lo(at), hi(at)]));
+        assert_eq!((full.skip(name::OCCLUSION_EVENT_NO_ADDRESS), full.skip(name::EVENT_ADDRESS_HIGH_BITS)), (0, 0), "{event:#x}");
+        let mut high = Rig::new();
+        high.run(&pkt(op::EVENT_WRITE, &[event | index << 8, lo(at), hi(at | wide)]));
+        assert_eq!((high.skip(name::OCCLUSION_EVENT_NO_ADDRESS), high.skip(name::EVENT_ADDRESS_HIGH_BITS)), (0, 1), "{event:#x}");
+        // Bit 47 is the top bit of the address space; another index is not this rule's.
+        let mut top = Rig::new();
+        top.run(&pkt(op::EVENT_WRITE, &[event | index << 8, lo(at), 0x7FFF]));
+        assert_eq!(top.skip(name::EVENT_ADDRESS_HIGH_BITS), 0, "{event:#x}");
+        let mut other = Rig::new();
+        other.run(&pkt(op::EVENT_WRITE, &[event | 5 << 8, lo(at), hi(at | wide)]));
+        assert_eq!((other.skip(name::OCCLUSION_EVENT_NO_ADDRESS), other.skip(name::EVENT_ADDRESS_HIGH_BITS)), (0, 0), "{event:#x}");
+    }
+    for event in [0x01u32, 0x02, 0x03, 0x20] {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::EVENT_WRITE, &[event | 3 << 8, lo(at), hi(at)]));
+        assert_eq!(named_skips(&rig), vec![(format!("streamout_stat_event_unmodelled:{event:#x}"), 1)]);
+    }
+    // PIXEL_PIPE_STAT_CONTROL carries control words in ordinal3 and ordinal4 (no address, so no high dword to name); RESET has no rule.
+    for event in [0x38u32, 0x3A] {
+        for words in [vec![event | 1 << 8], vec![event | 1 << 8, 0x2_0000, 0xFFFF_FFFF]] {
+            let mut rig = Rig::new();
+            rig.run(&pkt(op::EVENT_WRITE, &words));
+            assert_eq!(named_skips(&rig), vec![(format!("occlusion_event_unmodelled:{event:#x}"), 1)], "{event:#x} {words:x?}");
+        }
+    }
+    // The type either side of the streamout types is not named.
+    let mut near = Rig::new();
+    near.run(&cat(&[pkt(op::EVENT_WRITE, &[0x00 | 3 << 8]), pkt(op::EVENT_WRITE, &[0x04 | 3 << 8]), pkt(op::EVENT_WRITE, &[0x1F | 3 << 8]), pkt(op::EVENT_WRITE, &[0x21 | 3 << 8])]));
+    assert!(near.reader.skips.is_empty(), "{:?}", near.reader.skips);
+}
+
+/// A SET_PREDICATION address high dword past bit 47 is named (field 5); bit 47 itself and the unpredicated clear are not.
+#[test]
+fn a_set_predication_address_past_bit_47_is_named() {
+    let ctl = 2u32 << 16;
+    let at = BASE + 0x1230;
+    let mut high = Rig::new();
+    high.run(&pkt(op::SET_PREDICATION, &[ctl, lo(at), hi(at) | 0x1_0000]));
+    assert_eq!(named_skips(&high), vec![("predication_field_unmodelled:5".to_string(), 1)]);
+    let mut top = Rig::new();
+    top.run(&pkt(op::SET_PREDICATION, &[ctl, lo(at), hi(at) | 0x7FFF]));
+    assert!(top.reader.skips.is_empty(), "{:?}", top.reader.skips);
+    let mut clear = Rig::new();
+    clear.run(&pkt(op::SET_PREDICATION, &[0, 0, 0xFFFF_FFFF]));
+    assert!(clear.reader.skips.is_empty(), "{:?}", clear.reader.skips);
+}
+
 /// SET_PREDICATION keeps every field (operation, `pred_bool`, `hint`, `continue_bit`, address, the fourth dword) and names a value with
 /// no rule; a packet with every field in range is not named.
 #[test]

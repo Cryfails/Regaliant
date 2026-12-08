@@ -1040,35 +1040,64 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     let saved = if kind_ok { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
     let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
     let first = p.view.as_ref().map_or(0, |v| v.base_level);
-    match saved {
-        // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
-        Some(t) if p.made == Made::Depth && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
-            upload_saved(t, 0..=0, staging, regions);
-            ((0..p.layers).collect(), Some((0, 0)))
-        }
-        // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
-        Some(t) if p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) => {
-            let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
-            let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-            upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);
-            ((0..p.layers).collect(), Some(range))
-        }
-        Some(t) if p.made != Made::Depth && saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
-            // The saved image holds every level the plan has: upload them all, so no view of this image reads a level
-            // nothing filled.
-            let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
-            let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-            upload_saved(t, range.0..=range.1, staging, regions);
-            ((0..p.layers).collect(), Some(range))
-        }
-        _ => {
-            let done = upload_layers(p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
-            if saved.is_some() {
-                names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
-            }
-            (done, None)
+    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, staging, regions)) {
+        return r;
+    }
+    // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
+    let (staged, planned) = (staging.len(), regions.len());
+    let mut read_names = BTreeSet::new();
+    let done = upload_layers(p.base, p.layers, layout, p.view.as_ref(), arena, &mut read_names, staging, regions);
+    // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
+    // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
+    // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
+    // the save names `gpu_image_contents` is, whatever the kind of the surface (texture, colour or depth target, array, volume,
+    // block compressed). It reads saved files only. The record counts only while no command of an earlier frame wrote the
+    // surface (`Arena::gpu_image_where`); a surface with a hole of its own (`start_hole`) is not this rule's.
+    if done.is_empty() && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
+        if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
+            staging.truncate(staged);
+            regions.truncate(planned);
+            upload_record(p, t, first, last, staging, regions)
+        }) {
+            return r;
         }
     }
+    if read_names.contains(hole::ARENA_GAP) {
+        crate::warn!("save5-diag gap {:?} base {:#x} {}x{} l{} a{} {:?} kind {:?} kind_ok {} saved {} rec_any {} rec_fit {} start_hole {:?} done {}", p.made, p.base, p.width, p.height, p.levels, p.layers, p.format, kind, kind_ok, saved.is_some(), arena.gpu_image(p.base).is_some(), arena.gpu_image_where(p.base, &spec_fits).is_some(), p.start_hole, done.len());
+    }
+    names.extend(read_names);
+    if saved.is_some() {
+        names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
+    }
+    (done, None)
+}
+
+/// A saved record of the old core's image taken as the first contents of the plan's image: the levels and layers it holds, by the
+/// kind of the image. A depth image takes level 0 of every layer of the saved depth plane (it has one level); a block-compressed
+/// image the old core holds as its blocks (`saved_block_fits`) takes every level it has, as does any saved image: when the saved
+/// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
+/// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
+fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+    if p.made == Made::Depth {
+        if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
+            return None;
+        }
+        upload_saved(t, 0..=0, staging, regions);
+        return Some(((0..p.layers).collect(), Some((0, 0))));
+    }
+    if p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
+        let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
+        let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    if saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) {
+        let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
+        let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved(t, range.0..=range.1, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    None
 }
 
 /// The first contents of a texture's layers: what the save proves, read from the arena and detiled; the holes named.

@@ -1263,6 +1263,59 @@ fn a_gpu_written_texture_takes_the_saved_texels_when_the_spec_matches() {
 }
 
 #[test]
+fn a_surface_wholly_outside_the_save_takes_the_saved_record_of_its_spec() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let run = |holes: Vec<(GuestRange, String)>| OneRun { base, bytes: Vec::new(), save_holes: holes };
+    let take = |arena: &WithTexels, p: &Plan| {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let (done, range) = first_upload_range(p, layout, arena, &mut names, &mut staging, &mut regions);
+        (names.into_iter().collect::<Vec<_>>(), done.len(), range, regions.len(), staging.len())
+    };
+    // No hole of the save at the base, every byte of the surface outside the save, the record of its spec: the record is the
+    // start contents, every level and layer, no hole named.
+    let fits = WithTexels { run: run(Vec::new()), texels: vec![saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw())] };
+    let (names, done, range, regions, staged) = take(&fits, &plan_of(&s));
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!((done, range, regions), (3, Some((0, 5)), 18));
+    assert_eq!(staged, fits.texels[0].data.len());
+    // The same for a colour target the save has no DCC name for, and for any plan kind.
+    let color = Plan { made: Made::Color, ..plan_of(&s) };
+    assert_eq!(take(&fits, &color).0, Vec::<String>::new());
+    // Where it must change nothing: no record keeps the named hole, and so does a record of another spec (no extra name: the
+    // record was not the save's name for the surface).
+    let none = WithTexels { run: run(Vec::new()), texels: Vec::new() };
+    assert_eq!(take(&none, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string()]);
+    let mut other = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+    other.width = 128;
+    let differs = WithTexels { run: run(Vec::new()), texels: vec![other] };
+    let (names, done, _, regions, _) = take(&differs, &plan_of(&s));
+    assert_eq!((names, done, regions), (vec![hole::ARENA_GAP.to_string()], 0, 0));
+    // A surface with a hole of the save's own (`texture_unmapped`) or with a start hole of its own (DCC) is not this rule's.
+    let held = WithTexels { run: run(vec![(GuestRange { base, len: 3 * layout.slice_size }, "texture_unmapped".to_string())]), texels: fits.texels.clone() };
+    assert_eq!(take(&held, &plan_of(&s)).0, vec!["texture_unmapped".to_string()]);
+    // A record that fits only a plan of fewer levels than the view needs is not whole for the view.
+    let mut short = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
+    short.levels = 5;
+    short.data.truncate(short.data.len() / 2);
+    let short = WithTexels { run: run(Vec::new()), texels: vec![short] };
+    assert_eq!(take(&short, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string()]);
+}
+
+#[test]
+fn a_pointer_with_bits_63_to_48_set_is_no_address() {
+    use crate::gpu::native_frame::guest::pointer_address;
+    assert_eq!(pointer_address(0x10_089a_d900).ok(), Some(0x10_089a_d900));
+    assert_eq!(pointer_address(0xFFFF_FFFF_FFFF).ok(), Some(0xFFFF_FFFF_FFFF));
+    // A V# in the pair: base 0x14_f0a0_5390 and stride 4 in bits 61:48 reads as 0x4_0014_f0a0_5390.
+    let why = pointer_address(0x4_0014_f0a0_5390).err().expect("refused");
+    assert_eq!((why.verdict, why.addr), ("pointer_bits_63_48_undefined", Some(0x4_0014_f0a0_5390)));
+    assert!(pointer_address(1 << 48).is_err() && pointer_address(u64::MAX).is_err());
+}
+
+#[test]
 fn the_view_check_asks_only_for_the_levels_the_view_reads() {
     let none = |_: u32| false;
     // Filled (0,0) like a level-0 store's image (the Hi-Z chain of 9 levels).

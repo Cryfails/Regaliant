@@ -189,7 +189,7 @@ impl SeamCompute {
         let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None };
         // Scalar loads: the words the SGPR block holds.
         for (l, _) in plan.loads.iter().zip(tr::load_offsets(plan)) {
-            match guest.ptr(&l.ptr, &user, code_base) {
+            match guest.ptr_addr(&l.ptr, &user, code_base) {
                 Ok(base) => {
                     for k in 0..l.dwords as u64 {
                         if let Err(w) = guest.word(base + l.offset as u64 + 4 * k) {
@@ -232,7 +232,12 @@ impl SeamCompute {
                         }
                         (v.base, v.isa_bytes())
                     } else {
-                        (w[0] as u64 | (w[1] as u64) << 32, super::global_extent(res))
+                        let pointer = w[0] as u64 | (w[1] as u64) << 32;
+                        if pointer >> 48 != 0 {
+                            out.push(Reason::own(refusal::POINTER_HIGH_BITS));
+                            continue;
+                        }
+                        (pointer, super::global_extent(res))
                     };
                     match self.place(cx.io.arena, base, size) {
                         Err(e) => out.push(hole_name(&e)),

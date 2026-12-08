@@ -313,8 +313,12 @@ pub(super) fn load_shared(
             paths.push(super::child(&root.entry_dir(k)?, format!("{k:016x}.a7cp"))?);
         }
     }
+    let start = Instant::now();
     let (programs, census) = compute::load_programs_at(paths)?;
-    load_with(c, d, programs, census, &|id| root.entry_folder(id))
+    let lowered_ms = start.elapsed().as_millis();
+    let out = load_with(c, d, programs, census, &|id| root.entry_folder(id))?;
+    crate::info!("compute load: {} records read and lowered again in {} ms, objects in {} ms", out.1.loaded + out.1.failed.len(), lowered_ms, out.1.wall_us / 1000);
+    Ok(out)
 }
 
 fn load_with(

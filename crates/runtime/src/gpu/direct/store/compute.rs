@@ -1097,13 +1097,12 @@ pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), Stri
 pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Census), String> {
     let mut loaded = Vec::new();
     let mut census = Census::default();
-    for path in paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1) {
-        if loaded.len() == MAX_COMPUTE_PROGRAMS {
-            census.note(&Err(Refusal::new("compute_bound")));
-            break;
-        }
-        let outcome = (|| -> Result<Lowered, Refusal> {
-            let program = ComputeProgram::read(&path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
+    let paths: Vec<PathBuf> = paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1).collect();
+    // Each record is read and lowered again on the load threads (the live boot's 769 programs took 53 s one after the other,
+    // before the first flip); the outcomes are merged here in path order, so the result is what a single thread would make.
+    let outcomes = super::wholetool::parallel(&paths, super::startup::load_threads(), |path| {
+        (|| -> Result<Lowered, Refusal> {
+            let program = ComputeProgram::read(path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
             let capture = ComputeCapture {
                 header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
                 modifier: program.modifier, from_registers: program.from_registers,
@@ -1114,7 +1113,13 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
                 return Err(Refusal::new("compute_record_differs"));
             }
             Ok(again)
-        })();
+        })()
+    });
+    for outcome in outcomes {
+        if loaded.len() == MAX_COMPUTE_PROGRAMS {
+            census.note(&Err(Refusal::new("compute_bound")));
+            break;
+        }
         match outcome {
             Ok(again) => {
                 census.items += 1;

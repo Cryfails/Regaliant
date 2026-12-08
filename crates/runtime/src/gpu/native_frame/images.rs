@@ -143,6 +143,11 @@ pub mod name {
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
+    /// A buffer reader of this frame read memory above the base of a save-named GPU image (`gpu_image_contents`, a target's contents) before the
+    /// store held that image, so no surface said how far the image reaches (the save carries no extent): the arena's bytes it read are the save's
+    /// stale ones of memory the image owns. Named when the image is made and its range shows the read inside it; a surface-level hole
+    /// (the reader had run: its inputs, not its refusal, are what the hole names).
+    pub const IMAGE_GUEST_READ_BEFORE_REGISTERED: &str = "image_guest_read_before_registered";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -1063,6 +1068,7 @@ pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Ite
 /// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
 const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 
+
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
 /// `depth` is the slice count of a 3D plan (1 for 2D, arrays and cubes): a 3D image fits only a 3D save of that depth, one
@@ -1480,6 +1486,9 @@ struct WriteLedger {
     /// The stamp (`arena::write_stamp`, one clock for buffer and image writes in the order recorded) of the latest recorded write of
     /// each surface, any level or layer. 16 bytes per surface written, one map insert per recorded write.
     latest: BTreeMap<u64, u64>,
+    /// The same stamp by (surface, array layer): the latest recorded write that reached the layer. A layer no write of this frame
+    /// reached has none (0: older than every write of the frame). 16 bytes per layer written, one more map insert per layer written.
+    latest_layer: BTreeMap<(u64, u32), u64>,
     /// A (level, layer) a refused or skipped writer would have written since the last recorded write of it (a recorded
     /// write clears it: that command ran, and the contents are what the commands that ran left).
     refused: BTreeSet<(u64, u32, u32)>,
@@ -1527,7 +1536,11 @@ impl WriteLedger {
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
     fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.latest.insert(base, super::issue::arena::write_stamp());
+        let stamp = super::issue::arena::write_stamp();
+        self.latest.insert(base, stamp);
+        for y in layer_span(layers) {
+            self.latest_layer.insert((base, y), stamp);
+        }
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -2449,6 +2462,7 @@ impl NativeImages {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them.
             self.unprove_shared(base);
         }
+        self.early_readers_named(io, base);
         Ok(())
     }
 
@@ -2870,6 +2884,8 @@ impl NativeImages {
             names
         };
         let created_holes = if p.made == Made::Texture { named_any } else { had_holes };
+        if created_holes {
+        }
         Ok((
             Entry {
                 image,
@@ -4620,7 +4636,8 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect()
+        let out: Vec<String> = self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect();
+        out
     }
 
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
@@ -4879,6 +4896,12 @@ impl ImageStore for NativeImages {
         self.fill_lines.clear();
         self.target_lines.clear();
         self.syncs = [0; 3];
+        {
+            let mut h = self.homes.lock();
+            h.readers.clear();
+            h.queries = [0; 3];
+            h.verdicts = [0; 3];
+        }
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

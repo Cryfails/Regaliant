@@ -353,6 +353,12 @@ pub trait Arena {
     fn gpu_written_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
         false
     }
+    /// The parts of `r` written through a buffer by recorded device work with a stamp above `stamp`, sorted and merged: the bytes a
+    /// write recorded after `stamp` left in the buffer's hands. None when a write of unknown extent may have touched `r` (no part can
+    /// be told from another). The default says none (an arena that keeps no stamps).
+    fn gpu_written_newer_pieces(&self, _r: GuestRange, _stamp: u64) -> Option<Vec<(u64, u64)>> {
+        None
+    }
     /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
     /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
     fn non_resident(&self, _r: GuestRange) -> bool {

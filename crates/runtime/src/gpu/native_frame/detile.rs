@@ -605,6 +605,84 @@ impl NativeLayout {
         Ok(NativeLayout { sw: 0, elem_log2, block_w: 1, block_h: 1, block_log2: 0, linear: true, slice_size, mips, xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None })
     }
 
+    /// The push constants (words 4 to 31) `rdna::kernels::detile_native` takes to detile `mip` of array slice `z` (a volume: the whole
+    /// volume, `mip` 0) into tightly packed rows: this layout's address rule as data. The rule is XOR-linear in the coordinates (the
+    /// tables `xs`, `ys` and `zs` are parities of the coordinate against a mask per address bit), so each table is the XOR of its
+    /// entries at the powers of two, and the mask of address bit i holds bit b when `table[1 << b]` has bit i. `lo`, `hi`: the bytes of
+    /// the layer the kernel may read (zero outside). None: a layout the kernel cannot take (a slice of 4 GiB or more, a table longer
+    /// than 2^16, a volume's masks over 8 bits).
+    pub fn device_words(&self, mip: usize, z: u32, lo: u64, hi: u64) -> Option<[u32; 28]> {
+        if self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi {
+            return None;
+        }
+        let m = self.mips.get(mip)?;
+        let mut w = [0u32; 28];
+        // (The dword numbers are the kernel's push constants minus 4.)
+        w[1] = m.width;
+        w[2] = m.height;
+        w[9] = lo as u32;
+        w[10] = hi as u32;
+        if self.linear {
+            w[0] = m.offset as u32;
+            w[5] = m.pitch;
+            w[6] = self.elem_log2 | self.elem_log2 << 24;
+            w[7] = ((m.width as u64 * m.height as u64 * (1u64 << self.elem_log2)).div_ceil(4)) as u32;
+            return Some(w);
+        }
+        let lw = self.block_w.trailing_zeros();
+        let lh = self.block_h.trailing_zeros();
+        let shifts = self.block_log2 | lw << 8 | lh << 16 | self.elem_log2 << 24;
+        // The mask of address bit `bit` of a table over the coordinate bits below its length.
+        let masks = |table: &[u32]| -> Option<[u32; 16]> {
+            if table.len() > 1 << 16 {
+                return None;
+            }
+            let mut out = [0u32; 16];
+            for (bit, o) in out.iter_mut().enumerate() {
+                for b in 0..16 {
+                    if (1usize << b) < table.len() && (table[1 << b] >> bit) & 1 != 0 {
+                        *o |= 1 << b;
+                    }
+                }
+            }
+            Some(out)
+        };
+        if let Some(t) = &self.thick {
+            let (mx, my, mz) = (masks(&self.xs)?, masks(&self.ys)?, masks(&t.zs)?);
+            for i in 0..16 {
+                if mx[i] > 0xFF || my[i] > 0xFF || mz[i] > 0xFF {
+                    return None;
+                }
+                w[12 + i] = mx[i] | my[i] << 8 | mz[i] << 16;
+            }
+            let mp = &self.mips[0];
+            let bytes = mp.texel_w as u64 * mp.texel_h as u64 * t.depth as u64 * (1u64 << self.elem_log2);
+            w[0] = 0;
+            w[1] = mp.texel_w;
+            w[2] = mp.texel_h;
+            w[3] = t.depth;
+            w[4] = t.block_d.trailing_zeros();
+            w[5] = mp.pitch / self.block_w;
+            w[6] = shifts | rdna::kernels::DETILE_NATIVE_THICK;
+            w[7] = bytes.div_ceil(4) as u32;
+            w[11] = ((mp.pitch as u64 * mp.padded_height as u64 * t.block_d as u64) << self.elem_log2) as u32;
+            return Some(w);
+        }
+        let (mx, my) = (masks(&self.xs)?, masks(&self.ys)?);
+        for i in 0..16 {
+            w[12 + i] = mx[i] | my[i] << 16;
+        }
+        w[0] = m.offset as u32;
+        let (tx, ty) = m.tail.unwrap_or((0, 0));
+        w[3] = tx;
+        w[4] = ty;
+        w[5] = (m.pitch / self.block_w).max(1);
+        w[6] = shifts;
+        w[7] = (m.width as u64 * m.height as u64 * (1u64 << self.elem_log2)).div_ceil(4) as u32;
+        w[8] = self.slice_xor(z);
+        Some(w)
+    }
+
     /// Total bytes of `slices` array slices.
     pub fn size(&self, slices: u32) -> u64 {
         self.slice_size * slices.max(1) as u64

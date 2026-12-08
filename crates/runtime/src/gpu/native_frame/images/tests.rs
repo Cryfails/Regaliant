@@ -288,10 +288,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -646,7 +646,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
 #[test]
 fn image_op_kinds_by_name() {
     // The kinds only: the forms have their own test (`round3_forms_by_name`).
-    let k = |n: &str| ImageUses { forms: 0, ..envelope::kind_of(Some(n)) };
+    let k = |n: &str| ImageUses { forms: 0, compared: false, ..envelope::kind_of(Some(n)) };
     for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_cl", "image_sample_d"] {
         assert_eq!(k(n), S, "{n}");
     }
@@ -664,6 +664,13 @@ fn image_op_kinds_by_name() {
         assert_eq!(k(n), other, "{n}");
     }
     assert_eq!(envelope::kind_of(None), ImageUses { other: true, forms: envelope::F_OTHER, ..Default::default() });
+    // A depth-comparison sample or gather (the modifier `c`) is a compared use; no other form is.
+    for n in ["image_sample_c", "image_sample_c_l", "image_sample_c_lz", "image_gather4_c", "image_gather4_c_lz_o"] {
+        assert!(envelope::kind_of(Some(n)).compared, "{n}");
+    }
+    for n in ["image_sample", "image_sample_cl", "image_gather4_cl", "image_load", "image_store", "image_get_lod"] {
+        assert!(!envelope::kind_of(Some(n)).compared, "{n}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2004,4 +2011,98 @@ fn a_store_only_view_does_not_own_the_dcc_start_hole_of_the_image_it_makes() {
     assert_eq!(defer_dcc_hole(names(), false), names());
     assert_eq!(defer_dcc_hole(names(), true), vec![hole::READ_BEFORE_WRITE.to_string()]);
     assert!(defer_dcc_hole(vec![name::TEXTURE_DCC.to_string()], true).is_empty());
+}
+
+/// The border colour mapping of a use (`border_map`): only an opaque black S# border (type 1, S# word 3 bits 31:30) under a T# whose
+/// DST_SEL is not the identity (0xfac) needs one, and it is exactly the view's DST_SEL and sRGB-ness; two views with different DST_SELs
+/// are two mappings (two sampler objects), the same DST_SEL on two formats of different encoding likewise.
+#[test]
+fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
+    let s = |border: u32| [5, 0, 0, border << 30];
+    let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+    assert_eq!(border_map(&s(1), &t(0xfac, 0)), None);
+    assert_eq!(border_map(&s(1), &t(0x1a4, 0)), Some((0x1a4, false)));
+    assert_ne!(border_map(&s(1), &t(0x1a4, 0)), border_map(&s(1), &t(0x5a4, 0)));
+    for border in [0, 2, 3] {
+        assert_eq!(border_map(&s(border), &t(0x1a4, 0)), None, "border {border}");
+    }
+}
+
+/// An image over memory the GPU wrote as a buffer takes the device path for every layout the upload path decodes (`device_layer`): one
+/// region and one set of kernel words for each mip of the view, the source at the layer's own place; only a layer the rule cannot serve
+/// is named, each by its reason.
+#[test]
+fn an_image_over_gpu_written_memory_takes_the_device_path_for_every_layout() {
+    use crate::gpu::native_frame::detile::{Pipes, SurfaceDesc};
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let pipes = Pipes::NonRbPlus { pipes_log2: 4 };
+    let base = 0x10_0000u64;
+    let layout = |sw_mode: u32, format: u16, levels: u32, slices: u32| NativeLayout::new_evidence(&SurfaceDesc { sw_mode, format, width: 256, height: 128, levels, slices, linear_pitch: (sw_mode == 0).then_some(256) }, pipes).unwrap();
+    // Linear, mode 27 with a tail, mode 24, a 4 KiB mode, a BCn block format, 1 and 2 byte elements: one plan per mip.
+    for (sw, fmt, levels) in [(0u32, 56u16, 1u32), (27, 56, 9), (24, 64, 5), (5, 14, 4), (27, 182, 8), (27, 170, 3), (27, 1, 6), (9, 77, 2)] {
+        let l = layout(sw, fmt, levels, 1);
+        let arena = GpuWritten(OneRun { base, bytes: vec![0; 2 * l.slice_size as usize], save_holes: Vec::new() });
+        let d = device_layer(&arena, base, &l, None, 1).unwrap_or_else(|e| panic!("mode {sw} format {fmt}: {e}"));
+        assert_eq!((d.layer, d.src.offset, d.lo, d.mips.len()), (1, l.slice_size, 0, l.mips.len()), "mode {sw} format {fmt}");
+        for (i, (r, w)) in d.mips.iter().enumerate() {
+            assert_eq!((r.mip as usize, r.layer, r.width, r.height, r.depth), (i, 1, l.mips[i].texel_w, l.mips[i].texel_h, 1));
+            assert_eq!(w[7] as u64 * 4, (l.mips[i].width as u64 * l.mips[i].height as u64 * (1u64 << l.elem_log2)).next_multiple_of(4));
+        }
+    }
+    // A volume: one region of every slice.
+    let vol = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 40, height: 30, levels: 1, slices: 9, linear_pitch: None }).unwrap();
+    let arena = GpuWritten(OneRun { base, bytes: vec![0; vol.slice_size as usize], save_holes: Vec::new() });
+    let d = device_layer(&arena, base, &vol, None, 0).unwrap();
+    assert_eq!((d.mips.len(), d.mips[0].0.depth, d.mips[0].0.width, d.mips[0].0.height), (1, 9, 40, 30));
+    // A view reads its interval and its mips only.
+    let l = layout(27, 56, 9, 1);
+    let view = ViewFill { lo: l.mips[2].offset, hi: l.mips[2].offset + 4096, base_level: 2, last_level: 3 };
+    let arena = GpuWritten(OneRun { base, bytes: vec![0; l.slice_size as usize], save_holes: Vec::new() });
+    let d = device_layer(&arena, base, &l, Some(&view), 0).unwrap();
+    assert_eq!((d.lo, d.src.len, d.mips.iter().map(|m| m.0.mip).collect::<Vec<_>>()), (view.lo, 4096, vec![2, 3]));
+    // Memory no buffer holds, a layer address that is not a multiple of 4: named by their reasons.
+    let unmapped = GpuWritten(OneRun { base: base + 0x10_0000, bytes: vec![0; l.slice_size as usize], save_holes: Vec::new() });
+    assert_eq!(device_layer(&unmapped, base, &l, None, 0).unwrap_err(), name::IMAGE_GPU_WRITTEN_RANGE);
+    let odd = GpuWritten(OneRun { base: base - 2, bytes: vec![0; l.slice_size as usize + 2], save_holes: Vec::new() });
+    assert_eq!(device_layer(&odd, base, &l, None, 0).unwrap_err(), name::IMAGE_GPU_WRITTEN_RANGE);
+}
+
+/// Memory with two homes (a recorded write through another image over it): the arena's copy is not the one true contents.
+#[test]
+fn an_image_over_memory_another_image_stored_to_is_two_homes() {
+    let recorded: BTreeSet<(u64, u32, u32)> = [(0x2000, 0, 0)].into();
+    let others = || vec![(0x2000u64, (0x2000u64, 0x1000u64)), (0x8000, (0x8000, 0x1000))].into_iter();
+    // Another image stored to memory that meets the range: two homes. Memory it does not meet, or the image's own base: not.
+    assert!(two_homes_among(others(), &recorded, 0x1000, 0x1800, 0x2800));
+    assert!(!two_homes_among(others(), &recorded, 0x1000, 0x1000, 0x2000));
+    assert!(!two_homes_among(others(), &recorded, 0x2000, 0x2000, 0x3000));
+    assert!(!two_homes_among(others(), &recorded, 0x1000, 0x8000, 0x9000), "that image stored nothing");
+    assert!(!two_homes_among(others(), &BTreeSet::new(), 0x1000, 0x1800, 0x2800));
+}
+
+/// The integer class of a border (`border_map`, Vulkan "Instruction/Format/Sampler/Image View Validation": an INT `borderColor` goes with integer
+/// formats, a FLOAT one with the others): an integer view of an S# that addresses with its border takes the INT forms whatever its DST_SEL and
+/// whichever of the three predefined colours the S# states; an S# that does not address with its border, and a float view, are as before. A
+/// custom border (type 3) under a view that remaps or reclasses it is `border_check`'s named refusal.
+#[test]
+fn an_integer_view_takes_the_int_border_class_and_a_custom_border_under_a_remapping_view_is_named() {
+    let s = |border: u32, mode: u32| [mode | mode << 3 | mode << 6, 0, 0, border << 30];
+    let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+    let (r8_uint, r8_unorm) = (5, 1);
+    for border in 0..3 {
+        assert_eq!(border_map(&s(border, 6), &t(0xfac, r8_uint)), Some((0xfac | BORDER_INT, false)), "border {border}");
+        assert_eq!(border_map(&s(border, 2), &t(0xfac, r8_uint)), None, "no border addressing: the class is not read");
+        assert_eq!(border_map(&s(border, 6), &t(0xfac, r8_unorm)), None, "a float view");
+    }
+    // Opaque black under a swizzled integer view: the component mapping and the class together; without border addressing the mapping alone.
+    assert_eq!(border_map(&s(1, 6), &t(0x1a4, r8_uint)), Some((0x1a4 | BORDER_INT, false)));
+    assert_eq!(border_map(&s(1, 2), &t(0x1a4, r8_uint)), Some((0x1a4, false)));
+    assert_eq!(border_map(&s(0, 6), &t(0x1a4, r8_uint)), Some((0xfac | BORDER_INT, false)), "transparent black needs no component mapping");
+    assert_ne!(crate::gpu::native_frame::bindless::Key::ssharp(&s(0, 6), false, border_map(&s(0, 6), &t(0xfac, r8_uint))), crate::gpu::native_frame::bindless::Key::ssharp(&s(0, 6), false, None));
+    // Custom border: refused at the use when the view is not the identity or is an integer format; the identity float view is the plain case.
+    assert_eq!(border_check(&s(3, 6), &t(0x1a4, r8_unorm)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED));
+    assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_uint)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED));
+    assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_unorm)), Ok(None));
+    assert_eq!(border_check(&s(1, 6), &t(0x1a4, r8_unorm)), Ok(Some((0x1a4, false))));
+    assert!(uses_border(&s(0, 6)) && !uses_border(&s(0, 2)) && uses_border(&[2 << 3 | 6 << 6, 0, 0, 0]));
 }

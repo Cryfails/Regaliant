@@ -580,6 +580,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
         compare_pairs: Vec::new(),
+        pairs: Vec::new(),
         unbounded_store: None,
         ring_global: false,
         ring_buffers: false,
@@ -901,7 +902,7 @@ fn uses_io(ty: u32, uses: Vec<(usize, usize, bool, u32)>) -> StageIo {
 
 #[test]
 fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
-    let plain = |s: &StageIo| s.uses_of(1).plain_2d_only;
+    let plain = |s: &StageIo| s.uses_of(1, false, true).unwrap().plain_2d_only;
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1)])));
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 1)])));
     // A gather4 (not a plain image_sample), a dim other than 2D, a T# type other than 2D, and no use at all: no proof.
@@ -916,6 +917,90 @@ fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
     assert!(!plain(&uses_io(9, vec![(0, 0, true, 1)])));
     // The image resource is not a T# at all.
     assert!(!plain(&uses_io(9, vec![(1, 1, true, 1)])));
+}
+
+/// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
+fn border_io(dst_sel: u32, border: u32) -> StageIo {
+    let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([5, 0, 0, border << 30])]);
+    s.sample_uses = vec![(0, 1, true, 1)];
+    s
+}
+
+/// Vulkan leaves an opaque black border undefined under a view whose components are not the identity unless the sampler carries the
+/// view's mapping (`borderColorSwizzle`): the sampler a plain or a comparing use takes names the view's DST_SEL (the sampler object is
+/// made by the images, which refuses by name on a device without the feature). A border that is not opaque black, and the identity
+/// DST_SEL, need nothing.
+#[test]
+fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
+    const IDENTITY: u32 = 0xfac;
+    for compare in [false, true] {
+        assert_eq!(border_io(0x1a4, 1).uses_of(1, compare, true).unwrap().border_dst_sel, Some((0x1a4, false)));
+        for border in [0, 2] {
+            assert_eq!(border_io(0x1a4, border).uses_of(1, compare, true).unwrap().border_dst_sel, None);
+        }
+        assert_eq!(border_io(IDENTITY, 1).uses_of(1, compare, true).unwrap().border_dst_sel, None);
+    }
+}
+
+/// Two image resources (res 0 and 1) and an image table (res 2) of entries with three different DST_SELs, one sampler (res 3) of this
+/// border type, used with all three: the translation holds the sampler per pair.
+fn pair_io(border: u32) -> StageIo {
+    let image = |dst: u32| Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst, 0, 0, 0, 0]);
+    let table = vec![Some(image(0xfac)), None, Some(image(0x1a4)), Some(image(0xfac)), Some(image(0x1a4))];
+    let mut s = io(0xbb, vec![], vec![Resolved::Image(image(0xfac)), Resolved::Image(image(0x1a4)), Resolved::ImageTable(table), Resolved::Sampler([5, 0, 0, border << 30])]);
+    s.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
+    s.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, plain: true, compare: true }).collect();
+    s
+}
+
+/// The same opaque black S# on two images whose views need different border mappings (the 4-2 compare sampler of two views, R,0,0,1 and
+/// R,R,R,R) takes a sampler object of each mapping, for the plain and the comparing form alike; a table takes one for each mapping among
+/// its entries, and none for an entry with no T#. A border that is not opaque black needs the unmapped sampler alone.
+#[test]
+fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
+    let io = pair_io(1);
+    assert!(io.paired(true, 3) && !io.paired(true, 0) && !io.paired(false, 3));
+    // Not a bind row's: every S# border mapping comes from its pair.
+    assert_eq!(io.uses_of(3, true, true).unwrap().border_dst_sel, None);
+    let maps = |io: &StageIo, p: &PairRow| io.pair_uses(p).unwrap().into_iter().map(|(m, u)| (m, u.border_dst_sel)).collect::<Vec<_>>();
+    assert_eq!(maps(&io, &io.pairs[0]), vec![(None, None)]);
+    assert_eq!(maps(&io, &io.pairs[1]), vec![(Some((0x1a4, false)), Some((0x1a4, false)))]);
+    assert_eq!(maps(&io, &io.pairs[2]), vec![(None, None), (Some((0x1a4, false)), Some((0x1a4, false)))]);
+    for border in [0, 2] {
+        let io = pair_io(border);
+        for p in &io.pairs {
+            assert_eq!(maps(&io, p).len(), 1, "border {border}");
+        }
+        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, None);
+    }
+}
+
+/// An opaque black S# with an image whose T# the device reads has no mapping the CPU can choose: the named refusal, never an unmapped
+/// sampler; with another border colour no mapping is needed. An S# the device reads is no `Resolved::Sampler`: it needs the refusal too
+/// only when an image is not the identity (the draw lane checks that where it writes the resolver's jobs).
+#[test]
+fn a_border_mapping_for_an_image_the_device_reads_is_the_named_refusal() {
+    let io = pair_io(1);
+    assert_eq!(io.border_for(3, None), Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED));
+    assert_eq!(pair_io(2).border_for(3, None), Ok(None));
+    assert_eq!(pair_io(0).border_for(3, None), Ok(None));
+    // A sampler that is not a CPU-read S# (`io.sampler` fails for it): nothing here maps.
+    assert_eq!(io.border_for(0, None), Ok(None));
+}
+
+/// A stage in the fixed layout (no pair rows: one binding for an S#) whose images need different mappings of it is the named refusal;
+/// images that agree, or one image, take the one mapping.
+#[test]
+fn a_fixed_layout_sampler_whose_images_need_different_mappings_is_refused() {
+    let mut io = pair_io(1);
+    io.pairs.clear();
+    io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1)];
+    assert_eq!(io.uses_of(3, false, false).unwrap_err(), refusal::SAMPLER_BORDER_FIXED_LAYOUT);
+    io.sample_uses = vec![(1, 3, true, 1)];
+    assert_eq!(io.uses_of(3, false, false).unwrap().border_dst_sel, Some((0x1a4, false)));
+    io.sample_uses = vec![(0, 3, true, 1)];
+    assert_eq!(io.uses_of(3, false, false).unwrap().border_dst_sel, None);
 }
 
 #[test]

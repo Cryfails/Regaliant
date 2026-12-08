@@ -4240,6 +4240,72 @@ fn table_entry(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<Word> {
     Ok(slot)
 }
 
+/// The sampler a sampling instruction of image resource `ri` takes when its pair with sampler resource `smp` has a row of its own
+/// (`super::sampler_pairs`; `None` otherwise: the sampler resource's bind block row is the sampler). The pair's row of the SGPR data holds
+/// the bindless sampler index the command that bound the image chose for it (the sampler object that carries the border colour mapping of
+/// this image's view): one dword for an image resource, and for an image table the dword of the entry the lane selects, so each entry
+/// of a table gets the sampler its own T# needs. Cost: one scalar dword load per sample (a table: the index arithmetic of `table_entry` and one
+/// load); nothing for a sampler resource used with one image resource.
+fn pair_sampler(tr: &mut T, ins: &Inst, smp: usize, compare: bool) -> R<Option<Word>> {
+    let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(None) };
+    let Some(k) = tr.pairs.iter().position(|&p| p == (ri, smp)) else { return Ok(None) };
+    let var = tr.bindless_sampler_array(smp, compare)?;
+    let sty = tr.sampler_ty;
+    let row = super::pair_row_offset(tr.plan, &tr.pairs, k);
+    match tr.image_tables.get(&ri).copied() {
+        Some(pc) => {
+            let idx = table_pair_slot(tr, ins, pc, ri, k, compare, row)?;
+            tr.b.extension("SPV_EXT_descriptor_indexing");
+            tr.b.capability(Capability::ShaderNonUniform);
+            tr.b.capability(Capability::SampledImageArrayNonUniformIndexing);
+            tr.b.decorate(idx, Decoration::NonUniform, []);
+            let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, sty);
+            let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
+            tr.b.decorate(p, Decoration::NonUniform, []);
+            let s = e(tr.b.load(sty, None, p, None, []))?;
+            tr.b.decorate(s, Decoration::NonUniform, []);
+            Ok(Some(s))
+        }
+        None => {
+            let p = tr.bindless_element(var, sty, row + u32::from(compare))?;
+            Ok(Some(e(tr.b.load(sty, None, p, None, []))?))
+        }
+    }
+}
+
+/// The sampler index of pair `k` (`row`: its first dword in the pair block) for the table entry a lane selects: the same entry index
+/// `table_entry` computes (clamped to the table's own count), read from the pair's plain or comparing column, in the fixed part of the
+/// block for the first `IMAGE_TABLE_LEN` entries and in the pair's column of the table's overflow area after them
+/// (`super::table_pair_over_column`).
+fn table_pair_slot(tr: &mut T, ins: &Inst, pc: u32, r: usize, k: usize, compare: bool, row: u32) -> R<Word> {
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let ov = *tr.table_offsets.get(&pc).ok_or_else(|| format!("{:#x}: image table load {pc:#x} not translated", ins.pc))?;
+    let off = e(tr.b.load(u, None, ov, None, []))?;
+    let k5 = tr.u(5);
+    let raw = e(tr.b.shift_right_logical(u, None, off, k5))?;
+    let brow = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32;
+    let len = tr.sgpr_data(brow + super::TABLE_ROW_LEN)?;
+    let over = tr.sgpr_data(brow + super::TABLE_ROW_OVERFLOW)?;
+    let inr = e(tr.b.u_less_than(bt, None, raw, len))?;
+    let z = tr.u(0);
+    let safe = e(tr.b.select(u, None, inr, raw, z))?;
+    let fixed = tr.u(super::IMAGE_TABLE_LEN);
+    let in_fixed = e(tr.b.u_less_than(bt, None, safe, fixed))?;
+    let base = tr.u(row + super::IMAGE_TABLE_LEN * u32::from(compare));
+    let near = e(tr.b.i_add(u, None, base, safe))?;
+    // The entries past the fixed part: the pair's column starts `column * (len - IMAGE_TABLE_LEN)` after the overflow place.
+    let past = e(tr.b.i_sub(u, None, safe, fixed))?;
+    let n_over = e(tr.b.i_sub(u, None, len, fixed))?;
+    let column = tr.u(super::table_pair_over_column(&tr.pairs, k, compare));
+    let skip = e(tr.b.i_mul(u, None, n_over, column))?;
+    let far_at = e(tr.b.i_add(u, None, over, skip))?;
+    let far_at = e(tr.b.i_add(u, None, far_at, past))?;
+    let at = e(tr.b.select(u, None, in_fixed, near, far_at))?;
+    let at = tr.sgpr_index(at)?;
+    tr.sgpr_raw(at)
+}
+
 /// The slot and the class of the entry a lane selects in a table of no one class (`NumClass::Any`): the entry holds the index in
 /// its low [`super::TABLE_CLASS_SHIFT`] bits and the class (0 float, 1 sint, 2 uint) above them. Both are per lane (the lanes of a
 /// subgroup select their own entries): the index is non-uniform, and the class switch (`image`) runs each lane's own variant.
@@ -4355,7 +4421,8 @@ impl Layers {
 /// the rounded slice (a sample's float is rounded to nearest even, as the layer of a Vulkan array coordinate is; a load's is an
 /// integer) lies in `0..layers` of the bound view, `layers` read from the image at run time (`OpImageQuerySizeLod`), so one
 /// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
-/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
+/// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess; a lane on a null descriptor
+/// (no layers: an image table entry already named by its own hole) is not named twice. Cost: one size query, three
 /// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
 /// Returns the lane's in-range condition when the check is emitted: a store takes it as its write condition, so a lane the ring
 /// names writes nothing (the texel it would hit is one nothing defines) instead of relying on the device's out-of-bounds rule.
@@ -4394,6 +4461,11 @@ fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, vi
     let act = tr.active()?;
     let out = e(tr.b.logical_not(bt, None, in_range))?;
     let out = e(tr.b.logical_and(bt, None, out, act))?;
+    // A view of no layers is a null descriptor (robustness2 `nullDescriptor`: its size query returns 0; no image has fewer than one
+    // layer): a table entry the CPU left at the null slot, which the lane that selected it has already named (`table_entry`,
+    // `image_table_entry`). The guard names a slice outside an image there is, so it names nothing for no image.
+    let has_image = e(tr.b.i_not_equal(bt, None, layers, z))?;
+    let out = e(tr.b.logical_and(bt, None, out, has_image))?;
     let bits = tr.to_u(slice)?;
     let lu = tr.to_u(layers)?;
     tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))?;
@@ -4653,7 +4725,11 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
     if has_c && !depth && !manual_cmp && !get_lod {
         tr.warn(format!("{:#x}: depth comparison on a color {rdim:?} image (not emulated)", ins.pc));
     }
-    let sampler = tr.sampler_value(sidx, has_c && !manual_cmp && !get_lod)?;
+    let compare = has_c && !manual_cmp && !get_lod;
+    let sampler = match pair_sampler(tr, ins, sidx, compare)? {
+        Some(s) => s,
+        None => tr.sampler_value(sidx, compare)?,
+    };
     let si_ty = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
     if tr.plan.inst_res.get(&ins.pc).is_some_and(|&(r, _)| tr.image_tables.contains_key(&r)) {

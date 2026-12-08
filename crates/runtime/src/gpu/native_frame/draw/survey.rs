@@ -240,7 +240,13 @@ impl DrawLane {
                 match *item {
                     Item::Buffer { res, .. } | Item::Address { res } | Item::Formatted { res } => match io.buffer(res) {
                         Err(n) => out.push(Reason::own(n)),
-                        Ok((r, ..)) if r.len == 0 && !matches!(*item, Item::Address { .. }) => out.push(Reason::own(refusal::BUFFER_EMPTY)),
+                        // (A range with no byte in it: read by address it is the zero page's, every lane out of range, RDNA2 ISA 8.1, Table 35;
+                        // any other form binds the null descriptor where the device has one.)
+                        Ok((r, ..)) if r.len == 0 && !matches!(*item, Item::Address { .. }) => {
+                            if !self.dev.null_descriptors() {
+                                out.push(Reason::own(refusal::BUFFER_EMPTY));
+                            }
+                        }
                         Ok((r, ..)) if r.len == 0 => {}
                         Ok((r, ..)) => {
                             if let Err(n) = cx.io.arena.locate(r) {

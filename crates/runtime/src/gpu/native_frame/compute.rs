@@ -279,6 +279,9 @@ pub enum Lookup {
     Absent,
     /// The entry changed while it was read.
     Moving,
+    /// A shader object names the program but the game's registry would not register it: the refusal's name
+    /// (`draw::refusal::SHADER_PROGRAM_SIZE_OUT_OF_RANGE`, `SHADER_STAGE_WITHOUT_PROGRAM_REGISTER`).
+    Refused(&'static str),
 }
 
 pub trait ProgramRegistry: Send + Sync {
@@ -569,6 +572,10 @@ impl ComputeBook {
                 Err(refusal::PGM_UNREGISTERED)
             }
             Lookup::Moving => Err(refusal::PGM_REGISTRATION_MOVED),
+            Lookup::Refused(name) => {
+                self.cache.remove(&addr);
+                Err(name)
+            }
             Lookup::Registered { number, size } => {
                 if let Some(e) = self.cache.get_mut(&addr) {
                     if e.number == number {
@@ -989,6 +996,15 @@ pub(super) fn unbounded_cap(arena: &dyn Arena, base: u64) -> u64 {
 /// The span from the global base that contains every access of it.
 pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
+}
+
+/// The bytes a buffer V# is bound as: what its own range check bounds (`Vsharp::isa_bytes`), else, for a V# that checks no byte offset
+/// (OOB_SELECT 1 or 2 with records, RDNA2 ISA 8.1, Table 35) and is in the linear layout, the bytes from its base that the program's own
+/// address math reaches (`Resource::reach` of a buffer: SOFFSET, the instruction offset, the VGPR offset and the VGPR index times the V#'s stride that the
+/// analysis bounds, ISA 8.1.5, Buffer Addressing): the device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout has another
+/// address formula and gets no such bound; without a proof the result is None, as before.
+pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option<u64> {
+    v.isa_bytes().or_else(|| if v.unchecked() && !super::fmtbuf::swizzled(v) { res.reach(v.stride) } else { None })
 }
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
@@ -2104,12 +2120,7 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        // A V# that does not check the byte offset (`Vsharp::unchecked`) is bound by the bytes it states when the program reads
-                        // by address with the refusal ring: a lane outside them names itself (`ADDR_RANGE_UNCHECKED`) and is never given a
-                        // guessed byte. Without the ring there is no way to name the lane, and the V# stays refused.
-                        // (A texel buffer view's lane is named by the translated load too: the bind word's `FMT_UNCHECKED`.)
-                        let by_extent = v.unchecked() && bindless && addressed && cx.ring != 0;
-                        (v.base, if by_extent { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit())
+                        (v.base, buffer_bytes(&v, res), v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
@@ -2117,10 +2128,15 @@ impl SeamCompute {
                     // translated to append `global_out_of_extent` to the refusal ring for a lane whose offset leaves the arena run bound
                     // here (`translate::unproven_global`), so the run decides what the CPU holds instead of a guess of the span. The
                     // fixed layout has no ring: it keeps the refusal.
-                    let by_address = res.kind == ResKind::Global && size.is_none() && bindless && addressed && cx.ring != 0;
-                    // A pointer with no memory behind it in the arena (not even four bytes) holds no byte the engine can bind: its extent is
-                    // zero, every lane that reaches through it names itself to the ring (`global_out_of_extent`) and reads 0, and the range is
-                    // the zero page's (as an empty V#'s is). Nothing is guessed about what the console has there.
+                    // (A buffer V# that does not check the byte offset (`Vsharp::unchecked`, `isa_bytes` None; RDNA2 ISA 8.1, Table 35) takes the
+                    // same: the hardware reads memory past the bytes it states, so the run is what is bound, whatever the access form (a vector
+                    // or scalar access by address, a texel view's range), and the translation of a program with such a V# carries the ring,
+                    // `translate::buffer_ring`: a lane past the run names `buffer_unchecked_out_of_extent`, the address entry's kind word
+                    // `ADDR_RANGE_UNCHECKED` and the bind word's `FMT_UNCHECKED`.)
+                    let by_address = size.is_none() && bindless && addressed && cx.ring != 0 && (res.kind == ResKind::Global || tr::maybe_unchecked_buffer(res));
+                    // A pointer or a V# with no memory behind it in the arena (not even four bytes) holds no byte the engine can bind: its extent
+                    // is zero, every lane that reaches through it names itself to the ring (`global_out_of_extent`, `buffer_unchecked_out_of_extent`)
+                    // and reads 0, and the range is the zero page's (as an empty V#'s is). Nothing is guessed about what the console has there.
                     let size = if by_address && cx.io.arena.locate(GuestRange { base, len: 4 }).is_err() { Some(0) } else { size };
                     // The guess of the span stops where the memory stops being the arena's (a GPU image's base the save names): a lane
                     // past it names itself to the ring and reads 0, as past the run's end (`unbounded_cap`). Nothing before it is a
@@ -2153,6 +2169,11 @@ impl SeamCompute {
                                 match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), placed.range) {
                                     Some(pages) => swaps.extend(pages),
                                     None => {
+                                        // (Once per refused dispatch: the program and what bound the range, for the census.)
+                                        crate::warn!(
+                                            "native_frame: dispatch save hole {kind} at {base:#x} q{} #{} program {program:016x} resource {i} {:?} bound {} bytes ({})",
+                                            at.queue, at.seq, res.kind, placed.range.len, if size.is_some() { "the program's own address math or the V#'s range" } else { "the arena run behind the base" }
+                                        );
                                         notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
                                         // (Run, with the hole named; under `--run-all` it is also a taint, as any read of what the save does not prove.)
                                         if run_all {
@@ -2196,13 +2217,25 @@ impl SeamCompute {
                             // (Storage when the code stores through the resource: the translator's rule, `fmtplan::FormatPlan::texel_of`; every row
                             // of the resource is of that kind, which the row of the view's class is checked against below.)
                             let (_, storage) = f.texel_of(i).ok_or(Why::at(refusal::SPEC_DIFFERS, base))?;
-                            let buf = placed.buf.ok_or(Why::at(super::fmtbuf::refusal::TEXEL_RANGE_EMPTY, base))?;
+                            // (An empty range has no buffer: no view is made, the table's null slot is bound, `texel_view`.)
+                            let buf_offset = placed.buf.map_or(0, |b| b.offset);
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (bind, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf.offset).map_err(|n| Why::at(n, base))?;
+                            let (bind, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
+                                // (A texel buffer refusal names its V# and accesses once, where the dispatch is refused: the census gives the name only.)
+                                crate::info!(
+                                    "DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {}",
+                                    v.format,
+                                    v.dst_sel,
+                                    v.stride,
+                                    v.num_records,
+                                    mine.iter().map(|t| format!("{}{}{}{}", if t.store { "store" } else { "load" }, t.comps, t.own_format.map_or(String::new(), |f| format!("@fmt{f}")), if t.idxen { "" } else { "@noidx" })).collect::<Vec<_>>().join(",")
+                                );
+                                Why::at(n, base)
+                            })?;
                             // (The info block's stride and index limit words, as the shader's texel access reads them.)
-                            texel_words = Some((info.stride, info.index_scale, info.count));
+                            texel_words = Some((info.stride, info.index_scale, info.count, info.bound));
                             texel_back = info.back;
                             // The array of the view's class (a class the code says is the stored translation's only one); a class the code does
                             // not say is picked in the shader by the word the dispatch writes in the resource's bind block.
@@ -2227,9 +2260,11 @@ impl SeamCompute {
                         }
                         (Ok(_), _, true) => None,
                     };
-                    let (stride, limit, count) = texel_words.unwrap_or((stride, limit, placed.range.len.min(u32::MAX as u64) as u32));
-                    // A texel buffer's info block: the element's size, the count of elements, the index scale (`fmtbuf::TexelInfo`).
+                    let (stride, limit, count, held) = texel_words.map_or((stride, limit, placed.range.len.min(u32::MAX as u64) as u32, 0), |(a, b, c, d)| (a, b, c, d));
+                    // A texel buffer's info block: the elements an unchecked V# holds (`rdna::translate::FMT_UNCHECKED`, else 0), the element's
+                    // size, the count of elements, the index scale (`fmtbuf::TexelInfo`).
                     if texel_words.is_some() {
+                        block[info] = held;
                         block[info + 1] = stride;
                         block[info + 2] = count;
                         block[info + 3] = limit;
@@ -2642,13 +2677,19 @@ impl SeamCompute {
                     Bound::Buffer { res, binding, placed, back, texel: Some((view, class_word)), .. } => {
                         // A texel buffer view: the view of the V#'s range in the table (a request of a view already made is no descriptor write).
                         // A raw texel buffer has none: its bind word says so and the shader reads the range by its address.
+                        // (An empty range, `range` 0: slot 0 of the array, the null descriptor: reads 0, stores are dropped.)
                         if let Some((format, range)) = view {
-                            let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
-                            let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
-                            if slot.binding != *binding {
-                                return Err(Why::new(super::bindless::BINDING_DIFFERS));
-                            }
-                            block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                            let index = if *range == 0 {
+                                0
+                            } else {
+                                let buf = placed.buf.ok_or(Why::new(super::bindless::BINDING_DIFFERS))?;
+                                let slot = self.gpu.slot_texel(buf.buffer, buf.offset - *back, *range, *format, *binding).map_err(Why::new)?;
+                                if slot.binding != *binding {
+                                    return Err(Why::new(super::bindless::BINDING_DIFFERS));
+                                }
+                                slot.index
+                            };
+                            block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = index;
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = *class_word;
                     }

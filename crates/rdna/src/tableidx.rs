@@ -756,7 +756,7 @@ mod tests {
             let ptr = Ptr::User(0);
             let res = Resource {
                 kind: ResKind::ImageTable, dwords: vec![Prov::PtrLo(ptr.clone(), 0x10), Prov::PtrHi(ptr, 0x10)], written: false, read: true,
-                formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None,
+                formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None, proven_index: 0,
             };
             table_proven_extents_for_test(&code, res)
         };

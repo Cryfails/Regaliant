@@ -176,6 +176,19 @@ enum CaptureReadError<E> {
     Invalid(E),
 }
 
+/// What the header record is read through: the live capture's checked copy of guest memory (`CaptureReader`), or a saved
+/// frame's own memory (`saved_header_with`).
+pub(crate) trait MemRead {
+    /// Fills `out` from `addr`, or None when any byte of it cannot be read.
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()>;
+}
+
+impl MemRead for CaptureReader {
+    fn read(&mut self, addr: u64, bytes: &mut [u8]) -> Option<()> {
+        CaptureReader::read(self, addr, bytes)
+    }
+}
+
 struct CaptureReader {
     #[cfg(test)]
     site: CopySite,
@@ -650,8 +663,14 @@ impl NativeWitness {
 /// A saved frame (no game, lane F1): the header record of the shader object at `h`, read from the guest
 /// range the replay mapped, as `shader_created` reads it from the game after relocation. `program_lo` is the
 /// stage's program register (0xC8 for an NGG stage, 0x8 for a pixel stage).
-pub(super) fn saved_header(h: u64, program_lo: u32) -> Option<Vec<u8>> {
+pub(crate) fn saved_header(h: u64, program_lo: u32) -> Option<Vec<u8>> {
     Header::snapshot(h, program_lo).map(|header| header.bytes[..header.len].to_vec())
+}
+
+/// `saved_header` over the memory `reader` reads (a saved frame's host, no mapped copy of it): the same record from the same
+/// layout code (`Header::read`). None when any byte the record is made of cannot be read.
+pub(crate) fn saved_header_with(h: u64, program_lo: u32, reader: &mut impl MemRead) -> Option<Vec<u8>> {
+    Header::read(h, program_lo, reader).ok().map(|header| header.bytes[..header.len].to_vec())
 }
 
 /// A saved frame (no game, lane F2): the registration of the compute shader object at `h` (program `addr`,
@@ -673,7 +692,7 @@ impl Header {
         CopySite::HeaderSnapshot.read_with_retry(|reader| Self::read(h, program_lo, reader)).ok()
     }
 
-    fn read(h: u64, program_lo: u32, reader: &mut CaptureReader) -> Result<Self, ()> {
+    fn read(h: u64, program_lo: u32, reader: &mut impl MemRead) -> Result<Self, ()> {
         use crate::hle::libs::agc::shader::{CX_REGS, NUM_CX, NUM_SH, SH_REGS};
         let mut data = Self {
             len: 0x1e, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes),
@@ -702,7 +721,7 @@ impl Header {
 /// u16 at H+0x56, pointer H+0x38), as the game's interpolant-mapping call reads them.
 /// The array must lie inside the header's declared extent (u32 at H+0x40). Runs after
 /// relocation, so the pointer is absolute. Other stages and empty arrays add nothing.
-fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut CaptureReader) -> Result<usize, ()> {
+fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut impl MemRead) -> Result<usize, ()> {
     use crate::hle::libs::agc::shader::{INPUT_SEMANTICS, OUTPUT_SEMANTICS, TYPE};
     let at = |offset: u64| (offset - 0x40) as usize;
     let (count, field) = match bytes[at(TYPE)] {
@@ -3107,10 +3126,10 @@ mod tests {
     fn resource_write_bits_check_counts_differences_and_absence() {
         let witness = [Resource {
             kind: ResKind::Buffer, written: true, formatted: false, read: false, atomic: false,
-            extent: None, proven_extent: None, table: None, dwords: Vec::new(),
+            extent: None, proven_extent: None, proven_index: 0, table: None, dwords: Vec::new(),
         }, Resource {
             kind: ResKind::Global, written: false, formatted: false, read: true, atomic: false,
-            extent: None, proven_extent: None, table: None, dwords: Vec::new(),
+            extent: None, proven_extent: None, proven_index: 0, table: None, dwords: Vec::new(),
         }];
         let mut check = ResourceWriteCheck::default();
         assert_eq!(check.line(),

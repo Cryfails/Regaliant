@@ -230,7 +230,7 @@ impl SeamCompute {
                                 out.push(Reason::own(refusal::SPEC_DIFFERS));
                             }
                         }
-                        (v.base, v.isa_bytes())
+                        (v.base, super::buffer_bytes(&v, res))
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, super::global_extent(res))
                     };

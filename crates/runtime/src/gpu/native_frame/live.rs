@@ -26,6 +26,7 @@ use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink,
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::imagelife::ImageLife;
+use super::live_draw::{self, RenderLeaf};
 use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, Use, hole};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -537,18 +538,32 @@ pub struct SpineRecorder {
     recording: u64,
     /// Grows with each write the recorder was asked to order (`Recorder::write_epoch`).
     epoch: u64,
+    /// The gfx queue's rendering-instance leaf (L4). Nothing is recorded inside an instance but its draws: a barrier, a CP operation and a batch's
+    /// end end it first (`RenderLeaf::close_if` of this recorder's own command buffer; another queue's recorder never ends it).
+    leaf: Arc<RenderLeaf>,
 }
 
 impl SpineRecorder {
-    pub fn new(spine: Arc<Spine>, slot: usize, arena: Arc<LiveArena>, ops: Box<dyn CmdOps>) -> SpineRecorder {
+    pub fn new(spine: Arc<Spine>, slot: usize, arena: Arc<LiveArena>, ops: Box<dyn CmdOps>, leaf: Arc<RenderLeaf>) -> SpineRecorder {
         let ops: Arc<dyn CmdOps> = Arc::from(ops);
         // L3: the queue's images go back to their home layout as each of its batches closes (`imagelife`).
         arena.life().attach(slot, ops.clone());
         let a = arena.clone();
+        let l = leaf.clone();
         spine.set_batch_end(Box::new(move |slot, cmd| {
-            a.life().close_batch(slot, vk::CommandBuffer::from_raw(cmd));
+            let cb = vk::CommandBuffer::from_raw(cmd);
+            // (L4: an open rendering instance ends first. The barriers that return the images come after it, and so does vkEndCommandBuffer:
+            // VUID-vkEndCommandBuffer-commandBuffer-00060, "there must not be an active render pass instance".)
+            l.close_if(cb);
+            a.life().close_batch(slot, cb);
         }));
-        SpineRecorder { spine, slot, arena, ops, cb: vk::CommandBuffer::null(), hazards: Hazards::default(), failed: Cell::new(None), recording: 1, epoch: 0 }
+        SpineRecorder { spine, slot, arena, ops, cb: vk::CommandBuffer::null(), hazards: Hazards::default(), failed: Cell::new(None), recording: 1, epoch: 0, leaf }
+    }
+
+    /// Ends the rendering instance open in this recorder's command buffer, if there is one (one atomic load when none).
+    #[inline]
+    pub fn end_rendering(&self) {
+        self.leaf.close_if(self.cb);
     }
 
     /// The open batch's command buffer. A batch's first use begins with a memory barrier (an earlier batch's writes on this
@@ -584,6 +599,7 @@ impl SpineRecorder {
         let cb = self.begin()?;
         let (k, s, e) = self.key(&b);
         if self.hazards.note(k, s, e, u) {
+            self.leaf.close_if(cb);
             self.ops.barrier_all(cb);
         }
         if matches!(u, Use::Write | Use::TransferDst) {
@@ -599,6 +615,8 @@ impl SpineRecorder {
     /// Before a CP op: everything earlier has completed (see [`CmdOps::barrier_cp`]); nothing before it is a hazard now.
     fn order_cp(&mut self) -> Result<vk::CommandBuffer, &'static str> {
         let cb = self.begin().ok_or_else(|| self.failed.take().unwrap_or("live_no_command_buffer"))?;
+        // (A transfer command and the barrier before it are recorded outside a rendering instance: VUID-vkCmdCopyBuffer-renderpass and siblings.)
+        self.leaf.close_if(cb);
         self.ops.barrier_cp(cb);
         self.hazards.reset();
         Ok(cb)
@@ -640,6 +658,7 @@ impl Recorder for SpineRecorder {
         }
         let Some(cb) = self.begin() else { return };
         if let Some(s) = self.arena.life().enter(self.slot, image, aspect, u, self.spine.open_value(self.slot)) {
+            self.leaf.close_if(cb);
             self.ops.image_barrier(cb, image, aspect, s);
         }
     }
@@ -905,14 +924,50 @@ impl HoleSink for LiveHoles {
 // What the queues share, and one queue's consumers
 // ---------------------------------------------------------------------------------------------
 
-/// A draw the live engine does not run (the draw lane's skip path).
+/// The live draw lane: a draw it does not run (the draw lane's skip path) and, when it is a real lane, the draw it runs.
 pub trait DrawSkip {
     fn skip(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict;
+    /// Whether this lane runs draws (a fake in a test does not: every draw is skipped as `live_draw_not_run`).
+    fn runs(&self) -> bool {
+        false
+    }
+    /// Runs the draw on the gfx queue's recorder (L4).
+    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        self.skip(at, c, cx, name::LIVE_DRAW_NOT_RUN)
+    }
+    /// A dispatch on the gfx queue follows: the open rendering instance ends and the lane's state of the batch is dropped.
+    fn close(&mut self) {}
+    /// The gfx queue's flip.
+    fn flip(&mut self) {}
+    /// The rendering-instance leaf this lane's device shares with the gfx recorder.
+    fn leaf(&self) -> Option<Arc<RenderLeaf>> {
+        None
+    }
 }
 
 impl DrawSkip for DrawLane {
     fn skip(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
         self.not_run(at, c, cx, name)
+    }
+
+    fn runs(&self) -> bool {
+        true
+    }
+
+    fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        super::issue::seam::DrawConsumer::draw(self, at, c, cx)
+    }
+
+    fn close(&mut self) {
+        self.live_close();
+    }
+
+    fn flip(&mut self) {
+        self.live_flip();
+    }
+
+    fn leaf(&self) -> Option<Arc<RenderLeaf>> {
+        self.device_leaf()
     }
 }
 
@@ -950,6 +1005,10 @@ pub struct LiveShared {
     words: Arc<super::wordbook::WordBook>,
     /// The refused and skipped commands that made notes, by record sequence: what a STOP names (leaf lock, never held across a call).
     ring: Mutex<RefusedRing>,
+    /// The gfx queue's rendering-instance leaf (`live_draw`): shared with the draw lane's device and every queue's recorder.
+    leaf: Arc<RenderLeaf>,
+    /// Every draw is refused by this name before it reaches the lane (the queue families differ: `image_family_transfer_missing`).
+    draws_refused: Mutex<Option<&'static str>>,
 }
 
 /// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
@@ -1120,7 +1179,8 @@ static COPY_WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
         let words = arena.words.clone();
-        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words, ring: Mutex::new(RefusedRing::default()) })
+        let leaf = draw.leaf().unwrap_or_else(|| Arc::new(RenderLeaf::new(Box::new(|_| {}))));
+        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words, ring: Mutex::new(RefusedRing::default()), leaf, draws_refused: Mutex::new(None) })
     }
 
     /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
@@ -1162,7 +1222,11 @@ impl LiveShared {
         u.first = None;
         u.clear_log();
         g.0.fed = Fed::default();
+        // The draw lane's frame (L4): its instance and state are dropped (the batch ended at the flip) and its device moves to the next
+        // frame's resources, once the device has finished them.
+        g.0.draw.flip();
         self.words.flip();
+        note_flip_cost();
         had
     }
 
@@ -1315,6 +1379,8 @@ pub struct LiveQueue {
     gfx: bool,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
+    /// The gfx queue's present ring (`livepresent`); no use on another queue.
+    present: Mutex<super::livepresent::Presenter>,
 }
 
 /// Runs of adjacent ascending addresses of `words`: (address, values).
@@ -1416,6 +1482,17 @@ impl LiveCp for LiveQueue {
         done.map_err(|n| self.unrecorded(d, n))
     }
 
+    fn before_flip(&self, info: &FlipInfo) -> Option<super::livepresent::Ticket> {
+        // Only the gfx queue's flip, and only with a present worker to show the picture.
+        if !self.gfx || !super::present::started() {
+            return None;
+        }
+        let surface = self.shared.world().0.images.written(info.address);
+        let mut rec = self.rec.lock();
+        let t = self.present.lock().prepare(surface, info, &mut *rec, &self.shared.leaf);
+        t.ok()
+    }
+
     fn flip(&self) {
         if self.gfx && self.shared.flip() {
             self.holes.lock().note(name::UNRUN_UNKNOWN_EARLIER_FLIP, 1);
@@ -1444,6 +1521,8 @@ pub struct LiveDispatch {
     shared: Arc<LiveShared>,
     spine: Arc<Spine>,
     slot: usize,
+    /// The gfx queue's: a dispatch there ends the open rendering instance first (Vulkan, VUID-vkCmdDispatch-renderpass-10672).
+    gfx: bool,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
     consumer: SeamCompute,
@@ -1455,9 +1534,13 @@ unsafe impl Send for LiveDispatch {}
 
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
+        let t0 = std::time::Instant::now();
         let sh = self.shared.clone();
         let mut g = sh.world();
-        let Inner { images, unrun, .. } = &mut g.0;
+        let Inner { images, unrun, draw, .. } = &mut g.0;
+        if self.gfx {
+            draw.close();
+        }
         unrun.cmd = at.seq;
         let mut rec = self.rec.lock();
         let mut holes = LiveHoles::new(self.holes.clone());
@@ -1468,6 +1551,7 @@ impl DispatchSink for LiveDispatch {
         if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
             sh.ring_put(fed, self.slot, Some(at), program, holes.1.as_ref(), "dispatch_not_run");
         }
+        FLIP_DISPATCH_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         verdict
     }
 
@@ -1486,15 +1570,24 @@ impl DispatchSink for LiveDispatch {
     }
 }
 
-/// The reader's command hook: a draw is not run in slice 1 (its writes go on the unrun book, the hole is
-/// `live_draw_not_run`). A dispatch is the compute book's.
+/// The reader's command hook: a draw goes to the live draw lane (L4), which records it on the gfx queue's recorder; a draw the lane
+/// does not run is skipped by name (its writes go on the unrun book: `live_draw_not_run` with a fake lane, `draw_not_on_graphics_queue`
+/// on another queue, `image_family_transfer_missing` when compute has its own queue family). A dispatch is the compute book's.
 pub struct LiveDraws {
     shared: Arc<LiveShared>,
     spine: Arc<Spine>,
     slot: usize,
+    gfx: bool,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
 }
+
+/// Draws the live lane ran, and the ones it refused or skipped (by name: the holes of the status row), since the process began.
+static DRAWS_DONE: AtomicU64 = AtomicU64::new(0);
+static DRAWS_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// The gfx reader's time in the draw hook and in its dispatches since the last flip (ns), taken at the flip into `FLIPS`.
+static FLIP_DRAW_NS: AtomicU64 = AtomicU64::new(0);
+static FLIP_DISPATCH_NS: AtomicU64 = AtomicU64::new(0);
 
 impl CommandHook for LiveDraws {
     fn command(&mut self, c: &CommandCtx<'_>) {
@@ -1502,6 +1595,7 @@ impl CommandHook for LiveDraws {
         if matches!(c.opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) {
             return;
         }
+        let t0 = std::time::Instant::now();
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         let sh = self.shared.clone();
         let mut g = sh.world();
@@ -1510,10 +1604,33 @@ impl CommandHook for LiveDraws {
         let mut rec = self.rec.lock();
         let mut holes = LiveHoles::new(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
-        draw.skip(&at, c, &mut cx, name::LIVE_DRAW_NOT_RUN);
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
-            sh.ring_put(fed, self.slot, Some(&at), 0, holes.1.as_ref(), name::LIVE_DRAW_NOT_RUN);
+        // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
+        let refused = if !draw.runs() {
+            Some(name::LIVE_DRAW_NOT_RUN)
+        } else if let Some(n) = *sh.draws_refused.lock() {
+            Some(n)
+        } else if !self.gfx {
+            Some(live_draw::name::DRAW_NOT_ON_GRAPHICS_QUEUE)
+        } else {
+            None
+        };
+        let (verdict, fallback) = match refused {
+            Some(n) => (draw.skip(&at, c, &mut cx, n), n),
+            None => (draw.run(&at, c, &mut cx), "draw_refused"),
+        };
+        let fallback = match verdict {
+            Verdict::Skip(n) | Verdict::SkipDetail(n, _) => n,
+            Verdict::Done => fallback,
+        };
+        if verdict == Verdict::Done {
+            DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            DRAWS_REFUSED.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+            sh.ring_put(fed, self.slot, Some(&at), 0, holes.1.as_ref(), fallback);
+        }
+        FLIP_DRAW_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -1521,11 +1638,11 @@ impl CommandHook for LiveDraws {
 pub fn queue_parts(
     shared: Arc<LiveShared>, spine: Arc<Spine>, slot: usize, gfx: bool, slots: Arc<dyn ComputeSlotSource>, ops: Box<dyn CmdOps>, gpu: Box<dyn CsGpu>,
 ) -> (Arc<LiveQueue>, LiveDispatch, LiveDraws) {
-    let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops)));
+    let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops, shared.leaf.clone())));
     let holes = Arc::new(Mutex::new(HoleLog::default()));
-    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone() });
-    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu) };
-    let draws = LiveDraws { shared, spine, slot, rec, holes };
+    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))) });
+    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu) };
+    let draws = LiveDraws { shared, spine, slot, gfx, rec, holes };
     (queue, dispatch, draws)
 }
 
@@ -1549,6 +1666,9 @@ impl Host for GuardHost {
     }
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.inner.mapped(a, len)
+    }
+    fn display(&self, index: i32) -> Option<FlipInfo> {
+        self.inner.display(index)
     }
     fn check_read(&self, a: u64, len: u64, hole: &'static str) -> bool {
         if self.arena.gpu_written(GuestRange { base: a, len }) {
@@ -2175,6 +2295,64 @@ fn end_session(report: &str) -> ! {
 /// The live store (its miss log counts go on the status row).
 static STORE: OnceLock<Arc<super::savedstore::SavedStore>> = OnceLock::new();
 
+/// What one gfx flip cost (G307 item 4): the reader's time in its draws and in its dispatches (the world lock's wait included, it is
+/// the lock the time is spent under), the time every queue waited for the world lock, and the time since the flip before.
+#[derive(Clone, Copy)]
+struct FlipCost {
+    draw_ns: u64,
+    dispatch_ns: u64,
+    world_wait_us: u64,
+    interval_us: u64,
+}
+
+/// The flips' costs (the most `COST_CAP`), the time of the last flip, and the world wait counted at it.
+static FLIP_COSTS: Mutex<(Vec<FlipCost>, Option<std::time::Instant>, u64)> = Mutex::new((Vec::new(), None, 0));
+const COST_CAP: usize = 1 << 15;
+
+/// At the gfx queue's flip: four relaxed loads and swaps, one clock read, one push under a leaf lock.
+fn note_flip_cost() {
+    let now = std::time::Instant::now();
+    let wait = WORLD_WAIT_US.load(Ordering::Relaxed);
+    let (draw_ns, dispatch_ns) = (FLIP_DRAW_NS.swap(0, Ordering::Relaxed), FLIP_DISPATCH_NS.swap(0, Ordering::Relaxed));
+    let mut g = FLIP_COSTS.lock();
+    let interval_us = g.1.map_or(0, |t| now.duration_since(t).as_micros() as u64);
+    let world_wait_us = wait.saturating_sub(g.2);
+    g.1 = Some(now);
+    g.2 = wait;
+    if g.0.len() < COST_CAP {
+        g.0.push(FlipCost { draw_ns, dispatch_ns, world_wait_us, interval_us });
+    }
+}
+
+/// (mean, median, p99) of `v` (unsorted); zeros for none.
+fn stats3(mut v: Vec<u64>) -> (f64, u64, u64) {
+    if v.is_empty() {
+        return (0.0, 0, 0);
+    }
+    v.sort_unstable();
+    let mean = v.iter().sum::<u64>() as f64 / v.len() as f64;
+    (mean, v[v.len() / 2], v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)])
+}
+
+/// The cost per flip row part: CPU ms per flip of the draws and of the dispatches (mean, p99), the world-lock wait per flip, the flip interval.
+fn cost_row() -> String {
+    let g = FLIP_COSTS.lock();
+    let n = g.0.len();
+    let ms = |v: Vec<u64>, per: f64| {
+        let (mean, _, p99) = stats3(v);
+        (mean / per, p99 as f64 / per)
+    };
+    let (dm, dp) = ms(g.0.iter().map(|c| c.draw_ns).collect(), 1e6);
+    let (sm, sp) = ms(g.0.iter().map(|c| c.dispatch_ns).collect(), 1e6);
+    let (wm, wp) = ms(g.0.iter().map(|c| c.world_wait_us).collect(), 1e3);
+    let (_, imed, ip99) = stats3(g.0.iter().skip(1).map(|c| c.interval_us).collect());
+    format!(
+        "flips_costed={n} draw_ms_per_flip_mean={dm:.3} draw_ms_per_flip_p99={dp:.3} dispatch_ms_per_flip_mean={sm:.3} dispatch_ms_per_flip_p99={sp:.3} world_wait_ms_per_flip_mean={wm:.3} world_wait_ms_per_flip_p99={wp:.3} flip_interval_ms_median={:.3} flip_interval_ms_p99={:.3}",
+        imed as f64 / 1e3,
+        ip99 as f64 / 1e3
+    )
+}
+
 /// The `NFRAME LIVE` status row, once the engine is installed.
 pub fn row() -> Option<String> {
     let misses = STORE.get().and_then(|s| s.miss_counts()).map(|(g, c)| format!(" store_refused_graphics={g} store_refused_compute={c}")).unwrap_or_default();
@@ -2185,7 +2363,7 @@ pub fn row() -> Option<String> {
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
     let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe)
+    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed)) + &live_draw::row() + " " + &super::livepresent::row() + " " + &cost_row())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2230,12 +2408,24 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
     let arena = Arc::new(LiveArena::new(host, windows, spine.clone()));
-    let draw = DrawLane::live_shared_mapped().map_err(|e| format!("draw lane: {e}"))?;
+    // L4: compute on its own queue family needs an ownership transfer or concurrent sharing the engine's images do not have yet: every draw is
+    // refused by name then (`image_family_transfer_missing`) and the lane stays the one that runs none.
+    let split = crate::gpu::vk::try_ctx().is_some_and(|c| c.compute.as_ref().is_some_and(|k| k.family != c.queue_family));
+    let draw = if split {
+        DrawLane::live_shared_mapped()
+    } else {
+        // (The gfx queue is slot 0 of the spine, `Spine::attach`.)
+        DrawLane::live_engine(Arc::new(RenderLeaf::vk()), Box::new(live_draw::SpineTimeline { spine: spine.clone(), slot: 0 }))
+    }
+    .map_err(|e| format!("draw lane: {e}"))?;
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
     GONE_ON.store(true, Ordering::Release);
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Box::new(draw));
+    if split {
+        *shared.draws_refused.lock() = Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING);
+    }
     // The device side of a batch ends in a host barrier, and WRITE_DATA waits for the GPU work ahead of it.
     super::submit::device::set_host_barrier(true);
     spine.set_live();
@@ -2452,11 +2642,32 @@ mod tests {
         }
     }
 
-    struct NoDraw;
+    /// A draw lane that runs nothing: every draw is skipped by the name it is given. `runs`: it says it runs draws (then a draw that gets
+    /// here is `run`, which is counted and refused as `fake_run`).
+    struct NoDraw {
+        leaf: Arc<RenderLeaf>,
+        closed: Arc<AtomicU64>,
+        skipped: Arc<Mutex<Vec<&'static str>>>,
+        runs: bool,
+    }
 
     impl DrawSkip for NoDraw {
         fn skip(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
+            self.skipped.lock().push(name);
             Verdict::Skip(name)
+        }
+        fn runs(&self) -> bool {
+            self.runs
+        }
+        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+            self.skipped.lock().push("fake_run");
+            Verdict::Skip("fake_run")
+        }
+        fn close(&mut self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+        fn leaf(&self) -> Option<Arc<RenderLeaf>> {
+            Some(self.leaf.clone())
         }
     }
 
@@ -2535,10 +2746,20 @@ mod tests {
         dispatch: Mutex<LiveDispatch>,
         log: Log,
         slot: usize,
+        /// The gfx queue's rendering-instance leaf: its end is logged on the command buffer it ended in, as `end_rendering`.
+        leaf: Arc<RenderLeaf>,
+        /// Dispatches that closed the draw lane, the draws it was given by name, and the draws hook of the gfx queue.
+        closed: Arc<AtomicU64>,
+        skipped: Arc<Mutex<Vec<&'static str>>>,
+        draws: Mutex<LiveDraws>,
     }
 
     impl Rig {
         fn new(live: bool) -> Rig {
+            Rig::with(live, false)
+        }
+
+        fn with(live: bool, runs: bool) -> Rig {
             let fake = Arc::new(Fake::default());
             let host = Arc::new(SparseHost::new());
             *fake.mem.lock() = Some(host.clone());
@@ -2548,11 +2769,15 @@ mod tests {
             }
             let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
             let arena = Arc::new(LiveArena::new(host.clone(), Arc::new(OneWindow), spine.clone()));
-            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages), Box::new(NoDraw));
             let log: Log = Arc::new(Mutex::new(Vec::new()));
+            let ended = log.clone();
+            let leaf = Arc::new(RenderLeaf::new(Box::new(move |cb| ended.lock().push((cb.as_raw(), "end_rendering".into())))));
+            let (closed, skipped) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::new())));
+            let draw = NoDraw { leaf: leaf.clone(), closed: closed.clone(), skipped: skipped.clone(), runs };
+            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages), Box::new(draw));
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
-            let (queue, dispatch, _draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
-            Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot }
+            let (queue, dispatch, draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
+            Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot, leaf, closed, skipped, draws: Mutex::new(draws) }
         }
 
         fn buf(&self, addr: u64, len: u64) -> BufRef {
@@ -3061,7 +3286,7 @@ mod tests {
     fn second_queue(r: &Rig) -> (usize, SpineRecorder) {
         let slot = r.spine.attach(7, "acb").unwrap();
         assert_ne!(slot, r.slot);
-        (slot, SpineRecorder::new(r.spine.clone(), slot, r.arena.clone(), Box::new(LogOps(r.log.clone(), r.fake.clone()))))
+        (slot, SpineRecorder::new(r.spine.clone(), slot, r.arena.clone(), Box::new(LogOps(r.log.clone(), r.fake.clone())), r.leaf.clone()))
     }
 
     /// The commands of the batch queue `slot` submitted with `value`.
@@ -3189,5 +3414,151 @@ mod tests {
     fn live_draws_are_named_not_run() {
         assert_eq!(name::LIVE_DRAW_NOT_RUN, "live_draw_not_run");
         assert_eq!(name::LIVE_NO_READ_BACK, "live_no_read_back");
+    }
+
+    // ---- L4: live draws and the rendering-instance leaf ----
+
+    fn index_of(ops: &[String], what: &str) -> usize {
+        ops.iter().position(|o| o.starts_with(what)).unwrap_or_else(|| panic!("{what} missing from {ops:?}"))
+    }
+
+    #[test]
+    fn live_draw_a_cp_write_ends_the_rendering_instance_before_its_barrier() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let value = r.spine.open_value(r.slot);
+        let cb = r.queue.rec.lock().cmd();
+        r.leaf.begin(cb);
+        assert!(r.leaf.is_open(cb));
+        // A CP write (and a copy, and a fill) cannot be recorded inside a rendering instance (VUID-vkCmdCopyBuffer-renderpass and siblings).
+        assert_eq!(r.queue.stream_words(&[(a + 0x4000, 7)], None).unwrap().recorded, 1);
+        assert!(!r.leaf.is_open(cb), "the instance ended");
+        r.spine.flush(r.slot).unwrap();
+        let ops = r.ops_of(value);
+        assert!(index_of(&ops, "end_rendering") < index_of(&ops, "barrier_cp"), "{ops:?}");
+        assert!(index_of(&ops, "barrier_cp") < index_of(&ops, "update"), "{ops:?}");
+        // The copy and the fill do the same.
+        let cb = r.queue.rec.lock().cmd();
+        r.leaf.begin(cb);
+        r.queue.rec.lock().cp_copy(r.buf(a + 0x1000, 0x40), r.buf(a + 0x2000, 0x40)).unwrap();
+        assert!(!r.leaf.is_open(cb));
+        r.leaf.begin(cb);
+        r.queue.rec.lock().cp_fill(r.buf(a + 0x3000, 0x40), 1).unwrap();
+        assert!(!r.leaf.is_open(cb));
+    }
+
+    #[test]
+    fn live_draw_a_batch_end_ends_the_instance_before_the_end_of_the_command_buffer() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let value = r.spine.open_value(r.slot);
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        let cb = r.queue.rec.lock().cmd();
+        r.leaf.begin(cb);
+        // The batch closes (a flip, a label, another queue's wait): the instance ends first (VUID-vkEndCommandBuffer-commandBuffer-00060).
+        r.spine.flush(r.slot).unwrap();
+        assert!(!r.leaf.is_open(cb));
+        let ops = r.ops_of(value);
+        assert_eq!(ops.last().map(String::as_str), Some("end_rendering"), "the instance is the last thing the command buffer was given: {ops:?}");
+        assert_eq!(r.leaf.ended(), 1);
+    }
+
+    #[test]
+    fn live_draw_a_barrier_ends_the_instance_and_a_nothing_to_do_use_does_not() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        let value = r.spine.open_value(r.slot);
+        let cb = r.queue.rec.lock().cmd();
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        r.leaf.begin(cb);
+        // A read of a range nothing wrote needs no barrier: the instance goes on.
+        r.queue.rec.lock().buffer_use(r.buf(a + 0x1000, 0x80), Use::Read);
+        assert!(r.leaf.is_open(cb));
+        // A read of the range written needs a barrier: the instance ends before it.
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Read);
+        assert!(!r.leaf.is_open(cb));
+        r.spine.flush(r.slot).unwrap();
+        let ops = r.ops_of(value);
+        let first = index_of(&ops, "end_rendering");
+        assert_eq!(ops.iter().filter(|o| *o == "barrier_all").count(), 2, "{ops:?}");
+        assert!(ops[..first].iter().filter(|o| *o == "barrier_all").count() == 1 && ops[first + 1] == "barrier_all", "the barrier for the second use follows the end: {ops:?}");
+    }
+
+    #[test]
+    fn live_draw_another_queues_recorder_never_ends_the_gfx_instance() {
+        let r = Rig::new(true);
+        let gfx_cb = r.queue.rec.lock().cmd();
+        r.leaf.begin(gfx_cb);
+        let (slot2, mut rec2) = second_queue(&r);
+        let a = BASE + 0x1000;
+        // The second queue's own CP op and barrier are in its own command buffer: the gfx instance stays open.
+        rec2.cp_fill(r.buf(a + 0x3000, 0x40), 1).unwrap();
+        rec2.buffer_use(r.buf(a + 0x3000, 0x40), Use::Read);
+        assert_ne!(rec2.cb, gfx_cb);
+        assert!(r.leaf.is_open(gfx_cb));
+        let _ = slot2;
+    }
+
+    #[test]
+    fn live_draw_a_dispatch_on_the_gfx_queue_closes_the_draw_lane_and_another_queues_does_not() {
+        let r = Rig::new(true);
+        let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        assert_eq!(r.closed.load(Ordering::SeqCst), 0);
+        let v = r.dispatch.lock().dispatch(&at, &d, 0xd07cc984c3426d63, &Regs::new());
+        assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
+        assert_eq!(r.closed.load(Ordering::SeqCst), 1, "the open rendering instance and the lane's batch state are dropped before a dispatch");
+        // A dispatch of a queue that is not gfx records in its own batch: the draw lane is not touched.
+        let r2 = Rig::new(true);
+        let slot2 = r2.spine.attach(7, "acb").unwrap();
+        let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+        let (_q, dispatch2, _d) = queue_parts(r2.queue.shared.clone(), r2.spine.clone(), slot2, false, Arc::new(NoSlots), Box::new(LogOps(r2.log.clone(), r2.fake.clone())), Box::new(ring));
+        let mut dispatch2 = dispatch2;
+        let at2 = At { queue: 7, submit: 3, packet: 0x500, seq: 8 };
+        let _ = dispatch2.dispatch(&at2, &d, 0xd07cc984c3426d63, &Regs::new());
+        assert_eq!(r2.closed.load(Ordering::SeqCst), 0);
+    }
+
+    fn command_ctx<'a>(regs: &'a Regs, queue: u32, seq: u64) -> CommandCtx<'a> {
+        CommandCtx {
+            queue,
+            submit: 1,
+            seq,
+            opcode: crate::hle::libs::agc_cmd::op::DRAW_INDEX_AUTO,
+            at: 0x2000,
+            payload: &[3, 2],
+            regs,
+            index_base: 0,
+            index_count: 0,
+            draw_indirect_base: 0,
+            dispatch_indirect_base: 0,
+            bases_unknown: 0,
+            num_instances: 1,
+            predicated: false,
+        }
+    }
+
+    #[test]
+    fn live_draw_a_draw_goes_to_the_lane_on_the_gfx_queue_and_is_refused_by_name_elsewhere() {
+        let regs = Regs::new();
+        // A lane that does not run draws (a fake): the slice-1 name, as before.
+        let r = Rig::new(true);
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        assert_eq!(*r.skipped.lock(), vec![name::LIVE_DRAW_NOT_RUN]);
+        // A lane that runs: the gfx queue's draw is its `run`.
+        let r = Rig::with(true, true);
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        assert_eq!(*r.skipped.lock(), vec!["fake_run"]);
+        // Another queue's draw is refused by name and never reaches the lane's run.
+        let slot2 = r.spine.attach(7, "acb").unwrap();
+        let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+        let (_q, _d, draws2) = queue_parts(r.queue.shared.clone(), r.spine.clone(), slot2, false, Arc::new(NoSlots), Box::new(LogOps(r.log.clone(), r.fake.clone())), Box::new(ring));
+        let mut draws2 = draws2;
+        draws2.command(&command_ctx(&regs, 7, 2));
+        assert_eq!(*r.skipped.lock(), vec!["fake_run", live_draw::name::DRAW_NOT_ON_GRAPHICS_QUEUE]);
+        // Compute on its own queue family: every draw is refused by name (`image_family_transfer_missing`).
+        *r.queue.shared.draws_refused.lock() = Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING);
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 3));
+        assert_eq!(r.skipped.lock().last().copied(), Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING));
     }
 }

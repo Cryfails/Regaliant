@@ -546,6 +546,7 @@ impl ControlPoll {
 ///   convars                  the PC settings' title console variables and their values
 ///   convar <name> <value>    one of them set (`title`: the title's own again; tests)
 ///   shot <name>              screenshot of the next presented flip -> <name>.png (the run directory)
+///   nshot <n> <path>         the native present image of the n-th flip from now -> <path> (PNG; live native frame)
 ///   burst <name> <n> [x y w h] [half]  shots of the next n flips, each one (cropped, at half size) -> <name>_NNN.png
 ///   dump                     dump all GPU images at the next flip
 ///   trace                    log every draw/dispatch of an upcoming flip (FRAME lines)
@@ -852,6 +853,18 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 // with DS_CAMDEBUG=1, its rigs.
                 info!("cam: {}", camhook::describe());
                 Ok(())
+            }
+            "nshot" => {
+                // `nshot <n> <path>`: the native present image (the live engine's copy of the display buffer) of the n-th flip the
+                // present worker shows from now, as a PNG at `path` (test side: the worker writes it, never the reader).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                match parts.next() {
+                    Some(path) => {
+                        gpu::native_frame::livepresent::arm_nshot(n, std::path::PathBuf::from(path));
+                        Ok(())
+                    }
+                    None => Err("nshot <n> <path>".to_string()),
+                }
             }
             "wshot" => {
                 // The next presented frame as the window shows it

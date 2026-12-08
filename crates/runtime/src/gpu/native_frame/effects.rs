@@ -107,6 +107,11 @@ pub trait Host: Send + Sync {
     fn eop(&self, ctx: u32);
     /// A flip packet reached: queued at the video-out port, shown at its next flip time.
     fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32>;
+    /// The display buffer `index` names, as the video-out port holds it now (before the flip is queued): what a live engine copies at the
+    /// flip. None: the port knows no such buffer (or this host has none).
+    fn display(&self, _index: i32) -> Option<FlipInfo> {
+        None
+    }
     /// Whether the display buffer is scanned out or queued.
     fn display_busy(&self, handle: i32, index: i32) -> bool;
     /// The process's flip count after this flip.
@@ -151,6 +156,11 @@ pub trait LiveCp: Send + Sync {
     fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<(), &'static str>;
     /// A fill of guest memory with `value` in the stream (DMA_DATA). Err: not recorded (named).
     fn fill(&self, dst: u64, value: u32, bytes: u64) -> Result<(), &'static str>;
+    /// The queue's FLIP packet is about to close its batch (L4): the display buffer `info` names is copied into the present ring in this
+    /// batch. The ticket names the image the sink's present shows; None: no picture of this flip (named and counted by the live present).
+    fn before_flip(&self, _info: &FlipInfo) -> Option<super::livepresent::Ticket> {
+        None
+    }
     /// The queue's FLIP packet was reached (its batch is closed and submitted).
     fn flip(&self) {}
     /// A title submission was walked: the holes the live consumers named since the last one are the reader's refusals by name.
@@ -260,6 +270,11 @@ impl Host for LiveHost {
             info.pixel_format = a.pixel_format;
         }
         Ok(info)
+    }
+
+    fn display(&self, index: i32) -> Option<FlipInfo> {
+        let (b, a) = crate::hle::libs::videoout::display_buffer(index)?;
+        Some(FlipInfo { display_ordinal: 0, address: b.addr, width: a.width, height: a.height, pitch: a.pitch, pixel_format: a.pixel_format })
     }
 
     fn display_busy(&self, handle: i32, index: i32) -> bool {
@@ -1018,6 +1033,12 @@ impl Reader {
         let index = a(1) as i32;
         let arg = addr64(a(3), a(4)) as i64;
         self.counts.flips += 1;
+        let host = self.host.clone();
+        // L4: the flip's picture is copied in the batch this flip closes (nothing without a live engine and a present worker).
+        let ticket = match &self.live {
+            Some(l) => host.display(index).and_then(|info| l.before_flip(&info)),
+            None => None,
+        };
         if let Some((s, slot)) = self.spine.clone() {
             // Lane S: the flip closes the queue's batch and submits everything it holds (the present follows on the same queue).
             if let Err(Stop(n)) = s.at_flip(slot) {
@@ -1028,7 +1049,6 @@ impl Reader {
         if let Some(l) = &self.live {
             l.flip();
         }
-        let host = self.host.clone();
         let mut r = host.flip(handle, index, arg);
         if r == Err(ERR_FLIP_QUEUE_FULL) {
             if !self.spine_before_block() {
@@ -1062,7 +1082,7 @@ impl Reader {
                     None => super::current_sink(),
                 };
                 super::note_flip_call();
-                sink.flip(ordinal, info.address, info.width, info.height, info.pixel_format as u32);
+                sink.flip_with(ordinal, info.address, info.width, info.height, info.pixel_format as u32, ticket);
             }
             Err(error) => {
                 if self.skips.count(name::FLIP_FAILED) < 4 {

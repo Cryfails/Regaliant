@@ -41,6 +41,8 @@ pub mod images;
 pub mod gpudetile;
 pub mod issue;
 pub mod live;
+pub mod live_draw;
+pub(crate) mod livepresent;
 pub(crate) mod importrule;
 pub mod memstat;
 pub mod metaclear;
@@ -140,6 +142,11 @@ fn boot_line(result: &Result<bool, String>, took: std::time::Duration) {
 /// pixel format code. It must return at once (the reader never waits for the display).
 pub trait FlipSink: Send + Sync {
     fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32);
+    /// `flip`, with the native present image the live engine copied the display buffer into (L4: `livepresent`); None: no picture was
+    /// made for this flip. A sink that does not show native images ignores the ticket.
+    fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, _ticket: Option<livepresent::Ticket>) {
+        self.flip(ordinal, address, width, height, format);
+    }
 }
 
 struct NoSink;

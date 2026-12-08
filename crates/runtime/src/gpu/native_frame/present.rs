@@ -56,6 +56,8 @@ pub(crate) struct Flip {
     pub width: u32,
     pub height: u32,
     pub format: u32,
+    /// The native image the live engine copied the display buffer into at this flip (`livepresent`), if it did.
+    pub ticket: Option<super::livepresent::Ticket>,
 }
 
 impl Flip {
@@ -261,8 +263,12 @@ impl PresentSink {
 
 impl FlipSink for PresentSink {
     fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32) {
+        self.flip_with(ordinal, address, width, height, format, None);
+    }
+
+    fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, ticket: Option<super::livepresent::Ticket>) {
         note_flip();
-        if self.mailbox.post(Flip { ordinal, address, width, height, format }) {
+        if self.mailbox.post(Flip { ordinal, address, width, height, format, ticket }) {
             note_dropped();
         }
     }
@@ -408,7 +414,7 @@ mod tests {
     #[test]
     fn mailbox_is_latest_wins_and_closes_after_draining() {
         let mb = Mailbox::new();
-        let f = |n| Flip { ordinal: n, address: 0, width: 4, height: 4, format: 0 };
+        let f = |n| Flip { ordinal: n, address: 0, width: 4, height: 4, format: 0, ticket: None };
         assert!(!mb.post(f(1)));
         assert!(mb.post(f(2)));
         mb.close();
@@ -418,7 +424,7 @@ mod tests {
 
     #[test]
     fn display_size_limits() {
-        let f = |w, h| Flip { ordinal: 0, address: 0, width: w, height: h, format: 0 };
+        let f = |w, h| Flip { ordinal: 0, address: 0, width: w, height: h, format: 0, ticket: None };
         assert!(f(1920, 1080).sized());
         assert!(f(3840, 2160).sized());
         assert!(!f(0, 1080).sized());

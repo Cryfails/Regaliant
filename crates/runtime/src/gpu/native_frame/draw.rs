@@ -75,6 +75,11 @@ use rdna::translate::{self as tr, BindingKind};
 pub mod refusal {
     pub const DRAW_OPCODE_UNSUPPORTED: &str = "draw_opcode_unsupported";
     pub const DRAW_PREDICATED: &str = "draw_predicated_unproven";
+    /// A live engine: the batch the draw records into closed while its image uses were declared (another queue's image had to be
+    /// waited for), twice running. Vulkan (`vkEndCommandBuffer`): nothing is recorded into an ended command buffer.
+    pub const DRAW_BATCH_SPLIT: &str = "draw_batch_split";
+    /// A live engine: the queue could not give a command buffer for the draw (its ring stayed full, or the device is lost).
+    pub const DRAW_NO_COMMAND_BUFFER: &str = "draw_no_command_buffer";
     pub const DRAW_INSTANCES: &str = "draw_instances_unsupported";
     pub const STAGE_PREPARE_FAILED: &str = "stage_prepare_failed";
     /// A stage address whose code hashed to another value in an earlier frame of the session: the registration the
@@ -854,6 +859,24 @@ pub trait DrawDevice {
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
+    /// Whether the rendering instance this device began in `cb` is still open. A live engine ends an instance from outside the draw
+    /// lane (a batch end, a CP operation, an image barrier: none can be recorded inside one), so the lane's own `rendering` flag can
+    /// be stale; the replay's device never ends one but through the lane, and always answers true.
+    fn rendering_open(&self, _cb: vk::CommandBuffer) -> bool {
+        true
+    }
+    /// A draw is about to be prepared: nothing of it is recorded yet and no command buffer is held. A live engine rotates its
+    /// per-frame resources here (`live_draw`), or refuses the draw by name when the next set is still in use by the device.
+    fn draw_start(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    /// A live engine's flip: the device moves to the next frame's resources, once the device is done with them (nothing for the
+    /// replay's device, which starts over in `begin_frame`).
+    fn flipped(&mut self) {}
+    /// The rendering-instance leaf a live device shares with its queue's recorder (`live_draw::RenderLeaf`).
+    fn leaf(&self) -> Option<Arc<super::live_draw::RenderLeaf>> {
+        None
+    }
     /// The state commands from `old` to `new`.
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState);
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>);
@@ -950,6 +973,8 @@ pub trait DrawDevice {
 
 /// Bytes of the SGPR data ring: a draw's stages take a few KiB each.
 const RING_BYTES: u64 = 16 << 20;
+/// A live segment is started over at a draw's start once more than this of its data ring is used (three quarters).
+const RING_PRESSED: u64 = RING_BYTES / 4 * 3;
 /// SPI_SHADER_USER_DATA_GS_0 as a draw packet's location field names it: its dword offset from the SH register base
 /// (the offset a SET_SH_REG of it carries). The GS stage has 32 user words from there; an NGG draw's vertex stage is it.
 const GS_USER_DATA: u32 = 0x8C;
@@ -1015,6 +1040,13 @@ impl VkDraw {
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None })
+    }
+}
+
+impl VkDraw {
+    /// Whether more than three quarters of a ring this device fills is used (`live_draw::Segment`): two compares.
+    pub(super) fn ring_pressed(&self) -> bool {
+        self.used > RING_PRESSED || self.resolver.pressed()
     }
 }
 
@@ -2165,6 +2197,9 @@ fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::Ima
 /// One open rendering instance and what its draws have declared and resolved.
 struct Group {
     cb: vk::CommandBuffer,
+    /// The recorder's `recording()` when the instance began: a pooled command buffer keeps its handle from one batch to the next, so the
+    /// handle alone does not say the group's commands are in the batch that is open now.
+    rec: u64,
     rendering: bool,
     targets: Targets,
     colors: Vec<Option<Surface>>,
@@ -2210,6 +2245,8 @@ pub struct DrawLane {
     wrote: reads::Wrote,
     /// The command buffer the bindless set was last bound in (a command buffer's bindings are undefined when it begins again).
     bindless_in: Option<vk::CommandBuffer>,
+    /// The (command buffer, recording) the state above belongs to: another one forgets it (`draw_checked`).
+    at_rec: Option<(vk::CommandBuffer, u64)>,
     /// The vertex input the last draw set in its command buffer (`vtxin`).
     vin: Option<(vk::CommandBuffer, super::vtxin::VertexInput)>,
     /// `--run-all`: the stand-ins this draw took (`instance_slot_from_packet`, `stage_stand_ins`); they taint it when it is recorded.
@@ -2724,7 +2761,7 @@ fn indirect_slot(pair: &StagePair, start_loc: u32) -> Result<bool, &'static str>
 
 impl DrawLane {
     pub fn new(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> DrawLane {
-        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, vin: None, stood: Vec::new() }
+        DrawLane { dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new() }
     }
 
     /// The real lane: the process's Vulkan device and the native stage decode, which finds the shader objects of its stages through
@@ -2760,6 +2797,43 @@ impl DrawLane {
         h.at = Some(*at);
         cx.io.holes.hole(h);
         Verdict::Skip(name)
+    }
+
+    /// A live engine's flip: the frame's instance and state are dropped (the batch ended at the flip, and with it the instance), what the
+    /// lane keeps per frame starts over (the same as `begin_frame`, which the live device must not run: it would start a ring over that the
+    /// device may still read), and the device moves to its next frame's resources.
+    pub fn live_flip(&mut self) {
+        self.end_group();
+        self.last = None;
+        self.bindless_in = None;
+        self.at_rec = None;
+        self.vin = None;
+        self.named.clear();
+        self.wrote.clear();
+        self.stages.begin_frame();
+        self.dev.flipped();
+    }
+
+    /// The leaf of the live device (None: the replay's).
+    pub fn device_leaf(&self) -> Option<Arc<super::live_draw::RenderLeaf>> {
+        self.dev.leaf()
+    }
+
+    /// The live lane: three frames in flight of the data ring, set pool and resolver (`live_draw::LiveDrawDev`), the leaf its device shares
+    /// with the gfx recorder, the gfx queue's timeline, and the stage decode over the process's mapped guest memory (as `live_shared_mapped`).
+    pub fn live_engine(leaf: Arc<super::live_draw::RenderLeaf>, clock: Box<dyn super::live_draw::Timeline>) -> Result<DrawLane, String> {
+        let segs = (0..super::live_draw::SEGMENTS).map(|_| VkDraw::new()).collect::<Result<Vec<_>, _>>()?;
+        let dev = super::live_draw::LiveDrawDev::new(segs, leaf, clock);
+        Ok(DrawLane::new(Box::new(dev), Box::new(super::stagedecode::NativeStages::with_device(true, super::savedstore::store_key_facts()))))
+    }
+
+    /// A live engine's non-draw command on the gfx queue (a dispatch): the replay's `close`, without a context.
+    pub fn live_close(&mut self) {
+        self.end_group();
+        self.last = None;
+        self.bindless_in = None;
+        self.at_rec = None;
+        self.vin = None;
     }
 
     /// Whether a rendering instance is open (tests).
@@ -3177,6 +3251,7 @@ impl DrawLane {
 
     fn run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: &mut Option<StagePair>) -> Result<Drawn, Skip> {
         let _ = at;
+        self.dev.draw_start()?;
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
         let indirect = matches!(c.opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
         if !direct && !indirect {
@@ -3548,7 +3623,14 @@ impl DrawLane {
         // The rendering instance goes on only when the targets are the same and every use is already declared
         // (a barrier or an upload cannot be recorded inside it). An index range or argument records not yet declared
         // may be declared inside it when the recorder says no barrier is owed for them.
-        let cb = cx.io.rec.cmd();
+        let mut cb = cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
+        }
+        if cb == vk::CommandBuffer::null() {
+            return Err(refusal::DRAW_NO_COMMAND_BUFFER);
+        }
+        let rec0 = cx.io.rec.recording();
         // A draw whose descriptors the device resolves stays in the open instance when its resolve joins the open batch (no
         // dispatch to record); it ends the instance (here or below, if the batch turns out closed) when it must dispatch.
         // An image whose descriptor a shader wrote is sampled with no use declared: the images written before it must be visible
@@ -3561,7 +3643,7 @@ impl DrawLane {
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.is_replay())
         });
         let same = self.group.as_ref().is_some_and(|g| {
-            (job_count == 0 || joinable) && g.rendering && g.cb == cb
+            (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
                 // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
@@ -3584,7 +3666,19 @@ impl DrawLane {
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            self.begin_group(cx, regs, tgt, facts, &needs, &uses, cb, pair, &v_items, &p_items, job_count == 0 || joinable, program.bindless)?;
+            // (The batch the group's uses were declared in is the open one when this returns: `begin_group` takes the command buffer after
+            // its image uses, which may close the batch.)
+            cb = self.begin_group(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, job_count == 0 || joinable, program.bindless)?;
+        }
+        // The state last recorded belongs to one batch's command buffer: another batch of the same pooled handle starts from nothing.
+        {
+            let key = (cb, cx.io.rec.recording());
+            if self.at_rec != Some(key) {
+                self.last = None;
+                self.bindless_in = None;
+                self.vin = None;
+                self.at_rec = Some(key);
+            }
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
@@ -4355,9 +4449,10 @@ impl DrawLane {
     /// the recorder, then begins.
     #[allow(clippy::too_many_arguments)]
     fn begin_group(
-        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], cb: vk::CommandBuffer,
-        pair: &StagePair, v_items: &[Item], p_items: &[Item], open: bool, bindless: bool,
-    ) -> Result<(), &'static str> {
+        &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
+        pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, open: bool, bindless: bool,
+    ) -> Result<vk::CommandBuffer, &'static str> {
+        let (cb, rec0) = seen;
         let mut colors: Vec<Option<Surface>> = Vec::new();
         for slot in 0..tgt.color_count() {
             colors.push(match tgt.colors[slot] {
@@ -4370,7 +4465,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rec: rec0, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -4516,59 +4611,95 @@ impl DrawLane {
                 }
             }
         }
-        // Uses, before the rendering begins.
-        for n in needs {
-            match *n {
-                UseKey::Buffer { base, len, write } => {
-                    if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
-                        cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
-                        if write {
-                            cx.images.memory_written(GuestRange { base, len });
+        // Uses, before the rendering begins, and before the command buffer is taken: an image use may have to wait for another queue's
+        // batch, which closes this queue's open one (`Recorder::image_use`), and a draw recorded into the closed buffer would be recorded
+        // into an ended command buffer (Vulkan, vkEndCommandBuffer: it is ended when the batch is submitted). The barriers and layouts
+        // a closed batch got are given back at its end (`imagelife`), so when the recording changed while the uses were declared they are
+        // all declared again in the new one, once; a second change, or another recording seen by a later call, refuses the draw.
+        cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
+        }
+        let mut seen_rec = cx.io.rec.recording();
+        let mut pass = 0;
+        loop {
+            g.declared.clear();
+            for n in needs {
+                match *n {
+                    UseKey::Buffer { base, len, write } => {
+                        if let Some((_, b)) = g.buffers.iter().find(|(k, _)| *k == (base, len)).filter(|(_, b)| !is_null_buffer(b)) {
+                            cx.io.rec.buffer_use(*b, if write { Use::Write } else { Use::Read });
+                            if write {
+                                cx.images.memory_written(GuestRange { base, len });
+                            }
+                        }
+                    }
+                    UseKey::Texture(t) => {
+                        // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
+                        // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
+                        for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
+                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
+                        }
+                    }
+                    // The draw's own ranges are in `uses`.
+                    UseKey::Index { .. } | UseKey::Args { .. } => {}
+                    UseKey::StorageTexture(t) => {
+                        for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
+                            cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
+                        }
+                    }
+                    #[cfg(feature = "loop-watchdog")]
+                    UseKey::Watchdog => {
+                        if let Some(buffer) = self.wd.buffer {
+                            cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
                         }
                     }
                 }
-                UseKey::Texture(t) => {
-                    // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
-                    // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
-                    for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
-                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Read);
-                    }
-                }
-                // The draw's own ranges are in `uses`.
-                UseKey::Index { .. } | UseKey::Args { .. } => {}
-                UseKey::StorageTexture(t) => {
-                    for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
-                        cx.io.rec.image_use(s.image, s.image_aspect, Use::Write);
-                    }
-                }
-                #[cfg(feature = "loop-watchdog")]
-                UseKey::Watchdog => {
-                    if let Some(buffer) = self.wd.buffer {
-                        cx.io.rec.buffer_use(BufRef { buffer, offset: 0, len: WATCHDOG_SLOTS * WATCHDOG_SLOT_BYTES }, Use::Write);
-                    }
-                }
+                g.declared.push(*n);
             }
-            g.declared.push(*n);
+            for (k, b, u) in uses {
+                cx.io.rec.buffer_use(*b, *u);
+                g.declared.push(*k);
+            }
+            for s in g.colors.iter().flatten() {
+                cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
+            }
+            g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
+            if let Some(d) = &g.depth {
+                // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
+                // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
+                // one layout (`rendering_layouts`), the form's.
+                cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
+            }
+            let now = cx.io.rec.recording();
+            if now == seen_rec {
+                break;
+            }
+            pass += 1;
+            if pass >= 2 {
+                return Err(refusal::DRAW_BATCH_SPLIT);
+            }
+            seen_rec = now;
         }
-        for (k, b, u) in uses {
-            cx.io.rec.buffer_use(*b, *u);
-            g.declared.push(*k);
+        let cb_now = cx.io.rec.cmd();
+        if let Some(n) = cx.io.rec.failed() {
+            return Err(n);
         }
-        for s in g.colors.iter().flatten() {
-            cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
+        if cb_now == vk::CommandBuffer::null() {
+            return Err(refusal::DRAW_NO_COMMAND_BUFFER);
         }
-        g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
-        if let Some(d) = &g.depth {
-            // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
-            // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
-            // one layout (`rendering_layouts`), the form's.
-            cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
+        if cx.io.rec.recording() != seen_rec {
+            return Err(refusal::DRAW_BATCH_SPLIT);
         }
+        let moved = cb_now != cb || seen_rec != rec0;
+        g.cb = cb_now;
+        g.rec = seen_rec;
         self.group = Some(g);
-        if open {
+        // (A draw whose resolve jobs did not join the open batch opens its instance after them: the batch it joined is not this one.)
+        if open && (!moved || no_jobs) {
             self.open_group()?;
         }
-        Ok(())
+        Ok(cb_now)
     }
 
     fn open_group(&mut self) -> Result<(), &'static str> {

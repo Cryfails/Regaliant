@@ -1,6 +1,6 @@
 //! Scalar and vector ALU semantics, keyed by gfx10 instruction names.
 
-use super::{e, ok, FirstLane, Stage, R, T};
+use super::{e, ok, waveor, FirstLane, Stage, R, T};
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_VCC_LO};
 use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 
@@ -197,10 +197,10 @@ fn unsupported(tr: &mut T, ins: &Inst) {
     tr.warn(format!("{:#x}: unsupported {}", ins.pc, ins.name().unwrap_or("<unknown>")));
 }
 
-/// COMPUTE_PGM_RSRC2 bit 6, TRAP_PRESENT (Mesa gfx10 register tables). PAL
-/// (gfx9Device.cpp, from rsrc2.TRAP_PRESENT) describes it as whether a trap
-/// handler is enabled for the wave.
-const CS_RSRC2_TRAP_PRESENT: u32 = 1 << 6;
+/// Bit 6, TRAP_PRESENT, of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (Mesa gfx103 register
+/// tables: the field is bits 6:6 in each). PAL (gfx9Device.cpp, from rsrc2.TRAP_PRESENT) describes it as
+/// whether a trap handler is enabled for the wave.
+use super::RSRC2_TRAP_PRESENT as CS_RSRC2_TRAP_PRESENT;
 
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
@@ -215,9 +215,10 @@ fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         }
         // RDNA2 ISA, Trap and Exception Registers: with STATUS.TRAP_EN = 0 all
         // traps are ignored and "s_trap is converted by hardware to NOP".
-        // A compute program whose RSRC2 has no TRAP_PRESENT has no handler, so
-        // s_trap does nothing (the same as s_nop). Any other case stays refused.
-        "s_trap" if tr.spec.stage == Stage::Compute && tr.spec.cs_rsrc2 & CS_RSRC2_TRAP_PRESENT == 0 => {}
+        // A program whose RSRC2 has no TRAP_PRESENT (the stage's own register: COMPUTE_PGM_RSRC2, or the
+        // pixel / vertex stage's SPI_SHADER_PGM_RSRC2, carried in `Spec::cs_rsrc2`) has no handler, so s_trap
+        // does nothing (the same as s_nop). Any other case stays refused.
+        "s_trap" if tr.spec.cs_rsrc2 & CS_RSRC2_TRAP_PRESENT == 0 => {}
         _ => unsupported(tr, ins),
     }
     Ok(())
@@ -1735,6 +1736,15 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.leader_read(x)?
                 }
                 None if tr.own_lane_reads.contains(&ins.pc) => tr.operand(ins, v.src[0])?,
+                // A half of a wave OR reduction of a wave64 pixel shader, whose subgroup is a wave of its own
+                // (`waveor`): the lower half's OR is the subgroup's, the upper half's is 0.
+                None if tr.or_reads.contains_key(&ins.pc) => match tr.or_reads[&ins.pc] {
+                    waveor::OrRead::Low => {
+                        let x = tr.operand(ins, v.src[0])?;
+                        tr.subgroup_or(x)?
+                    }
+                    waveor::OrRead::High => tr.u(0),
+                },
                 None => {
                     let x = tr.operand(ins, v.src[0])?;
                     let l = tr.operand(ins, v.src[1])?;

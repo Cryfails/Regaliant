@@ -478,7 +478,9 @@ fn native_frame_a_flip_reaches_the_flip_sink() {
 fn native_frame_a_full_flip_queue_waits_then_refuses_by_name() {
     let mut rig = Rig::new();
     let full = super::effects::ERR_FLIP_QUEUE_FULL;
-    rig.host.set_wait_budget(std::time::Duration::from_millis(100));
+    // The queue drains after three polls. The budget only has to outlast three scheduler yields, which on a loaded
+    // machine take far longer than 100 ms; a budget that is never reached cannot change what the test checks.
+    rig.host.set_wait_budget(std::time::Duration::from_secs(20));
     rig.host.fail_flips(&[full, full, full]);
     rig.run(&private(pop::FLIP, &[1, 0, 0, 0, 0]));
     assert_eq!(rig.skip(name::FLIP_QUEUE_FULL_TIMEOUT), 0, "the queue drained within the budget");
@@ -488,7 +490,8 @@ fn native_frame_a_full_flip_queue_waits_then_refuses_by_name() {
 #[test]
 fn native_frame_display_buffer_wait_ends_when_the_buffer_is_free() {
     let mut rig = Rig::new();
-    rig.host.set_wait_budget(std::time::Duration::from_millis(200));
+    // Free after three polls, each a scheduler yield: the budget is far above what a loaded machine takes for them.
+    rig.host.set_wait_budget(std::time::Duration::from_secs(20));
     rig.host.set_display_busy(1, 4, 3);
     rig.run(&private(pop::WAIT_SAFE_FOR_RENDERING, &[1, 4]));
     assert_eq!(rig.counts().display_waits, 1);

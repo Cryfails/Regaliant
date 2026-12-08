@@ -166,8 +166,7 @@ impl NativeImages {
             return false;
         }
         let c = ctx();
-        let Ok((buffer, memory, _)) = c.host_buffer(at, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST) else { return false };
-        self.staging.push(Staging { buffer, memory });
+        let Ok(buffer) = self.scratch_for(io, at) else { return false };
         io.rec.image_use(src.image, src.aspect, Use::TransferSrc);
         io.rec.image_use(dst.image, dst.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
@@ -192,7 +191,7 @@ impl NativeImages {
             }
             None => false,
         };
-        self.graveyard.push(old);
+        self.bury(old);
         self.grown += 1;
         self.stand_note(&format!("{what}_{}", if copied { "copy" } else { "arena" }), base, name::SURFACE_ALIAS);
     }
@@ -208,7 +207,7 @@ impl NativeImages {
             }
             None => false,
         };
-        self.graveyard.push(old);
+        self.bury(old);
         self.grown += 1;
         self.stand_note(&format!("stencil_plane_{}", if copied { "copy" } else { "arena" }), stencil_base, name::SURFACE_ALIAS);
     }
@@ -294,8 +293,9 @@ impl NativeImages {
     /// A new frame: the images readers were given are of the last frame's memory; they are retired with the other images the
     /// recorder still knows.
     pub(super) fn stand_begin_frame(&mut self) {
-        for (_, sd) in self.stand.side.drain() {
-            self.graveyard.push(sd.entry);
+        let side: Vec<Side> = self.stand.side.drain().map(|(_, sd)| sd).collect();
+        for sd in side {
+            self.bury(sd.entry);
         }
         self.stand.notes.clear();
     }

@@ -8,6 +8,12 @@ pub(in crate::gpu) enum ShaderState {
     PolygonMode(vk::PolygonMode),
     DepthClamp(vk::Bool32),
     DepthClip(vk::Bool32),
+    /// The clip volume -w <= z <= w (VK_EXT_depth_clip_control `negativeOneToOne`).
+    DepthClipNegativeOneToOne(vk::Bool32),
+    ProvokingVertex(vk::ProvokingVertexModeEXT),
+    /// The depth clamp range of the draw's own (VK_EXT_depth_clamp_control, mode USER_DEFINED_RANGE): minDepthClamp, maxDepthClamp
+    /// as f32 bits; `None` is the viewport's range (mode VIEWPORT_RANGE).
+    DepthClampRange(Option<[u32; 2]>),
     RasterSamples(vk::SampleCountFlags),
     SampleMask(vk::SampleCountFlags, [vk::SampleMask; 2]),
     AlphaToCoverage(vk::Bool32),
@@ -26,6 +32,14 @@ impl ShaderState {
                 Self::PolygonMode(mode) => (f.cmd_set_polygon_mode_ext)(cb, mode),
                 Self::DepthClamp(enable) => (f.cmd_set_depth_clamp_enable_ext)(cb, enable),
                 Self::DepthClip(enable) => (f.cmd_set_depth_clip_enable_ext)(cb, enable),
+                Self::DepthClipNegativeOneToOne(enable) => (f.cmd_set_depth_clip_negative_one_to_one_ext)(cb, enable),
+                Self::ProvokingVertex(mode) => (f.cmd_set_provoking_vertex_mode_ext)(cb, mode),
+                Self::DepthClampRange(range) => {
+                    if let Some(set) = crate::gpu::native_pass::direct::device::set_depth_clamp_range() {
+                        let r = range.map(|r| r.map(f32::from_bits));
+                        set(cb, i32::from(r.is_some()), r.as_ref().map_or(std::ptr::null(), |r| r as *const [f32; 2]));
+                    }
+                }
                 Self::RasterSamples(samples) => (f.cmd_set_rasterization_samples_ext)(cb, samples),
                 Self::SampleMask(samples, mask) => (f.cmd_set_sample_mask_ext)(cb, samples, mask.as_ptr()),
                 Self::AlphaToCoverage(enable) => (f.cmd_set_alpha_to_coverage_enable_ext)(cb, enable),

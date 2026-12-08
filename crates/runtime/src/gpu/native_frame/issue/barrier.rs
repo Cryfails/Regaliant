@@ -486,6 +486,39 @@ impl VkRecorder {
         Ok(out)
     }
 
+    /// Replay test tool (`--compare-gimg`): copies many subresources of one image in one submit: each region is
+    /// (level, layer, width, height, byte offset into the returned bytes) of the one `copy_aspect`; `bytes` is the total.
+    /// Called only after the frame's final submit, outside any rendering instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_image_regions(&mut self, image: vk::Image, image_aspect: vk::ImageAspectFlags, copy_aspect: vk::ImageAspectFlags, regions: &[(u32, u32, u32, u32, u64)], bytes: u64) -> Result<Vec<u8>, &'static str> {
+        self.image_use(image, image_aspect, Use::TransferSrc);
+        let (buf, ptr) = self.staging(bytes)?;
+        let cmd = self.cmd();
+        let copies: Vec<vk::BufferImageCopy> = regions
+            .iter()
+            .map(|&(level, layer, w, h, off)| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(off)
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            })
+            .collect();
+        let c = ctx();
+        unsafe {
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &copies);
+        }
+        self.to_host();
+        self.submit_wait()?;
+        let mut out = vec![0u8; bytes as usize];
+        unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), bytes as usize) };
+        Ok(out)
+    }
+
+    /// Frees the staging buffer (a test tool that read many images does not keep the largest).
+    pub fn release_read_staging(&mut self) {
+        self.free_staging();
+    }
+
     fn to_host(&mut self) {
         let c = ctx();
         let mb = [vk::MemoryBarrier2::default()
@@ -732,6 +765,10 @@ impl Recorder for VkRecorder {
         let c = ctx();
         unsafe { c.device.cmd_fill_buffer(self.cmd, dst.buffer, dst.offset, dst.len, value) };
         Ok(())
+    }
+
+    fn settle(&mut self) -> Result<(), &'static str> {
+        self.submit_wait()
     }
 
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {

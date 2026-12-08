@@ -49,9 +49,13 @@ pub mod refusal {
     pub const TEXEL_UNAVAILABLE: &str = "texel_buffer_unavailable";
     /// A V# range shorter than one element of its format: a view of it has no texel.
     pub const TEXEL_RANGE_EMPTY: &str = "texel_range_empty";
-    /// A store through a raw texel buffer (`texel_view`: the card has no texel buffer of the format for the use) of a format whose
-    /// components are not 32 bits: the conversion of a store to a narrower component is not in a source the translator follows.
-    pub const TEXEL_RAW_STORE_UNSUPPORTED: &str = "texel_raw_store_unsupported";
+    /// A store through a raw texel buffer (`texel_view`: the card has no texel buffer of the format for the use) of a scaled format
+    /// (USCALED, SSCALED): the float to integer conversion of a store is defined by no source the translator follows (Vulkan has
+    /// the integer to float conversion of a scaled format only, a vertex input one; the RDNA 2 ISA gives none for a store).
+    pub const TEXEL_SCALED_STORE_UNDEFINED: &str = "texel_scaled_store_undefined";
+    /// A raw texel buffer (`texel_view`) of elements smaller than a dword over a range that is not a whole number of dwords: the last
+    /// element's dword would reach past the V#'s range, which the shader's range check does not allow (a load would read 0 there).
+    pub const TEXEL_RAW_RANGE_NOT_DWORD: &str = "texel_raw_range_not_dword";
 }
 
 /// A V#'s format as the card's unit takes it.
@@ -312,6 +316,36 @@ pub fn view_lead(l: &Limits, storage: bool, element: u32, offset: u64) -> Option
     (1..=a).find(|k| k * bytes <= offset && (offset - k * bytes) % a == 0)
 }
 
+/// Logs once per run which buffer formats of the translator's mapping (`vulkan`, every unified format with a Vulkan format) the card lacks
+/// for each texel buffer use: a line per format that lacks the uniform texel buffer feature, the storage texel buffer feature or both, and
+/// a summary line (Vulkan, `VkFormatProperties::bufferFeatures`, `VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT` and
+/// `VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT`). Cost: one format query per mapped format, once.
+pub fn log_card_buffer_formats() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let c = crate::gpu::vk::ctx();
+        let (mut no_uniform, mut no_storage) = (Vec::new(), Vec::new());
+        for id in 0..=255u16 {
+            let Some(vkf) = vulkan(id) else { continue };
+            let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, vkf) }.buffer_features;
+            let uniform = features.contains(vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER);
+            let storage = features.contains(vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER);
+            let raw = rdna::translate::fmtplan::raw_word_of(id).is_some();
+            if !uniform || !storage {
+                let name = format::gfx10(id).map_or("?", |f| f.name);
+                crate::info!("card buffer formats: unified {id} {name} ({vkf:?}): uniform texel buffer {}, storage texel buffer {}, raw route {}", if uniform { "yes" } else { "NO" }, if storage { "yes" } else { "NO" }, if raw { "yes" } else { "no" });
+            }
+            if !uniform {
+                no_uniform.push(id);
+            }
+            if !storage {
+                no_storage.push(id);
+            }
+        }
+        crate::info!("card buffer formats: lacking the uniform texel buffer {no_uniform:?}; lacking the storage texel buffer {no_storage:?}; maintenance5 {}", c.maintenance5);
+    });
+}
+
 /// The checks of one texel buffer binding: a V# range (`range` bytes at `offset` in its buffer) used by accesses at `offsets`
 /// (their constant byte offsets) with the V#'s `stride`, in a format of `m`. Checked in this order, each its own name. Returns the
 /// elements the view starts before the V#'s range (`view_lead`).
@@ -320,8 +354,7 @@ pub fn texel_binding(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset:
 }
 
 /// `texel_binding` for a raw texel buffer (`raw`: read and written by device address, no view): no view offset alignment or element
-/// count limit applies, and the element starts at a multiple of its component size from the range's start (Vulkan, a storage buffer
-/// access of a 32-bit component is 4-byte aligned), so the range's offset in its buffer must be one too.
+/// count limit applies, and the range's offset in its buffer is a multiple of 4 (the shader accesses dwords of it).
 #[allow(clippy::too_many_arguments)]
 pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offset: u64, range: u64, offsets: &[u32], stored_comps: Option<u8>, raw: bool) -> Result<u64, &'static str> {
     // A stride of 0 adds no index term to the address (RDNA 2 ISA, Table 37, swizzle enable: "else linear (stride * index +
@@ -337,8 +370,9 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
     }
     let lead = if raw {
-        let comp = u64::from(m.bytes / u32::from(m.comps).max(1));
-        if offset % comp.max(1) != 0 {
+        // The shader reads and writes the dwords of the range (an access of a dword is 4-byte aligned, Vulkan, `OpLoad` and `OpStore` with
+        // `Aligned 4` on a `PhysicalStorageBuffer` pointer), so the range starts at a multiple of 4 whatever the component size.
+        if offset % 4 != 0 {
             return Err(refusal::TEXEL_OFFSET_ALIGNMENT);
         }
         0
@@ -384,8 +418,9 @@ pub enum TexelBind {
 /// A format the device does not offer for the use (`supports`: the format's buffer features hold the sampled or storage texel buffer
 /// bit, and with no maintenance5 both) is not refused when the translator can meet it as a raw buffer (`TexelBind::Raw`): the
 /// native route for a typed element a card's texel units lack, read as the format's dwords and converted by the format's own
-/// rule. A load of any format whose components are 8, 16 or 32 bits of one size; a store of one whose components are 32 bits. The
-/// formats the device offers keep their view. Any other format is `buffer_format_unsupported`.
+/// rule. A load or a store of any format whose components are 8, 16 or 32 bits of one size or whose layout is a packed one
+/// (`fmtplan::raw_word_of`; a store of a scaled one is `texel_scaled_store_undefined`). The formats the device offers keep their view.
+/// Any other format is `buffer_format_unsupported`.
 #[allow(clippy::too_many_arguments)]
 pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
@@ -418,11 +453,15 @@ pub fn texel_view(
         None
     } else {
         // The device has no texel buffer of the format for the use: the raw route, when the translator has the format's layout.
-        let (comps, comp_bytes, kind) = rdna::translate::fmtplan::raw_layout_of(unified).ok_or(refusal::FORMAT_UNSUPPORTED)?;
-        if mine.iter().any(|t| t.store) && comp_bytes != 4 {
-            return Err(refusal::TEXEL_RAW_STORE_UNSUPPORTED);
+        let (layout, kind) = rdna::translate::fmtplan::raw_word_of(unified).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+        use rdna::translate::fmtplan::RawKind;
+        if mine.iter().any(|t| t.store) && matches!(kind, RawKind::Uscaled | RawKind::Sscaled) {
+            return Err(refusal::TEXEL_SCALED_STORE_UNDEFINED);
         }
-        let layout = rdna::translate::fmtplan::raw_word(comps, comp_bytes, kind).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+        // (An element smaller than a dword is read as part of its dword: the V#'s range holds whole dwords, or the last one is cut.)
+        if m.bytes < 4 && len % 4 != 0 {
+            return Err(refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        }
         Some(layout)
     };
     let offsets: Vec<u32> = mine.iter().map(|t| t.offset).collect();
@@ -761,7 +800,7 @@ mod tests {
 
     #[test]
     fn a_format_the_card_lacks_for_the_use_is_a_raw_buffer_when_the_translator_has_its_layout() {
-        use rdna::translate::fmtplan::{raw_word, RawKind};
+        use rdna::translate::fmtplan::{raw_word, raw_word_packed, RawKind, RawPacked};
         let l = Limits::GUARANTEED;
         // The card of the round 6 log: R32G32B32_SFLOAT as a uniform texel buffer only (no storage texel buffer).
         let card = |_: vk::Format, f: vk::FormatFeatureFlags| f == vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER;
@@ -781,17 +820,49 @@ mod tests {
         let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
         let (bind, _, _) = texel_view(&l, &all, &vsharp(77), &[&access(true, 4)], NumClass::Any, true, 16, 1600, 0).unwrap();
         assert!(matches!(bind, TexelBind::View { .. }));
-        // Raw route rules: an offset that is not a whole component is the alignment refusal; no view limit applies (a range of more
-        // elements than a view may have is fine); a store of a format of narrower components is refused by name; a load of one is raw.
+        // Raw route rules: a range that does not start on a dword is the alignment refusal; no view limit applies (a range of more
+        // elements than a view may have is fine); a store of narrower components and a load of one are raw.
         let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
         assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Any, false, 12, 1200, 4098).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
-        assert_eq!(texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_RAW_STORE_UNSUPPORTED);
+        assert_eq!(texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 2).unwrap_err(), refusal::TEXEL_OFFSET_ALIGNMENT);
+        let (bind, _, _) = texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap();
+        assert_eq!(bind, TexelBind::Raw { layout: raw_word(4, 1, RawKind::Unorm).unwrap() });
+        // 8 and 16-bit stores of every number format but the scaled ones; a scaled one is refused by name (no source defines it).
+        for id in [2u16, 5, 6, 11, 12, 13, 14, 18, 23, 27, 29, 56, 57, 60, 61, 65, 66, 69, 70, 71] {
+            let c = format::gfx10(id).unwrap();
+            let (stride, len) = (c.bytes(), c.bytes() * 100);
+            assert!(matches!(texel_view(&l, &none, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0), Ok((TexelBind::Raw { .. }, ..))), "format {id}");
+        }
+        for id in [3u16, 4, 9, 10, 16, 17, 25, 26, 58, 59, 67, 68] {
+            let c = format::gfx10(id).unwrap();
+            let (stride, len) = (c.bytes(), c.bytes() * 100);
+            assert_eq!(texel_view(&l, &none, &vsharp(id), &[&access(true, c.components() as u8)], NumClass::Any, true, stride, u64::from(len), 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED, "format {id}");
+            // ... and a load of one is raw.
+            assert!(matches!(texel_view(&l, &none, &vsharp(id), &[&access(false, c.components() as u8)], NumClass::Any, false, stride, u64::from(len), 0), Ok((TexelBind::Raw { .. }, ..))), "format {id}");
+        }
+        // An element smaller than a dword over a range that is not whole dwords: refused by name; a dword-sized one is not.
+        assert_eq!(texel_view(&l, &none, &vsharp(1), &[&access(false, 1)], NumClass::Any, false, 1, 101, 0).unwrap_err(), refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        assert_eq!(texel_view(&l, &none, &vsharp(18), &[&access(true, 2)], NumClass::Any, true, 2, 102, 0).unwrap_err(), refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        assert!(texel_view(&l, &none, &vsharp(1), &[&access(true, 1)], NumClass::Any, true, 1, 100, 0).is_ok());
+        assert!(texel_view(&l, &none, &vsharp(56), &[&access(true, 4)], NumClass::Any, true, 4, 402, 0).is_ok());
         let (bind, class, _) = texel_view(&l, &none, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
         assert_eq!((bind, class), (TexelBind::Raw { layout: raw_word(4, 1, RawKind::Unorm).unwrap() }, NumClass::Float));
         // A scaled 16-bit format (vertex formats only on many cards) is a raw load; a packed 2_10_10_10 one has no layout.
         let (bind, _, _) = texel_view(&l, &none, &vsharp(67), &[&access(false, 4)], NumClass::Any, false, 8, 800, 0).unwrap();
         assert_eq!(bind, TexelBind::Raw { layout: raw_word(4, 2, RawKind::Uscaled).unwrap() });
-        assert_eq!(texel_view(&l, &none, &vsharp(50), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
+        let (bind, _, _) = texel_view(&l, &none, &vsharp(50), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
+        assert_eq!(bind, TexelBind::Raw { layout: raw_word_packed(RawPacked::A2_10_10_10, RawKind::Unorm) });
+        // The packed layouts, loaded and stored: 10_11_11 unsigned float (36) and 2_10_10_10 of each integer number format (50 to 55).
+        for (id, store) in [(36u16, false), (36, true), (50, false), (50, true), (51, true), (54, true), (55, true)] {
+            let (bind, _, info) = texel_view(&l, &none, &vsharp(id), &[&access(store, if id == 36 { 3 } else { 4 })], NumClass::Any, store, 4, 400, 0).unwrap();
+            assert!(matches!(bind, TexelBind::Raw { .. }), "format {id}");
+            assert_eq!((info.stride, info.count), (4, 100), "format {id}");
+        }
+        // Only a scaled packed format is refused for a store.
+        assert_eq!(texel_view(&l, &none, &vsharp(52), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
+        assert_eq!(texel_view(&l, &none, &vsharp(53), &[&access(true, 4)], NumClass::Any, true, 4, 400, 0).unwrap_err(), refusal::TEXEL_SCALED_STORE_UNDEFINED);
+        // A format the translator has no layout for (a packed one with no Vulkan format maps nowhere): refused by name.
+        assert_eq!(texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
         // The class check stays: a code that uses the value as an integer against a float format is the mismatch.
         assert_eq!(texel_view(&l, &none, &v, &[&access(false, 3)], NumClass::Uint, false, 12, 1200, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
     }
@@ -813,9 +884,15 @@ mod tests {
             let float = matches!(kind, RawKind::Float);
             assert_eq!(float, rdna::format::gfx10(id).unwrap().num == Num::Float, "format {id}");
         }
-        // The formats of the V# mapping the layout does not cover: the packed ones.
+        // The formats of the V# mapping the plain layout does not cover: the packed ones, which have their own (`raw_word_of`).
         for id in [36u16, 50, 51, 52, 53, 54, 55] {
-            assert!(map(id, IDENTITY).is_ok() && raw_layout_of(id).is_none(), "format {id}");
+            assert!(map(id, IDENTITY).is_ok() && raw_layout_of(id).is_none() && rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+        }
+        // Every format the V# mapping maps has a raw word.
+        for id in 0..=255u16 {
+            if map(id, IDENTITY).is_ok() {
+                assert!(rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+            }
         }
         // The formats the round 6 log names: R32G32B32 float, uint and sint, stored through.
         for (id, kind) in [(74u16, RawKind::Float), (72, RawKind::Uint), (73, RawKind::Sint)] {

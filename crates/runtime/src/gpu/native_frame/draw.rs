@@ -1132,6 +1132,7 @@ impl DrawDevice for VkDraw {
 
     fn buffer_format_supports(&self, format: vk::Format, features: vk::FormatFeatureFlags) -> bool {
         let c = crate::gpu::vk::ctx();
+        super::fmtbuf::log_card_buffer_formats();
         let p = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) };
         // A texel buffer view has the usage of its buffer unless it names its own (VK_KHR_maintenance5), and the arena's buffers have
         // both texel usages: without maintenance5 the format must serve both (VUID-VkBufferViewCreateInfo-format-08779, see `bindless::texel`).

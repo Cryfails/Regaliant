@@ -827,6 +827,16 @@ fn store_bytes(tr: &mut T, var: Word, addr: Word, v: Word, nbytes: u32) -> R<()>
     let mask = e(tr.b.shift_left_logical(u, None, m, sh))?;
     let vm = e(tr.b.bitwise_and(u, None, v, m))?;
     let vs = e(tr.b.shift_left_logical(u, None, vm, sh))?;
+    store_masked(tr, var, idx, vs, mask)
+}
+
+/// Replaces the bits of `mask` of dword `idx` of `var` with those of `vs` (`vs` has no bit outside `mask`) without touching any other
+/// bit of the dword: an atomic AND that clears the bits of `mask` and an atomic OR that sets those of `vs`, each atomic at device scope
+/// (a plain read-modify-write of the dword is not atomic across invocations and would tear the bytes a neighbouring invocation
+/// writes). Another invocation's bits are never changed; the bits of `mask` are in between cleared, which only an invocation writing
+/// those same bits could see.
+fn store_masked(tr: &mut T, var: Word, idx: Word, vs: Word, mask: Word) -> R<()> {
+    let u = tr.t.u32;
     let (p, inr) = dword_ref(tr, var, idx)?;
     let scope = tr.u(spirv::Scope::Device as u32);
     let sem = tr.u(0);
@@ -1941,60 +1951,706 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     Ok(())
 }
 
+// --- the raw texel buffer's pack and unpack: small helpers over 32-bit words ---
+
+fn r_add(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_add(tr.t.u32, None, a, b))
+}
+fn r_sub(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_sub(tr.t.u32, None, a, b))
+}
+fn r_mul(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_mul(tr.t.u32, None, a, b))
+}
+fn r_shl(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.shift_left_logical(tr.t.u32, None, a, b))
+}
+fn r_shr(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.shift_right_logical(tr.t.u32, None, a, b))
+}
+fn r_and(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.bitwise_and(tr.t.u32, None, a, b))
+}
+fn r_or(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.bitwise_or(tr.t.u32, None, a, b))
+}
+fn r_eq(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.i_equal(tr.t.bool_, None, a, b))
+}
+fn r_lt(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.u_less_than(tr.t.bool_, None, a, b))
+}
+fn r_gt(tr: &mut T, a: Word, b: Word) -> R<Word> {
+    e(tr.b.u_greater_than(tr.t.bool_, None, a, b))
+}
+fn r_sel(tr: &mut T, c: Word, a: Word, b: Word) -> R<Word> {
+    e(tr.b.select(tr.t.u32, None, c, a, b))
+}
+fn r_self(tr: &mut T, c: Word, a: Word, b: Word) -> R<Word> {
+    e(tr.b.select(tr.t.f32, None, c, a, b))
+}
+/// `1 << n` less one (the low `n` bits), for `n` of 0 to 31.
+fn r_low_bits(tr: &mut T, n: Word) -> R<Word> {
+    let one = tr.u(1);
+    let x = r_shl(tr, one, n)?;
+    r_sub(tr, x, one)
+}
+
+/// The 32-bit operations of the raw texel buffer's conversions (`small_float_decode` to `raw_encode`), so that the one body of each
+/// conversion is both what the shader runs (`T`) and what the unit tests evaluate (`eval::Ev`, values in Rust). A bool is a `W` too.
+pub(super) trait Alu {
+    type W: Copy;
+    fn a_u(&mut self, v: u32) -> Self::W;
+    fn a_f(&mut self, v: f32) -> Self::W;
+    fn a_add(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_sub(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_shl(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_shr(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_sar(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_and(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_or(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_eq(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_ne(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_lt(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_gt(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_ge(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_lor(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_land(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// `c ? x : y` of two 32-bit integers / of two floats.
+    fn a_sel(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_self(&mut self, c: Self::W, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// The float of the integer's bits / the integer of the float's bits.
+    fn a_bitf(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_bitu(&mut self, x: Self::W) -> R<Self::W>;
+    /// The float of an unsigned integer / of the integer's bits as a signed one; the unsigned integer of a float / the bits of the signed
+    /// one (OpConvertFToU, OpConvertFToS).
+    fn a_u2f(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_s2f(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_f2u(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_f2s(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_fmul(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_fdiv(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    fn a_fmax(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+    /// GLSL.std.450 `NClamp`.
+    fn a_nclamp(&mut self, x: Self::W, lo: Self::W, hi: Self::W) -> R<Self::W>;
+    fn a_round_even(&mut self, x: Self::W) -> R<Self::W>;
+    /// The low half of `UnpackHalf2x16` as a float; the low 16 bits of `PackHalf2x16(vec2(x, 0))`.
+    fn a_unpack_half(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_pack_half(&mut self, x: Self::W) -> R<Self::W>;
+    fn a_umin(&mut self, x: Self::W, y: Self::W) -> R<Self::W>;
+}
+
+impl Alu for T<'_> {
+    type W = Word;
+    fn a_u(&mut self, v: u32) -> Word {
+        self.u(v)
+    }
+    fn a_f(&mut self, v: f32) -> Word {
+        self.f(v)
+    }
+    fn a_add(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_add(self.t.u32, None, x, y))
+    }
+    fn a_sub(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_sub(self.t.u32, None, x, y))
+    }
+    fn a_shl(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.shift_left_logical(self.t.u32, None, x, y))
+    }
+    fn a_shr(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.shift_right_logical(self.t.u32, None, x, y))
+    }
+    fn a_sar(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.shift_right_arithmetic(self.t.u32, None, x, y))
+    }
+    fn a_and(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.bitwise_and(self.t.u32, None, x, y))
+    }
+    fn a_or(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.bitwise_or(self.t.u32, None, x, y))
+    }
+    fn a_eq(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_equal(self.t.bool_, None, x, y))
+    }
+    fn a_ne(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.i_not_equal(self.t.bool_, None, x, y))
+    }
+    fn a_lt(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.u_less_than(self.t.bool_, None, x, y))
+    }
+    fn a_gt(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.u_greater_than(self.t.bool_, None, x, y))
+    }
+    fn a_ge(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.u_greater_than_equal(self.t.bool_, None, x, y))
+    }
+    fn a_lor(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.logical_or(self.t.bool_, None, x, y))
+    }
+    fn a_land(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.logical_and(self.t.bool_, None, x, y))
+    }
+    fn a_sel(&mut self, c: Word, x: Word, y: Word) -> R<Word> {
+        e(self.b.select(self.t.u32, None, c, x, y))
+    }
+    fn a_self(&mut self, c: Word, x: Word, y: Word) -> R<Word> {
+        e(self.b.select(self.t.f32, None, c, x, y))
+    }
+    fn a_bitf(&mut self, x: Word) -> R<Word> {
+        e(self.b.bitcast(self.t.f32, None, x))
+    }
+    fn a_bitu(&mut self, x: Word) -> R<Word> {
+        e(self.b.bitcast(self.t.u32, None, x))
+    }
+    fn a_u2f(&mut self, x: Word) -> R<Word> {
+        e(self.b.convert_u_to_f(self.t.f32, None, x))
+    }
+    fn a_s2f(&mut self, x: Word) -> R<Word> {
+        let i = e(self.b.bitcast(self.t.i32, None, x))?;
+        e(self.b.convert_s_to_f(self.t.f32, None, i))
+    }
+    fn a_f2u(&mut self, x: Word) -> R<Word> {
+        e(self.b.convert_f_to_u(self.t.u32, None, x))
+    }
+    fn a_f2s(&mut self, x: Word) -> R<Word> {
+        let i = e(self.b.convert_f_to_s(self.t.i32, None, x))?;
+        e(self.b.bitcast(self.t.u32, None, i))
+    }
+    fn a_fmul(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_mul(self.t.f32, None, x, y))
+    }
+    fn a_fdiv(&mut self, x: Word, y: Word) -> R<Word> {
+        e(self.b.f_div(self.t.f32, None, x, y))
+    }
+    fn a_fmax(&mut self, x: Word, y: Word) -> R<Word> {
+        self.glsl2(self.t.f32, GLOp::FMax, x, y)
+    }
+    fn a_nclamp(&mut self, x: Word, lo: Word, hi: Word) -> R<Word> {
+        self.glsl3(self.t.f32, GLOp::NClamp, x, lo, hi)
+    }
+    fn a_round_even(&mut self, x: Word) -> R<Word> {
+        self.glsl1(self.t.f32, GLOp::RoundEven, x)
+    }
+    fn a_unpack_half(&mut self, x: Word) -> R<Word> {
+        let v = self.glsl1(self.t.v2f, GLOp::UnpackHalf2x16, x)?;
+        e(self.b.composite_extract(self.t.f32, None, v, [0]))
+    }
+    fn a_pack_half(&mut self, x: Word) -> R<Word> {
+        let z = self.f(0.0);
+        let v = e(self.b.composite_construct(self.t.v2f, None, [x, z]))?;
+        let p = self.glsl1(self.t.u32, GLOp::PackHalf2x16, v)?;
+        let m = self.u(0xFFFF);
+        e(self.b.bitwise_and(self.t.u32, None, p, m))
+    }
+    fn a_umin(&mut self, x: Word, y: Word) -> R<Word> {
+        self.glsl2(self.t.u32, GLOp::UMin, x, y)
+    }
+}
+
+/// `1 << n` less one (the low `n` bits), for `n` of 0 to 31.
+fn a_low_bits<A: Alu>(a: &mut A, n: A::W) -> R<A::W> {
+    let one = a.a_u(1);
+    let x = a.a_shl(one, n)?;
+    a.a_sub(x, one)
+}
+
+/// The value of an unsigned 11 or 10-bit floating-point number of `mb + 5` bits (`mb` the mantissa bits, 6 or 5; any other value of `mb`
+/// gives a value nobody reads), as a 32-bit float. Khronos Data Format Specification, 10.2 and 10.3: a 5-bit exponent E and a mantissa M of
+/// `mb` bits; V = 0 for E = 0 and M = 0, `2^-14 * M / 2^mb` for E = 0 and M not 0, `2^(E-15) * (1 + M / 2^mb)` for 0 < E < 31, infinity
+/// for E = 31 and M = 0, NaN for E = 31 and M not 0. (A normal value is the binary32 with exponent E + 112 and the mantissa M left
+/// aligned; E = 31 is the binary32 infinity or NaN with the same M.)
+pub(super) fn small_float_decode<A: Alu>(a: &mut A, raw: A::W, mb: A::W) -> R<A::W> {
+    let ex = a.a_shr(raw, mb)?;
+    let low = a_low_bits(a, mb)?;
+    let m = a.a_and(raw, low)?;
+    let k23 = a.a_u(23);
+    let ms = a.a_sub(k23, mb)?;
+    let mant = a.a_shl(m, ms)?;
+    let (k112, k255, k31, zero) = (a.a_u(112), a.a_u(255), a.a_u(31), a.a_u(0));
+    let e112 = a.a_add(ex, k112)?;
+    let is31 = a.a_eq(ex, k31)?;
+    let e32 = a.a_sel(is31, k255, e112)?;
+    let eb = a.a_shl(e32, k23)?;
+    let nb = a.a_or(eb, mant)?;
+    let normal = a.a_bitf(nb)?;
+    // The denormal range: M * 2^(-14 - mb).
+    let k113 = a.a_u(113);
+    let sb = a.a_sub(k113, mb)?;
+    let sbits = a.a_shl(sb, k23)?;
+    let scale = a.a_bitf(sbits)?;
+    let mf = a.a_u2f(m)?;
+    let dn = a.a_fmul(mf, scale)?;
+    let is0 = a.a_eq(ex, zero)?;
+    a.a_self(is0, dn, normal)
+}
+
+/// The unsigned 11 or 10-bit floating-point number (`small_float_decode`) of the float bits `vbits`, in `mb + 5` bits. Vulkan,
+/// "Floating-Point Format Conversions": "For unsigned destination formats any negative values are converted to zero. Positive infinity
+/// is converted to positive infinity; negative infinity is converted to negative infinity in signed formats and to zero in unsigned
+/// formats; and any NaN is converted to a NaN", finite values between two representable ones are rounded to one of them (here to
+/// nearest, ties to even) and one larger than any representable finite value "may be rounded either to the closest representable
+/// finite value or to the appropriately signed infinity" (here the largest finite value).
+pub(super) fn small_float_encode<A: Alu>(a: &mut A, vbits: A::W, mb: A::W) -> R<A::W> {
+    let (k23, k31, zero, one) = (a.a_u(23), a.a_u(31), a.a_u(0), a.a_u(1));
+    let absm = a.a_u(0x7FFF_FFFF);
+    let abs = a.a_and(vbits, absm)?;
+    let sign = a.a_shr(vbits, k31)?;
+    let neg = a.a_ne(sign, zero)?;
+    let inf_bits = a.a_u(0x7F80_0000);
+    let isnan = a.a_gt(abs, inf_bits)?;
+    let isinf = a.a_eq(abs, inf_bits)?;
+    let exp32 = a.a_shr(abs, k23)?;
+    let m23 = a.a_u(0x7F_FFFF);
+    let mant23 = a.a_and(abs, m23)?;
+    // A value of 2^-14 or more: E = exp32 - 112, the mantissa rounded to `mb` bits.
+    let shift = a.a_sub(k23, mb)?;
+    let m = a.a_shr(mant23, shift)?;
+    let rmask = a_low_bits(a, shift)?;
+    let rem = a.a_and(mant23, rmask)?;
+    let sm1 = a.a_sub(shift, one)?;
+    let half = a.a_shl(one, sm1)?;
+    let above = a.a_gt(rem, half)?;
+    let tie = a.a_eq(rem, half)?;
+    let odd = a.a_and(m, one)?;
+    let odd = a.a_ne(odd, zero)?;
+    let tie_up = a.a_land(tie, odd)?;
+    let up = a.a_lor(above, tie_up)?;
+    let upn = a.a_sel(up, one, zero)?;
+    let k112 = a.a_u(112);
+    let e5 = a.a_sub(exp32, k112)?;
+    let eshift = a.a_shl(e5, mb)?;
+    let n = a.a_add(eshift, m)?;
+    let n = a.a_add(n, upn)?;
+    let k30 = a.a_u(30);
+    let e30 = a.a_shl(k30, mb)?;
+    let mlow = a_low_bits(a, mb)?;
+    let maxfin = a.a_or(e30, mlow)?;
+    let k143 = a.a_u(143);
+    let too_big = a.a_ge(exp32, k143)?;
+    let n_norm = a.a_umin(n, maxfin)?;
+    let n_norm = a.a_sel(too_big, maxfin, n_norm)?;
+    // A value below 2^-14: M = value * 2^(14 + mb), to nearest even (M = 2^mb is the smallest normal number).
+    let k113 = a.a_u(113);
+    let small = a.a_lt(exp32, k113)?;
+    let k141 = a.a_u(141);
+    let sb = a.a_add(k141, mb)?;
+    let sbits = a.a_shl(sb, k23)?;
+    let scale = a.a_bitf(sbits)?;
+    let absf = a.a_bitf(abs)?;
+    let fz = a.a_f(0.0);
+    let absf = a.a_self(small, absf, fz)?;
+    let scaled = a.a_fmul(absf, scale)?;
+    let scaled = a.a_round_even(scaled)?;
+    let n_small = a.a_f2u(scaled)?;
+    let n = a.a_sel(small, n_small, n_norm)?;
+    let infv = a.a_shl(k31, mb)?;
+    let nanm = a.a_sub(mb, one)?;
+    let nanm = a.a_shl(one, nanm)?;
+    let nanv = a.a_or(infv, nanm)?;
+    let r = a.a_sel(isinf, infv, n)?;
+    let r = a.a_sel(neg, zero, r)?;
+    a.a_sel(isnan, nanv, r)
+}
+
+/// The register value of one component of a raw texel buffer element (`raw`: its `width` bits, zero extended) of number format `kind`
+/// (`fmtplan::RawKind`): the 32-bit float or integer bits a buffer format load returns. Vulkan, "Conversion from Normalized
+/// Fixed-Point to Floating-Point": unorm `c / (2^b - 1)`, snorm `max(c / (2^(b-1) - 1), -1)`; the scaled formats are the integer converted to
+/// a float; the integer ones are the integer, signed ones sign extended; a float one is a half (16 bits), a single (32 bits) or an
+/// unsigned 11 or 10-bit float (`small_float_decode`).
+pub(super) fn raw_decode<A: Alu>(a: &mut A, raw: A::W, width: A::W, kind: A::W) -> R<A::W> {
+    let k32 = a.a_u(32);
+    let un = a.a_sub(k32, width)?;
+    let all = a.a_u(u32::MAX);
+    let mask = a.a_shr(all, un)?;
+    let one_u = a.a_u(1);
+    let smax = a.a_shr(mask, one_u)?;
+    let (maskf, smaxf) = (a.a_u2f(mask)?, a.a_u2f(smax)?);
+    let minus_one = a.a_f(-1.0);
+    // Sign extended (shift left then arithmetic right by 32 - w).
+    let sl = a.a_shl(raw, un)?;
+    let sx = a.a_sar(sl, un)?;
+    let (rawf, sxf) = (a.a_u2f(raw)?, a.a_s2f(sx)?);
+    let unorm = a.a_fdiv(rawf, maskf)?;
+    let snorm = a.a_fdiv(sxf, smaxf)?;
+    let snorm = a.a_fmax(snorm, minus_one)?;
+    let half = a.a_unpack_half(raw)?;
+    let single = a.a_bitf(raw)?;
+    let k5 = a.a_u(5);
+    let mb = a.a_sub(width, k5)?;
+    let six = a.a_u(6);
+    let mb = a.a_umin(mb, six)?;
+    let small = small_float_decode(a, raw, mb)?;
+    let is32 = a.a_eq(width, k32)?;
+    let k16 = a.a_u(16);
+    let is16 = a.a_eq(width, k16)?;
+    let float = a.a_self(is16, half, small)?;
+    let float = a.a_self(is32, single, float)?;
+    let cands = [a.a_bitu(unorm)?, a.a_bitu(snorm)?, a.a_bitu(rawf)?, a.a_bitu(sxf)?, raw, sx, a.a_bitu(float)?];
+    let mut v = cands[6];
+    for c in (0..6u32).rev() {
+        let cc = a.a_u(c);
+        let is = a.a_eq(kind, cc)?;
+        v = a.a_sel(is, cands[c as usize], v)?;
+    }
+    Ok(v)
+}
+
+/// The `width` low bits of the stored form of one component value `vbits` (the register's 32 bits) of number format `kind`: the
+/// inverse of `raw_decode`. Vulkan, "Conversion from Floating-Point to Normalized Fixed-Point": unorm clamps to [0, 1] and takes
+/// `f * (2^b - 1)` to the closest integer, snorm clamps to [-1, 1] and takes `f * (2^(b-1) - 1)` to the closest (round to nearest, ties
+/// to even; a NaN is taken as 0); a float one is the half (`PackHalf2x16`), the single or the unsigned 11 or 10-bit float
+/// (`small_float_encode`); an integer one keeps the low `b` bits of the integer (a value outside the format's range is not defined by
+/// Vulkan or the RDNA 2 ISA; every value inside it is exact). The scaled formats are not stored (`fmtbuf::refusal::TEXEL_SCALED_STORE_UNDEFINED`).
+pub(super) fn raw_encode<A: Alu>(a: &mut A, vbits: A::W, width: A::W, kind: A::W) -> R<A::W> {
+    let k32 = a.a_u(32);
+    let un = a.a_sub(k32, width)?;
+    let all = a.a_u(u32::MAX);
+    let mask = a.a_shr(all, un)?;
+    let one_u = a.a_u(1);
+    let smax = a.a_shr(mask, one_u)?;
+    let (maskf, smaxf) = (a.a_u2f(mask)?, a.a_u2f(smax)?);
+    let vf = a.a_bitf(vbits)?;
+    let (zf, onef, mone) = (a.a_f(0.0), a.a_f(1.0), a.a_f(-1.0));
+    let cu = a.a_nclamp(vf, zf, onef)?;
+    let cu = a.a_fmul(cu, maskf)?;
+    let cu = a.a_round_even(cu)?;
+    let unorm = a.a_f2u(cu)?;
+    let cs = a.a_nclamp(vf, mone, onef)?;
+    let cs = a.a_fmul(cs, smaxf)?;
+    let cs = a.a_round_even(cs)?;
+    let snorm = a.a_f2s(cs)?;
+    let snorm = a.a_and(snorm, mask)?;
+    let int = a.a_and(vbits, mask)?;
+    let half = a.a_pack_half(vf)?;
+    let k5 = a.a_u(5);
+    let mb = a.a_sub(width, k5)?;
+    let six = a.a_u(6);
+    let mb = a.a_umin(mb, six)?;
+    let small = small_float_encode(a, vbits, mb)?;
+    let is32 = a.a_eq(width, k32)?;
+    let k16 = a.a_u(16);
+    let is16 = a.a_eq(width, k16)?;
+    let float = a.a_sel(is16, half, small)?;
+    let float = a.a_sel(is32, vbits, float)?;
+    // (Kinds 2 and 3, the scaled ones, are refused before a store: they take the integer's bits here and are never run.)
+    let cands = [unorm, snorm, int, int, int, int, float];
+    let mut v = cands[6];
+    for c in (0..6u32).rev() {
+        let cc = a.a_u(c);
+        let is = a.a_eq(kind, cc)?;
+        v = a.a_sel(is, cands[c as usize], v)?;
+    }
+    Ok(v)
+}
+
+/// The conversions evaluated on Rust values (the unit tests of the raw texel buffer): the same bodies the shader is built from.
+#[cfg(test)]
+pub(super) mod eval {
+    use super::{Alu, R};
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum V {
+        U(u32),
+        F(f32),
+        B(bool),
+    }
+
+    pub struct Ev;
+
+    impl V {
+        fn u(self) -> u32 {
+            match self {
+                V::U(x) => x,
+                other => panic!("an integer was expected, not {other:?}"),
+            }
+        }
+        fn f(self) -> f32 {
+            match self {
+                V::F(x) => x,
+                other => panic!("a float was expected, not {other:?}"),
+            }
+        }
+        fn b(self) -> bool {
+            match self {
+                V::B(x) => x,
+                other => panic!("a bool was expected, not {other:?}"),
+            }
+        }
+    }
+
+    /// The half of SPIR-V's `UnpackHalf2x16` the Data Format Specification defines (10.1), and the round to nearest even `PackHalf2x16`
+    /// is allowed to be (Vulkan leaves the rounding mode undefined).
+    fn half_decode(raw: u32) -> f32 {
+        let (s, ex, m) = (raw >> 15 & 1, raw >> 10 & 31, raw & 1023);
+        let v = match ex {
+            0 => m as f32 * 2f32.powi(-24),
+            31 if m == 0 => f32::INFINITY,
+            31 => f32::NAN,
+            _ => (1.0 + m as f32 / 1024.0) * 2f32.powi(ex as i32 - 15),
+        };
+        if s == 1 { -v } else { v }
+    }
+
+    fn half_encode(v: f32) -> u32 {
+        let b = v.to_bits();
+        let s = b >> 16 & 0x8000;
+        let a = f32::from_bits(b & 0x7FFF_FFFF);
+        if a.is_nan() {
+            return s | 0x7E00;
+        }
+        if a >= 65520.0 {
+            return s | 0x7C00;
+        }
+        let ex = if a < 2f32.powi(-14) { -14 } else { a.log2().floor() as i32 };
+        let q = 2f32.powi(ex - 10);
+        let n = (a / q).round_ties_even() as u32;
+        let bits = if a < 2f32.powi(-14) { n } else { (((ex + 15) as u32) << 10) + (n - 1024) };
+        s | bits
+    }
+
+    impl Alu for Ev {
+        type W = V;
+        fn a_u(&mut self, v: u32) -> V {
+            V::U(v)
+        }
+        fn a_f(&mut self, v: f32) -> V {
+            V::F(v)
+        }
+        fn a_add(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().wrapping_add(y.u())))
+        }
+        fn a_sub(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().wrapping_sub(y.u())))
+        }
+        fn a_shl(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().checked_shl(y.u()).unwrap_or(0)))
+        }
+        fn a_shr(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().checked_shr(y.u()).unwrap_or(0)))
+        }
+        fn a_sar(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(((x.u() as i32) >> y.u().min(31)) as u32))
+        }
+        fn a_and(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u() & y.u()))
+        }
+        fn a_or(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u() | y.u()))
+        }
+        fn a_eq(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() == y.u()))
+        }
+        fn a_ne(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() != y.u()))
+        }
+        fn a_lt(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() < y.u()))
+        }
+        fn a_gt(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() > y.u()))
+        }
+        fn a_ge(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.u() >= y.u()))
+        }
+        fn a_lor(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.b() || y.b()))
+        }
+        fn a_land(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::B(x.b() && y.b()))
+        }
+        fn a_sel(&mut self, c: V, x: V, y: V) -> R<V> {
+            Ok(V::U(if c.b() { x.u() } else { y.u() }))
+        }
+        fn a_self(&mut self, c: V, x: V, y: V) -> R<V> {
+            Ok(V::F(if c.b() { x.f() } else { y.f() }))
+        }
+        fn a_bitf(&mut self, x: V) -> R<V> {
+            Ok(V::F(f32::from_bits(x.u())))
+        }
+        fn a_bitu(&mut self, x: V) -> R<V> {
+            Ok(V::U(x.f().to_bits()))
+        }
+        fn a_u2f(&mut self, x: V) -> R<V> {
+            Ok(V::F(x.u() as f32))
+        }
+        fn a_s2f(&mut self, x: V) -> R<V> {
+            Ok(V::F(x.u() as i32 as f32))
+        }
+        fn a_f2u(&mut self, x: V) -> R<V> {
+            Ok(V::U(x.f() as u32))
+        }
+        fn a_f2s(&mut self, x: V) -> R<V> {
+            Ok(V::U(x.f() as i32 as u32))
+        }
+        fn a_fmul(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::F(x.f() * y.f()))
+        }
+        fn a_fdiv(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::F(x.f() / y.f()))
+        }
+        fn a_fmax(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::F(x.f().max(y.f())))
+        }
+        fn a_nclamp(&mut self, x: V, lo: V, hi: V) -> R<V> {
+            let (x, lo, hi) = (x.f(), lo.f(), hi.f());
+            let m = if x.is_nan() { lo } else { x.max(lo) };
+            Ok(V::F(m.min(hi)))
+        }
+        fn a_round_even(&mut self, x: V) -> R<V> {
+            Ok(V::F(x.f().round_ties_even()))
+        }
+        fn a_unpack_half(&mut self, x: V) -> R<V> {
+            Ok(V::F(half_decode(x.u() & 0xFFFF)))
+        }
+        fn a_pack_half(&mut self, x: V) -> R<V> {
+            Ok(V::U(half_encode(x.f()) & 0xFFFF))
+        }
+        fn a_umin(&mut self, x: V, y: V) -> R<V> {
+            Ok(V::U(x.u().min(y.u())))
+        }
+    }
+
+    pub fn decode(raw: u32, width: u32, kind: u32) -> u32 {
+        super::raw_decode(&mut Ev, V::U(raw), V::U(width), V::U(kind)).unwrap().u()
+    }
+    pub fn encode(v: u32, width: u32, kind: u32) -> u32 {
+        super::raw_encode(&mut Ev, V::U(v), V::U(width), V::U(kind)).unwrap().u()
+    }
+    pub fn small_decode(raw: u32, mb: u32) -> f32 {
+        super::small_float_decode(&mut Ev, V::U(raw), V::U(mb)).unwrap().f()
+    }
+    pub fn small_encode(v: u32, mb: u32) -> u32 {
+        super::small_float_encode(&mut Ev, V::U(v), V::U(mb)).unwrap().u()
+    }
+    pub fn half_decode_ref(raw: u32) -> f32 {
+        half_decode(raw)
+    }
+    pub fn half_encode_ref(v: f32) -> u32 {
+        half_encode(v)
+    }
+}
+
+/// Where component `k` of a raw texel buffer element lies in the element, as `(bit offset, width in bits)`: a plain layout (`plain_bits`,
+/// the component's size) has them one after the other, a packed one (`fmtplan::RawPacked`) at its own fields (`packed`: the layout is a
+/// packed one, `is_f`: the 10_11_11 one, else the 2_10_10_10 one).
+fn raw_field(tr: &mut T, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> R<(Word, Word)> {
+    use super::fmtplan::RawPacked;
+    let kk = tr.u(k);
+    let plain_off = r_mul(tr, kk, plain_bits)?;
+    let (ao, aw) = RawPacked::A2_10_10_10.field(k as usize).unwrap_or((0, 1));
+    let (fo, fw) = RawPacked::F10_11_11.field(k as usize).unwrap_or((ao, aw));
+    let (ao, aw, fo, fw) = (tr.u(ao), tr.u(aw), tr.u(fo), tr.u(fw));
+    let po = r_sel(tr, is_f, fo, ao)?;
+    let pw = r_sel(tr, is_f, fw, aw)?;
+    let off = r_sel(tr, packed, po, plain_off)?;
+    let width = r_sel(tr, packed, pw, plain_bits)?;
+    Ok((off, width))
+}
+
 /// A formatted access of a texel buffer resource the card has no texel buffer for (the bind block's `FMT_RAW` bit, `fmtbuf::texel_view`):
 /// the element is read or written as a raw buffer by device address, with the format's own unpack or pack, as a native engine does
 /// for a typed element the card's texel units do not offer. The element's position and range rule are the texel buffer's own
 /// (`texel_position`); the element lies at `at * stride` bytes of the V#'s range. The layout of the format is the bind word's field
-/// (`fmtplan::raw_word`): components (1 to 4), their size (8, 16 or 32 bits) and number format.
+/// (`fmtplan::raw_word`, `raw_word_packed`): components (1 to 4), their size (8, 16 or 32 bits) and number format, or a packed layout
+/// (10_11_11 unsigned floats, 2_10_10_10 of any integer number format: one dword, the components bit fields of it).
 ///
-/// * A load takes the four dwords from the element's first dword on (an element of 8 or 16 bit components starts at a multiple of
-///   its component size, so it lies in them), takes component `k` from byte `(address & 3) + k * size` of them and converts it:
-///   unorm `c / (2^w - 1)`, snorm `max(c / (2^(w-1) - 1), -1)`, the scaled ones as the integer converted to a float, the integer ones as
-///   they are (signed ones sign extended), a float one as a half (`UnpackHalf2x16`) or a single (Vulkan, "Conversion from Normalized
-///   Fixed-Point to Floating-Point", "Conversion from Integer to Floating-Point"). A component the format lacks is 0, 0, 0 and 1 (1.0
+/// * A load takes the four dwords from the element's first dword on (an element starts at a multiple of its own size, so it lies in
+///   them), takes component `k` from its bit field and converts it (`raw_decode`). A component the format lacks is 0, 0, 0 and 1 (1.0
 ///   for a float-valued format), as a texel buffer gives. An element past the range reads 0 in every component.
-/// * A store (the draw or dispatch allows only a format of 32-bit components: `fmtbuf::raw_layout`) writes the components as the
-///   dwords of the element, one dword access each, and nothing for an element past the range.
+/// * A store packs the components (`raw_encode`) into the element's bits and writes them, nothing for an element past the range.
+///   An element of one dword or more starts at a multiple of its size, so a dword is written by one invocation only (no other
+///   element has a bit of it; `fmtbuf::texel_binding_as` makes the range's start a multiple of 4): plain dword stores. An element
+///   of 8 or 16 bits (R8, R8G8, R16) shares its dword with other elements, which other invocations write: it is written with the
+///   atomic AND and OR of `store_masked`, which change only its own bits, so no neighbour is torn.
 ///
-/// Cost: the branch on the word per access; on the raw side four dword loads (one 16-byte access when aligned) and about forty
-/// arithmetic instructions per component, or one dword store per component; nothing on the view side.
+/// Cost: the branch on the word per access; on the raw side one 16-byte load (or four dword loads) and about 60 arithmetic instructions per
+/// component for a load (the float, normalized and integer conversions are all evaluated and selected: no branch), about 80 and one dword
+/// store (or two atomics) per element for a store; nothing on the view side.
 fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
-    let (u, b, f) = (tr.t.u32, tr.t.bool_, tr.t.f32);
+    let (u, b) = (tr.t.u32, tr.t.bool_);
     let var = tr.buffers[&r];
     let (at, inr, stride) = texel_position(tr, ins, r, &acc)?;
     let two = tr.u(2);
     let k3 = tr.u(3);
-    let ea = e(tr.b.i_mul(u, None, at, stride))?;
-    let dw = e(tr.b.shift_right_logical(u, None, ea, two))?;
+    let ea = r_mul(tr, at, stride)?;
+    let dw = r_shr(tr, ea, two)?;
     // The layout of the format.
     let lsh = tr.u(super::FMT_RAW_SHIFT);
-    let lw = e(tr.b.shift_right_logical(u, None, word, lsh))?;
+    let lw = r_shr(tr, word, lsh)?;
     let one_u = tr.u(1);
-    let comps_m1 = e(tr.b.bitwise_and(u, None, lw, k3))?;
-    let comps = e(tr.b.i_add(u, None, comps_m1, one_u))?;
-    let l2 = e(tr.b.shift_right_logical(u, None, lw, two))?;
-    let l2 = e(tr.b.bitwise_and(u, None, l2, k3))?;
-    let cb = e(tr.b.shift_left_logical(u, None, one_u, l2))?;
+    let comps_m1 = r_and(tr, lw, k3)?;
+    let comps = r_add(tr, comps_m1, one_u)?;
+    let l2 = r_shr(tr, lw, two)?;
+    let l2 = r_and(tr, l2, k3)?;
+    let packed = r_eq(tr, l2, k3)?;
+    let cb = r_shl(tr, one_u, l2)?;
+    let k8 = tr.u(8);
+    let plain_bits = r_mul(tr, cb, k8)?;
     let four = tr.u(4);
-    let kind = e(tr.b.shift_right_logical(u, None, lw, four))?;
+    let kind = r_shr(tr, lw, four)?;
     let seven = tr.u(7);
-    let kind = e(tr.b.bitwise_and(u, None, kind, seven))?;
+    let kind = r_and(tr, kind, seven)?;
+    let pk = tr.u(super::fmtplan::RAW_PACKED_SHIFT);
+    let pk = r_shr(tr, lw, pk)?;
+    let pk = r_and(tr, pk, k3)?;
+    let is_f = r_eq(tr, pk, one_u)?;
     let vd = ins.vdst() as u32;
+    let zero = tr.u(0);
     if acc.store {
-        // (`fmtbuf::raw_layout` lets only a format of 32-bit components through for a store.)
         let act = tr.active()?;
         let go = e(tr.b.logical_and(b, None, act, inr))?;
+        // The element's bits as up to four dwords: component `k` is the field at its bit offset.
+        let mut d = [zero; 4];
         for k in 0..4u32 {
             if k >= u32::from(acc.comps) {
                 break;
             }
             let kk = tr.u(k);
-            let has = e(tr.b.u_less_than(b, None, kk, comps))?;
-            let gok = e(tr.b.logical_and(b, None, go, has))?;
+            let has = r_lt(tr, kk, comps)?;
+            let (off, width) = raw_field(tr, k, plain_bits, packed, is_f)?;
             let v = tr.store_vreg(vd + k)?;
-            let idx = e(tr.b.i_add(u, None, dw, kk))?;
-            tr.guarded(gok, &mut |tr| store_dword(tr, var, idx, v))?;
+            let field = raw_encode(tr, v, width, kind)?;
+            let k5 = tr.u(5);
+            let j = r_shr(tr, off, k5)?;
+            let k31 = tr.u(31);
+            let s = r_and(tr, off, k31)?;
+            let placed = r_shl(tr, field, s)?;
+            for jj in 0..=k {
+                let jc = tr.u(jj);
+                let at_j = r_eq(tr, j, jc)?;
+                let hit = e(tr.b.logical_and(b, None, at_j, has))?;
+                let part = r_sel(tr, hit, placed, zero)?;
+                d[jj as usize] = r_or(tr, d[jj as usize], part)?;
+            }
+        }
+        // The element's size in bits (a packed one is one dword) and whether it is a part of a dword.
+        let k32 = tr.u(32);
+        let plain_total = r_mul(tr, comps, plain_bits)?;
+        let elem_bits = r_sel(tr, packed, k32, plain_total)?;
+        let sub = r_lt(tr, elem_bits, k32)?;
+        let not_sub = e(tr.b.logical_not(b, None, sub))?;
+        // Part of a dword: the masked atomic write at the element's place in its dword.
+        let gsub = e(tr.b.logical_and(b, None, go, sub))?;
+        let k31 = tr.u(31);
+        let eb = tr.glsl2(u, GLOp::UMin, elem_bits, k31)?;
+        let eb_mask = r_low_bits(tr, eb)?;
+        let low = r_and(tr, ea, k3)?;
+        let sh = r_shl(tr, low, k3)?;
+        let mask = r_shl(tr, eb_mask, sh)?;
+        let vs = r_shl(tr, d[0], sh)?;
+        let vs = r_and(tr, vs, mask)?;
+        tr.guarded(gsub, &mut |tr| store_masked(tr, var, dw, vs, mask))?;
+        // One dword or more: the element owns its dwords (as many as its bits fill).
+        let gwhole = e(tr.b.logical_and(b, None, go, not_sub))?;
+        let k5 = tr.u(5);
+        let ndw = r_shr(tr, elem_bits, k5)?;
+        for j in 0..4u32 {
+            let jj = tr.u(j);
+            let live = r_lt(tr, jj, ndw)?;
+            let g = e(tr.b.logical_and(b, None, gwhole, live))?;
+            let idx = r_add(tr, dw, jj)?;
+            tr.guarded(g, &mut |tr| store_dword(tr, var, idx, d[j as usize]))?;
         }
         return Ok(());
     }
@@ -2002,71 +2658,41 @@ fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
     let first = e(tr.b.shift_left_logical(u, None, dw, two))?;
     let dws = load_dwords(tr, var, first, 4, false)?;
     let v4 = e(tr.b.composite_construct(tr.t.v4u, None, dws))?;
-    let low = e(tr.b.bitwise_and(u, None, ea, k3))?;
-    let w_bits = e(tr.b.shift_left_logical(u, None, cb, k3))?;
-    let k32 = tr.u(32);
-    let un = e(tr.b.i_sub(u, None, k32, w_bits))?;
-    let all = tr.u(u32::MAX);
-    // 2^w - 1 and 2^(w-1) - 1.
-    let mask = e(tr.b.shift_right_logical(u, None, all, un))?;
-    let smax = e(tr.b.shift_right_logical(u, None, mask, one_u))?;
-    let (maskf, smaxf) = (e(tr.b.convert_u_to_f(f, None, mask))?, e(tr.b.convert_u_to_f(f, None, smax))?);
-    let (zero, one_f, minus_one) = (tr.u(0), tr.f(1.0), tr.f(-1.0));
-    let bits_of = |tr: &mut T, x: Word| tr.to_u(x);
+    let low = r_and(tr, ea, k3)?;
+    let low_bits = r_shl(tr, low, k3)?;
+    let (zero, one_f) = (tr.u(0), tr.f(1.0));
     // The default of a component the format lacks: 0, 0, 0 and for W 1.0 (a float-valued format: not UINT or SINT) or 1.
-    let (k4, k5) = (tr.u(4), tr.u(5));
-    let is_uint = e(tr.b.i_equal(b, None, kind, k4))?;
-    let is_sint = e(tr.b.i_equal(b, None, kind, k5))?;
+    let (k4, k5k) = (tr.u(4), tr.u(5));
+    let is_uint = r_eq(tr, kind, k4)?;
+    let is_sint = r_eq(tr, kind, k5k)?;
     let integer = e(tr.b.logical_or(b, None, is_uint, is_sint))?;
     let one_bits = {
-        let fb = bits_of(tr, one_f)?;
-        e(tr.b.select(u, None, integer, one_u, fb))?
+        let fb = tr.to_u(one_f)?;
+        r_sel(tr, integer, one_u, fb)?
     };
     let mut out = [zero; 4];
     for k in 0..4u32 {
         let kk = tr.u(k);
-        let has = e(tr.b.u_less_than(b, None, kk, comps))?;
-        // Byte `(address & 3) + k * size` of the four dwords.
-        let ko = e(tr.b.i_mul(u, None, kk, cb))?;
-        let o = e(tr.b.i_add(u, None, low, ko))?;
-        let j = e(tr.b.shift_right_logical(u, None, o, two))?;
+        let has = r_lt(tr, kk, comps)?;
+        let (off, width) = raw_field(tr, k, plain_bits, packed, is_f)?;
+        // The bit of the four dwords where the component starts: (address & 3) * 8 + its offset in the element.
+        let pos = r_add(tr, low_bits, off)?;
+        let k5 = tr.u(5);
+        let j = r_shr(tr, pos, k5)?;
         let j = tr.glsl2(u, GLOp::UMin, j, k3)?;
         let dword = e(tr.b.vector_extract_dynamic(u, None, v4, j))?;
-        let sh = e(tr.b.bitwise_and(u, None, o, k3))?;
-        let sh = e(tr.b.shift_left_logical(u, None, sh, k3))?;
-        let raw = e(tr.b.shift_right_logical(u, None, dword, sh))?;
-        let raw = e(tr.b.bitwise_and(u, None, raw, mask))?;
-        // Sign extended (shift left then arithmetic right by 32 - w).
-        let sl = e(tr.b.shift_left_logical(u, None, raw, un))?;
-        let sx = e(tr.b.shift_right_arithmetic(u, None, sl, un))?;
-        let sxi = e(tr.b.bitcast(tr.t.i32, None, sx))?;
-        let (rawf, sxf) = (e(tr.b.convert_u_to_f(f, None, raw))?, e(tr.b.convert_s_to_f(f, None, sxi))?);
-        let unorm = e(tr.b.f_div(f, None, rawf, maskf))?;
-        let snorm = e(tr.b.f_div(f, None, sxf, smaxf))?;
-        let snorm = tr.glsl2(f, GLOp::FMax, snorm, minus_one)?;
-        let half = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, raw)?;
-        let half = e(tr.b.composite_extract(f, None, half, [0]))?;
-        let single = e(tr.b.bitcast(f, None, raw))?;
-        let is32 = e(tr.b.i_equal(b, None, w_bits, k32))?;
-        let float = e(tr.b.select(f, None, is32, single, half))?;
-        let cands = [
-            bits_of(tr, unorm)?,
-            bits_of(tr, snorm)?,
-            bits_of(tr, rawf)?,
-            bits_of(tr, sxf)?,
-            raw,
-            sx,
-            bits_of(tr, float)?,
-        ];
-        let mut v = cands[6];
-        for c in (0..6u32).rev() {
-            let cc = tr.u(c);
-            let is = e(tr.b.i_equal(b, None, kind, cc))?;
-            v = e(tr.b.select(u, None, is, cands[c as usize], v))?;
-        }
+        let k31 = tr.u(31);
+        let sh = r_and(tr, pos, k31)?;
+        let raw = r_shr(tr, dword, sh)?;
+        let k32 = tr.u(32);
+        let un = r_sub(tr, k32, width)?;
+        let all = tr.u(u32::MAX);
+        let mask = r_shr(tr, all, un)?;
+        let raw = r_and(tr, raw, mask)?;
+        let v = raw_decode(tr, raw, width, kind)?;
         let dflt = if k == 3 { one_bits } else { zero };
-        let v = e(tr.b.select(u, None, has, v, dflt))?;
-        out[k as usize] = e(tr.b.select(u, None, inr, v, zero))?;
+        let v = r_sel(tr, has, v, dflt)?;
+        out[k as usize] = r_sel(tr, inr, v, zero)?;
     }
     let swz = if acc.own_format.is_none() { Some(swizzle_of_word(tr, word)?) } else { None };
     set_components(tr, vd, &out, acc.comps as usize, swz, one_bits, Some(inr))

@@ -2922,6 +2922,8 @@ impl NativeImages {
                         None => device_stage = self.device_layers(io, p, layout, &mut done, &mut names)?,
                     }
                 }
+            }
+        }
         // Levels outside the view interval were not read: they stay the hole pattern (no view reaches them). The saved
         // image's upload of every level leaves none outside.
         let outside: Vec<u32> = match (&p.view, &p.layout) {

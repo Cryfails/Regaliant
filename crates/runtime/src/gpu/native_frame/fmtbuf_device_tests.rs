@@ -204,6 +204,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
+        vertex_input_limit: None,
     }
 }
 
@@ -1107,4 +1108,111 @@ fn a_vertex_attribute_of_a_swizzled_buffer_is_pulled_at_the_swizzled_bytes() {
             }
         }
     }
+}
+
+// --- the attribute-count limit (round 10): attributes past the device's vertex input Locations are pulled by device address ---
+
+/// The vertex stage of two attribute fetches of the one V# (the vertex id's elements at byte offsets `o0` and `o1`, v[8:11] and v[12:15]), with
+/// no use of either value but a store into the plain buffer: the first at the vertex id, the second 32 elements on (a 512-byte offset). The fetches carry no class,
+/// so each takes three Locations (`fmtplan::AttrFetch::span`): the first Locations 0 to 2, the second 3 to 5. `limit` is
+/// `Spec::vertex_input_limit`.
+fn program_two_attrs(o0: u32, o1: u32, limit: Option<u32>, bindless: bool) -> Result<Prog, String> {
+    let mut words = Vec::new();
+    words.extend(mubuf(op("buffer_load_format_xyzw"), 5, 8, 0, o0, false, 128));
+    words.extend(mubuf(op("buffer_load_format_xyzw"), 5, 12, 0, o1, false, 128));
+    words.extend(mubuf(op("buffer_store_dwordx4"), 5, 8, 4, 0, false, 128));
+    // (The second store is 512 bytes on: the plain buffer's 16-byte records, element `id + 32`.)
+    words.extend(mubuf(op("buffer_store_dwordx4"), 5, 12, 4, 512, false, 128));
+    words.push(0xBF81_0000);
+    let code = rdna::decode_program(&words).expect("program decodes");
+    let plan = analysis::analyze(&code, 10, 0);
+    let fmt = plan.resources.iter().position(|r| r.formatted).expect("a formatted resource");
+    let plain = plan.resources.iter().position(|r| r.kind == ResKind::Buffer && !r.formatted).expect("a plain buffer");
+    let fp = rdna::translate::fmtplan::format_plan(&code, &plan, true).expect("a format plan");
+    assert_eq!((fp.attrs.len(), fp.texels.len()), (2, 0), "{fp:?}");
+    assert_eq!(fp.attrs.iter().map(|a| (a.location, a.span())).collect::<Vec<_>>(), vec![(0, 3), (3, 3)]);
+    let resources = plan
+        .resources
+        .iter()
+        .map(|r| match r.kind {
+            ResKind::Buffer if r.formatted => ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0xFAC },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        })
+        .collect();
+    let mut spec = base_spec(true, resources);
+    spec.vertex_input_limit = limit;
+    if !bindless {
+        (spec.bindless, spec.addresses) = (false, false);
+    }
+    let out = tr::translate(&code, &plan, &spec)?;
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    Ok(Prog { spirv: out.spirv, plan, fmt, plain })
+}
+
+/// A vertex stage with more attributes than the device's vertex input Locations (the test limit 3: the second fetch takes Locations 3 to 5):
+/// the second has no input variable in the translation and both are read by device address (the one resource is raw), each vertex's registers
+/// the CPU's bytes at `stride * id + offset`, for each fetch. And: a limit the attributes all fit is the same translation as none (the
+/// stage as it was); a stage with no address block and bind block is refused by name.
+#[test]
+fn a_vertex_stage_with_more_attributes_than_the_device_takes_is_pulled_by_address() {
+    use rdna::translate::fmtplan::AttrFetch;
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // (No device needed: the translation alone.)
+    let same = (program_two_attrs(0, 4, None, true).unwrap().spirv, program_two_attrs(0, 4, Some(6), true).unwrap().spirv);
+    assert!(same.0 == same.1, "a limit every attribute fits changes the translation");
+    let narrowed = program_two_attrs(0, 4, Some(3), true).unwrap().spirv;
+    assert!(narrowed != same.0, "the translation does not take the input variables out");
+    assert_eq!(program_two_attrs(0, 4, Some(3), false).err().as_deref(), Some("vertex_input_over_limit"));
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    let cases = [Case::new(56, 24, 0, 0, 20), Case::new(60, 40, 2, 4, 16), Case::new(22, 12, 1, 0, 20)];
+    let mut failed = Vec::new();
+    // (The limit 6 is the stage as it was: both attributes keep their input variables.)
+    for limit in [Some(3), Some(6)] {
+        for case in cases {
+            if let Err(why) = two_attrs_against_cpu(c, &l, case, limit) {
+                failed.push(format!("limit {limit:?}: {why}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+fn two_attrs_against_cpu(c: &gvk::Ctx, l: &Limits, case: Case, limit: Option<u32>) -> Result<(), String> {
+    use rdna::translate::fmtplan::AttrFetch;
+    {
+        let (o0, o1) = (case.offset, case.offset + 4);
+        let v = case.vsharp();
+        let a = |location: u32, offset: u32| AttrFetch { pc: 0, res: 0, location, class: NumClass::Any, comps: 4, instance: false, base: None, offset, own_format: None };
+        let (a0, a1) = (a(0, o0), a(3, o1));
+        let (layout, info) = fmtbuf::raw_attribute(l, &v, &[&a0, &a1], case.stride, case.range().unwrap(), case.base).unwrap_or_else(|e| panic!("format {} stride {}: {e}", case.id, case.stride));
+        let bind_word = fmtbuf::bind_word_raw(None, info.swizzle, layout, false);
+        let prog = program_two_attrs(o0, o1, limit, true).unwrap();
+        let data = Buf::new(4096);
+        let bytes = pattern(4096, 0x3C1D_E5A7 ^ u64::from(case.id) ^ u64::from(case.stride) << 8);
+        data.write(&bytes);
+        let plain = Buf::new(64 * 16);
+        plain.write(&vec![0xEEu8; 64 * 16]);
+        draw_vertices(c, &Run { prog: &prog, data: &data, base: case.base, len: case.range().unwrap(), plain: &plain, info: [info.bound, info.stride, info.count, info.index_scale], bind_word, soff: 0, kind: fmtbuf::swizzle_kind(&v) });
+        let got = plain.read();
+        for (k_attr, offset) in [o0, o1].into_iter().enumerate() {
+            let here = Case { offset, ..case };
+            for lane in 0..32u32 {
+                let want = match here.positions(lane) {
+                    Some(ps) => decode(case.id, gather(&bytes, case.base as usize, &ps)),
+                    None => [0; 4],
+                };
+                let at = (k_attr * 32 + lane as usize) * 16;
+                let regs: Vec<u32> = (0..4).map(|k| u32::from_le_bytes(got[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect();
+                let unorm = format::gfx10(case.id).is_some_and(|f| f.num == Num::Unorm);
+                for k in 0..4 {
+                    let same = regs[k] == want[k] || (unorm && (f32::from_bits(regs[k]) - f32::from_bits(want[k])).abs() <= 1e-6);
+                    if !same {
+                        return Err(format!("attribute {k_attr}: format {} stride {} offset {offset} base {} vertex {lane} component {k}: {:?} against {:?}; plain dwords at 0, 32, 33: {:?} {:?} {:?}", case.id, case.stride, case.base, regs, want, &got[0..16], &got[32 * 16..32 * 16 + 16], &got[33 * 16..33 * 16 + 16]));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

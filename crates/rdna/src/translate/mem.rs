@@ -1980,7 +1980,9 @@ fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtpla
 ///   format load does for the components its format lacks).
 fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     // (A V# can have vertex attribute loads and texel buffer accesses: each access is one or the other, by its own plan row.)
-    if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc)) {
+    // An attribute past the device's vertex input Locations has no input variable (`Spec::vertex_input_limit`): only the raw side reads it.
+    let past_limit = tr.spec.vertex_input_limit.is_some_and(|limit| tr.fmt_plan.as_ref().is_some_and(|p| p.attrs.iter().any(|a| a.pc == ins.pc && a.past(limit))));
+    if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc) && !past_limit) {
         // A format the card offers no texel buffer for, for the use (the draw or dispatch found it: `fmtbuf::texel_view`), is read and
         // written as a raw buffer by device address, with the format's own unpack and pack (`raw_texel_access`): the bind block's
         // `FMT_RAW` bit says so. One uniform branch per access; the other side is the access as it was (a view of the table).
@@ -2005,10 +2007,17 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
         }
         return native_texel(tr, ins, r, ir);
     }
-    if !tr.attr_vars.contains_key(&ins.pc) {
+    if !tr.attr_vars.contains_key(&ins.pc) && !past_limit {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied().ok_or("an attribute without its plan")?;
+    if past_limit {
+        // No input variable: the element is read by device address, the one side (the draw gives the resource `FMT_RAW`: `vtxin::of_stage`
+        // takes every resource with such an attribute raw, or refuses the draw by name). No branch on the bind word.
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let word = tr.sgpr_data(at)?;
+        return raw_access(tr, ins, r, word, &RawAcc { store: false, comps: acc.comps, idxen: true, offset: acc.offset, dynamic: false, own_format: acc.own_format });
+    }
     // A vertex fetch the card's vertex input unit cannot serve (a limit of Vulkan's vertex input, a format with no vertex buffer feature, a
     // class the code does not use the value as, an id that reaches before the V#'s range: `vtxin`) is pulled by device address, as a native
     // engine pulls vertices: the bind block's `FMT_RAW` bit says so, chosen per resource by the draw, as a texel buffer's is. The element is

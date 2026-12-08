@@ -38,6 +38,10 @@ pub mod refusal {
     /// A texel buffer access with a VGPR byte offset, an SGPR byte offset or a stored-through resource whose accesses cannot be
     /// proven whole elements.
     pub const TEXEL_OFFSET_NOT_ELEMENT: &str = "texel_offset_not_element";
+    /// A vertex attribute past the vertex input Locations the device has (`Spec::vertex_input_limit`) in a stage that cannot read it by device
+    /// address (a translation with no bind block or no address block): Vulkan gives a vertex shader input a Location below
+    /// `maxVertexInputAttributes` only ("Shader Input and Output Locations"), and the raw route is the only other way to read it.
+    pub const VERTEX_INPUT_OVER_LIMIT: &str = "vertex_input_over_limit";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +322,14 @@ impl AttrFetch {
     pub fn span(&self) -> u32 {
         if self.class == NumClass::Any { 3 } else { 1 }
     }
+
+    /// Whether the access has no input variable under a device with `limit` vertex input Locations (`Spec::vertex_input_limit`): one of its
+    /// Locations is `limit` or more (Vulkan, "Shader Input and Output Locations": "Each effective Location must have a value less than the
+    /// number of Location slots available for the given interface"; the vertex input's are `maxVertexInputAttributes`). It is read as a raw
+    /// buffer by device address only (a resource's attributes are not split between the routes, so the draw reads the whole resource so).
+    pub fn past(&self, limit: u32) -> bool {
+        self.location + self.span() > limit
+    }
 }
 
 /// One texel buffer access.
@@ -351,6 +363,11 @@ impl FormatPlan {
     /// Whether a resource has accesses in this form (a V# can have both: its vertex fetches and its other accesses).
     pub fn has_form(&self, res: usize, form: Form) -> bool {
         self.forms.iter().any(|&(r, f)| r == res && f == form)
+    }
+
+    /// Whether a vertex attribute has no input variable under a device with `limit` vertex input Locations (`AttrFetch::past`).
+    pub fn any_past(&self, limit: u32) -> bool {
+        self.attrs.iter().any(|a| a.past(limit))
     }
 
     /// The number class the texel accesses of a resource share and whether any of them stores.

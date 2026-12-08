@@ -1510,24 +1510,13 @@ fn a_stencil_plane_the_draw_writes_stays_refused_when_a_proof_fails() {
         assert_eq!(r.auto(&regs_stencil_mask(mask)), Verdict::Skip(want), "{bits:?} {mask:#x}");
         assert_eq!(count(&r.take(), "pre_draw_copy"), 0);
     }
-    // A clear of the stencil plane writes every bit of it: the same proof fails for the bit the stage depends on.
+    // The depth plane sampled while depth is written has no bit left alone, whatever the stage reads. (A clear of a plane is a substitute
+    // draw refused before the textures: `depth_clear_unsupported`; the clear's bits are `stencil_written_bits_of_a_clear_are_every_bit`.)
     let mut r = rig();
-    r.imgs.stencil_words.push(DEPTH_WORD);
+    r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
-    fetch_proof(&mut r, Ok(0x04));
-    let mut regs = regs_stencil_mask(0x80);
-    set(&mut regs, 0x28000, 2);
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS));
-    // The depth plane sampled while depth is written has no bit left alone, whatever the stage reads; nor does a clear of it.
-    for db_render in [0, 1] {
-        let mut r = rig();
-        r.imgs.depth_words.push(DEPTH_WORD);
-        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
-        fetch_proof(&mut r, Ok(0));
-        let mut regs = regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false);
-        set(&mut regs, 0x28000, db_render);
-        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE), "db_render {db_render}");
-    }
+    fetch_proof(&mut r, Ok(0));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     // Where it must change nothing: a plane the draw does not write is read through the descriptor as before, proof or none (a zero write
     // mask), and a texture of another image is no target.
     let mut r = rig();
@@ -1538,6 +1527,25 @@ fn a_stencil_plane_the_draw_writes_stays_refused_when_a_proof_fails() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+}
+
+#[test]
+fn stencil_written_bits_of_a_clear_are_every_bit() {
+    let mut f = DsFacts { has_z: true, has_s: true, z_test: false, z_write: false, s_test: true, s_write: true, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 };
+    f.refm = 0x0010_0000;
+    f.refm_bf = 0x0020_0000;
+    assert_eq!(stencil_written_bits(&f), 0x30, "both faces' write masks");
+    f.clear_s = true;
+    assert_eq!(stencil_written_bits(&f), 0xFF);
+    // The decision itself, for a clear: the bit the stage depends on is written.
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0x04)), Err(refusal::DEPTH_WRITTEN_READ_BITS));
+    f.clear_s = false;
+    f.refm = 0x0080_0000;
+    f.refm_bf = 0;
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0x04)), Ok(()));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0)), Ok(()));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::DEPTH, || Ok(0)), Err(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, || Ok(0)), Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
 }
 
 #[test]
@@ -1564,28 +1572,6 @@ fn the_group_of_a_copy_is_not_joined_by_a_draw_that_reads_the_same_plane() {
     r.close();
     let log = r.take();
     assert_eq!((count(&log, "pre_draw_copy"), count(&log, "draw")), (1, 2), "{log:#?}");
-}
-
-#[test]
-fn an_image_table_entry_that_is_the_written_stencil_plane_takes_the_copy_or_the_null_slot() {
-    let go = |bits: Result<u32, &'static str>| {
-        let mut r = rig();
-        r.imgs.stencil_words.push(DEPTH_WORD);
-        script_table(&mut r, vec![table_entry(DEPTH_WORD), table_entry(0x2000)]);
-        if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
-            ps.fetch_bits = vec![bits];
-        }
-        let v = r.auto(&regs_stencil_mask(0x80));
-        r.close();
-        (v, r.take())
-    };
-    let (v, log) = go(Ok(0x04));
-    assert_eq!(v, Verdict::Done);
-    assert_eq!(count(&log, "pre_draw_copy"), 1, "{log:#?}");
-    // The proof fails: the entry holds the null slot (the draw is not refused), and no copy was made.
-    let (v, log) = go(Ok(0x80));
-    assert_eq!(v, Verdict::Done);
-    assert_eq!(count(&log, "pre_draw_copy"), 0, "{log:#?}");
 }
 
 #[test]

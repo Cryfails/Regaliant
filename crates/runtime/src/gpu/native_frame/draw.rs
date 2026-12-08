@@ -2184,7 +2184,8 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// Vulkan names for a depth/stencil attachment whose one aspect is read through a descriptor while the other is written); `Ok(false)`.
 /// A plane the draw samples and writes is a feedback loop, which Vulkan leaves undefined (Synchronization, "Feedback Loops"), so it
 /// is sampled from a copy of the plane taken before the draw (`Ok(true)`: the engine's own Vulkan copy, the native way to read a plane
-/// the pass writes) only when `own_plane` proves the values it reads are the same at any time of the draw; else it is refused by
+/// the pass writes; Vulkan, renderpass.adoc, "Non-Overlapping Access Between Resources": "invalid to access a non-attachment subresource
+/// that is simultaneously being used as an attachment" where either access writes) only when `own_plane` proves the values it reads are the same at any time of the draw; else it is refused by
 /// `texture_is_target:depth_written` and the name of the proof that failed. A texture of the image that is neither plane is
 /// `texture_is_target`. Cost: a few comparisons per texture bound, nothing per draw otherwise; the copy is one 8-bit plane copy and one
 /// rendering break, where it applies.

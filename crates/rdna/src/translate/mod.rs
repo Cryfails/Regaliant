@@ -71,6 +71,7 @@ pub mod gs;
 mod mem;
 pub mod native;
 pub mod semantic;
+mod waveor;
 
 use crate::analysis::{Plan, ResKind};
 use crate::{Enc, Inst};
@@ -192,15 +193,19 @@ pub struct MimgFacts {
     /// it (`analysis::Plan::slice_zero`).
     pub slice_unproven: bool,
     /// Some 2D-array instruction (DIM 5) of the resource has a slice operand the code does not prove is 0 and is not a form the
-    /// translation checks the slice of (`mem::slice_guard`: the loads, samples and gathers of a sampled image, never a store, an
-    /// atomic or any access of a written (storage) image).
+    /// translation checks the slice of (`mem::slice_guard`: the loads, stores, samples and gathers of a sampled or a storage image,
+    /// never an atomic, a resource info or a LOD query).
     pub slice_unguarded: bool,
+    /// An atomic (`image_atomic_*`): the number class it needs of the image, `Sint` where some atomic is a signed min or max and
+    /// `Uint` for the rest (SPIR-V `OpAtomic*` on an `OpImageTexelPointer` takes a 32-bit one-component integer image: format
+    /// R32ui or R32i, Vulkan "Image Format" of OpTypeImage in the SPIR-V environment appendix).
+    pub atomic: Option<NumClass>,
 }
 
 impl MimgFacts {
-    /// The image has no filtered sample and no comparison: its class is the bound T#'s (`NumClass::Any`).
+    /// The image has no filtered sample, no comparison and no atomic: its class is the bound T#'s (`NumClass::Any`).
     pub fn class_agnostic(&self) -> bool {
-        !self.filtered && !self.compared
+        !self.filtered && !self.compared && self.atomic.is_none()
     }
 }
 
@@ -224,12 +229,16 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         let name = inst.name().unwrap_or("");
         if inst.mimg_dim() == 5 && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
             facts.slice_unproven = true;
-            // The guard (`mem::slice_guard`) is made for the loads, samples and gathers of a sampled image; a written resource is a
-            // storage image, whose slice the translation of a 2D T# read as an array does not check.
-            let form = matches!(name, "image_load" | "image_load_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4");
-            if !form || plan.resources[r].written {
+            // The guard (`mem::slice_guard`) is made for the loads, stores, samples and gathers, of a sampled image and of a storage
+            // one (a written resource); any other instruction (an atomic, a resource info or LOD query) has no check.
+            let form = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip") || name.starts_with("image_sample") || name.starts_with("image_gather4");
+            if !form {
                 facts.slice_unguarded = true;
             }
+        }
+        if let Some(op) = name.strip_prefix("image_atomic_") {
+            let signed = matches!(op, "smin" | "smax");
+            facts.atomic = Some(if signed || facts.atomic == Some(NumClass::Sint) { NumClass::Sint } else { NumClass::Uint });
         }
         let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
         if name.starts_with("image_sample") || name.starts_with("image_gather4") {
@@ -315,6 +324,20 @@ pub const MRT_FLOAT_SINT: u8 = 5;
 /// `MrtSpec::class` of an untyped slot that is float or unsigned: two Locations.
 pub const MRT_FLOAT_UINT: u8 = 6;
 
+/// `MrtSpec::class` of slot 1 in a dual-source form (`mrt_dual`, a session-only second form of a pixel stage: never stored): the
+/// slot's export is the second blend source of slot 0, a float output at Location 0 with Index 1. Vulkan (interfaces.adoc, Fragment
+/// Output Interface): "Outputs identified with an Index of one are directed to the second input of the corresponding blending
+/// unit". The form declares no other colour output: VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239 keeps every Location of a
+/// shader whose blend uses the second input below `maxFragmentDualSrcAttachments` (1 on the development card). The console's
+/// blender takes the second source from the program's export 1 (radeonsi `si_state.c`: `dual_src_blend` is set for MRT0 and the
+/// shader's colour outputs 0 and 1 feed it).
+pub const MRT_SRC1: u8 = 7;
+
+/// Whether the spec is the dual-source form: slot 1 is [`MRT_SRC1`], slot 0 the first source, and no other slot has an output.
+pub fn mrt_dual(mrt: &[MrtSpec; 8]) -> bool {
+    mrt[1].class == MRT_SRC1
+}
+
 /// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
 pub fn mrt_untyped(export_format: u8) -> bool {
     matches!(export_format, 1 | 2 | 3 | 9)
@@ -322,7 +345,7 @@ pub fn mrt_untyped(export_format: u8) -> bool {
 
 /// Whether a slot's class writes more than one output type (`MRT_SPLIT`, `MRT_INTS`); only an untyped export has one.
 pub fn mrt_multi(m: &MrtSpec) -> bool {
-    m.class >= MRT_SPLIT && mrt_untyped(m.export_format)
+    (MRT_SPLIT..=MRT_FLOAT_UINT).contains(&m.class) && mrt_untyped(m.export_format)
 }
 
 /// The output classes (0 float, 1 signed, 2 unsigned: the render target's) a colour slot writes, in Location order.
@@ -361,6 +384,10 @@ pub fn mrt_export_classes_why(code: &[Inst], why: &mut dyn FnMut(usize, &'static
 /// classes (`mrt_slot_classes`); a slot the program does not export has none (`u32::MAX`). The draw's location remap uses
 /// the same function over the same two inputs.
 pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
+    // The dual-source form: slots 0 and 1 are Location 0 (Index 0 and Index 1); no other slot has a Location.
+    if mrt_dual(mrt) {
+        return std::array::from_fn(|n| if n < 2 && exported >> n & 1 != 0 { 0 } else { u32::MAX });
+    }
     if !mrt.iter().enumerate().any(|(n, m)| mrt_multi(m) && exported >> n & 1 != 0) {
         return std::array::from_fn(|n| n as u32);
     }
@@ -377,8 +404,42 @@ pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
 
 /// How many Locations the stage's colour outputs take (`mrt_locations`): the highest used plus one.
 pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
+    if mrt_dual(mrt) {
+        return u32::from(exported & 3 != 0);
+    }
     let at = mrt_locations(mrt, exported);
     (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + mrt_slot_classes(&mrt[n]).len() as u32).max().unwrap_or(0)
+}
+
+/// Fits a pixel stage's one form into the Locations the device has (`limit`: maxFragmentOutputAttachments). The stage writes
+/// every untyped colour slot as each output class its code allows and the draw maps the attachment to the Location of its target's
+/// class (`mrt_locations`); a stage whose slots need more Locations than the device has cannot be declared at all (Vulkan,
+/// interfaces.adoc, Location and Component Assignment: "Each effective Location must have a value less than the number of Location
+/// slots available"; fragment output: `maxFragmentOutputAttachments`). Two outputs of different numeric types cannot share a
+/// Location ("If two variables are placed within the same Location, they must have the same numeric type") and two attachments
+/// cannot share one (VUID-VkRenderingAttachmentLocationInfo-pColorAttachmentLocations-09513: each location must be unique), so
+/// every (slot, class) pair the form keeps takes a Location of its own. The classes are therefore dropped until the form fits:
+/// the signed class of the highest slot that has more than one class first, then the unsigned class likewise. A slot keeps at
+/// least one class. A draw whose target for a slot is of a dropped class is refused (`mrt_class_mismatch`, as for any class the
+/// slot's set lacks); nothing is ever written as a type its target is not. Whatever the code gives (a typed slot, a slot whose
+/// code names one class) is untouched, and a stage that already fits changes nothing. `exported`: `mrt_exports`.
+/// Per stage, at translation time only; no per-draw work.
+pub fn mrt_fit(mrt: &mut [MrtSpec; 8], exported: u32, limit: u32) {
+    // The class numbers dropped, in order: signed (1), then unsigned (2).
+    for drop in [1u8, 2u8] {
+        for n in (0..8).rev() {
+            if mrt_location_count(mrt, exported) <= limit {
+                return;
+            }
+            if exported >> n & 1 == 0 || !mrt_multi(&mrt[n]) {
+                continue;
+            }
+            let set = mrt_slot_classes(&mrt[n]).iter().fold(0u8, |m, &c| m | 1 << c);
+            if set >> drop & 1 != 0 && set.count_ones() > 1 {
+                mrt[n].class = export_class::slot_mrt_class(set & !(1 << drop));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -482,6 +543,9 @@ pub enum ResSpec {
     Global,
 }
 
+/// Bit 6 of COMPUTE_PGM_RSRC2 and of SPI_SHADER_PGM_RSRC2_{PS,VS,GS} (TRAP_PRESENT): a trap handler is enabled.
+pub const RSRC2_TRAP_PRESENT: u32 = 1 << 6;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub stage: Stage,
@@ -507,7 +571,8 @@ pub struct Spec {
     pub bary_gs: bool,
     pub mrt: [MrtSpec; 8],
     pub cs_local_size: [u32; 3],
-    /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size).
+    /// COMPUTE_PGM_RSRC2 (TGID enables, TG size, TIDIG count, LDS size). A graphics stage carries only
+    /// [`RSRC2_TRAP_PRESENT`] of its SPI_SHADER_PGM_RSRC2 here (the other bits are not the translation's).
     pub cs_rsrc2: u32,
     pub resources: Vec<ResSpec>,
     /// Binding index of the first binding (stages share one descriptor set).
@@ -1657,6 +1722,8 @@ pub(crate) struct T<'a> {
     /// Pcs at whose start this invocation's EXEC bit is known set
     /// (`Spec::known_active`), and the instruction being translated.
     pub known_active: crate::HashSet<u32>,
+    /// The lane reads of a wave64 pixel shader that are the halves of a proven wave OR reduction ([`waveor`]).
+    pub or_reads: HashMap<u32, waveor::OrRead>,
     pub cur_pc: u32,
     /// Buffers only scalar loads read (`Spec::hw_bounds`), and those whose
     /// loads went unchecked (`Output::unchecked_res`).
@@ -1996,6 +2063,14 @@ impl<'a> T<'a> {
         let lo = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_part, None))?;
         let hi = e(self.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_part, None))?;
         Ok((lo, hi))
+    }
+
+    /// The OR of `x` over the subgroup's invocations that run this instruction.
+    pub fn subgroup_or(&mut self, x: Word) -> R<Word> {
+        self.b.capability(Capability::GroupNonUniform);
+        self.b.capability(Capability::GroupNonUniformArithmetic);
+        let sg = self.u(spirv::Scope::Subgroup as u32);
+        e(self.b.group_non_uniform_bitwise_or(self.t.u32, None, sg, spirv::GroupOperation::Reduce, x, None))
     }
 
     /// Whether this invocation is the first of its subgroup with its lane
@@ -3547,6 +3622,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         sg,
         leader: None,
         known_active: crate::HashSet::default(),
+        // (A wave64 pixel shader runs each subgroup as a wave of its own: [`waveor`].)
+        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks { waveor::or_reads(code) } else { HashMap::default() },
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,
@@ -3765,7 +3842,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
                         NumClass::Uint => tr.t.u32,
                         NumClass::Any => return Err(format!("image resource {i}: no number class")),
                     };
-                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, spirv::ImageFormat::Unknown, None);
+                    // An image the code applies atomics to is declared with the 32-bit one-component integer format its sampled
+                    // type names (Vulkan, "Image Format" of OpTypeImage in the SPIR-V environment: OpImageTexelPointer needs
+                    // R32ui, R32i or R32f). The class is the one the atomics need (`MimgFacts::atomic`) and the T# of the
+                    // bound image has to be of it: a 32-bit one-component integer format.
+                    let format = match (storage && r.atomic && !mips, class) {
+                        (true, NumClass::Uint) => spirv::ImageFormat::R32ui,
+                        (true, NumClass::Sint) => spirv::ImageFormat::R32i,
+                        _ => spirv::ImageFormat::Unknown,
+                    };
+                    let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, format, None);
                     let var_ty = if mips {
                         // Indexed by each lane's mip operand.
                         tr.b.extension("SPV_EXT_descriptor_indexing");
@@ -5905,6 +5991,49 @@ mod tests {
         assert!(mrt_untyped(9) && !mrt_untyped(4));
     }
 
+    /// `mrt_fit`: a stage that fits keeps every class; one over the limit loses the signed class of its highest multi-class slot
+    /// first, then the next, then the unsigned class; typed and single-class slots are never touched.
+    #[test]
+    fn mrt_fit_drops_signed_then_unsigned_until_the_form_fits() {
+        let typed = MrtSpec { export_format: 4, class: 0 };
+        let split = MrtSpec { export_format: 1, class: MRT_SPLIT };
+        let uint = MrtSpec { export_format: 1, class: 2 };
+        // The shape of a decal pass: two untyped slots the code does not type, two unsigned, two typed: 3+1+3+1+1+1 = 10.
+        let mrt = [split, uint, split, uint, typed, typed, MrtSpec::default(), MrtSpec::default()];
+        let exported = 0b11_1111;
+        assert_eq!(mrt_location_count(&mrt, exported), 10);
+        let mut fit = mrt;
+        mrt_fit(&mut fit, exported, 8);
+        // Dropping the signed class of slot 2 (9) and of slot 0 (8) makes it fit; slot 0 and 2 are float or unsigned.
+        assert_eq!(mrt_location_count(&fit, exported), 8);
+        assert_eq!((fit[0].class, fit[2].class), (MRT_FLOAT_UINT, MRT_FLOAT_UINT));
+        assert_eq!([fit[1], fit[3], fit[4], fit[5]], [mrt[1], mrt[3], mrt[4], mrt[5]]);
+        // One Location short only: the highest slot loses its signed class and the lower one keeps all three.
+        let mut fit = mrt;
+        mrt_fit(&mut fit, exported, 9);
+        assert_eq!((fit[0].class, fit[2].class), (MRT_SPLIT, MRT_FLOAT_UINT));
+        // A form that fits is untouched.
+        let mut same = mrt;
+        mrt_fit(&mut same, exported, 10);
+        assert_eq!(same, mrt);
+        // Signed and unsigned only: the signed one goes first and leaves the unsigned class alone; then nothing is left to drop
+        // from a slot with one class, so the form stays over the limit (the draw's `mrt_untyped_over_locations`).
+        let ints = MrtSpec { export_format: 9, class: MRT_INTS };
+        let mut many = [ints; 8];
+        mrt_fit(&mut many, 0xff, 8);
+        assert!(many.iter().all(|m| m.class == 2) && mrt_location_count(&many, 0xff) == 8);
+        let mut tiny = [ints; 8];
+        mrt_fit(&mut tiny, 0xff, 4);
+        assert_eq!(mrt_location_count(&tiny, 0xff), 8);
+        // Float or signed loses the signed class and keeps the float.
+        let fs = MrtSpec { export_format: 2, class: MRT_FLOAT_SINT };
+        let mut one = [fs, fs, typed, typed, typed, typed, typed, typed];
+        mrt_fit(&mut one, 0xff, 9);
+        assert_eq!((one[0].class, one[1].class), (MRT_FLOAT_SINT, 0));
+        mrt_fit(&mut one, 0xff, 8);
+        assert_eq!((one[0].class, one[1].class), (0, 0));
+    }
+
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.
     #[test]
     fn spec_words_round_trip() {
@@ -6166,6 +6295,42 @@ mod tests {
         assert!(out.bindings.iter().any(|b| matches!(b.kind, BindingKind::StorageImageMips(_))));
     }
 
+    /// image_atomic_umax on a storage image: the image is declared R32ui (OpImageTexelPointer needs it) and the atomic is an
+    /// OpAtomicUMax on the texel pointer; a float-class image is refused by name, and the other storage images keep Unknown.
+    #[test]
+    fn an_image_atomic_is_an_atomic_on_a_texel_pointer_of_a_r32ui_image() {
+        use crate::tables::MIMG;
+        let op = |n: &str| MIMG.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_atomic_umax v13, v[0:1], s[0:7] dmask 1 dim 2D glc; s_endpgm.
+        let words = [(0x3C << 26) | (op("image_atomic_umax") << 18) | (1 << 13) | (1 << 8) | (1 << 3), 13 << 8, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 8, 0);
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written && r.atomic), "{:?}", plan.resources);
+        let facts = mimg_facts(&code, &plan);
+        assert_eq!(facts.values().next().unwrap().atomic, Some(NumClass::Uint));
+        let spec_of = |class| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim: ImageDim::D2, class, depth: false } } else { ResSpec::Global }).collect();
+            spec
+        };
+        let out = translate(&code, &plan, &spec_of(NumClass::Uint)).expect("a uint storage image takes atomics");
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        // OpImageTexelPointer (60), OpAtomicUMax (239), OpTypeImage ... R32ui (format 33) in the module.
+        let ops: Vec<u32> = {
+            let mut v = Vec::new();
+            let mut at = 5;
+            while at < out.spirv.len() {
+                v.push(out.spirv[at] & 0xFFFF);
+                at += (out.spirv[at] >> 16).max(1) as usize;
+            }
+            v
+        };
+        assert!(ops.contains(&60) && ops.contains(&239), "{ops:?}");
+        assert!(translate(&code, &plan, &spec_of(NumClass::Float)).is_err());
+    }
+
     /// s_trap with no trap handler (compute RSRC2 TRAP_PRESENT = 0) is a nop.
     #[test]
     fn s_trap_without_handler_is_nop() {
@@ -6184,8 +6349,15 @@ mod tests {
         assert_eq!(a.spirv, nop.spirv);
         let b = tr(trap, 0x44, Stage::Compute);
         assert!(b.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", b.warnings);
-        let c = tr(trap, 0x4, Stage::Fragment);
-        assert!(c.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", c.warnings);
+        // A graphics stage carries only TRAP_PRESENT of its SPI_SHADER_PGM_RSRC2: absent, the same nop; present, refused.
+        let c = tr(trap, 0, Stage::Fragment);
+        let c_nop = tr(0xBF800000, 0, Stage::Fragment);
+        assert!(c.warnings.iter().all(|w| !w.contains("s_trap")), "{:?}", c.warnings);
+        assert_eq!(c.spirv, c_nop.spirv);
+        let d = tr(trap, RSRC2_TRAP_PRESENT, Stage::Fragment);
+        assert!(d.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", d.warnings);
+        let e = tr(trap, RSRC2_TRAP_PRESENT, Stage::Vertex);
+        assert!(e.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", e.warnings);
     }
 
     fn cs_spec(local: [u32; 3]) -> Spec {
@@ -6962,6 +7134,63 @@ mod tests {
         assert_eq!(ops(&translated_as(&code, &plan, true, ImageDim::D2).spirv, ATOMIC_I_ADD), 0);
     }
 
+    /// A store through a 2D-array instruction (DIM 5) checks its slice as a load does (`mem::slice_guard`, RDNA 2 ISA, Table 42: one
+    /// address row for `load / store / atomics`, `x, y, slice`): the facts name the store a form the translation checks, a written
+    /// image included; a lane outside writes nothing and appends its hole; a slice the code proves 0 needs neither.
+    #[test]
+    fn a_2d_array_store_checks_the_slice_it_does_not_prove() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // [v_mov_b32 v10, 0 when proven;] image_store v[4:7], v[8:10], s[0:7] dmask 0xf dim 2D-array ; s_endpgm
+        let program = |name: &str, proven: bool| {
+            let mut words = Vec::new();
+            if proven {
+                words.push(0x7e140280);
+            }
+            words.extend([(0x3C << 26) | (op(MIMG, name) << 18) | (0xF << 8) | (5 << 3), 8 | 4 << 8, 0xBF81_0000]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            (code, plan)
+        };
+        let translated = |code: &[Inst], plan: &Plan, dim: ImageDim, ring: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.bindless = ring;
+            spec.addresses = ring;
+            spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim, class: NumClass::Float, depth: false } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            translate(code, plan, &spec).unwrap()
+        };
+        let ops = |spirv: &[u32], op: u32| {
+            let (mut i, mut n) = (5, 0);
+            while i < spirv.len() {
+                n += usize::from(spirv[i] & 0xFFFF == op);
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        const IMAGE_QUERY_SIZE: u32 = 104;
+        const ATOMIC_I_ADD: u32 = 234;
+        let (code, plan) = program("image_store", false);
+        let f = &mimg_facts(&code, &plan)[&0];
+        assert!(plan.resources[0].written && f.slice_unproven && !f.slice_unguarded, "{f:?}");
+        // The check is the array view's in the fixed layout; a 2D resource the code reads with the array DIM is its one layer.
+        assert!(array_view_of_2d(ImageDim::D2, f, true) && !array_view_of_2d(ImageDim::D2, f, false));
+        let array = translated(&code, &plan, ImageDim::D2Array, true);
+        assert_eq!((ops(&array.spirv, IMAGE_QUERY_SIZE), ops(&array.spirv, ATOMIC_I_ADD)), (1, 1), "a size query and a hole");
+        let one = translated(&code, &plan, ImageDim::D2, true);
+        assert_eq!((ops(&one.spirv, IMAGE_QUERY_SIZE), ops(&one.spirv, ATOMIC_I_ADD)), (0, 1), "one layer: no query, a hole");
+        assert_eq!(ops(&translated(&code, &plan, ImageDim::D2Array, false).spirv, ATOMIC_I_ADD), 0, "no ring, no check");
+        // An atomic is no form the translation checks.
+        let (code, plan) = program("image_atomic_add", false);
+        assert!(mimg_facts(&code, &plan)[&0].slice_unguarded);
+        // A slice the code proves 0 (v_mov_b32 v10, 0) needs no check and no ring.
+        let (code, plan) = program("image_store", true);
+        let f = &mimg_facts(&code, &plan)[&0];
+        assert!(!f.slice_unproven && array_view_of_2d(ImageDim::D2, f, false));
+        let proven = translated(&code, &plan, ImageDim::D2Array, true);
+        assert_eq!((ops(&proven.spirv, IMAGE_QUERY_SIZE), ops(&proven.spirv, ATOMIC_I_ADD)), (0, 0));
+    }
+
     /// Two attributes on one parameter, one read per vertex and one flat (ps
     /// 0x139d9a6500, World 4-1's cliffs: input_cntl [0x0 0x401 0x401
     /// 0x402]): one per-vertex input at that location, none flat.
@@ -7168,6 +7397,83 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
+    }
+
+    /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form
+    /// typed by the draw has one output per slot at the slot's Location; the dual-source form (`MRT_SRC1` on slot 1) has Location 0
+    /// at Index 0 and at Index 1, and none for slot 2.
+    fn colour_outputs(mrt: [MrtSpec; 8]) -> (Vec<(u32, u32, &'static str)>, u32) {
+        let mut words = Vec::new();
+        for t in 0..3u32 {
+            words.push(0xF800_0000 | (t << 4) | 0xF);
+            words.push(0x0302_0100);
+        }
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.mrt = mrt;
+        let out = translate(&code, &plan, &spec).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let deco = |id: u32, d: spirv::Decoration| m.annotations.iter().find_map(|i| match (i.operands.first(), i.operands.get(1), i.operands.get(2)) {
+            (Some(rspirv::dr::Operand::IdRef(x)), Some(rspirv::dr::Operand::Decoration(y)), Some(rspirv::dr::Operand::LiteralBit32(v))) if *x == id && *y == d => Some(*v),
+            _ => None,
+        });
+        let mut found = Vec::new();
+        for v in m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable) {
+            if !matches!(v.operands.first(), Some(rspirv::dr::Operand::StorageClass(spirv::StorageClass::Output))) {
+                continue;
+            }
+            let id = v.result_id.unwrap();
+            let Some(loc) = deco(id, spirv::Decoration::Location) else { continue };
+            // The pointee's type: v4f, v4i or v4u (OpTypePointer, then OpTypeVector of OpTypeFloat / OpTypeInt).
+            let ptr = v.result_type.unwrap();
+            let pointee = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).and_then(|i| match i.operands.get(1) {
+                Some(rspirv::dr::Operand::IdRef(t)) => Some(*t),
+                _ => None,
+            }).unwrap();
+            let vec = m.types_global_values.iter().find(|i| i.result_id == Some(pointee)).unwrap();
+            let Some(rspirv::dr::Operand::IdRef(comp)) = vec.operands.first() else { panic!() };
+            let comp = m.types_global_values.iter().find(|i| i.result_id == Some(*comp)).unwrap();
+            let ty = match (comp.class.opcode, comp.operands.get(1)) {
+                (spirv::Op::TypeFloat, _) => "f",
+                (_, Some(rspirv::dr::Operand::LiteralBit32(1))) => "i",
+                _ => "u",
+            };
+            found.push((loc, deco(id, spirv::Decoration::Index).unwrap_or(0), ty));
+        }
+        found.sort_unstable();
+        (found, out.mrt_mask)
+    }
+
+    /// A form typed by the draw (each untyped slot has one class: `MrtSpec::class` 0, 1 or 2) has one output at each slot's own
+    /// Location, whatever the stored form's classes were; the dual-source form has Location 0 at Index 0 and Index 1 and no
+    /// output for a later slot, and still reports every exported slot in `mrt_mask`.
+    #[test]
+    fn a_form_typed_by_the_draw_and_the_dual_source_form_declare_their_outputs() {
+        let typed = |class| MrtSpec { export_format: 1, class };
+        let none = MrtSpec::default();
+        let mut mrt = [none; 8];
+        mrt[0] = typed(1);
+        mrt[1] = typed(2);
+        mrt[2] = typed(0);
+        assert_eq!(mrt_location_count(&mrt, 0b111), 3);
+        assert_eq!(colour_outputs(mrt), (vec![(0, 0, "i"), (1, 0, "u"), (2, 0, "f")], 0b111));
+        // The stored form of a split slot: three Locations for slot 0 (float, signed, unsigned), the others after it.
+        mrt[0] = typed(MRT_SPLIT);
+        assert_eq!(colour_outputs(mrt).0, vec![(0, 0, "f"), (1, 0, "i"), (2, 0, "u"), (3, 0, "u"), (4, 0, "f")]);
+        // Dual source: slot 0 typed by the draw, slot 1 the second source.
+        mrt[0] = typed(0);
+        mrt[1] = MrtSpec { export_format: 4, class: MRT_SRC1 };
+        assert!(mrt_dual(&mrt) && !mrt_multi(&mrt[1]));
+        assert_eq!(mrt_locations(&mrt, 0b111), [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(mrt_location_count(&mrt, 0b111), 1);
+        assert_eq!(colour_outputs(mrt), (vec![(0, 0, "f"), (0, 1, "f")], 0b111));
+        // A dual-source form of a program that exports slots 0 and 1 only.
+        assert_eq!(mrt_location_count(&mrt, 0b10), 1);
+        assert_eq!(mrt_location_count(&mrt, 0b100), 0);
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

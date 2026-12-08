@@ -645,6 +645,8 @@ pub struct Cp {
     /// stretch is settling (its wait is waited for normally then).
     past_wait: Option<Box<PastWait>>,
     settling: bool,
+    /// (Saved-frame tool.) The wait recording went on past: (packet, how often this queue had reached it), for its settle.
+    rel_nth: Option<(u64, u32)>,
     /// This command processor records a chunk of a held or gated run (its own state is never past a wait): set by
     /// `held_chunk_begin` and `gated_chunk_begin`, cleared by `chunk_start`. The clip stamp refuses its draws.
     held_run: bool,
@@ -4159,6 +4161,7 @@ impl Cp {
             past: None,
             past_wait: None,
             settling: false,
+            rel_nth: None,
             held_run: false,
             stamp_timeline: Default::default(),
             stamp_run: None,
@@ -12115,6 +12118,17 @@ impl Cp {
         use super::native_pass::clip::stamp::pw::{self, Cause};
         // (P2: a wait ends this thread's draw-join run, `joins::cp_event`.)
         super::joins::cp_event();
+        // (Saved-frame tool: how often this queue reached this packet in the frame, as the walk counts it; the settle of a wait
+        // recording went on past is the same packet's.)
+        let wait_nth = if (control >> 4) & 3 == 1 && valid(a, 8) {
+            if self.settling {
+                self.rel_nth.take().filter(|r| r.0 == at).map(|r| r.1)
+            } else {
+                super::replay::wait_reached(&self.name, self.sub_index, at)
+            }
+        } else {
+            None
+        };
         if obs::history(obs::group::LOWER) {
             let opcode = if wide { op::WAIT_REG_MEM64 } else { op::WAIT_REG_MEM };
             obs::execution::side_effect(opcode.into(), &[a, if wide { 8 } else { 4 }, reference, mask, control.into()]);
@@ -12167,6 +12181,10 @@ impl Cp {
             label_event(&self.name, b'I', a, v0, reference, at);
             if let Some(e) = self.exec.as_mut() {
                 e.xq_label(a, wide, v0);
+            }
+            // (Saved-frame tool: the label was set when the queue got here: the CPU's writes up to now are what the queue sees.)
+            if wait_nth == Some(0) {
+                super::replay::wait_released(&self.name, at, 0, a, reference);
             }
             return Flow::Next;
         }
@@ -12270,6 +12288,7 @@ impl Cp {
         if self.past_wait_ok(a) {
             pw::record_cause(stamp_epoch, || Cause::HeldSettling);
             self.last_wait_kind = b'G';
+            self.rel_nth = wait_nth.map(|n| (at, n));
             // (`tune gate_inst` bit 1: a wait on the gate word passed by recording on past it.)
             if crate::ginst::on1() && a & !7 == crate::ginst::gate_addr() {
                 let t = crate::ginst::now_us();
@@ -12449,6 +12468,10 @@ impl Cp {
         self.last_wait_kind = kind;
         self.core2_slow[if kind == b'K' { 2 } else { 0 }] += 1;
         label_event(&self.name, kind, a, read(), reference, at);
+        // (Saved-frame tool: the label was released while the queue waited: the CPU's writes up to now.)
+        if kind == b'E' && wait_nth == Some(0) {
+            super::replay::wait_released(&self.name, at, 0, a, reference);
+        }
         if kind != b'P' {
             if let Some(e) = self.exec.as_mut() {
                 e.xq_label(a, wide, read());

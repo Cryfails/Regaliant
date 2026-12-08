@@ -1428,6 +1428,29 @@ pub fn validation() -> u8 {
     })
 }
 
+/// `DS_NATIVE_LABELS=<hash+...>|all` (a diagnosis, for Nsight Graphics' GPU Trace): the listed
+/// programs' dispatches (direct, a stretch's indirect ones, a run's one dispatch) recorded inside
+/// VK_EXT_debug_utils label ranges named `cs <hash>` (`Exec::dispatch`), so that a trace's export
+/// names the time and the shader samples of each (local-data/native-tools/ngfxstall_n.py).
+/// Off by default; the extension enabled only with it.
+pub fn labels() -> Option<&'static (bool, std::collections::HashSet<u64>)> {
+    static L: std::sync::OnceLock<Option<(bool, std::collections::HashSet<u64>)>> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_LABELS").ok().filter(|v| !v.is_empty() && v != "0")?;
+        let set = v.split(['+', ';', ' ']).filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect();
+        Some((v == "all", set))
+    })
+    .as_ref()
+}
+
+/// The label ranges' device functions (`labels`), set once the device is made with the extension.
+pub static LABEL_FNS: std::sync::OnceLock<ash::ext::debug_utils::Device> = std::sync::OnceLock::new();
+
+/// Whether program `hash`'s dispatches are recorded inside a label range (`labels`).
+pub fn label_wanted(hash: u64) -> bool {
+    LABEL_FNS.get().is_some() && labels().is_some_and(|(all, s)| *all || s.contains(&hash))
+}
+
 /// The newest copy of LunarG's SDK layers under the checkout's local-data/research/vulkan-sdk
 /// (`<version>/Bin`, files only, nothing registered with the system), for `validation`.
 fn sdk_layer_path() -> Option<std::path::PathBuf> {
@@ -1607,7 +1630,9 @@ impl Gpu {
         }
         let val_exts: Vec<ash::vk::ExtensionProperties> = if want_val { unsafe { entry.enumerate_instance_extension_properties(Some(c"VK_LAYER_KHRONOS_validation")) }.unwrap_or_default() } else { Vec::new() };
         let want_settings = val_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == ash::ext::layer_settings::NAME));
-        if want_book || want_val {
+        // (Label ranges for GPU Trace, `labels`.)
+        let want_labels = labels().is_some() && inst_has(ash::ext::debug_utils::NAME);
+        if want_book || want_val || want_labels {
             iexts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
         if want_settings {
@@ -2009,6 +2034,9 @@ impl Gpu {
             }
         }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        if want_labels {
+            let _ = LABEL_FNS.set(ash::ext::debug_utils::Device::new(&instance, &device));
+        }
         let exec_props = want_stats.then(|| ash::khr::pipeline_executable_properties::Device::new(&instance, &device));
         if !want_abr {
             if let Some((du, m)) = book.take() {
@@ -2608,7 +2636,12 @@ impl Gpu {
     /// The pipeline store in `dir` (`store::Store`), the pipelines made from then on through it;
     /// false when it could not be opened.
     pub fn open_store(&mut self, dir: std::path::PathBuf, budget: u64) -> bool {
-        self.store = crate::store::Store::open(dir, self.cache_control, false, budget);
+        // (`DS_NATIVE_STORE_READONLY=1`: nothing written to it. For runs under a tool's layer
+        // (Nsight Graphics' GPU Trace): there the driver refuses the store's data and compiles, and
+        // the data written back was refused again by the plain driver, so the next preparation
+        // compiled every program anew, NATIVE-FINDINGS.md 2026-12-08 afternoon.)
+        let ro = std::env::var("DS_NATIVE_STORE_READONLY").ok().as_deref() == Some("1");
+        self.store = crate::store::Store::open(dir, self.cache_control, ro, budget);
         self.store.is_some()
     }
 

@@ -3335,6 +3335,60 @@ fn nolock_for(hash: u64) -> bool {
     *all || set.contains(&hash)
 }
 
+/// `native set form <n>` (A/B of the translation's forms in one run; 0, the programs' own
+/// pipelines, by default): the programs `DS_NATIVE_FORM_PROGS` names (`<hash>+<hash>`, `all` for
+/// every program; by default the eleven heaviest compute programs at the main walk's heaviest
+/// spot, NATIVE.md) dispatched through pipelines translated in form n of `DS_NATIVE_FORMS`
+/// (forms separated by `/`, each a list of changes separated by `+`: `noguards`,
+/// `Spec::lane_guards` off, writes selected on the lane's EXEC bit instead of a branch around
+/// each run; `nolod`, `Spec::lod_stats` off, a bound, the title's streaming feedback not counted
+/// while on; `nolock`, `Spec::lockstep_off`, a bound; `nonest`, `Spec::dom_nest` off;
+/// `smemwide`, `Spec::smem_wide`, scalar buffer loads read whole where they lie inside). Each form
+/// a pipeline of its own (`FORM_KEY`), made at its first use: a run uses every form once first.
+pub static AB_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The dispatches made through those forms.
+static FORM_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+/// A form's pipeline key: its class key with these bits, mixed with the form's number, flipped.
+const FORM_KEY: u64 = 0x666f_726d_0000_0001;
+
+/// Whether `AB_FORM` takes program `hash` (`DS_NATIVE_FORM_PROGS`).
+fn form_for(hash: u64) -> bool {
+    static SET: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
+    let (all, set) = SET.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_FORM_PROGS").unwrap_or_else(|_| "b65ee39a31c6fa92+61c638df4c69edb5+9bd4e2b821404a17+50fef57139662162+cb83739fea041817+52d0f685f98e5777+7761ec896045ec47+4aa83b6981698cf3+7378180a550a36aa+923c122b30d4a7d1+316f99af574ae9c2".into());
+        (v.trim() == "all", v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+    });
+    *all || set.contains(&hash)
+}
+
+/// Form `n`'s changes (`DS_NATIVE_FORMS`, `AB_FORM`) made to `spec`.
+fn apply_form(spec: &mut rdna::translate::Spec, n: u8) {
+    static FORMS: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+    let forms = FORMS.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_FORMS").unwrap_or_default();
+        v.split(['/', ';']).map(|f| f.split([',', '+']).map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()).collect()
+    });
+    let Some(f) = (n as usize).checked_sub(1).and_then(|i| forms.get(i)) else { return };
+    for c in f {
+        match c.as_str() {
+            "noguards" => spec.lane_guards = false,
+            "nolod" => spec.lod_stats = false,
+            "nolock" => spec.lockstep_off = true,
+            "nonest" => spec.dom_nest = false,
+            "smemwide" => spec.smem_wide = true,
+            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide)"),
+        }
+    }
+}
+
+/// `native set form <n>` (`AB_FORM`): each change ends an A/B phase as a switch's does.
+pub fn set_form(n: u8) -> Result<(), String> {
+    AB_FORM.store(n, Ordering::Relaxed);
+    SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
+    crate::info!("native exec: form {n} (dispatches through forms so far {})", FORM_DISPATCHES.load(Ordering::Relaxed));
+    Ok(())
+}
+
 /// `shadow::SKIPPED` at the last A/B phase's start.
 static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -17697,6 +17751,7 @@ impl Run {
         if let Some(t) = self.member_tpl.as_ref() {
             self.ex.disp_writes.extend_from_slice(&t.wb);
         }
+        self.ex.label_next(d.prog.hash);
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
@@ -17870,7 +17925,18 @@ impl Run {
         if nolock {
             NOLOCK_DISPATCHES.fetch_add(1, Ordering::Relaxed);
         }
-        let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes) ^ if nolock { NOLOCK_KEY } else { 0 });
+        // (`native set form <n>`: the listed programs through form n of `DS_NATIVE_FORMS`.)
+        let form = match AB_FORM.load(Ordering::Relaxed) {
+            0 => 0,
+            n if form_for(d.prog.hash) => n,
+            _ => 0,
+        };
+        if form != 0 {
+            FORM_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        let apart = nolock || form != 0;
+        let fkey = if form != 0 { mix64(FORM_KEY ^ form as u64) } else { 0 };
+        let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes) ^ if nolock { NOLOCK_KEY } else { 0 } ^ fkey);
         // (Small direct dispatches of a program seen `STREAK_BATCH` times in a row: its batched
         // pipeline, their runs one dispatch each, `Exec::dispatch`; `DS_NATIVE_EXEC_RUNS=0`: none.)
         let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
@@ -17886,7 +17952,7 @@ impl Run {
         } else {
             self.streak.1 = 0;
         }
-        let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey) && !nolock;
+        let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey) && !apart;
         // (A batched pipeline not made yet and not done on a worker: begun there, the dispatch made
         // alone through the program's own pipeline meanwhile, the batched one taken at a later
         // dispatch once done. A run only saves work: nothing waits for one (NATIVE-DESIGN.md 9:
@@ -17912,7 +17978,7 @@ impl Run {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
-        if general_on() && !nolock && !self.pipes.contains_key(&key) {
+        if general_on() && !apart && !self.pipes.contains_key(&key) {
             let gclasses = general_of(d.prog, &classes);
             if gclasses != classes {
                 let k = PreKey::Cs(key);
@@ -17941,11 +18007,14 @@ impl Run {
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Cs(key));
             // (Kept for the preparation of later runs, `prep`.)
-            if !nolock {
+            if !apart {
                 super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
             }
             let mut spec = self.pipe_spec(&d, &classes, batched);
             spec.lockstep_off |= nolock;
+            if form != 0 {
+                apply_form(&mut spec, form);
+            }
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
             let (began, seen) = self.prebuild.as_ref().map_or((None, false), |p| (p.began.get(&PreKey::Cs(key)).copied(), p.seen.contains(&d.prog.id)));
@@ -18110,6 +18179,7 @@ impl Run {
                 self.ex.disp_writes.extend_from_slice(&t.wb);
             }
         }
+        self.ex.label_next(d.prog.hash);
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
@@ -18575,6 +18645,8 @@ impl Run {
     /// The GPU profile's report (`gpu_profile_flip`): its time by kind of command and the programs
     /// that took the most.
     fn gpu_profile_report(&mut self) {
+        // (Its A/B state, for the profiles of a run that changes forms or switches in phases.)
+        crate::info!("native exec: GPU profile to flip {}: form {}, switch changes {}", self.flips, AB_FORM.load(Ordering::Relaxed), SWITCH_GEN.load(Ordering::Relaxed));
         let syncs = self.ex.gprof_syncs();
         let v = match self.ex.gprof_take() {
             Ok(v) => v,

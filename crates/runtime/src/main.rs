@@ -833,8 +833,11 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     (Some("set"), _) => {
                         let mut it = line.split_whitespace().skip(2);
                         match (it.next(), it.next()) {
+                            // (`native set form <n>`: the translation's form n for the listed
+                            // programs, `AB_FORM`.)
+                            (Some("form"), Some(v)) => v.parse::<u8>().map_err(|_| "usage: native set form <n>".to_string()).and_then(native_rt::exec::set_form),
                             (Some(n), Some(v)) => native_rt::exec::set_switch(n, v == "1"),
-                            _ => Err("usage: native set <name> 0|1".into()),
+                            _ => Err("usage: native set <name> 0|1, native set form <n>".into()),
                         }
                     }
                     // (`native timeline [flips]`: the submit timeline, `DS_NATIVE_SUBMIT_TIMELINE`, from

@@ -35,6 +35,26 @@ pub struct Prepared {
     pub spec: Spec,
 }
 
+/// Program `pp`'s compared images (the 1D and 2D images its `image_sample*_c*` and
+/// `image_gather4*_c*` instructions read) bound to depth views, as the executor's variants for
+/// depth surfaces have them (`DEPTH_TAG`, compares on the GPU's sampler): the tools' form of
+/// the runtime's code (`native-gpu pipe-stats` form `depth`, `native-compile --inspect --depth`).
+pub fn compare_on_depth(pp: &mut Prepared) {
+    use rdna::translate::{ImageDim as D, ResSpec};
+    for i in &pp.insts {
+        let Some(n) = i.name() else { continue };
+        let Some(rest) = n.strip_prefix("image_sample").or_else(|| n.strip_prefix("image_gather4")) else { continue };
+        if !rest.split('_').any(|x| x == "c") {
+            continue;
+        }
+        if let Some(&(r, _)) = pp.plan.inst_res.get(&i.pc) {
+            if let Some(ResSpec::Image { dim: D::D1 | D::D1Array | D::D2 | D::D2Array, depth, .. }) = pp.spec.resources.get_mut(r) {
+                *depth = true;
+            }
+        }
+    }
+}
+
 /// The dimension the program's instructions use on image resource `r`.
 fn image_dim(insts: &[rdna::Inst], plan: &Plan, r: usize) -> ImageDim {
     for i in insts {
@@ -190,6 +210,7 @@ pub fn native_spec_plain(stage: Stage) -> Spec {
         wave_sg: false,
         sg_appends: false,
         known_active: true,
+        smem_wide: false,
         hw_bounds: false,
         base_instance_sgpr: None,
         sgpr_pc: Some(rdna::translate::sgpr_pc_offset(stage)),

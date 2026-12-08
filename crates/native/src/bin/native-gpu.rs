@@ -50,15 +50,20 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
-//!   subgroup; a comma list combines them, `+` between forms), each pipeline made with the
+//!   subgroup, `nest`: blocks nested by dominators as the runtime has them; a comma list combines
+//!   them, `+` between forms), each pipeline made with the
 //!   driver's statistics captured
 //!   (VK_KHR_pipeline_executable_properties): its registers, instructions and memory as the driver
 //!   reports them, beside the module's words. The translator's forms judged without the game.
 //!   `--ir`: the driver's internal representations of each pipeline too, as it gives them (on
 //!   NVIDIA's driver its machine code), written to local-data/native/<hash>-<form>-ir<k>.txt.
+//!   `--lines`: the modules with an `OpLine` before each instruction's operations (the line its
+//!   address, the column its half). NVIDIA's driver gives no representations, but a pipeline made
+//!   under Nsight Graphics leaves its machine code in `ucode.elf` (local-data/native-tools/
+//!   sass.sh), whose line table then names each machine instruction's guest instruction.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -763,6 +768,10 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
             "--hash" => hashes = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
             "--forms" => forms = it.next().unwrap_or_default().split('+').map(|s| s.trim().to_string()).collect(),
             "--ir" => ir = true,
+            // (`--lines`: each instruction's operations after an `OpLine` naming it, so that a
+            // pipeline's machine code taken under Nsight Graphics (its `ucode.elf`, read with
+            // nvdisasm --print-line-info) names the instruction each machine instruction is of.)
+            "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -819,6 +828,18 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     }
                     if has("wavesg") {
                         q.spec.wave_sg = true;
+                    }
+                    // (`nest`: the blocks nested by dominators, as the runtime translates them.)
+                    if has("nest") {
+                        q.spec.dom_nest = true;
+                    }
+                    // (`smemwide`: scalar buffer loads read whole, `Spec::smem_wide`.)
+                    if has("smemwide") {
+                        q.spec.smem_wide = true;
+                    }
+                    // (`depth`: compared images bound to depth views, the runtime's variant there.)
+                    if has("depth") {
+                        native::compile::compare_on_depth(&mut q);
                     }
                     let (out, _) = match native::compile::compile(&q) {
                         Ok(x) => x,

@@ -8,7 +8,9 @@
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
 //! runtime's default where every compute subgroup of the device is 32 wide).
 //! `--inspect <hash> [--dis] [--lines]`: one program's translation (with `--dis` its instructions
-//! too, with `--lines` its module's operations after `OpLine`s naming their instruction).
+//! too, with `--lines` its module's operations after `OpLine`s naming their instruction, with
+//! `--nest` its blocks nested by dominators as the runtime translates them, `Spec::dom_nest`,
+//! with `--depth` its compared images bound to depth views as the runtime's variant there).
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -51,8 +53,8 @@ fn main() {
             "--only" => only = args.next(),
             "--dyn" => dynamic = true,
             "--wavesg" => wavesg = true,
-            // (`--inspect` with `--dis`: the program's instructions too.)
-            "--dis" => {}
+            // (`--inspect` with `--dis`: the program's instructions too; with `--nest`, read below.)
+            "--dis" | "--nest" | "--depth" => {}
             // (`--inspect` with `--lines`: the module's operations after `OpLine`s naming their
             // instruction, `rdna::translate::DEBUG_LINES`.)
             "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -86,6 +88,14 @@ fn main() {
                     }
                 };
                 pp.spec.wave_sg |= wavesg;
+                // (`--nest`: each block nested in its dominator's guarded region, as the runtime's
+                // programs have it by default, `Spec::dom_nest`.)
+                pp.spec.dom_nest |= std::env::args().any(|a| a == "--nest");
+                // (`--depth`: its compared images bound to depth views, the runtime's variant
+                // where they are, `native::compile::compare_on_depth`.)
+                if std::env::args().any(|a| a == "--depth") {
+                    native::compile::compare_on_depth(&mut pp);
+                }
                 // (`--probe <pc>:<register>[:s]`: the translator's probe, as the executor's
                 // `DS_NATIVE_EXEC_PROBE` gives it.)
                 if let Some(pr) = std::env::args().skip_while(|a| a != "--probe").nth(1) {

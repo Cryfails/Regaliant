@@ -570,6 +570,8 @@ pub(crate) struct CsRun {
     /// The last dispatch's checkpoint marker and program (`checkpoint`).
     marker: Option<u64>,
     hash: u64,
+    /// Its program when its dispatch is recorded inside a label range (`Exec::label_next`), or 0.
+    label: u64,
 }
 
 /// Indirect dispatches between two of the title's ordering points (`dispatch_stretch`), recorded
@@ -597,6 +599,8 @@ pub(crate) struct IItem {
     off: u64,
     marker: Option<u64>,
     hash: u64,
+    /// Its program when it is recorded inside a label range (`Exec::label_next`), or 0.
+    label: u64,
 }
 
 /// A stretch's dispatches at most.
@@ -1843,6 +1847,9 @@ pub struct Exec {
     /// buffer is `defer::deferred_cb`, the worker records its list and batches into one.
     rc: defer::Recorder,
     defer: bool,
+    /// The next dispatch's program when it is recorded inside a label range (`label_next`,
+    /// `crate::gpu::labels`).
+    label_next: Option<u64>,
     /// `DS_NATIVE_PROBE_SPIN` (a probe): the spin kernel's pipeline, layout, set and buffer (`spin`).
     spin: Option<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet, Buffer)>,
     /// The linked graphics pipelines' set 0, one for each distinct set of bindings
@@ -1915,7 +1922,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -3148,7 +3155,13 @@ impl Exec {
                     self.cbind = Some((self.cb_serial, it.pipeline, it.set));
                 }
                 d.cmd_push_constants(cb, it.layout, vk::ShaderStageFlags::ALL, 0, &it.push.to_le_bytes());
+                if it.label != 0 {
+                    d.cmd_label(cb, it.label);
+                }
                 d.cmd_dispatch_indirect(cb, it.buf, it.off);
+                if it.label != 0 {
+                    d.cmd_label_end(cb);
+                }
             }
             if let Some(mk) = it.marker {
                 unsafe { self.rc.cmd_set_checkpoint(cb, mk) };
@@ -3162,7 +3175,7 @@ impl Exec {
 
     /// An indirect dispatch joined into the open stretch, or a new stretch begun (`IStretch`): its
     /// record into the ring, its guard pass's job, its records' copies.
-    fn dispatch_stretch(&mut self, pipe: &Pipe, rec: &[u32], a: u64) -> Result<(), String> {
+    fn dispatch_stretch(&mut self, pipe: &Pipe, rec: &[u32], a: u64, label: Option<u64>) -> Result<(), String> {
         if !self.mirror.contains(a, 12) {
             return Err(format!("indirect arguments at {a:#x} outside the mirror"));
         }
@@ -3200,7 +3213,7 @@ impl Exec {
         let st = self.istretch.as_mut().ok_or("no stretch")?;
         st.copies.extend(copies);
         st.guards.push(job);
-        st.items.push(IItem { pipeline: pipe.pipeline, layout: pipe.layout, set, push, buf, off, marker: None, hash: 0 });
+        st.items.push(IItem { pipeline: pipe.pipeline, layout: pipe.layout, set, push, buf, off, marker: None, hash: 0, label: label.unwrap_or(0) });
         st.writes.extend(writes);
         self.stats.indirect += 1;
         self.stats.dispatches += 1;
@@ -3227,7 +3240,13 @@ impl Exec {
                 self.cbind = Some((self.cb_serial, r.pipeline, r.set));
             }
             d.cmd_push_constants(cb, r.layout, vk::ShaderStageFlags::ALL, 0, &((r.table / 4) as u32).to_le_bytes());
+            if r.label != 0 {
+                d.cmd_label(cb, r.label);
+            }
             d.cmd_dispatch(cb, r.groups, 1, 1);
+            if r.label != 0 {
+                d.cmd_label_end(cb);
+            }
         }
         self.last_groups = r.groups;
         self.stats.runs += 1;
@@ -3241,7 +3260,7 @@ impl Exec {
 
     /// A direct dispatch of one row of a batched program (`Pipe::batched`) joined into the open run,
     /// or a new run begun: its record into the ring, its table entries, its records' copies.
-    fn dispatch_run(&mut self, pipe: &Pipe, rec: &[u32], gx: u32) -> Result<(), String> {
+    fn dispatch_run(&mut self, pipe: &Pipe, rec: &[u32], gx: u32, label: Option<u64>) -> Result<(), String> {
         let at = self.ring_alloc(4 * rec.len() as u64)?;
         unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, self.ring.ptr.add(at as usize), 4 * rec.len()) };
         let mut copies: Vec<vk::BufferCopy> = Vec::new();
@@ -3266,7 +3285,7 @@ impl Exec {
             self.cb_in(false)?;
             let table = self.ring_alloc(4 * (rdna::translate::BATCH_ENTRY_DWORDS * RUN_GROUPS) as u64)?;
             let set = self.lane_set(pipe)?;
-            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0 });
+            self.crun = Some(CsRun { pipeline: pipe.pipeline, layout: pipe.layout, set, table, groups: 0, copies: Vec::new(), writes: Vec::new(), marker: None, hash: 0, label: label.unwrap_or(0) });
         }
         let item = (at / 4) as u32;
         let r = self.crun.as_mut().unwrap();
@@ -4138,7 +4157,15 @@ impl Exec {
         }
     }
 
+    /// The next dispatch is program `hash`'s: recorded inside a label range named by it when
+    /// `crate::gpu::labels` asks for it (a stretch's dispatch alone, a run's one dispatch by the
+    /// program of its first).
+    pub fn label_next(&mut self, hash: u64) {
+        self.label_next = crate::gpu::label_wanted(hash).then_some(hash);
+    }
+
     pub fn dispatch(&mut self, pipe: &Pipe, rec: &[u32], groups: Groups) -> Result<(), String> {
+        let label = self.label_next.take();
         if pipe.marked {
             self.marked_since[self.lane] = true;
         }
@@ -4147,12 +4174,12 @@ impl Exec {
                 return Ok(());
             }
             if pipe.batched && g[1] == 1 && g[2] == 1 && g[0] <= RUN_SMALL && self.when.is_none() && !self.serial && !self.serial_dispatches {
-                return self.dispatch_run(pipe, rec, g[0]);
+                return self.dispatch_run(pipe, rec, g[0], label);
             }
         }
         if let Groups::Indirect(a) = groups {
             if stretch_on() && self.when.is_none() && !self.serial && !self.serial_dispatches {
-                return self.dispatch_stretch(pipe, rec, a);
+                return self.dispatch_stretch(pipe, rec, a, label);
             }
         }
         let at = self.ring_alloc(4 * rec.len() as u64)?;
@@ -4179,6 +4206,9 @@ impl Exec {
             self.full_barrier(cb);
         }
         let begun = self.begin_when(cb)?;
+        if let Some(h) = label {
+            unsafe { self.rc.cmd_label(cb, h) };
+        }
         let d = &self.rc;
         let off = (at / 4) as u32;
         unsafe {
@@ -4203,6 +4233,9 @@ impl Exec {
                     d.cmd_dispatch_indirect(cb, buf, off);
                     self.stats.indirect += 1;
                 }
+            }
+            if label.is_some() {
+                d.cmd_label_end(cb);
             }
         }
         self.end_when(cb, begun);

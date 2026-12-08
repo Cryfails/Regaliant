@@ -147,6 +147,23 @@ enum DCmd {
     Marker { stage: vk::PipelineStageFlags, buf: vk::Buffer, off: u64, value: u32 },
     BeginCond { buf: vk::Buffer, off: u64 },
     EndCond,
+    /// A label range's start, named by its program (`crate::gpu::labels`), and its end.
+    Label(u64),
+    LabelEnd,
+}
+
+/// Begins a label range named `cs <hash>` (`crate::gpu::labels`).
+unsafe fn label_begin(cb: vk::CommandBuffer, hash: u64) {
+    if let Some(l) = crate::gpu::LABEL_FNS.get() {
+        let name = std::ffi::CString::new(format!("cs {hash:016x}")).unwrap_or_default();
+        l.cmd_begin_debug_utils_label(cb, &vk::DebugUtilsLabelEXT::default().label_name(&name));
+    }
+}
+
+unsafe fn label_end(cb: vk::CommandBuffer) {
+    if let Some(l) = crate::gpu::LABEL_FNS.get() {
+        l.cmd_end_debug_utils_label(cb);
+    }
 }
 
 /// The executor's commands in order, with the data their slices hold.
@@ -241,6 +258,8 @@ impl DList {
                         (c.fp().cmd_end_conditional_rendering_ext)(cb);
                     }
                 }
+                DCmd::Label(h) => label_begin(cb, h),
+                DCmd::LabelEnd => label_end(cb),
             }
         }
     }
@@ -314,6 +333,23 @@ impl Recorder {
             }
         } else if let Some(c) = &self.cond {
             (c.fp().cmd_end_conditional_rendering_ext)(cb);
+        }
+    }
+
+    /// A label range named by program `hash` begun (`crate::gpu::labels`), and ended.
+    pub(crate) unsafe fn cmd_label(&self, cb: vk::CommandBuffer, hash: u64) {
+        if is_deferred(cb) {
+            self.push(|_| DCmd::Label(hash));
+        } else {
+            label_begin(cb, hash);
+        }
+    }
+
+    pub(crate) unsafe fn cmd_label_end(&self, cb: vk::CommandBuffer) {
+        if is_deferred(cb) {
+            self.push(|_| DCmd::LabelEnd);
+        } else {
+            label_end(cb);
         }
     }
 }

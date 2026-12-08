@@ -927,6 +927,8 @@ static WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 static WORLD_CONTENDED: AtomicU64 = AtomicU64::new(0);
 static WORLD_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static WORLD_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+/// The CP copies that took the world lock (a source a skipped command wrote; `LiveShared::note_copy`). Before round 7 every copy did.
+static COPY_WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
@@ -972,9 +974,8 @@ impl LiveShared {
             return;
         }
         let stamp = spine.next_rseq();
-        for &(start, end, _, _) in &unrun.log[fed.log.min(unrun.log.len())..] {
-            self.words.note(start, end, stamp, slot);
-        }
+        // The call's whole addition under one take of the word book's lock.
+        self.words.note_all(unrun.log[fed.log.min(unrun.log.len())..].iter().map(|&(start, end, _, _)| (start, end)), stamp, slot);
         if unrun.unknown > fed.unknown {
             self.words.raise(slot, stamp);
         }
@@ -1038,7 +1039,16 @@ impl LiveShared {
     /// what that command would have made, not what the device will copy: the destination is noted as written by an unrun
     /// command (a CP operation, `Unrun::NO_CMD`), so every later reader of it, a wait included, sees it. (Unknown writers are
     /// not carried through copies: they would put every copy of the frame on the book.)
+    ///
+    /// The question "has a skipped command written the source" is asked of the word book first (its own leaf lock, shared with the
+    /// readers): a copy of a source nothing skipped wrote, which is nearly every copy, takes no world lock at all. The word book holds
+    /// every range the unrun book was given (`feed`, in the same world-lock hold as the note), so a "no" from it is the unrun book's
+    /// "no"; past an overflow it says "yes" and the unrun book answers (`WordBook::covers`).
     fn note_copy(&self, src: GuestRange, dst: GuestRange, slot: usize, spine: &Spine) {
+        if !self.words.covers(src.base, src.len) {
+            return;
+        }
+        COPY_WORLD_TAKES.fetch_add(1, Ordering::Relaxed);
         let mut g = self.inner.lock();
         if !g.0.unrun.covers_known(src) {
             return;
@@ -1601,7 +1611,7 @@ impl Hooks {
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={} copy_world_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
             IMPORTS.load(Ordering::Relaxed),
             IMPORT_BYTES.load(Ordering::Relaxed),
             IMPORT_FAILS.load(Ordering::Relaxed),
@@ -1613,6 +1623,7 @@ impl Hooks {
             WORLD_CONTENDED.load(Ordering::Relaxed),
             WORLD_WAIT_US.load(Ordering::Relaxed) / 1000,
             WORLD_WAIT_MAX_US.load(Ordering::Relaxed),
+            COPY_WORLD_TAKES.load(Ordering::Relaxed),
             SNAPSHOTS.load(Ordering::Relaxed),
             SNAPSHOT_BYTES.load(Ordering::Relaxed),
             REFUSED_CODE.load(Ordering::Relaxed),
@@ -2006,6 +2017,48 @@ mod tests {
             let cmd = self.fake.submits.lock().iter().find(|s| s.1 == value).and_then(|s| s.2).expect("batch submitted with a command buffer");
             self.log.lock().iter().filter(|(cb, _)| *cb == cmd).map(|(_, w)| w.clone()).collect()
         }
+    }
+
+    // ---- a CP copy asks the word book, not the world lock, whether its source was written by a skipped command ----
+
+    #[test]
+    fn live_cp_copy_of_a_source_no_skipped_command_wrote_takes_no_world_lock() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // The world lock is held here for the whole copy: a copy that asked for it would block and never finish.
+        let world = r.queue.shared.inner.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = r.queue.clone();
+        let t = std::thread::spawn(move || {
+            for k in 0..64u64 {
+                q.copy(a + 0x4000 + 0x100 * k, a + 0x100 * k, 0x40).unwrap();
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("64 CP copies finished while another thread held the world lock");
+        drop(world);
+        t.join().unwrap();
+        assert!(!r.queue.shared.words.covers(a + 0x4000, 0x4000), "nothing was noted: the destinations are clean");
+    }
+
+    #[test]
+    fn live_cp_copy_of_a_source_a_skipped_command_wrote_notes_the_destination_on_both_books() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // A skipped command wrote [a, a + 0x80): on the unrun book and, through the feed, on the word book.
+        r.queue.shared.note_unrecorded(GuestRange { base: a, len: 0x80 }, r.slot, &r.spine);
+        assert!(r.queue.shared.words.covers(a + 0x40, 4));
+        // A copy from the middle of it: the destination is noted by the CP (NO_CMD) on the unrun book and on the word book.
+        r.queue.copy(a + 0x2000, a + 0x40, 0x20).unwrap();
+        assert!(r.queue.shared.inner.lock().0.unrun.covers_known(GuestRange { base: a + 0x2000, len: 0x20 }));
+        assert!(r.queue.shared.words.covers(a + 0x2000, 0x20));
+        assert!(!r.queue.shared.words.covers(a + 0x2020, 0x20), "only the copied bytes");
+        // A copy from the destination follows the chain.
+        r.queue.copy(a + 0x3000, a + 0x2000, 0x20).unwrap();
+        assert!(r.queue.shared.words.covers(a + 0x3000, 0x20));
+        // A copy from clean memory notes nothing.
+        r.queue.copy(a + 0x5000, a + 0x4000, 0x20).unwrap();
+        assert!(!r.queue.shared.words.covers(a + 0x5000, 0x20));
     }
 
     // ---- P1..P7: seven recorded operations, in order, ahead of the label that follows them ----

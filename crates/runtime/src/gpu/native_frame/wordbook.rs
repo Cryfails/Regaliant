@@ -12,7 +12,7 @@
 
 use super::submit::MAX_QUEUES;
 use super::submit::waits::Book;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
 
 /// Most notes kept (a disjoint segment each, about 64 bytes). Past it a new note is not kept and is counted (`WordBook::overflow`):
@@ -28,10 +28,11 @@ struct Inner {
     overflow: u64,
 }
 
-/// The index. Every call takes the leaf lock once.
+/// The index. Every call takes the leaf lock once. The readers (`look`, `covers`: a waiting reader every scan, a CP copy deciding
+/// whether it needs the world lock) share it; a note, a raise, a flip and a forget are the writers.
 #[derive(Default)]
 pub struct WordBook {
-    inner: Mutex<Inner>,
+    inner: RwLock<Inner>,
 }
 
 impl Inner {
@@ -50,6 +51,17 @@ impl Inner {
     }
 }
 
+impl Inner {
+    fn insert(&mut self, start: u64, end: u64, rseq: u64, slot: usize) {
+        if self.seg.len() >= SEG_CAP {
+            self.overflow += 1;
+            return;
+        }
+        self.cut(start, end);
+        self.seg.insert(start, (end, rseq, slot as u8));
+    }
+}
+
 impl WordBook {
     /// A refused or skipped command of queue `slot`, recorded at `rseq`, would have written `[start, end)`. A note with no
     /// length covers no byte.
@@ -57,19 +69,24 @@ impl WordBook {
         if start >= end {
             return;
         }
-        let mut g = self.inner.lock();
-        if g.seg.len() >= SEG_CAP {
-            g.overflow += 1;
-            return;
+        let mut g = self.inner.write();
+        g.insert(start, end, rseq, slot);
+    }
+
+    /// The same for the ranges of one consumer call, under one take of the lock: the call's whole addition to the unrun book.
+    pub fn note_all(&self, ranges: impl Iterator<Item = (u64, u64)>, rseq: u64, slot: usize) {
+        let mut g = self.inner.write();
+        for (start, end) in ranges {
+            if start < end {
+                g.insert(start, end, rseq, slot);
+            }
         }
-        g.cut(start, end);
-        g.seg.insert(start, (end, rseq, slot as u8));
     }
 
     /// A command of queue `slot` that may have written anywhere was raised, recorded at `rseq`.
     pub fn raise(&self, slot: usize, rseq: u64) {
         if slot < MAX_QUEUES {
-            let mut g = self.inner.lock();
+            let mut g = self.inner.write();
             g.unknown[slot] = g.unknown[slot].max(rseq);
         }
     }
@@ -77,12 +94,12 @@ impl WordBook {
     /// The graphics queue's flip: the unknown writers of the earlier frames are forgotten (the unrun book's own horizon, the
     /// named gap `unrun_unknown_earlier_flip`); the notes over ranges stay, as the book's ranges do.
     pub fn flip(&self) {
-        self.inner.lock().unknown = [0; MAX_QUEUES];
+        self.inner.write().unknown = [0; MAX_QUEUES];
     }
 
     /// The game gave these (sorted, disjoint) ranges back: notes over them go.
     pub fn forget(&self, ranges: &[(u64, u64)]) {
-        let mut g = self.inner.lock();
+        let mut g = self.inner.write();
         if g.seg.is_empty() {
             return;
         }
@@ -94,7 +111,7 @@ impl WordBook {
     /// What the book says of `[addr, addr + len)`: the newest note over any of its bytes, and the unknown writers.
     pub fn look(&self, addr: u64, len: u64) -> Book {
         let end = addr.saturating_add(len);
-        let g = self.inner.lock();
+        let g = self.inner.read();
         let mut refused: Option<(u64, usize)> = None;
         for (_, &(e, rseq, slot)) in g.seg.range(..end).rev().take_while(|(_, v)| v.0 > addr) {
             let _ = e;
@@ -105,9 +122,17 @@ impl WordBook {
         Book { refused, unknown: g.unknown }
     }
 
+    /// Whether a note covers any byte of `[addr, addr + len)`. True too once a note was dropped for want of room (the index can no
+    /// longer say "no"); the caller then asks the unrun book itself. Not the unknown writers.
+    pub fn covers(&self, addr: u64, len: u64) -> bool {
+        let end = addr.saturating_add(len);
+        let g = self.inner.read();
+        g.overflow > 0 || g.seg.range(..end).next_back().is_some_and(|(_, v)| v.0 > addr)
+    }
+
     /// Notes not kept because the index was full.
     pub fn overflow(&self) -> u64 {
-        self.inner.lock().overflow
+        self.inner.read().overflow
     }
 }
 
@@ -133,6 +158,22 @@ mod tests {
         // A note with no length covers nothing.
         b.note(0x3000, 0x3000, 99, 0);
         assert_eq!(b.look(0x2ffc, 8).refused, None);
+    }
+
+    #[test]
+    fn covers_answers_whether_any_byte_is_noted_and_is_true_past_an_overflow() {
+        let b = WordBook::default();
+        assert!(!b.covers(0x1000, 0x100), "an empty book covers nothing");
+        b.note_all([(0x1000, 0x1100), (0x3000, 0x3000), (0x5000, 0x5200)].into_iter(), 4, 1);
+        assert!(b.covers(0x10ff, 1), "the last byte");
+        assert!(!b.covers(0x1100, 0x100), "the end is exclusive");
+        assert!(b.covers(0xf00, 0x200), "a range that straddles the start");
+        assert!(!b.covers(0x3000, 0x100), "a note with no length covers nothing");
+        assert!(b.covers(0x4f00, 0x200) && !b.covers(0x4000, 0x1000));
+        assert!(!b.covers(0x1200, 0x1000), "between two notes");
+        assert!(b.covers(0, u64::MAX), "a range past the end of the address space");
+        b.inner.write().overflow = 1;
+        assert!(b.covers(0x9000, 4), "once a note was dropped the book cannot say no");
     }
 
     #[test]

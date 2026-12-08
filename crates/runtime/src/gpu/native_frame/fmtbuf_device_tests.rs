@@ -391,8 +391,6 @@ struct Chosen {
     bind: TexelBind,
     info: [u32; 4],
     bind_word: u32,
-    /// The value of user SGPR 8 (the SOFFSET of a case that has one).
-    soff: u32,
 }
 
 fn choose(case: &Case, store: bool, l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool) -> Result<Chosen, &'static str> {

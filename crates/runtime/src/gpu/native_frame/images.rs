@@ -196,6 +196,12 @@ pub mod name {
     pub const CARRY_INCOMPLETE: &str = "carry_incomplete";
 }
 
+/// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
+/// and then its queries count nothing.
+pub fn census_counts_on() {
+    guestsync::ask_for_counts();
+}
+
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
 /// keep the save's own name.
 pub fn hole_name_of_save_kind(kind: &str) -> String {
@@ -1812,11 +1818,12 @@ pub struct NativeImages {
     surf_epoch: u64,
     /// The sorted index of the surfaces' guest ranges, for the buffer readers' queries (`guestsync`).
     homes: parking_lot::Mutex<guestsync::Homes>,
-    /// The frame's census counts of the buffer readers' queries (`guestsync::Counts`: relaxed atomics, no lock).
+    /// The frame's census counts of the buffer readers' queries (`guestsync::Counts`): kept only when the census tool asked, else untouched.
     counts: guestsync::Counts,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
-    /// Taken only by a reader that is kept, and by `early_readers_named` when an image is made over a save-named GPU base.
-    readers: parking_lot::Mutex<Vec<(u64, u64)>>,
+    /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
+    /// thread uses the store at a time.
+    readers: std::cell::RefCell<Vec<(u64, u64)>>,
     /// This frame's syncs of image bytes into the arena (`guestsync`): images, layers, guest bytes written.
     syncs: [u64; 3],
 }
@@ -2302,7 +2309,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: guestsync::Counts::default(), readers: parking_lot::Mutex::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -4638,7 +4645,7 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect()
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(self.counts.on().then(|| self.sync_line())).collect()
     }
 
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
@@ -4897,8 +4904,8 @@ impl ImageStore for NativeImages {
         self.fill_lines.clear();
         self.target_lines.clear();
         self.syncs = [0; 3];
-        self.readers.lock().clear();
-        self.counts.clear();
+        self.readers.get_mut().clear();
+        self.counts.new_frame();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

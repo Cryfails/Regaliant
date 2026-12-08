@@ -1768,17 +1768,9 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
 /// Cost per access: about 25 integer instructions (two selects between the layouts, a 64-bit multiply, the index and offset checks) and the
 /// funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled (`swz_branch`).
 fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
-    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let u = tr.t.u32;
     let kind = *tr.addr_kinds.get(&r).ok_or("a swizzled access of a resource without its address entry")?;
     let z = tr.u(0);
-    let test = |tr: &mut T, m: u32| -> R<Word> {
-        let k = tr.u(m);
-        let x = e(tr.b.bitwise_and(u, None, kind, k))?;
-        e(tr.b.i_not_equal(b, None, x, z))
-    };
-    let sw = test(tr, super::ADDR_SWIZZLED)?;
-    let tid = test(tr, super::ADDR_ADD_TID)?;
-    let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
     let mut vreg = ins.buf_vaddr() as u32;
     let idx_v = if ins.buf_idxen() {
         let i = tr.vreg(vreg)?;
@@ -1787,9 +1779,6 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     } else {
         z
     };
-    let lane = tr.lane()?;
-    let tid_v = e(tr.b.select(u, None, tid, lane, z))?;
-    let idx = e(tr.b.i_add(u, None, idx_v, tid_v))?;
     let mut off = tr.u(ins.buf_offset());
     if ins.buf_offen() {
         let o = tr.vreg(vreg)?;
@@ -1799,12 +1788,94 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let limit = tr.res_info(r, 3)?;
     let bias = tr.res_info(r, 0)?;
     let soff = tr.operand(ins, ins.buf_soffset())?;
+    let lane = tr.lane()?;
+    // The address is the module's one function (`swz_function`), called with this access's inputs: every access site of the module
+    // shares its body, so a program with many buffer accesses carries the 64-bit address math once, not once for each.
+    let (f, ret) = swz_fn_ids(tr);
+    let got = e(tr.b.function_call(ret, None, f, [kind, idx_v, off, stride, limit, bias, soff, lane]))?;
+    let virt = e(tr.b.composite_extract(u, None, got, [0]))?;
+    let p0 = e(tr.b.composite_extract(tr.t.u64, None, got, [1]))?;
+    let mult = e(tr.b.composite_extract(u, None, got, [2]))?;
+    let flags = e(tr.b.composite_extract(u, None, got, [3]))?;
+    let b = tr.t.bool_;
+    let (k1, k2) = (tr.u(SWZ_FLAG_CHECKS), tr.u(SWZ_FLAG_ALIGNED));
+    let c = e(tr.b.bitwise_and(u, None, flags, k1))?;
+    let checks = e(tr.b.i_not_equal(b, None, c, z))?;
+    let a = e(tr.b.bitwise_and(u, None, flags, k2))?;
+    let ok_ = e(tr.b.i_not_equal(b, None, a, z))?;
+    tr.buf_index_ok = Some(checks);
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    Ok(virt)
+}
+
+/// The flag bits of the word `swz_function` returns: the index and offset checks passed, and the access is in range of the layout (the
+/// checks, and the swizzled start dword aligned).
+const SWZ_FLAG_CHECKS: u32 = 1;
+const SWZ_FLAG_ALIGNED: u32 = 2;
+
+/// The module's one swizzled-address function and its result type, reserved at the first access site that calls it (`buffer_addr_swz`);
+/// the body is made after the program's own function (`swz_function`), SPIR-V allowing a function to be called before its definition.
+fn swz_fn_ids(tr: &mut T) -> (Word, Word) {
+    if let Some(s) = tr.swz_fn {
+        return s;
+    }
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let ret = tr.b.type_struct([u, u64t, u, u]);
+    let f = tr.b.id();
+    tr.swz_fn = Some((f, ret));
+    (f, ret)
+}
+
+/// Defines the module's swizzled-address function if an access site called it (`swz_fn_ids`): from the access's inputs (the address
+/// entry's kind word, the VGPR index, the offset term, the V#'s stride, index limit and base bias, the SGPR offset, the lane id) to the
+/// virtual offset, the layout's `p0` and `mult` (`Swz`), and the flags `SWZ_FLAG_CHECKS` and `SWZ_FLAG_ALIGNED`. It is a function of its
+/// arguments alone: the formula and checks are those `buffer_addr_swz` states, for either layout, selected by the kind word.
+///
+/// RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing": `Index = (inst_idxen ? vgpr_index : 0) + (const_add_tid_enable ? thread_id[5:0] : 0)`,
+/// `Offset = (inst_offen ? vgpr_offset : 0) + inst_offset`, `index_msb = index / const_index_stride`, `index_lsb = index % const_index_stride`,
+/// `offset_msb = offset / element_size`, `offset_lsb = offset % element_size`, `buffer_offset = (index_msb * const_stride + offset_msb *
+/// element_size) * const_index_stride + index_lsb * element_size + offset_lsb`, `Final Address = const_base + sgpr_offset + buffer_offset`
+/// ("Remember that the "sgpr_offset" is not a part of the "offset" term"), with `element_size` "fixed at 4 bytes" (8.1.5) and the index stride
+/// 8, 16, 32 or 64 (Table 37). So the byte of dword `j = offset / 4` of the access is at `sgpr_offset + (index_msb * stride) * IS + 4 * index_lsb +
+/// 4 * IS * j`: `p0` and `mult = 4 * IS` of the `Swz`, the virtual offset being `Offset`. A lane whose start is not dword aligned is out of
+/// range ("Swizzled addressing also requires Dword-aligned accesses", 8.1.5): it reads 0 and drops its write.
+///
+/// A V# with ADD_TID and no SWIZZLE_ENABLE is "else linear (stride * index + offset)" (Table 37) with the thread id in the index ("Add thread ID to
+/// the index ... when true", Table 33): the virtual offset is the whole linear address and the layout is `p0` 0, `mult` 4. The index is checked
+/// against the V#'s index limit (Table 35: `index >= NumRecords` is out of range, OOB_SELECT 0 and 1) and, for OOB_SELECT 0 (`ADDR_OFFSET_CHECKED`),
+/// the offset against the stride (`offset >= stride`); the bytes past what the draw or dispatch bound are the funnel's (`addr_ref`).
+///
+/// Cost per access: a call, and in the body about 25 integer instructions (two selects between the layouts, a 64-bit multiply, the index and
+/// offset checks) and the funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled
+/// (`swz_branch`). The module carries the body once.
+pub fn swz_function(tr: &mut T) -> R<()> {
+    let Some((f_id, ret)) = tr.swz_fn else { return Ok(()) };
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let fn_ty = tr.b.type_function(ret, [u; 8]);
+    let f = e(tr.b.begin_function(ret, Some(f_id), spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    debug_assert_eq!(f, f_id);
+    let mut p = [0; 8];
+    for x in p.iter_mut() {
+        *x = e(tr.b.function_parameter(u))?;
+    }
+    e(tr.b.begin_block(None))?;
+    let [kind, idx_v, off, stride, limit, bias, soff, lane] = p;
+    let z = tr.u(0);
+    let test = |tr: &mut T, m: u32| -> R<Word> {
+        let k = tr.u(m);
+        let x = e(tr.b.bitwise_and(u, None, kind, k))?;
+        e(tr.b.i_not_equal(b, None, x, z))
+    };
+    let sw = test(tr, super::ADDR_SWIZZLED)?;
+    let tid = test(tr, super::ADDR_ADD_TID)?;
+    let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
+    let tid_v = e(tr.b.select(u, None, tid, lane, z))?;
+    let idx = e(tr.b.i_add(u, None, idx_v, tid_v))?;
     let idx_ok = e(tr.b.u_less_than(b, None, idx, limit))?;
     let off_in = e(tr.b.u_less_than(b, None, off, stride))?;
     let not_oc = e(tr.b.logical_not(b, None, oc))?;
     let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
     let checks = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
-    tr.buf_index_ok = Some(checks);
     // The swizzled layout (64-bit: the sum is not wrapped).
     let k2 = tr.u(2);
     let k3 = tr.u(3);
@@ -1843,8 +1914,13 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let not_sw = e(tr.b.logical_not(b, None, sw))?;
     let aligned_ = e(tr.b.logical_or(b, None, not_sw, aligned_))?;
     let ok_ = e(tr.b.logical_and(b, None, checks, aligned_))?;
-    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
-    Ok(virt)
+    let (f1, f2) = (tr.u(SWZ_FLAG_CHECKS), tr.u(SWZ_FLAG_ALIGNED));
+    let c = e(tr.b.select(u, None, checks, f1, z))?;
+    let a = e(tr.b.select(u, None, ok_, f2, z))?;
+    let flags = e(tr.b.bitwise_or(u, None, c, a))?;
+    let out = e(tr.b.composite_construct(ret, None, [virt, p0, mult, flags]))?;
+    ok(tr.b.ret_value(out))?;
+    ok(tr.b.end_function())
 }
 
 /// Emits `body` twice for the instruction of address-mode resource `r`: for the lanes whose V# is swizzled or adds the thread id (the address

@@ -1923,6 +1923,119 @@ pub fn swz_function(tr: &mut T) -> R<()> {
     ok(tr.b.end_function())
 }
 
+/// The flag bits of the word `swz_elem_function` returns: the element's index and offset checks pass (`below_sw`), the element lies in the
+/// range and passes them and starts dword aligned (`inr_sw`), the swizzled start is dword aligned.
+const SWZ_ELEM_BELOW: u32 = 1;
+const SWZ_ELEM_IN_RANGE: u32 = 2;
+const SWZ_ELEM_ALIGNED: u32 = 4;
+
+/// The module's one swizzled-element function and its result type, reserved at the first formatted raw access that calls it
+/// (`raw_texel_position`); the body is made after the program's own function (`swz_elem_function`).
+fn swz_elem_fn_ids(tr: &mut T) -> (Word, Word) {
+    if let Some(s) = tr.swz_elem_fn {
+        return s;
+    }
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
+    let ret = tr.b.type_struct([u64t, u, u]);
+    let f = tr.b.id();
+    tr.swz_elem_fn = Some((f, ret));
+    (f, ret)
+}
+
+/// Defines the module's swizzled-element function if a formatted raw access called it (`swz_elem_fn_ids`): from the address entry's kind
+/// word, the index (the thread id added), the V#'s stride, the SGPR offset, the offset term, the element's bytes, the records the index
+/// check allows and the bytes of the bound range to the swizzled start byte `p_sw` (the ISA 8.1.5 address of the index and the SGPR offset,
+/// `buffer_addr_swz` states the formula), `mult` (`4 * index stride`) and the flags `SWZ_ELEM_*`. A kind word without SWIZZLE_ENABLE returns
+/// zeros at once (the caller selects the linear layout for such a lane). The element is in range when its last dword's end,
+/// `p_sw + (last / 4) * mult + 4` with `last = off_v + element - 1`, is within the range ("Dword-aligned accesses" and the layout, 8.1.5).
+/// Cost per access: a call and, for a swizzled lane, about 30 integer instructions with two 64-bit multiplies; nothing more for a lane
+/// that is not swizzled. The module carries the body once.
+pub fn swz_elem_function(tr: &mut T) -> R<()> {
+    let Some((f_id, ret)) = tr.swz_elem_fn else { return Ok(()) };
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let fn_ty = tr.b.type_function(ret, [u; 8]);
+    e(tr.b.begin_function(ret, Some(f_id), spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let mut p = [0; 8];
+    for x in p.iter_mut() {
+        *x = e(tr.b.function_parameter(u))?;
+    }
+    let entry = e(tr.b.begin_block(None))?;
+    let [kind, idx, stride, soff, off_v, element, records, range] = p;
+    let zero = tr.u(0);
+    let swk = tr.u(super::ADDR_SWIZZLED);
+    let x = e(tr.b.bitwise_and(u, None, kind, swk))?;
+    let sw = e(tr.b.i_not_equal(b, None, x, zero))?;
+    let (calc, merge) = (tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(sw, calc, merge, []))?;
+    e(tr.b.begin_block(Some(calc)))?;
+    let tm = test_kind(tr, kind, super::ADDR_OFFSET_CHECKED, zero)?;
+    let (k2, k3, one) = (tr.u(2), tr.u(3), tr.u(1));
+    let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
+    let code = e(tr.b.bitwise_and(u, None, code, k3))?;
+    let sh = e(tr.b.i_add(u, None, code, k3))?;
+    let is = e(tr.b.shift_left_logical(u, None, one, sh))?;
+    let is_m1 = e(tr.b.i_sub(u, None, is, one))?;
+    let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
+    let soff64 = e(tr.b.u_convert(u64t, None, soff))?;
+    let sh64 = e(tr.b.u_convert(u64t, None, sh))?;
+    let msb = e(tr.b.shift_right_logical(u64t, None, idx64, sh64))?;
+    let rec = e(tr.b.i_mul(u64t, None, msb, stride64))?;
+    let rec = e(tr.b.shift_left_logical(u64t, None, rec, sh64))?;
+    let lsb = e(tr.b.bitwise_and(u, None, idx, is_m1))?;
+    let lsb = e(tr.b.shift_left_logical(u, None, lsb, k2))?;
+    let lsb64 = e(tr.b.u_convert(u64t, None, lsb))?;
+    let p_sw = e(tr.b.i_add(u64t, None, rec, lsb64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, soff64))?;
+    let k4 = tr.u(4);
+    let mult_sw = e(tr.b.shift_left_logical(u, None, k4, sh))?;
+    let mult64 = e(tr.b.u_convert(u64t, None, mult_sw))?;
+    let one_e = e(tr.b.i_sub(u, None, element, one))?;
+    let last = e(tr.b.i_add(u, None, off_v, one_e))?;
+    let jl = e(tr.b.shift_right_logical(u, None, last, k2))?;
+    let jl64 = e(tr.b.u_convert(u64t, None, jl))?;
+    let step = e(tr.b.i_mul(u64t, None, jl64, mult64))?;
+    let top = e(tr.b.i_add(u64t, None, p_sw, step))?;
+    let four64 = tr.u64c(4);
+    let top = e(tr.b.i_add(u64t, None, top, four64))?;
+    let range64 = e(tr.b.u_convert(u64t, None, range))?;
+    let fits_sw = e(tr.b.u_less_than_equal(b, None, top, range64))?;
+    let low = e(tr.b.u_convert(u, None, p_sw))?;
+    let low = e(tr.b.bitwise_and(u, None, low, k3))?;
+    let aligned_ = e(tr.b.i_equal(b, None, low, zero))?;
+    let idx_ok = e(tr.b.u_less_than(b, None, idx, records))?;
+    let off_in = e(tr.b.u_less_than(b, None, off_v, stride))?;
+    let not_oc = e(tr.b.logical_not(b, None, tm))?;
+    let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
+    let below_sw = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
+    let inr_sw = e(tr.b.logical_and(b, None, below_sw, fits_sw))?;
+    let inr_sw = e(tr.b.logical_and(b, None, inr_sw, aligned_))?;
+    let (f1, f2, f4) = (tr.u(SWZ_ELEM_BELOW), tr.u(SWZ_ELEM_IN_RANGE), tr.u(SWZ_ELEM_ALIGNED));
+    let c1 = e(tr.b.select(u, None, below_sw, f1, zero))?;
+    let c2 = e(tr.b.select(u, None, inr_sw, f2, zero))?;
+    let c4 = e(tr.b.select(u, None, aligned_, f4, zero))?;
+    let fl = e(tr.b.bitwise_or(u, None, c1, c2))?;
+    let fl = e(tr.b.bitwise_or(u, None, fl, c4))?;
+    ok(tr.b.branch(merge))?;
+    let calc_end = calc;
+    e(tr.b.begin_block(Some(merge)))?;
+    let z64 = tr.u64c(0);
+    let p_out = e(tr.b.phi(u64t, None, [(p_sw, calc_end), (z64, entry)]))?;
+    let m_out = e(tr.b.phi(u, None, [(mult_sw, calc_end), (zero, entry)]))?;
+    let f_out = e(tr.b.phi(u, None, [(fl, calc_end), (zero, entry)]))?;
+    let out = e(tr.b.composite_construct(ret, None, [p_out, m_out, f_out]))?;
+    ok(tr.b.ret_value(out))?;
+    ok(tr.b.end_function())
+}
+
+/// Whether the kind word has `mask` (a boolean).
+fn test_kind(tr: &mut T, kind: Word, mask: u32, zero: Word) -> R<Word> {
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let k = tr.u(mask);
+    let x = e(tr.b.bitwise_and(u, None, kind, k))?;
+    e(tr.b.i_not_equal(b, None, x, zero))
+}
+
 /// Emits `body` twice for the instruction of address-mode resource `r`: for the lanes whose V# is swizzled or adds the thread id (the address
 /// entry's kind word has `ADDR_SWIZZLED` or `ADDR_ADD_TID`: the resource's V# is known when the command runs) with `buffer_addr_swz`'s
 /// layout, and for every other lane as it was. One uniform branch on a word loaded once in the entry block; the V# is one value of the
@@ -3208,11 +3321,11 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
                 let x = e(tr.b.bitwise_and(u, None, kind, k))?;
                 e(tr.b.i_not_equal(b, None, x, zero))
             };
-            let (sw, tid, oc) = (test(tr, super::ADDR_SWIZZLED)?, test(tr, super::ADDR_ADD_TID)?, test(tr, super::ADDR_OFFSET_CHECKED)?);
+            let (sw, tid) = (test(tr, super::ADDR_SWIZZLED)?, test(tr, super::ADDR_ADD_TID)?);
             let lane = tr.lane()?;
             let t = e(tr.b.select(u, None, tid, lane, zero))?;
             idx = e(tr.b.i_add(u, None, idx, t))?;
-            Some((kind, sw, oc))
+            Some((kind, sw))
         }
         None => None,
     };
@@ -3226,6 +3339,7 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     // The offset term (the instruction's constant and the VGPR offset) apart from the SGPR offset, which the swizzled address adds unscaled.
     let mut off_v = tr.u(acc.offset);
     let mut soff64 = tr.u64c(0);
+    let mut soff32 = tr.u(0);
     // The register parts of the offset (RDNA 2 ISA 8.1, Table 34: the SGPR offset, and the VGPR offset after the index's register).
     if acc.dynamic {
         if ins.buf_offen() {
@@ -3237,6 +3351,7 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
         }
         if ins.buf_soffset() != 128 {
             let so = tr.operand(ins, ins.buf_soffset())?;
+            soff32 = so;
             let so = e(tr.b.u_convert(u64t, None, so))?;
             soff64 = so;
             start = e(tr.b.i_add(u64t, None, start, so))?;
@@ -3248,46 +3363,22 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     let fits = e(tr.b.u_less_than_equal(b, None, end, held64))?;
     let inr = e(tr.b.logical_and(b, None, below_lin, fits))?;
     let at = e(tr.b.u_convert(u, None, start))?;
-    let Some((kind, sw, oc)) = flags else { return Ok((at, inr, below_lin)) };
+    let Some((kind, sw)) = flags else { return Ok((at, inr, below_lin)) };
     // The swizzled address of dword `j` of the offset space: `p0 + j * mult` (`Swz`), the element's dwords from `off_v / 4` to its last byte's.
-    let (k2, k3, one) = (tr.u(2), tr.u(3), tr.u(1));
-    let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
-    let code = e(tr.b.bitwise_and(u, None, code, k3))?;
-    let sh = e(tr.b.i_add(u, None, code, k3))?;
-    let is = e(tr.b.shift_left_logical(u, None, one, sh))?;
-    let is_m1 = e(tr.b.i_sub(u, None, is, one))?;
-    let sh64 = e(tr.b.u_convert(u64t, None, sh))?;
-    let msb = e(tr.b.shift_right_logical(u64t, None, idx64, sh64))?;
-    let rec = e(tr.b.i_mul(u64t, None, msb, stride64))?;
-    let rec = e(tr.b.shift_left_logical(u64t, None, rec, sh64))?;
-    let lsb = e(tr.b.bitwise_and(u, None, idx, is_m1))?;
-    let lsb = e(tr.b.shift_left_logical(u, None, lsb, k2))?;
-    let lsb64 = e(tr.b.u_convert(u64t, None, lsb))?;
-    let p_sw = e(tr.b.i_add(u64t, None, rec, lsb64))?;
-    let p_sw = e(tr.b.i_add(u64t, None, p_sw, soff64))?;
-    let k4 = tr.u(4);
-    let mult_sw = e(tr.b.shift_left_logical(u, None, k4, sh))?;
-    let mult64 = e(tr.b.u_convert(u64t, None, mult_sw))?;
-    let one_e = e(tr.b.i_sub(u, None, element, one))?;
-    let last = e(tr.b.i_add(u, None, off_v, one_e))?;
-    let jl = e(tr.b.shift_right_logical(u, None, last, k2))?;
-    let jl64 = e(tr.b.u_convert(u64t, None, jl))?;
-    let step = e(tr.b.i_mul(u64t, None, jl64, mult64))?;
-    let top = e(tr.b.i_add(u64t, None, p_sw, step))?;
-    let four64 = tr.u64c(4);
-    let top = e(tr.b.i_add(u64t, None, top, four64))?;
+    // It is the module's one function (`swz_elem_function`), which a lane that is not swizzled leaves at once.
+    let (f, ret) = swz_elem_fn_ids(tr);
     let range = tr.addr_info(r, 2)?;
-    let range64 = e(tr.b.u_convert(u64t, None, range))?;
-    let fits_sw = e(tr.b.u_less_than_equal(b, None, top, range64))?;
-    let low = e(tr.b.u_convert(u, None, p_sw))?;
-    let low = e(tr.b.bitwise_and(u, None, low, k3))?;
-    let aligned_ = e(tr.b.i_equal(b, None, low, zero))?;
-    let off_in = e(tr.b.u_less_than(b, None, off_v, stride))?;
-    let not_oc = e(tr.b.logical_not(b, None, oc))?;
-    let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
-    let below_sw = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
-    let inr_sw = e(tr.b.logical_and(b, None, below_sw, fits_sw))?;
-    let inr_sw = e(tr.b.logical_and(b, None, inr_sw, aligned_))?;
+    let got = e(tr.b.function_call(ret, None, f, [kind, idx, stride, soff32, off_v, element, records, range]))?;
+    let p_sw = e(tr.b.composite_extract(u64t, None, got, [0]))?;
+    let mult_sw = e(tr.b.composite_extract(u, None, got, [1]))?;
+    let fl = e(tr.b.composite_extract(u, None, got, [2]))?;
+    let (k1, k2f, k4f, z0) = (tr.u(SWZ_ELEM_BELOW), tr.u(SWZ_ELEM_IN_RANGE), tr.u(SWZ_ELEM_ALIGNED), tr.u(0));
+    let t = e(tr.b.bitwise_and(u, None, fl, k1))?;
+    let below_sw = e(tr.b.i_not_equal(b, None, t, z0))?;
+    let t = e(tr.b.bitwise_and(u, None, fl, k2f))?;
+    let inr_sw = e(tr.b.i_not_equal(b, None, t, z0))?;
+    let t = e(tr.b.bitwise_and(u, None, fl, k4f))?;
+    let aligned_ = e(tr.b.i_not_equal(b, None, t, z0))?;
     let z64 = tr.u64c(0);
     let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
     let four = tr.u(4);

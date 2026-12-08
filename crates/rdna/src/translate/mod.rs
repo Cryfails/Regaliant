@@ -1894,6 +1894,8 @@ pub(crate) struct T<'a> {
     /// The module's one swizzled-address function and its result struct type (`mem::swz_fn_ids`), reserved by the first access site that
     /// calls it and defined after the program's own function (`mem::swz_function`).
     pub swz_fn: Option<(Word, Word)>,
+    /// The same for the formatted raw route's swizzled element (`mem::swz_elem_fn_ids`, `mem::swz_elem_function`).
+    pub swz_elem_fn: Option<(Word, Word)>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
     pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
@@ -3764,6 +3766,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_plan: None,
         raw_fn: None,
         swz_fn: None,
+        swz_elem_fn: None,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
         texel: HashMap::default(),
@@ -4583,6 +4586,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     ok(tr.b.end_function())?;
     mem::swz_function(&mut tr)?;
+    mem::swz_elem_function(&mut tr)?;
 
     let model = match spec.stage {
         Stage::Vertex => ExecutionModel::Vertex,

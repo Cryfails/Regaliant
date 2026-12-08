@@ -52,8 +52,6 @@ pub(crate) struct BuildRow {
     /// `Ok(note)`: built and proven (the note names a caveat, or is empty); `Err`: the refusal.
     pub result: Result<String, Refusal>,
     pub create_us: u128,
-    /// The wall time of the threaded read, check and create pass (`create_us` is the sum over threads).
-    pub wall_us: u128,
 }
 
 impl BuildRow {
@@ -293,6 +291,8 @@ pub(crate) struct LoadReport {
     pub loaded: usize,
     pub failed: Vec<(u64, Refusal)>,
     pub create_us: u128,
+    /// The wall time of the threaded read, check and create pass (`create_us` is the sum over threads).
+    pub wall_us: u128,
 }
 
 /// The store's compute programs with their device objects (no compile): the records lowered again, the

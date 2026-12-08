@@ -885,6 +885,27 @@ fn poll_control(path: &Path, offset: &mut u64) {
                     }
                     // (`native clearimage <hex base>+...`: the executor's images there cleared at its
                     // next flip, diagnosis.)
+                    // (`native cmpmirror <hex address> <hex length>`: guest memory there against
+                    // the executor's mirror at its next flip, diagnosis.)
+                    (Some("cmpmirror"), _) => {
+                        let mut w = line.split_whitespace().skip(2).map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                        match (w.next().flatten(), w.next().flatten()) {
+                            (Some(a), Some(n)) if n > 0 => {
+                                native_rt::exec::request_cmp_mirror(a, n);
+                                Ok(())
+                            }
+                            _ => Err("usage: native cmpmirror <hex address> <hex length>".into()),
+                        }
+                    }
+                    // (`native cmpprog <hex hash>`: that program's buffers against guest memory
+                    // before its next dispatch, diagnosis.)
+                    (Some("cmpprog"), _) => match line.split_whitespace().nth(2).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                        Some(h) if h != 0 => {
+                            native_rt::exec::request_cmp_prog(h);
+                            Ok(())
+                        }
+                        _ => Err("usage: native cmpprog <hex hash>".into()),
+                    },
                     (Some("clearimage"), _) => {
                         let bases: Vec<u64> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
                         if bases.is_empty() {

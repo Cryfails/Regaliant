@@ -5503,6 +5503,26 @@ pub(super) fn take_clear_images_request() -> Vec<u64> {
     std::mem::take(&mut *CLEAR_IMAGES_REQ.lock())
 }
 
+/// `native cmpmirror <hex address> <hex length>` (control; diagnosis): at the executor's next
+/// flip, guest memory over that range compared with the executor's mirror page by page, once
+/// the work recorded so far is done (`Run::cmp_mirror`): the pages unlike, their runs and the
+/// first words that differ. Data only the CPU writes (tables the title loads) unlike there is
+/// a copy the executor did not take again; GPU results differ until written back.
+static CMP_MIRROR_REQ: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn request_cmp_mirror(addr: u64, len: u64) {
+    CMP_MIRROR_REQ.lock().push((addr, len));
+}
+
+/// `native cmpprog <hex hash>` (control; diagnosis): that program's next dispatch has each of
+/// its buffer ranges compared whole (up to 1 GiB each) with guest memory before it runs, as
+/// `native cmpmirror` does: the CPU's tables it reads seen as the executor holds them.
+static CMP_PROG: AtomicU64 = AtomicU64::new(0);
+
+pub fn request_cmp_prog(hash: u64) {
+    CMP_PROG.store(hash, Ordering::Relaxed);
+}
+
 pub fn request_frame_dump() {
     FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
 }
@@ -11148,6 +11168,8 @@ struct XStats {
     nan_hist: VecDeque<u64>,
     /// Traced dispatches whose inputs were read before they ran.
     read_traces: u64,
+    /// Traced indirect dispatches whose group counts were logged (from the trace's first flip).
+    args_traces: u64,
     /// Traced dispatches whose load words were logged (`DS_NATIVE_EXEC_TRACE_FROM` on).
     load_traces: u64,
     /// Indirect dispatches left out for a group count past 2^24 in the
@@ -16540,6 +16562,10 @@ impl Run {
                     }
                     tp[5] += ti.elapsed();
                     self.img.frame_dump_tick(&mut self.ex, self.flips);
+                    let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
+                    for (a, n) in cmps {
+                        self.cmp_mirror(a, n);
+                    }
                     self.cond_log_tick();
                     self.channel_watch_tick();
                     doing("a flip: after the images");
@@ -17596,6 +17622,50 @@ impl Run {
     /// the flip's dispatches and draws ran under, with how many, the executor's mirror's word once
     /// that work is done (what its conditional rendering read, an unbound page reading zero) and
     /// guest memory's word now; a mirror word of zero where guest memory's is not, at once.
+    /// `native cmpmirror` (`request_cmp_mirror`): guest memory over [a, a + n) against the
+    /// mirror, in pieces of 8 MiB (pieces outside the mirror or unreadable counted apart).
+    fn cmp_mirror(&mut self, a: u64, n: u64) {
+        const PIECE: u64 = 8 << 20;
+        let (a0, end) = (a & !(PAGE - 1), a.saturating_add(n));
+        let (mut pages, mut unlike, mut words, mut unread) = (0u64, 0u64, 0u64, 0u64);
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut first: Vec<String> = Vec::new();
+        let mut buf = vec![0u8; PIECE as usize];
+        let mut at = a0;
+        while at < end {
+            let len = PIECE.min(end - at).next_multiple_of(PAGE);
+            let b = &mut buf[..len as usize];
+            if !self.ex.mirror.contains(at, len) || !readable(at, len) || self.ex.read(at, b).is_err() {
+                unread += len / PAGE;
+                at += len;
+                continue;
+            }
+            let g = unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+            for (p, (mp, gp)) in b.chunks(PAGE as usize).zip(g.chunks(PAGE as usize)).enumerate() {
+                pages += 1;
+                if mp == gp {
+                    continue;
+                }
+                let pa = at + p as u64 * PAGE;
+                unlike += 1;
+                let w = |s: &[u8], i: usize| u32::from_le_bytes([s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]]);
+                let diff: Vec<usize> = (0..mp.len() / 4).filter(|&i| w(mp, i) != w(gp, i)).collect();
+                words += diff.len() as u64;
+                if first.len() < 12 {
+                    let i = diff[0];
+                    first.push(format!("{pa:#x}: {} dwords, the first at +{:#x}: mirror {:#x} guest {:#x}", diff.len(), 4 * i, w(mp, i), w(gp, i)));
+                }
+                match runs.last_mut() {
+                    Some((s, c)) if *s + *c * PAGE == pa => *c += 1,
+                    _ => runs.push((pa, 1)),
+                }
+            }
+            at += len;
+        }
+        let shown: Vec<String> = runs.iter().take(24).map(|(s, c)| format!("{s:#x} x{c}")).collect();
+        crate::info!("native exec: cmpmirror [{a0:#x}, {end:#x}) at flip {} (title flip {}): {pages} pages compared, {unlike} unlike ({words} dwords) in {} runs, {unread} pages not read; the runs: {}; the first pages: {}", self.flips, self.img.title_flip, runs.len(), shown.join(", "), first.join("; "));
+    }
+
     fn cond_log_tick(&mut self) {
         let every = cond_log_every();
         if every == 0 {
@@ -17907,6 +17977,17 @@ impl Run {
         if continuous() && !d.prog.layout.handles.is_empty() {
             self.redo_tsharps(d.w, &mut d.rec, d.snap);
             self.note_null_tsharps(d.prog, d.rec.words());
+        }
+        // (`native cmpprog <hash>`: this dispatch's buffer ranges compared whole with guest
+        // memory before it runs.)
+        let cp = CMP_PROG.load(Ordering::Relaxed);
+        if cp != 0 && cp == d.prog.hash {
+            CMP_PROG.store(0, Ordering::Relaxed);
+            let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
+            crate::info!("native exec: cmpprog {cp:016x} at flip {}: {} buffer ranges: {}", self.flips, ranges.len(), ranges.iter().map(|(r, b, n)| format!("r{r} {b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "));
+            for (_, base, size) in ranges {
+                self.cmp_mirror(base, size.min(1 << 30));
+            }
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
@@ -18235,10 +18316,12 @@ impl Run {
                 if unlike {
                     self.stats.args_unlike += 1;
                 }
-                let traced = is_traced && self.stats.read_traces < 256;
+                // (Their own budget, from the trace's first flip: sharing the read traces' spent
+                // it on the boot's counts before `native watchfrom`, run -182147.)
+                let traced = is_traced && self.img.title_flip >= super::images::trace_from() && self.stats.args_traces < 256;
                 if (huge && self.stats.huge_groups < 16) || traced || (unlike && self.stats.args_unlike <= 32) {
                     if traced {
-                        self.stats.read_traces += 1;
+                        self.stats.args_traces += 1;
                     }
                     let now = guest.as_ref().map_or("unreadable".to_string(), |v| format!("{:08x} {:08x} {:08x}", v[0], v[1], v[2]));
                     let cp = self.writers.get(&(a & !3)).map_or("none".to_string(), |q| format!("{q:x?}"));

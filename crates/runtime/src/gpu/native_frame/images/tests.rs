@@ -30,13 +30,19 @@ fn texture_spec_reads_the_games_words() {
 /// and one the code reads in both forms in a draw is refused. A 2D-array T# and a plain read of a 2D T# are as they were.
 #[test]
 fn a_2d_t_sharp_read_as_a_2d_array_is_a_one_layer_array() {
+    fn plain_only() -> ImageUses {
+        ImageUses { store: true, plain_form: true, ..Default::default() }
+    }
     let array = ImageUses { sample: true, array_form: true, ..Default::default() };
     let s = texture_spec_view(&good(), false, array, false).unwrap();
     assert_eq!((s.dim, s.layers, s.base_layer, s.view_layers, s.levels), (Dim::D2Array, 1, 0, 1, 1));
     let both = ImageUses { plain_form: true, ..array };
     assert_eq!(texture_spec_view(&good(), false, both, false).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER);
-    // A storage view of the array form is not made.
-    assert_eq!(texture_spec_view(&good(), false, array, true).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER);
+    // A storage view of the array form is the one-layer array too (one level, the T#'s base layer), and both forms are refused there too.
+    let st = texture_spec_view(&good(), false, array, true).unwrap();
+    assert_eq!((st.dim, st.layers, st.base_layer, st.view_layers, st.view_levels), (Dim::D2Array, 1, 0, 1, 1));
+    assert_eq!(texture_spec_view(&good(), false, both, true).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER);
+    assert_eq!(texture_spec_view(&good(), false, plain_only(), true).unwrap().dim, Dim::D2);
     // The plain form, and the default uses, are the 2D view as before.
     let plain = ImageUses { sample: true, plain_form: true, ..Default::default() };
     assert_eq!(texture_spec_view(&good(), false, plain, false).unwrap().dim, Dim::D2);

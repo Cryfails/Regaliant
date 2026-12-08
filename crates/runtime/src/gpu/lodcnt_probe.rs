@@ -7,6 +7,7 @@
 //! port. Run: `cargo test --release -p dsport rl_probe -- --ignored --nocapture`.
 #![allow(clippy::all)]
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
@@ -1304,11 +1305,11 @@ impl Pix {
         let sls = [sl0, sl1];
         let pl = ve(dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sls).push_constant_ranges(&pcr), None), "pix pipeline layout")?;
         let vs_code = build_rt_vs();
-        let vs = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None), "pix vs")?;
+        let vs = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None, Site::Test), "pix vs")?;
         let mut pipes = Vec::new();
         for &(kd, ui) in &[(Kind::D2, false), (Kind::D2, true), (Kind::Arr, false), (Kind::D3, false)] {
             let code = build_pix_fs(kd, ui);
-            let fsm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "pix fs")?;
+            let fsm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Test), "pix fs")?;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
                 vk::PipelineShaderStageCreateInfo::default().stage(fs).module(fsm).name(c"main"),
@@ -1336,7 +1337,7 @@ impl Pix {
                 .dynamic_state(&dy)
                 .layout(pl)
                 .push_next(&mut pr)];
-            let p = dev.create_graphics_pipelines(vk::PipelineCache::null(), &gci, None).map_err(|(_, e)| format!("create_graphics_pipelines: {e:?}"))?;
+            let p = dev.work_graphics_pipelines(vk::PipelineCache::null(), &gci, None, Site::Test).map_err(|(_, e)| format!("create_graphics_pipelines: {e:?}"))?;
             pipes.push(p[0]);
             dev.destroy_shader_module(fsm, None);
         }
@@ -1559,10 +1560,10 @@ unsafe fn run_once(run: usize, outdir: &Path, v: &mut Vec<(String, Verdict)>) ->
                 println!("spirv-val shader {i}: {:?}", o.map(|o| (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string())));
             }
         }
-        let sm = ve(dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None), "shader module")?;
+        let sm = ve(dev.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Test), "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(stages).module(sm).name(c"main");
         let ci = [vk::ComputePipelineCreateInfo::default().flags(vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT).stage(stage).layout(pl)];
-        let p = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("create_compute_pipelines {i}: {e:?}"))?;
+        let p = dev.work_compute_pipelines(vk::PipelineCache::null(), &ci, None, Site::Test).map_err(|(_, e)| format!("create_compute_pipelines {i}: {e:?}"))?;
         pipes.push(p[0]);
         dev.destroy_shader_module(sm, None);
     }

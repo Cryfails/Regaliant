@@ -41,7 +41,7 @@ use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -486,9 +486,10 @@ fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool, storage: b
         _ => return Err(name::TEXTURE_TYPE),
     };
     // A 2D T# the stage's code reads as a 2D array of slice 0 (`stagedecode::dim_agrees`): the one-layer 2D-array view of its
-    // layer. A T# two bindings read in both forms is one view of one type, so it is refused.
-    let array_view = dim == Dim::D2 && uses.array_form && !storage;
-    if dim == Dim::D2 && uses.array_form && (uses.plain_form || storage) {
+    // layer, sampled or stored through (a storage view of a 2D image is a 2D-array view of layerCount 1 as well: Vulkan, "Image View
+    // Type" table, a 2D-array view of a 2D image). A T# two bindings read in both forms is one view of one type, so it is refused.
+    let array_view = dim == Dim::D2 && uses.array_form;
+    if dim == Dim::D2 && uses.array_form && uses.plain_form {
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
@@ -1336,6 +1337,8 @@ enum PlaneOf {
 struct Staging {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    /// What it holds of the budget (`memstat`).
+    bytes: u64,
 }
 
 /// The seam's [`ImageStore`] on the Vulkan device.
@@ -1357,6 +1360,10 @@ pub struct NativeImages {
     sampler_states: HashMap<rres_sampler::SamplerSpec, vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
     staging: Vec<Staging>,
+    /// Bytes of `staging`: what `held_bytes` says.
+    staging_bytes: u64,
+    /// The device buffer plane copies go through: one, as large as the largest copy so far, reused (`scratch_for`).
+    scratch: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
     /// The frame of a session the store is in (0 for the first).
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
@@ -1820,7 +1827,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -1946,7 +1953,7 @@ impl NativeImages {
             }
             Reshape::Replace(i) => {
                 if let Some(p) = self.parked.get_mut(&base).map(|v| v.remove(i)) {
-                    self.graveyard.push(p.e);
+                    self.bury(p.e);
                 }
                 self.park_current(base);
                 Ok(Some(true))
@@ -2012,7 +2019,7 @@ impl NativeImages {
                     table.release_view(*v);
                 }
             }
-            self.graveyard.push(old);
+            self.bury(old);
         }
         self.stencil_of.retain(|_, d| *d != base);
     }
@@ -2071,12 +2078,55 @@ impl NativeImages {
     /// Frees the staging buffers of uploads whose submit has completed.
     pub fn release_staging(&mut self) {
         let c = ctx();
+        let (mut bytes, mut n) = (0, 0);
         for s in self.staging.drain(..) {
+            bytes += s.bytes;
+            n += 1;
             unsafe {
                 c.device.destroy_buffer(s.buffer, None);
                 c.device.free_memory(s.memory, None);
             }
         }
+        self.staging_bytes = 0;
+        super::memstat::freed(bytes, n);
+    }
+
+    /// A buffer the recorded work reads or writes: held until a submit has completed.
+    fn hold(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64) {
+        super::memstat::held(kind, bytes);
+        self.staging_bytes += bytes;
+        self.staging.push(Staging { buffer, memory, bytes });
+    }
+
+    /// A device buffer of at least `bytes` for a copy that goes through a buffer (a depth plane to a colour image and back: the
+    /// texel layouts differ, so Vulkan has no image to image copy for it). One buffer serves every such copy of the frame, as
+    /// large as the largest so far: a copy waits for the earlier one that read it (the barrier below), where a buffer a copy was
+    /// held until the frame's end made a frame of many copies as large as all of them together. A larger one replaces it and the
+    /// old one goes with the other buffers held until a submit has completed.
+    fn scratch_for(&mut self, io: &mut Io<'_>, bytes: u64) -> Result<vk::Buffer, String> {
+        let c = ctx();
+        if let Some((buffer, _, size)) = self.scratch {
+            if size >= bytes {
+                // Vulkan spec, "Synchronization": a write after a read needs an execution dependency; the earlier copy out of the
+                // buffer is a transfer read, this one a transfer write.
+                let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                unsafe { c.device.cmd_pipeline_barrier(io.rec.cmd(), vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
+                return Ok(buffer);
+            }
+        }
+        let size = bytes.next_multiple_of(16 << 20);
+        let (buffer, memory) = c.device_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+        if let Some((b, m, old)) = self.scratch.replace((buffer, memory, size)) {
+            self.hold(super::memstat::Kind::PlaneCopy, b, m, old);
+        }
+        Ok(buffer)
+    }
+
+    /// A surface taken out of the store: kept until the store goes (the recorder still knows its handles).
+    fn bury(&mut self, e: Entry) {
+        let bytes = u64::from(e.width) * u64::from(e.height) * u64::from(e.layers) * u64::from(old::texel_bytes(e.format));
+        super::memstat::made(super::memstat::Kind::Retired, bytes);
+        self.graveyard.push(e);
     }
 
     /// The image behind a guest base (read back, copies).
@@ -2472,7 +2522,7 @@ impl NativeImages {
                 name::IMAGE_UPLOAD
             })?;
             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
-            self.staging.push(Staging { buffer, memory });
+            self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
             let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
             let copies: Vec<vk::BufferImageCopy> = regions
                 .iter()
@@ -2765,7 +2815,7 @@ impl NativeImages {
         while let Some((base, plane, old)) = rest.pop() {
             let written = self.wrote(base, &old);
             if !written {
-                self.graveyard.push(old);
+                self.bury(old);
                 continue;
             }
             if let Err(why) = self.import_plane(io, t, plane, &old) {
@@ -2784,7 +2834,7 @@ impl NativeImages {
                 new.stale |= old.stale;
                 new.incomplete |= old.incomplete;
             }
-            self.graveyard.push(old);
+            self.bury(old);
         }
         Ok(())
     }
@@ -2945,7 +2995,7 @@ impl NativeImages {
                 new.touched = self.frame_no;
             }
         }
-        self.graveyard.push(old_entry);
+        self.bury(old_entry);
         self.grown += 1;
         self.fill_line(format!(
             "plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image{}",
@@ -2966,11 +3016,10 @@ impl NativeImages {
         let layers_n = if aspect == vk::ImageAspectFlags::STENCIL { 1 } else { old.layers };
         let bytes = old.width as u64 * old.height as u64 * layers_n as u64 * texel;
         let c = ctx();
-        let (buffer, memory) = c.device_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+        let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
-        self.staging.push(Staging { buffer, memory });
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
         let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
@@ -2999,11 +3048,10 @@ impl NativeImages {
         let (new_image, new_aspect) = (new.image, new.aspect);
         let bytes = old.width as u64 * old.height as u64 * old.layers as u64 * texel;
         let c = ctx();
-        let (buffer, memory) = c.device_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+        let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
-        self.staging.push(Staging { buffer, memory });
         io.rec.image_use(old.image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
         let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
@@ -3106,7 +3154,7 @@ impl NativeImages {
         new.stencil = None;
         new.touched = self.frame_no;
         let (from, to, bytes) = (old.layers, layers, old.range.map_or(0, |(_, l)| l));
-        self.graveyard.push(old);
+        self.bury(old);
         self.grown += 1;
         self.fill_line(format!("grow surface {base:#x}: {from} -> {to} layers, {} MiB copied on the GPU", bytes >> 20));
         Ok(())
@@ -3332,7 +3380,7 @@ impl NativeImages {
     fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = self.spec_face(tsharp, uses, write)?;
         let t = &s.t;
@@ -3543,6 +3591,18 @@ impl NativeImages {
 }
 
 impl ImageStore for NativeImages {
+    fn held_bytes(&self) -> u64 {
+        self.staging_bytes
+    }
+
+    fn settled(&mut self, _rec: &mut dyn Recorder) {
+        // Every submit made so far has completed: the staging buffers (uploads, a replaced plane scratch) are no longer read.
+        // The images taken out of the store (`graveyard`) stay until the store goes: a mid-frame free of them was tried
+        // (views released, handles forgotten) and a replay with the budget at 0 lost the device, cause not found.
+        self.release_staging();
+        super::memstat::settled();
+    }
+
     fn set_run_all(&mut self, on: bool) {
         self.stand.on = on;
     }
@@ -3577,7 +3637,7 @@ impl ImageStore for NativeImages {
             let cmd = self.ledger.cmd;
             self.ledger.reads.entry(cmd).or_default().insert(image);
         }
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses == ImageUses::default())) && image == s.base {
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
             if let Some(e) = self.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
                     let name = e.pending.remove(i);
@@ -3826,7 +3886,7 @@ impl ImageStore for NativeImages {
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
         // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses == ImageUses::default();
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = match texture_spec_view(tsharp, self.lax_unread, uses, write) {
             Ok(s) => s,
@@ -4012,7 +4072,7 @@ pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
+        if self.scratch.is_none() && self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
             return;
         }
         let c = ctx();
@@ -4032,6 +4092,12 @@ impl Drop for NativeImages {
             }
         }
         self.release_staging();
+        if let Some((buffer, memory, _)) = self.scratch.take() {
+            unsafe {
+                c.device.destroy_buffer(buffer, None);
+                c.device.free_memory(memory, None);
+            }
+        }
     }
 }
 

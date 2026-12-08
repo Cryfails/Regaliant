@@ -141,6 +141,21 @@ impl Device {
         }
     }
 
+    /// A fragment shader object from SPIR-V `words`, created against `interface` (the set layouts and push ranges of a stored program
+    /// the object is to be bound next to: a second form of its pixel stage, `native_frame::forms`). Unlinked, like every stored
+    /// stage object, so it binds beside the stored vertex object. `vkCreateShadersEXT` has no host synchronization requirement
+    /// (its Host Synchronization block is empty), so the form worker calls it while the frame thread records.
+    pub(crate) unsafe fn create_fragment_form(&self, interface: &Interface<'_>, words: &[u32], required_subgroup_size: Option<u32>) -> Result<vk::ShaderEXT, vk::Result> {
+        // The byte view keeps the original u32 pointer alignment and exact words.
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        unsafe { self.create_stage(interface, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::empty(), vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
+    }
+
+    /// Destroys a shader object `create_fragment_form` made (at teardown of the service that holds it).
+    pub(crate) unsafe fn destroy_form(&self, shader: vk::ShaderEXT) {
+        unsafe { self.shaders.destroy_shader(shader, None) };
+    }
+
     /// Prepare stages before entering a timed window. The caller supplies the
     /// final module words, live layouts and the same subgroup request used for
     /// the corresponding stage. These inputs must be valid for this device.

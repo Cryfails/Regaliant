@@ -22,6 +22,9 @@ pub mod refusal {
     /// A face whose test reference and replace reference (DB_STENCILREFMASK TESTVAL and OPVAL) both matter and differ:
     /// Vulkan has one reference per face.
     pub const STENCIL_REFERENCE_DIFFERS: &str = "stencil_reference_differs";
+    /// A face whose stencil operations that change the buffer need different write masks (a logic operation changes only the
+    /// bits its operand selects, `logic_stencil_op`): Vulkan has one write mask per face.
+    pub const STENCIL_LOGIC_MASKS: &str = "stencil_op_write_masks_differ";
     /// Depth bias on one rasterized face and not the other, or with other scale and offset words, in a draw whose result
     /// does depend on the order its two faces' fragments arrive in (`faces_commute` does not hold): Vulkan has one depth bias
     /// state for both faces, and the one-draw-for-each-face form (`faces_differ`) is exact only when the order cannot matter
@@ -64,7 +67,22 @@ pub mod refusal {
     pub const LOGIC_OP_BLEND: &str = "logic_op_with_blend";
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
     pub const BLEND_INTEGER: &str = "blend_integer_target";
+    /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
+    /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
+    /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
+    /// corresponding blending unit") and then limits the whole shader: VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239, "the
+    /// maximum value of Location for any output attachment statically used in the Fragment Execution Model ... must be less than
+    /// maxFragmentDualSrcAttachments" (1 on the RTX 4090). The program's stored form declares each exported slot at a Location of its
+    /// own, so a draw of this blend is served by the program's dual-source second form (`forms`, `rdna::translate::MRT_SRC1`). This
+    /// refusal remains only for a store with no second-form service, or a device whose `maxFragmentDualSrcAttachments` is 0.
     pub const BLEND_DUAL_SOURCE: &str = "blend_dual_source_unsupported";
+    /// The second source is read by an attachment after the first (Vulkan's second input is the blend unit of Location 0 only,
+    /// VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239: no Location of the shader may reach `maxFragmentDualSrcAttachments`, 1).
+    pub const BLEND_DUAL_NOT_TARGET0: &str = "blend_dual_source_not_target0";
+    /// The program does not export both slots the second source needs (slot 0 and 1), or slot 1 cannot be a float.
+    pub const BLEND_DUAL_NO_SECOND_EXPORT: &str = "blend_dual_source_no_second_export";
+    /// A target after the first is bound, exported and written by the draw: the dual-source form has no output at its Location.
+    pub const BLEND_DUAL_OTHER_TARGET_WRITTEN: &str = "blend_dual_source_other_target_written";
     pub const DEPTH_BOUNDS_RANGE: &str = "depth_bounds_outside_unit";
     pub const LINE_WIDTH_ZERO: &str = "line_width_zero";
     pub const STREAMOUT: &str = "streamout_unsupported";
@@ -137,7 +155,6 @@ pub fn restart(reset_en: u32, topology: vk::PrimitiveTopology, indexed: bool) ->
 /// The refusal name of a stencil operation selector Vulkan has no operation for (enum `StencilOp`, Mesa register database).
 fn stencil_op_name(sel: u32) -> &'static str {
     match sel {
-        2 => "stencil_op_unsupported:ones",
         10 => "stencil_op_unsupported:and",
         11 => "stencil_op_unsupported:or",
         12 => "stencil_op_unsupported:xor",
@@ -148,6 +165,75 @@ fn stencil_op_name(sel: u32) -> &'static str {
     }
 }
 
+/// The one Vulkan reference of a face (`VkStencilOpState::reference`), or `None` when no single value serves: the compare reads
+/// `test_val` (TESTVAL) and the REPLACE operations write `op_val` (OPVAL, REPLACE_OP), `test_val` (REPLACE_TEST) or 0xFF (`ones`:
+/// ONES and the logic operations that set bits).
+///
+/// The Vulkan specification (fragops, Stencil Test) compares `reference & compareMask` with `stored & compareMask`, and a
+/// REPLACE stores `reference` and then the write mask picks the bits that change (`value & writeMask | stored & !writeMask`). So
+/// one reference serves when, on the bits that both masks have, the value the compare reads and the value the replace writes
+/// agree; the bits only the compare mask has come from the test value, the bits only the write mask has from the replace
+/// value, and the bits neither has are unused. Two replace values must agree on the write mask's bits. Pure: a few bit
+/// operations.
+fn stencil_reference(test_val: u32, op_val: u32, compare_mask: u32, write_mask: u32, test_reads: bool, uses: &[ReplaceRef], ones: bool) -> Option<u32> {
+    let mut replace: Option<u32> = ones.then_some(0xFF);
+    for u in uses {
+        let v = match u {
+            ReplaceRef::None => continue,
+            ReplaceRef::Test => test_val,
+            ReplaceRef::Op => op_val,
+        };
+        match replace {
+            Some(prev) if (prev ^ v) & write_mask != 0 => return None,
+            Some(_) => {}
+            None => replace = Some(v),
+        }
+    }
+    let mut reference = replace.unwrap_or(test_val) & 0xFF;
+    if test_reads {
+        reference = reference & !compare_mask | test_val & compare_mask;
+        if replace.is_some_and(|r| (r ^ reference) & write_mask != 0) {
+            return None;
+        }
+    }
+    Some(reference)
+}
+
+/// A bitwise logic stencil operation (`StencilOp` selectors 10..15: AND, OR, XOR, NAND, NOR, XNOR) as the Vulkan operation and
+/// write mask that leave the same buffer: `(operation, the write mask it needs, whether it writes the reference 0xFF)`, or `None`
+/// for a NAND or NOR whose operand has some bits of the write mask set and some clear (the bits then need two different
+/// operations).
+///
+/// Meaning (AMD's `AMD_stencil_operation_extended` OpenGL extension, which exposes these operations of the hardware: each takes
+/// the operation source value, the register's STENCILOPVAL, whose initial value 1 is what `radeonsi` writes, `si_state.c`; not
+/// the test reference, and the write mask applies to the result): the new stencil value is `old OP v`. Under the write mask `w`,
+/// a bit changes only when `w` has it, so for the bits of `w`:
+/// * AND: a bit changes (to 0) where `v` is 0, the rest keep: ZERO with the write mask `w & !v`;
+/// * OR: a bit changes (to 1) where `v` is 1: REPLACE of 0xFF with `w & v`;
+/// * XOR: a bit flips where `v` is 1: INVERT with `w & v`; XNOR flips where `v` is 0: INVERT with `w & !v`;
+/// * NAND (`!(old & v)`): where `v` is 1 the bit flips, where `v` is 0 it becomes 1; one operation when `v` is all set or all
+///   clear on the write mask: INVERT with `w`, or REPLACE of 0xFF with `w`;
+/// * NOR (`!(old | v)`): where `v` is 1 the bit becomes 0, where `v` is 0 it flips: ZERO with `w` or INVERT with `w`.
+/// Vulkan's write mask (fragops, Stencil Test) restricts which bits of the stored value change; INVERT, ZERO and REPLACE are
+/// bitwise. Pure: a few bit operations.
+fn logic_stencil_op(sel: u32, w: u32, v: u32) -> Option<(vk::StencilOp, u32, bool)> {
+    use vk::StencilOp as S;
+    let v = v & 0xFF;
+    let w = w & 0xFF;
+    let vw = v & w;
+    Some(match sel {
+        10 => (S::ZERO, w & !v & 0xFF, false),
+        11 => (S::REPLACE, vw, true),
+        12 => (S::INVERT, vw, false),
+        13 if vw == w => (S::INVERT, w, false),
+        13 if vw == 0 => (S::REPLACE, w, true),
+        14 if vw == w => (S::ZERO, w, false),
+        14 if vw == 0 => (S::INVERT, w, false),
+        15 => (S::INVERT, w & !v & 0xFF, false),
+        _ => return None,
+    })
+}
+
 /// One face of the stencil state from DB_STENCIL_CONTROL's operation nibbles (`ops`: STENCILFAIL, STENCILZPASS,
 /// STENCILZFAIL), the face's compare function (DB_DEPTH_CONTROL STENCILFUNC, enum `CompareFrag`) and DB_STENCILREFMASK
 /// (TESTVAL 0..7, MASK 8..15, WRITEMASK 16..23, OPVAL 24..31).
@@ -156,7 +242,7 @@ fn stencil_op_name(sel: u32) -> &'static str {
 /// can pass (not NEVER), STENCILZFAIL when it can pass and the depth test can fail (`depth_can_fail`). An operation that
 /// cannot run is mapped when Vulkan has an operation for its selector (so the state carries what the register says), and is
 /// KEEP when it has none, and neither makes a refusal or uses a reference; one that can run goes through `tables::stencil_op`
-/// and is refused by name when Vulkan has none (ONES and the logic operations). The one Vulkan reference is the test value when the compare reads
+/// and is refused by name when Vulkan has none (the logic operations; ONES is REPLACE of 0xFF). The one Vulkan reference is the test value when the compare reads
 /// it and the replace value of every REPLACE_OP: they must agree (`tables::stencil_reference`).
 fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<StencilWords, &'static str> {
     let cmp = tables::compare_op(func & 7).map_err(|_| refusal::STENCIL_OP)?;
@@ -164,7 +250,12 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
     let can_pass = func & 7 != 0;
     let reach = [can_fail, can_pass, can_pass && depth_can_fail];
     let mut mapped = [vk::StencilOp::KEEP; 3];
-    let mut uses: [ReplaceRef; 4] = [ReplaceRef::None; 4];
+    let mut uses: [ReplaceRef; 3] = [ReplaceRef::None; 3];
+    let mut ones = false;
+    let write_mask = (refmask >> 16) & 0xFF;
+    // The write mask each operation that changes the buffer needs (Vulkan has one write mask for the face): the face's own for
+    // an ordinary operation, the bits a logic operation changes (`logic_stencil_op`) for that one.
+    let mut need: [Option<u32>; 3] = [None; 3];
     for k in 0..3 {
         let sel = (ops >> (4 * k)) & 0xF;
         if !reach[k] {
@@ -173,19 +264,48 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
             }
             continue;
         }
+        // ONES (selector 2, enum `StencilOp` of the register database, `STENCIL_ONES`) sets every bit of the stencil value: the
+        // write mask picks the bits that change, so it is Vulkan's REPLACE of the reference 0xFF (the reference value is
+        // masked by the write mask like any other, Vulkan fragops, Stencil Test).
+        if sel == 2 {
+            mapped[k] = vk::StencilOp::REPLACE;
+            ones = true;
+            need[k] = Some(write_mask);
+            continue;
+        }
+        if (10..=15).contains(&sel) {
+            let (op, mask, sets) = logic_stencil_op(sel, write_mask, refmask >> 24).ok_or_else(|| stencil_op_name(sel))?;
+            mapped[k] = op;
+            if mask == 0 {
+                // No bit of the write mask changes: the operation leaves the buffer as it is.
+                mapped[k] = vk::StencilOp::KEEP;
+            } else {
+                need[k] = Some(mask);
+                ones |= sets;
+            }
+            continue;
+        }
         let m = tables::stencil_op(sel).map_err(|_| stencil_op_name(sel))?;
         mapped[k] = m.op;
         uses[k] = m.reference;
+        if m.op != vk::StencilOp::KEEP {
+            need[k] = Some(write_mask);
+        }
     }
+    let mut masks = need.iter().flatten().copied();
+    let write_mask = match masks.next() {
+        Some(first) if masks.all(|m| m == first) => first,
+        Some(_) => return Err(refusal::STENCIL_LOGIC_MASKS),
+        None => write_mask,
+    };
+    let compare_mask = (refmask >> 8) & 0xFF;
     // (A compare that reads the reference: neither ALWAYS nor NEVER.)
-    if !matches!(func & 7, 0 | 7) {
-        uses[3] = ReplaceRef::Test;
-    }
-    let reference = tables::stencil_reference((refmask & 0xFF) as u8, (refmask >> 24) as u8, &uses).map_err(|_| refusal::STENCIL_REFERENCE_DIFFERS)?;
+    let test_reads = !matches!(func & 7, 0 | 7);
+    let reference = stencil_reference(refmask & 0xFF, refmask >> 24, compare_mask, write_mask, test_reads, &uses, ones).ok_or(refusal::STENCIL_REFERENCE_DIFFERS)?;
     Ok(StencilWords {
         ops: (mapped[0], mapped[1], mapped[2], cmp),
-        compare_mask: (refmask >> 8) & 0xFF,
-        write_mask: (refmask >> 16) & 0xFF,
+        compare_mask,
+        write_mask,
         reference: u32::from(reference),
     })
 }
@@ -333,26 +453,81 @@ pub fn faces_differ(regs: &Regs, mode: u32, depth: Option<vk::Format>) -> bool {
 ///   of them in order;
 /// * the depth bounds test is off: it tests the stored depth, which the draw's own earlier fragments change;
 /// * the stencil buffer is not changed (the test is off, or every write mask is zero, or every operation of both faces is KEEP):
-///   the test is then a function of the fragment and the unchanging stored stencil, the same in any order;
+///   the test is then a function of the fragment and the unchanging stored stencil, the same in any order; or it is changed
+///   only by operations that commute (`stencil_ops_commute`) while the depth buffer is not written;
 /// * and the depth buffer is not written (nothing is left that the draw writes), or it is written under a compare that is
 ///   order-free: LESS, LESS_OR_EQUAL, GREATER and GREATER_OR_EQUAL leave the least (or greatest) of the stored value and every
-///   fragment value that passes the other tests, whatever the order (a tie writes the same value), and EQUAL (a fragment passes
-///   only when its depth equals the stored one and writes that same value) and NEVER change nothing. ALWAYS and NOT_EQUAL leave
-///   the last (or an order-dependent) value. The least of the values is exact in a floating-point depth format; a fixed-point one
-///   rounds and is not covered (`depth_float`).
+///   fragment value that passes the other tests, whatever the order, and EQUAL and NEVER change nothing. ALWAYS and NOT_EQUAL leave
+///   the last (or an order-dependent) value.
+///
+/// The format of the depth attachment does not matter, fixed point included. The Vulkan specification (fragops, Depth Test: Depth
+/// Comparison and Depth Attachment Writes) compares the fragment's depth zf with the stored za and, when the test passes, stores zf
+/// in the attachment's format; a fixed-point format stores q(zf), the conversion to the format (round to nearest, in the
+/// specification's normalized fixed-point conversion), which is non-decreasing in zf and leaves a value of the format unchanged
+/// (q(s) = s, the stored values and the cleared value being values of the format). The fragment's zf is a function of the
+/// fragment alone (the depth bias of its face included), the same in both orders. For LESS, with s the stored value before a
+/// fragment: when zf < s it passes and stores q(zf) <= q(s) = s, so the new value is min(s, q(zf)); when zf >= s it fails and
+/// q(zf) >= q(s) = s, so min(s, q(zf)) is s again. So after any set of fragments the stored value is min(s0, q(zf) of every
+/// fragment), whatever the order. LESS_OR_EQUAL is the same with <= (a tie stores q(zf) = s at most), and GREATER and
+/// GREATER_OR_EQUAL are the maximum. A float format is the case q = identity. For EQUAL a passing fragment has zf = s and stores
+/// q(s) = s.
 /// The stages' stores (a shader that writes memory would run twice, or in another order) are the caller's: see
 /// `StageIo::is_inert`. Pure: a few comparisons a draw.
-pub fn faces_commute(state: &crate::gpu::native_pass::direct::part::EmitState, depth_float: bool) -> bool {
+pub fn faces_commute(state: &crate::gpu::native_pass::direct::part::EmitState) -> bool {
     use vk::CompareOp as C;
     let colour_written = state.colors.iter().take(state.color_count.into()).any(|c| !c.write_mask.is_empty());
     if colour_written || state.depth_bounds_test {
         return false;
     }
     let keep = |ops: (vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp)| ops.0 == vk::StencilOp::KEEP && ops.1 == vk::StencilOp::KEEP && ops.2 == vk::StencilOp::KEEP;
-    if state.stencil_test && state.stencil_values().iter().any(|&(ops, _, write_mask, _)| write_mask & 0xFF != 0 && !keep(ops)) {
+    let stencil_changes = state.stencil_test && state.stencil_values().iter().any(|&(ops, _, write_mask, _)| write_mask & 0xFF != 0 && !keep(ops));
+    if stencil_changes {
+        // The depth buffer must not change either: which fragments pass the depth test, and so run a stencil operation, would
+        // depend on the order.
+        return !state.depth_write && stencil_ops_commute(state);
+    }
+    !state.depth_write || matches!(state.depth_compare, C::LESS | C::LESS_OR_EQUAL | C::GREATER | C::GREATER_OR_EQUAL | C::EQUAL | C::NEVER)
+}
+
+/// Whether the stencil operations of a draw that changes the stencil buffer (with the depth buffer unchanged) leave the same
+/// buffer in any order of the fragments that run them.
+///
+/// First, whether a fragment runs an operation must not depend on the stored stencil, which the operations change: the compare
+/// function of both faces is ALWAYS or NEVER (it reads neither the stored value nor the reference); the depth test then
+/// decides alone, and the unchanged depth buffer makes that a function of the fragment. Then the operations that change the
+/// buffer (each face's write mask is applied to the bits it changes) must all be of one class whose operations commute with each
+/// other in every order and number:
+/// * INCREMENT_AND_WRAP and DECREMENT_AND_WRAP with write masks of all eight bits: addition modulo 256;
+/// * INVERT: the exclusive or with the write mask, which commutes with itself;
+/// * ZERO and REPLACE where every written value is the same (ZERO is 0, REPLACE is the face's reference): each written bit is
+///   set to the same value by every operation, whichever runs first.
+/// Any other mix (a clamp, which saturates, or an invert with an increment, or two different replace values) has an order that
+/// shows. Pure: a few comparisons.
+pub fn stencil_ops_commute(state: &crate::gpu::native_pass::direct::part::EmitState) -> bool {
+    use vk::CompareOp as C;
+    use vk::StencilOp as S;
+    let faces = state.stencil_values();
+    if !faces.iter().all(|&(ops, ..)| matches!(ops.3, C::ALWAYS | C::NEVER)) {
         return false;
     }
-    !state.depth_write || (depth_float && matches!(state.depth_compare, C::LESS | C::LESS_OR_EQUAL | C::GREATER | C::GREATER_OR_EQUAL | C::EQUAL | C::NEVER))
+    // The operations that change the buffer: (operation, write mask, the value a REPLACE writes).
+    let changing = faces.iter().filter(|&&(_, _, write_mask, _)| write_mask & 0xFF != 0).flat_map(|&(ops, _, write_mask, reference)| {
+        [ops.0, ops.1, ops.2].into_iter().filter(|&op| op != S::KEEP).map(move |op| (op, write_mask & 0xFF, reference & write_mask & 0xFF))
+    });
+    let ops: Vec<(S, u32, u32)> = changing.collect();
+    if ops.iter().all(|&(op, mask, _)| matches!(op, S::INCREMENT_AND_WRAP | S::DECREMENT_AND_WRAP) && mask == 0xFF) {
+        return true;
+    }
+    if ops.iter().all(|&(op, ..)| op == S::INVERT) {
+        return true;
+    }
+    let value = |&(op, _, reference): &(S, u32, u32)| match op {
+        S::ZERO => Some(0),
+        S::REPLACE => Some(reference),
+        _ => None,
+    };
+    let first = ops.first().and_then(value);
+    first.is_some() && ops.iter().all(|o| value(o) == first)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -367,9 +542,13 @@ pub fn faces_commute(state: &crate::gpu::native_pass::direct::part::EmitState, d
 /// all six VPORT_*_ENA bits set; the inverse of that is this mapping. A transform with an enable bit clear (the position is
 /// then already in window space: no Vulkan viewport does that), a vertex format bit (VTX_XY_FMT bit 8, VTX_Z_FMT bit 9:
 /// positions not divided by w) or a zero scale is not a Vulkan viewport. VTX_W0_FMT (bit 10) is the 1/w convention RADV sets
-/// and is not read. The depth range must be within [0, 1]: the Vulkan specification gives minDepth and maxDepth that range
-/// unless VK_EXT_depth_range_unrestricted is enabled, and it is not.
-pub fn viewport(vte: u32, console: [u32; 6]) -> Result<[u32; 6], &'static str> {
+/// and is not read. The depth range: the Vulkan specification gives minDepth and maxDepth the range [0, 1] unless
+/// VK_EXT_depth_range_unrestricted is enabled (the device enables it where the card offers it, and `EmitState::validate` names
+/// the draw's state when it does not); but a depth attachment of a fixed-point format needs the fragment's depth in [0, 1]: the
+/// specification's Depth Clamping and Range Adjustment makes a fragment depth outside it poison there (the floating-point format
+/// takes the range as it is). `range_free` says the depth attachment is not fixed-point (a float format, or none): only then is
+/// a range outside [0, 1] taken, and then it must be finite.
+pub fn viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> Result<[u32; 6], &'static str> {
     if vte & 0x3F != 0x3F {
         return Err(refusal::VIEWPORT_TRANSFORM);
     }
@@ -380,8 +559,12 @@ pub fn viewport(vte: u32, console: [u32; 6]) -> Result<[u32; 6], &'static str> {
     if xs == 0.0 || ys == 0.0 || !xs.is_finite() || !ys.is_finite() || !xo.is_finite() || !yo.is_finite() {
         return Err(refusal::VIEWPORT_SCALE);
     }
-    let (zmin, zmax) = (zo, zo + zs);
-    if !(0.0..=1.0).contains(&zmin) || !(0.0..=1.0).contains(&zmax) {
+    // The viewport transform of a Vulkan viewport (Vulkan, Controlling the Viewport): oz = minDepth and pz = maxDepth - minDepth,
+    // or with negativeOneToOne (VK_EXT_depth_clip_control) oz = (maxDepth + minDepth) / 2 and pz = (maxDepth - minDepth) / 2
+    // (RADV, `radv_get_viewport_zscale_ztranslate`, writes the same halves).
+    let (zmin, zmax) = if negative_one { (zo - zs, zo + zs) } else { (zo, zo + zs) };
+    let unit = (0.0..=1.0).contains(&zmin) && (0.0..=1.0).contains(&zmax);
+    if !unit && !(range_free && zmin.is_finite() && zmax.is_finite()) {
         return Err(refusal::VIEWPORT_DEPTH_RANGE);
     }
     Ok([xo - xs, yo - ys, 2.0 * xs, 2.0 * ys, zmin, zmax].map(f32::to_bits))
@@ -393,8 +576,8 @@ pub fn viewport(vte: u32, console: [u32; 6]) -> Result<[u32; 6], &'static str> {
 /// RADV writes `PA_CL_CLIP_CNTL` from Vulkan state as DX_RASTERIZATION_KILL = rasterizerDiscardEnable (bit 22),
 /// ZCLIP_NEAR_DISABLE = ZCLIP_FAR_DISABLE = !depthClipEnable (bits 26, 27), DX_CLIP_SPACE_DEF = !depthClipNegativeOneToOne
 /// (bit 19) and DX_LINEAR_ATTR_CLIP_ENA = 1 (`radv_emit_clipping`). So:
-/// * DX_CLIP_SPACE_DEF clear is the -1..1 clip space: Vulkan's depth range is 0..1 (VK_EXT_depth_clip_control is not
-///   enabled): refused;
+/// * DX_CLIP_SPACE_DEF clear is the -1..1 clip space: `clip_negative_one` (VK_EXT_depth_clip_control, the viewport depth
+///   transform of `viewport`); refused only with a one-sided z clip disable (below);
 /// * CLIP_DISABLE (bit 16), a user clip plane (UCP_ENA bits 0..5) and the boundary edge flag (bit 18) have no Vulkan state
 ///   here: refused;
 /// * both Z clip disables clear: the clip volume is clipped in z: depth clip on, no clamp (`depthClampEnable` off);
@@ -411,7 +594,10 @@ pub fn viewport(vte: u32, console: [u32; 6]) -> Result<[u32; 6], &'static str> {
 ///   state and the draw is recorded with that named hole (`depth_clip_near_far_differ`); the exact form needs a clip distance
 ///   in the translated vertex stage (the translator lane).
 pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> Result<(bool, bool, bool), &'static str> {
-    if clip & (1 << 19) == 0 {
+    // DX_CLIP_SPACE_DEF clear is the clip volume -w <= z <= w, which VK_EXT_depth_clip_control's `negativeOneToOne` is (RADV writes
+    // DX_CLIP_SPACE_DEF = !negativeOneToOne). Its near plane is z = -w, where the vertex stage's clip distance for a one-sided z
+    // clip disable (`clip_plane_bits`) is z: that combination is refused; both planes clipped or both unclipped need none.
+    if clip & (1 << 19) == 0 && clip_approximated(clip) {
         return Err(refusal::CLIP_SPACE);
     }
     if clip & (1 << 16) != 0 {
@@ -430,12 +616,30 @@ pub fn clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth:
     if render_override & (1 << 16) != 0 {
         return Err(refusal::CLAMP_OFF);
     }
-    let [a, b] = depth.map(f32::from_bits);
-    let (lo, hi) = (a.min(b), a.max(b));
-    if (f32::from_bits(zmin), f32::from_bits(zmax)) != (lo, hi) {
+    // The hardware clamps to PA_SC_VPORT_ZMIN_0 and ZMAX_0, which must be an ordered range of numbers; when it is not the
+    // viewport's, the draw has its own clamp range (`clamp_range`).
+    let _ = depth;
+    if !(f32::from_bits(zmin) <= f32::from_bits(zmax)) {
         return Err(refusal::CLAMP_RANGE);
     }
     Ok((true, false, discard))
+}
+
+/// The depth clamp range of a draw whose clamp is on (a Z clip disable is set, `clip_volume`) when it is not the viewport's range:
+/// `Some([min, max])` as f32 bits, Vulkan's VK_EXT_depth_clamp_control `USER_DEFINED_RANGE` with `minDepthClamp` and
+/// `maxDepthClamp`. RADV writes the clamp registers from it (`radv_get_viewport_zmin_zmax`: PA_SC_VPORT_ZMIN and ZMAX are the
+/// user range's two values for the user-defined mode and the viewport's min and max otherwise), so the hardware's clamp range and
+/// Vulkan's are the same two numbers. `None`: the viewport's range (the mode `VIEWPORT_RANGE`, which is Vulkan's default and
+/// what `clip_volume` accepted alone before). Pure.
+pub fn clamp_range(clip: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> Option<[u32; 2]> {
+    let [a, b] = depth.map(f32::from_bits);
+    let (lo, hi) = (a.min(b), a.max(b));
+    (clip & (3 << 26) != 0 && (f32::from_bits(zmin), f32::from_bits(zmax)) != (lo, hi)).then_some([zmin, zmax])
+}
+
+/// Whether the clip volume is -w <= z <= w (PA_CL_CLIP_CNTL.DX_CLIP_SPACE_DEF, bit 19, clear): Vulkan's `negativeOneToOne`.
+pub fn clip_negative_one(clip: u32) -> bool {
+    clip & (1 << 19) == 0
 }
 
 /// Whether the clip volume maps to Vulkan only approximately: exactly one of the two Z clip disables is set (see `clip_volume`).
@@ -538,6 +742,20 @@ pub fn is_integer(format: vk::Format) -> bool {
     n.contains("UINT") || n.contains("SINT")
 }
 
+/// Whether a blend that is enabled on an integer colour attachment can be drawn as no blend: `written` is false (the slot's
+/// write mask is empty: the attachment is not changed whatever the equation says), or the equation passes the source through,
+/// whichever way the hardware evaluates a blend on integers (`color` and `alpha`: source factor, destination factor,
+/// operation): ADD of the source times ONE and the destination times ZERO is the source for each of the channels.
+///
+/// The Vulkan specification says "Blending is only defined for floating-point, UNORM, SNORM, and sRGB formats" (fragops, Blending),
+/// so Vulkan has no state for any other blend on an integer attachment, and no cited source says what the console's blender does
+/// with one (radeonsi's `si_is_format_supported` leaves pure integer formats out of PIPE_BIND_BLENDABLE and says no more). Any other
+/// equation stays refused (`blend_integer_target`).
+pub fn integer_blend(written: bool, color: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp), alpha: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp)) -> bool {
+    let identity = |(src, dst, op): (vk::BlendFactor, vk::BlendFactor, vk::BlendOp)| src == vk::BlendFactor::ONE && dst == vk::BlendFactor::ZERO && op == vk::BlendOp::ADD;
+    !written || (identity(color) && identity(alpha))
+}
+
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour
 /// output for each slot.
 pub fn dual_source(f: vk::BlendFactor) -> bool {
@@ -545,13 +763,15 @@ pub fn dual_source(f: vk::BlendFactor) -> bool {
 }
 
 /// The depth bounds test (DB_DEPTH_CONTROL.DEPTH_BOUNDS_ENABLE, bit 3) and its range (DB_DEPTH_BOUNDS_MIN and MAX, f32 bits):
-/// the Vulkan specification keeps both within [0, 1] (VK_EXT_depth_range_unrestricted is not enabled); a test outside is
-/// refused. With the test off the range is not read.
+/// the Vulkan specification keeps both within [0, 1] unless VK_EXT_depth_range_unrestricted is enabled (valid usage of
+/// vkCmdSetDepthBounds); the test compares the stored depth with the range for any range, so a range outside [0, 1] is taken
+/// here and `EmitState::validate` names the draw's state on a device without the extension. A NaN bound is refused. With the
+/// test off the range is not read.
 pub fn depth_bounds(dctl: u32, min: u32, max: u32) -> Result<(bool, [u32; 2]), &'static str> {
     if dctl & (1 << 3) == 0 {
         return Ok((false, [0; 2]));
     }
-    let ok = |w: u32| (0.0..=1.0).contains(&f32::from_bits(w));
+    let ok = |w: u32| !f32::from_bits(w).is_nan();
     if ok(min) && ok(max) {
         Ok((true, [min, max]))
     } else {
@@ -574,8 +794,7 @@ pub fn line_width(word: u32, lines: bool) -> Result<u32, &'static str> {
 
 /// The primitive-assembly state the translated stages and the Vulkan fixed function do not model, each a named refusal when
 /// set (the field names are the register database's):
-/// * PA_SU_SC_MODE_CNTL PROVOKING_VTX_LAST (bit 19, Vulkan's last-vertex provoking mode, which the device does not enable),
-///   PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
+/// * PA_SU_SC_MODE_CNTL PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
 ///   window offset moves the vertices and the window scissor);
 /// * PA_CL_VS_OUT_CNTL: a clip or cull distance (bits 0..15), the render target index, viewport index and kill flag outputs
 ///   (bits 18..20), the shading rate (bit 28), the vertex point size for a point and the vertex line width for a line
@@ -592,9 +811,6 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
     }
     if cliprect_rule & 0xFFFF != 0xFFFF {
         return Err(r::CLIPRECT_RULE);
-    }
-    if mode & (1 << 19) != 0 {
-        return Err(r::PROVOKING_LAST);
     }
     if mode & (1 << 20) != 0 {
         return Err(r::PERSP_CORR_OFF);
@@ -616,15 +832,32 @@ pub fn assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, clipre
     }
 }
 
-/// A point has a size Vulkan takes from the vertex shader's PointSize output (the Vulkan specification: a point's size is
-/// undefined when no pre-rasterization stage writes it); the translated stages write none, so a draw that rasterizes points
-/// (the point list topology, or the point polygon mode) is refused by name.
-pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode) -> Result<(), &'static str> {
-    if topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT {
-        Err(refusal::POINT_SIZE)
-    } else {
-        Ok(())
+/// Whether the provoking vertex of a primitive is its last: PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST (bit 19). RADV writes it from
+/// Vulkan's provoking vertex mode (`radv_emit_raster_state`: `PROVOKING_VTX_LAST = provoking_vtx_mode == LAST_VERTEX`), which
+/// VK_EXT_provoking_vertex's `provokingVertexLast` is.
+pub fn provoking_last(mode: u32) -> bool {
+    mode & (1 << 19) != 0
+}
+
+/// A point's size. Vulkan takes it from the vertex shader's PointSize output and uses 1.0 when no stage writes it (the Vulkan
+/// specification, Built-in Variables, PointSize: "If PointSize is not written, a default value of 1.0 is used"); the translated
+/// stages write none. The console's point is the vertex stage's size when PA_CL_VS_OUT_CNTL.USE_VTX_POINT_SIZE (bit 16) is set, and
+/// else PA_SU_POINT_SIZE (HEIGHT bits 0..15 and WIDTH bits 16..31, in 12.4 fixed point of the half size), in both cases clamped
+/// to PA_SU_POINT_MINMAX (MIN_SIZE bits 0..15, MAX_SIZE bits 16..31, the same unit). radeonsi writes a size of one pixel as 8 in
+/// both fields of the size register and in both limits (`si_state.c`, the point size words: `HEIGHT = WIDTH = size * 8`, the
+/// limits `si_pack_float_12p4(size / 2)` and, without a per-vertex size, the min and the max both that size). So a point list
+/// whose vertex stage does not write the size, with both fields 8 and 8 inside the limits, is a point of one pixel: Vulkan's
+/// default. Any other point size, and the point polygon mode (the hardware's size for it is not one cited source), is refused
+/// by name.
+pub fn points(topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, vs_out: u32, size: u32, minmax: u32) -> Result<(), &'static str> {
+    if polygon == vk::PolygonMode::POINT {
+        return Err(refusal::POINT_SIZE);
     }
+    if topology != vk::PrimitiveTopology::POINT_LIST {
+        return Ok(());
+    }
+    let one_pixel = vs_out & (1 << 16) == 0 && size & 0xFFFF == 8 && size >> 16 == 8 && (minmax & 0xFFFF) <= 8 && (minmax >> 16) >= 8;
+    if one_pixel { Ok(()) } else { Err(refusal::POINT_SIZE) }
 }
 
 /// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) and MASK_EXPORT_ENABLE
@@ -702,8 +935,8 @@ mod tests {
 
     #[test]
     fn a_stencil_face_maps_every_operation_the_table_defines() {
-        // Every operation of the enum on the pass slot of a face that compares LESS: the defined ones map, ONES and the logic
-        // operations are named.
+        // Every operation of the enum on the pass slot of a face that compares LESS: the defined ones map, ONES maps with its own
+        // reference (below), the logic operations are named.
         let want = [
             (0, Ok(S::KEEP)),
             (1, Ok(S::ZERO)),
@@ -714,13 +947,14 @@ mod tests {
             (7, Ok(S::INVERT)),
             (8, Ok(S::INCREMENT_AND_WRAP)),
             (9, Ok(S::DECREMENT_AND_WRAP)),
-            (2, Err("stencil_op_unsupported:ones")),
-            (10, Err("stencil_op_unsupported:and")),
-            (11, Err("stencil_op_unsupported:or")),
-            (12, Err("stencil_op_unsupported:xor")),
+            // The logic operations (operand 5 on write mask 0xFF): AND, XOR and XNOR map with a narrower write mask; OR writes the
+            // reference 0xFF on its 5 bits, which the LESS compare (compare mask 0) does not read; NAND and NOR with a mixed operand are named.
+            (10, Ok(S::ZERO)),
+            (11, Ok(S::REPLACE)),
+            (12, Ok(S::INVERT)),
             (13, Err("stencil_op_unsupported:nand")),
             (14, Err("stencil_op_unsupported:nor")),
-            (15, Err("stencil_op_unsupported:xnor")),
+            (15, Ok(S::INVERT)),
         ];
         for (sel, w) in want {
             // TESTVAL = OPVAL so a replace of either kind has one reference.
@@ -731,20 +965,86 @@ mod tests {
 
     #[test]
     fn an_operation_that_cannot_run_is_not_read() {
-        // ONES on the fail slot of a face that always passes the compare (ALWAYS 7): the fail operation cannot run.
-        let f = stencil(1 | (7 << 8), sctl(2, 0, 0), 0xFF, 0, true, false).unwrap();
-        assert_eq!(f[0].ops, (S::KEEP, S::KEEP, S::KEEP, C::ALWAYS), "ONES has no Vulkan operation: KEEP");
+        // A NAND with a mixed operand (selector 13, operand 5 on write mask 0xFF) on the fail slot of a face that always passes the
+        // compare (ALWAYS 7): the fail operation cannot run.
+        let mixed = (5 << 24) | (0xFF << 16) | 0xFF;
+        let f = stencil(1 | (7 << 8), sctl(13, 0, 0), mixed, 0, true, false).unwrap();
+        assert_eq!(f[0].ops, (S::KEEP, S::KEEP, S::KEEP, C::ALWAYS), "NAND of a mixed operand has no Vulkan operation: KEEP");
         // A mappable operation that cannot run is carried as the register has it.
         let f = stencil(1 | (7 << 8), sctl(3, 0, 0), 0x0505, 0, true, false).unwrap();
         assert_eq!(f[0].ops.0, S::REPLACE);
         // The same word on a compare that can fail is refused.
-        assert_eq!(stencil(1 | (1 << 8), sctl(2, 0, 0), 0xFF, 0, true, false), Err("stencil_op_unsupported:ones"));
-        // ONES on the depth-fail slot: it runs only when the depth test can fail.
-        assert!(stencil(1 | (1 << 8), sctl(0, 0, 2), 0xFF, 0, true, false).is_ok(), "no depth test: no depth fail");
-        assert_eq!(stencil(1 | (1 << 8), sctl(0, 0, 2), 0xFF, 0, true, true), Err("stencil_op_unsupported:ones"), "a depth test can fail");
-        assert!(stencil(1 | (1 << 8) | (7 << 4), sctl(0, 0, 2), 0xFF, 0, true, true).is_ok(), "ZFUNC ALWAYS cannot fail");
+        assert_eq!(stencil(1 | (1 << 8), sctl(13, 0, 0), mixed, 0, true, false), Err("stencil_op_unsupported:nand"));
+        // NOR on the depth-fail slot: it runs only when the depth test can fail.
+        assert!(stencil(1 | (1 << 8), sctl(0, 0, 14), mixed, 0, true, false).is_ok(), "no depth test: no depth fail");
+        assert_eq!(stencil(1 | (1 << 8), sctl(0, 0, 14), mixed, 0, true, true), Err("stencil_op_unsupported:nor"), "a depth test can fail");
+        assert!(stencil(1 | (1 << 8) | (7 << 4), sctl(0, 0, 14), mixed, 0, true, true).is_ok(), "ZFUNC ALWAYS cannot fail");
         // A compare of NEVER never passes: the pass and depth-fail operations cannot run.
-        assert!(stencil(1, sctl(0, 2, 2), 0xFF, 0, true, true).is_ok());
+        assert!(stencil(1, sctl(0, 15, 15), 0xFF, 0, true, true).is_ok());
+    }
+
+    #[test]
+    fn a_logic_stencil_operation_is_the_vulkan_operation_on_the_bits_it_changes() {
+        // Compare ALWAYS (7), so the pass slot runs and the test reads no reference. Operand v, write mask w.
+        let run = |sel: u32, v: u32, w: u32| {
+            let refm = (v << 24) | (w << 16) | 0xFF00;
+            stencil(1 | (7 << 8), sctl(0, sel, 0), refm, 0, true, false).map(|f| (f[0].ops.1, f[0].write_mask, f[0].reference))
+        };
+        // AND clears the bits the operand has clear: ZERO on w & !v. OR sets the bits it has set: REPLACE 0xFF on w & v.
+        assert_eq!(run(10, 0x0F, 0xFF), Ok((S::ZERO, 0xF0, 0)));
+        assert_eq!(run(11, 0x0F, 0xFF), Ok((S::REPLACE, 0x0F, 0xFF)));
+        // XOR flips where the operand is set, XNOR where it is clear, within the write mask.
+        assert_eq!(run(12, 0x0F, 0x3C), Ok((S::INVERT, 0x0C, 0)));
+        assert_eq!(run(15, 0x0F, 0x3C), Ok((S::INVERT, 0x30, 0)));
+        // NAND and NOR: one operation when the operand is all set or all clear on the write mask.
+        assert_eq!(run(13, 0xFF, 0x3C), Ok((S::INVERT, 0x3C, 0)));
+        assert_eq!(run(13, 0xC3, 0x3C), Ok((S::REPLACE, 0x3C, 0xFF)), "the operand has none of the write mask's bits");
+        assert_eq!(run(14, 0x3C, 0x3C), Ok((S::ZERO, 0x3C, 0)));
+        assert_eq!(run(14, 0x00, 0x3C), Ok((S::INVERT, 0x3C, 0)));
+        assert_eq!(run(13, 0x04, 0x3C), Err("stencil_op_unsupported:nand"));
+        assert_eq!(run(14, 0x04, 0x3C), Err("stencil_op_unsupported:nor"));
+        // An operation that changes no bit of the write mask is KEEP.
+        assert_eq!(run(10, 0xFF, 0xFF).map(|r| r.0), Ok(S::KEEP));
+        assert_eq!(run(12, 0x00, 0xFF).map(|r| r.0), Ok(S::KEEP));
+        // Operations that need different write masks on one face are named (Vulkan has one write mask for the face); the same
+        // mask or an ordinary operation on the same mask is one face.
+        let refm = (0x0F << 24) | (0xFF << 16) | 0xFF00;
+        assert_eq!(stencil(1 | (7 << 8), sctl(0, 10, 7), refm, 0, true, false).map(|f| f[0].ops.1), Ok(S::ZERO));
+        let both = stencil(1 | (7 << 8), sctl(0, 10, 12), refm, 0, true, true);
+        assert_eq!(both, Err(refusal::STENCIL_LOGIC_MASKS), "AND needs 0xF0, XOR needs 0x0F");
+        let same = stencil(1 | (7 << 8), sctl(0, 10, 15), refm, 0, true, true).unwrap();
+        assert_eq!((same[0].ops.1, same[0].ops.2, same[0].write_mask), (S::ZERO, S::INVERT, 0xF0), "AND and XNOR both need 0xF0");
+    }
+
+    #[test]
+    fn a_blend_on_an_integer_target_is_a_pass_through_or_unwritten_or_refused() {
+        use vk::{BlendFactor as F, BlendOp as O};
+        let pass = (F::ONE, F::ZERO, O::ADD);
+        let over = (F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, O::ADD);
+        assert!(integer_blend(true, pass, pass));
+        assert!(!integer_blend(true, over, pass));
+        assert!(!integer_blend(true, pass, over));
+        assert!(!integer_blend(true, (F::ONE, F::ONE, O::ADD), pass));
+        assert!(!integer_blend(true, (F::ONE, F::ZERO, O::MAX), pass));
+        assert!(integer_blend(false, over, over), "nothing is written: the blend cannot show");
+    }
+
+    #[test]
+    fn ones_is_a_replace_of_all_ones_through_the_one_reference() {
+        // TESTVAL 5, OPVAL 9, mask 0xFF, write mask 0x3C.
+        let refm = (9 << 24) | (0x3C << 16) | (0xFF << 8) | 5;
+        // The compare ALWAYS reads no reference: ONES is REPLACE of 0xFF whatever the registers hold; the write mask picks the bits.
+        let f = stencil(1 | (7 << 8), sctl(0, 2, 0), refm, 0, true, false).unwrap();
+        assert_eq!((f[0].ops.1, f[0].reference, f[0].write_mask), (S::REPLACE, 0xFF, 0x3C));
+        // On the fail slot and the depth-fail slot too.
+        let f = stencil(1 | (1 << 4) | (3 << 8), sctl(2, 0, 2), refm, 0, true, true).unwrap_err();
+        assert_eq!(f, refusal::STENCIL_REFERENCE_DIFFERS, "LESS reads the test value 5: it cannot be 0xFF too");
+        // A test value of 0xFF is the reference ONES writes.
+        let refm = (9 << 24) | (0xFF << 16) | (0xFF << 8) | 0xFF;
+        let f = stencil(1 | (1 << 8), sctl(0, 2, 0), refm, 0, true, false).unwrap();
+        assert_eq!((f[0].ops.1, f[0].reference), (S::REPLACE, 0xFF));
+        // ONES with a REPLACE_OP of another value is a conflict.
+        assert_eq!(stencil(1 | (7 << 8), sctl(0, 2, 4), refm, 0, true, true), Err(refusal::STENCIL_REFERENCE_DIFFERS));
     }
 
     #[test]
@@ -762,6 +1062,23 @@ mod tests {
         // Equal values are one reference.
         let same = (5 << 24) | (0xFF << 16) | (0xFF << 8) | 5;
         assert_eq!(stencil(1 | (1 << 8), sctl(0, 4, 0), same, 0, true, false).unwrap()[0].reference, 5);
+    }
+
+    #[test]
+    fn the_reference_serves_a_compare_and_a_replace_on_the_bits_each_reads() {
+        // LESS (compare mask 0x0F, reads TESTVAL 0x35) and REPLACE_OP (write mask 0xF0, OPVAL 0xA9): the compare reads the low
+        // nibble 5, the replace writes the high nibble A: one reference 0xA5 serves both.
+        let refm = (0xA9 << 24) | (0xF0 << 16) | (0x0F << 8) | 0x35;
+        let f = stencil(1 | (1 << 8), sctl(0, 4, 0), refm, 0, true, false).unwrap();
+        assert_eq!((f[0].reference, f[0].compare_mask, f[0].write_mask), (0xA5, 0x0F, 0xF0));
+        // The masks overlap on 0x0C, where the compare reads 5 (0101: 0100 under the mask) and the replace writes 9 (1001: 1000):
+        // they disagree.
+        let refm = (0xA9 << 24) | (0xFC << 16) | (0x0F << 8) | 0x35;
+        assert_eq!(stencil(1 | (1 << 8), sctl(0, 4, 0), refm, 0, true, false), Err(refusal::STENCIL_REFERENCE_DIFFERS));
+        // Two replace values (OPVAL and TESTVAL) that differ only outside the write mask are one.
+        let refm = (0x51 << 24) | (0x0F << 16) | (0xFF << 8) | 0xA1;
+        let f = stencil(1 | (7 << 8), sctl(0, 4, 3), refm, 0, true, true).unwrap();
+        assert_eq!(f[0].write_mask, 0x0F);
     }
 
     #[test]
@@ -853,22 +1170,27 @@ mod tests {
 
     #[test]
     fn the_viewport_is_the_inverse_of_radvs_transform_or_a_named_refusal() {
-        let v = viewport(0x43F, console(960.0, 540.0, 1.0, 0.0)).unwrap().map(f32::from_bits);
+        let v = viewport(0x43F, console(960.0, 540.0, 1.0, 0.0), false, false).unwrap().map(f32::from_bits);
         assert_eq!(v, [0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0]);
         // A flipped y (negative scale) is a negative height; the depth range is offset to offset + scale.
-        let v = viewport(0x3F, console(960.0, -540.0, 0.5, 0.5)).unwrap().map(f32::from_bits);
+        let v = viewport(0x3F, console(960.0, -540.0, 0.5, 0.5), false, false).unwrap().map(f32::from_bits);
         assert_eq!(v, [0.0, 0.0, 1920.0, -1080.0, 0.5, 1.0]);
         // A reversed range (scale below zero) stays inside [0, 1].
-        assert!(viewport(0x3F, console(1.0, 1.0, -1.0, 1.0)).is_ok());
+        assert!(viewport(0x3F, console(1.0, 1.0, -1.0, 1.0), false, false).is_ok());
         // An enable clear, a vertex format bit, a zero scale and a depth range outside the unit range.
         for bit in 0..6 {
-            assert_eq!(viewport(0x3F & !(1 << bit), console(1.0, 1.0, 1.0, 0.0)), Err(refusal::VIEWPORT_TRANSFORM), "bit {bit}");
+            assert_eq!(viewport(0x3F & !(1 << bit), console(1.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_TRANSFORM), "bit {bit}");
         }
-        assert_eq!(viewport(0x13F, console(1.0, 1.0, 1.0, 0.0)), Err(refusal::VIEWPORT_VERTEX_FORMAT));
-        assert_eq!(viewport(0x23F, console(1.0, 1.0, 1.0, 0.0)), Err(refusal::VIEWPORT_VERTEX_FORMAT));
-        assert_eq!(viewport(0x3F, console(0.0, 1.0, 1.0, 0.0)), Err(refusal::VIEWPORT_SCALE));
-        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, 0.5)), Err(refusal::VIEWPORT_DEPTH_RANGE));
-        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, -0.5)), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        assert_eq!(viewport(0x13F, console(1.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_VERTEX_FORMAT));
+        assert_eq!(viewport(0x23F, console(1.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_VERTEX_FORMAT));
+        assert_eq!(viewport(0x3F, console(0.0, 1.0, 1.0, 0.0), true, false), Err(refusal::VIEWPORT_SCALE));
+        // A depth range outside [0, 1]: a fixed-point depth attachment makes it poison (refused); a float one or none takes it.
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, 0.5), false, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, 1.0, -0.5), false, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        let v = viewport(0x3F, console(1.0, 1.0, 1.0, -0.5), true, false).unwrap().map(f32::from_bits);
+        assert_eq!((v[4], v[5]), (-0.5, 0.5));
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, f32::INFINITY, 0.0), true, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
+        assert_eq!(viewport(0x3F, console(1.0, 1.0, f32::NAN, 0.0), true, false), Err(refusal::VIEWPORT_DEPTH_RANGE));
     }
 
     #[test]
@@ -883,7 +1205,14 @@ mod tests {
         assert_eq!(clip_volume(dx | (3 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert_eq!(clip_volume(dx | (3 << 26), 0, zmin, zmax, [range[1], range[0]]), Ok((true, false, false)));
         assert_eq!(clip_volume(dx | (3 << 26), 1 << 16, zmin, zmax, range), Err(refusal::CLAMP_OFF));
-        assert_eq!(clip_volume(dx | (3 << 26), 0, 0.5f32.to_bits(), zmax, range), Err(refusal::CLAMP_RANGE));
+        // Another range than the viewport's is the draw's own clamp range; an unordered one or a NaN is not a range.
+        assert_eq!(clip_volume(dx | (3 << 26), 0, 0.5f32.to_bits(), zmax, range), Ok((true, false, false)));
+        assert_eq!(clamp_range(dx | (3 << 26), 0.5f32.to_bits(), zmax, range), Some([0.5f32.to_bits(), zmax]));
+        assert_eq!(clamp_range(dx | (3 << 26), zmin, zmax, range), None);
+        assert_eq!(clamp_range(dx | (3 << 26), zmin, zmax, [range[1], range[0]]), None, "the viewport's range, either order");
+        assert_eq!(clamp_range(dx, 0.5f32.to_bits(), zmax, range), None, "no clamp: no range");
+        assert_eq!(clip_volume(dx | (3 << 26), 0, 1f32.to_bits(), 0.5f32.to_bits(), range), Err(refusal::CLAMP_RANGE));
+        assert_eq!(clip_volume(dx | (3 << 26), 0, f32::NAN.to_bits(), zmax, range), Err(refusal::CLAMP_RANGE));
         // One disable alone: the clamp mapping, flagged as approximate.
         assert_eq!(clip_volume(dx | (1 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert!(clip_approximated(dx | (1 << 26)) && clip_approximated(dx | (1 << 27)));
@@ -895,7 +1224,10 @@ mod tests {
             assert_eq!(clip_plane_bits(word), planes, "disables {disables}");
         }
         // The -1..1 clip space, the clip disable, a user plane and the edge flag.
-        assert_eq!(clip_volume(0, 0, zmin, zmax, range), Err(refusal::CLIP_SPACE));
+        assert_eq!(clip_volume(0, 0, zmin, zmax, range), Ok((false, true, false)), "-w <= z <= w with both planes clipped");
+        assert_eq!(clip_volume(3 << 26, 0, zmin, zmax, range), Ok((true, false, false)), "both unclipped");
+        assert_eq!(clip_volume(1 << 26, 0, zmin, zmax, range), Err(refusal::CLIP_SPACE), "one plane unclipped: the clip distance is for 0 <= z");
+        assert!(clip_negative_one(0) && !clip_negative_one(dx));
         assert_eq!(clip_volume(dx | (1 << 16), 0, zmin, zmax, range), Err(refusal::CLIP_DISABLED));
         for plane in 0..6 {
             assert_eq!(clip_volume(dx | (1 << plane), 0, zmin, zmax, range), Err(refusal::CLIP_PLANES), "plane {plane}");
@@ -952,8 +1284,9 @@ mod tests {
         let (lo, hi) = (0.25f32.to_bits(), 0.75f32.to_bits());
         assert_eq!(depth_bounds(0, 7, 7), Ok((false, [0; 2])), "off: not read");
         assert_eq!(depth_bounds(1 << 3, lo, hi), Ok((true, [lo, hi])));
-        assert_eq!(depth_bounds(1 << 3, lo, 2f32.to_bits()), Err(refusal::DEPTH_BOUNDS_RANGE));
-        assert_eq!(depth_bounds(1 << 3, (-1f32).to_bits(), hi), Err(refusal::DEPTH_BOUNDS_RANGE));
+        assert_eq!(depth_bounds(1 << 3, lo, 2f32.to_bits()), Ok((true, [lo, 2f32.to_bits()])), "outside [0, 1]: the device's extension decides");
+        assert_eq!(depth_bounds(1 << 3, (-1f32).to_bits(), hi), Ok((true, [(-1f32).to_bits(), hi])));
+        assert_eq!(depth_bounds(1 << 3, f32::NAN.to_bits(), hi), Err(refusal::DEPTH_BOUNDS_RANGE));
         assert_eq!(line_width(8, true), Ok(1f32.to_bits()));
         assert_eq!(line_width(20, true), Ok(2.5f32.to_bits()));
         assert_eq!(line_width(0, true), Err(refusal::LINE_WIDTH_ZERO));
@@ -963,7 +1296,8 @@ mod tests {
         assert_eq!(ok(0x1000248, 0, 0, 0, 0xFFFF, false), Ok(()), "the title frame's mode word");
         assert_eq!(ok(0, 0, 0, 1, 0xFFFF, false), Err(refusal::STREAMOUT));
         assert_eq!(ok(0, 0, 0, 0, 0xFFFE, false), Err(refusal::CLIPRECT_RULE));
-        assert_eq!(ok(1 << 19, 0, 0, 0, 0xFFFF, false), Err(refusal::PROVOKING_LAST));
+        assert_eq!(ok(1 << 19, 0, 0, 0, 0xFFFF, false), Ok(()), "the last provoking vertex is a state (`provoking_last`)");
+        assert!(provoking_last(1 << 19) && !provoking_last(0x1000248));
         assert_eq!(ok(1 << 20, 0, 0, 0, 0xFFFF, false), Err(refusal::PERSP_CORR_OFF));
         assert_eq!(ok(1 << 16, 5, 0, 0, 0xFFFF, false), Err(refusal::WINDOW_OFFSET));
         assert_eq!(ok(0, 5, 0, 0, 0xFFFF, false), Ok(()), "the offset moves nothing while the vertices ignore it");
@@ -978,9 +1312,17 @@ mod tests {
         assert_eq!(ok(0, 0, 1 << 27, 0, 0xFFFF, false), Ok(()));
         assert_eq!(ok(0, 0, 1 << 27, 0, 0xFFFF, true), Err(refusal::VS_OUT_LINE_WIDTH));
         assert_eq!(ok(0, 0, 0x1240000 & !(1 << 18), 0, 0xFFFF, false), Ok(()));
-        assert_eq!(points(vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL), Err(refusal::POINT_SIZE));
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT), Err(refusal::POINT_SIZE));
-        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE), Ok(()));
+        let (p, l) = (vk::PrimitiveTopology::POINT_LIST, vk::PolygonMode::FILL);
+        let unit = (8 | (8 << 16), 8 | (8 << 16));
+        assert_eq!(points(p, l, 0, 0, 0), Err(refusal::POINT_SIZE), "size 0");
+        assert_eq!(points(p, l, 0, unit.0, unit.1), Ok(()), "one pixel, limits 8..8: Vulkan's default size");
+        assert_eq!(points(p, l, 0, unit.0, 4 | (16 << 16)), Ok(()), "inside wider limits");
+        assert_eq!(points(p, l, 0, unit.0, 9 | (16 << 16)), Err(refusal::POINT_SIZE), "the limit raises it");
+        assert_eq!(points(p, l, 0, unit.0, 2 | (7 << 16)), Err(refusal::POINT_SIZE), "the limit lowers it");
+        assert_eq!(points(p, l, 0, 16 | (16 << 16), unit.1), Err(refusal::POINT_SIZE), "two pixels");
+        assert_eq!(points(p, l, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE), "the vertex stage's size");
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Err(refusal::POINT_SIZE));
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(()));
         assert_eq!(shader_control(0x1410), Ok(()));
         assert_eq!(shader_control(0x80), Err(refusal::PS_MASK_EXPORT));
         assert_eq!(shader_control(0x100), Err(refusal::PS_MASK_EXPORT));

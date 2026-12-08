@@ -504,6 +504,8 @@ pub struct Table {
     doomed_views: Vec<(vk::BufferView, u64)>,
     null_sampler: vk::Sampler,
     views: HashMap<(vk::ImageView, vk::ImageLayout), Slot>,
+    /// The layouts each view has a slot in (a few at most): releasing a view finds its slots without a pass over `views`.
+    view_layouts: HashMap<vk::ImageView, Vec<vk::ImageLayout>>,
     /// The texel buffer views made (`texel`): by (buffer, offset, range, format, array binding) to the view and its slot.
     texels: HashMap<(vk::Buffer, u64, u64, vk::Format, u32), (vk::BufferView, Slot)>,
     samplers: HashMap<vk::Sampler, Slot>,
@@ -859,6 +861,7 @@ impl Table {
                 doomed_views: Vec::new(),
                 null_sampler,
                 views: HashMap::new(),
+                view_layouts: HashMap::new(),
                 texels: HashMap::new(),
                 samplers: HashMap::new(),
                 frame: 0,
@@ -1106,6 +1109,7 @@ impl Table {
                 let w = [vk::WriteDescriptorSet::default().dst_set(self.set).dst_binding(binding).dst_array_element(index).descriptor_type(ty).image_info(&info)];
                 unsafe { ctx().device.update_descriptor_sets(&w, &[]) };
                 self.views.insert((view, layout), s);
+                self.view_layouts.entry(view).or_default().push(layout);
                 if let Some(info) = view_info(view) {
                     self.slot_meta.insert(s, (info, layout));
                     self.by_image.entry(info.image).or_default().push(s);
@@ -1236,9 +1240,8 @@ impl Table {
     /// A view is gone (its surface was replaced): its slots are released, their keys taken out, and the slots are handed out
     /// again after the last frame that used them is finished. The descriptors stay as they are until then.
     pub fn release_view(&mut self, view: vk::ImageView) {
-        let gone: Vec<(vk::ImageView, vk::ImageLayout)> = self.views.keys().filter(|k| k.0 == view).copied().collect();
-        for k in gone {
-            if let Some(slot) = self.views.remove(&k) {
+        for layout in self.view_layouts.remove(&view).unwrap_or_default() {
+            if let Some(slot) = self.views.remove(&(view, layout)) {
                 self.drop_slot(slot);
             }
         }

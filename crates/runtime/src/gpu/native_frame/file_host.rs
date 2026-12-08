@@ -488,6 +488,9 @@ pub struct FileHost {
     mirror: std::sync::atomic::AtomicBool,
     /// The guest ranges written since the last `take_mirrored`, while writes are noted.
     mirrored: Mutex<super::issue::arena::RangeSet>,
+    /// While set (`set_adopt_inflated`): the frame's addresses by the hash they list, for the upload to put each block it inflates
+    /// into the host's own block memory too.
+    adopt: Mutex<Option<Arc<HashMap<u64, Vec<u64>>>>>,
     /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
     /// remember what they read.
     vers: Arc<super::issue::arena::PageVersions>,
@@ -513,6 +516,7 @@ impl FileHost {
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
+            adopt: Mutex::new(None),
             vers: Arc::new(Default::default()),
             cpuw: Mutex::new(None),
             wrote: Mutex::new(Default::default()),
@@ -529,6 +533,39 @@ impl FileHost {
     /// (`run_frame`) writes nowhere but the host's overlay, which the recorder's dirty set would not see.
     pub fn set_mirror(&self, on: bool) {
         self.mirror.store(on, Ordering::Relaxed);
+    }
+
+    /// Turns on (or off) the host taking the blocks the arena's upload inflates: each block the upload inflates for the device is put,
+    /// from that same inflate, into the host's own block memory at every address the frame lists it at, so the walk's first reads of
+    /// it inflate nothing (on the walk's thread, one block at a time). Only blocks the host holds none of are put (a block the walk
+    /// wrote is never replaced). Cost: the host's block memory holds every listed address, not only the ones the walk reads; one copy of
+    /// the block per address, made by the thread that inflated it. It is the one copy of the saved memory the replay keeps.
+    pub fn set_adopt_inflated(&self, on: bool) {
+        let index = on.then(|| {
+            let st = self.st.lock();
+            let mut by_hash: HashMap<u64, Vec<u64>> = HashMap::new();
+            for (&addr, &hash) in st.list.iter() {
+                by_hash.entry(hash).or_default().push(addr);
+            }
+            Arc::new(by_hash)
+        });
+        *self.adopt.lock() = index;
+    }
+
+    /// The index `set_adopt_inflated` made, None while it is off.
+    pub(super) fn adopt_index(&self) -> Option<Arc<HashMap<u64, Vec<u64>>>> {
+        self.adopt.lock().clone()
+    }
+
+    /// Puts the block with this hash, as the upload inflated it, into the host's memory at the addresses `index` gives for it.
+    pub(super) fn adopt_block(&self, index: &HashMap<u64, Vec<u64>>, hash: u64, data: &[u8]) {
+        for &baddr in index.get(&hash).into_iter().flatten() {
+            if self.mem.find(baddr).is_some() {
+                continue;
+            }
+            let b = self.mem.get_or_insert(baddr, || Blk::new(Some(hash), HOLE_UNSAVED_READ));
+            b.resolve_slice(data, HOLE_UNSAVED_READ);
+        }
     }
 
     /// Notes the guest range the walk wrote (while `set_mirror` is on): the next frame of a session sends the save's bytes there again.
@@ -1341,6 +1378,35 @@ gpu.0.1=target_dcc 7000
         let h = host.holes();
         assert_eq!(h.len(), 1);
         assert_eq!((h[0].kind, h[0].start), (HOLE_BLOCK_UNREADABLE, B + 0x1_0000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where it matters: blocks the upload inflated and the host adopted are read without another inflate, at every address that
+    /// lists them; where it must change nothing: a block the walk already wrote into keeps its write, and what the host reads is
+    /// the same bytes either way.
+    #[test]
+    fn a_block_the_upload_inflated_is_adopted_by_the_host_and_read_without_inflating() {
+        let dir = temp_dir("adopt");
+        let (a, b) = (vec![0x51u8; 65536], vec![0x52u8; 65536]);
+        // The same block listed at two addresses, and one more.
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, a.clone()), (B + 0x1_0000, a.clone()), (B + 0x2_0000, b)] }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        host.wr32(B + 0x2_0020, 0xCAFE_F00D);
+        host.set_adopt_inflated(true);
+        let index = host.adopt_index().expect("on");
+        let hashes: Vec<u64> = index.keys().copied().collect();
+        let lost = host.save().inflate_each(&hashes, |k, d| host.adopt_block(&index, hashes[k], d));
+        assert!(lost.is_empty());
+        host.set_adopt_inflated(false);
+        assert!(host.adopt_index().is_none());
+        let inflated = host.save().inflated.load(Ordering::Relaxed);
+        assert_eq!(inflated, 2, "one inflate per distinct block");
+        assert_eq!(host.rd32(B + 0x40), 0x5151_5151);
+        assert_eq!(host.rd32(B + 0x1_0040), 0x5151_5151, "the second address of the same block");
+        assert_eq!(host.rd32(B + 0x2_0020), 0xCAFE_F00D, "the walk's write over an adopted address stays");
+        assert_eq!(host.rd32(B + 0x2_0040), 0x5252_5252);
+        assert!(host.holes().is_empty());
+        assert_eq!(host.save().inflated.load(Ordering::Relaxed), inflated + 1, "only the block the walk had written into was inflated for its read");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

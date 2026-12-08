@@ -340,7 +340,10 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
     }
     // The shader objects of the saved frame, for the dispatch and the draw lanes alike: found through the host's saved memory
     // (nothing of the frame is mapped into this process), on each frame's own blocks.
+    // The host's block memory takes the same inflate (the walk's first reads of a block then inflate nothing).
+    host.set_adopt_inflated(true);
     let session = issue::Session::new(&host, &frames, consumers, registry);
+    host.set_adopt_inflated(false);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
     session.set_run_all(a.run_all);
     if !a.dump.is_empty() {

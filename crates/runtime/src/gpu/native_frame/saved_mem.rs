@@ -207,6 +207,19 @@ impl Blk {
         self.state.store(1, Ordering::Release);
     }
 
+    /// [`Blk::resolve`] for bytes the caller already has inflated (no copy of them is made first): the block's own memory takes
+    /// them. A block the replay has written into is not resolved this way (`resolve` merges under the written bytes).
+    pub fn resolve_slice(&self, d: &[u8], unsaved: &'static str) {
+        if self.resolved() || self.dirty.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let n = d.len().min(BLOCK);
+        unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), self.mem, n) };
+        let _ = self.info.set(Info { kind: unsaved, detail: String::new() });
+        self.len.store(n as u32, Ordering::Release);
+        self.state.store(1, Ordering::Release);
+    }
+
     /// Puts the pages a write touched back as the frame started. `saved` gives the block's saved bytes again (from the save
     /// by the hash the frame lists for it), asked for only when a page of a block with saved bytes was touched.
     fn restore(&self, saved: &dyn Fn(u64) -> Result<Vec<u8>, String>) {

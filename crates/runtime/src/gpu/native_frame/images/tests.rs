@@ -1462,6 +1462,39 @@ fn view_min_lod_maps_every_value_the_view_can_hold() {
 }
 
 #[test]
+fn a_store_through_a_dcc_t_sharp_voids_the_pending_metadata_fills_over_its_metadata_on_either_path() {
+    // The T# of the extent test above: 3840x2160 RGBA16F, metadata 0x10ea7f8000 + 0x48000.
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let w = |dcc: bool| [0x0010_0000, (71 << 20) | ((3839 & 3) << 30), (3839 >> 2) | (2159 << 14), dst | (27 << 20) | (9 << 28), 0, 0, if dcc { DCC_ENABLE | DCC_PIPE_ALIGNED | (0x80 << 24) } else { 0 }, 0x0010_ea7f];
+    let (lo, size) = (0x10ea_7f80_00u64, 0x48000u64);
+    let filled = |others: &[(u64, u64)]| {
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: lo, len: size }, 0x1234_5678);
+        for &(b, n) in others {
+            s.meta_filled(GuestRange { base: b, len: n }, 0x1111_1111);
+        }
+        s
+    };
+    // The one rule: the T#'s metadata from its address to the end of its extent; a size the T# does not prove voids from the address on.
+    let spec = texture_spec(&w(true)).unwrap();
+    assert_eq!(texture_dcc_write_void(&w(true), Some(&spec)), Some((lo, lo + size)));
+    assert_eq!(texture_dcc_write_void(&w(true), None), Some((lo, u64::MAX)));
+    assert_eq!(texture_dcc_write_void(&w(false), None), None);
+    // A store that was not recorded (`unrun_texture_write`): the fill over the metadata is gone, one just past it stays.
+    let mut s = filled(&[(lo + size, 0x100)]);
+    assert_eq!(s.meta.find(lo, lo + size), metaclear::Found::Whole(metaclear::MetaFill { lo, hi: lo + size, word: 0x1234_5678, index: 0 }));
+    ImageStore::unrun_texture_write(&mut s, &w(true));
+    assert_eq!(s.meta.find(lo, lo + size), metaclear::Found::None);
+    assert_ne!(s.meta.find(lo + size, lo + size + 0x100), metaclear::Found::None);
+    // Where it must change nothing: a T# without compression, and a fill below the metadata.
+    let mut s = filled(&[(lo - 0x1000, 0x100)]);
+    ImageStore::unrun_texture_write(&mut s, &w(false));
+    assert_ne!(s.meta.find(lo, lo + size), metaclear::Found::None);
+    ImageStore::unrun_texture_write(&mut s, &w(true));
+    assert_ne!(s.meta.find(lo - 0x1000, lo - 0xf00), metaclear::Found::None);
+}
+
+#[test]
 fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_describes() {
     // RGBA16F in 64 KiB R_X (27) with the DCC fields of the T#: pipe aligned (w6 bit 19), compression enable (bit 21),
     // the metadata address 0x10ea7f8000 (address bits 47:8 = 0x10ea7f80: low byte in w6 bits 31:24, the rest in w7).

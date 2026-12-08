@@ -2296,6 +2296,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
@@ -2549,6 +2550,7 @@ impl DrawLane {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     cx.images.refused_write(Tsharp::decode(&w).base);
+                    cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => { unknown.get_or_insert(why); }

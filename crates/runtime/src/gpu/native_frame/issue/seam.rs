@@ -968,6 +968,12 @@ pub trait ImageStore {
     }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}
+    /// A command that was not recorded (a skipped or refused dispatch or draw) would have stored through this T#: when it
+    /// has DCC, the metadata fills pending over its metadata no longer describe the image, as for a recorded store
+    /// (`images::texture_dcc_write_void`). Nothing by default.
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        let _ = tsharp;
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

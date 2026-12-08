@@ -277,6 +277,21 @@ pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
     Ok((base, size))
 }
 
+/// The metadata range a shader write through this T# voids in the pending metadata fills (`metaclear::Pending`), or None when
+/// the T# has no `Compression Enable` (a write then leaves no DCC state to differ from a fill's): a store through a DCC T# can
+/// change the DCC state, so a fill from before it no longer describes the image. From the T#'s `Meta Data Address` to the end
+/// of its metadata (`texture_dcc_meta`); a T# whose metadata size is not proven (`spec` None or refused) voids from its address
+/// on, as far as any fill goes. One rule for a write that runs (`texture_surface_of`) and for one only noted from its plan
+/// (`ImageStore::unrun_texture_write`). Cost: one decode of the T#'s own words, only when a fill is pending.
+pub fn texture_dcc_write_void(words: &[u32; 8], spec: Option<&TextureSpec>) -> Option<(u64, u64)> {
+    if words[6] & DCC_ENABLE == 0 {
+        return None;
+    }
+    let first = ((u64::from(words[6] >> 24)) | (u64::from(words[7]) << 8)) << 8;
+    let end = spec.and_then(|s| texture_dcc_meta(s).ok()).map_or(u64::MAX, |(lo, size)| lo + size);
+    Some((first, end))
+}
+
 /// The resource's view type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dim {
@@ -3433,9 +3448,9 @@ impl NativeImages {
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.
         if s.dcc && !self.meta.is_empty() {
             if write {
-                let first = ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8;
-                let end = texture_dcc_meta(&s).map_or(u64::MAX, |(lo, size)| lo + size);
-                self.meta.take(first, end);
+                if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                    self.meta.take(first, end);
+                }
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
             }) {
@@ -3743,6 +3758,17 @@ impl ImageStore for NativeImages {
     fn memory_write_unknown(&mut self) {
         self.fills.clear();
         self.meta = metaclear::Pending::default();
+    }
+
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        if self.meta.is_empty() {
+            return;
+        }
+        // The decode is the lax one (the geometry the metadata size needs), as for the extent of the write itself.
+        let spec = texture_spec_view(tsharp, true, ImageUses::default(), true).ok();
+        if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
+            self.meta.take(first, end);
+        }
     }
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {

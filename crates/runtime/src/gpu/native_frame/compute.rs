@@ -2712,6 +2712,7 @@ impl SeamCompute {
                 Store::Image(w) => {
                     let t = Tsharp::decode(&w);
                     cx.images.refused_write_levels(t.base, t.base_level, t.last_level, super::images::texture_layers(&w));
+                    cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),

@@ -1023,10 +1023,12 @@ impl Table {
         };
         let features = self.texel_features.entry(format).or_insert_with(|| unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.buffer_features);
         if !features.contains(feature) {
+            crate::info!("bindless texel view refused: {format:?} binding {binding} (sampled {sampled}) needs {feature:?}, the card's buffer features {features:?}");
             return Err(TEXEL_FORMAT_UNSUPPORTED);
         }
         // Without maintenance5 the view has the buffer's usage (both): refused unless the format serves both.
         if !c.maintenance5 && !features.contains(vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER | vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER) {
+            crate::info!("bindless texel view refused: {format:?} binding {binding}: no maintenance5 and the card's buffer features {features:?} lack one of the two texel usages");
             return Err(TEXEL_FORMAT_UNSUPPORTED);
         }
         let mut view_usage = vk::BufferUsageFlags2CreateInfoKHR::default().usage(usage);

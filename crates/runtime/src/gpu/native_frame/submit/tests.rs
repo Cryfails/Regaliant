@@ -727,6 +727,65 @@ fn submit_wait_with_no_native_writer_times_out_as_unknown_writer() {
 }
 
 #[test]
+fn submit_wait_on_a_word_a_recorded_shader_writes_has_a_known_writer() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    // The compute queue has recorded a dispatch that writes A: an open batch (value 1) nobody has submitted.
+    r.spine.open_cmd(c).unwrap();
+    r.spine.set_shader_writes(Box::new(move |addr, len| if addr <= A && A < addr + len { vec![(c, 1)] } else { vec![] }));
+    let t = Instant::now();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Timeout(name::WAIT_NEVER_SIGNALLED), "not wait_unknown_writer: the writer is known");
+    assert!(t.elapsed() >= Duration::from_millis(145));
+    assert!(r.spine.request[c].load(Ordering::Acquire), "the writer's queue was asked to submit its open batch");
+    assert_eq!(r.stats(g).t_never_signalled, 1);
+    assert_eq!(r.stats(g).t_unknown_writer, 0);
+    // A word the table does not cover is still an unknown writer (the table changes nothing else).
+    assert_eq!(r.spine.wait_mem(g, eq_req(B, 1), None), WaitEnd::Timeout(name::WAIT_UNKNOWN_WRITER));
+}
+
+#[test]
+fn submit_wait_on_a_shader_written_word_ends_when_the_batch_has_published_it() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    r.spine.open_cmd(c).unwrap();
+    r.spine.set_shader_writes(Box::new(move |addr, _| if addr == A { vec![(c, 1)] } else { vec![] }));
+    let host = r.host.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        host.wr32(A, 1);
+    });
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Met { polled: true });
+    writer.join().unwrap();
+    assert_eq!(r.stats(g).met_poll, 1);
+}
+
+#[test]
+fn submit_a_shader_write_whose_batch_completed_is_no_longer_pending() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    r.spine.release(c, vec![label(X, 1)]).unwrap();
+    r.spine.end_submission(c, 1, true).unwrap();
+    r.finish_all();
+    r.spine.set_shader_writes(Box::new(move |_, _| vec![(c, 1)]));
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Timeout(name::WAIT_UNKNOWN_WRITER), "the batch is done: nothing is on its way");
+}
+
+#[test]
+fn submit_two_readers_waiting_on_shader_written_words_are_not_a_cycle() {
+    let r = Rig::new();
+    let (g, c) = (r.gfx(), r.cs(CS0));
+    // Each queue wrote one word before (so the history names it) and has a shader write pending to the word the other waits on.
+    r.spine.write_words(g, vec![(X, 1)], Some((X, 1, false))).unwrap();
+    r.spine.write_words(c, vec![(Y, 1)], Some((Y, 1, false))).unwrap();
+    r.spine.set_shader_writes(Box::new(move |addr, _| if addr == X || addr == Y { vec![(c, 9)] } else { vec![] }));
+    let (s1, s2) = (r.spine.clone(), r.spine.clone());
+    let t1 = std::thread::spawn(move || s1.wait_mem(g, eq_req(Y, 5), None));
+    let t2 = std::thread::spawn(move || s2.wait_mem(c, eq_req(X, 5), None));
+    let ends = [t1.join().unwrap(), t2.join().unwrap()];
+    assert!(ends.iter().all(|e| *e == WaitEnd::Timeout(name::WAIT_NEVER_SIGNALLED)), "a word with a pending write is on its way: {ends:?}");
+}
+
+#[test]
 fn submit_wait_on_a_word_natively_written_with_another_value_times_out_as_never_signalled() {
     let r = Rig::new();
     let g = r.gfx();

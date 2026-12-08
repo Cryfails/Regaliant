@@ -293,6 +293,8 @@ struct Pending {
     matching: Option<(BatchPoint, usize)>,
     /// The completion thread is publishing a batch that writes the address.
     publishing: bool,
+    /// Queues with a recorded shader write to the address that has not completed (`set_shader_writes`); they are in `mask` too.
+    shader: u8,
 }
 
 /// A WAIT_REG_MEM against guest memory.
@@ -344,6 +346,10 @@ pub struct Spine {
     live: AtomicBool,
     /// What a live engine can say of a word a wait is stuck on (`set_wait_note`); read only when a wait reports.
     wait_note: OnceLock<Box<dyn Fn(u64) -> String + Send + Sync>>,
+    /// The recorded GPU (shader) writes a live engine knows of that cover [addr, addr+len): (queue slot, batch value) of each
+    /// that has not completed (`set_shader_writes`). The pending table of L2 of the live plan: a wait on a word a shader writes
+    /// has a known writer.
+    shader_writes: OnceLock<Box<dyn Fn(u64, u64) -> Vec<(usize, u64)> + Send + Sync>>,
 }
 
 fn warn_rows(what: &str) {
@@ -371,6 +377,7 @@ impl Spine {
             fatal: OnceLock::new(),
             live: AtomicBool::new(false),
             wait_note: OnceLock::new(),
+            shader_writes: OnceLock::new(),
         })
     }
 
@@ -383,6 +390,15 @@ impl Spine {
     /// A live engine's account of a word a wait is stuck on, for the wait's report line (a diagnosis: nothing decides by it).
     pub fn set_wait_note(&self, f: Box<dyn Fn(u64) -> String + Send + Sync>) {
         let _ = self.wait_note.set(f);
+    }
+
+    /// The live engine's pending-write table (L2 of the live plan): which recorded batches will write a range with a shader. A
+    /// wait on a word such a batch writes then has a known writer (its queue is asked to submit the batch, the wait is not a cycle
+    /// with other readers, a timeout is not `wait_unknown_writer`); the value a shader writes is not known, so the wait still ends
+    /// by reading the word after the batch has published it (a batch ends in a host barrier, `device::set_host_barrier`). Per wait
+    /// poll: one call, which takes the table's lock once.
+    pub fn set_shader_writes(&self, f: Box<dyn Fn(u64, u64) -> Vec<(usize, u64)> + Send + Sync>) {
+        let _ = self.shader_writes.set(f);
     }
 
     pub fn cfg(&self) -> &Cfg {
@@ -1130,6 +1146,18 @@ impl Spine {
                 }
             }
         }
+        if let Some(f) = self.shader_writes.get() {
+            for (slot, value) in f(req.addr, if req.wide { 8 } else { 4 }) {
+                if slot >= MAX_QUEUES || self.done_a[slot].load(Ordering::Acquire) >= value {
+                    continue;
+                }
+                p.mask |= 1 << slot;
+                p.shader |= 1 << slot;
+                if self.submitted_a[slot].load(Ordering::Acquire) < value {
+                    p.unsubmitted |= 1 << slot;
+                }
+            }
+        }
         p
     }
 
@@ -1353,13 +1381,14 @@ impl Spine {
                     next_report += self.cfg.report;
                     facts.cycle = self.in_cycle(slot);
                     warn_rows(&format!(
-                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} history={} cycle={} queues_waiting=[{}]{}",
+                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} shader_writers={:#04x} history={} cycle={} queues_waiting=[{}]{}",
                         (now - start).as_millis(),
                         req.addr,
                         req.func,
                         req.reference,
                         req.mask,
                         p.mask,
+                        p.shader,
                         history_any,
                         facts.cycle,
                         (0..MAX_QUEUES).filter_map(|i| self.q(i).waiting.as_ref().map(|w| format!("{i}:{:#x}", w.addr))).collect::<Vec<_>>().join(" "),

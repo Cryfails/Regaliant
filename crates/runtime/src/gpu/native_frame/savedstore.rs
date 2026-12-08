@@ -3,7 +3,7 @@
 //! The store is the one `--native-objects prepare` built from the frame's capture input (`storecap.rs`, lane F1):
 //! `<store>/<driver folder>/<id>-vs|fs-<driver>.bin` shader objects next to the capture folder's `manifest.txt`
 //! and `programs/<id>.a7p`. It is loaded with the startup loader (`NativeStore::load`), which validates every
-//! binary and recipe, and is only read: nothing is built, written or compiled in a frame.
+//! binary and recipe, and is only read: nothing is built, written or compiled on the frame thread. The one thing made while a session runs is a second form of a pixel program a draw's state needs (`forms`): translated and created on the form worker, kept for the session, never written.
 //!
 //! A draw's pair is found by the code hashes of its two stages and the form of its vertex stage (`GraphicsKey`, the
 //! old core's `Prepared::code_hash`; plain, or the base-instance form of an indirect draw), which the capture records
@@ -55,6 +55,9 @@ pub struct SavedStore {
     lax: Option<LaxStore>,
     /// The live engine's miss log (`open_live`); None in a replay.
     misses: Option<MissLog>,
+    /// The session's second forms of pixel programs (`forms`): made on first use in the background, never stored. A replay waits for
+    /// a form it needs, so its pictures are exact.
+    forms: super::forms::FormService,
 }
 
 /// A program the live store has no entry for is refused by name and logged once, with its key, for the next store build:
@@ -188,7 +191,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
         .collect();
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, push: o.push, mrt: e.mrt })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, push: o.push, mrt: e.mrt, objects: Some(o), form: None })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -229,7 +232,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None, misses: None })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -247,7 +250,12 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: None })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: None, forms: super::forms::FormService::vulkan(true) })
+    }
+
+    /// The session's second forms: (built, refused, draws held back while pending).
+    pub fn form_counts(&self) -> (u64, u64, u64) {
+        self.forms.counts()
     }
 
     /// Adds the lax store (`--run-all --lax-store`).
@@ -318,7 +326,7 @@ impl SavedStore {
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: Some(MissLog { marks: f.marks, ..MissLog::default() }) })
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: Some(MissLog { marks: f.marks, ..MissLog::default() }), forms: super::forms::FormService::vulkan(false) })
     }
 
     /// The live miss log's counts (None: not a live store).
@@ -384,6 +392,10 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
+    fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
+        (**self).second_form(req)
+    }
+
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         (**self).compute_refusal(packet)
     }
@@ -402,6 +414,10 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
+    fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
+        self.forms.lookup(req)
+    }
+
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         self.refusals.get(&packet).copied()
     }

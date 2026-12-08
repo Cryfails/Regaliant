@@ -900,7 +900,7 @@ pub fn strict_check(uses: &[UseEntry], unrun: &Unrun) -> Vec<Hole> {
             Some(m) => match u.code {
                 rc::USE_BUFFER | rc::USE_LOAD => {
                     let end = u.addr.saturating_add(u.extra);
-                    let writer = unrun.log[..m.log_len.min(unrun.log.len())].iter().filter(|&&(s, e, _)| s < end && u.addr < e).map(|&(_, _, c)| c).min();
+                    let writer = unrun.log[..m.log_len.min(unrun.log.len())].iter().filter(|&&(s, e, _, _)| s < end && u.addr < e).map(|&(_, _, c, _)| c).min();
                     match writer {
                         Some(c) => {
                             let mut h = Hole::new(super::compute::refusal::UNRUN_WRITER_READ, u.addr);

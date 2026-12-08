@@ -200,6 +200,8 @@ pub struct Session {
     run_all: bool,
     /// `--dump-image` (the replay's test side): the images dumped after each frame's final submit.
     dump: Option<super::dump::DumpPlan>,
+    /// `--compare-gimg` (the replay's test side): the saved images compared after each frame's final submit.
+    compare: Option<super::gimgcmp::ComparePlan>,
 }
 
 impl Session {
@@ -208,7 +210,7 @@ impl Session {
     pub fn new(host: &Arc<FileHost>, frames: &[usize], consumers: Consumers) -> Result<Session, String> {
         let arena = GpuArena::build_run(host, frames)?;
         let rec = VkRecorder::new(arena.buffers(), arena.written.clone())?;
-        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None })
+        Ok(Session { parts: Some(Parts { consumers, rec, arena }), frames: frames.to_vec(), done: 0, dirty: arena::RangeSet::default(), prev: seam::PrevWrites::default(), run_all: false, dump: None, compare: None })
     }
 
     /// `--run-all` (the replay's test side): see `taint.rs`. Set before the first frame.
@@ -219,6 +221,12 @@ impl Session {
     /// `--dump-image` (the replay's test side): see `dump.rs`. Set before the first frame.
     pub fn set_dump(&mut self, plan: super::dump::DumpPlan) {
         self.dump = Some(plan);
+    }
+
+    /// `--compare-gimg` (the replay's test side): see `gimgcmp.rs`. Set before the first frame; the image store must keep its writer
+    /// log (`NativeImages::log_writers`).
+    pub fn set_compare(&mut self, plan: super::gimgcmp::ComparePlan) {
+        self.compare = Some(plan);
     }
 
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
@@ -251,6 +259,11 @@ impl Session {
             consumers.draw.begin_frame();
             consumers.dispatch.begin_frame();
         }
+        // `--compare-gimg` (test side only): the saved images get a frame-start snapshot when they are made (`gimgcmp.rs`).
+        if self.compare.is_some() {
+            let bases = save.meta.gimg.get(frame).and_then(|m| m.as_ref()).map(|m| m.recs.iter().map(|r| r.base).collect()).unwrap_or_default();
+            rec.set_snapshot_bases(bases);
+        }
         let stats = arena.stats.clone();
         host.reset(frame)?;
         for r in &records {
@@ -263,6 +276,9 @@ impl Session {
         let plan = plan_queues(&records);
         let mut world = World::new(arena, rec, consumers);
         world.unrun.run_all = self.run_all;
+        if self.compare.is_some() {
+            world.unrun.notes = Some(std::collections::BTreeMap::new());
+        }
         if seeds.is_none() {
             world.holes.0.push(Hole::new(HOLE_REGS_NOT_SAVED, 0));
         }
@@ -302,6 +318,12 @@ impl Session {
             }
             None => Vec::new(),
         };
+        if let Some(plan) = &self.compare {
+            let mut w = sh.world();
+            let w = &mut *w;
+            let (path, summary) = super::gimgcmp::run(plan, frame, host.save(), &*w.images, &mut w.rec, &w.unrun, &w.holes.0).map_err(|e| format!("frame {frame}: gimg compare: {e}"))?;
+            println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
+        }
         // The consumers, the recorder and the arena go on to the next frame.
         let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
         // What the device work wrote, and what the walk mirrored into the process's mapped copy.

@@ -796,18 +796,24 @@ fn submit_wait_on_a_word_natively_written_with_another_value_times_out_as_never_
 
 #[test]
 fn submit_wait_names_a_matching_value_written_after_it_began_and_overwritten_as_value_passed() {
-    let r = Rig::new();
+    // The writer goes when the wait has begun (its waiting flag), not after a fixed sleep, and the wait gets a full
+    // second before it is named, so a late writer thread on a loaded machine cannot make it `wait_unknown_writer`.
+    let r = Rig::with_cfg(Cfg { never: Duration::from_secs(1), ..quick() });
     let g = r.gfx();
     let spine = r.spine.clone();
     let host = r.host.clone();
+    let began: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
     let writer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
+        let waited = Instant::now();
+        while !began.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
         // The history says 2 was written natively; the word now holds 3.
         let mut acc = QStats::default();
         spine.hist_note_batch(1, 0, A, 2, false, &mut acc);
         host.wr32(A, 3);
     });
-    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_VALUE_PASSED));
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), Some(began)), WaitEnd::Timeout(name::WAIT_VALUE_PASSED));
     writer.join().unwrap();
     assert_eq!(r.stats(g).t_value_passed, 1);
 }
@@ -843,7 +849,10 @@ fn submit_cpu_read_after_the_waiter_submits_still_waits_for_the_writer_effect() 
 
 #[test]
 fn submit_two_readers_waiting_on_words_only_each_other_wrote_end_as_wait_cycle() {
-    let r = Rig::new();
+    // A cycle is only looked for at a report tick (every 90 ms), and only before the wait is named at `never`. With the
+    // default 150 ms there is one tick, so a second reader thread that starts 90 ms late on a loaded machine is never
+    // seen waiting; a full second gives ten ticks.
+    let r = Rig::with_cfg(Cfg { never: Duration::from_secs(1), ..quick() });
     let g = r.gfx();
     let c = r.cs(CS0);
     // Each queue wrote one word before; each now waits for the other's.

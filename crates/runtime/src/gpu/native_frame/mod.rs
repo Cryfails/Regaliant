@@ -29,6 +29,7 @@ pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
 pub mod dump;
+pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
@@ -40,6 +41,7 @@ pub mod images;
 pub mod issue;
 pub mod live;
 pub(crate) mod importrule;
+pub mod memstat;
 pub mod metaclear;
 pub mod mipproof;
 pub(crate) mod offscreen;
@@ -51,6 +53,7 @@ pub(crate) mod saved_mem;
 pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
+pub mod forms;
 pub mod stagedecode;
 pub mod savedstore;
 pub mod setpool;
@@ -351,6 +354,10 @@ pub mod name {
     /// A wait that timed out on a word no reader queue ever wrote: only the CPU or shader work can write it.
     pub const WAIT_WORD_NO_WRITER: &str = "wait_word_no_writer";
     pub const WAIT_WORD_SHADER_WRITTEN: &str = "wait_word_shader_written";
+    /// A wait on a word whose page the CPU wrote during the frame and that nothing the walk wrote since set: the frame-start
+    /// value is the one before the CPU's write (a label the CPU resets before the GPU signals it), so the wait cannot pass on
+    /// it and no write of the frame's own came.
+    pub const WAIT_WORD_CPU_REWRITTEN: &str = "wait_word_cpu_rewritten";
     pub const CPU_READ_SHADER_WRITTEN: &str = "cpu_read_shader_written";
     pub const DISPLAY_BUFFER_WAIT_TIMEOUT: &str = "display_buffer_wait_timeout";
     pub const FLIP_FAILED: &str = "flip_failed";

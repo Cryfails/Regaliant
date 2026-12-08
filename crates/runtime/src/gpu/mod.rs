@@ -4912,7 +4912,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
         SNAP.lock().get_or_insert_with(std::collections::HashMap::new).insert(index, h);
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
-    replay::note_submitted(queue_id, &buffers);
+    replay::note_submitted(queue_id, index, &buffers);
     native_pass::clip::stamp::apply(index, &clip_stamp, &packet);
     let order = native_pass::span::seal_submission(q.id, index, &buffers, order_attempt);
     let native = native.and_then(|(entries, mut spans)| {

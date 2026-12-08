@@ -312,6 +312,24 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
+    // A buffer whose V# does not check the byte offset (`ADDR_RANGE_UNCHECKED`, known when the command runs): a vector access past the
+    // bytes it states is no hardware out-of-range (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2), so the lane names itself. The
+    // range-kind word is read only by a lane that is out of range: an access inside its range costs nothing more. A scalar load
+    // (SMEM) takes the same rule: it uses only the V#'s base, stride and record count and ignores the other fields, OOB_SELECT included
+    // (ISA 7.2.1, "Reads using Buffer Constant"), and the ISA states no byte bound for it (m_size is a count the load hands to the
+    // cache read), so a dword past the bytes the V# states is a byte nothing proves: the lane names itself and reads 0.
+    if tr.ring_push.is_some() && tr.plan.resources.get(r).is_some_and(|x| x.kind == crate::analysis::ResKind::Buffer) {
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| {
+            let kind = tr.addr_info(r, 4)?;
+            let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
+            let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
+            tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
+        })?;
+    }
     Ok((p, inr))
 }
 
@@ -1611,6 +1629,11 @@ fn apply_dst_sel(tr: &mut T, v: [Word; 4], dst_sel: u16, float: bool) -> [Word; 
 
 fn atomic_op(tr: &mut T, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let u = tr.t.u32;
+    atomic_op_in(tr, u, op, p, scope, v, cmp)
+}
+
+/// [`atomic_op`] on a pointer to `u` (a 32-bit integer type, signed or not).
+fn atomic_op_in(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: Word, cmp: Option<Word>) -> R<Option<Word>> {
     let scope = tr.u(scope as u32);
     let sem = tr.u(0);
     Ok(Some(match op {
@@ -1829,6 +1852,7 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
 
 /// The load of one vertex attribute from its input variable `var` of type `vty`.
 fn attribute_load(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch, var: Word, vty: Word) -> R<()> {
+    name_unchecked_attribute(tr, ins, r, acc)?;
     let n = acc.comps as usize;
     let val = e(tr.b.load(vty, None, var, None, []))?;
     let scalar = if vty == tr.t.v4f { tr.t.f32 } else if vty == tr.t.v4i { tr.t.i32 } else { tr.t.u32 };
@@ -1908,6 +1932,72 @@ fn set_components(tr: &mut T, vd: u32, bits: &[Word; 4], n: usize, swz: Option<W
     Ok(())
 }
 
+/// A lane of a formatted access (`inr`: it is inside the range the engine bound) of a V# whose bind word has `FMT_UNCHECKED` that is outside
+/// it appends `buffer_unchecked_out_of_extent` to the refusal ring (`bytes`: its byte offset from the V#'s base, `r` the plan's resource).
+/// RDNA2 ISA 8.1, Table 35: OOB_SELECT 1 and 2 do not check the byte offset, so the console reads memory the engine did not bind.
+/// Cost: one compare per access, and for a lane outside the range one flag test.
+fn name_unchecked_lane(tr: &mut T, bind_word: Word, inr: Word, bytes: Word, r: usize) -> R<()> {
+    if tr.ring_push.is_none() {
+        return Ok(());
+    }
+    let b = tr.t.bool_;
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(b, None, inr))?;
+    let out = e(tr.b.logical_and(b, None, out, act))?;
+    let rc = tr.u(r as u32);
+    tr.guarded(out, &mut |tr| {
+        let flag = tr.u(super::FMT_UNCHECKED);
+        let bits = e(tr.b.bitwise_and(tr.t.u32, None, bind_word, flag))?;
+        let set = e(tr.b.i_equal(tr.t.bool_, None, bits, flag))?;
+        tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, bytes, rc))
+    })
+}
+
+/// A vertex attribute of a V# whose bind word has `FMT_UNCHECKED`: the card's vertex input unit reads zero past the binding (Vulkan robust
+/// buffer access), where the console reads memory, so a lane whose element ends past the bytes the V# states names itself. The element is the
+/// instruction's index register (the hardware id, plus the user word the game adds: `fmtplan::AttrFetch::base`), the stride, the stated
+/// bytes and the element's bytes come from the info block (dwords 1, 2 and 3, written by the draw for such a V#; an MTBUF load's element
+/// is its own format's). One uniform flag test per attribute load, and for a flagged V# the byte arithmetic of the element.
+fn name_unchecked_attribute(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::AttrFetch) -> R<()> {
+    if tr.ring_push.is_none() || !tr.spec.bindless {
+        return Ok(());
+    }
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+    let w = tr.sgpr_data(at)?;
+    let flag = tr.u(super::FMT_UNCHECKED);
+    let bits = e(tr.b.bitwise_and(u, None, w, flag))?;
+    let flagged = e(tr.b.i_equal(b, None, bits, flag))?;
+    let own = acc.own_format.and_then(|f| crate::format::gfx10(f)).map(|f| f.bytes());
+    let (offset, vaddr) = (acc.offset, ins.buf_vaddr() as u32);
+    tr.guarded(flagged, &mut |tr| {
+        let idx = tr.vreg(vaddr)?;
+        let idx = e(tr.b.u_convert(u64t, None, idx))?;
+        let stride = tr.res_info(r, 1)?;
+        let stride = e(tr.b.u_convert(u64t, None, stride))?;
+        let extent = tr.res_info(r, 2)?;
+        let extent = e(tr.b.u_convert(u64t, None, extent))?;
+        let start = e(tr.b.i_mul(u64t, None, idx, stride))?;
+        let bytes = match own {
+            Some(n) => tr.u64c(u64::from(n)),
+            None => {
+                let n = tr.res_info(r, 3)?;
+                e(tr.b.u_convert(u64t, None, n))?
+            }
+        };
+        let k = tr.u64c(u64::from(offset));
+        let end = e(tr.b.i_add(u64t, None, start, k))?;
+        let end = e(tr.b.i_add(u64t, None, end, bytes))?;
+        let inr = e(tr.b.u_less_than_equal(b, None, end, extent))?;
+        let act = tr.active()?;
+        let out = e(tr.b.logical_not(b, None, inr))?;
+        let out = e(tr.b.logical_and(b, None, out, act))?;
+        let at_byte = e(tr.b.u_convert(u, None, start))?;
+        let rc = tr.u(r as u32);
+        tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, at_byte, rc))
+    })
+}
+
 /// A formatted access of a texel buffer resource: an `OpImageFetch` (or `OpImageRead` of a storage view) or `OpImageWrite` of
 /// the table's texel buffer view, whose format unit converts. The view is the V#'s range with the V#'s format and the V#'s
 /// stride is the element size (the draw checks both and refuses by name otherwise), so the texel index is the instruction's
@@ -1952,10 +2042,17 @@ fn texel_access(tr: &mut T, ins: &Inst, r: usize, ir: super::ImageRes) -> R<()> 
     let fits = e(tr.b.u_greater_than(b, None, room, off))?;
     let inr = e(tr.b.logical_and(b, None, below, fits))?;
     let at = e(tr.b.i_add(u, None, idx, off))?;
+    // A V# that does not check the byte offset (`FMT_UNCHECKED`): a lane outside the range the view holds names itself.
+    if let Some(w) = bind_word {
+        let bytes = e(tr.b.i_mul(u, None, at, stride))?;
+        name_unchecked_lane(tr, w, inr, bytes, r)?;
+    }
     let at = match bind_word {
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);
             let lead = e(tr.b.shift_right_logical(u, None, w, sh))?;
+            let lm = tr.u(super::FMT_LEAD_MASK);
+            let lead = e(tr.b.bitwise_and(u, None, lead, lm))?;
             e(tr.b.i_add(u, None, at, lead))?
         }
         None => at,
@@ -2953,6 +3050,8 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         NumClass::Any => unreachable!("an image variable has a concrete class"),
     };
     let table = tr.image_tables.get(&ri).copied();
+    // The pointer to the image variable's element (an atomic's texel pointer is made from it), where the instruction has one.
+    let mut element: Option<Word> = None;
     let image = match table {
         Some(pc) => {
             // The T# came from a table at a run-time offset: index the array
@@ -2965,6 +3064,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
             let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, img_ty);
             let p = e(tr.b.access_chain(pt, None, var, [idx]))?;
             tr.b.decorate(p, Decoration::NonUniform, []);
+            element = Some(p);
             let img = e(tr.b.load(img_ty, None, p, None, []))?;
             tr.b.decorate(img, Decoration::NonUniform, []);
             img
@@ -2985,9 +3085,13 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
         None if bind.is_some() => {
             // An element of the bindless table, at the index the SGPR data's bind block holds.
             let p = tr.bindless_element(var, img_ty, bind.unwrap_or_default())?;
+            element = Some(p);
             e(tr.b.load(img_ty, None, p, None, []))?
         }
-        None => e(tr.b.load(img_ty, None, var, None, []))?,
+        None => {
+            element = Some(var);
+            e(tr.b.load(img_ty, None, var, None, []))?
+        }
     };
     // Writes dmask-selected components of a vec4 result to consecutive VGPRs.
     // Gathers return four texels (four VGPRs) of the component dmask selects.
@@ -3092,6 +3196,14 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                     tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
                 }
             }
+            if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(&l)) = (idim, rdim, cs.get(2)) {
+                if let Some(k) = slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))? {
+                    in_range = Some(match in_range {
+                        Some(m) => e(tr.b.logical_and(tr.t.bool_, None, m, k))?,
+                        None => k,
+                    });
+                }
+            }
             let coord = int_coord(tr, idim, rdim, cs)?;
             let mut comps = Vec::new();
             let mut k = 0;
@@ -3132,6 +3244,50 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
             tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))
+        }
+        n if n.starts_with("image_atomic_") => {
+            // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
+            // pre-op value returned into VDATA where GLC is set; image_atomic_cmpswap takes DATA[0] = src, DATA[1] = cmp.
+            // SPIR-V `OpAtomic*` on `OpImageTexelPointer`: the image is 2D/3D/... of format R32ui or R32i (declared so where
+            // `Resource::atomic`), the texel at the coordinate, sample 0.
+            let op = &n["image_atomic_".len()..];
+            let Some(el) = element.filter(|_| storage && !mips && matches!(class, NumClass::Uint | NumClass::Sint)) else {
+                return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
+            };
+            if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
+                tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+                return Ok(());
+            }
+            let mut cs = Vec::new();
+            for _ in 0..coord_count(idim) {
+                let v = ad.take_int(tr, a16)?;
+                cs.push(tr.to_i(v)?);
+            }
+            if let (ImageDim::D2Array, ImageDim::D2Array | ImageDim::D2, Some(&l)) = (idim, rdim, cs.get(2)) {
+                slice_guard(tr, ins, image, l, false, Layers::of(rdim, storage))?;
+            }
+            let coord = int_coord(tr, idim, rdim, cs)?;
+            let signed = class == NumClass::Sint;
+            let data = tr.vreg(vd)?;
+            let cmp = if op == "cmpswap" { Some(tr.vreg(vd + 1)?) } else { None };
+            let (data, cmp) = if signed { (tr.to_i(data)?, cmp.map(|c| tr.to_i(c)).transpose()?) } else { (data, cmp) };
+            let glc = ins.glc();
+            let act = tr.active()?;
+            let pty = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
+            let zero = tr.u(0);
+            tr.guarded(act, &mut |tr| {
+                let texel = e(tr.b.image_texel_pointer(pty, None, el, coord, zero))?;
+                if table.is_some() || bind.is_some() {
+                    tr.b.decorate(texel, Decoration::NonUniform, []);
+                }
+                if let Some(old) = atomic_op_in(tr, comp_ty, op, texel, spirv::Scope::Device, data, cmp)? {
+                    if glc {
+                        let old = tr.to_u(old)?;
+                        tr.set_vreg_raw(vd, old)?;
+                    }
+                }
+                Ok(())
+            })
         }
         "image_get_resinfo" => {
             // [width, height, depth or layers, levels]
@@ -3405,9 +3561,11 @@ impl Layers {
 /// translation serves a 2D T# and a real 2D-array T#; a storage image (a load of a written resource) is queried without a level. A lane outside appends `CODE_IMAGE_SLICE_OUT_OF_RANGE` to the refusal ring
 /// (`addr` the slice's bits, `extra` the layers) and the draw is marked, never silently drawn as a guess. Cost: one size query, two
 /// compares and a branch per such instruction; nothing when the slice is proven 0 or there is no ring (the layout without one).
-fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, view: Layers) -> R<()> {
+/// Returns the lane's in-range condition when the check is emitted: a store takes it as its write condition, so a lane the ring
+/// names writes nothing (the texel it would hit is one nothing defines) instead of relying on the device's out-of-bounds rule.
+fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, view: Layers) -> R<Option<Word>> {
     if tr.ring_push.is_none() || tr.plan.slice_zero.get(&ins.pc).copied().unwrap_or(false) {
-        return Ok(());
+        return Ok(None);
     }
     let (f, bt) = (tr.t.f32, tr.t.bool_);
     let z = tr.i(0);
@@ -3442,7 +3600,8 @@ fn slice_guard(tr: &mut T, ins: &Inst, image: Word, slice: Word, float: bool, vi
     let out = e(tr.b.logical_and(bt, None, out, act))?;
     let bits = tr.to_u(slice)?;
     let lu = tr.to_u(layers)?;
-    tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))
+    tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE, bits, lu))?;
+    Ok(Some(in_range))
 }
 
 /// How a sampling instruction selects its level of detail (LOD statistics).
@@ -4256,9 +4415,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             // colour once per output class it may be bound to (`mrt_slot_classes`: float, sint, uint) at consecutive Locations; the
             // draw's attachment-location remap picks the one of the bound target's class and the writes to the others are
             // discarded (Vulkan, interfaces.adoc, Fragment Output Interface: "must be discarded").
-            let classes: &[u8] = super::mrt_slot_classes(&mrt);
+            // The dual-source form (`mrt_dual`) declares outputs for slots 0 and 1 only: a later slot's export has no output (the draw
+            // names a bound, written target of one as a refusal before it asks for the form).
+            let dual = super::mrt_dual(&tr.spec.mrt);
+            let classes: &[u8] = if dual && tgt >= 2 { &[] } else { super::mrt_slot_classes(&mrt) };
             let multi = super::mrt_multi(&mrt);
-            let base = tr.mrt_at[tgt as usize];
+            let base = if classes.is_empty() { 0 } else { tr.mrt_at[tgt as usize] };
             tr.mrt_mask |= 1 << tgt;
             for (k, &class) in classes.iter().enumerate() {
                 let found = if multi { tr.out_mrt_split.get(&tgt).map(|a| a[class as usize]) } else { tr.out_mrt.get(&tgt).copied() };
@@ -4272,6 +4434,9 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                             _ => tr.t.v4f,
                         };
                         let v = tr.output(ty, None, Some(base + k as u32));
+                        if dual && tgt == 1 {
+                            tr.b.decorate(v, spirv::Decoration::Index, [Operand::LiteralBit32(1)]);
+                        }
                         if multi {
                             let mut three = tr.out_mrt_split.get(&tgt).copied().unwrap_or([(ty, 0); 3]);
                             three[class as usize] = (ty, v);

@@ -507,14 +507,19 @@ impl Reader {
             op::SET_BASE => {
                 // PAL `PM4_PFP_SET_BASE` (gfx9_plus_merged_f32_pfp_pm4_packets.h): base_index in bits 3:0 of the first word (0
                 // display_list_patch_table_base, 1 patch_table_base, 4 load_reg_index_base, 5 indirect_data_base, 6
-                // execute_indirect_v2), the address in bits 31:3 of the second word and the third (the low 3 bits are reserved).
-                // PAL sets the base of an indirect draw and of an indirect dispatch with base_index 1, the packet header's shader
-                // type (bit 1: 0 graphics, 1 compute) telling which (`CmdDispatchIndirect`: ShaderGraphics or ShaderCompute).
-                // Any other index, or a reserved bit set, is a base this reader does not decode: both indirect bases are then
-                // unknown (`bases_unknown`) until a SET_BASE of index 1 sets one, and a command that stands on one refuses.
-                if p(0) == 1 && p(1) & 7 == 0 {
+                // execute_indirect_v2), the address in bits 31:3 of the second word and the third (the low 3 bits are reserved),
+                // and PAL's `BuildSetBase` sets one packet's base_index and shader type (bit 1 of the header: 0 graphics, 1
+                // compute). PAL sets the base of an indirect draw and of an indirect dispatch with base_index 1, the shader type
+                // telling which (`CmdDispatchIndirect`: ShaderGraphics or ShaderCompute).
+                // This title's own command library (`hle/libs/agc_cmd.rs`, `sceAgcDcbSetBaseIndirectArgs`: "compute uses index 2
+                // here") writes the indirect-dispatch base of the graphics ring as base_index 2 with the compute shader type, and
+                // that is the only packet of base_index 2 it emits: the pair (2, compute) is the dispatch base as well. Any other
+                // pair, or a reserved bit set, is a base this reader does not decode: both indirect bases are then unknown
+                // (`bases_unknown`) until a SET_BASE that sets one, and a command that stands on one refuses.
+                let compute = h & 2 != 0;
+                if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
                     let base = addr64(p(1), p(2));
-                    if h & 2 != 0 {
+                    if compute {
                         self.dispatch_indirect_base = base;
                         self.bases_unknown &= !2;
                     } else {

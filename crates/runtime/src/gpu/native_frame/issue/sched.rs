@@ -14,7 +14,7 @@
 
 use super::arena::{GpuArena, LiveTable, Written};
 use super::barrier::VkRecorder;
-use super::seam::{Arena, BufRef, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
+use super::seam::{Arena, BufRef, CmdNote, Ctx, DispatchConsumer, DrawConsumer, Hole, HoleSink, ImageStore, Io, Reasons, Recorder, ShaderStore, Unrun, hole};
 use crate::gpu::native_frame::compute::{At, ComputeBook, DispatchPacket, DispatchSink, GuestRange, Lookup, ProgramRegistry, Verdict};
 use crate::gpu::native_frame::effects::{FlipInfo, Host, LabelBook, Words};
 use crate::gpu::native_frame::file_host::FileHost;
@@ -243,6 +243,15 @@ pub struct World {
     pub arena: GpuArena,
 }
 
+/// What the image store may hold only until a submit has completed before the walk settles (`World::settle_over_budget`): 1 GiB.
+pub const HELD_BUDGET: u64 = 1 << 30;
+
+/// `DS_HELD_BUDGET_MIB=<n>` (a test: a small budget makes the walk settle often, a huge one never): the budget in MiB.
+fn held_budget() -> u64 {
+    static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("DS_HELD_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(HELD_BUDGET, |m| m << 20))
+}
+
 impl World {
     pub fn new(arena: GpuArena, rec: VkRecorder, c: Consumers) -> World {
         World { images: c.images, shaders: c.shaders, draw: c.draw, dispatch: c.dispatch, rec, holes: HoleBook::default(), draws: Tally::default(), dispatches: Tally::default(), unrun: Unrun::default(), tainted_at: Vec::new(), refused_at: Vec::new(), pending: None, arena }
@@ -262,11 +271,29 @@ impl World {
         if unrun.unknown != unknown || unrun.ranged != ranged {
             images.memory_write_unknown();
         } else {
-            for &(base, end, _) in &unrun.log[noted..] {
-                images.memory_written(GuestRange { base, len: end - base });
+            for &(base, end, _, image) in &unrun.log[noted..] {
+                let r = GuestRange { base, len: end - base };
+                images.skipped_wrote(r, image, &arena.gpu_written_pieces(r));
             }
         }
         result
+    }
+
+    /// Between two commands: when the image store holds more than [`HELD_BUDGET`] only until a submit has completed (host staging
+    /// of image uploads, a replaced plane scratch buffer), submits what is recorded, waits for it and lets the store
+    /// free them. A frame is one command buffer and its uploads are all in it, so without this a frame holds every upload and every
+    /// replaced image until its end. Cost: one load per command; a submit and a wait each time the budget is passed (about every
+    /// GiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
+    /// (`Recorder::recording`).
+    pub fn settle_over_budget(&mut self, at: &At) {
+        if self.images.held_bytes() <= held_budget() {
+            return;
+        }
+        crate::info!("native issue: settle before command q{} #{} (the store holds {} MiB)", at.queue, at.seq, self.images.held_bytes() >> 20);
+        self.close_draw();
+        if self.rec.settle().is_ok() {
+            self.images.settled(&mut self.rec);
+        }
     }
 
     /// Ends an open rendering instance (before anything the walk records itself).
@@ -477,6 +504,10 @@ impl Host for QueueHost {
         }
     }
 
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        self.sh.host.frame_start_stale(a, len)
+    }
+
     fn clock(&self) -> u64 {
         self.sh.host.clock()
     }
@@ -521,6 +552,17 @@ impl Host for QueueHost {
 // Draws and dispatches reach the consumers
 // ---------------------------------------------------------------------------------------------
 
+/// `--compare-gimg` only: what the consumer said of the command (nothing without the table).
+fn note_verdict(unrun: &mut Unrun, cmd: u64, v: &Verdict, tainted: bool) {
+    if let Some(n) = unrun.notes.as_mut().and_then(|n| n.get_mut(&cmd)) {
+        n.verdict = match v {
+            Verdict::Done if tainted => "tainted".to_string(),
+            Verdict::Done => "done".to_string(),
+            Verdict::Skip(name) | Verdict::SkipDetail(name, _) => (*name).to_string(),
+        };
+    }
+}
+
 fn is_dispatch(opcode: u32) -> bool {
     matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT)
 }
@@ -552,10 +594,15 @@ impl CommandHook for Hook {
         }
         let mut w = self.sh.world();
         w.flush_pending();
+        w.settle_over_budget(&at);
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
+        if let Some(n) = w.unrun.notes.as_mut() {
+            n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "draw", packet: at.packet, ..CmdNote::default() });
+        }
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
         let tainted = w.unrun.taint.is_tainted(at.cmd());
+        note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((at, false));
         }
@@ -578,14 +625,19 @@ impl DispatchSink for DispatchAdapter {
         self.sh.baton.progress();
         let mut w = self.sh.world();
         w.flush_pending();
+        w.settle_over_budget(at);
         w.unrun.cmd = at.cmd();
         w.images.set_command(at.cmd());
+        if let Some(n) = w.unrun.notes.as_mut() {
+            n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "dispatch", packet: at.packet, program: format!("cs={program:x}"), ..CmdNote::default() });
+        }
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
             dispatch.dispatch(at, d, program, regs, cx)
         });
         let tainted = w.unrun.taint.is_tainted(at.cmd());
+        note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
             w.tainted_at.push((*at, true));
         }
@@ -597,9 +649,30 @@ impl DispatchSink for DispatchAdapter {
         v
     }
 
+    /// A dispatch refused before it reached the consumer because its packet did not decode (too short, or an indirect base it stands
+    /// on unknown) is a refusal like any other: named with a hole and counted. (One whose program did not identify was named by the hook.)
+    fn packet_refused(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, why: &'static str) {
+        {
+            let mut w = self.sh.world();
+            let mut h = Hole::new(why, at.packet);
+            h.at = Some(*at);
+            w.holes.hole(h);
+            w.dispatches.note(Verdict::Skip(why));
+            if w.unrun.run_all {
+                w.refused_at.push((*at, true, why, why.to_string()));
+            }
+        }
+        // What the program writes is noted by the registered program, as the consumer's own refusals do.
+        let mut w = self.sh.world();
+        w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
+        w.with_ctx(|cx, _, dispatch| dispatch.packet_refused_before(at, addr, program, regs, why, cx));
+    }
+
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let mut w = self.sh.world();
         w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
         w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
     }
 }

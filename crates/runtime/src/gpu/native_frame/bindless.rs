@@ -234,6 +234,26 @@ pub enum Purpose {
     CompareSampler = 5,
     /// A sampled view in `SHADER_READ_ONLY_OPTIMAL` (a dispatch's read of an image no binding of it writes); `Sampled` is in `GENERAL`.
     SampledReadOnly = 6,
+    /// The same views read as the one-layer 2D array of a 2D T# (`stagedecode::dim_agrees`) in a draw that also binds the T# as a plain 2D
+    /// image: the key of the plain view is the same words and the plain purpose, so the array view has its own purposes ([`Purpose::array_of`]).
+    SampledArray = 7,
+    StorageArray = 8,
+    DepthReadArray = 9,
+    SampledReadOnlyArray = 10,
+}
+
+impl Purpose {
+    /// The purpose of the one-layer 2D-array view of a 2D T# read in the form a draw also reads as a plain 2D image: a view of its own, so
+    /// a key of its own. The GPU resolver asks for the plain purposes only (`resolve::IMAGE_PURPOSES`), so it never takes the array view.
+    pub fn array_of(self) -> Purpose {
+        match self {
+            Purpose::Sampled => Purpose::SampledArray,
+            Purpose::Storage => Purpose::StorageArray,
+            Purpose::DepthRead => Purpose::DepthReadArray,
+            Purpose::SampledReadOnly => Purpose::SampledReadOnlyArray,
+            other => other,
+        }
+    }
 }
 
 /// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.
@@ -383,6 +403,20 @@ pub struct ViewInfo {
     pub base: u64,
     pub levels: (u32, u32),
     pub layers: (u32, u32),
+    /// The view's aspects (raw `VkImageAspectFlags`): a depth or stencil view names one plane.
+    pub aspect: u32,
+}
+
+/// Whether a descriptor that names `slot` is valid for an image now in `image`, for a view of `aspect`. Vulkan, "Image Layouts":
+/// "Descriptors referring just to the depth aspect of a depth/stencil image only need to match in the image layout of the depth
+/// aspect, thus VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL and VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL are
+/// considered to match" (the stencil aspect: DEPTH_STENCIL_READ_ONLY_OPTIMAL and DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL).
+fn layouts_match(slot: vk::ImageLayout, image: vk::ImageLayout, aspect: u32) -> bool {
+    use vk::ImageLayout as L;
+    slot == image
+        || (slot == L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            && ((aspect == vk::ImageAspectFlags::DEPTH.as_raw() && image == L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL)
+                || (aspect == vk::ImageAspectFlags::STENCIL.as_raw() && image == L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)))
 }
 
 static VIEWS: OnceLock<Mutex<HashMap<vk::ImageView, ViewInfo>>> = OnceLock::new();
@@ -1052,7 +1086,7 @@ impl Table {
     fn layout_event(&mut self, image: vk::Image, layout: vk::ImageLayout) {
         let slots = self.by_image.get(&image).cloned().unwrap_or_default();
         for slot in slots {
-            let ok = self.slot_meta.get(&slot).is_some_and(|m| m.1 == layout);
+            let ok = self.slot_meta.get(&slot).is_some_and(|m| layouts_match(m.1, layout, m.0.aspect));
             self.set_layout_ok(slot, u32::from(ok));
         }
     }
@@ -1224,7 +1258,7 @@ impl Table {
         // An image entry is `layout_ok` when its image is in its descriptor's layout now; a slot of a view the image store did not
         // name (no image to track) is not ok, so a GPU lookup refuses it by name rather than read it in an unknown layout.
         let layout_ok = match self.slot_meta.get(&slot) {
-            Some((info, layout)) => u32::from(layout_of(info.image) == *layout),
+            Some((info, layout)) => u32::from(layouts_match(*layout, layout_of(info.image), info.aspect)),
             None => u32::from(slot.binding == tr::BINDLESS_SAMPLERS),
         };
         let value = Value { index: slot.index, dim, class, binding: slot.binding, layout_ok };
@@ -1336,6 +1370,21 @@ pub fn arrays_note() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A descriptor made for a depth-stencil read-only layout stays valid while the image is in the split layout that keeps the
+    /// viewed aspect read-only (Vulkan, "Image Layouts"); it is not valid for the other aspect's split layout or an attachment.
+    #[test]
+    fn a_depth_stencil_read_descriptor_matches_the_split_layout_of_its_own_aspect_only() {
+        use vk::ImageLayout as L;
+        let (d, s) = (vk::ImageAspectFlags::DEPTH.as_raw(), vk::ImageAspectFlags::STENCIL.as_raw());
+        assert!(layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, d));
+        assert!(layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, d), "depth view, stencil written");
+        assert!(layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, s), "stencil view, depth written");
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL, d), "the viewed depth is written");
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, s), "the viewed stencil is written");
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, d));
+        assert!(!layouts_match(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, d | s), "a view of both aspects needs both read-only");
+    }
+
     /// A read-only sampled view and a `GENERAL` one are twins: each is the other's other layout; a depth read and anything else has none.
     #[test]
     fn a_sampled_color_view_has_a_slot_in_each_layout_it_can_be_read_in() {
@@ -1399,6 +1448,23 @@ mod tests {
 
     fn value(n: u32) -> Value {
         Value { index: n, dim: 0, class: 0, binding: 1, layout_ok: 1 }
+    }
+
+    #[test]
+    fn the_array_view_of_a_2d_t_has_a_key_of_its_own() {
+        let mut mem = vec![0u32; 64 * KEY_ENTRY_DWORDS];
+        let mut live = 0;
+        let mut t = KeyIndex { mem: &mut mem };
+        let words = key(5).words;
+        for (plain, array) in [(Purpose::Sampled, Purpose::SampledArray), (Purpose::SampledReadOnly, Purpose::SampledReadOnlyArray), (Purpose::DepthRead, Purpose::DepthReadArray), (Purpose::Storage, Purpose::StorageArray)] {
+            assert_eq!(plain.array_of(), array);
+            t.insert(&Key::tsharp(&words, plain), value(1), &mut live).unwrap();
+            t.insert(&Key::tsharp(&words, array), value(2), &mut live).unwrap();
+            assert_eq!((t.get(&Key::tsharp(&words, plain)), t.get(&Key::tsharp(&words, array))), (Some(value(1)), Some(value(2))));
+            // The GPU resolver asks the plain purposes only.
+            assert!(!super::super::resolve::IMAGE_PURPOSES.contains(&(array as u8)));
+        }
+        assert_eq!(live, 8);
     }
 
     #[test]

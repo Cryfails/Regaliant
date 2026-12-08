@@ -2367,8 +2367,8 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     // (The programs lockstep mode takes run each wave as one subgroup where every compute
     // subgroup of the device is 32 wide, `gpu::WAVE_SG`, NATIVE-DESIGN.md 10.)
     spec.wave_sg = ::native::gpu::WAVE_SG.load(Ordering::Relaxed);
-    // (Those programs' lean form, `Spec::w2_lean`: their writes selected, their scalar loads read
-    // whole, on by default since 2026-12-08; `DS_NATIVE_W2_LEAN=0` the earlier form, for A/Bs.)
+    // (Those programs' lean form, `Spec::w2_lean`: their scalar loads read whole, on by default
+    // since 2026-12-08; `DS_NATIVE_W2_LEAN=0` the earlier form, for A/Bs.)
     spec.w2_lean = spec.wave_sg && w2_lean();
     // (Alone mode's exact write-backs: its stores set their dwords' bits, NATIVE-DESIGN.md 7k.)
     exact_marks(&mut spec, partitioned);

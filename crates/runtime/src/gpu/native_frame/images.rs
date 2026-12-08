@@ -277,6 +277,21 @@ pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
     Ok((base, size))
 }
 
+/// The metadata range a shader write through this T# voids in the pending metadata fills (`metaclear::Pending`), or None when
+/// the T# has no `Compression Enable` (a write then leaves no DCC state to differ from a fill's): a store through a DCC T# can
+/// change the DCC state, so a fill from before it no longer describes the image. From the T#'s `Meta Data Address` to the end
+/// of its metadata (`texture_dcc_meta`); a T# whose metadata size is not proven (`spec` None or refused) voids from its address
+/// on, as far as any fill goes. One rule for a write that runs (`texture_surface_of`) and for one only noted from its plan
+/// (`ImageStore::unrun_texture_write`). Cost: one decode of the T#'s own words, only when a fill is pending.
+pub fn texture_dcc_write_void(words: &[u32; 8], spec: Option<&TextureSpec>) -> Option<(u64, u64)> {
+    if words[6] & DCC_ENABLE == 0 {
+        return None;
+    }
+    let first = ((u64::from(words[6] >> 24)) | (u64::from(words[7]) << 8)) << 8;
+    let end = spec.and_then(|s| texture_dcc_meta(s).ok()).map_or(u64::MAX, |(lo, size)| lo + size);
+    Some((first, end))
+}
+
 /// The resource's view type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dim {
@@ -692,6 +707,15 @@ struct MetaBind {
     kind: MetaKind,
 }
 
+impl MetaBind {
+    /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
+    /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
+    /// its registers (`ImageStore::unrun_target_write`).
+    fn void_range(&self) -> (u64, u64) {
+        (self.base, self.size.map_or(u64::MAX, |size| self.base.saturating_add(size)))
+    }
+}
+
 enum MetaKind {
     Dcc {
         comp_swap: u32,
@@ -709,10 +733,49 @@ enum MetaKind {
     },
 }
 
+/// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
+fn color_dcc_base(regs: &Regs, slot: u32) -> u64 {
+    ((ctx_reg(regs, 0x28C94 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * slot) as u64 & 0xFF) << 40)
+}
+
+/// The HTILE base (DB_HTILE_DATA_BASE and its high bits, Mesa gfx103.json).
+fn htile_base(regs: &Regs) -> u64 {
+    ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40)
+}
+
+/// The DCC metadata range a draw's write through colour slot `slot` can change, None when the slot binds no target or its
+/// target has no DCC (CB_COLORn_INFO FORMAT 0 is no target; COMPRESSION, bit 28, is the DCC). The same range a target
+/// that binds voids (`MetaBind::void_range`); a target whose spec the registers do not prove (`color_target_spec` refuses)
+/// cannot give its metadata size, so the range runs from its DCC base on as far as any fill goes. Cost: a few register
+/// reads, only when a fill is pending.
+pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
+    let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
+    if (info >> 2) & 0x1F == 0 || info & (1 << 28) == 0 {
+        return None;
+    }
+    Some(match color_target_spec(regs, slot) {
+        Ok(t) => dcc_bind(regs, slot, &t).void_range(),
+        Err(_) => (color_dcc_base(regs, slot), u64::MAX),
+    })
+}
+
+/// The HTILE range a draw's write through the depth and stencil target can change, None when the target has no HTILE
+/// (DB_Z_INFO TILE_SURFACE_ENABLE, bit 29). As `color_meta_write_void`, a target whose spec the registers do not prove voids
+/// from its HTILE base on.
+pub fn depth_meta_write_void(regs: &Regs) -> Option<(u64, u64)> {
+    if ctx_reg(regs, 0x28040) & (1 << 29) == 0 {
+        return None;
+    }
+    Some(match depth_target_spec(regs) {
+        Ok(t) => htile_bind(regs, &t).void_range(),
+        Err(_) => (htile_base(regs), u64::MAX),
+    })
+}
+
 /// Colour slot `slot`'s DCC (CB_COLORn_DCC_BASE and its high bits, CB_COLORn_ATTRIB3's DCC_PIPE_ALIGNED, META_LINEAR and
 /// RESOURCE_TYPE; Mesa gfx103.json).
 fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
-    let dcc_base = |s: u32| ((ctx_reg(regs, 0x28C94 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * s) as u64 & 0xFF) << 40);
+    let dcc_base = |s: u32| color_dcc_base(regs, s);
     let base = dcc_base(slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
@@ -731,7 +794,7 @@ fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
 /// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,
 /// DB_STENCIL_CLEAR, DB_STENCIL_INFO.TILE_STENCIL_DISABLE; Mesa gfx103.json).
 fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
-    let base = ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40);
+    let base = htile_base(regs);
     // DB_HTILE_SURFACE (0x28ABC) bit 18, PIPE_ALIGNED.
     let pipe_aligned = ctx_reg(regs, 0x28ABC) & (1 << 18) != 0;
     let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned);
@@ -3504,7 +3567,8 @@ impl NativeImages {
             // An unbounded metadata write can spoil later pending fills. Its base still bounds it from below.
             let found = self.meta.find(m.base, u64::MAX);
             if let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f), Err(why)) = (found, m.size) {
-                self.meta.take(m.base, u64::MAX);
+                let (lo, hi) = m.void_range();
+                self.meta.take(lo, hi);
                 self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} {}x{} sw_mode {} pipe_aligned {} not cleared ({why})", f.index, m.base, t.base, t.format, t.width, t.height, t.sw_mode, m.pipe_aligned as u8));
                 self.meta_unresolved(t.base, why);
             }
@@ -3784,9 +3848,9 @@ impl NativeImages {
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.
         if s.dcc && !self.meta.is_empty() {
             if write {
-                let first = ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8;
-                let end = texture_dcc_meta(&s).map_or(u64::MAX, |(lo, size)| lo + size);
-                self.meta.take(first, end);
+                if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                    self.meta.take(first, end);
+                }
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
             }) {
@@ -4142,6 +4206,31 @@ impl ImageStore for NativeImages {
         self.fills.clear();
         self.meta = metaclear::Pending::default();
     }
+
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        if self.meta.is_empty() {
+            return;
+        }
+        // The decode is the lax one (the geometry the metadata size needs), as for the extent of the write itself.
+        let spec = texture_spec_view(tsharp, true, ImageUses::default(), true).ok();
+        if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
+            self.meta.take(first, end);
+        }
+    }
+
+    fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
+        if self.meta.is_empty() {
+            return;
+        }
+        let range = match color_slot {
+            Some(slot) => color_meta_write_void(regs, slot),
+            None => depth_meta_write_void(regs),
+        };
+        if let Some((first, end)) = range {
+            self.meta.take(first, end);
+        }
+    }
+
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.meta.add(r.base, r.base.saturating_add(r.len), word);
     }

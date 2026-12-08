@@ -104,7 +104,14 @@ fn set_base_of_index_1_sets_the_graphics_or_the_compute_base_by_the_shader_type_
     assert_eq!((s.draw_indirect_base, s.dispatch_indirect_base), (draw, dispatch));
     assert_eq!(rig.reader.bases_unknown, 0);
     assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
-    // Index 2 (the old core's reading), the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
+    // The port's own command library writes the dispatch base of the graphics ring as index 2 with the compute shader type
+    // (`sceAgcDcbSetBaseIndirectArgs`): that pair sets the dispatch base, and the draw base stays.
+    let mut rig2 = Rig::new();
+    rig2.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), compute(pkt(op::SET_BASE, &[2, lo(dispatch), hi(dispatch)]))]));
+    let s2 = rig2.reader.state();
+    assert_eq!((s2.draw_indirect_base, s2.dispatch_indirect_base, rig2.reader.bases_unknown), (draw, dispatch, 0));
+    assert!(rig2.reader.skips.is_empty(), "{:?}", rig2.reader.skips);
+    // Index 2 of the graphics shader type, the other indices of PAL's enum, and a reserved address bit: no base changes, both are unknown.
     for words in [[2, lo(draw + 0x100), hi(draw)], [5, lo(draw + 0x100), hi(draw)], [1, lo(draw + 0x100) | 1, hi(draw)], [0x11, lo(draw + 0x100), hi(draw)]] {
         let mut rig = Rig::new();
         rig.run(&cat(&[pkt(op::SET_BASE, &[1, lo(draw), hi(draw)]), pkt(op::SET_BASE, &words)]));
@@ -538,6 +545,20 @@ fn native_frame_predicated_draws_are_counted_and_named() {
     rig.run(&cat(&[draw.clone(), pkt(op::SET_PREDICATION, &[1 << 16, lo(BASE), hi(BASE), 4]), draw]));
     assert_eq!(rig.counts().draws, 2);
     assert_eq!(rig.skip(name::PREDICATION_NOT_APPLIED), 1, "only the draw after SET_PREDICATION");
+}
+
+#[test]
+fn a_proven_fill_dispatch_wrote_its_filled_range_not_the_whole_binding() {
+    use super::compute::{GuestRange, bytes_written};
+    let r = |base, len| GuestRange { base, len };
+    let placed = r(0x1000, 0x900);
+    // Not a proven fill, or a fill that does not start where the binding does or reaches past it: the whole binding.
+    assert_eq!(bytes_written(placed, None), placed);
+    assert_eq!(bytes_written(placed, Some(r(0x1100, 0x100))), placed);
+    assert_eq!(bytes_written(placed, Some(r(0x1000, 0xA00))), placed);
+    // A proven fill of the start of the binding: its range alone (an earlier proven fill of the rest stands).
+    assert_eq!(bytes_written(placed, Some(r(0x1000, 0x100))), r(0x1000, 0x100));
+    assert_eq!(bytes_written(placed, Some(placed)), placed);
 }
 
 #[test]

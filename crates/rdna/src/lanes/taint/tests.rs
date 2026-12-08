@@ -267,3 +267,26 @@ fn seeds_change_nothing_without_a_use() {
     assert_eq!(format!("{a:?}"), format!("{b:?}"));
     assert_eq!(format!("{:?}", analyze(&code, 2, 0)), format!("{a:?}"));
 }
+
+/// A program that sets EXEC itself (the title's #1082 starts with `s_bfm_b64 exec_lo, 10, 0`, RDNA2 ISA SOP2: "D.u64 = ((1ULL <<
+/// S0.u32[5:0]) - 1) << S1.u32[5:0]") keeps the thread-id facts: every lane that runs is a thread of the group, so `v0 <= 63`
+/// bounds the load whatever EXEC the program writes (an EXEC that is not followed included).
+#[test]
+fn a_program_that_writes_exec_keeps_the_thread_id_bound() {
+    let load = global_x2(vop2("v_lshlrev_b32", 1, c(4), 0));
+    let seeds = Seeds { tid_max: [Some(63), None, None] };
+    let mut words = sop2("s_bfm_b64", 126, c(10), c(0));
+    words.extend(load.clone());
+    assert_eq!(extent(&words, &seeds), Some(0x408));
+    // An EXEC built from a scalar register that is not known is the same.
+    let mut words = sop1("s_mov_b64", 126, 4);
+    words.extend(load.clone());
+    assert_eq!(extent(&words, &seeds), Some(0x408));
+    // Where it must change nothing: no launch, no bound; an unbounded offset stays unproven under the same EXEC writes.
+    let mut words = sop2("s_bfm_b64", 126, c(10), c(0));
+    words.extend(load);
+    assert_eq!(extent(&words, &Seeds::default()), None);
+    let mut words = sop2("s_bfm_b64", 126, c(10), c(0));
+    words.extend(global_x2(cat(&[vop2("v_lshlrev_b32", 1, c(4), 0), vop2("v_add_u32", 1, v(5), 1)])));
+    assert_eq!(extent(&words, &seeds), None);
+}

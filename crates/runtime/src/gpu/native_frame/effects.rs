@@ -903,23 +903,23 @@ impl Reader {
         //    engine's word has bits 9:8 reserved); 2 and 3 are defined by no engine.
         let space = (control >> 4) & 3;
         if space > 1 {
-            self.skips.note(name::WAIT_SPACE_UNKNOWN);
+            self.skip_wait(a, name::WAIT_SPACE_UNKNOWN);
             return Flow::Next;
         }
         match (control >> 6) & 3 {
             0 | 3 => {}
             1 => {
-                self.skips.note(name::WAIT_OP_WRITE_REG);
+                self.skip_wait(a, name::WAIT_OP_WRITE_REG);
                 return Flow::Next;
             }
             _ => {
-                self.skips.note(name::WAIT_OP_COND);
+                self.skip_wait(a, name::WAIT_OP_COND);
                 return Flow::Next;
             }
         }
         let engine = (control >> 8) & 3;
         if engine > 1 || (engine == 1 && self.compute) {
-            self.skips.note(name::WAIT_ENGINE_UNKNOWN);
+            self.skip_wait(a, name::WAIT_ENGINE_UNKNOWN);
             return Flow::Next;
         }
         let mem = space == 1;
@@ -932,7 +932,7 @@ impl Reader {
         }
         let bytes = if wide { 8 } else { 4 };
         if !self.host.mapped(a, 8) {
-            self.skips.note(name::WAIT_LABEL_UNREADABLE);
+            self.skip_wait(a, name::WAIT_LABEL_UNREADABLE);
             return Flow::Next;
         }
         if let Some((s, slot)) = self.spine.clone() {
@@ -1086,6 +1086,12 @@ impl Reader {
         true
     }
 
+    /// A wait packet that is not carried out, by name; the walk goes on (`DS_HEAP_PROBE` records it with its queue).
+    fn skip_wait(&mut self, a: u64, n: &'static str) {
+        crate::heapprobe::wait_passed(self.spine.as_ref().map(|(_, slot)| *slot), a, n);
+        self.skips.note(n);
+    }
+
     /// Lane S: WAIT_REG_MEM against guest memory, on the queue's timeline. A wait that cannot be met ends by name.
     fn wait_mem_spine(&mut self, s: &super::submit::Spine, slot: usize, req: WaitReq) -> Flow {
         let start = Instant::now();
@@ -1110,6 +1116,8 @@ impl Reader {
                         waited / 1_000_000
                     );
                 }
+                // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
+                crate::heapprobe::wait_passed(Some(slot), req.addr, n);
                 self.skips.note(n);
                 Flow::Next
             }

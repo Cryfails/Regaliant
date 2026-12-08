@@ -259,6 +259,11 @@ impl Session {
             consumers.draw.begin_frame();
             consumers.dispatch.begin_frame();
         }
+        // `--compare-gimg` (test side only): the saved images get a frame-start snapshot when they are made (`gimgcmp.rs`).
+        if self.compare.is_some() {
+            let bases = save.meta.gimg.get(frame).and_then(|m| m.as_ref()).map(|m| m.recs.iter().map(|r| r.base).collect()).unwrap_or_default();
+            rec.set_snapshot_bases(bases);
+        }
         let stats = arena.stats.clone();
         host.reset(frame)?;
         for r in &records {
@@ -316,7 +321,7 @@ impl Session {
         if let Some(plan) = &self.compare {
             let mut w = sh.world();
             let w = &mut *w;
-            let (path, summary) = super::gimgcmp::run(plan, frame, host.save(), &*w.images, &mut w.rec, &w.unrun).map_err(|e| format!("frame {frame}: gimg compare: {e}"))?;
+            let (path, summary) = super::gimgcmp::run(plan, frame, host.save(), &*w.images, &mut w.rec, &w.unrun, &w.holes.0).map_err(|e| format!("frame {frame}: gimg compare: {e}"))?;
             println!("frame {frame}: gimg compare: {summary}; wrote {}", path.display());
         }
         // The consumers, the recorder and the arena go on to the next frame.

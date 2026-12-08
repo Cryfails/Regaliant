@@ -2218,6 +2218,10 @@ impl NativeImages {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
         let (entry, cleared, _) = self.build(io, &p, true)?;
+        // `--compare-gimg` only (the recorder's default does nothing): the frame-start contents, before any command writes the image.
+        if !entry.volume {
+            io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
+        }
         self.surfaces.insert(p.base, entry);
         if cleared {
             // A clear of the whole surface wrote every level: the one per-level ledger records them all.

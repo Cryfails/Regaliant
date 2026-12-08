@@ -263,7 +263,24 @@ pub struct VkRecorder {
     all_written: bool,
     /// The writes to buffers this recorder was asked to order (`Recorder::write_epoch`).
     epoch: u64,
+    /// Replay test tool (`--compare-gimg`), None otherwise: the frame-start snapshots (see [`Snaps`]).
+    snaps: Option<Snaps>,
 }
+
+/// Replay test tool (`--compare-gimg`): what each saved image's native image held when it was made, to tell the texels the frame
+/// changed from the frame-start state no command touched (`gimgcmp.rs`). One device-local buffer per image made this frame whose
+/// guest base the save holds, filled by one `vkCmdCopyImageToBuffer` recorded right after the image's first contents (the clear or
+/// upload of `NativeImages::create`) and before any command that writes it. Cost: one image-to-buffer copy per saved image made
+/// (device memory the size of the image's texels, freed after the comparison), none per draw or dispatch; nothing without
+/// `--compare-gimg`.
+struct Snaps {
+    bases: std::collections::BTreeSet<u64>,
+    map: HashMap<vk::Image, (vk::Buffer, vk::DeviceMemory, u64)>,
+    total: u64,
+}
+
+/// The most device memory the snapshots may hold (the rest of the saved images are compared without a frame-start split and say so).
+const SNAP_BUDGET: u64 = 6 << 30;
 
 // SAFETY: the mapped pointer is the recorder's own staging memory; the walk is the only user.
 unsafe impl Send for VkRecorder {}
@@ -298,7 +315,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0 })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0, snaps: None })
         }
     }
 
@@ -317,6 +334,49 @@ impl VkRecorder {
         self.all_written = false;
         self.written = written;
         self.ring_reset = true;
+        // A snapshot belongs to the frame it was taken in.
+        self.free_snapshots();
+    }
+
+    /// Replay test tool (`--compare-gimg`): the guest bases whose images get a frame-start snapshot when they are made.
+    pub fn set_snapshot_bases(&mut self, bases: std::collections::BTreeSet<u64>) {
+        self.free_snapshots();
+        self.snaps = Some(Snaps { bases, map: HashMap::new(), total: 0 });
+    }
+
+    /// Replay test tool (`--compare-gimg`): the frame-start bytes of `image` (tightly packed, level-major then layer, the layout of
+    /// `read_image_regions`), or None when no snapshot was taken (not a saved base, made before the frame, over the budget). Called
+    /// only after the frame's final submit.
+    pub fn read_snapshot(&mut self, image: vk::Image) -> Result<Option<Vec<u8>>, &'static str> {
+        let Some((buf, _, bytes)) = self.snaps.as_ref().and_then(|s| s.map.get(&image)).copied() else { return Ok(None) };
+        let (sbuf, ptr) = self.staging(bytes)?;
+        self.begin();
+        let cmd = self.cmd;
+        let c = ctx();
+        unsafe {
+            c.device.cmd_copy_buffer(cmd, buf, sbuf, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: bytes }]);
+        }
+        self.to_host();
+        self.submit_wait()?;
+        let mut out = vec![0u8; bytes as usize];
+        unsafe { std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), bytes as usize) };
+        Ok(Some(out))
+    }
+
+    /// Frees the snapshots (after the comparison, at the next frame, on drop).
+    pub fn free_snapshots(&mut self) {
+        let Some(s) = self.snaps.as_mut() else { return };
+        if s.map.is_empty() {
+            return;
+        }
+        let c = ctx();
+        for (_, (b, m, _)) in s.map.drain() {
+            unsafe {
+                c.device.destroy_buffer(b, None);
+                c.device.free_memory(m, None);
+            }
+        }
+        s.total = 0;
     }
 
     /// The refusal ring: its device address goes to the shaders (`Ctx::ring`), its holes are read after the final fence.
@@ -426,6 +486,7 @@ impl VkRecorder {
     }
 
     fn free_staging(&mut self) {
+        // (The snapshots are freed by `free_snapshots`, which the drop calls first.)
         if let Some((b, m, _, _)) = self.staging.take() {
             let c = ctx();
             unsafe {
@@ -529,10 +590,13 @@ impl VkRecorder {
 
 impl Drop for VkRecorder {
     fn drop(&mut self) {
-        self.free_staging();
         let c = ctx();
         unsafe {
             c.device.device_wait_idle().ok();
+        }
+        self.free_snapshots();
+        self.free_staging();
+        unsafe {
             c.device.destroy_fence(self.fence, None);
             c.device.destroy_command_pool(self.pool, None);
         }
@@ -558,6 +622,57 @@ fn note_write(runs: &[(vk::Buffer, u64, u64)], b: &BufRef, u: Use, dirty: &mut R
 const CP_UNALIGNED: &str = "cp_unaligned";
 
 impl Recorder for VkRecorder {
+    fn frame_start_snapshot(&mut self, base: u64, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32) {
+        if !self.snaps.as_ref().is_some_and(|s| s.bases.contains(&base)) {
+            return;
+        }
+        let Some(tb) = super::super::gimgcmp::texel_bytes(format) else { return };
+        let mut regions = Vec::new();
+        let mut off = 0u64;
+        for l in 0..levels {
+            let (lw, lh) = super::super::savefmt::level_extent(width, height, l);
+            for y in 0..layers {
+                regions.push((l, y, lw, lh, off));
+                off += lw as u64 * lh as u64 * tb as u64;
+            }
+        }
+        let total = self.snaps.as_ref().map_or(0, |s| s.total);
+        if off == 0 || total + off > SNAP_BUDGET {
+            return;
+        }
+        let c = ctx();
+        let (buf, mem) = match c.device_buffer(off, vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC) {
+            Ok(b) => b,
+            Err(e) => {
+                crate::warn!("native issue: frame-start snapshot of {base:#x} ({off} bytes): {e}");
+                return;
+            }
+        };
+        let depth = matches!(format, vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT);
+        let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
+        self.image_use(image, aspect, Use::TransferSrc);
+        let cmd = self.cmd();
+        let copies: Vec<vk::BufferImageCopy> = regions
+            .iter()
+            .map(|&(level, layer, w, h, o)| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(o)
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            })
+            .collect();
+        unsafe { c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &copies) };
+        if let Some(s) = self.snaps.as_mut() {
+            s.total += off;
+            if let Some((ob, om, _)) = s.map.insert(image, (buf, mem, off)) {
+                unsafe {
+                    c.device.destroy_buffer(ob, None);
+                    c.device.free_memory(om, None);
+                }
+            }
+        }
+    }
+
     fn cmd(&mut self) -> vk::CommandBuffer {
         self.begin();
         self.cmd

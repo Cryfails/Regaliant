@@ -387,7 +387,12 @@ extern "sysv64" fn free_entry(regs: *const u64, _index: u32) {
     if via != Via::HeapFree {
         DELETING.with(|d| d.set((0, 0)));
     }
-    freed_note(ptr.wrapping_sub(0x10), ptr.saturating_add(size), heap, via);
+    // The block enters the freed set only with the size the heap's own header defines (see `block_extent`): a free of a block of this
+    // class by its header, in use before the free, within the layout's bounds; else a counted refusal, never a range from guessed words.
+    match block_extent(ptr, hdr, &owner_span) {
+        Ok((lo, hi)) => freed_note(lo, hi, heap, via),
+        Err(why) => no_range(heap, NoRange::Refused(why)),
+    }
 }
 
 /// The in-use bit of a block's header word `[user pointer - 8]` (read from the guest instructions: the allocate sets it at
@@ -402,6 +407,113 @@ static NOT_IN_USE_TEXT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The header word of a block: None for a pointer that is not 8-aligned user memory or whose page is not readable.
 fn header(ptr: u64) -> Option<u64> {
     if ptr >= 0x1_0000 && ptr & 7 == 0 { rd(ptr - 8) } else { None }
+}
+
+/// The smallest block size (`& !7` of the header word) the heap class's layout allows, from the game's own code: the allocate takes
+/// a request `max(asked + the owner prefix, 0x28)` (eboot+0x8026ad, 0x8026df: `mov r14d,0x28; cmovae`), rounds it up to 16
+/// (0x802703), splits a remainder off only when it is at least 0x38 bytes counted from the block's user area (0x80280c `cmp rax,0x38`;
+/// the remainder's size word is that minus 0x10, so at least 0x28), and a free block's tree node writes its up link at
+/// `[user pointer + 0x20]` (0x8028fb, 0x803197: `[block+0x30]`), the last word of a 0x28-byte user area.
+const MIN_BLOCK: u64 = 0x28;
+
+/// Why a freed block gets no range in the freed set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Not a 16-byte-prefixed block of the class: the pointer is not 8-aligned user memory or the header word cannot be read.
+    HeaderUnreadable,
+    /// The header word's in-use bit (0x1, set by the allocate at eboot+0x802bc6) is clear before the free: a second free, or no block.
+    NotInUse,
+    /// The size (`& !7`) is below `MIN_BLOCK`.
+    SizeBelowMin,
+    /// The block (header 0x10 before the user pointer, then the size) does not lie within accessible guest mappings: a heap's chunk
+    /// is memory the heap was given, so a block longer than the mapping it starts in is no block.
+    SizePastMapping,
+}
+
+/// Why a free is counted by heap object with no range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoRange {
+    /// The deferred deleter's free record: the allocator is not named, so no layout is known.
+    Deleter,
+    Refused(Refusal),
+}
+
+const NO_RANGE_KINDS: usize = 5;
+
+impl NoRange {
+    fn index(self) -> usize {
+        match self {
+            NoRange::Deleter => 0,
+            NoRange::Refused(Refusal::HeaderUnreadable) => 1,
+            NoRange::Refused(Refusal::NotInUse) => 2,
+            NoRange::Refused(Refusal::SizeBelowMin) => 3,
+            NoRange::Refused(Refusal::SizePastMapping) => 4,
+        }
+    }
+}
+
+const NO_RANGE_NAMES: [&str; NO_RANGE_KINDS] = ["deleter_no_heap", "header_unreadable", "not_in_use", "size_below_min", "size_past_mapping"];
+
+/// The block of a free of the heap class, as (header start, end of user area), from the header word `hdr` read before the free:
+/// the layout is `[prev link][size|flags][user area of `size` bytes]`, the header word at user pointer - 8, and the next block's
+/// prev link and size word follow the user area (the free reads `[block+size+0x18]` at eboot+0x8032c5). `owner(lo, hi)` says
+/// whether guest [lo, hi) lies in accessible mappings.
+fn block_extent(ptr: u64, hdr: Option<u64>, owner: &dyn Fn(u64, u64) -> bool) -> Result<(u64, u64), Refusal> {
+    let hdr = hdr.ok_or(Refusal::HeaderUnreadable)?;
+    if ptr < 0x1_0000 || ptr & 7 != 0 {
+        return Err(Refusal::HeaderUnreadable);
+    }
+    if hdr & IN_USE == 0 {
+        return Err(Refusal::NotInUse);
+    }
+    let size = hdr & !7;
+    if size < MIN_BLOCK {
+        return Err(Refusal::SizeBelowMin);
+    }
+    let (lo, hi) = (ptr - 0x10, ptr.checked_add(size).ok_or(Refusal::SizePastMapping)?);
+    if !owner(lo, hi) {
+        return Err(Refusal::SizePastMapping);
+    }
+    Ok((lo, hi))
+}
+
+/// The engine's memory map as the owner of a block's span.
+fn owner_span(lo: u64, hi: u64) -> bool {
+    #[cfg(test)]
+    if let Some((a, b)) = *TEST_MAPPED.lock() {
+        return a <= lo && hi <= b;
+    }
+    crate::mem::mapped(lo, hi - lo)
+}
+
+/// Tests: the one range the made-up memory counts as mapped.
+#[cfg(test)]
+static TEST_MAPPED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Frees entered into the freed set, and those counted without a range, by reason and by heap object (the first 64 heaps).
+static ENTERED: AtomicU64 = AtomicU64::new(0);
+static NO_RANGE_BY_KIND: [AtomicU64; NO_RANGE_KINDS] = [const { AtomicU64::new(0) }; NO_RANGE_KINDS];
+static NO_RANGE_BY_HEAP: Mutex<BTreeMap<u64, [u64; NO_RANGE_KINDS]>> = Mutex::new(BTreeMap::new());
+const NO_RANGE_HEAPS_MAX: usize = 64;
+
+fn no_range(heap: u64, why: NoRange) {
+    NO_RANGE_BY_KIND[why.index()].fetch_add(1, Ordering::Relaxed);
+    let mut m = NO_RANGE_BY_HEAP.lock();
+    if m.len() >= NO_RANGE_HEAPS_MAX && !m.contains_key(&heap) {
+        return;
+    }
+    m.entry(heap).or_insert([0; NO_RANGE_KINDS])[why.index()] += 1;
+}
+
+/// The freed set's intake in one text: ranges entered, frees counted without a range by reason, and by heap object.
+fn intake_text() -> String {
+    let kinds: Vec<String> = NO_RANGE_NAMES.iter().zip(NO_RANGE_BY_KIND.iter()).map(|(n, c)| format!("{n}={}", c.load(Ordering::Relaxed))).collect();
+    let heaps: Vec<String> = NO_RANGE_BY_HEAP
+        .lock()
+        .iter()
+        .map(|(h, c)| format!("{h:#x}:[{}]", NO_RANGE_NAMES.iter().zip(c.iter()).filter(|(_, n)| **n > 0).map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" ")))
+        .collect();
+    format!("freed_set_entered={} no_range[{}] by_heap[{}]", ENTERED.load(Ordering::Relaxed), kinds.join(" "), heaps.join(" "))
 }
 
 fn not_in_use(heap: u64, ptr: u64, hdr: u64, via: Via, c: [u64; 3]) {
@@ -453,7 +565,16 @@ extern "sysv64" fn alloc_epilogue(regs: *const u64, _index: u32) {
     }
     let size = rd(r[5].wrapping_sub(0x40)).unwrap_or(0);
     // The block handed out is no longer a freed one: its header's size, or the size asked for if that is larger.
-    freed_clear(ptr.wrapping_sub(0x10), ptr.saturating_add(block_size(ptr).max(size)));
+    // (a block whose header fails the bounds clears only what the asked size covers within the mappings; it is a counted refusal)
+    match block_extent(ptr, header(ptr), &owner_span) {
+        Ok((lo, hi)) => freed_clear(lo, hi),
+        Err(why) => {
+            no_range(h, NoRange::Refused(why));
+            if size > 0 && size < 1 << 32 && owner_span(ptr.wrapping_sub(0x10), ptr.saturating_add(size)) {
+                freed_clear(ptr.wrapping_sub(0x10), ptr.saturating_add(size));
+            }
+        }
+    }
     if h == heap || h.wrapping_sub(0x20) == heap {
         let c = callers(rd(r[5].wrapping_add(8)).unwrap_or(0), rd(r[5]).unwrap_or(0));
         // The span recorded is the larger of the block's header size and the size asked for, so that a later search for a block that
@@ -497,19 +618,10 @@ extern "sysv64" fn deleter_free(regs: *const u64, _index: u32) {
     let size = block_size(ptr);
     event(EV_DELETER, ptr, size, FLUSH_SLOT.load(Ordering::Relaxed), FLUSH_VALUE.load(Ordering::Relaxed), FLUSH_EXPECT.load(Ordering::Relaxed));
     DELETING.with(|d| d.set((ptr, seq)));
-    // Memory the freed set already holds as freed (no hooked alloc since) is freed again here: a second free, named at once.
-    let (lo, hi) = (ptr.wrapping_sub(0x10), ptr.saturating_add(size));
-    if hi > lo && lo >= 0x1_0000 && overlap(&FREED.lock(), lo, hi).is_some() {
-        double_free_line(format!(
-            "the deferred deleter (flush {seq}, thread {}, flip {}) frees {ptr:#x} (size {size:#x}) which the freed set already holds as freed: {}",
-            thread_id(),
-            flip(),
-            freed_overlap_text(lo, hi)
-        ));
-    }
-    // The deleter's queue is the memory's last owner's free whichever allocator the pointer goes back to: it is recorded as freed here
-    // (a pointer that is no 8-aligned heap block has no size and is not).
-    freed_note(ptr.wrapping_sub(0x10), ptr.saturating_add(size), 0, Via::Deleter(seq));
+    // The deleter does not say which allocator the pointer goes back to (the free path at eboot+0x7fa5a7 picks it from a table), so
+    // this record has no heap whose header layout is known and no size: it is counted under heap object 0 and enters no range. If
+    // the pointer goes to a heap of the probed class, that heap's free (`free_entry`) enters the range from its own header.
+    no_range(0, NoRange::Deleter);
 }
 
 /// The hooks at the two flush call sites: rbx the render backend, its lock at `+0x920` held.
@@ -762,6 +874,7 @@ fn freed_note(lo: u64, hi: u64, heap: u64, via: Via) {
         return;
     }
     m.insert(lo, f);
+    ENTERED.fetch_add(1, Ordering::Relaxed);
 }
 
 fn freed_clear(lo: u64, hi: u64) {
@@ -831,7 +944,7 @@ fn uaf_check(start: u64, end: u64, slot: usize, kind: u8, value: u64) {
 
 /// The summary a fault report and the end-of-boot row carry.
 pub fn uaf_summary() -> String {
-    format!("uaf_hits={} uaf_lines_logged={} (cap {UAF_LINES_MAX}) freed_set_dropped={}", UAF_HITS.load(Ordering::Relaxed), UAF_LOGGED.load(Ordering::Relaxed).min(UAF_LINES_MAX), FREED_DROPPED.load(Ordering::Relaxed))
+    format!("uaf_hits={} uaf_lines_logged={} (cap {UAF_LINES_MAX}) freed_set_dropped={} {}", UAF_HITS.load(Ordering::Relaxed), UAF_LOGGED.load(Ordering::Relaxed).min(UAF_LINES_MAX), FREED_DROPPED.load(Ordering::Relaxed), intake_text())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1776,6 +1889,36 @@ mod tests {
         assert!(t.contains("made_others_wait_ms=12 waits=2"), "{t}");
     }
 
+    /// A freed range comes only from a header the heap's layout allows: boot 8's bad words, whatever their low bits, enter nothing.
+    #[test]
+    fn a_freed_range_needs_a_header_the_layout_allows() {
+        let mapped = |lo: u64, hi: u64| 0x1000_0000 <= lo && hi <= 0x1000_0000 + 0x10_0000;
+        let ptr = 0x1000_4000u64;
+        // A block in use of 0x80 bytes: header 0x10 before the user pointer to the end of the user area.
+        assert_eq!(block_extent(ptr, Some(0x81), &mapped), Ok((ptr - 0x10, ptr + 0x80)));
+        // The tail flag (0x4) does not change the size.
+        assert_eq!(block_extent(ptr, Some(0x85), &mapped), Ok((ptr - 0x10, ptr + 0x80)));
+        assert_eq!(block_extent(ptr, Some(MIN_BLOCK | 1), &mapped), Ok((ptr - 0x10, ptr + MIN_BLOCK)));
+        assert_eq!(block_extent(ptr, Some(0x20 | 1), &mapped), Err(Refusal::SizeBelowMin));
+        // Boot 8's bad words as they stood (in-use bit clear) and with the bit set: none enters.
+        for w in [0xf_0000_0008u64, 0xff_00ff_00ff_00f8, 0x0] {
+            assert!(block_extent(ptr, Some(w), &mapped).is_err(), "{w:#x}");
+            assert!(block_extent(ptr, Some(w | 1), &mapped).is_err(), "{:#x}", w | 1);
+        }
+        assert_eq!(block_extent(ptr, Some(0xf_0000_0008), &mapped), Err(Refusal::NotInUse));
+        assert_eq!(block_extent(ptr, Some(0xf_0000_0009), &mapped), Err(Refusal::SizePastMapping));
+        assert_eq!(block_extent(ptr, Some(0xff_00ff_00ff_00f9), &mapped), Err(Refusal::SizePastMapping));
+        assert_eq!(block_extent(ptr, Some(0x1), &mapped), Err(Refusal::SizeBelowMin));
+        assert_eq!(block_extent(ptr, Some(0x0), &mapped), Err(Refusal::NotInUse));
+        // A size that wraps the address space, an unreadable header, a pointer that is not 8-aligned user memory.
+        assert_eq!(block_extent(u64::MAX - 7, Some(0x1000 | 1), &mapped), Err(Refusal::SizePastMapping));
+        assert_eq!(block_extent(ptr, None, &mapped), Err(Refusal::HeaderUnreadable));
+        assert_eq!(block_extent(ptr + 4, Some(0x81), &mapped), Err(Refusal::HeaderUnreadable));
+        assert_eq!(block_extent(0x100, Some(0x81), &mapped), Err(Refusal::HeaderUnreadable));
+        // A block that starts in the mapping and ends past it.
+        assert_eq!(block_extent(0x1000_0000 + 0x10_0000 - 0x40, Some(0x80 | 1), &mapped), Err(Refusal::SizePastMapping));
+    }
+
     /// The hook handlers on made-up registers and a made-up render backend: what each one stores.
     #[test]
     fn the_hooks_store_what_the_diagnosis_names() {
@@ -1783,6 +1926,7 @@ mod tests {
         let mut mem = vec![0u64; 0x1000];
         let base = mem.as_mut_ptr() as u64;
         let at = |i: usize| base + 8 * i as u64;
+        *TEST_MAPPED.lock() = Some((base, base + 8 * 0x1000));
         let heap = at(0x800);
         HEAP.store(heap, Ordering::SeqCst);
         // A render backend at mem[0x100..]: slot 1, its frame-done word at mem[0x50], expected 9, the deleter object 0x7700.
@@ -1868,13 +2012,28 @@ mod tests {
         regs[6] = 0x1234;
         free_entry(regs.as_ptr(), 0);
         assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1);
-        // The deleter freeing a block the freed set already holds as freed (the first deleter free above recorded `user`).
+        // The free of `user` above (header 0x81: size 0x80, in use) entered the freed set with its header's size.
+        assert_eq!(overlap(&FREED.lock(), user, user + 1).map(|e| (e.0, e.1.end)), Some((user - 0x10, user + 0x80)));
+        // The deleter's record names no allocator: counted under heap object 0, enters no range, and is no double free.
+        let d0 = NO_RANGE_BY_KIND[0].load(Ordering::Relaxed);
         let mut regs = [0u64; 16];
         regs[14] = at(0x20);
         deleter_free(regs.as_ptr(), 0);
-        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1, "the first deleter free of the block is no second free");
         deleter_free(regs.as_ptr(), 0);
-        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 2);
-        assert!(NOT_IN_USE_TEXT.lock().last().unwrap().contains("which the freed set already holds as freed"));
+        assert_eq!(NO_RANGE_BY_KIND[0].load(Ordering::Relaxed), d0 + 2);
+        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1, "the deleter's record is no second free");
+        assert!(NO_RANGE_BY_HEAP.lock().get(&0).is_some_and(|c| c[0] >= 2));
+        // A free whose header is not in use enters nothing: counted as a refusal under its heap.
+        let n0 = NO_RANGE_BY_KIND[2].load(Ordering::Relaxed);
+        let loose2 = at(0x600);
+        mem[0x5ff] = 0x80 | 4;
+        regs[6] = loose2;
+        regs[7] = heap;
+        regs[4] = at(0x30) - 0xd8;
+        regs[5] = at(0x40);
+        free_entry(regs.as_ptr(), 0);
+        assert_eq!(NO_RANGE_BY_KIND[2].load(Ordering::Relaxed), n0 + 1);
+        assert!(overlap(&FREED.lock(), loose2, loose2 + 1).is_none());
+        *TEST_MAPPED.lock() = None;
     }
 }

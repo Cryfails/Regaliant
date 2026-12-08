@@ -343,7 +343,10 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         _ => None,
     };
     host.set_inflate_tap(step.as_ref().map(|(_, s)| s.tap()));
+    // The host's block memory takes the same inflate (the walk's first reads of a block then inflate nothing).
+    host.set_adopt_inflated(true);
     let session = issue::Session::new(&host, &frames, consumers);
+    host.set_adopt_inflated(false);
     host.set_inflate_tap(None);
     let mut session = session.map_err(|e| format!("native issue: {e}"))?;
     if let Some((first, step)) = step {

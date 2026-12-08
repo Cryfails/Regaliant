@@ -1282,6 +1282,7 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, 
     }
     let len_of = |g: usize| jobs[users[g][0]].len as u64;
     let tap = host.inflate_tap();
+    let adopt = host.adopt_index();
     let c = ctx();
     let (staging, staging_mem, ptr) = c.host_buffer(CHUNK, vk::BufferUsageFlags::TRANSFER_SRC)?;
     unsafe {
@@ -1315,11 +1316,14 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, 
                     return Err(format!("upload: block {:#x} of {} bytes does not fit the {CHUNK}-byte staging buffer", job.addr, job.len));
                 }
                 let stage = StageBytes(ptr);
-                // Each distinct block is inflated once, straight into the staging. The tap (the replay's mapped copy of the frame, filled
-                // from this same inflate) is handed the bytes; the upload never reads from it.
+                // Each distinct block is inflated once, straight into the staging, and from the same inflate into the host's block memory
+                // and the tap (the replay's mapped copy of the frame); the upload never reads from either.
                 let lost = save.inflate_each(&distinct[i..j], |k, d| {
                     if d.len() as u64 == len_of(i + k) {
                         unsafe { std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len()) }
+                        if let Some(ix) = &adopt {
+                            host.adopt_block(ix, distinct[i + k], d);
+                        }
                         if let Some(t) = &tap {
                             t(distinct[i + k], d);
                         }

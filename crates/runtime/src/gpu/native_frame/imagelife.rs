@@ -295,13 +295,18 @@ impl ImageLife {
         }
         st.held[slot].insert(image, Held { state: after, aspect });
         st.born.insert(image);
-        let l = st.last.entry(image).or_default();
-        if l.value[slot] != value {
-            l.value[slot] = value;
-            l.wrote &= !(1 << slot);
+        let wrote = writes(u);
+        {
+            let l = st.last.entry(image).or_default();
+            if l.value[slot] != value {
+                l.value[slot] = value;
+                l.wrote &= !(1 << slot);
+            }
+            if wrote {
+                l.wrote |= 1 << slot;
+            }
         }
-        if writes(u) {
-            l.wrote |= 1 << slot;
+        if wrote {
             st.image_writer[slot] = st.image_writer[slot].max(value);
         }
         Ok(step)
@@ -721,7 +726,8 @@ mod tests {
         fn word_in(line: &str, name: &str) -> bool {
             let bytes = line.as_bytes();
             let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-            line.match_indices(name).any(|(i, _)| (i == 0 || !ident(bytes[i - 1])) && bytes.get(i + name.len()).is_none_or(|&c| !ident(c)))
+            // (A name after a dot is a method or field of something else: `io.rec.cmd()` is not a use of a binding `cmd`.)
+            line.match_indices(name).any(|(i, _)| (i == 0 || (!ident(bytes[i - 1]) && bytes[i - 1] != b'.')) && bytes.get(i + name.len()).is_none_or(|&c| !ident(c)))
         }
         // `let cb = ....cmd();` -> "cb"
         fn binding(line: &str) -> Option<&str> {

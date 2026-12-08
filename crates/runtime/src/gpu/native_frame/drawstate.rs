@@ -150,6 +150,40 @@ fn stencil_op_name(sel: u32) -> &'static str {
     }
 }
 
+/// The one Vulkan reference of a face (`VkStencilOpState::reference`), or `None` when no single value serves: the compare reads
+/// `test_val` (TESTVAL) and the REPLACE operations write `op_val` (OPVAL, REPLACE_OP), `test_val` (REPLACE_TEST) or 0xFF (`ones`:
+/// ONES and the logic operations that set bits).
+///
+/// The Vulkan specification (fragops, Stencil Test) compares `reference & compareMask` with `stored & compareMask`, and a
+/// REPLACE stores `reference` and then the write mask picks the bits that change (`value & writeMask | stored & !writeMask`). So
+/// one reference serves when, on the bits that both masks have, the value the compare reads and the value the replace writes
+/// agree; the bits only the compare mask has come from the test value, the bits only the write mask has from the replace
+/// value, and the bits neither has are unused. Two replace values must agree on the write mask's bits. Pure: a few bit
+/// operations.
+fn stencil_reference(test_val: u32, op_val: u32, compare_mask: u32, write_mask: u32, test_reads: bool, uses: &[ReplaceRef], ones: bool) -> Option<u32> {
+    let mut replace: Option<u32> = ones.then_some(0xFF);
+    for u in uses {
+        let v = match u {
+            ReplaceRef::None => continue,
+            ReplaceRef::Test => test_val,
+            ReplaceRef::Op => op_val,
+        };
+        match replace {
+            Some(prev) if (prev ^ v) & write_mask != 0 => return None,
+            Some(_) => {}
+            None => replace = Some(v),
+        }
+    }
+    let mut reference = replace.unwrap_or(test_val) & 0xFF;
+    if test_reads {
+        reference = reference & !compare_mask | test_val & compare_mask;
+        if replace.is_some_and(|r| (r ^ reference) & write_mask != 0) {
+            return None;
+        }
+    }
+    Some(reference)
+}
+
 /// A bitwise logic stencil operation (`StencilOp` selectors 10..15: AND, OR, XOR, NAND, NOR, XNOR) as the Vulkan operation and
 /// write mask that leave the same buffer: `(operation, the write mask it needs, whether it writes the reference 0xFF)`, or `None`
 /// for a NAND or NOR whose operand has some bits of the write mask set and some clear (the bits then need two different
@@ -201,7 +235,7 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
     let can_pass = func & 7 != 0;
     let reach = [can_fail, can_pass, can_pass && depth_can_fail];
     let mut mapped = [vk::StencilOp::KEEP; 3];
-    let mut uses: [ReplaceRef; 4] = [ReplaceRef::None; 4];
+    let mut uses: [ReplaceRef; 3] = [ReplaceRef::None; 3];
     let mut ones = false;
     let write_mask = (refmask >> 16) & 0xFF;
     // The write mask each operation that changes the buffer needs (Vulkan has one write mask for the face): the face's own for
@@ -249,22 +283,13 @@ fn face(ops: u32, func: u32, refmask: u32, depth_can_fail: bool) -> Result<Stenc
         Some(_) => return Err(refusal::STENCIL_LOGIC_MASKS),
         None => write_mask,
     };
+    let compare_mask = (refmask >> 8) & 0xFF;
     // (A compare that reads the reference: neither ALWAYS nor NEVER.)
-    if !matches!(func & 7, 0 | 7) {
-        uses[3] = ReplaceRef::Test;
-    }
-    let mut reference = tables::stencil_reference((refmask & 0xFF) as u8, (refmask >> 24) as u8, &uses).map_err(|_| refusal::STENCIL_REFERENCE_DIFFERS)?;
-    // ONES writes 0xFF through the one reference: it is that reference when nothing else reads or writes one, and a conflict
-    // with the test or replace value otherwise.
-    if ones {
-        if uses.iter().any(|u| *u != ReplaceRef::None) && reference != 0xFF {
-            return Err(refusal::STENCIL_REFERENCE_DIFFERS);
-        }
-        reference = 0xFF;
-    }
+    let test_reads = !matches!(func & 7, 0 | 7);
+    let reference = stencil_reference(refmask & 0xFF, refmask >> 24, compare_mask, write_mask, test_reads, &uses, ones).ok_or(refusal::STENCIL_REFERENCE_DIFFERS)?;
     Ok(StencilWords {
         ops: (mapped[0], mapped[1], mapped[2], cmp),
-        compare_mask: (refmask >> 8) & 0xFF,
+        compare_mask,
         write_mask,
         reference: u32::from(reference),
     })
@@ -472,7 +497,7 @@ pub fn stencil_ops_commute(state: &crate::gpu::native_pass::direct::part::EmitSt
     }
     // The operations that change the buffer: (operation, write mask, the value a REPLACE writes).
     let changing = faces.iter().filter(|&&(_, _, write_mask, _)| write_mask & 0xFF != 0).flat_map(|&(ops, _, write_mask, reference)| {
-        [ops.0, ops.1, ops.2].into_iter().filter(|&op| op != S::KEEP).map(move |op| (op, write_mask & 0xFF, reference & 0xFF))
+        [ops.0, ops.1, ops.2].into_iter().filter(|&op| op != S::KEEP).map(move |op| (op, write_mask & 0xFF, reference & write_mask & 0xFF))
     });
     let ops: Vec<(S, u32, u32)> = changing.collect();
     if ops.iter().all(|&(op, mask, _)| matches!(op, S::INCREMENT_AND_WRAP | S::DECREMENT_AND_WRAP) && mask == 0xFF) {
@@ -908,9 +933,9 @@ mod tests {
             (8, Ok(S::INCREMENT_AND_WRAP)),
             (9, Ok(S::DECREMENT_AND_WRAP)),
             // The logic operations (operand 5 on write mask 0xFF): AND, XOR and XNOR map with a narrower write mask; OR writes the
-            // reference 0xFF, which the LESS compare's test value 5 contradicts; NAND and NOR with a mixed operand are named.
+            // reference 0xFF on its 5 bits, which the LESS compare (compare mask 0) does not read; NAND and NOR with a mixed operand are named.
             (10, Ok(S::ZERO)),
-            (11, Err(refusal::STENCIL_REFERENCE_DIFFERS)),
+            (11, Ok(S::REPLACE)),
             (12, Ok(S::INVERT)),
             (13, Err("stencil_op_unsupported:nand")),
             (14, Err("stencil_op_unsupported:nor")),
@@ -1022,6 +1047,23 @@ mod tests {
         // Equal values are one reference.
         let same = (5 << 24) | (0xFF << 16) | (0xFF << 8) | 5;
         assert_eq!(stencil(1 | (1 << 8), sctl(0, 4, 0), same, 0, true, false).unwrap()[0].reference, 5);
+    }
+
+    #[test]
+    fn the_reference_serves_a_compare_and_a_replace_on_the_bits_each_reads() {
+        // LESS (compare mask 0x0F, reads TESTVAL 0x35) and REPLACE_OP (write mask 0xF0, OPVAL 0xA9): the compare reads the low
+        // nibble 5, the replace writes the high nibble A: one reference 0xA5 serves both.
+        let refm = (0xA9 << 24) | (0xF0 << 16) | (0x0F << 8) | 0x35;
+        let f = stencil(1 | (1 << 8), sctl(0, 4, 0), refm, 0, true, false).unwrap();
+        assert_eq!((f[0].reference, f[0].compare_mask, f[0].write_mask), (0xA5, 0x0F, 0xF0));
+        // The masks overlap on 0x0C, where the compare reads 5 (0101: 0100 under the mask) and the replace writes 9 (1001: 1000):
+        // they disagree.
+        let refm = (0xA9 << 24) | (0xFC << 16) | (0x0F << 8) | 0x35;
+        assert_eq!(stencil(1 | (1 << 8), sctl(0, 4, 0), refm, 0, true, false), Err(refusal::STENCIL_REFERENCE_DIFFERS));
+        // Two replace values (OPVAL and TESTVAL) that differ only outside the write mask are one.
+        let refm = (0x51 << 24) | (0x0F << 16) | (0xFF << 8) | 0xA1;
+        let f = stencil(1 | (7 << 8), sctl(0, 4, 3), refm, 0, true, true).unwrap();
+        assert_eq!(f[0].write_mask, 0x0F);
     }
 
     #[test]

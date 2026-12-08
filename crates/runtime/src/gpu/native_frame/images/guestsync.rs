@@ -606,6 +606,7 @@ mod tests {
             last: None,
             bound_writer: None,
             pending: Vec::new(),
+            deferred: Vec::new(),
             filled: (0, levels - 1),
             metadata: false,
             touched: 0,

@@ -2200,9 +2200,9 @@ pub struct DrawLane {
     last: Option<(vk::CommandBuffer, EmitState)>,
     #[cfg(feature = "loop-watchdog")]
     wd: WatchdogBook,
-    /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
-    /// image store: `ImageStore::refused_write`).
-    stored: Vec<u64>,
+    /// The T#s of the images the last prepared draw's stages store to (a refused draw names them to the image store:
+    /// `ImageStore::refused_write_levels`, by the levels and layers each T# reaches).
+    stored: Vec<[u32; 8]>,
     /// The start holes already named in this frame (surface, name): a surface's holes are named once.
     named: BTreeSet<(u64, String)>,
     /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
@@ -2591,7 +2591,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
-                cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.images.refused_write_levels(t.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
@@ -2863,7 +2863,10 @@ impl DrawLane {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
-                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    // The levels and layers the T# reaches (a store names its level from the T#'s base level, and a mip store up to its
+                    // last level: RDNA2 ISA, image instructions), as a refused dispatch's store is named.
+                    let d = Tsharp::decode(&w);
+                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
@@ -3161,7 +3164,7 @@ impl DrawLane {
                         continue;
                     }
                     if let Ok(t) = io.storage_texture(res) {
-                        self.stored.push(Tsharp::decode(&t).base);
+                        self.stored.push(t);
                     }
                 }
             }
@@ -4158,7 +4161,8 @@ impl DrawLane {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
-                        cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
+                        let level = Tsharp::decode(&t).base_level;
+                        cx.images.mark_written_levels(s.base, level, level, super::images::texture_layers(&t));
                     }
                 }
             }
@@ -4735,8 +4739,9 @@ impl DrawConsumer for DrawLane {
                 let reasons = cx.unrun.is_replay().then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
                 self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
-                for base in std::mem::take(&mut self.stored) {
-                    cx.images.refused_write(base);
+                for t in std::mem::take(&mut self.stored) {
+                    let d = Tsharp::decode(&t);
+                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&t));
                 }
                 // A stage that did not prepare names its cause (`stage_prepare_failed:<detail>`); the verdict keeps the name.
                 let mut h = match self.stages.last_refusal() {

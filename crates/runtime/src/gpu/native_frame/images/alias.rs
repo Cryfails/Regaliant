@@ -311,6 +311,7 @@ mod tests {
             last: None,
             bound_writer: None,
             pending: Vec::new(),
+            deferred: Vec::new(),
             filled: (0, levels - 1),
             metadata: false,
             touched: 0,
@@ -558,6 +559,61 @@ mod tests {
         s.ledger.attempted.remove(&(A, 2));
         s.surfaces.get_mut(&A).unwrap().native_made = true;
         assert_eq!(s.marks_at_creation(b), Some(Marks::Whole));
+        done(s);
+    }
+
+    /// A store-only view owns none of the holes of the old bytes it makes the image over: every one is deferred, but the refusal of
+    /// a surface whose layout is not known (about where its bytes lie). A view that reads names every one now, as it did.
+    #[test]
+    fn a_store_only_maker_defers_every_hole_of_the_old_bytes() {
+        let names = || vec![name::TEXTURE_DCC.to_string(), hole::READ_BEFORE_WRITE.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string(), "layout_refused".to_string()];
+        assert_eq!(defer_start_holes(names(), false, Some("layout_refused")), (names(), Vec::new()));
+        let (now, held) = defer_start_holes(names(), true, Some("layout_refused"));
+        assert_eq!(now, vec!["layout_refused".to_string()]);
+        assert_eq!(held, vec![name::TEXTURE_DCC.to_string(), hole::READ_BEFORE_WRITE.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()]);
+        assert_eq!(defer_start_holes(names(), true, None), (Vec::new(), names()));
+        assert_eq!(defer_start_holes(Vec::new(), true, None), (Vec::new(), Vec::new()));
+    }
+
+    /// The deferred holes are named by the first read that reaches a (level, layer) the ledger finds unproven, once; a read of
+    /// what a recorded write covers names nothing, and an image that has none deferred is not asked.
+    #[test]
+    fn a_read_names_the_deferred_holes_only_where_the_ledger_finds_it_unproven() {
+        let held = || vec![hole::READ_BEFORE_WRITE.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()];
+        let make = || {
+            let mut s = NativeImages::new();
+            let mut e = entry(A, chain(), 4, 2, Made::Texture);
+            e.created_holes = true;
+            e.deferred = held();
+            s.surf_insert(A, e);
+            s.ledger.named.insert(A);
+            // The store-only view's command ran: level 0 of layer 0 is recorded.
+            s.ledger.record_levels(A, 0, 0, (0, 1));
+            s
+        };
+        // A read of the level the store wrote: proven, nothing named, the holes stay deferred.
+        let mut s = make();
+        assert_eq!(s.take_deferred_holes(A, A, 0, 0, (0, 1)), None);
+        assert_eq!(s.surfaces[&A].deferred, held());
+        // A read of a level no write covered: named once, and the ledger's refusal is the named one, as it was.
+        assert_eq!(s.unproven_contents(A, 1, 1, (0, 1)), Some((hole::READ_BEFORE_WRITE, 1)));
+        let (names, w, h) = s.take_deferred_holes(A, A, 0, 1, (0, 1)).expect("level 1 is unproven");
+        assert_eq!((names, w, h), (held(), 512, 512));
+        assert_eq!(s.take_deferred_holes(A, A, 0, 1, (0, 1)), None);
+        done(s);
+        // A layer no write covered.
+        let mut s = make();
+        assert!(s.take_deferred_holes(A, A, 0, 0, (0, 2)).is_some());
+        done(s);
+        // A refused writer of the level the store reached: the read is unproven by it.
+        let mut s = make();
+        s.ledger.refuse_levels(A, 0, 0, (0, 1));
+        assert!(s.take_deferred_holes(A, A, 0, 0, (0, 1)).is_some());
+        done(s);
+        // An image made by a read (nothing deferred): the question is not asked.
+        let mut s = make();
+        s.surfaces.get_mut(&A).unwrap().deferred.clear();
+        assert_eq!(s.take_deferred_holes(A, A, 1, 1, (0, 1)), None);
         done(s);
     }
 }

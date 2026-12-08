@@ -435,6 +435,23 @@ pub fn defer_dcc_hole(names: Vec<String>, defer: bool) -> Vec<String> {
     }
 }
 
+/// The holes a new texture made by a store-only view (`store_only`: a view that reads nothing) names for the command that makes
+/// it, and the ones it keeps for later reads: (named now, deferred). Every name of the frame-start contents is deferred, not
+/// only `texture_dcc`: the store reads none of the old bytes, so what they hold (a save hole, the texels the save could not
+/// bring in, a block a recorded fill or write changed) is not the storing command's hole. The image still has its holes
+/// (`created_holes`) and the ledger still proves per (level, layer): a read of a level or layer no recorded write covers is
+/// refused as it was, and names the deferred holes when it is made (`NativeImages::name_deferred_holes`). Vulkan, Memory Aliasing:
+/// writes through one alias make the contents of memory poison to the other alias; a store that reads nothing is the first
+/// access of the bytes it writes, and only a read of bytes it did not write sees the older contents. `layout_name`, the
+/// refusal of a surface whose layout is not known, stays named now: it is about where the image's bytes lie, not about what
+/// they held. Pure; no cost beyond the creation.
+pub fn defer_start_holes(names: Vec<String>, store_only: bool, layout_name: Option<&str>) -> (Vec<String>, Vec<String>) {
+    if !store_only {
+        return (names, Vec::new());
+    }
+    names.into_iter().partition(|n| Some(n.as_str()) == layout_name)
+}
+
 /// The refusal a view of an image whose levels `filled.0..=filled.1` were uploaded gets, or None when it may be made.
 /// `write`: the view is a storage view. `reads`: it also reads (a store-only view reads nothing). The levels checked are
 /// those the view reads: `base..=last` for a plain read, `base..=base` for a storage view that reads (it is one level),
@@ -1677,6 +1694,9 @@ struct Entry {
     bound_writer: Option<(u64, u64)>,
     /// A target's frame-start holes (names), not yet named: see the module doc.
     pending: Vec<String>,
+    /// A texture made by a store-only view: the frame-start hole names of its old bytes, not yet named (`defer_start_holes`).
+    /// The first read that reaches a (level, layer) the ledger finds unproven names them (`NativeImages::name_deferred_holes`).
+    deferred: Vec<String>,
     /// The mip levels (first, last) whose bytes were looked up in the save and uploaded: the creating T#'s view
     /// interval, or every level. A later T# of this base may only view levels inside it.
     filled: (u32, u32),
@@ -1759,9 +1779,9 @@ struct Staging {
 pub struct NativeImages {
     /// Test tool only (`--textures`): textures with unread T# bits are made instead of refused. Off in the store.
     pub lax_unread: bool,
-    /// The image being made is made by a store-only view (a view that reads nothing): its `texture_dcc` start hole is not a hole of
-    /// the storing command, only of a later read of what the store did not write (`defer_dcc_hole`).
-    defer_dcc: bool,
+    /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
+    /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
+    store_only_maker: bool,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -2316,7 +2336,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2560,6 +2580,7 @@ impl NativeImages {
                 let Some(e) = self.surfaces.get_mut(&base) else { return };
                 e.touched = frame_no;
                 e.pending.clear();
+                e.deferred.clear();
                 if t == Touch::KeepNamed {
                     e.pending.push(name::CARRY_INCOMPLETE.to_string());
                 }
@@ -2763,7 +2784,7 @@ impl NativeImages {
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
     fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
         let c = ctx();
-        let defer_dcc = std::mem::take(&mut self.defer_dcc);
+        let store_only = std::mem::take(&mut self.store_only_maker);
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
         let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
@@ -2884,19 +2905,25 @@ impl NativeImages {
         };
         let mut named_any = false;
         let mut unnamed: Vec<String> = Vec::new();
+        let mut deferred: Vec<String> = Vec::new();
         let pending = if p.made == Made::Texture {
-            // A texture is made by its first read: its holes are named now.
+            // A texture is made by its first read: its holes are named now. The holes of the old bytes of an image a store-only view
+            // makes are named by the first read that reaches what no recorded write covers (`defer_start_holes`); the ledger names
+            // `read_before_write` for such a read from the creation on, as it did when the hole was named here.
             named_any = !names.is_empty();
-            let names = defer_dcc_hole(names, defer_dcc);
+            let read_before_write = names.iter().any(|n| n == hole::READ_BEFORE_WRITE);
             if name_holes {
-                if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
+                let layout_name = p.layout.as_ref().err().map(|r| r.name());
+                let (now, held) = defer_start_holes(names, store_only, layout_name);
+                deferred = held;
+                if read_before_write {
                     self.ledger.named.insert(p.base);
                 }
-                for n in names {
+                for n in now {
                     io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
                 }
             } else {
-                unnamed = names;
+                unnamed = defer_dcc_hole(names, store_only);
             }
             Vec::new()
         } else if carry_dirty {
@@ -2923,6 +2950,7 @@ impl NativeImages {
                 last: None,
                 bound_writer: None,
                 pending,
+                deferred,
                 filled,
                 metadata: p.start_hole.is_some(),
                 touched: self.frame_no,
@@ -2948,6 +2976,29 @@ impl NativeImages {
             filled_with.is_some(),
             unnamed,
         ))
+    }
+
+    /// Names the deferred frame-start holes of the texture at `image` (made by a store-only view, `defer_start_holes`) once, when
+    /// a read of the levels `lo..=hi` and `layers` (through `key`) reaches a (level, layer) the ledger finds unproven: nothing
+    /// that ran wrote it and a refused or skipped writer or the hole pattern is what it holds. A read of what a recorded write
+    /// covers names nothing. Cost: nothing for an image with no deferred holes; for one, a ledger lookup per level and layer
+    /// of the read, once per bind of a read of it.
+    fn name_deferred_holes(&mut self, io: &mut Io<'_>, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let Some((names, w, h)) = self.take_deferred_holes(image, key, lo, hi, layers) else { return };
+        for n in names {
+            io.holes.hole(Hole { name: n, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w, h }), detail: None });
+        }
+    }
+
+    /// The deferred holes `name_deferred_holes` names (taken: each is named once) and the image's size, or None when the read
+    /// reaches only what the ledger proves or the image has none.
+    fn take_deferred_holes(&mut self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(Vec<String>, u32, u32)> {
+        let e = self.surfaces.get(&image)?;
+        if e.deferred.is_empty() || self.ledger.unproven_of(image, key, lo, hi, layers, e.holes(), e.incomplete).is_none() {
+            return None;
+        }
+        let e = self.surfaces.get_mut(&image)?;
+        Some((std::mem::take(&mut e.deferred), e.width, e.height))
     }
 
     /// Notes which other surfaces share guest bytes with the surface at `base` (its range against theirs): the base of a
@@ -3845,6 +3896,12 @@ impl NativeImages {
                 new.pending.push(n.clone());
             }
         }
+        // The image grown keeps the holes of its old bytes not yet named (they are the same bytes' holes).
+        for n in &old.deferred {
+            if !new.deferred.contains(n) {
+                new.deferred.push(n.clone());
+            }
+        }
         new.created_holes |= old.any_created_holes();
         new.native_made = old.native_made;
         new.stale = old.stale;
@@ -4029,6 +4086,7 @@ impl NativeImages {
                 e.filled = (0, e.levels.saturating_sub(1));
                 // The clear wrote every byte of the image: what another shape's writer left under it is gone.
                 e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
+                e.deferred.clear();
                 e.alias_holes.clear();
                 e.created_holes = !e.pending.is_empty();
                 e.incomplete = false;
@@ -4260,9 +4318,9 @@ impl NativeImages {
                 skip_layers: 0,
             };
             // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
-            self.defer_dcc = write && !reads;
+            self.store_only_maker = write && !reads;
             let made = self.create_reshaped(io, plan, unproven);
-            self.defer_dcc = false;
+            self.store_only_maker = false;
             made?;
             if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {
                 // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
@@ -4444,6 +4502,12 @@ impl ImageStore for NativeImages {
                 }
             }
         }
+        // A read of a texture a store-only view made names its deferred holes when it reaches what no recorded write covers.
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && self.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
+            let t = Tsharp::decode(tsharp);
+            let (lo, hi) = if write { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+            self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
+        }
         if !write && self.ledger.read_needs_name_of(image, s.base) {
             let (w, h) = self.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
             let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
@@ -4598,6 +4662,7 @@ impl ImageStore for NativeImages {
                     unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
+                    e.deferred.clear();
                     e.created_holes = false;
                     e.alias_holes.clear();
                     e.incomplete = false;

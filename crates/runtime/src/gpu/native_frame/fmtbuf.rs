@@ -17,7 +17,9 @@
 //!   the `B8G8R8A8` format. A value of 2 or 3 selects nothing the ISA table defines and a store applies no swizzle the ISA
 //!   defines: those stay `buffer_swizzle_unsupported`. An instruction that names its own format (MTBUF) has the identity DST_SEL
 //!   (RDNA 2 ISA, Table 31: "TBUFFER_LOAD_FORMAT_*  instruction  identity"), whatever the V# says;
-//! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is `buffer_swizzled_addressing`.
+//! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is served (round 9) by the translated accesses' swizzled side
+//!   where the stage reads its buffers by address (`swizzled_bytes` for its bound); `buffer_swizzled_addressing` stays for a stage with no
+//!   address block.
 //!
 //! The device's own limits (`maxTexelBufferElements`, the texel buffer offset alignment, `maxVertexInputAttributeOffset`,
 //! `maxVertexInputBindingStride`) and the format's feature flags are checked against the same function's output by the callers.
@@ -45,12 +47,17 @@ use rdna::translate::NumClass;
 ///   (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER is not a feature the specification requires of a block format).
 /// * `buffer_swizzle_unsupported`, a DST_SEL of 2 or 3, which "0=0, 1=1, 4=R, 5=G, 6=B, 7=A" (Table 37, Dst_sel) does not define, and a swizzle
 ///   on a store (the ISA gives the store-format instructions no text on what DST_SEL does to the data written).
-/// * `buffer_swizzled_addressing`, `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (Table 33, Table 37; "Swizzled Buffer Addressing": `buffer_offset =
-///   (index_msb * stride + offset_msb * element_size) * index_stride + index_lsb * element_size + offset_lsb`, `index = vgpr_index +
-///   thread_id[5:0]` with ADD_TID, "element_size ... fixed at 4 bytes", index stride 8, 16, 32 or 64, "requires Dword-aligned accesses", "STRIDE
-///   must be a multiple of element_size"). The address is defined, and a native engine serves it by computing it in the raw access; this
-///   file's raw route computes `at * element size` only, so a swizzled V# stays named (not yet built: it needs the thread id, the index
-///   stride and the V# stride in the bind block and one dword access per dword of the element, each at its own swizzled address).
+/// * `buffer_swizzled_addressing` (round 9: SERVED where the stage reads its buffers by address; the name stays for a stage with no address
+///   block): `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (Table 33, Table 37; "Swizzled Buffer Addressing": `buffer_offset = (index_msb * stride +
+///   offset_msb * element_size) * index_stride + index_lsb * element_size + offset_lsb`, `index = vgpr_index + thread_id[5:0]` with ADD_TID,
+///   "element_size ... fixed at 4 bytes", index stride 8, 16, 32 or 64, "requires Dword-aligned accesses", "STRIDE must be a multiple of
+///   element_size"). The address entry's kind word carries the V#'s layout (`swizzle_kind`), every buffer access of the translation takes the
+///   swizzled address on the lanes whose word says so (`rdna::translate::mem::swz_branch`: one uniform branch, no variant of the program), and
+///   the bound is `swizzled_bytes`. Still named: `buffer_swizzled_scalar` (a scalar memory read: "Scalar memory read does not support swizzled
+///   buffers", 8.1.5), `buffer_swizzled_stride` (a stride that is not a multiple of 4), `buffer_swizzled_bounds_undecided` (OOB_SELECT 3 where
+///   the ISA and Mesa differ and the program's reach does not put every access in range under both: see `swizzled_bytes`), `buffer_add_tid_raw_units`
+///   (ADD_TID without SWIZZLE_ENABLE under OOB_SELECT 3: the ISA's two tables give NumRecords two units) and `buffer_add_tid_wave64` (ADD_TID
+///   in a 64-lane wave, whose thread id this engine's 32-lane subgroup does not give).
 /// * `texel_stride_not_element` and `texel_offset_not_element` (round 8: SERVED by rule for every format with a raw layout, the raw route by
 ///   byte position): a stride or constant offset that is not a whole number of elements puts an element at a byte the view's elements do
 ///   not reach. The ISA's address is `stride * index + offset` in bytes (RDNA 2 ISA 8.1, Table 37 "Stride", and "else linear (stride *
@@ -315,7 +322,9 @@ impl Mapped {
 }
 
 /// A V# in AMD's swizzled layout (`ADD_TID_ENABLE`, word 3 bit 23; `SWIZZLE_ENABLE`, word 1 bit 31; RDNA 2 ISA, Table 37, "Swizzle
-/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear"): refused by name, not emulated.
+/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear"). Served (round 9) where the stage reads its buffers by
+/// address, by the translated accesses' own swizzled side (`rdna::translate::mem::swz_branch`, the V#'s `swizzle_kind` in the address entry);
+/// `buffer_swizzled_addressing` is what a stage with no address block still says (and a scalar read `buffer_swizzled_scalar`).
 pub fn swizzled(v: &crate::gpu::desc::Vsharp) -> bool {
     v.add_tid || v.swizzle_en()
 }

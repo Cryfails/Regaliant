@@ -131,7 +131,23 @@ fn program_in(store: bool, case: &Case, vertex: bool) -> Prog {
         let fp = rdna::translate::fmtplan::format_plan(&code, &plan, true).expect("a format plan");
         assert_eq!((fp.attrs.len(), fp.texels.len()), (1, 0), "{fp:?}");
     }
-    let spec = Spec {
+    let resources = plan
+        .resources
+        .iter()
+        .map(|r| match r.kind {
+            ResKind::Buffer if r.formatted => ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0xFAC },
+            _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+        })
+        .collect();
+    let spec = base_spec(vertex, resources);
+    let out = tr::translate(&code, &plan, &spec).expect("the program translates");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    Prog { spirv: out.spirv, plan, fmt, plain }
+}
+
+/// The spec every test program is translated with (bindless, by address; the stage is the vertex stage or compute, 32 lanes).
+fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
+    Spec {
         stage: if vertex { Stage::Vertex } else { Stage::Compute },
         user_sgprs: 10,
         user_base: 0,
@@ -144,14 +160,7 @@ fn program_in(store: bool, case: &Case, vertex: bool) -> Prog {
         mrt: [MrtSpec::default(); 8],
         cs_local_size: [32, 1, 1],
         cs_rsrc2: 0,
-        resources: plan
-            .resources
-            .iter()
-            .map(|r| match r.kind {
-                ResKind::Buffer if r.formatted => ResSpec::Buffer { format: tr::FORMAT_NATIVE, dst_sel: 0xFAC },
-                _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
-            })
-            .collect(),
+        resources,
         binding_base: 0,
         probe: None,
         dump: None,
@@ -195,10 +204,7 @@ fn program_in(store: bool, case: &Case, vertex: bool) -> Prog {
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: false,
-    };
-    let out = tr::translate(&code, &plan, &spec).expect("the program translates");
-    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-    Prog { spirv: out.spirv, plan, fmt, plain }
+    }
 }
 
 /// What one dispatch is given.
@@ -215,6 +221,8 @@ struct Run<'a> {
     bind_word: u32,
     /// The value of user SGPR 8 (the SOFFSET of a case that has one).
     soff: u32,
+    /// The formatted resource's address entry kind word (`fmtbuf::swizzle_kind`: 0 for a V# in the linear layout).
+    kind: u32,
 }
 
 /// Runs 32 lanes of the program once.
@@ -243,7 +251,7 @@ fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
     d[ai + 1] = (zero.addr >> 32) as u32;
     let entry = |res: usize| ai + tr::ADDR_HEADER_DWORDS as usize + tr::ADDR_INFO_DWORDS as usize * res;
     let (fa, pa) = (r.data.addr + r.base, r.plain.addr);
-    d[entry(r.prog.fmt)..entry(r.prog.fmt) + 5].copy_from_slice(&[fa as u32, (fa >> 32) as u32, r.len as u32, u32::MAX, 0]);
+    d[entry(r.prog.fmt)..entry(r.prog.fmt) + 5].copy_from_slice(&[fa as u32, (fa >> 32) as u32, r.len as u32, u32::MAX, r.kind]);
     d[entry(r.prog.plain)..entry(r.prog.plain) + 5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, r.plain.size as u32, u32::MAX, 0]);
     let bind = (tr::bind_info_offset(plan) + tr::BIND_INFO_DWORDS * r.prog.fmt as u32) as usize;
     d[bind] = 0;
@@ -339,13 +347,9 @@ fn pattern(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// The element's bits as an integer, little endian (an element is at most 16 bytes).
-fn element(bytes: &[u8], at: usize, n: usize) -> u128 {
-    let mut v = 0u128;
-    for (i, b) in bytes[at..at + n].iter().enumerate() {
-        v |= u128::from(*b) << (8 * i);
-    }
-    v
+/// The element's bits from the bytes at `ps` (positions from `base`), little endian.
+fn gather(bytes: &[u8], base: usize, ps: &[usize]) -> u128 {
+    ps.iter().enumerate().fold(0u128, |v, (i, p)| v | u128::from(bytes[base + p]) << (8 * i))
 }
 
 /// The registers a load of a format gives from an element's bits: each component's bit field from the sum of the widths before it,
@@ -410,11 +414,18 @@ struct Case {
     /// A VGPR offset of this many bytes (0: none) and an SGPR offset of this many bytes (None: the inline 0).
     voff: u32,
     soff: Option<u32>,
+    /// A V# in AMD's swizzled layout: the index stride code (word 3 bits 22:21), ADD_TID and OOB_SELECT (round 9). None: the linear layout.
+    swz: Option<(u32, bool, u32)>,
 }
 
 impl Case {
     fn new(id: u16, stride: u32, offset: u32, base: u64, records: u32) -> Case {
-        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None }
+        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None, swz: None }
+    }
+
+    fn swizzled(mut self, is_code: u32, add_tid: bool, oob: u32) -> Case {
+        self.swz = Some((is_code, add_tid, oob));
+        self
     }
 
     fn with_regs(mut self, voff: u32, soff: Option<u32>) -> Case {
@@ -425,8 +436,43 @@ impl Case {
 
     fn vsharp(&self) -> Vsharp {
         // OOB_SELECT 0 (index and offset) for a V# with a stride, 3 (raw, the bytes) for a stride of 0; DST_SEL the identity.
+        if let Some((is_code, add_tid, oob)) = self.swz {
+            return Vsharp::decode(&[0, self.stride << 16 | 1 << 31, self.records, u32::from(IDENTITY) | u32::from(self.id) << 12 | is_code << 21 | u32::from(add_tid) << 23 | oob << 28]);
+        }
         let oob = if self.stride == 0 { 3 } else { 0 };
         Vsharp::decode(&[0, self.stride << 16, self.records, u32::from(IDENTITY) | u32::from(self.id) << 12 | oob << 28])
+    }
+
+    /// The bytes bound for the V#: its extent, or (a swizzled V#) `fmtbuf::swizzled_bytes` with no reach proof (the whole rest of the
+    /// buffer where the V# does not check the byte offset).
+    fn range(&self) -> Result<u64, &'static str> {
+        let v = self.vsharp();
+        if self.swz.is_none() {
+            return Ok(v.extent());
+        }
+        Ok(fmtbuf::swizzled_bytes(&v, None, 32)?.unwrap_or(4096 - self.base))
+    }
+
+    /// The byte of the V#'s range (from its base) of each byte of lane `lane`'s element, None where the access is out of range: the linear
+    /// address, or the swizzled one of RDNA 2 ISA 8.1.5 for each byte of the offset space (the dwords interleaved by the index stride, the bytes
+    /// of a dword together), the whole element inside the bound ("all or nothing", Table 35 note 3), the V#'s own index and offset checks.
+    fn positions(&self, lane: u32) -> Option<Vec<usize>> {
+        let n = self.bytes() as usize;
+        let Some((is_code, add_tid, oob)) = self.swz else {
+            return self.in_range(lane).map(|p| (p..p + n).collect());
+        };
+        let v = self.vsharp();
+        let idx = lane + if add_tid { lane } else { 0 };
+        let off = self.offset + self.voff;
+        let soff = u64::from(self.soff.unwrap_or(0));
+        if idx >= v.index_limit() || (oob == 0 && off >= self.stride) || soff % 4 != 0 {
+            return None;
+        }
+        let is = 8u64 << is_code;
+        let (msb, lsb) = (u64::from(idx) / is, u64::from(idx) % is);
+        let at = |b: u32| soff + (msb * u64::from(self.stride) + u64::from((off + b) / 4) * 4) * is + lsb * 4 + u64::from((off + b) % 4);
+        let last = at(n as u32 - 1);
+        (last / 4 * 4 + 4 <= self.range().ok()?).then(|| (0..n as u32).map(|b| at(b) as usize).collect())
     }
 
     fn bytes(&self) -> u32 {
@@ -453,7 +499,7 @@ struct Chosen {
 fn choose(case: &Case, store: bool, l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool) -> Result<Chosen, &'static str> {
     let v = case.vsharp();
     let access = TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: case.offset, dynamic: case.voff > 0 || case.soff.is_some(), own_format: None };
-    let (bind, view_class, info) = fmtbuf::texel_view(l, supports, &v, &[&access], case.class, store, case.stride, v.extent(), case.base)?;
+    let (bind, view_class, info) = fmtbuf::texel_view(l, supports, &v, &[&access], case.class, store, case.stride, case.range()?, case.base)?;
     let class_word = (case.class == NumClass::Any).then(|| view_class.code());
     let bind_word = match bind {
         TexelBind::Raw { layout, .. } => fmtbuf::bind_word_raw(class_word, info.swizzle, layout, false),
@@ -474,12 +520,11 @@ fn check_load(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Format
     data.write(&bytes);
     let plain = Buf::new(32 * 16);
     plain.write(&vec![0xEEu8; 32 * 16]);
-    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.vsharp().extent(), plain: &plain, info: ch.info, bind_word: ch.bind_word, soff: case.soff.unwrap_or(0) });
+    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.range().unwrap(), plain: &plain, info: ch.info, bind_word: ch.bind_word, soff: case.soff.unwrap_or(0), kind: fmtbuf::swizzle_kind(&case.vsharp()) });
     let got = plain.read();
-    let n = case.bytes() as usize;
     for lane in 0..32u32 {
-        let want = match case.in_range(lane) {
-            Some(pos) => decode(case.id, element(&bytes, case.base as usize + pos, n)),
+        let want = match case.positions(lane) {
+            Some(ps) => decode(case.id, gather(&bytes, case.base as usize, &ps)),
             None => [0; 4],
         };
         let at = lane as usize * 16;
@@ -521,14 +566,13 @@ fn check_store(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Forma
     // (A normalized value is `v` over the maximum only when `v` is below it: `min` above keeps it so.)
     let plain = Buf::new(32 * 16);
     plain.write(&regs.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
-    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.vsharp().extent(), plain: &plain, info: ch.info, bind_word: ch.bind_word, soff: case.soff.unwrap_or(0) });
+    dispatch(c, &Run { prog: &prog, data: &data, base: case.base, len: case.range().unwrap(), plain: &plain, info: ch.info, bind_word: ch.bind_word, soff: case.soff.unwrap_or(0), kind: fmtbuf::swizzle_kind(&case.vsharp()) });
     let mut want = before.clone();
-    let n = case.bytes() as usize;
     for lane in 0..32u32 {
-        if let Some(pos) = case.in_range(lane) {
+        if let Some(ps) = case.positions(lane) {
             let bits = encode(case.id, regs[lane as usize]);
-            for i in 0..n {
-                want[case.base as usize + pos + i] = (bits >> (8 * i)) as u8;
+            for (i, p) in ps.iter().enumerate() {
+                want[case.base as usize + p] = (bits >> (8 * i)) as u8;
             }
         }
     }
@@ -682,7 +726,7 @@ fn a_vertex_attribute_the_unit_cannot_serve_is_pulled_by_address() {
     for case in cases {
         let v = case.vsharp();
         let a = AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Any, comps: 4, instance: false, base: None, offset: case.offset, own_format: None };
-        let (layout, info) = fmtbuf::raw_attribute(&l, &v, &[&a], case.stride, v.extent(), case.base).unwrap_or_else(|e| panic!("format {} stride {} offset {}: {e}", case.id, case.stride, case.offset));
+        let (layout, info) = fmtbuf::raw_attribute(&l, &v, &[&a], case.stride, case.range().unwrap(), case.base).unwrap_or_else(|e| panic!("format {} stride {} offset {}: {e}", case.id, case.stride, case.offset));
         let bind_word = fmtbuf::bind_word_raw(None, info.swizzle, layout, false);
         let prog = program_in(false, &case, true);
         let data = Buf::new(4096);
@@ -690,12 +734,11 @@ fn a_vertex_attribute_the_unit_cannot_serve_is_pulled_by_address() {
         data.write(&bytes);
         let plain = Buf::new(32 * 16);
         plain.write(&vec![0xEEu8; 32 * 16]);
-        draw_vertices(c, &Run { prog: &prog, data: &data, base: case.base, len: v.extent(), plain: &plain, info: [info.bound, info.stride, info.count, info.index_scale], bind_word, soff: 0 });
+        draw_vertices(c, &Run { prog: &prog, data: &data, base: case.base, len: case.range().unwrap(), plain: &plain, info: [info.bound, info.stride, info.count, info.index_scale], bind_word, soff: 0, kind: fmtbuf::swizzle_kind(&v) });
         let got = plain.read();
-        let n = case.bytes() as usize;
         for lane in 0..32u32 {
-            let want = match case.in_range(lane) {
-                Some(pos) => decode(case.id, element(&bytes, case.base as usize + pos, n)),
+            let want = match case.positions(lane) {
+                Some(ps) => decode(case.id, gather(&bytes, case.base as usize, &ps)),
                 None => [0; 4],
             };
             let at = lane as usize * 16;
@@ -704,6 +747,363 @@ fn a_vertex_attribute_the_unit_cannot_serve_is_pulled_by_address() {
             for k in 0..4 {
                 let same = regs[k] == want[k] || (unorm && (f32::from_bits(regs[k]) - f32::from_bits(want[k])).abs() <= 1e-6);
                 assert!(same, "attribute: format {} stride {} offset {} base {} vertex {lane} component {k}: {:?} against {:?}", case.id, case.stride, case.offset, case.base, regs, want);
+            }
+        }
+    }
+}
+
+// --- swizzled buffer addressing (round 9): plain dword loads, stores and atomics over a V# in AMD's swizzled layout ---
+
+/// A MUBUF word pair with the IDXEN and OFFEN flags as the case has them (`mubuf` always sets IDXEN).
+fn mubuf_x(opc: u32, vaddr: u32, vdata: u32, srsrc: u32, offset: u32, idxen: bool, offen: bool, soffset: u32) -> [u32; 2] {
+    [(0x38 << 26) | (opc << 18) | u32::from(idxen) << 13 | u32::from(offen) << 12 | offset, vaddr | vdata << 8 | (srsrc / 4) << 16 | soffset << 24]
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SwzOp {
+    Load,
+    Store,
+    /// `buffer_atomic_add` of the lane's dword (no return).
+    Atomic,
+}
+
+/// One swizzled case: the V#'s fields, the access (its dword count, whether it has an index and a VGPR offset, its constant offset and its
+/// SGPR offset).
+#[derive(Clone, Copy, Debug)]
+struct SwzCase {
+    stride: u32,
+    records: u32,
+    /// Word 3 bits 22:21: the index stride is `8 << is_code`.
+    is_code: u32,
+    swizzle: bool,
+    add_tid: bool,
+    oob: u32,
+    dwords: u32,
+    idxen: bool,
+    voff: u32,
+    offset: u32,
+    soff: Option<u32>,
+}
+
+impl SwzCase {
+    fn new(stride: u32, records: u32, is_code: u32, swizzle: bool, add_tid: bool, oob: u32) -> SwzCase {
+        SwzCase { stride, records, is_code, swizzle, add_tid, oob, dwords: 1, idxen: true, voff: 0, offset: 0, soff: None }
+    }
+
+    fn access(mut self, dwords: u32, voff: u32, offset: u32, soff: Option<u32>) -> SwzCase {
+        self.dwords = dwords;
+        self.voff = voff;
+        self.offset = offset;
+        self.soff = soff;
+        self
+    }
+
+    fn vsharp(&self) -> Vsharp {
+        Vsharp::decode(&[0, self.stride << 16 | u32::from(self.swizzle) << 31, self.records, u32::from(IDENTITY) | self.is_code << 21 | u32::from(self.add_tid) << 23 | self.oob << 28])
+    }
+
+    /// RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing", and Table 35: the byte of dword `j` of lane `lane`'s access, None where the V#'s own checks
+    /// (the index against NumRecords under OOB_SELECT 0 and 1, and 3 with swizzle; the offset against the stride under 0) call it out of range
+    /// or a swizzled access does not start on a dword.
+    fn byte(&self, lane: u32, j: u32) -> Option<u64> {
+        let v = self.vsharp();
+        let idx = if self.idxen { lane } else { 0 } + if self.add_tid { lane } else { 0 };
+        let off = self.offset + self.voff;
+        let soff = u64::from(self.soff.unwrap_or(0));
+        if idx >= v.index_limit() || (self.oob == 0 && off >= self.stride) {
+            return None;
+        }
+        if self.swizzle {
+            if off % 4 != 0 {
+                return None;
+            }
+            let is = 8u64 << self.is_code;
+            let (msb, lsb) = (u64::from(idx) / is, u64::from(idx) % is);
+            let off_msb = u64::from(off / 4 + j);
+            Some(soff + (msb * u64::from(self.stride) + off_msb * 4) * is + lsb * 4)
+        } else {
+            Some(u64::from(off) + u64::from(idx) * u64::from(self.stride) + soff + u64::from(j) * 4)
+        }
+    }
+}
+
+/// The program of a case: the swizzled access on resource s[0:3] and the plain buffer on s[4:7] (the lane's `dwords` dwords at `v0 * 16`).
+fn swz_program(op: SwzOp, case: &SwzCase) -> Prog {
+    let n = case.dwords;
+    let name = |what: &str| match n {
+        1 => format!("buffer_{what}_dword"),
+        2 => format!("buffer_{what}_dwordx2"),
+        3 => format!("buffer_{what}_dwordx3"),
+        _ => format!("buffer_{what}_dwordx4"),
+    };
+    let offen = case.voff > 0;
+    let vaddr = if case.idxen { 0 } else { 1 };
+    let soffset = if case.soff.is_some() { 8 } else { 128 };
+    let mut words = Vec::new();
+    if offen {
+        words.push(0x7E00_0000 | 1 << 17 | 1 << 9 | (128 + case.voff));
+    }
+    match op {
+        SwzOp::Load => {
+            words.extend(mubuf_x(op_of(&name("load")), vaddr, 4, 0, case.offset, case.idxen, offen, soffset));
+            words.extend(mubuf_x(op_of(&name("store")), 0, 4, 4, 0, true, false, 128));
+        }
+        SwzOp::Store => {
+            words.extend(mubuf_x(op_of(&name("load")), 0, 4, 4, 0, true, false, 128));
+            words.extend(mubuf_x(op_of(&name("store")), vaddr, 4, 0, case.offset, case.idxen, offen, soffset));
+        }
+        SwzOp::Atomic => {
+            words.extend(mubuf_x(op_of("buffer_load_dword"), 0, 4, 4, 0, true, false, 128));
+            words.extend(mubuf_x(op_of("buffer_atomic_add"), vaddr, 4, 0, case.offset, case.idxen, offen, soffset));
+        }
+    }
+    words.push(0xBF81_0000);
+    let code = rdna::decode_program(&words).expect("program decodes");
+    let plan = analysis::analyze(&code, 10, 0);
+    assert_eq!(plan.resources.len(), 2, "{:?}", plan.resources);
+    // The swizzled resource is the one the program writes (a store, an atomic) or the one it only reads (a load) beside the plain buffer.
+    let swz = match op {
+        SwzOp::Load => plan.resources.iter().position(|r| !r.written),
+        _ => plan.resources.iter().position(|r| r.written && (op == SwzOp::Store || r.atomic)),
+    }
+    .expect("the swizzled resource");
+    let plain = 1 - swz;
+    let resources = plan.resources.iter().map(|_| ResSpec::Buffer { format: 0, dst_sel: 0 }).collect();
+    let spec = base_spec(false, resources);
+    let out = tr::translate(&code, &plan, &spec).expect("the program translates");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    Prog { spirv: out.spirv, plan, fmt: swz, plain }
+}
+
+fn op_of(name: &str) -> u32 {
+    op(name)
+}
+
+/// What a swizzled case did: the bound `fmtbuf::swizzled_bytes` gave, or the refusal.
+fn run_swizzled(c: &gvk::Ctx, op: SwzOp, case: SwzCase) -> Result<(), &'static str> {
+    const BASE: u64 = 16;
+    let prog = swz_program(op, &case);
+    let v = case.vsharp();
+    let reach = fmtbuf::SwzUse::of(&prog.plan.resources[prog.fmt]).reach;
+    let data_len = 8192usize;
+    let range = if fmtbuf::swizzled(&v) {
+        match fmtbuf::swizzled_bytes(&v, reach, 32)? {
+            Some(n) => n,
+            None => data_len as u64 - BASE,
+        }
+    } else {
+        v.extent()
+    };
+    assert!(range + BASE <= data_len as u64, "{case:?}: the bound {range} is more than the test buffer holds");
+    let data = Buf::new(data_len);
+    let before = pattern(data_len, 0x2545_F491 ^ u64::from(case.stride) << 8 ^ u64::from(case.records) << 20 ^ u64::from(case.is_code));
+    data.write(&before);
+    let plain = Buf::new(32 * 16);
+    let lanes: Vec<[u32; 4]> = (0..32u32).map(|l| [l * 4 + 1, l * 4 + 2, l * 4 + 3, l * 4 + 4]).collect();
+    let init: Vec<u8> = if op == SwzOp::Load { vec![0xEEu8; 32 * 16] } else { lanes.iter().flatten().flat_map(|w| w.to_le_bytes()).collect() };
+    plain.write(&init);
+    let info = [0, case.stride, range as u32, v.index_limit()];
+    dispatch(c, &Run { prog: &prog, data: &data, base: BASE, len: range, plain: &plain, info, bind_word: 0, soff: case.soff.unwrap_or(0), kind: fmtbuf::swizzle_kind(&v) });
+    let linear_range = !fmtbuf::swizzled(&v);
+    let mut want = before.clone();
+    let mut want_plain = init.clone();
+    for lane in 0..32u32 {
+        for j in 0..case.dwords {
+            let pos = case.byte(lane, j).filter(|p| {
+                // (A V# in the linear layout is bound as its extent, an access past it is out of range; a swizzled one's bound covers every access
+                // the checks pass: a byte past it is the bound's fault, and the assert says so.)
+                if linear_range {
+                    *p + 4 <= range
+                } else {
+                    assert!(*p + 4 <= range, "{case:?}: lane {lane} dword {j} at byte {p} is past the bound {range}");
+                    true
+                }
+            });
+            let at = BASE as usize + pos.unwrap_or(0) as usize;
+            let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            match op {
+                SwzOp::Load => {
+                    let w = if pos.is_some() { word(&before, at) } else { 0 };
+                    let o = lane as usize * 16 + 4 * j as usize;
+                    want_plain[o..o + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                SwzOp::Store => {
+                    if pos.is_some() {
+                        want[at..at + 4].copy_from_slice(&lanes[lane as usize][j as usize].to_le_bytes());
+                    }
+                }
+                SwzOp::Atomic => {
+                    if pos.is_some() {
+                        let w = word(&want, at).wrapping_add(lanes[lane as usize][0]);
+                        want[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    let got = data.read();
+    for i in 0..got.len() {
+        assert_eq!(got[i], want[i], "{op:?} {case:?}: byte {i} of the buffer (the V# range is {BASE}..{})", BASE + range);
+    }
+    if op == SwzOp::Load {
+        assert_eq!(plain.read(), want_plain, "{op:?} {case:?}: the lanes' registers");
+    }
+    Ok(())
+}
+
+/// Round 9: a swizzled V# is read, written and atomically added to at the byte the ISA's swizzled formula names (8.1.5), for every index stride,
+/// every dword count, with and without ADD_TID, a VGPR offset, an SGPR offset and a constant offset, under the four OOB selects (the cases
+/// the bound cannot decide are the refusal, never a read).
+#[test]
+fn a_swizzled_buffer_is_accessed_at_the_byte_the_swizzle_formula_names() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = device() else { return };
+    let mut served = 0;
+    let mut cases = Vec::new();
+    for is_code in 0..4 {
+        for stride in [4u32, 16, 48] {
+            for oob in 0..4 {
+                for add_tid in [false, true] {
+                    cases.push(SwzCase::new(stride, 64, is_code, true, add_tid, oob).access(1, 0, 0, None));
+                    cases.push(SwzCase::new(stride, 64, is_code, true, add_tid, oob).access(4, 0, 0, None));
+                }
+            }
+        }
+    }
+    // A constant offset, a VGPR offset and an SGPR offset (each a multiple of 4, an element-aligned start), x2 and x3 accesses, a stride whose
+    // records are cut by a small NumRecords, an index stride that does not divide the lanes.
+    for is_code in 0..4 {
+        cases.push(SwzCase::new(48, 64, is_code, true, false, 0).access(2, 0, 8, None));
+        cases.push(SwzCase::new(48, 64, is_code, true, false, 0).access(3, 8, 4, Some(64)));
+        cases.push(SwzCase::new(48, 24, is_code, true, false, 0).access(1, 0, 0, None));
+        cases.push(SwzCase::new(48, 24, is_code, true, true, 1).access(1, 0, 4, Some(16)));
+        cases.push(SwzCase::new(32, 200, is_code, true, false, 2).access(4, 4, 0, Some(32)));
+        // the offset against the stride (OOB_SELECT 0): 44 + 16 bytes reaches past a stride of 48
+        cases.push(SwzCase::new(48, 64, is_code, true, false, 0).access(4, 0, 36, None));
+    }
+    // ADD_TID with no SWIZZLE_ENABLE: the linear layout, the thread id in the index
+    for oob in 0..3 {
+        cases.push(SwzCase::new(16, 64, 0, false, true, oob).access(4, 0, 0, None));
+        cases.push(SwzCase::new(48, 40, 0, false, true, oob).access(2, 0, 4, Some(8)));
+    }
+    // an access with no index (IDXEN off): every lane is index 0 (plus the thread id)
+    for add_tid in [false, true] {
+        let mut k = SwzCase::new(48, 64, 1, true, add_tid, 1).access(1, 8, 0, None);
+        k.idxen = false;
+        cases.push(k);
+    }
+    let (mut refused, mut ran) = (std::collections::BTreeMap::<&str, u32>::new(), 0);
+    for case in &cases {
+        for op in [SwzOp::Load, SwzOp::Store, SwzOp::Atomic] {
+            if op == SwzOp::Atomic && case.dwords > 1 {
+                continue;
+            }
+            // (Where a stride is shorter than the access, one lane's later dwords are another lane's first: the layout aliases, and the order of
+            // the writes is the card's, not the formula's. Loads read the same bytes whatever the order.)
+            if op != SwzOp::Load && case.swizzle && case.stride < case.offset + case.voff + 4 * case.dwords {
+                continue;
+            }
+            // (An access with no index and no thread id is every lane's, at one address: a store there is a race.)
+            if op != SwzOp::Load && !case.idxen && !case.add_tid {
+                continue;
+            }
+            match run_swizzled(c, op, *case) {
+                Ok(()) => {
+                    served += 1;
+                    ran += 1;
+                }
+                Err(why) => *refused.entry(why).or_default() += 1,
+            }
+        }
+    }
+    eprintln!("swizzled device cases: {ran} served, refused by name: {refused:?}");
+    assert!(served >= 100, "too few cases were served: {served}; refused {refused:?}");
+    // What may be refused is only the bound the program's own address math does not decide (OOB_SELECT 3).
+    for why in refused.keys() {
+        assert!(matches!(*why, refusal::SWIZZLED_BOUNDS_UNDECIDED | refusal::ADD_TID_RAW_UNITS), "{why}");
+    }
+}
+
+/// A V# in the linear layout is the same as it was: the kind word is 0, the access the linear address, the bound its extent.
+#[test]
+fn an_unswizzled_buffer_is_accessed_as_before() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = device() else { return };
+    for case in [
+        SwzCase::new(16, 20, 0, false, false, 0).access(4, 0, 0, None),
+        SwzCase::new(12, 32, 0, false, false, 0).access(2, 0, 4, Some(8)),
+        SwzCase::new(8, 40, 0, false, false, 1).access(1, 0, 0, None),
+    ] {
+        assert_eq!(fmtbuf::swizzle_kind(&case.vsharp()), 0);
+        for op in [SwzOp::Load, SwzOp::Store, SwzOp::Atomic] {
+            if op == SwzOp::Atomic && case.dwords > 1 {
+                continue;
+            }
+            run_swizzled(c, op, case).unwrap_or_else(|e| panic!("{case:?}: {e}"));
+        }
+    }
+}
+
+/// The swizzled cases of a formatted access: each element size, index strides, ADD_TID, a VGPR and an SGPR offset (a multiple of 4), the OOB
+/// selects whose bound the stage needs no reach for (0, 1, 2). The model is `Case::positions`: the ISA's swizzled formula for each byte of the
+/// element's offset space.
+fn swizzled_format_cases() -> Vec<Case> {
+    vec![
+        Case::new(60, 16, 0, 0, 24).swizzled(0, false, 0),
+        Case::new(75, 32, 0, 16, 20).swizzled(1, false, 0),
+        Case::new(69, 16, 4, 0, 24).swizzled(2, true, 0),
+        Case::new(72, 48, 0, 0, 40).swizzled(3, false, 1),
+        Case::new(11, 8, 2, 0, 40).swizzled(0, false, 0),
+        Case::new(5, 8, 3, 0, 40).swizzled(1, false, 2),
+        Case::new(60, 16, 0, 0, 24).swizzled(0, false, 0).with_regs(8, Some(4)),
+        Case::new(75, 32, 4, 8, 20).swizzled(1, true, 1).with_regs(0, Some(8)),
+        // the lanes past NumRecords (index check)
+        Case::new(60, 16, 0, 0, 12).swizzled(1, false, 0),
+    ]
+}
+
+#[test]
+fn a_swizzled_formatted_buffer_is_loaded_and_stored_at_the_swizzled_bytes() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    for case in swizzled_format_cases() {
+        check_load(c, case, &l, &no_view, Some(refusal::SWIZZLED_ADDRESSING));
+        check_store(c, case, &l, &no_view, Some(refusal::SWIZZLED_ADDRESSING));
+    }
+}
+
+/// A vertex attribute of a swizzled V#, pulled by device address (`vtxin`: `SWIZZLED_ADDRESSING` is served by the raw route).
+#[test]
+fn a_vertex_attribute_of_a_swizzled_buffer_is_pulled_at_the_swizzled_bytes() {
+    use rdna::translate::fmtplan::AttrFetch;
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    for case in swizzled_format_cases().into_iter().filter(|k| k.voff == 0 && k.soff.is_none()) {
+        let v = case.vsharp();
+        let a = AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Any, comps: 4, instance: false, base: None, offset: case.offset, own_format: None };
+        let (layout, info) = fmtbuf::raw_attribute(&l, &v, &[&a], case.stride, case.range().unwrap(), case.base).unwrap_or_else(|e| panic!("format {} stride {}: {e}", case.id, case.stride));
+        let bind_word = fmtbuf::bind_word_raw(None, info.swizzle, layout, false);
+        let prog = program_in(false, &case, true);
+        let data = Buf::new(4096);
+        let bytes = pattern(4096, 0x7A3B_91C5 ^ u64::from(case.id) ^ u64::from(case.stride) << 8);
+        data.write(&bytes);
+        let plain = Buf::new(32 * 16);
+        plain.write(&vec![0xEEu8; 32 * 16]);
+        draw_vertices(c, &Run { prog: &prog, data: &data, base: case.base, len: case.range().unwrap(), plain: &plain, info: [info.bound, info.stride, info.count, info.index_scale], bind_word, soff: 0, kind: fmtbuf::swizzle_kind(&v) });
+        let got = plain.read();
+        for lane in 0..32u32 {
+            let want = match case.positions(lane) {
+                Some(ps) => decode(case.id, gather(&bytes, case.base as usize, &ps)),
+                None => [0; 4],
+            };
+            let at = lane as usize * 16;
+            let regs: Vec<u32> = (0..4).map(|k| u32::from_le_bytes(got[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect();
+            let unorm = format::gfx10(case.id).is_some_and(|f| f.num == Num::Unorm);
+            for k in 0..4 {
+                let same = regs[k] == want[k] || (unorm && (f32::from_bits(regs[k]) - f32::from_bits(want[k])).abs() <= 1e-6);
+                assert!(same, "swizzled attribute: format {} stride {} offset {} {:?} vertex {lane} component {k}: {:?} against {:?}", case.id, case.stride, case.offset, case.swz, regs, want);
             }
         }
     }

@@ -165,18 +165,24 @@ pub const FMT_SWIZZLE_SHIFT: u32 = 4;
 /// up: the alignment Vulkan wants of a view's offset, `fmtbuf::view_lead`; the load adds them to its texel index).
 pub const FMT_SWIZZLE_MASK: u32 = 0xFFF;
 pub const FMT_LEAD_SHIFT: u32 = 16;
-/// The bits of the lead field (bits `FMT_LEAD_SHIFT` to 30).
-pub const FMT_LEAD_MASK: u32 = 0x7FFF;
-/// Bit 31 of the bind word: the resource's V# does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2, `Vsharp::unchecked`).
-/// The engine binds the bytes the V# states (the view's range, or the vertex binding's size); an access past them reads 0 on the card's own
-/// bounds, which is not what the console does there (it reads memory), so a lane that leaves the bytes names itself to the refusal ring
-/// (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex attribute's lane is tested by the element it fetches: the stride, the stated bytes
-/// and the element's bytes are dwords 1, 2 and 3 of the resource's info block (written by the draw for such a V#).
-pub const FMT_UNCHECKED: u32 = 1 << 31;
+/// The elements a texel view starts early are the 14 bits from `FMT_LEAD_SHIFT` (bits 16 to 29).
+pub const FMT_LEAD_MASK: u32 = 0x3FFF;
+/// Bit 30 of the bind word: the resource's V# does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2, `Vsharp::unchecked`).
+/// What the hardware reads for such a V# is the memory at the base plus the offsets the program forms (Table 35), so the engine binds, for
+/// every access form (the view's range, the raw buffer, the vertex binding's size, the address entry's range), the bytes the program's own
+/// address math reaches where that is proven (`fmtbuf::unchecked_binding`), and the guest-memory arena run behind the V#'s base where it is
+/// not; only a lane that leaves what was bound names itself to the refusal ring (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A vertex
+/// attribute's lane is tested by the element it fetches: the stride, the bound bytes and the element's bytes are dwords 1, 2 and 3 of the
+/// resource's info block (written by the draw for such a V#).
+pub const FMT_UNCHECKED: u32 = 1 << 30;
+/// Bit 31 of the bind word (`FMT_SRGB_BIT` is the bit's number): the vertex attribute of the resource is the UNORM unit's value of an sRGB V#
+/// and the load decodes it (Vulkan has no sRGB vertex format: the card's vertex unit gives the UNORM value, the shader applies the sRGB
+/// transfer function of the Khronos Data Format Specification, section "sRGB transfer functions", to R, G and B).
+pub const FMT_SRGB_BIT: u32 = 31;
 /// Bit 3 of the bind block's dword 1 (`fmtbuf::bind_word_raw`): the texel buffer resource is read and written as a raw buffer, by
 /// device address, with the format's own unpack and pack in the shader (`fmtplan::RawKind`; the card offers no texel buffer of the
-/// V#'s format for the use). The layout of the format is in bits `FMT_RAW_SHIFT` and up (`fmtplan::raw_word`); there are no view
-/// elements to start before (the lead field is not used).
+/// V#'s format for the use). The layout of the format is in bits `FMT_RAW_SHIFT` and up (`fmtplan::raw_word`, which ends below bit 30);
+/// there are no view elements to start before (the lead field is not used).
 pub const FMT_RAW: u32 = 8;
 pub const FMT_RAW_SHIFT: u32 = 16;
 /// The DST_SEL that selects R, G, B, A (4, 5, 6, 7 in 3-bit fields).
@@ -1552,9 +1558,10 @@ pub mod ring {
     /// range the engine bound (from the pointer to the end of the memory the arena holds behind it): the load reads 0 and the store
     /// is dropped, and the lane appends this HOLE. `addr` is the byte offset from the pointer, `extra` the plan's resource index.
     pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = 27;
-    /// An access through a buffer whose V# does not check the byte offset (OOB_SELECT 1 or 2, `ADDR_RANGE_UNCHECKED`), outside the
-    /// bytes the V# states: the hardware reads or writes memory there, the engine bound only the stated range, so the load reads 0 and
-    /// the store is dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
+    /// An access through a buffer V# whose OOB_SELECT checks no offset (1: the index only; 2: `NumRecords == 0` only; RDNA 2 ISA,
+    /// Table 35; `ADDR_RANGE_UNCHECKED`), outside the range the engine bound (from the V#'s base to the end of the memory the arena holds
+    /// behind it: the hardware reads memory past the bytes the V# states, the engine binds the run it has): the load reads 0 and the store is
+    /// dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
     pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = 28;
     /// The rounded slice a lane gave a 2D-array image instruction (DIM 5) is outside the layers of the view bound to the image, where
     /// the code does not prove it is 0 (`mem::slice_guard`): `addr` is the slice's bits, `extra` the view's layer count. The codes the
@@ -1575,6 +1582,22 @@ pub mod ring {
     pub const PUSH_QUEUE: u32 = 12;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
+}
+
+/// A buffer V# the program's own code does not show to check the byte offset: its word 3 is not a constant whose OOB_SELECT (bits 29:28)
+/// is 0 (index and offset below the stride: RDNA 2 ISA, Table 35) or 3 (raw: the offset below `NumRecords`; Mesa `radv_cmd_buffer.c`,
+/// "OOB_SELECT chooses the out-of-bounds check ... 3: offset >= NUM_RECORDS (Raw)"). Whether such a V# checks it is the V#'s own word 3 when the
+/// command runs (`Vsharp::unchecked`: the address entry's range kind `ADDR_RANGE_UNCHECKED`, the bind word's `FMT_UNCHECKED`); a program with
+/// such a V# is translated with the refusal ring (`buffer_ring`), and a lane outside the range the engine bound for an unchecked V# (the
+/// arena run behind its base) names itself (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`). A program whose every V# is shown to check the offset
+/// has no ring for buffers: nothing there can be unchecked.
+pub fn maybe_unchecked_buffer(r: &crate::analysis::Resource) -> bool {
+    r.kind == ResKind::Buffer && !matches!(r.dwords.get(3), Some(crate::analysis::Prov::Const(w)) if matches!((w >> 28) & 3, 0 | 3))
+}
+
+/// Whether the translation of `plan` under `spec` carries the refusal ring for buffers that may not check their offset.
+pub fn buffer_ring(plan: &crate::analysis::Plan, spec: &Spec) -> bool {
+    spec.bindless && spec.addresses && !spec.batched && plan.resources.iter().any(maybe_unchecked_buffer)
 }
 
 /// A global pointer whose accesses the analysis could not bound (`Resource::proven_extent`).
@@ -1851,6 +1874,10 @@ pub(crate) struct T<'a> {
     /// the float one), picked by the class the draw wrote in the second dword of the resource's bind block.
     pub texel_alts: HashMap<usize, [ImageRes; 2]>,
     pub rt_word3: Option<Word>,
+    /// The buffer instruction being translated is a structured access (`idxen`): whether its index was inside the V#'s index limit. An access
+    /// past it is out of range by the V#'s own check (RDNA 2 ISA, Table 35: it reads 0 and writes nothing), not past what the engine bound,
+    /// so its lane is no hole.
+    pub buf_index_ok: Option<Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
@@ -3534,7 +3561,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     // A buffer read or written by address names a lane that leaves the bytes of a V# that does not check the byte offset too
     // (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): which V# that is is known only when the command runs.
     // A 2D-array image instruction whose slice the code does not prove is 0 checks it against the view's layers (`mem::slice_guard`).
-    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && (unproven_global(x) || x.kind == ResKind::Buffer))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z)));
+    let ring_writes = spec.bindless && (plan.resources.iter().any(|x| x.kind == ResKind::ImageTable || (spec.addresses && unproven_global(x))) || (slice_ring(spec) && plan.slice_zero.values().any(|z| !z))) || buffer_ring(plan, spec);
     // A batched translation's commands share one dispatch: its push constants cannot name one command's sequence number.
     if ring_writes && spec.batched {
         return Err("a bindless image table is not a batched translation's (the refusal ring's push constants name one command)".into());
@@ -3692,6 +3719,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         texel: HashMap::default(),
         texel_alts: HashMap::default(),
         rt_word3: None,
+        buf_index_ok: None,
         vote: None,
         vote_ctr: None,
         sync_starts: Vec::new(),
@@ -6366,7 +6394,7 @@ mod tests {
         assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
         // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
         let mut with_buffer = plan.clone();
-        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None });
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0 });
         let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
         assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
     }
@@ -6647,6 +6675,41 @@ mod tests {
         assert!(cap(&b.spirv) && !cap(&a.spirv));
         // (The test's buffer specs have no format: its formatted store warns in both.)
         assert_eq!(a.warnings, b.warnings);
+    }
+
+    /// A buffer V# the program's own code does not show to check the byte offset (OOB_SELECT 1 or 2, or a word 3 it does not hold as a
+    /// constant) is read by a bindless program with the refusal ring: a lane outside the bound range appends `buffer_out_of_extent`.
+    /// A V# whose constant word 3 says offset-checked (0, structured with offset; 3, raw) has none: the same program, no ring.
+    #[test]
+    fn a_buffer_whose_v_sharp_checks_no_offset_is_translated_with_the_refusal_ring() {
+        // s_mov_b32 s7, <word 3> ; s_mov_b32 s6, 16 ; s_mov_b32 s4, 0 ; s_mov_b32 s5, 0 ; buffer_load_dword v0, v1, s[4:7], 0 offen ;
+        // s_waitcnt ; s_endpgm.
+        let words = |w3: u32| vec![0xBE87_03FF, w3, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let make = |w3: u32, bindless: bool| {
+            let code = crate::decode_program(&words(w3)).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert_eq!(plan.resources.len(), 1, "{:?}", plan.resources);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.bindless = bindless;
+            spec.addresses = true;
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            let ring = buffer_ring(&plan, &spec);
+            let out = translate(&code, &plan, &spec).unwrap();
+            (maybe_unchecked_buffer(&plan.resources[0]), ring, out.spirv.len())
+        };
+        // OOB_SELECT in bits 29:28 of word 3: 0 structured with offset, 1 structured, 2 disabled, 3 raw (Mesa gfx10-rsrc.json).
+        let base = 0x0000_5004;
+        let (c0, c1, c2, c3) = (make(base, true), make(base | 1 << 28, true), make(base | 2 << 28, true), make(base | 3 << 28, true));
+        assert_eq!((c0.0, c0.1), (false, false));
+        assert_eq!((c1.0, c1.1), (true, true));
+        assert_eq!((c2.0, c2.1), (true, true));
+        assert_eq!((c3.0, c3.1), (false, false));
+        // The ring is more code: the checking forms are the shorter module.
+        assert!(c1.2 > c0.2 && c2.2 > c3.2, "{c0:?} {c1:?} {c2:?} {c3:?}");
+        // The plain layout (not the fixed one) has no ring to write.
+        let plain = make(base | 1 << 28, false);
+        assert_eq!((plain.0, plain.1), (true, false));
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks

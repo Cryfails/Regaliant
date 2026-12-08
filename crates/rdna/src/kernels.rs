@@ -4074,6 +4074,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let (entry_v, found_v) = (k.var64(z64)?, k.var64(z64)?);
     let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
+    // The address entry's range kind (`translate::ADDR_RANGE_UNCHECKED`): 1 for a V# that does not check the byte offset.
+    let kind_v = k.var32(zero)?;
     let g = k.b.load(v3, None, gid_v, None, [])?;
     let gx = k.b.composite_extract(u32t, None, g, [0])?;
     // The batch header (written by the host before the submit, the count grows while the batch is open): `{groups, 1, 1, jobs}`;
@@ -4230,6 +4232,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                 k.if_else(
                     unbounded,
                     |k| {
+                        // (The run is what was bound: a lane past it names itself, `translate::ADDR_RANGE_UNCHECKED`.)
+                        k.put32(kind_v, one)?;
                         let one64 = k.k64(1);
                         let d = k.b.function_call(k.u64t, None, k.f_dev, [base, one64])?;
                         let ok = k.clean()?;
@@ -4511,7 +4515,8 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
                     }
                     let (dl, dh) = (k.lo(dev)?, k.hi(dev)?);
                     let none = k.c(u32::MAX);
-                    for (i, v) in [dl, dh, size, none].into_iter().enumerate() {
+                    let kind = k.get32(kind_v)?;
+                    for (i, v) in [dl, dh, size, none, kind].into_iter().enumerate() {
                         let d = k.c(i as u32);
                         let d = k.add(out2, d)?;
                         let a = k.dw(blk, d)?;

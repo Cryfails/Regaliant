@@ -1487,7 +1487,7 @@ impl NativeStages {
     }
 
     /// The descriptors of the plan's resources, read through the arena, and their specs.
-    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
+    fn resolve(&self, guest: &Guest<'_>, planned: &Planned, user: &[u32; 32], addr: u64, _stood: &RefCell<Vec<StandIn>>) -> Result<(Vec<ResSpec>, Vec<Resolved>, Vec<GpuRes>), Refuse> {
         let plan = &planned.plan;
         let mut resources = Vec::with_capacity(plan.resources.len());
         let mut specs: Vec<ResSpec> = Vec::with_capacity(plan.resources.len());
@@ -1570,15 +1570,10 @@ impl NativeStages {
                     let base = u64::from(w[0]) | (u64::from(w[1]) << 32);
                     // The span the analysis proves for every access of the pointer (`Resource::proven_extent`, as a dispatch binds it,
                     // `compute::global_extent`); `Resource::extent` is the old core's, which only the scalar constant-offset loads give.
-                    let mut extent = compute::global_extent(res);
-                    // `--run-all` (stand-in `global_extent_arena_run`): a pointer the analysis found no extent for is bound from its
-                    // base as far as the arena holds bytes behind it (as a dispatch's unbounded pointer is, `SeamCompute::place`).
-                    if extent.is_none() && self.run_all {
-                        extent = global_extent_stand_in(guest.arena, base);
-                        if extent.is_some() {
-                            stood.borrow_mut().push(StandIn { name: "global_extent_arena_run", hole: refusal::BUFFER_UNBOUNDED_GLOBAL, addr: base });
-                        }
-                    }
+                    let extent = compute::global_extent(res);
+                    // (No extent: the draw lane decides, `draw::global_extent_stand_in`. A stage translated with the refusal ring takes the arena run
+                    // behind the base in strict and in `--run-all` alike, a lane past it names `global_out_of_extent`; any other keeps the
+                    // refusal, in `--run-all` with its own named stand-in.)
                     resources.push(Resolved::Global(base, extent));
                 }
                 ResKind::Image => {
@@ -1877,20 +1872,6 @@ impl Stages for NativeStages {
         // A plan that failed was judged on the memory of its frame: the next frame judges its own.
         self.plans.retain(|_, p| p.is_ok());
     }
-}
-
-/// `--run-all` (stand-in `global_extent_arena_run`): how many bytes behind `base` the arena holds, at most
-/// `compute::UNBOUNDED_MAX` (the dispatch lane's rule for an unbounded pointer): the longest of the halving lengths the
-/// arena places. None: not even four bytes (the refusal stays).
-fn global_extent_stand_in(arena: &dyn Arena, base: u64) -> Option<u64> {
-    let mut n = compute::UNBOUNDED_MAX;
-    while n >= 4 {
-        if arena.locate(GuestRange { base, len: n }).is_ok() {
-            return Some(n);
-        }
-        n /= 2;
-    }
-    None
 }
 
 fn sh(regs: &Regs, i: u32) -> u32 {

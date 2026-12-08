@@ -115,6 +115,15 @@ pub fn of_stage(io: &StageIo, limits: &Limits, first_instance: Option<u32>, plac
                             Some(f) => fmtbuf::map_used(f, fmtbuf::IDENTITY, a.comps)?,
                             None => fmtbuf::map_used(u16::from(v.format), v.dst_sel, used)?,
                         };
+                        // An sRGB V#: the vertex unit reads its UNORM sibling and the load decodes (`fmtbuf::srgb_unorm`); an sRGB format of an
+                        // access's own is not one the draw can tell the load of.
+                        let mut m = m;
+                        if let Some(unorm) = fmtbuf::srgb_unorm(m.format) {
+                            if a.own_format.is_some() {
+                                return Err(fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                            }
+                            m.format = unorm;
+                        }
                         if !supports(m.format) {
                             return Err(fmtbuf::refusal::FORMAT_UNSUPPORTED);
                         }

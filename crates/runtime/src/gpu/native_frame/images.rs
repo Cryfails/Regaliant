@@ -1487,6 +1487,8 @@ pub struct NativeImages {
     fills: Vec<(u64, u64, u8)>,
     /// What the frame's fills did (for the frame's text), without repeats.
     fill_lines: Vec<String>,
+    /// Why a target with DCC or HTILE metadata kept its start hole (`target_meta_why`), one line each, for the frame's text.
+    target_lines: Vec<String>,
     /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
     /// pending at a frame's end carries over to the next frame.
     meta: metaclear::Pending,
@@ -1966,7 +1968,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2888,6 +2890,12 @@ impl NativeImages {
             // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
             let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
             let dcc_saved = no_fill && if depth { saved_depth(io.arena, t.base, t.format, t.width, t.height, layers).is_some() } else { t.compressed && saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some() };
+            if t.compressed && !dcc_saved {
+                let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);
+                if self.target_lines.len() < 96 {
+                    self.target_lines.push(why);
+                }
+            }
             let plan = Plan {
                 base: t.base,
                 format: t.format,
@@ -2945,6 +2953,29 @@ impl NativeImages {
         )?;
         let image = self.surfaces[&t.base].image;
         Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
+    }
+
+    /// The frame's line for a target whose DCC or HTILE start hole stays: which condition of the whole-record rule failed (a
+    /// fill over its memory, the save's hole kind at its base, the saved image records at the base and their specs). Once per
+    /// target image made; text only.
+    fn target_meta_why(&self, arena: &dyn Arena, t: &TargetSpec, depth: bool, layers: u32, no_fill: bool) -> String {
+        let records = arena.gpu_image_where(t.base, &|_| true).map_or_else(|| "none".to_string(), |s| format!("{} {}x{} x{} lv{} texel {:?}", s.vkformat, s.width, s.height, s.layers, s.levels, s.texel_bytes()));
+        let fits = if depth { arena.gpu_image_where(t.base, &|s| saved_depth_fits(s, t.format, t.width, t.height, layers)).is_some() } else { arena.gpu_image_where(t.base, &|s| saved_texels_fit(s, t.format, t.width, t.height, layers, 1, 0)).is_some() };
+        format!(
+            "target {:#x} {} {:?} {}x{} x{} sw {}: {} start hole stays: fill over its memory {}, save hole kind {:?}, saved record [{}], record fits {}",
+            t.base,
+            if depth { "depth" } else { "colour" },
+            t.format,
+            t.width,
+            t.height,
+            layers,
+            t.sw_mode,
+            if depth { "htile" } else { "dcc" },
+            !no_fill,
+            arena.save_hole_at(t.base),
+            records,
+            fits
+        )
     }
 
     /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
@@ -3756,6 +3787,10 @@ impl NativeImages {
             let made = self.create_reshaped(io, plan, unproven);
             self.defer_dcc = false;
             made?;
+            if write && s.dcc && self.target_lines.len() < 96 {
+                // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
+                self.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));
+            }
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
@@ -4065,7 +4100,7 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.clone()
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().collect()
     }
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
@@ -4302,6 +4337,7 @@ impl ImageStore for NativeImages {
         self.voided = RangeSet::default();
         self.meta = metaclear::Pending::default();
         self.fill_lines.clear();
+        self.target_lines.clear();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

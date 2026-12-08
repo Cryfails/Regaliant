@@ -789,6 +789,8 @@ pub struct GpuArena {
     subs: HashMap<(u32, u64), u32>,
     pub written: Arc<Written>,
     pub stats: ArenaStats,
+    /// The hashes of the blocks the upload inflated that hold a shader object header (`holds_shader_header`), over the session.
+    header_hashes: std::collections::HashSet<u64>,
     /// A number that grows with every change to where guest memory lies on the device (a frame load, a frame-space block, a
     /// range the frame space holds): the run table the resolver kernel reads is sent again when it differs.
     devver: u64,
@@ -871,6 +873,7 @@ impl GpuArena {
             subs: HashMap::new(),
             written: Arc::new(Written::tracked(host.versions())),
             stats: ArenaStats::default(),
+            header_hashes: std::collections::HashSet::new(),
             devver: 1,
             dev_cache: std::sync::Mutex::new(None),
         };
@@ -922,7 +925,9 @@ impl GpuArena {
         let jobs: Vec<SendJob> = send.iter().map(|a| SendJob { addr: *a, hash: list[a], len: known[a], place: self.places[a] }).collect();
         // The blocks are inflated into the staging buffer a chunk at a time (nothing of the frame's saved memory is held
         // on the host for the upload).
-        let failed = upload(&self.runs, &jobs, &save)?;
+        let headers = std::sync::Mutex::new(std::collections::HashSet::new());
+        let failed = upload(&self.runs, &jobs, &save, &headers)?;
+        self.header_hashes.extend(headers.into_inner().unwrap_or_default());
         let mut sent = jobs.len() as u64;
         let mut sent_bytes = jobs.iter().map(|j| j.len as u64).sum::<u64>();
         for (k, kind, why) in &failed {
@@ -1031,6 +1036,11 @@ impl GpuArena {
     }
 
     /// The runs seen through the current frame's blocks.
+    /// The hashes of the blocks the session's uploads found a shader object header in (the host warms its own copies of them).
+    pub fn header_blocks(&self) -> &std::collections::HashSet<u64> {
+        &self.header_hashes
+    }
+
     pub fn table(&self) -> Arc<LiveTable> {
         self.table.clone()
     }
@@ -1293,12 +1303,20 @@ impl StageBytes {
     }
 }
 
+/// Whether an inflated block holds a shader object header: the magic and version of `agc::shader` at a 256-byte aligned offset (the
+/// game lays a header out right after its code, 256-aligned). One pass over at most 256 offsets, in the thread that inflated it.
+fn holds_shader_header(d: &[u8]) -> bool {
+    use crate::hle::libs::agc::shader::{MAGIC, VERSION};
+    let (m, v) = (MAGIC.to_le_bytes(), VERSION.to_le_bytes());
+    (0..d.len().saturating_sub(7)).step_by(256).any(|o| d[o..o + 4] == m && d[o + 4..o + 8] == v)
+}
+
 /// Sends the blocks to the device in submissions of at most [`CHUNK`] bytes of staging. A block that several addresses list
 /// (the same bytes at many places: a frame lists 13050 addresses for 5813 different blocks) is inflated once and sits once in
 /// the staging buffer; each address it goes to is a copy region from it. The blocks of a chunk are inflated straight into the
 /// staging buffer, by as many threads as the machine has up to 8, and nothing of them is kept. Returns the jobs that did not
 /// inflate (their index in `jobs`, the hole's name, why): they are not copied.
-fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) -> Result<Vec<(usize, &'static str, String)>, String> {
+fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save, headers: &std::sync::Mutex<std::collections::HashSet<u64>>) -> Result<Vec<(usize, &'static str, String)>, String> {
     let mut failed: Vec<(usize, &'static str, String)> = Vec::new();
     if jobs.is_empty() {
         return Ok(failed);
@@ -1355,6 +1373,11 @@ fn upload(runs: &[Run], jobs: &[SendJob], save: &super::super::file_host::Save) 
                 let lost = save.inflate_each(&distinct[i..j], |k, d| {
                     if d.len() as u64 == len_of(i + k) {
                         std::ptr::copy_nonoverlapping(d.as_ptr(), stage.at(offsets[k]), d.len());
+                        if holds_shader_header(d) {
+                            if let Ok(mut set) = headers.lock() {
+                                set.insert(distinct[i + k]);
+                            }
+                        }
                     }
                 });
                 let mut lost_at: std::collections::HashSet<usize> = std::collections::HashSet::new();

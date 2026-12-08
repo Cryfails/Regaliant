@@ -270,6 +270,9 @@ impl Session {
         }
         let stats = arena.stats.clone();
         host.reset(frame)?;
+        // The blocks with shader object headers are inflated for the host here, on the machine's threads, not one at a time on the
+        // first draw that asks for each (the arena's upload found them while it inflated them).
+        host.warm(arena.header_blocks());
         for r in &records {
             if matches!(r.kind, trace::KIND_SUBMISSION_BUFFER | trace::KIND_INDIRECT_BUFFER) {
                 host.put(r.base, &r.words);

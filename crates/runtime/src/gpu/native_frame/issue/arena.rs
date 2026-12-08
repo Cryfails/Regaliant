@@ -438,6 +438,18 @@ impl Written {
         at >= end
     }
 
+    /// Whether no byte of `start..end` was written by recorded work with a stamp above `stamp` (a write of unknown extent counts as newer:
+    /// its stamp is 0 and it may have written any byte). Every write that touched the range is then older than `stamp`, or none did.
+    /// Work: one map walk over the entries inside the range.
+    pub fn none_newer_than(&self, start: u64, end: u64, stamp: u64) -> bool {
+        if start >= end || !self.any.load(Ordering::Acquire) {
+            return true;
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        m.range(from..end).all(|(_, &(e, st))| e <= start || (st != 0 && st <= stamp))
+    }
+
     /// `start..end` is no longer written as far as the CPU view goes (it was read back into it).
     pub fn clear(&self, start: u64, end: u64) {
         self.drop_forwards(start, end);
@@ -711,6 +723,11 @@ fn hole_overlaps(name: &str, a: u64, r: GuestRange) -> bool {
     }
 }
 
+/// Whether the save hole `name` at `a` is one of GPU-image memory whose bytes the device copy holds since an image sync (`GpuArena::synced`).
+fn is_synced(synced: &BTreeSet<u64>, name: &str, a: u64) -> bool {
+    synced.contains(&a) && super::super::images::is_gpu_kind(name)
+}
+
 /// The sorted, distinct bases of the save holes that name GPU-image memory (`images::is_gpu_kind`).
 pub fn gpu_hole_bases_of(holes: &[(String, u64)]) -> Vec<u64> {
     let mut v: Vec<u64> = holes.iter().filter(|(n, _)| super::super::images::is_gpu_kind(n)).map(|(_, a)| *a).collect();
@@ -859,6 +876,10 @@ pub struct GpuArena {
     /// The bases of the save holes that name GPU-image memory (`images::is_gpu_kind`), sorted: where the arena's bytes stop being the
     /// memory's contents (`Arena::gpu_image_from`).
     gpu_hole_bases: Vec<u64>,
+    /// The bases of the GPU-image holes whose memory the device copy holds as the image's own bytes since this frame began: the image
+    /// store wrote the image's guest-layout bytes into the arena (`ImageStore::sync_to_arena`), so the save's stale bytes are gone from the
+    /// device and the hole no longer applies there. Empty at a frame's start.
+    synced: Mutex<BTreeSet<u64>>,
     /// The frame's non-resident texture memory (`Meta::nonres`), sorted: not mapped, inside a PRT aperture; read as zero.
     nonres: Vec<(u64, u64)>,
     /// The current frame's page versions (`cpuv-<i>.bin`), empty when the save has none.
@@ -953,6 +974,7 @@ impl GpuArena {
             vers: host.versions(),
             save_holes: Vec::new(),
             gpu_hole_bases: Vec::new(),
+            synced: Mutex::new(BTreeSet::new()),
             nonres: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
@@ -1046,6 +1068,8 @@ impl GpuArena {
         self.prev_list = Some(list);
         self.save_holes = save.meta.holes[frame].clone();
         self.gpu_hole_bases = gpu_hole_bases_of(&self.save_holes);
+        // (The frame's blocks were sent again where device work wrote them: the save's bytes are on the device, the holes apply again.)
+        self.synced.lock().clear();
         self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
         self.nonres.sort_unstable();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
@@ -1323,19 +1347,42 @@ impl Arena for GpuArena {
     }
 
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
-        save_hole_of(&self.save_holes, r)
+        let synced = self.synced.lock();
+        if synced.is_empty() {
+            return save_hole_of(&self.save_holes, r);
+        }
+        self.save_holes.iter().find(|(n, a)| !is_synced(&synced, n, *a) && hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
     }
 
     fn save_hole_at(&self, base: u64) -> Option<&str> {
-        self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base).map(|(n, _)| n.as_str())
+        let synced = self.synced.lock();
+        self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base && !is_synced(&synced, n, *a)).map(|(n, _)| n.as_str())
     }
 
     fn gpu_image_from(&self, base: u64) -> Option<u64> {
-        first_at_or_above(&self.gpu_hole_bases, base)
+        let synced = self.synced.lock();
+        let mut from = base;
+        // (The bases the device copy holds as the image's own bytes are not where the arena's bytes stop being the memory's.)
+        while let Some(b) = first_at_or_above(&self.gpu_hole_bases, from) {
+            if !synced.contains(&b) {
+                return Some(b);
+            }
+            from = b.checked_add(1)?;
+        }
+        None
+    }
+
+    fn note_synced(&self, base: u64) {
+        self.synced.lock().insert(base);
     }
 
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
-        save_hole_besides_of(&self.save_holes, r, kind)
+        let synced = self.synced.lock();
+        self.save_holes.iter().find(|(n, a)| n != kind && !is_synced(&synced, n, *a) && hole_overlaps(n, *a, r)).map(|(n, _)| n.as_str())
+    }
+
+    fn gpu_written_none_newer(&self, r: GuestRange, stamp: u64) -> bool {
+        self.written.none_newer_than(r.base, r.base.saturating_add(r.len), stamp)
     }
 
     fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {

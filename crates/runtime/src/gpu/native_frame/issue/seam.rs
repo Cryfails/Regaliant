@@ -285,6 +285,16 @@ pub trait Arena {
     fn gpu_image_from(&self, _base: u64) -> Option<u64> {
         None
     }
+    /// The image store wrote the guest-layout bytes of the image at `base` into the arena's device copy (`ImageStore::sync_to_arena`):
+    /// the save's GPU-image holes at `base` no longer describe the device copy, and the arena's bytes there are the memory's contents
+    /// again (until a later write of the image). Nothing by default (an arena that names no hole).
+    fn note_synced(&self, _base: u64) {}
+    /// Whether no byte of `r` was written through a buffer by recorded device work after the write stamped `stamp` (a write of unknown
+    /// extent counts as after): the bytes the arena holds are then the same as at `stamp` or older. False by default (an arena that keeps
+    /// no stamps).
+    fn gpu_written_none_newer(&self, _r: GuestRange, _stamp: u64) -> bool {
+        false
+    }
     /// The first save hole that overlaps the range and is not of kind `kind`. The default is the strict one: any hole.
     fn save_hole_besides(&self, r: GuestRange, _kind: &str) -> Option<&str> {
         self.save_hole(r)
@@ -1172,6 +1182,38 @@ pub trait ImageStore {
     /// The guest memory of those surfaces ([`ImageStore::written_bases`]): another surface that shares it holds what they wrote.
     fn written_ranges(&self) -> super::arena::RangeSet {
         super::arena::RangeSet::default()
+    }
+    /// The lowest guest address above `base` where the bytes of an image the store holds are newer than the arena's (an image a command of
+    /// this frame wrote, or the contents the save holds of one): a read by address that starts at `base` is bound to end there
+    /// (`compute::unbounded_cap`). The engine's own registry of images, from the ledger's stamps; no save is needed. None (the default): no
+    /// image of the store is newer than the arena's bytes above `base`.
+    fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
+        arena.gpu_image_from(base)
+    }
+    /// Whether a buffer reader of `r` is owed a [`ImageStore::sync_to_arena`]: an image whose guest memory meets `r` holds the newest bytes,
+    /// or the save names GPU-image memory in `r` that no image of the store covers. A pure query (nothing is recorded); false by default.
+    fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        let _ = (arena, r);
+        false
+    }
+    /// Report only: the name [`ImageStore::sync_to_arena`] of `r` would refuse by, or None when it would serve every image that meets
+    /// `r` (or none does). Nothing is recorded. None by default.
+    fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        let _ = (arena, r);
+        None
+    }
+    /// Puts the guest-layout bytes of every image whose newest copy is the image's and whose guest memory meets `r` into the arena's device
+    /// copy, in the recorder's order, before a buffer reader of `r` (an indirect argument, a V#, a texel buffer, a pointer, an index or a
+    /// vertex fetch): `vkCmdCopyImageToBuffer` of each level and layer, then the engine's tile kernel into the arena run, then the memory is
+    /// declared written. Returns the images synced. Err: the name the reader is refused by (the image's bytes cannot be given exactly:
+    /// compressed, a layout the engine has none for, two homes, unproven contents). Not inside a rendering instance. Ok(0) by default.
+    fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        let _ = (io, r);
+        Ok(0)
+    }
+    /// The syncs of this frame so far: (images, guest bytes written). Zero by default.
+    fn guest_syncs(&self) -> (u64, u64) {
+        (0, 0)
     }
 }
 

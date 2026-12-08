@@ -32,6 +32,7 @@
 #![allow(dead_code)]
 
 mod envelope;
+mod guestsync;
 mod sheet;
 mod standin;
 
@@ -131,6 +132,17 @@ pub mod name {
     /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
     /// device's copy of the memory is not the one true contents.
     pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
+    /// A buffer reader meets memory whose newest bytes are an image's, and the image's guest-layout bytes cannot be given exactly: the
+    /// memory is DCC, HTILE, FMASK/CMASK or MSAA-metadata compressed and no recorded decompress made it plain (the console's compressor
+    /// produced those bytes; the engine cannot reproduce them).
+    pub const IMAGE_GUEST_BYTES_COMPRESSED: &str = "image_guest_bytes_compressed";
+    /// A buffer reader meets memory the save names GPU-image memory (`gpu_image_contents`, a target's contents) at a base no image of the
+    /// store covers yet, so no layout (swizzle, pitch, mip chain) says where its texels lie: the save's `gimg` lines carry none.
+    pub const IMAGE_GUEST_LAYOUT_UNKNOWN: &str = "image_guest_layout_unknown";
+    /// A buffer reader meets a depth or stencil image's memory: the engine gives guest bytes of colour images only.
+    pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
+    pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -1783,6 +1795,13 @@ pub struct NativeImages {
     alias_last: u64,
     /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
     stand: standin::State,
+    /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
+    /// the surfaces' guest ranges (`guestsync::Homes`) is built again when it differs.
+    surf_epoch: u64,
+    /// The sorted index of the surfaces' guest ranges, for the buffer readers' queries (`guestsync`).
+    homes: parking_lot::Mutex<guestsync::Homes>,
+    /// This frame's syncs of image bytes into the arena (`guestsync`): images, layers, guest bytes written.
+    syncs: [u64; 3],
 }
 
 impl Default for NativeImages {
@@ -2266,7 +2285,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2356,7 +2375,7 @@ impl NativeImages {
     /// Parks the image at `base` with its ledger rows. A writer of it overwrote the memory of every image parked before.
     fn park_current(&mut self, base: u64) {
         let wrote = self.surfaces.get(&base).is_some_and(|e| self.wrote(base, e));
-        let Some(cur) = self.surfaces.remove(&base) else { return };
+        let Some(cur) = self.surf_remove(&base) else { return };
         let rows = self.ledger.take_rows(base);
         let list = self.parked.entry(base).or_default();
         if wrote {
@@ -2393,7 +2412,7 @@ impl NativeImages {
                 let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
                 self.park_current(base);
                 self.ledger.put_rows(base, p.rows);
-                self.surfaces.insert(base, p.e);
+                self.surf_insert(base, p.e);
                 Ok(None)
             }
             Reshape::Replace(i) => {
@@ -2417,7 +2436,7 @@ impl NativeImages {
             if reshaped.is_some() {
                 if let Some(p) = self.parked.get_mut(&base).and_then(Vec::pop) {
                     self.ledger.put_rows(base, p.rows);
-                    self.surfaces.insert(base, p.e);
+                    self.surf_insert(base, p.e);
                 }
             }
             return Err(why);
@@ -2456,7 +2475,7 @@ impl NativeImages {
 
     /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
     fn retire(&mut self, base: u64) {
-        if let Some(old) = self.surfaces.remove(&base) {
+        if let Some(old) = self.surf_remove(&base) {
             // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
             // fence of the last frame that used it (`bindless::Slots`).
             if let Some(mut table) = super::bindless::existing() {
@@ -2695,7 +2714,7 @@ impl NativeImages {
         if !entry.volume {
             io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
         }
-        self.surfaces.insert(p.base, entry);
+        self.surf_insert(p.base, entry);
         if cleared {
             // A clear of the whole surface wrote every level: the one per-level ledger records them all.
             self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
@@ -3413,7 +3432,7 @@ impl NativeImages {
     /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
     /// entry): like [`NativeImages::retire`], which sends it to the graveyard, but the caller still needs it.
     fn take_surface(&mut self, base: u64) -> Option<Entry> {
-        let old = self.surfaces.remove(&base)?;
+        let old = self.surf_remove(&base)?;
         self.stencil_of.retain(|_, d| *d != base);
         Some(old)
     }
@@ -3425,7 +3444,7 @@ impl NativeImages {
             if plane == PlaneOf::Depth {
                 self.retire(base);
             }
-            self.surfaces.insert(base, old);
+            self.surf_insert(base, old);
         }
         why
     }
@@ -3548,7 +3567,7 @@ impl NativeImages {
             for b in made {
                 this.retire(*b);
             }
-            this.surfaces.insert(base, old_entry);
+            this.surf_insert(base, old_entry);
             if let Some(sbase) = stencil_at {
                 this.stencil_of.insert(sbase, base);
             }
@@ -3741,7 +3760,7 @@ impl NativeImages {
         if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
-        let Some(old) = self.surfaces.remove(&base) else { return Ok(()) };
+        let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
         let old_layers = old.layers;
@@ -3785,7 +3804,7 @@ impl NativeImages {
             skip_layers: old_layers.min(layers),
         };
         if let Err(e) = self.create(io, plan) {
-            self.surfaces.insert(base, old);
+            self.surf_insert(base, old);
             return Err(e);
         }
         for k in of_old(&self.ledger.recorded) {
@@ -4601,7 +4620,27 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().collect()
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(std::iter::once(self.sync_line())).collect()
+    }
+
+    fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
+        self.guest_cut_of(arena, base)
+    }
+
+    fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        self.guest_sync_owed_of(arena, r)
+    }
+
+    fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        self.guest_sync_refusal_of(arena, r)
+    }
+
+    fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        self.sync_to_arena_of(io, r)
+    }
+
+    fn guest_syncs(&self) -> (u64, u64) {
+        (self.syncs[0], self.syncs[2])
     }
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
@@ -4839,6 +4878,7 @@ impl ImageStore for NativeImages {
         self.meta = metaclear::Pending::default();
         self.fill_lines.clear();
         self.target_lines.clear();
+        self.syncs = [0; 3];
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

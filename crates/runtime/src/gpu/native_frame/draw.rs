@@ -2673,6 +2673,17 @@ impl DrawLane {
         }
     }
 
+    /// [`super::compute::serve_images`] for a range a draw reads through a buffer (an index range, an indirect argument record, a stage's
+    /// V# or pointer): the copy and the kernel cannot be recorded inside a rendering instance, so one that is open ends first, and only when
+    /// a sync is owed (`ImageStore::guest_sync_owed`, one sorted lookup).
+    fn serve_images(&mut self, cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
+        if r.len == 0 || !cx.images.guest_sync_owed(cx.io.arena, r) {
+            return Ok(());
+        }
+        self.pause_group();
+        super::compute::serve_images(cx, r)
+    }
+
     fn end_group(&mut self) {
         if let Some(g) = self.group.take() {
             if g.rendering {
@@ -2807,7 +2818,7 @@ impl DrawLane {
 
     /// DRAW_INDEX_OFFSET_2 (payload: max size, index offset, index count, draw initiator): the checks before the stages
     /// are prepared. None: nothing to draw.
-    fn plan_offset(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -2825,7 +2836,9 @@ impl DrawLane {
         }
         index_state_ok(regs, width)?;
         let base = c.index_base.checked_add(u64::from(offset) * width).ok_or(hole::ARENA_GAP)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let range = GuestRange { base, len: u64::from(count) * width };
+        self.serve_images(cx, range)?;
+        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -2833,7 +2846,7 @@ impl DrawLane {
     /// `radv_cs_emit_draw_indexed_packet` writes it as `max_index_count, index_va, index_va >> 32, index_count`, and the
     /// initiator `DI_SRC_SEL_DMA` | NOT_EOP): the same checks as `plan_offset` over an index base the packet carries itself. A
     /// count past the max size (where the hardware returns 0 for the indices) is the same named refusal. None: nothing to draw.
-    fn plan_index2(&self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
+    fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         if initiator != 0 {
@@ -2851,7 +2864,9 @@ impl DrawLane {
             return Ok(None);
         }
         index_state_ok(regs, width)?;
-        let index = place(cx, GuestRange { base, len: u64::from(count) * width }, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
+        let range = GuestRange { base, len: u64::from(count) * width };
+        self.serve_images(cx, range)?;
+        let index = place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit))?;
         Ok(Some(Issue::Indexed { ty, index, count }))
     }
 
@@ -2948,9 +2963,14 @@ impl DrawLane {
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = c.draw_indirect_base.checked_add(u64::from(p(0))).ok_or(hole::ARENA_GAP)?;
         let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args = place(cx, GuestRange { base: args_base, len: args_len }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
+        let args_range = GuestRange { base: args_base, len: args_len };
+        self.serve_images(cx, args_range)?;
+        let args = place(cx, args_range, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?;
         let count_word = match count_addr {
-            Some(a) => Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?),
+            Some(a) => {
+                self.serve_images(cx, GuestRange { base: a, len: 4 })?;
+                Some(place(cx, GuestRange { base: a, len: 4 }, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub)?)
+            }
             None => None,
         };
         let index = if indexed {
@@ -2958,6 +2978,7 @@ impl DrawLane {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
             let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
+            self.serve_images(cx, range)?;
             Some((ty, place(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub)?))
         } else {
             None
@@ -4239,6 +4260,11 @@ impl DrawLane {
                             }
                             null_buffer()
                         } else {
+                            // (Read through a descriptor over an image's memory: its guest bytes are put in the arena first. No rendering
+                            // instance is open here: the draw begins a group.)
+                            if io.is_read(res) {
+                                self.serve_images(cx, r)?;
+                            }
                             cx.io.arena.locate(r)?
                         };
                         g.buffers.push(((r.base, r.len), placed));
@@ -4504,7 +4530,7 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         for r in io.resources.iter_mut() {
             let Resolved::Global(base, extent @ None) = r else { continue };
             // A pointer read by address stops where the memory stops being the arena's (a GPU image's base, `unbounded_cap`).
-            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, *base) } else { u64::MAX };
+            let cap = if by_address { super::compute::unbounded_cap(cx.io.arena, &*cx.images, *base) } else { u64::MAX };
             let lo = run_at(cx, *base, cap);
             if lo > 0 {
                 *extent = Some(lo * 4);

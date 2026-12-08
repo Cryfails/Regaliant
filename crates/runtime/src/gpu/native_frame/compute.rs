@@ -968,7 +968,7 @@ impl ComputeConsumer {
 // with) comes through `ComputeSlotSource`, which lane F's store implements next to `ComputeStore`.
 
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, ImageStore, Surface, Unrun, Use, hole};
 use crate::gpu::desc::{Tsharp, Vsharp};
 use rdna::analysis::{Plan, ResKind};
 use rdna::translate::{self as tr, ImageDim, NumClass, ResSpec};
@@ -986,10 +986,33 @@ pub const UNBOUNDED_MAX: u64 = 256 << 20;
 /// The bytes an unbounded pointer at `base` may be bound to: up to the lowest base at or above it of memory that holds a GPU image
 /// (`Arena::gpu_image_from`), rounded down to whole dwords; `u64::MAX` when the arena names none. Zero: the pointer is at the base
 /// of such memory. One binary search per unbounded global of a dispatch or draw.
-pub(super) fn unbounded_cap(arena: &dyn Arena, base: u64) -> u64 {
-    match arena.gpu_image_from(base) {
+pub(super) fn unbounded_cap(arena: &dyn Arena, images: &dyn ImageStore, base: u64) -> u64 {
+    match images.guest_cut(arena, base) {
         Some(h) => (h - base) & !3,
         None => u64::MAX,
+    }
+}
+
+/// Before a buffer reader of `r` (an indirect argument, a V#, a texel buffer, a pointer, an index or a vertex fetch): the guest-layout
+/// bytes of every image whose newest copy meets `r` are put into the arena's device copy (`ImageStore::sync_to_arena`, recorded into the
+/// open command buffer, so not inside a rendering instance). Nothing is recorded, and nothing costs more than one sorted lookup, when no
+/// image meets `r` with newer bytes than the arena's. Err: the name the reader is refused by.
+pub(super) fn serve_images_in(images: &mut dyn ImageStore, io: &mut super::issue::seam::Io<'_>, r: GuestRange) -> Result<(), &'static str> {
+    if r.len == 0 || !images.guest_sync_owed(io.arena, r) {
+        return Ok(());
+    }
+    images.sync_to_arena(io, r).map(|_| ())
+}
+
+/// [`serve_images_in`] for a reader that holds no borrow of the context: `--run-all` taints the reader by the refusal instead and goes on
+/// with what the arena holds.
+pub(super) fn serve_images(cx: &mut Ctx<'_>, r: GuestRange) -> Result<(), &'static str> {
+    match serve_images_in(&mut *cx.images, &mut cx.io, r) {
+        Err(n) if cx.unrun.run_all() => {
+            cx.unrun.taint_note(n, r.base, &[]);
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -1863,6 +1886,8 @@ impl SeamCompute {
         let mut groups = match (d.groups, d.indirect) {
             (Some(g), None) => g,
             (None, Some(r)) => {
+                // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).
+                serve_images(cx, r).map_err(|n| Why::at(n, r.base))?;
                 let buf = cx.io.arena.locate(r).map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
                 if cx.unrun.covers(r) {
@@ -2141,13 +2166,22 @@ impl SeamCompute {
                     // The guess of the span stops where the memory stops being the arena's (a GPU image's base the save names): a lane
                     // past it names itself to the ring and reads 0, as past the run's end (`unbounded_cap`). Nothing before it is a
                     // read of an image.
-                    let cap = if by_address && size.is_none() { unbounded_cap(cx.io.arena, base) } else { u64::MAX };
+                    let cap = if by_address && size.is_none() { unbounded_cap(cx.io.arena, &*cx.images, base) } else { u64::MAX };
                     let size = if cap == 0 { Some(0) } else { size };
                     if size.is_none() && !run_all && !by_address {
                         let name = if res.kind == ResKind::Global { super::draw::refusal::BUFFER_UNBOUNDED_GLOBAL } else { super::draw::refusal::BUFFER_UNBOUNDED };
                         return Err(Why::at(name, base));
                     }
                     let placed = self.place_capped(cx.io.arena, base, size, cap)?;
+                    // A buffer the program reads over an image's memory reads the image's bytes: put in the arena first.
+                    if res.read {
+                        if let Err(n) = serve_images_in(&mut *cx.images, &mut cx.io, placed.range) {
+                            if !run_all {
+                                return Err(Why::at(n, base));
+                            }
+                            taints.push((n, base, Vec::new()));
+                        }
+                    }
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     // Read by address, the range starts at the address itself: no bias.
                     block[info] = if addressed { 0 } else { placed.bias as u32 };

@@ -587,6 +587,9 @@ impl ComputeBook {
     /// Counts one dispatch under its program, and offers it to the consumer.
     pub fn dispatch(&mut self, host: &dyn Host, at: &At, packet: Result<DispatchPacket, &'static str>, addr: u64, regs: &Regs, indirect: bool) {
         let id = self.identify(host, addr);
+        if (1020..=1060).contains(&at.seq) || (49870..=49930).contains(&at.seq) {
+            eprintln!("[mem5t] book.dispatch {} seq {} cs addr {:#x} id {:?} packet {:?} indirect {}", cmd_name(at.cmd()), at.seq, addr, id.map(|h| format!("{h:#x}")), packet.as_ref().map(|d| (d.groups, d.indirect)), indirect);
+        }
         self.pending.note(id, indirect);
         if let Some(sink) = self.sink.as_mut() {
             let verdict = match (id, packet) {
@@ -2648,7 +2651,10 @@ impl SeamCompute {
         }
         let analysed = match self.plan(cx.io.arena, program, addr, user_sgprs) {
             Ok(a) => a,
-            Err(e) => return cx.unrun.raise(e.verdict),
+            Err(e) => {
+                eprintln!("[mem5t] note_writes {} seq {} plan failed: {} (raise)", cmd_name(at.cmd()), at.seq, e.verdict);
+                return cx.unrun.raise(e.verdict);
+            }
         };
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
@@ -2705,7 +2711,18 @@ impl SeamCompute {
         }
         // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
         let mut unknown = analysed.unbounded_store;
+        let trace_seq = (1020..=1060).contains(&at.seq) || (49870..=49930).contains(&at.seq);
+        if trace_seq {
+            eprintln!("[mem5t] note_writes {} seq {} unbounded_store {:?} stores {}", cmd_name(at.cmd()), at.seq, analysed.unbounded_store, stores.len());
+        }
         for s in stores {
+            if trace_seq {
+                match &s {
+                    Store::Buffer(r) => eprintln!("[mem5t]   note_writes {} buffer {:#x}+{:#x}", at.seq, r.base, r.len),
+                    Store::Image(_) => eprintln!("[mem5t]   note_writes {} image", at.seq),
+                    Store::Unknown(w) => eprintln!("[mem5t]   note_writes {} unknown {}", at.seq, w),
+                }
+            }
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {

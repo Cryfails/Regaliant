@@ -471,6 +471,11 @@ impl Pending {
         self.fills.is_empty()
     }
 
+    /// DEBUG (not for merge): the fills overlapping `lo..hi`.
+    pub fn trace(&self, lo: u64, hi: u64) -> String {
+        self.fills.iter().filter(|f| f.hi > lo && f.lo < hi).map(|f| format!("[#{} {:#x}..{:#x} w{:#x}]", f.index, f.lo, f.hi, f.word)).collect::<Vec<_>>().join("")
+    }
+
     pub fn len(&self) -> usize {
         self.fills.len()
     }

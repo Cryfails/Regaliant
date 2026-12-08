@@ -3348,6 +3348,7 @@ impl NativeImages {
         let head = format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?}", f.index, f.word, t.base, s.format);
         match metaclear::dcc_code(f.word) {
             Ok(metaclear::DccCode::C0000) => {
+                eprintln!("[mem5t] meta take {} {:#x}..{:#x} (texture_dcc_clear)", super::compute::cmd_name(self.ledger.cmd), lo, hi);
                 self.meta.take(lo, hi);
                 let value = metaclear::dcc_clear(metaclear::DccCode::C0000, s.format, 0, None).ok()?;
                 self.fill_line(format!("{head} cleared to zero"));
@@ -3733,19 +3734,34 @@ impl ImageStore for NativeImages {
         }
     }
 
+    #[track_caller]
     fn memory_written(&mut self, r: GuestRange) {
+        let loc = std::panic::Location::caller();
+        let (w0, w1) = (0x10ea733000u64, 0x10ea750000u64);
+        let before = self.meta.trace(w0, w1);
         self.stand.epoch += 1;
         self.shadow_parked(r.base, r.base.saturating_add(r.len));
         self.fills_subtract(r.base, r.base.saturating_add(r.len));
         self.meta.subtract(r.base, r.base.saturating_add(r.len));
+        let after = self.meta.trace(w0, w1);
+        if before != after {
+            eprintln!("[mem5t] memory_written {} {:#x}+{:#x} by {}:{} meta-window before {} after {}", super::compute::cmd_name(self.ledger.cmd), r.base, r.len, loc.file(), loc.line(), before, after);
+        }
     }
 
     fn memory_write_unknown(&mut self) {
+        let before = self.meta.trace(0, u64::MAX);
+        eprintln!("[mem5t] memory_write_unknown {} voids all: meta {}", super::compute::cmd_name(self.ledger.cmd), before);
         self.fills.clear();
         self.meta = metaclear::Pending::default();
     }
 
+    fn trace_meta(&self, lo: u64, hi: u64) -> String {
+        self.meta.trace(lo, hi)
+    }
+
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
+        eprintln!("[mem5t] meta_filled {} {:#x}+{:#x} word {:#x}", super::compute::cmd_name(self.ledger.cmd), r.base, r.len, word);
         self.meta.add(r.base, r.base.saturating_add(r.len), word);
     }
 

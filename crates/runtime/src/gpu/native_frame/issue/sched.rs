@@ -845,17 +845,11 @@ impl SavedRegistry {
     /// registry keeps a size of 1 byte to 1 MiB less one (`agc::shader_code_size`: `n > 0 && n < 1 << 20`), plus the 1 MiB itself,
     /// which is found so that it is refused by its name (`registered_size`) and not read as no header. A program the registry
     /// would not hold (a header more than 1 MiB on) is no registration in the game either (`shader_code_size` answers None).
-    /// Cost: up to `HEADER_SEARCH_STEPS` dword reads per code address and frame, the caller's per-frame cache holding the answer;
-    /// the time of the first 1024 steps (the search before) and of the rest is counted in `memstat` (test side).
+    /// Cost: up to `HEADER_SEARCH_STEPS` dword reads per code address and frame, the caller's per-frame cache holding the answer.
     fn header_after(v: &View<'_>, code: u64) -> Option<Header> {
         use crate::hle::libs::agc::shader::*;
-        let t0 = std::time::Instant::now();
-        let mut first = None;
         let mut found = None;
         for k in 1..=HEADER_SEARCH_STEPS {
-            if k == 0x401 {
-                first = Some(t0.elapsed());
-            }
             let h = code + 256 * k;
             if v.rd32(h) != Some(HEADER_MAGIC) || v.rd32(h + 4) != Some(HEADER_VERSION) {
                 continue;
@@ -867,8 +861,6 @@ impl SavedRegistry {
             found = Some(Header { at: h, kind: v.rd8(h + TYPE), size });
             break;
         }
-        let all = t0.elapsed();
-        crate::gpu::native_frame::memstat::header_search(first.unwrap_or(all), all);
         found
     }
 

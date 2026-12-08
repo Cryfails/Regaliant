@@ -35,6 +35,7 @@ pub mod file_host;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;
+pub mod imagelife;
 pub mod images;
 pub mod issue;
 pub mod live;

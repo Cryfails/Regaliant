@@ -25,7 +25,8 @@ use super::importrule::{self, Class};
 use super::compute::{At, ComputeSlotSource, CsGpu, DispatchPacket, DispatchSink, GuestRange, SeamCompute, Verdict, refusal};
 use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
-use super::issue::barrier::{Hazards, ImgState, ImgStep, image_step};
+use super::imagelife::ImageLife;
+use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, Use, hole};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
@@ -221,11 +222,18 @@ pub struct LiveArena {
     win: Arc<dyn Windows>,
     progress: Arc<dyn Progress>,
     pub(crate) mem: Mutex<Mem>,
+    /// The engine's images across queues (`imagelife`): which are made, their home layout, which queue used them last.
+    life: ImageLife,
 }
 
 impl LiveArena {
     pub fn new(host: Arc<dyn Host>, win: Arc<dyn Windows>, progress: Arc<dyn Progress>) -> LiveArena {
-        LiveArena { host, win, progress, mem: Mutex::new(Mem::default()) }
+        LiveArena { host, win, progress, mem: Mutex::new(Mem::default()), life: ImageLife::new() }
+    }
+
+    /// The engine's images across queues.
+    pub fn life(&self) -> &ImageLife {
+        &self.life
     }
 
     fn pruned(&self) -> parking_lot::MutexGuard<'_, Mem> {
@@ -325,13 +333,19 @@ impl Arena for LiveArena {
 // ---------------------------------------------------------------------------------------------
 
 /// The device calls a recorder makes into a command buffer (a fake in the tests).
-pub trait CmdOps: Send {
+pub trait CmdOps: Send + Sync {
     /// Every earlier write to every later read and write (a new command buffer's first command, and a hazard).
     fn barrier_all(&self, cb: vk::CommandBuffer);
     /// Before a CP operation executes: every earlier command has completed and its writes are available to the transfer
     /// and to the host, so a CP write that is a label cannot be seen by the game ahead of the work it follows.
     fn barrier_cp(&self, cb: vk::CommandBuffer);
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
+    /// The images a closing batch returns to their home layout (`imagelife`), in one call.
+    fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+        for &(image, aspect, step) in images {
+            self.image_barrier(cb, image, aspect, step);
+        }
+    }
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]);
     fn copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, src_offset: u64, dst_offset: u64, size: u64);
     fn fill_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, size: u64, value: u32);
@@ -375,6 +389,26 @@ impl CmdOps for VkOps {
         unsafe { crate::gpu::vk::ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
     }
 
+    fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
+        let ib: Vec<vk::ImageMemoryBarrier2> = images
+            .iter()
+            .map(|&(image, aspect, s)| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(if s.after_write { vk::AccessFlags2::MEMORY_WRITE } else { vk::AccessFlags2::empty() })
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                    .old_layout(s.old)
+                    .new_layout(s.new)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS })
+            })
+            .collect();
+        unsafe { crate::gpu::vk::ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&ib)) };
+    }
+
     fn update_buffer(&self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, data: &[u8]) {
         for (k, chunk) in data.chunks(65536).enumerate() {
             unsafe { crate::gpu::vk::ctx().device.cmd_update_buffer(cb, buffer, offset + 65536 * k as u64, chunk) };
@@ -398,10 +432,9 @@ pub struct SpineRecorder {
     spine: Arc<Spine>,
     slot: usize,
     arena: Arc<LiveArena>,
-    ops: Box<dyn CmdOps>,
+    ops: Arc<dyn CmdOps>,
     cb: vk::CommandBuffer,
     hazards: Hazards,
-    images: HashMap<vk::Image, ImgState>,
     /// The last failure to open a command buffer, taken by `failed`.
     failed: Cell<Option<&'static str>>,
     /// Another number each time a batch's command buffer is begun (`Recorder::recording`: what a bound table is valid for; a pooled
@@ -413,7 +446,14 @@ pub struct SpineRecorder {
 
 impl SpineRecorder {
     pub fn new(spine: Arc<Spine>, slot: usize, arena: Arc<LiveArena>, ops: Box<dyn CmdOps>) -> SpineRecorder {
-        SpineRecorder { spine, slot, arena, ops, cb: vk::CommandBuffer::null(), hazards: Hazards::default(), images: HashMap::new(), failed: Cell::new(None), recording: 1, epoch: 0 }
+        let ops: Arc<dyn CmdOps> = Arc::from(ops);
+        // L3: the queue's images go back to their home layout as each of its batches closes (`imagelife`).
+        arena.life().attach(slot, ops.clone());
+        let a = arena.clone();
+        spine.set_batch_end(Box::new(move |slot, cmd| {
+            a.life().close_batch(slot, vk::CommandBuffer::from_raw(cmd));
+        }));
+        SpineRecorder { spine, slot, arena, ops, cb: vk::CommandBuffer::null(), hazards: Hazards::default(), failed: Cell::new(None), recording: 1, epoch: 0 }
     }
 
     /// The open batch's command buffer. A batch's first use begins with a memory barrier (an earlier batch's writes on this
@@ -493,10 +533,18 @@ impl Recorder for SpineRecorder {
     }
 
     fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) {
+        // Another queue's newest use of the image that the device has not finished: this queue's work from here on waits for its batch
+        // (a timeline wait in the submit), so the image is in its home layout and its writes are visible when this use runs (`imagelife`).
+        for (s, v) in self.arena.life().others_last(self.slot, image) {
+            if self.spine.done_value(s) < v {
+                if let Err(Stop(n)) = self.spine.gpu_wait(self.slot, s, v) {
+                    self.failed.set(Some(n));
+                    return;
+                }
+            }
+        }
         let Some(cb) = self.begin() else { return };
-        let (step, after) = image_step(self.images.get(&image).copied(), u, aspect);
-        self.images.insert(image, after);
-        if let Some(s) = step {
+        if let Some(s) = self.arena.life().enter(self.slot, image, aspect, u, self.spine.open_value(self.slot)) {
             self.ops.image_barrier(cb, image, aspect, s);
         }
     }
@@ -1985,6 +2033,82 @@ mod tests {
         assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::Done);
         assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter, "a finished writer is dropped from the table");
         assert!(hooks.row().contains("readback_wait_timeout=1"));
+    }
+
+    // ---- L3: images across two queues ----
+
+    /// A recorder for a second game queue on the rig's spine and arena (its own command buffers, the same fake device).
+    fn second_queue(r: &Rig) -> (usize, SpineRecorder) {
+        let slot = r.spine.attach(7, "acb").unwrap();
+        assert_ne!(slot, r.slot);
+        (slot, SpineRecorder::new(r.spine.clone(), slot, r.arena.clone(), Box::new(LogOps(r.log.clone(), r.fake.clone()))))
+    }
+
+    /// The commands of the batch queue `slot` submitted with `value`.
+    fn ops_on(r: &Rig, slot: usize, value: u64) -> Vec<String> {
+        let cmd = r.fake.submits.lock().iter().find(|s| s.0 == slot && s.1 == value).and_then(|s| s.2).expect("batch submitted with a command buffer");
+        r.log.lock().iter().filter(|(cb, _)| *cb == cmd).map(|(_, w)| w.clone()).collect()
+    }
+
+    #[test]
+    fn live_a_second_queue_waits_for_the_first_queues_batch_and_the_batches_return_the_image_home() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let img = vk::Image::from_raw(0x1234);
+        let color = vk::ImageAspectFlags::COLOR;
+        // The gfx queue writes the image in its open batch (value 1): from UNDEFINED into its use layout.
+        let v1 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        // The second queue's first use: it waits on the device for the gfx batch, then reads (home layout to read-only, not UNDEFINED).
+        let v2 = r.spine.open_value(slot2);
+        rec2.image_use(img, color, Use::Read);
+        r.spine.flush(slot2).unwrap();
+        assert!(r.fake.submits.lock().iter().all(|s| s.0 != slot2), "the second queue's batch is held until the gfx batch is submitted");
+        r.spine.flush(r.slot).unwrap();
+        r.spine.flush(slot2).unwrap();
+        let order: Vec<(usize, u64)> = r.fake.submits.lock().iter().map(|s| (s.0, s.1)).collect();
+        let at = |q: usize, v: u64| order.iter().position(|&o| o == (q, v)).unwrap_or_else(|| panic!("{q}/{v} missing from {order:?}"));
+        assert!(at(r.slot, v1) < at(slot2, v2), "the waiting batch is submitted after the batch it waits for: {order:?}");
+        // Gfx: the use barrier only (GENERAL is home). Second queue: the use barrier, then the return home at the batch's end.
+        let n = |ops: &[String]| ops.iter().filter(|o| *o == "image_barrier").count();
+        assert_eq!(n(&ops_on(&r, r.slot, v1)), 1);
+        let ops2 = ops_on(&r, slot2, v2);
+        assert_eq!(n(&ops2), 2, "{ops2:?}");
+        assert_eq!(ops2.last().map(String::as_str), Some("image_barrier"), "the home return is the batch's last command: {ops2:?}");
+    }
+
+    #[test]
+    fn live_one_queue_returns_its_images_home_at_each_batch_end_and_starts_each_batch_from_home() {
+        let r = Rig::new(true);
+        let img = vk::Image::from_raw(0x2222);
+        let color = vk::ImageAspectFlags::COLOR;
+        let v1 = r.spine.open_value(r.slot);
+        {
+            let mut rec = r.queue.rec.lock();
+            rec.image_use(img, color, Use::Color);
+            rec.image_use(img, color, Use::Color); // the next pass of the same target: no barrier in between
+        }
+        r.spine.flush(r.slot).unwrap();
+        let v2 = r.spine.open_value(r.slot);
+        r.queue.rec.lock().image_use(img, color, Use::Read);
+        r.spine.flush(r.slot).unwrap();
+        let n = |ops: &[String]| ops.iter().filter(|o| *o == "image_barrier").count();
+        assert_eq!(n(&r.ops_of(v1)), 2, "UNDEFINED to the attachment layout, then home: {:?}", r.ops_of(v1));
+        assert_eq!(n(&r.ops_of(v2)), 2, "home to read-only, then home: {:?}", r.ops_of(v2));
+        // Nothing waited: one queue.
+        assert!(r.spine.done_value(r.slot) <= v2);
+    }
+
+    #[test]
+    fn live_a_queue_never_waits_for_itself_for_an_image() {
+        let r = Rig::new(true);
+        let img = vk::Image::from_raw(0x3333);
+        let color = vk::ImageAspectFlags::COLOR;
+        r.queue.rec.lock().image_use(img, color, Use::Write);
+        r.spine.flush(r.slot).unwrap();
+        r.queue.rec.lock().image_use(img, color, Use::Read);
+        r.spine.flush(r.slot).unwrap();
+        assert!(r.fake.submits.lock().iter().all(|s| s.0 == r.slot), "only the gfx queue submitted");
     }
 
     #[test]

@@ -350,6 +350,8 @@ pub struct Spine {
     /// that has not completed (`set_shader_writes`). The pending table of L2 of the live plan: a wait on a word a shader writes
     /// has a known writer.
     shader_writes: OnceLock<Box<dyn Fn(u64, u64) -> Vec<(usize, u64)> + Send + Sync>>,
+    /// Called with (queue slot, command buffer) as a batch that has a command buffer closes, before the buffer is ended (`set_batch_end`).
+    batch_end: OnceLock<Box<dyn Fn(usize, CmdId) + Send + Sync>>,
 }
 
 fn warn_rows(what: &str) {
@@ -378,6 +380,7 @@ impl Spine {
             live: AtomicBool::new(false),
             wait_note: OnceLock::new(),
             shader_writes: OnceLock::new(),
+            batch_end: OnceLock::new(),
         })
     }
 
@@ -399,6 +402,34 @@ impl Spine {
     /// poll: one call, which takes the table's lock once.
     pub fn set_shader_writes(&self, f: Box<dyn Fn(u64, u64) -> Vec<(usize, u64)> + Send + Sync>) {
         let _ = self.shader_writes.set(f);
+    }
+
+    /// The live engine's last commands of a batch (L3: the images the batch used go back to their home layout). Called under the queue's
+    /// lock with the batch's command buffer, which is still open for recording; it must not call the spine. The first one set stays.
+    pub fn set_batch_end(&self, f: Box<dyn Fn(usize, CmdId) + Send + Sync>) {
+        let _ = self.batch_end.set(f);
+    }
+
+    /// Work recorded on `slot` from now on waits on the device for batch `value` of queue `writer` (a timeline wait recorded in the
+    /// submit, no CPU wait): what a queue's first use of an image another queue used last needs (L3). The open batch, if it holds
+    /// work, closes first (it must not wait: only later work does), and the writer's queue is asked to submit if it has not.
+    pub fn gpu_wait(&self, slot: usize, writer: usize, value: u64) -> Result<(), Stop> {
+        if writer == slot || writer >= MAX_QUEUES || value == 0 {
+            return Ok(());
+        }
+        let mut q = self.q(slot);
+        self.check(&q)?;
+        if value > q.waited[writer] {
+            if q.open.has_work() {
+                self.close_open(slot, &mut q);
+            }
+            q.open.waits[writer] = q.open.waits[writer].max(value);
+            if self.submitted_a[writer].load(Ordering::Acquire) < value {
+                self.request[writer].store(true, Ordering::Release);
+            }
+            q.waited[writer] = value;
+        }
+        Ok(())
     }
 
     pub fn cfg(&self) -> &Cfg {
@@ -480,9 +511,13 @@ impl Spine {
     // -------------------------------------------------------------------------------------------
 
     /// Closes the open batch if it holds commands, effects or waits, and assigns its value.
-    fn close_open(q: &mut Q) -> u64 {
+    fn close_open(&self, slot: usize, q: &mut Q) -> u64 {
         if !q.open.has_work() && q.open.waits == [0; MAX_QUEUES] {
             return q.last_value;
+        }
+        // A live engine's last commands of the batch (images back to their home layout, L3): the command buffer is still open here.
+        if let (Some(cmd), Some(f)) = (q.open.cmd, self.batch_end.get()) {
+            f(slot, cmd);
         }
         q.last_value += 1;
         let v = q.last_value;
@@ -569,7 +604,7 @@ impl Spine {
     pub fn flush(&self, slot: usize) -> Result<u64, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        Self::close_open(&mut q);
+        self.close_open(slot, &mut q);
         self.submit_closed(slot, &mut q)?;
         let last = q.last_value;
         drop(q);
@@ -581,7 +616,7 @@ impl Spine {
     pub fn mark(&self, slot: usize) -> Result<u64, Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        Ok(Self::close_open(&mut q))
+        Ok(self.close_open(slot, &mut q))
     }
 
     /// A packet boundary of the queue's reader: serves another queue's request to submit.
@@ -718,7 +753,7 @@ impl Spine {
         self.check(&q)?;
         q.pending += effects.len() as u64;
         q.open.effects.extend(effects);
-        Ok(Self::close_open(&mut q))
+        Ok(self.close_open(slot, &mut q))
     }
 
     /// COPY_DATA or DMA_DATA run by the reader at once: counted when an effect of the queue is pending (INFO).
@@ -782,7 +817,7 @@ impl Spine {
     pub fn end_submission(&self, slot: usize, index: u64, read_ok: bool) -> Result<(), Stop> {
         let mut q = self.q(slot);
         self.check(&q)?;
-        Self::close_open(&mut q);
+        self.close_open(slot, &mut q);
         self.submit_closed(slot, &mut q)?;
         q.stats.subs_read += 1;
         if !read_ok {
@@ -1177,7 +1212,7 @@ impl Spine {
             } else {
                 // Effects already recorded must signal before they can be depended on. Only later work waits.
                 if q.open.has_work() {
-                    Self::close_open(&mut q);
+                    self.close_open(slot, &mut q);
                 }
                 q.open.waits[writer.slot] = writer.value;
                 if self.submitted_a[writer.slot].load(Ordering::Acquire) < writer.value {

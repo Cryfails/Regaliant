@@ -182,6 +182,38 @@ mod tests {
         assert!(!code.contains("0x8") && !code.contains("eboot") && !code.contains("relro"), "no address or module in the rule");
     }
 
+    /// U3's cause, on the game's own segment table (its eboot's program headers: code, read-only data, the RELRO pages, writable data,
+    /// as `loader.rs` protects them): the first live boot's refused windows began at a window-aligned address inside the RELRO pages
+    /// (read-only) and ended in the writable data after them, because the old window was every non-empty page around the request.
+    /// The driver imports only read-write pages (probe `import_by_protection_off_the_game`), so that window was refused. The run of one class
+    /// around the request starts where the class changes: the request in the writable data is one writable window, the one in the RELRO
+    /// pages is a read-only one, and a request that crosses the line is named, not imported.
+    #[test]
+    fn a_window_over_the_relro_boundary_is_split_by_class_not_refused_whole() {
+        let base = 0x8_0000_0000u64;
+        let vmas: BTreeMap<u64, Vma> = [
+            vma(base, 0x1e7_c000, VmaKind::Module, RX),
+            vma(base + 0x1e7_c000, 0x2570000 - 0x1e7_c000, VmaKind::Module, RO),
+            vma(base + 0x257_0000, 0x26dc000 - 0x2570000, VmaKind::Module, RO),
+            vma(base + 0x26d_c000, 0x3371000 - 0x26dc000, VmaKind::Module, RW),
+        ]
+        .into();
+        let window = 1u64 << 20;
+        let (req, len) = (base + 0x26e_1140, 0x100u64);
+        let (lo, hi) = (req & !(window - 1), (req + len).next_multiple_of(window));
+        // The old window rule: every non-empty page around the request, clamped to the window. It reaches back over the RELRO pages.
+        assert!(lo < base + 0x26d_c000, "the old window starts inside the read-only pages");
+        // The rule: the run of the request's own class.
+        let (s, e, c) = run_around(&vmas, req, lo, hi).unwrap();
+        assert_eq!((s, c), (base + 0x26d_c000, Class::Writable));
+        assert_eq!(serve(c, e, req + len, class_at(&vmas, e)), Ok(Class::Writable));
+        // A request inside the RELRO pages is its own read-only window.
+        let (s, e, c) = run_around(&vmas, base + 0x260_1000, base + 0x260_0000, base + 0x270_0000).unwrap();
+        assert_eq!((s, e, c), (base + 0x260_0000, base + 0x26d_c000, Class::ReadOnly));
+        // One that reaches over the boundary is named.
+        assert_eq!(serve(c, e, base + 0x26e_0000, class_at(&vmas, e)), Err(IMPORT_MIXED_PROTECTION));
+    }
+
     /// Not a check of the suite (needs the device): `cargo test ... import_by_protection_off_the_game -- --ignored --nocapture`.
     /// For every Windows page protection, a private region of two pages is made, set to that protection, and the live engine's own
     /// import (`Ctx::import_host_coherent`) is asked for it; the driver's answer and the device's host-pointer limits are printed.

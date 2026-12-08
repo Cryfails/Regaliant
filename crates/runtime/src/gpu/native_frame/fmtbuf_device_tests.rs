@@ -99,7 +99,15 @@ struct Prog {
 /// offset s8): a load puts v[4:7] of the formatted buffer's element `v0` into the plain buffer at `v0`; a store takes v[4:7] from the plain
 /// buffer at `v0` into the formatted buffer's element `v0`.
 fn program(store: bool, case: &Case) -> Prog {
+    program_in(store, case, false)
+}
+
+/// `program`, or (`vertex`) the vertex stage's: the load is the vertex attribute fetch of the vertex id (v5, `fmtplan::AttrFetch`), the
+/// store of its value puts it in the plain buffer at the vertex id.
+fn program_in(store: bool, case: &Case, vertex: bool) -> Prog {
     let mut words = Vec::new();
+    // (The vertex stage's fetch is indexed by v5, the vertex id: its data goes to v[8:11], clear of v5.)
+    let (vid, vdat) = if vertex { (5, 8) } else { (0, 4) };
     let (offset, offen) = (case.offset, case.voff > 0);
     let soffset = if case.soff.is_some() { 8 } else { 128 };
     if offen {
@@ -110,16 +118,21 @@ fn program(store: bool, case: &Case) -> Prog {
         words.extend(mubuf(op("buffer_load_dwordx4"), 0, 4, 4, 0, false, 128));
         words.extend(mubuf(op("buffer_store_format_xyzw"), 0, 4, 0, offset, offen, soffset));
     } else {
-        words.extend(mubuf(op("buffer_load_format_xyzw"), 0, 4, 0, offset, offen, soffset));
-        words.extend(mubuf(op("buffer_store_dwordx4"), 0, 4, 4, 0, false, 128));
+        words.extend(mubuf(op("buffer_load_format_xyzw"), vid, vdat, 0, offset, offen, soffset));
+        words.extend(mubuf(op("buffer_store_dwordx4"), vid, vdat, 4, 0, false, 128));
     }
     words.push(0xBF81_0000);
     let code = rdna::decode_program(&words).expect("program decodes");
     let plan = analysis::analyze(&code, 10, 0);
     let fmt = plan.resources.iter().position(|r| r.formatted).expect("a formatted resource");
     let plain = plan.resources.iter().position(|r| r.kind == ResKind::Buffer && !r.formatted).expect("a plain buffer");
+    if vertex {
+        // The fetch is a vertex attribute (the plan's form), not a texel access.
+        let fp = rdna::translate::fmtplan::format_plan(&code, &plan, true).expect("a format plan");
+        assert_eq!((fp.attrs.len(), fp.texels.len()), (1, 0), "{fp:?}");
+    }
     let spec = Spec {
-        stage: Stage::Compute,
+        stage: if vertex { Stage::Vertex } else { Stage::Compute },
         user_sgprs: 10,
         user_base: 0,
         code_base: 0x1000,
@@ -206,6 +219,15 @@ struct Run<'a> {
 
 /// Runs 32 lanes of the program once.
 fn dispatch(c: &gvk::Ctx, r: &Run) {
+    run(c, r, false)
+}
+
+/// Draws 32 vertices of the vertex stage program once (no attachments, rasterizer discard): vertex `i` is the lane `i` of a dispatch.
+fn draw_vertices(c: &gvk::Ctx, r: &Run) {
+    run(c, r, true)
+}
+
+fn run(c: &gvk::Ctx, r: &Run, vertex: bool) {
     let plan = &r.prog.plan;
     // The SGPR data: the user SGPRs (unused by the formatted access), the resources' info blocks, the address block, the bind block.
     let dwords = tr::sgpr_data_dwords_bindless(plan) as usize + 64;
@@ -239,21 +261,56 @@ fn dispatch(c: &gvk::Ctx, r: &Run) {
         let layouts = [table.layout];
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&bindless::PUSH_RANGE), None).expect("pipeline layout");
         let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
-        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
+        let kind = if vertex { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::COMPUTE };
+        let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(kind).module(module).name(c"main");
+        if c.wants_subgroup32(kind) {
             stage = stage.push_next(&mut sg);
         }
-        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        let pipe = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e).expect("compute pipeline")[0];
+        let pipe = if vertex {
+            let stages = [stage];
+            let vin = vk::PipelineVertexInputStateCreateInfo::default();
+            let asm = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::POINT_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().rasterizer_discard_enable(true).polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default();
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vin)
+                .input_assembly_state(&asm)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .dynamic_state(&dy)
+                .layout(layout)
+                .push_next(&mut rendering);
+            c.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e).expect("graphics pipeline")[0]
+        } else {
+            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            c.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e).expect("compute pipeline")[0]
+        };
         let pool = c.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.queue_family), None).expect("pool");
         let cb = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("cb")[0];
         c.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
-        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
-        c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[table.set], &[]);
+        let point = if vertex { vk::PipelineBindPoint::GRAPHICS } else { vk::PipelineBindPoint::COMPUTE };
+        c.device.cmd_bind_pipeline(cb, point, pipe);
+        c.device.cmd_bind_descriptor_sets(cb, point, layout, 0, &[table.set], &[]);
         c.device.cmd_push_constants(cb, layout, bindless::PUSH_RANGE[0].stage_flags, 0, &push);
-        c.device.cmd_dispatch(cb, 1, 1, 1);
+        if vertex {
+            let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 1, height: 1 } };
+            c.device.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0, min_depth: 0.0, max_depth: 1.0 }]);
+            c.device.cmd_set_scissor(cb, 0, &[area]);
+            c.device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1));
+            c.device.cmd_draw(cb, 32, 1, 0, 0);
+            c.device.cmd_end_rendering(cb);
+        } else {
+            c.device.cmd_dispatch(cb, 1, 1, 1);
+        }
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
-        c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+        let from = if vertex { vk::PipelineStageFlags::VERTEX_SHADER } else { vk::PipelineStageFlags::COMPUTE_SHADER };
+        c.device.cmd_pipeline_barrier(cb, from, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
         c.device.end_command_buffer(cb).expect("end");
         let cbs = [cb];
         let queue = c.queue.lock();
@@ -598,4 +655,56 @@ fn what_a_view_cannot_serve_reads_and_writes_the_cpu_bytes() {
     // A stride and an offset that are not the element's, with a card that offers the view of the format: the raw route says why.
     check_load(c, Case::new(60, 6, 0, 0, 20), &l, &all, Some(refusal::TEXEL_STRIDE_NOT_ELEMENT));
     check_load(c, Case::new(60, 8, 2, 0, 16), &l, &all, Some(refusal::TEXEL_OFFSET_NOT_ELEMENT));
+}
+
+/// A vertex attribute load the card's vertex input unit cannot serve, pulled by device address (vertex pulling, `vtxin`): the translated
+/// vertex stage runs on the card with the bind word the draw writes for a raw attribute resource (`fmtbuf::raw_attribute`,
+/// `fmtbuf::bind_word_raw`) over a buffer whose bytes the test chose, and each vertex's four registers are the CPU's: the element the
+/// vertex id names at `stride * id + offset` bytes, in range only entirely (RDNA 2 ISA 8.1, Table 37 and Table 35 note 3). The
+/// cases are what Vulkan's vertex input cannot do: a stride over the limit, an address that is not a multiple of the component size, an
+/// element at a byte that is not a dword boundary.
+#[test]
+fn a_vertex_attribute_the_unit_cannot_serve_is_pulled_by_address() {
+    use rdna::translate::fmtplan::AttrFetch;
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = device() else { return };
+    // The limits the cases are over: a stride of 24 and an offset of 2 are over a device that allows a stride of 16 and no unaligned fetch.
+    let l = Limits { max_binding_stride: 16, max_attr_offset: 1, ..Limits::GUARANTEED };
+    let cases = [
+        Case::new(60, 24, 0, 0, 20),   // R32G32B32A32 UINT at stride 24 (over the limit of 16)
+        Case::new(56, 20, 2, 4, 16),   // R8G8B8A8 UNORM at stride 20, offset 2
+        Case::new(75, 17, 3, 0, 12),   // 16 bytes at stride 17, offset 3: every lane at another byte of a dword
+        Case::new(22, 12, 2, 0, 20),   // R32 FLOAT at offset 2 (not a multiple of its component size)
+        Case::new(69, 13, 1, 4, 16),   // 8 bytes at stride 13
+        Case::new(60, 6, 3, 0, 6),     // all or nothing: the element of lane 5 ends past the range
+        Case::new(60, 0, 2, 0, 16),    // stride 0
+    ];
+    for case in cases {
+        let v = case.vsharp();
+        let a = AttrFetch { pc: 0, res: 0, location: 0, class: NumClass::Any, comps: 4, instance: false, base: None, offset: case.offset, own_format: None };
+        let (layout, info) = fmtbuf::raw_attribute(&l, &v, &[&a], case.stride, v.extent(), case.base).unwrap_or_else(|e| panic!("format {} stride {} offset {}: {e}", case.id, case.stride, case.offset));
+        let bind_word = fmtbuf::bind_word_raw(None, info.swizzle, layout, false);
+        let prog = program_in(false, &case, true);
+        let data = Buf::new(4096);
+        let bytes = pattern(4096, 0x51ED_270B ^ u64::from(case.id) ^ u64::from(case.stride) << 8 ^ u64::from(case.offset) << 20);
+        data.write(&bytes);
+        let plain = Buf::new(32 * 16);
+        plain.write(&vec![0xEEu8; 32 * 16]);
+        draw_vertices(c, &Run { prog: &prog, data: &data, base: case.base, len: v.extent(), plain: &plain, info: [info.bound, info.stride, info.count, info.index_scale], bind_word, soff: 0 });
+        let got = plain.read();
+        let n = case.bytes() as usize;
+        for lane in 0..32u32 {
+            let want = match case.in_range(lane) {
+                Some(pos) => decode(case.id, element(&bytes, case.base as usize + pos, n)),
+                None => [0; 4],
+            };
+            let at = lane as usize * 16;
+            let regs: Vec<u32> = (0..4).map(|k| u32::from_le_bytes(got[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect();
+            let unorm = format::gfx10(case.id).is_some_and(|f| f.num == Num::Unorm);
+            for k in 0..4 {
+                let same = regs[k] == want[k] || (unorm && (f32::from_bits(regs[k]) - f32::from_bits(want[k])).abs() <= 1e-6);
+                assert!(same, "attribute: format {} stride {} offset {} base {} vertex {lane} component {k}: {:?} against {:?}", case.id, case.stride, case.offset, case.base, regs, want);
+            }
+        }
+    }
 }

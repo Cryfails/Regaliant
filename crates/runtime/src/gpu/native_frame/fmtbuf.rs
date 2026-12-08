@@ -63,16 +63,26 @@ use rdna::translate::NumClass;
 /// * `texel_store_partial`: a store with fewer data components than the format has; the ISA gives the components it does not write no value
 ///   (Table 35, note 3 treats a format store as all or nothing) and a masked store of part of an element is a read-modify-write the ISA
 ///   does not define either.
-/// * `vertex_attr_class_mismatch`: the vertex input's numeric type must match the shader input's type (Vulkan, "Fetching Vertex Input
-///   Attribute" and the interface matching rule for `Input` numeric type); a translation has one input per class only for a load the code
-///   gives no class (`NumClass::Any`). Serving it needs every attribute load to carry the class switch or a raw branch (a translator change).
-/// * `vertex_offset_over_limit` (`maxVertexInputAttributeOffset`), `vertex_stride_over_limit` (`maxVertexInputBindingStride`),
-///   `vertex_input_over_limit` (`maxVertexInputAttributes`, `maxVertexInputBindings`), `vertex_fetch_misaligned` (VUIDs `vkCmdDraw-format-10389`
-///   and `-10390`, avoided where the device has `legacyVertexAttributes`): Vulkan limits of the vertex input unit. The native answer is
-///   the raw route for the attribute (vertex pulling by device address, with the resource's address block): the attribute load has no raw
-///   branch and the vertex stage no address block for an attribute-only resource yet. Not built.
-/// * `vertex_first_instance`, `vertex_base_negative`: an instance-rate fetch of a draw with a first instance, or a user word that is
-///   negative as an `i32`, reaches before the V#'s range (Vulkan binds no buffer before its start; the console reads zero there, Table 35).
+/// * `vertex_attr_class_mismatch`, `vertex_offset_over_limit` (`maxVertexInputAttributeOffset`), `vertex_stride_over_limit`
+///   (`maxVertexInputBindingStride`), `vertex_fetch_misaligned` (VUIDs `vkCmdDraw-format-10389` and `-10390`, avoided where the device has
+///   `legacyVertexAttributes`), `vertex_first_instance`, `vertex_base_negative` and `vertex_input_over_limit` for the number of bindings
+///   (`maxVertexInputBindings`): SERVED BY RULE (round 8, `vtxin`: vertex pulling), for every format with a raw layout (`fmtplan::raw_word_of`).
+///   They are limits and rules of Vulkan's vertex input unit ("Fetching Vertex Input Attribute": the numeric type of the attribute's format
+///   must match the shader input's; the offset, stride and binding counts are limits; `attribAddress = bufferBindingAddress +
+///   effectiveVertexOffset + attribDesc.offset` with the instance index counting from the first instance, and no binding starts before its
+///   buffer), and the native answer is to leave the unit: the resource is read as a raw buffer by device address (`raw_attribute`,
+///   `TexelBind::Raw`) at the byte position of the console's own address math (`stride * index + offset`, RDNA 2 ISA 8.1, Table 37 "Stride"),
+///   where `index` is the instruction's own index register (the console's id plus the user word the game adds, in 32 bits: a negative base
+///   wraps as the console's 32-bit add does, and an index at or past NumRecords reads 0 through the V#'s own check, Table 35), so no
+///   Vulkan limit, alignment, first-instance or numeric-type rule applies to it. The shader's attribute load takes the raw side by the bind
+///   word's `FMT_RAW` bit (`mem::native_formatted`); the Locations of its inputs are described by one-byte attributes of their class on
+///   one binding of no bytes (Vulkan: an input with no attribute description is undefined). KEPT, WITH THE SOURCE: where the raw route
+///   cannot serve the resource, the name above stays: a format with no raw layout (sRGB, the block formats, `buffer_format_unsupported`
+///   above), the loads of one V# naming formats of different layouts (one layout word per resource), a V# range whose base is not a
+///   multiple of 4 (the raw route loads dwords, SPIR-V `Aligned 4`), an empty range, a stage that does not read buffers by address
+///   (`Spec::addresses` and the bind block, which the raw side needs). `vertex_input_over_limit` for `maxVertexInputAttributes` stays: a raw
+///   resource's Locations are still described (above), so the attribute count does not fall (a translation that declares fewer inputs for
+///   a device with a small limit is not built).
 /// * `vertex_input_unavailable`: the device lacks `VK_EXT_vertex_input_dynamic_state` (shader objects need it).
 pub mod refusal {
     pub const FORMAT_UNSUPPORTED: &str = "buffer_format_unsupported";
@@ -639,6 +649,33 @@ pub fn texel_view(
         None => TexelBind::View { format: m.format, range: range + back },
     };
     Ok((bind, m.class, info))
+}
+
+/// A vertex attribute resource the card's vertex input unit cannot serve, read as a raw buffer by device address (vertex pulling): the
+/// layout field of the format (`fmtplan::raw_word_of`, which every load of the resource must share: one bind word per resource) and the
+/// byte-position info block (`raw_texel_info`) of the V#'s range `len` bytes at `offset` in its buffer. It is `texel_view` with the card's
+/// view refused, so the one rule (the range, the stride, the swizzle word, the checks of a raw range) serves a load whose index register
+/// is the id and whose offset is the instruction's own. Refused by the name of the rule that stops it: a format with no raw layout, loads
+/// of one V# whose layouts differ (`buffer_format_unsupported`), a range that is empty or not whole dwords, a base that is not a multiple of 4.
+pub fn raw_attribute(l: &Limits, v: &crate::gpu::desc::Vsharp, attrs: &[&rdna::translate::fmtplan::AttrFetch], stride: u32, len: u64, offset: u64) -> Result<(u32, TexelInfo), &'static str> {
+    use rdna::translate::fmtplan::{raw_word_of, TexelAccess};
+    let mut layout = None;
+    for a in attrs {
+        let (this, _) = raw_word_of(a.own_format.unwrap_or(u16::from(v.format))).ok_or(refusal::FORMAT_UNSUPPORTED)?;
+        if *layout.get_or_insert(this) != this {
+            return Err(refusal::FORMAT_UNSUPPORTED);
+        }
+    }
+    let rows: Vec<TexelAccess> = attrs
+        .iter()
+        .map(|a| TexelAccess { pc: a.pc, res: a.res, store: false, class: NumClass::Any, comps: a.comps, idxen: true, offset: a.offset, dynamic: false, own_format: a.own_format })
+        .collect();
+    let mine: Vec<&TexelAccess> = rows.iter().collect();
+    // (No view: the card's buffer features are not asked, so the raw side is the one the rule returns.)
+    match texel_view(l, &|_, _| false, v, &mine, NumClass::Any, false, stride, len, offset)? {
+        (TexelBind::Raw { layout, .. }, _, info) => Ok((layout, info)),
+        (TexelBind::View { .. }, ..) => Err(refusal::FORMAT_UNSUPPORTED),
+    }
 }
 
 /// The info block of a raw texel buffer (`TexelBind::Raw`): the four words the stage writes are `[bound, stride, count, index_scale]` of

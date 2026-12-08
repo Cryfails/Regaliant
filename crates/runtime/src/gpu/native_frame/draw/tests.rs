@@ -3386,7 +3386,7 @@ fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
         s
     };
     let placed = |base: u64, len: u64| (base == 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: 256, len });
-    let bound = |s: &StageIo| super::super::vtxin::of_stage(s, &super::super::fmtbuf::Limits::GUARANTEED, None, &placed, &|_| true).map(|i| i.buffers);
+    let bound = |s: &StageIo| super::super::vtxin::of_stage(s, &super::super::fmtbuf::Limits::GUARANTEED, None, &placed, &|_| true, false).map(|i| i.buffers);
     for oob in [1u8, 2] {
         assert_eq!(bound(&stage(oob, Some(4096))), Ok(vec![(vk::Buffer::null(), 256, 4096)]), "oob {oob}");
         // No memory behind the base: an empty binding (every lane named).
@@ -3394,6 +3394,163 @@ fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
         assert_eq!(bound(&stage(oob, None)), Err(refusal::BUFFER_UNBOUNDED), "no run: oob {oob}");
     }
     assert_eq!(bound(&stage(0, None)), Ok(vec![(vk::Buffer::null(), 256, 32)]));
+}
+
+/// Vertex pulling (`vtxin`): a vertex fetch the vertex input unit cannot serve is not refused when the raw route has the V#'s layout: the
+/// resource is a raw buffer by device address (`VertexInput::raw`, the layout and the byte-position info block), its Locations are
+/// described by one-byte attributes of their class on one binding of no bytes, and the fetches the unit serves keep their input exactly.
+mod vertex_pulling {
+    use super::*;
+    use rdna::translate::fmtplan::{raw_word_of, AttrFetch, Form, FormatPlan};
+    use rdna::translate::NumClass;
+
+    const FLOAT4_8: u16 = 56; // four 8-bit components, one dword an element
+    fn attr(res: usize, location: u32, class: NumClass, offset: u32) -> AttrFetch {
+        AttrFetch { pc: location * 8, res, location, class, comps: 4, instance: false, base: None, offset, own_format: None }
+    }
+    fn stage(vs: Vec<Vsharp>, attrs: Vec<AttrFetch>) -> StageIo {
+        let n = vs.len();
+        let mut s = io(1, Vec::new(), vs.into_iter().map(Resolved::Buffer).collect());
+        s.fmt = std::sync::Arc::new(FormatPlan { forms: (0..n).map(|r| (r, Form::Attribute)).collect(), attrs, ..Default::default() });
+        s
+    }
+    fn v(base: u64, stride: u32, records: u32, format: u16) -> Vsharp {
+        Vsharp { base, stride, num_records: records, dst_sel: 0xFAC, format: format as u8, add_tid: false, oob_select: 0, raw: [0; 4] }
+    }
+    fn run(s: &StageIo, l: &super::super::super::fmtbuf::Limits, first: Option<u32>, offset: u64, raw_ok: bool) -> Result<super::super::super::vtxin::VertexInput, &'static str> {
+        let placed = move |base: u64, len: u64| (base >= 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: offset + (base - 0x1000), len });
+        super::super::super::vtxin::of_stage(s, l, first, &placed, &|_| true, raw_ok)
+    }
+    fn limits() -> super::super::super::fmtbuf::Limits {
+        super::super::super::fmtbuf::Limits::GUARANTEED
+    }
+
+    #[test]
+    fn a_fetch_the_unit_serves_is_the_unit_input_with_no_raw_resource() {
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 0, NumClass::Float, 4)]);
+        for raw_ok in [false, true] {
+            let i = run(&s, &limits(), Some(0), 256, raw_ok).unwrap();
+            assert!(i.raw.is_empty(), "raw_ok {raw_ok}");
+            assert_eq!(i.bindings.len(), 1);
+            assert_eq!(i.attrs.len(), 1);
+            assert_eq!(i.buffers, vec![(vk::Buffer::null(), 256 + 4, 128 - 4)]);
+        }
+    }
+
+    #[test]
+    fn a_stride_over_the_devices_limit_is_a_raw_resource_where_the_stage_reads_by_address() {
+        let big = limits().max_binding_stride + 4;
+        let s = stage(vec![v(0x1000, big, 4, FLOAT4_8)], vec![attr(0, 3, NumClass::Float, 0)]);
+        assert_eq!(run(&s, &limits(), Some(0), 256, false).map(|_| ()), Err("vertex_stride_over_limit"));
+        let i = run(&s, &limits(), Some(0), 256, true).unwrap();
+        let (layout, _) = raw_word_of(FLOAT4_8).unwrap();
+        assert_eq!(i.raw.len(), 1);
+        assert_eq!((i.raw[0].res, i.raw[0].layout, i.raw[0].info.stride, i.raw[0].info.count), (0, layout, big, 4));
+        // The Location is described by a one-byte attribute of its class on a binding of no bytes with stride 0.
+        assert_eq!(i.attrs.iter().map(|a| (a.location, a.format, a.offset)).collect::<Vec<_>>(), vec![(3, vk::Format::R8_UNORM, 0)]);
+        assert_eq!(i.bindings, vec![super::super::super::vtxin::Binding { binding: 0, stride: 0, instance: false }]);
+        assert_eq!(i.buffers, vec![(vk::Buffer::null(), 256, 0)]);
+    }
+
+    #[test]
+    fn each_refusal_of_the_vertex_input_unit_is_served_by_the_raw_route() {
+        let l = limits();
+        // A fetch of a class the V#'s format does not have (the code uses the float format's value as an integer).
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 0, NumClass::Uint, 0)]);
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_attr_class_mismatch"));
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!((i.raw.len(), i.attrs[0].format), (1, vk::Format::R8_UINT));
+        // An address that is not a multiple of the component size (a 4-byte component at byte 2 of a range at a multiple of 4).
+        let s = stage(vec![v(0x1000, 16, 8, 0x16)], vec![attr(0, 0, NumClass::Float, 2)]);
+        if let Err(why) = run(&s, &l, Some(0), 256, false) {
+            assert_eq!(why, "vertex_fetch_misaligned");
+            assert_eq!(run(&s, &l, Some(0), 256, true).map(|i| i.raw.len()), Ok(1));
+        }
+        // An instance-rate fetch whose first instance the draw does not know (the GPU reads the arguments).
+        let mut a = attr(0, 0, NumClass::Float, 0);
+        a.instance = true;
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![a]);
+        assert_eq!(run(&s, &l, None, 256, false).map(|_| ()), Err("vertex_first_instance"));
+        assert_eq!(run(&s, &l, None, 256, true).map(|i| i.raw.len()), Ok(1));
+        // An id plus a user word that is negative as an `i32`.
+        let mut a = attr(0, 0, NumClass::Float, 0);
+        a.base = Some(rdna::translate::export_class::IX_USER_BASE + 2);
+        let mut s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![a]);
+        s.sgpr_data[2] = 0xFFFF_FFFB;
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_base_negative"));
+        assert_eq!(run(&s, &l, Some(0), 256, true).map(|i| i.raw.len()), Ok(1));
+    }
+
+    #[test]
+    fn a_class_of_no_one_kind_describes_all_three_locations_of_a_raw_resource() {
+        let big = limits().max_binding_stride + 4;
+        let s = stage(vec![v(0x1000, big, 4, FLOAT4_8)], vec![attr(0, 0, NumClass::Any, 0)]);
+        let i = run(&s, &limits(), Some(0), 256, true).unwrap();
+        assert_eq!(i.attrs.iter().map(|a| (a.location, a.format)).collect::<Vec<_>>(), vec![(0, vk::Format::R8_UNORM), (1, vk::Format::R8_SINT), (2, vk::Format::R8_UINT)]);
+    }
+
+    #[test]
+    fn more_bindings_than_the_device_takes_move_resources_to_the_raw_route_until_the_rest_fit() {
+        let mut l = limits();
+        l.max_bindings = 1;
+        let vs: Vec<_> = (0..2).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect();
+        let s = stage(vs, (0..2).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_input_over_limit"));
+        // The resources with the highest numbers go raw first; the one binding the device allows is then the fake attributes' (no bytes).
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!(i.raw.iter().map(|r| r.res).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(i.bindings.len(), 1);
+        assert_eq!(i.attrs.len(), 2);
+        // One binding is enough for the second resource when the first is the one the unit keeps: only the last goes raw.
+        let mut l = limits();
+        l.max_bindings = 2;
+        let s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!(i.raw.iter().map(|r| r.res).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(i.bindings.len(), 2);
+    }
+
+    /// The attributes count (`maxVertexInputAttributes`) is not lowered by the raw route in this build: a raw resource's Locations are still
+    /// described (a shader input with no attribute is undefined, Vulkan "Vertex Input Description"), so the refusal stays by name.
+    #[test]
+    fn more_attributes_than_the_device_takes_stay_refused_by_name() {
+        let mut l = limits();
+        l.max_attributes = 2;
+        let s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        for raw_ok in [false, true] {
+            assert_eq!(run(&s, &l, Some(0), 256, raw_ok).map(|_| ()), Err("vertex_input_over_limit"), "raw_ok {raw_ok}");
+        }
+    }
+
+    #[test]
+    fn a_format_with_no_form_keeps_the_name_the_unit_gave() {
+        use super::super::super::fmtbuf::{map, IDENTITY};
+        // (Every format the unit maps has a raw layout: what is left is a format neither route has, the block and odd packed layouts.)
+        let id = (0u16..128).find(|&id| rdna::format::gfx10(id).is_some() && map(id, IDENTITY).is_err() && raw_word_of(id).is_none()).expect("a format neither route has");
+        let s = stage(vec![v(0x1000, 16, 8, id)], vec![attr(0, 0, NumClass::Float, 0)]);
+        for raw_ok in [false, true] {
+            assert_eq!(run(&s, &limits(), Some(0), 256, raw_ok).map(|_| ()), Err("buffer_format_unsupported"), "raw_ok {raw_ok}");
+        }
+    }
+
+    #[test]
+    fn a_format_the_card_has_no_vertex_buffer_for_is_a_raw_resource() {
+        let s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 0, NumClass::Float, 0)]);
+        let placed = |base: u64, len: u64| (base >= 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: 256, len });
+        let none = |_: vk::Format| false;
+        let of = |raw_ok| super::super::super::vtxin::of_stage(&s, &limits(), Some(0), &placed, &none, raw_ok);
+        assert_eq!(of(false).map(|_| ()), Err("buffer_format_unsupported"));
+        let i = of(true).unwrap();
+        assert_eq!(i.raw.len(), 1);
+        assert_eq!(i.raw[0].layout, raw_word_of(FLOAT4_8).unwrap().0);
+    }
+
+    #[test]
+    fn a_base_that_is_not_a_dword_multiple_keeps_the_name() {
+        let big = limits().max_binding_stride + 4;
+        let s = stage(vec![v(0x1000, big, 4, FLOAT4_8)], vec![attr(0, 0, NumClass::Float, 0)]);
+        assert_eq!(run(&s, &limits(), Some(0), 258, true).map(|_| ()), Err("vertex_stride_over_limit"));
+    }
 }
 
 /// VUID-vkCmdDraw-None-08687: a draw binds the geometry stage too (null: the programs have none) when the device enables

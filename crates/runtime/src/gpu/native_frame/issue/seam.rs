@@ -329,6 +329,11 @@ pub trait Arena {
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
     }
+    /// Whether the save names any byte of `r` non-resident (memory not mapped inside a partially-resident-texture aperture): a read of
+    /// a texture through [`Arena::read_texture`] gives zero there, the device's copy holds other bytes. The default says no.
+    fn non_resident(&self, _r: GuestRange) -> bool {
+        false
+    }
     /// The parts of `r` recorded device work wrote (each cut to `r`): what a read back of `r` into the CPU view replaces.
     /// `--run-all` names the draws that read them. Empty by default.
     fn gpu_written_pieces(&self, _r: GuestRange) -> Vec<(u64, u64)> {

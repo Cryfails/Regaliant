@@ -2028,21 +2028,54 @@ fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
     }
 }
 
-/// An image over memory the GPU wrote as a buffer that no copy takes is named by the layout (`gpu_written_case`), one name for each case,
-/// never by the CPU read of the bytes that are on the device only.
+/// An image over memory the GPU wrote as a buffer takes the device path for every layout the upload path decodes (`device_layer`): one
+/// region and one set of kernel words for each mip of the view, the source at the layer's own place; only a layer the rule cannot serve
+/// is named, each by its reason.
 #[test]
-fn an_image_no_device_copy_takes_is_named_by_its_layout() {
-    use crate::gpu::native_frame::detile::Pipes;
+fn an_image_over_gpu_written_memory_takes_the_device_path_for_every_layout() {
+    use crate::gpu::native_frame::detile::{Pipes, SurfaceDesc};
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     let pipes = Pipes::NonRbPlus { pipes_log2: 4 };
-    let layout = |sw_mode: u32, levels: u32| NativeLayout::new(&SurfaceDesc { sw_mode, format: 56, width: 256, height: 256, levels, slices: 1, linear_pitch: (sw_mode == 0).then_some(256) }, pipes).unwrap();
-    let plan = |format: vk::Format, depth: u32, made: Made| Plan {
-        base: 0x1000_0000, format, width: 256, height: 256, levels: 1, layers: 1, sw_mode: 0, cube: false, volume: depth > 1, depth, made,
-        layout: Err(Refusal::ThickUnmodeled), slice_extent: None, start_hole: None, stencil_hole: false, stencil_base: 0, view: None, dcc_saved: false, dcc_clear: None, skip_layers: 0,
-    };
-    let rgba = vk::Format::R8G8B8A8_UNORM;
-    assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(27, 1)), name::IMAGE_GPU_WRITTEN_TILED);
-    assert_eq!(gpu_written_case(&plan(rgba, 8, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_VOLUME);
-    assert_eq!(gpu_written_case(&plan(vk::Format::BC7_UNORM_BLOCK, 1, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_COMPRESSED);
-    assert_eq!(gpu_written_case(&plan(vk::Format::D32_SFLOAT, 1, Made::Depth), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_DEPTH);
-    assert_eq!(gpu_written_case(&plan(rgba, 1, Made::Texture), &layout(0, 1)), name::IMAGE_GPU_WRITTEN_RANGE);
+    let base = 0x10_0000u64;
+    let layout = |sw_mode: u32, format: u16, levels: u32, slices: u32| NativeLayout::new_evidence(&SurfaceDesc { sw_mode, format, width: 256, height: 128, levels, slices, linear_pitch: (sw_mode == 0).then_some(256) }, pipes).unwrap();
+    // Linear, mode 27 with a tail, mode 24, a 4 KiB mode, a BCn block format, 1 and 2 byte elements: one plan per mip.
+    for (sw, fmt, levels) in [(0u32, 56u16, 1u32), (27, 56, 9), (24, 64, 5), (5, 14, 4), (27, 182, 8), (27, 170, 3), (27, 1, 6), (9, 77, 2)] {
+        let l = layout(sw, fmt, levels, 1);
+        let arena = GpuWritten(OneRun { base, bytes: vec![0; 2 * l.slice_size as usize], save_holes: Vec::new() });
+        let d = device_layer(&arena, base, &l, None, 1).unwrap_or_else(|e| panic!("mode {sw} format {fmt}: {e}"));
+        assert_eq!((d.layer, d.src.offset, d.lo, d.mips.len()), (1, l.slice_size, 0, l.mips.len()), "mode {sw} format {fmt}");
+        for (i, (r, w)) in d.mips.iter().enumerate() {
+            assert_eq!((r.mip as usize, r.layer, r.width, r.height, r.depth), (i, 1, l.mips[i].texel_w, l.mips[i].texel_h, 1));
+            assert_eq!(w[7] as u64 * 4, (l.mips[i].width as u64 * l.mips[i].height as u64 * (1u64 << l.elem_log2)).next_multiple_of(4));
+        }
+    }
+    // A volume: one region of every slice.
+    let vol = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 40, height: 30, levels: 1, slices: 9, linear_pitch: None }).unwrap();
+    let arena = GpuWritten(OneRun { base, bytes: vec![0; vol.slice_size as usize], save_holes: Vec::new() });
+    let d = device_layer(&arena, base, &vol, None, 0).unwrap();
+    assert_eq!((d.mips.len(), d.mips[0].0.depth, d.mips[0].0.width, d.mips[0].0.height), (1, 9, 40, 30));
+    // A view reads its interval and its mips only.
+    let l = layout(27, 56, 9, 1);
+    let view = ViewFill { lo: l.mips[2].offset, hi: l.mips[2].offset + 4096, base_level: 2, last_level: 3 };
+    let arena = GpuWritten(OneRun { base, bytes: vec![0; l.slice_size as usize], save_holes: Vec::new() });
+    let d = device_layer(&arena, base, &l, Some(&view), 0).unwrap();
+    assert_eq!((d.lo, d.src.len, d.mips.iter().map(|m| m.0.mip).collect::<Vec<_>>()), (view.lo, 4096, vec![2, 3]));
+    // Memory no buffer holds, a layer address that is not a multiple of 4: named by their reasons.
+    let unmapped = GpuWritten(OneRun { base: base + 0x10_0000, bytes: vec![0; l.slice_size as usize], save_holes: Vec::new() });
+    assert_eq!(device_layer(&unmapped, base, &l, None, 0).unwrap_err(), name::IMAGE_GPU_WRITTEN_RANGE);
+    let odd = GpuWritten(OneRun { base: base - 2, bytes: vec![0; l.slice_size as usize + 2], save_holes: Vec::new() });
+    assert_eq!(device_layer(&odd, base, &l, None, 0).unwrap_err(), name::IMAGE_GPU_WRITTEN_RANGE);
+}
+
+/// Memory with two homes (a recorded write through another image over it): the arena's copy is not the one true contents.
+#[test]
+fn an_image_over_memory_another_image_stored_to_is_two_homes() {
+    let recorded: BTreeSet<(u64, u32, u32)> = [(0x2000, 0, 0)].into();
+    let others = || vec![(0x2000u64, (0x2000u64, 0x1000u64)), (0x8000, (0x8000, 0x1000))].into_iter();
+    // Another image stored to memory that meets the range: two homes. Memory it does not meet, or the image's own base: not.
+    assert!(two_homes_among(others(), &recorded, 0x1000, 0x1800, 0x2800));
+    assert!(!two_homes_among(others(), &recorded, 0x1000, 0x1000, 0x2000));
+    assert!(!two_homes_among(others(), &recorded, 0x2000, 0x2000, 0x3000));
+    assert!(!two_homes_among(others(), &recorded, 0x1000, 0x8000, 0x9000), "that image stored nothing");
+    assert!(!two_homes_among(others(), &BTreeSet::new(), 0x1000, 0x1800, 0x2800));
 }

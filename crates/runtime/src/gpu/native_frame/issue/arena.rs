@@ -1181,6 +1181,12 @@ impl Arena for GpuArena {
         Ok(())
     }
 
+    fn non_resident(&self, r: GuestRange) -> bool {
+        let end = r.base.saturating_add(r.len);
+        let first = self.nonres.partition_point(|s| s.1 <= r.base);
+        self.nonres.get(first).is_some_and(|s| s.0 < end)
+    }
+
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.written.overlaps(r.base, r.base.saturating_add(r.len))
     }

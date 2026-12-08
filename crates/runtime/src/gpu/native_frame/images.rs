@@ -115,21 +115,20 @@ pub mod name {
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
     /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
     pub const BORDER_SWIZZLE_UNSUPPORTED: &str = "sampler_border_swizzle_unsupported";
-    /// An image made over memory the GPU wrote as a buffer (`desc_gpu_written_load` when the CPU reads it) whose first contents cannot come
-    /// from the device's copy of that memory, by the layout it is read as. A `vkCmdCopyBufferToImage` from the arena's buffer takes a
-    /// LINEAR layout of one level of an uncompressed 2D colour image (`linear_copies`); each other layout needs its bytes put in the
-    /// image's order on the device first (a compute pass over the layout's tables, which the engine has not got yet), and is named:
-    /// a tiled (swizzled) layout (a linear layout has one level: `Refusal::LinearLevels`),
-    pub const IMAGE_GPU_WRITTEN_TILED: &str = "image_gpu_written_tiled";
-    /// a volume,
-    pub const IMAGE_GPU_WRITTEN_VOLUME: &str = "image_gpu_written_volume";
-    /// a block-compressed format,
-    pub const IMAGE_GPU_WRITTEN_COMPRESSED: &str = "image_gpu_written_compressed";
-    /// a depth image,
-    pub const IMAGE_GPU_WRITTEN_DEPTH: &str = "image_gpu_written_depth";
-    /// and a linear layer whose memory the copy cannot address (a save hole in it, memory only partly written by the GPU, a buffer offset
-    /// that is not a multiple of the texel size and of 4, or memory no buffer holds).
+    /// An image made over memory the GPU wrote as a buffer (`desc_gpu_written_load` when the CPU reads it) takes its first contents from
+    /// the device's copy of that memory, put in the image's order on the device (`gpudetile.rs`, every layout the upload path decodes:
+    /// linear, thin patterned modes with mip tails and slice XOR, thick 3D, element sizes 1 to 16 bytes, block formats). The cases the
+    /// rule cannot serve are named, each by its reason: the memory is not on the device in one buffer, the layout is past the kernel's
+    /// 32-bit arithmetic (a layer of 4 GiB or more), or the layer's device address is not a multiple of 4,
     pub const IMAGE_GPU_WRITTEN_RANGE: &str = "image_gpu_written_range";
+    /// bytes the save names non-resident (a partially resident texture's unmapped part reads as zero; the device copy holds other bytes there),
+    pub const IMAGE_GPU_WRITTEN_NONRESIDENT: &str = "image_gpu_written_nonresident";
+    /// the device has no buffer device addresses or the kernel's pipeline could not be made,
+    pub const IMAGE_GPU_DETILE_UNAVAILABLE: &str = "image_gpu_detile_unavailable";
+    /// and memory that has two homes: a recorded storage-image write to the same memory (another image's store) and a recorded buffer
+    /// write over it, with no order between them (the arena's written set holds no stamps and the arena holds no image writes), so the
+    /// device's copy of the memory is not the one true contents.
+    pub const IMAGE_TWO_HOMES: &str = "image_two_homes";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -1272,20 +1271,46 @@ fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, 
     Some(out)
 }
 
-/// Why [`linear_device_copies`] has no copies for an image over memory the GPU wrote as a buffer: the first of the `name::IMAGE_GPU_WRITTEN_*`
-/// cases that holds (every image the copies do not take is named by exactly one, never by the CPU read that cannot see the bytes).
-fn gpu_written_case(p: &Plan, layout: &NativeLayout) -> &'static str {
-    if !layout.linear {
-        name::IMAGE_GPU_WRITTEN_TILED
-    } else if layout.thick.is_some() || p.depth > 1 {
-        name::IMAGE_GPU_WRITTEN_VOLUME
-    } else if is_compressed(p.format) {
-        name::IMAGE_GPU_WRITTEN_COMPRESSED
-    } else if p.made == Made::Depth {
-        name::IMAGE_GPU_WRITTEN_DEPTH
-    } else {
-        name::IMAGE_GPU_WRITTEN_RANGE
+/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range) and the ledger's recorded writes.
+fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, base: u64, lo: u64, hi: u64) -> bool {
+    surfaces.into_iter().any(|(b, (rb, rl))| b != base && rb < hi && lo < rb.saturating_add(rl) && any_layer(recorded, b))
+}
+
+/// One layer of an image over GPU-written memory, ready for the device detiler: its source in the arena and, for each mip of the view,
+/// the region to copy and the kernel's words.
+#[derive(Debug)]
+struct DeviceLayer {
+    layer: u32,
+    src: BufRef,
+    /// The first byte of the layer the kernel may read (the view's interval; the layer's byte 0 is `lo` before `src.offset`).
+    lo: u64,
+    mips: Vec<(Region, [u32; 28])>,
+}
+
+/// The plan of [`DeviceLayer`] for `layer`, or the name of the reason the device rule cannot serve it: the layer's bytes (the view's
+/// interval, as the CPU path reads) are not on the device in one buffer, the layout is past the kernel's arithmetic (`device_words`), the
+/// layer's address is not a multiple of 4 (the kernel loads dwords), or a part of it is non-resident. Nothing is converted.
+fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Option<&ViewFill>, layer: u32) -> Result<DeviceLayer, &'static str> {
+    let (lo, hi, mips) = match view {
+        Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
+        None => (0, layout.slice_size, 0..layout.mips.len()),
+    };
+    let range = GuestRange { base: base + layer as u64 * layout.slice_size + lo, len: hi - lo };
+    if arena.non_resident(range) {
+        return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
     }
+    let src = arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+    if src.offset.wrapping_sub(lo) % 4 != 0 {
+        return Err(name::IMAGE_GPU_WRITTEN_RANGE);
+    }
+    let mut out = Vec::new();
+    for mip in mips {
+        let m = layout.mips.get(mip).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+        let words = layout.device_words(mip, layer, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+        let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+        out.push((Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth }, words));
+    }
+    Ok(DeviceLayer { layer, src, lo, mips: out })
 }
 
 /// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
@@ -2868,6 +2893,7 @@ impl NativeImages {
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut uploaded: Option<(u32, u32)> = None;
         let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
+        let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
         match (&p.start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
@@ -2882,7 +2908,8 @@ impl NativeImages {
             (None, Ok(layout)) => {
                 (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
                 // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
-                // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU.
+                // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
+                // put in the image's order on the device first (`gpudetile.rs`), then copied.
                 if names.contains(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) {
                     names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
                     match linear_device_copies(io.arena, p, layout, &done) {
@@ -2892,14 +2919,9 @@ impl NativeImages {
                                 device_copies.push((b, copy));
                             }
                         }
-                        // The bytes are on the device only and no copy takes them: named by the layout, not by the CPU read.
-                        None => {
-                            names.insert(gpu_written_case(p, layout).to_string());
-                        }
+                        None => device_stage = self.device_layers(io, p, layout, &mut done, &mut names)?,
                     }
                 }
-            }
-        }
         // Levels outside the view interval were not read: they stay the hole pattern (no view reaches them). The saved
         // image's upload of every level leaves none outside.
         let outside: Vec<u32> = match (&p.view, &p.layout) {
@@ -2944,7 +2966,7 @@ impl NativeImages {
                 }
             }
         }
-        if cleared && (!regions.is_empty() || !device_copies.is_empty()) {
+        if cleared && (!regions.is_empty() || !device_copies.is_empty() || device_stage.is_some()) {
             // The clear and the copies both write the image.
             io.rec.image_use(image, aspect, Use::TransferDst);
         }
@@ -2973,7 +2995,87 @@ impl NativeImages {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
+        if let Some((buffer, regions)) = &device_stage {
+            // The layers the device put in the image's order (`device_layers`): the same regions, from the device's staging buffer.
+            let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
         Ok((names.into_iter().collect(), uploaded))
+    }
+
+    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)`. The arena holds
+    /// buffer writes only, and its written set has no stamps, so which of an image's store and a buffer write is the newer is not
+    /// known; the device's copy of the memory is then not the one true contents (`image_two_homes`). Cost: one pass over the surfaces,
+    /// once per image made over written memory.
+    fn two_homes(&self, base: u64, lo: u64, hi: u64) -> bool {
+        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, base, lo, hi)
+    }
+
+    /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
+    /// `gpudetile` dispatch per (mip, layer) from the arena's buffer into one device staging buffer (released at the frame's fence),
+    /// recorded here; the regions to copy from it are returned. Each layer the rule cannot serve is named by its reason and stays out
+    /// of `done` (`device_layer`, `two_homes`, `gpudetile::available`). A layer no buffer write touched keeps the name its own read gave.
+    fn device_layers(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<(vk::Buffer, Vec<Region>)>, &'static str> {
+        let mut layers: Vec<DeviceLayer> = Vec::new();
+        for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
+            let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
+            let start = p.base + layer as u64 * layout.slice_size;
+            if !io.arena.gpu_written(GuestRange { base: start + lo, len: hi - lo }) {
+                continue;
+            }
+            if !super::gpudetile::available() {
+                names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
+                continue;
+            }
+            if self.two_homes(p.base, start + lo, start + hi) {
+                names.insert(name::IMAGE_TWO_HOMES.to_string());
+                continue;
+            }
+            match device_layer(io.arena, p.base, layout, p.view.as_ref(), layer) {
+                Ok(l) => layers.push(l),
+                Err(n) => {
+                    names.insert(n.to_string());
+                }
+            }
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let c = ctx();
+        let mut at = 0u64;
+        for l in &mut layers {
+            for (r, w) in &mut l.mips {
+                r.buffer_offset = at;
+                at += super::gpudetile::slot_bytes(w[7]);
+            }
+        }
+        let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            crate::warn!("native images: device staging {at} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        self.hold(super::memstat::Kind::Upload, buffer, memory, at);
+        let mut jobs = Vec::new();
+        let mut regions = Vec::new();
+        for l in &layers {
+            io.rec.buffer_use(l.src, Use::Read);
+            let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
+            for (r, w) in &l.mips {
+                jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                regions.push(*r);
+            }
+            done.insert(l.layer);
+        }
+        super::gpudetile::record(io.rec.cmd(), &jobs)?;
+        Ok(Some((buffer, regions)))
     }
 
     fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {

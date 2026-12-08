@@ -759,6 +759,10 @@ impl Recorder for VkRecorder {
         Ok(())
     }
 
+    fn settle(&mut self) -> Result<(), &'static str> {
+        self.submit_wait()
+    }
+
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> {
         if out.len() as u64 != src.len {
             return Err("read_back_length");

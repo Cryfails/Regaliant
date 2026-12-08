@@ -402,6 +402,12 @@ pub trait Recorder {
     /// Submits everything recorded, waits its fence, and copies `src` back to the CPU: the words shaders wrote
     /// (wait words, the display buffer). Costs one submit and one wait each call.
     fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str>;
+    /// Submits everything recorded and waits for it, so that memory the recorded work only needed until the GPU had read it can
+    /// be freed (`ImageStore::settled`). Called by the walk between two commands, outside a rendering instance, when the image
+    /// store holds more than its budget (`sched.rs` `HELD_BUDGET`). A recorder that never submits does nothing.
+    fn settle(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}
@@ -1078,6 +1084,12 @@ pub trait ImageStore {
     fn carry_note(&self) -> Option<String> {
         None
     }
+    /// Bytes the store holds only until a submit has completed (host staging of uploads, a replaced plane scratch buffer): the walk settles when this passes its budget. 0 for a store that holds none.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+    /// A [`Recorder::settle`] completed: everything recorded so far has run, so what [`ImageStore::held_bytes`] counts is freed.
+    fn settled(&mut self, _rec: &mut dyn Recorder) {}
     /// The next frame of a session starts (every earlier frame was submitted and waited for): what was written is
     /// remembered, the frame's own record starts empty. Nothing by default.
     fn begin_frame(&mut self, f: &FrameStart) {

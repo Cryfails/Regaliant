@@ -81,3 +81,18 @@ pub fn is_compare_sample(name: &str) -> bool {
     name.strip_prefix("image_sample_").or_else(|| name.strip_prefix("image_gather4_"))
         .is_some_and(|mods| mods.split('_').any(|m| m == "c"))
 }
+
+/// Per image resource of a program: the bits of a value fetched through it (`image_load`) that the program's behaviour depends on, or the
+/// name of why that is not proved. The draw reads this for a plane of its own depth target that it also writes: such a read may take a copy
+/// of the plane made before the draw only when no bit the program depends on is a bit the draw writes (`draw::own_plane`).
+///
+/// What a proof needs: for every `image_load` of the resource, a forward walk of the program that follows which bits of the loaded register
+/// each later value depends on (a mask or a bit-field extract with a constant keeps only the bits it names; any other use depends on all
+/// of the source's bits), through the branches and the lanes the program narrows its execution mask to (a lane that skips a region keeps the
+/// values it held before it, so a register written in a region still holds the loaded bits for those lanes after it), to every store, export,
+/// branch and address that uses them. The real stage this was written for (the 1-1 frame's colourless pass: it reads only bit 2 of the
+/// stencil byte its back faces write bit 7 of) has eight `s_cbranch_execz`, five `s_and_saveexec_b64` and an `s_andn2_b64` else region, so it needs the
+/// region-aware walk, which is a new mechanism and is not built here: every resource is unproven.
+pub fn fetch_bits(_insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Result<u32, &'static str>> {
+    vec![Err(crate::gpu::native_frame::draw::refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN); plan.resources.len()]
+}

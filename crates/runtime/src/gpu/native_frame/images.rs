@@ -53,7 +53,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{image_uses, is_compare_sample};
+pub use envelope::{fetch_bits, image_uses, is_compare_sample};
 pub use sheet::hook as sheet_hook;
 
 // ---------------------------------------------------------------------------------------------
@@ -4433,6 +4433,10 @@ impl ImageStore for NativeImages {
 
     fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         self.copy_for_target_read(io, tsharp, uses)
+    }
+
+    fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        self.pre_draw_copy(io, tsharp, uses)
     }
 
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {

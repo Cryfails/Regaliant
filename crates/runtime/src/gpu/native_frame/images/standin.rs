@@ -20,6 +20,9 @@
 
 use super::*;
 
+/// The plane a draw samples and writes cannot be copied (the copy goes through a buffer, which needs the same texel size on both sides).
+pub const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
+
 /// The state of the stand-ins: off unless `--run-all`.
 #[derive(Default)]
 pub(super) struct State {
@@ -139,6 +142,20 @@ impl NativeImages {
         self.side_texture(io, &s, "texture_is_target")
     }
 
+    /// A read of a plane of the depth target the draw also writes, proved sound by the draw (`draw::own_plane`): the reader's own image,
+    /// copied from the plane now (before the draw's rendering instance begins; the recorder orders the copy before the draw's own use of the
+    /// target). The strict decode of the T# (no face-value words), no stand-in note and no taint: the copy is the plane's bytes as the
+    /// draw's first fragment finds them, which the proof says is what every read of the draw finds. A plane the copy cannot hold (the texel
+    /// sizes differ, so `copy_plane` copied nothing) is refused: an image made from the arena would not be the plane.
+    pub(super) fn pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let s = texture_spec_view(tsharp, self.lax_unread, uses, false)?;
+        let (surface, copied) = self.side_image(io, &s)?;
+        if !copied {
+            return Err(PLANE_COPY_UNAVAILABLE);
+        }
+        Ok(surface)
+    }
+
     /// Copies one plane of `src` over one plane of `dst` through a buffer (Vulkan spec, `vkCmdCopyImageToBuffer` and
     /// `vkCmdCopyBufferToImage`: the texels are written to the buffer in the source plane's format and read from it in the
     /// destination's, so the planes need the same texel size). Levels and layers both hold, over the part of each level
@@ -217,6 +234,13 @@ impl NativeImages {
     /// (again whenever something was written since), else from the arena bytes at the reader's address as a new surface is.
     /// `why`: the refusal it stands in for.
     pub(super) fn side_texture(&mut self, io: &mut Io<'_>, s: &TextureSpec, why: &'static str) -> Result<Surface, &'static str> {
+        let (surface, copied) = self.side_image(io, s)?;
+        self.stand_note(if copied { "alias_copy" } else { "alias_arena" }, s.t.base, why);
+        Ok(surface)
+    }
+
+    /// The image `side_texture` hands out and whether it holds a copy of the surface's plane (else the arena's bytes), with no note.
+    fn side_image(&mut self, io: &mut Io<'_>, s: &TextureSpec) -> Result<(Surface, bool), &'static str> {
         let t = &s.t;
         let key = SideKey { base: t.base, format: s.format.as_raw(), width: t.width, height: t.height, levels: s.levels, layers: s.layers, volume: s.dim == Dim::D3, depth: s.depth, cube: matches!(s.dim, Dim::Cube | Dim::CubeArray) };
         let epoch = self.stand.epoch;
@@ -265,7 +289,6 @@ impl NativeImages {
             }
         }
         let copied = self.stand.side.get(&key).is_some_and(|sd| sd.copied);
-        self.stand_note(if copied { "alias_copy" } else { "alias_arena" }, t.base, why);
         let ty = match s.dim {
             Dim::D2 => vk::ImageViewType::TYPE_2D,
             Dim::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
@@ -288,7 +311,7 @@ impl NativeImages {
         let view = Self::view_in(&mut sd.entry, t.base, vk_key)?;
         let image = sd.entry.image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };
-        Ok(Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect })
+        Ok((Surface { base: t.base, image, view, format: s.format, extent, aspect, image_aspect: aspect }, copied))
     }
 
     /// A new frame: the images readers were given are of the last frame's memory; they are retired with the other images the

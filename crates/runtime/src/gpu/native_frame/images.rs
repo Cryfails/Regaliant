@@ -1927,6 +1927,12 @@ fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, bool)]) -> 
         None => Reshape::New { unproven: false },
     }
 }
+/// Whether the held shape's latest writers ran (`HeldShape::recorded`): a recorded write or a native image, with no refused
+/// or skipped writer since (a recorded write clears the ledger's refused rows).
+fn held_recorded(recorded_rows: bool, native_made: bool, refused_rows: bool) -> bool {
+    (recorded_rows || native_made) && !refused_rows
+}
+
 /// The shape of the memory an image holds.
 fn family_of(e: &Entry) -> Family {
     Family { format: e.format, width: e.width, height: e.height, volume_depth: e.volume.then_some(e.depth), levels: e.levels, sw_mode: e.sw_mode }
@@ -2017,7 +2023,11 @@ impl NativeImages {
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
         let e = self.surfaces.get(&base)?;
-        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e), recorded: any_layer(&self.ledger.recorded, base) || e.native_made };
+        // `recorded`: the latest writers of the held shape ran. A refused or skipped writer since the last recorded write (the
+        // ledger's `refused` rows, which a recorded write clears) left bytes nobody proves, whatever shape it wrote: a read of
+        // another shape then is of unproven contents, which that writer's refusal names (`reshape_of`), not a cross-format read
+        // of recorded bytes.
+        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e), recorded: held_recorded(any_layer(&self.ledger.recorded, base), e.native_made, any_layer(&self.ledger.refused, base)) };
         let parked = self.parked.get(&base).map(|v| v.iter().map(|p| (family_of(&p.e), p.shadowed)).collect()).unwrap_or_default();
         Some((held, parked))
     }
@@ -2058,6 +2068,7 @@ impl NativeImages {
             Reshape::Refuse => {
                 if std::env::var_os("PSURF_DBG").is_some() {
                     eprintln!("PSURFDBG alias refuse {:#x} held {:?} ask {:?} parked {:?}", base, held, ask, parked);
+                    eprintln!("PSURFDBG alias ledger cmd {} refused {:?} recorded {:?}", self.ledger.cmd, self.ledger.refused.iter().filter(|r| r.0 == base).collect::<Vec<_>>(), self.ledger.recorded.iter().filter(|r| r.0 == base).collect::<Vec<_>>());
                 }
                 Err(name::SURFACE_ALIAS)
             }
@@ -3503,6 +3514,9 @@ impl NativeImages {
             Err(why) => {
                 // Only a T# whose metadata a fill holds has a line (the survey of every other one is the hole itself).
                 let first = if s.dcc { ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8 } else { 0 };
+                if std::env::var_os("PSURF_DBG").is_some() {
+                    eprintln!("PSURFDBG dccclear {:#x} meta err {why} first {first:#x}", t.base);
+                }
                 if first != 0 {
                     if let metaclear::Found::Whole(f) | metaclear::Found::Partial(f) = self.meta.find(first, first + 1) {
                         self.fill_line(format!("meta fill #{} dcc {first:#x}: texture {:#x} {:?} {}x{} lv{} sw_mode {} not cleared ({why})", f.index, t.base, s.format, t.width, t.height, s.levels, t.sw_mode));
@@ -3512,6 +3526,9 @@ impl NativeImages {
             }
         };
         let hi = lo + size;
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG dccclear {:#x} meta {lo:#x}+{size:#x} found {:?}", t.base, self.meta.find(lo, hi));
+        }
         let f = match self.meta.find(lo, hi) {
             metaclear::Found::None => return None,
             metaclear::Found::Whole(f) if f.lo == lo && f.hi == hi => f,
@@ -3680,6 +3697,10 @@ impl NativeImages {
             let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some();
             if s.dcc && !dcc_saved && std::env::var_os("PSURF_DBG").is_some() {
                 eprintln!("PSURFDBG dcc {:#x} fmt {:?} {}x{} lv {} ly {} sw {} layout_ok {} kind {:?} saved {:?}", t.base, s.format, t.width, t.height, s.levels, s.layers, t.sw_mode, s.layout.is_ok(), io.arena.save_hole_at(t.base), io.arena.gpu_image(t.base).map(|x| (x.vkformat, x.width, x.height, x.layers, x.levels)));
+                if let Ok((lo, size)) = texture_dcc_meta(&s) {
+                    let r = GuestRange { base: lo, len: size };
+                    eprintln!("PSURFDBG dccmeta {lo:#x}+{size:#x} save_hole {:?} gpu_written {} fill_over {:?}", io.arena.save_hole(r), io.arena.gpu_written(r), self.fill_over(t.base, t.base + 1));
+                }
             }
             // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };

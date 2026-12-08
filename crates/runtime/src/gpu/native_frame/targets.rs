@@ -123,15 +123,33 @@ impl Targets {
     }
 }
 
-/// The depth and stencil registers of a draw as `DsRegs` takes them, for the bound format's aspects.
+/// The planes the draw's depth view makes read-only: DB_DEPTH_VIEW (0x28008) bit 24 `Z_READ_ONLY` and bit 25
+/// `STENCIL_READ_ONLY` (AMD's register database, `gfx10.json` `DB_DEPTH_VIEW`). A read-only plane is tested and never written,
+/// whatever DB_DEPTH_CONTROL and DB_STENCIL_CONTROL say: it is Vulkan's read-only attachment layout for that plane. Pure.
+pub(in crate::gpu) fn depth_view_read_only(regs: &Regs) -> (bool, bool) {
+    let view = ctx(regs, 0x28008);
+    (view & (1 << 24) != 0, view & (1 << 25) != 0)
+}
+
+/// DB_STENCIL_CONTROL (0x2842C) as the draw's stencil operations: every operation KEEP (0) when the view makes the stencil
+/// plane read-only (the test still runs; no operation writes).
+pub(in crate::gpu) fn stencil_control(regs: &Regs) -> u32 {
+    if depth_view_read_only(regs).1 { 0 } else { ctx(regs, 0x2842C) }
+}
+
+/// The depth and stencil registers of a draw as `DsRegs` takes them, for the bound format's aspects. A plane the depth view
+/// makes read-only is not written: the depth write enable (DB_DEPTH_CONTROL bit 2) reads clear and the stencil operations
+/// read KEEP.
 pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: bool) -> DsRegs {
+    let (z_ro, _) = depth_view_read_only(regs);
+    let dctl = ctx(regs, 0x28800);
     DsRegs {
         depth_aspect,
         stencil_aspect,
         zinfo: ctx(regs, 0x28040),
-        dctl: ctx(regs, 0x28800),
+        dctl: if z_ro { dctl & !4 } else { dctl },
         db_render: ctx(regs, 0x28000),
-        sctl: ctx(regs, 0x2842C),
+        sctl: stencil_control(regs),
         refm: ctx(regs, 0x28430),
         refm_bf: ctx(regs, 0x28434),
         shader_control: ctx(regs, 0x2880C),
@@ -212,7 +230,7 @@ fn depth_of(regs: &Regs) -> Result<(Option<DepthTarget>, DsFacts), &'static str>
     // comparing ALWAYS and every operation KEEP (`stencil_consumed` false, the same case the native part proves), neither value
     // is read and the stencil planes and the test outcome are those of the game's words whatever the shader exports.
     // Otherwise the draw is refused: the NVIDIA device has no VK_EXT_shader_stencil_export, and the translation ignores the export.
-    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), ctx(regs, 0x2842C)) {
+    if facts.s_test && ctx(regs, 0x2880C) & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs)) {
         return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
     }
     let size = ctx(regs, 0x2801C);
@@ -483,6 +501,33 @@ mod tests {
         set(&mut r, 0x28040, 2);
         set(&mut r, 0x28044, 0);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DEPTH_FORMAT_UNMAPPED));
+    }
+
+    #[test]
+    fn a_plane_the_depth_view_makes_read_only_is_not_written() {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (511 << 16) | 1023);
+        set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        // Depth test and write, stencil enabled with a REPLACE operation (ZPASS) and a write mask: both planes are written.
+        set(&mut r, 0x28800, 2 | 4 | 1);
+        set(&mut r, 0x2842C, 3 << 4);
+        set(&mut r, 0x28430, 0xFF << 16);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.z_write && f.s_write);
+        // Z_READ_ONLY (DB_DEPTH_VIEW bit 24): the depth plane is tested, not written; the stencil plane still is.
+        set(&mut r, 0x28008, 1 << 24);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.z_test && !f.z_write && f.s_write);
+        // STENCIL_READ_ONLY (bit 25): the stencil plane is tested, every operation reads KEEP, depth is written.
+        set(&mut r, 0x28008, 1 << 25);
+        let f = decode(&r, ColorSelect::of(&r, 0)).unwrap().1;
+        assert!(f.z_write && f.s_test && !f.s_write);
+        assert_eq!(stencil_control(&r), 0);
+        set(&mut r, 0x28008, 0);
+        assert_eq!(stencil_control(&r), 3 << 4);
     }
 
     #[test]

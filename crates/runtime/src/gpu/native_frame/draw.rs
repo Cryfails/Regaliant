@@ -1261,7 +1261,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
-    let stencil = ds::stencil(dctl, ctx(regs, 0x2842C), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
+    let stencil = ds::stencil(dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
     let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
@@ -1735,7 +1735,16 @@ fn bind_texture(
             }
         }
     }
-    let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
+    let s = match cx.images.texture_used(&mut cx.io, &t, false, uses) {
+        Ok(s) => s,
+        Err(e) => {
+            if e == super::images::name::SURFACE_ALIAS && std::env::var_os("PSURF_DBG").is_some() {
+                let base = GuestRange { base: ((t[1] as u64 & 0xFF) << 40) | ((t[0] as u64) << 8), len: 0x500000 };
+                eprintln!("PSURFDBG alias unrun {:#x}: {:?}", base.base, cx.unrun.dbg_log(base));
+            }
+            return Err(e);
+        }
+    };
     // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
     // this draw holds on that base is the image that was replaced.
     if cx.images.grown() != *grown {

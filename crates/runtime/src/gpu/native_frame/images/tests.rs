@@ -1671,6 +1671,18 @@ fn fam(format: vk::Format, w: u32, h: u32) -> Family {
 }
 
 #[test]
+fn a_refused_writer_since_the_last_recorded_write_makes_a_read_of_another_shape_unproven_not_an_alias() {
+    // Recorded writers and nothing refused since: the held shape's bytes are proven, a read through another shape is the alias.
+    assert!(held_recorded(true, false, false));
+    assert!(held_recorded(false, true, false));
+    // A refused or skipped writer wrote after them: nobody proves the bytes, so the read is a new image of unproven contents
+    // (`reshape_of` with `recorded` false), named by that writer's refusal.
+    assert!(!held_recorded(true, false, true));
+    assert!(!held_recorded(false, true, true));
+    assert!(!held_recorded(false, false, false));
+}
+
+#[test]
 fn another_shape_of_one_memory_block_is_its_own_image_and_a_read_of_overwritten_memory_stays_refused() {
     let r32 = fam(vk::Format::R32_SFLOAT, 1024, 1024);
     let rgba = fam(vk::Format::R16G16B16A16_SFLOAT, 1920, 1080);

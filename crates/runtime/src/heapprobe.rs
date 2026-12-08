@@ -1226,29 +1226,67 @@ fn dump64(out: &mut String, a: u64) {
 }
 
 /// Appends the probe's evidence to a fatal report when the fault is at one of the two heap sites. `ctx` is the faulting context.
+/// With `DS_HEAP_PROBE` off but `DS_MEM_TRAIL` on, the same tree walk runs on the heap the fault's registers name (rbx at the free
+/// path, r12 at the allocator, as the module note reads them from the guest code), and each block it names is answered from the
+/// memory-call trail instead of the probe's rings: no hook in the game's code, nothing recorded about the heap's own allocs and frees.
 pub fn report(ctx: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, rip: u64, out: &mut String) {
-    if !on() {
+    let probe = on();
+    if !probe && !crate::memtrail::on() {
         return;
     }
     let Some(off) = eboot_offset(rip) else { return };
     if off != SITE_ALLOC && off != SITE_FREE {
         return;
     }
-    let Some(p) = PROBE.get() else { return };
-    let heap = HEAP.load(Ordering::Relaxed);
+    let p = if probe { PROBE.get() } else { None };
+    if probe && p.is_none() {
+        return;
+    }
+    let heap = if probe { HEAP.load(Ordering::Relaxed) } else if off == SITE_FREE { ctx.Rbx } else { ctx.R12 };
     let (key, bad) = (ctx.Rdx, ctx.Rcx);
-    let _ = writeln!(out, "  HEAP PROBE: fault at eboot+{off:#x}; heap {heap:#x} (rbx {:#x}, r12 {:#x}); size searched {key:#x}; node whose header was read {bad:#x}", ctx.Rbx, ctx.R12);
+    let _ = writeln!(out, "  HEAP {}: fault at eboot+{off:#x}; heap {heap:#x} (rbx {:#x}, r12 {:#x}); size searched {key:#x}; node whose header was read {bad:#x}", if probe { "PROBE" } else { "TRAIL (no hooks)" }, ctx.Rbx, ctx.R12);
     let nil = heap + ROOT;
     match rd(nil) {
         Some(root) => {
             let _ = writeln!(out, "  tree root [{nil:#x}] = {root:#x}; [heap+0xb0] {:#x?}, [heap+0xc8] (block being inserted) {:#x?}", rd(heap + 0xb0), rd(heap + 0xc8));
+            if p.is_none() {
+                // The heap's chunk list head and the lock word: the memory calls over the head's chunk.
+                let head = rd(heap + 0xc0);
+                let _ = writeln!(out, "  [heap+0xc0] (chunk list head) {head:#x?}, [heap+0x78] (the heap's lock) {:#x?}", rd(heap + 0x78));
+                if let Some(h) = head {
+                    trail_lines(out, "chunk list head", h);
+                }
+            }
             walk(out, p, nil, root, key, bad);
         }
         None => {
             let _ = writeln!(out, "  heap object {heap:#x} unreadable");
         }
     }
-    let _ = writeln!(out, "  rings: {} events recorded ({} held), {} GPU writes ({} held), {} passed waits ({} held), {} flushes", p.ev.count(), p.ev.held(), p.gpu.count(), p.gpu.held(), p.waits.count(), p.waits.held(), FLUSH_SEQ.load(Ordering::Relaxed));
+    if let Some(p) = p {
+        let _ = writeln!(out, "  rings: {} events recorded ({} held), {} GPU writes ({} held), {} passed waits ({} held), {} flushes", p.ev.count(), p.ev.held(), p.gpu.count(), p.gpu.held(), p.waits.count(), p.waits.held(), FLUSH_SEQ.load(Ordering::Relaxed));
+    }
+}
+
+/// The memory-call trail's records over the address `a` (`what` names it), as indented lines.
+fn trail_lines(out: &mut String, what: &str, a: u64) {
+    let v = crate::memtrail::covering(a);
+    if v.is_empty() {
+        let _ = writeln!(out, "    memory calls over the {what} {a:#x}: none held in the trail");
+    }
+    for l in v {
+        let _ = writeln!(out, "    memory call over the {what} {a:#x}: {l}");
+    }
+}
+
+/// What the trail knows of the block `[lo, hi)` (`lo` its header) when there is no probe: the memory calls over its header, its
+/// user pointer and its last byte (a call over any byte of a mapping that spans the block covers all three).
+fn trail_block(out: &mut String, lo: u64, hi: u64, what: &str) {
+    let _ = writeln!(out, "    {what}: no hook records this heap's own allocs and frees; the memory-call trail answers for {lo:#x}..{hi:#x}");
+    trail_lines(out, &format!("{what}'s header"), lo);
+    if hi > lo + 0x10 {
+        trail_lines(out, &format!("{what}'s last byte"), hi - 1);
+    }
 }
 
 /// The free tree's per-node checks: what a node reached by a path must satisfy. Seen on the boot-7 walk, not defined by any
@@ -1273,7 +1311,7 @@ fn node_faults(parent: Option<u64>, lo: u64, hi: u64, hdr: u64, up: u64) -> Vec<
 /// How many nodes are still walked after the first bad one, to reach the fault's own node.
 const WALK_AFTER_BAD: usize = 16;
 
-fn walk(out: &mut String, p: &Probe, nil: u64, root: u64, key: u64, bad: u64) {
+fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad: u64) {
     let mut node = root;
     let mut parent: Option<(u64, usize)> = None;
     let (mut lo, mut hi) = (0u64, u64::MAX);
@@ -1325,7 +1363,19 @@ fn walk(out: &mut String, p: &Probe, nil: u64, root: u64, key: u64, bad: u64) {
                     let _ = writeln!(out, "      [node+{:#x}] = {w:#x}: {}", 8 * k, if w >= 0x1_0000 { page_text(w) } else { "not an address".to_string() });
                 }
                 let _ = writeln!(out, "    block: {}", page_text(node));
-                block_evidence(out, p, node - 0x10, node - 0x10 + ext, "bad block");
+                // The six words as addresses: the memory calls over each (a descriptor base or a pointer that came from a mapping).
+                if p.is_none() {
+                    for k in 0..6u64 {
+                        let w = g(8 * k);
+                        if w >= 0x1_0000 && map_range(w).is_some() {
+                            trail_lines(out, &format!("word [node+{:#x}]", 8 * k), w);
+                        }
+                    }
+                }
+                match p {
+                    Some(p) => block_evidence(out, p, node - 0x10, node - 0x10 + ext, "bad block"),
+                    None => trail_block(out, node - 0x10, node - 0x10 + ext, "bad block"),
+                }
             }
         }
         let dir = if key < size {
@@ -1386,7 +1436,7 @@ fn gpu_text(r: &[u64; 8], ago: &dyn Fn(u64) -> String) -> String {
 
 /// The fault's own report: node `par`'s child `dir` is `link`, which cannot be read as a node. `ext` is the parent block's extent in
 /// bytes from its start (its size word when that is within the path's bounds, else the header and links only; never a clamped guess).
-fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64, ext: u64, evidence_done: bool) {
+fn bad_parent(out: &mut String, p: Option<&Probe>, par: u64, dir: usize, link: u64, ext: u64, evidence_done: bool) {
     let f = |v: u64| format!("{} / {}", f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32));
     let _ = writeln!(out, "  BAD LINK: node {par:#x} child[{dir}] = {link:#x} (as two f32: {}; as a 64-bit word: bits 47:0 {:#x}, bits 61:48 {}, canonical address: {})", f(link), link & 0xffff_ffff_ffff, (link >> 48) & 0x3fff, (link >> 47 == 0) || (link >> 47 == 0x1_ffff));
     let _ = writeln!(out, "    64 bytes from {:#x} (header, size word, links):", par - 0x10);
@@ -1395,6 +1445,9 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64, ext:
     let block_end = par - 0x10 + ext;
     let _ = writeln!(out, "    parent block {:#x}..{block_end:#x}{}: {}", par - 0x10, if ext == 0x40 { " (header and links only: the size word is not trusted)" } else { "" }, window_text(par - 0x10, ext));
     let _ = writeln!(out, "    bad link value {link:#x} as an address: {} ; {}", page_text(link), window_text(link, 8));
+    if p.is_none() && map_range(link).is_some() {
+        trail_lines(out, "bad link value", link);
+    }
     let _ = writeln!(
         out,
         "    link mapping {:?}, parent mapping {:?}: {}",
@@ -1411,7 +1464,10 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64, ext:
         let _ = writeln!(out, "    (this is the first bad node: its block's records are above)");
         return;
     }
-    block_evidence(out, p, par - 0x10, block_end, "parent block");
+    match p {
+        Some(p) => block_evidence(out, p, par - 0x10, block_end, "parent block"),
+        None => trail_block(out, par - 0x10, block_end, "parent block"),
+    }
 }
 
 /// The records about the block `[lo, hi)` (`lo` its header): allocs, frees and deleter frees of the probed heap whose range holds or
@@ -1708,7 +1764,7 @@ mod tests {
         p.waits.put(&[tsc(), 2 | 43 << 8, word, N1.as_ptr() as u64, N1.len() as u64]);
         p.waits.put(&[tsc(), 0xff | 43 << 8, word, N2.as_ptr() as u64, N2.len() as u64]);
         let mut out = String::new();
-        walk(&mut out, &p, nil, a, 0x400, bad);
+        walk(&mut out, Some(&p), nil, a, 0x400, bad);
         assert!(out.contains(&format!("walk[0] node {a:#x} size 0x100")), "{out}");
         assert!(out.contains(&format!("walk[1] node {b:#x} size 0x200")), "{out}");
         assert!(out.contains(&format!("BAD LINK: node {b:#x} child[1] = {bad:#x}")), "{out}");
@@ -1725,10 +1781,10 @@ mod tests {
         assert!(out.contains("queue ? wait_op_write_reg x1"), "{out}");
         // A key equal to a node's size ends the walk there; a key that reaches the empty marker ends it too.
         let mut out = String::new();
-        walk(&mut out, &p, nil, a, 0x100, 0xdead);
+        walk(&mut out, Some(&p), nil, a, 0x100, 0xdead);
         assert!(out.contains("equal size"), "{out}");
         let mut out = String::new();
-        walk(&mut out, &p, nil, a, 0x50, 0xdead);
+        walk(&mut out, Some(&p), nil, a, 0x50, 0xdead);
         assert!(out.contains("walk ends at the empty marker after 1 nodes"), "{out}");
     }
 
@@ -1772,7 +1828,7 @@ mod tests {
         p.gpu.put(&[tsc(), 0x7e7e000, 0x7e7e100, 1 | (KIND_SHADER as u64) << 8 | 3 << 16, 43]);
         let mut out = String::new();
         // The fault read C's child0, which is the word 1.0 as an address.
-        walk(&mut out, &p, nil, r, 0x400, one);
+        walk(&mut out, Some(&p), nil, r, 0x400, one);
         assert!(out.contains(&format!("FIRST BAD NODE: walk[3] node {c:#x}")), "{out}");
         assert!(out.contains(&format!("up link [node+0x20] = {:#x} is not the parent {b:#x}", r + 0x20)), "{out}");
         assert!(out.contains("size word 0x3f800000 is outside the bounds the path implies (0x200..=0x1000)"), "{out}");
@@ -1789,6 +1845,34 @@ mod tests {
         assert!(node_faults(None, 0, u64::MAX, 0x100 | 1, 0xdead).is_empty());
         assert!(node_faults(Some(5), 0x100, 0x100, 0x100, 5).is_empty());
         assert_eq!(node_faults(Some(5), 0x100, 0x200, 0x300, 6).len(), 2);
+    }
+
+    /// With the probe off (no hook, no ring) the same walk runs and answers each named block from the memory-call trail: the first bad
+    /// node, its words as addresses, its block's header and the chunk-list head, with no allocator record claimed.
+    #[test]
+    fn the_hookless_walk_answers_from_the_memory_call_trail() {
+        let _t = crate::memtrail::TEST_LOCK.lock();
+        let mut mem = vec![0u64; 0x800];
+        let base = mem.as_mut_ptr() as u64;
+        let nil = base + ROOT;
+        let (r, a, c) = (base + 0x400, base + 0x500, base + 0x700);
+        let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
+        put(&mut mem, nil, r);
+        put(&mut mem, r - 8, 0x1000);
+        put(&mut mem, r, a);
+        put(&mut mem, r + 8, nil);
+        // A: its size word is the float 1.0 and its up link is not R: the first bad node; its first word points into the test's memory.
+        put(&mut mem, a - 8, f32::to_bits(1.0) as u64);
+        put(&mut mem, a, c);
+        put(&mut mem, a + 8, nil);
+        put(&mut mem, a + 0x20, r + 0x20);
+        crate::memtrail::test_record(a - 0x20, a + 0x20, "unmap 'batch' hookless-test-marker");
+        let mut out = String::new();
+        walk(&mut out, None, nil, r, 0x400, 1);
+        assert!(out.contains(&format!("FIRST BAD NODE: walk[1] node {a:#x}")), "{out}");
+        assert!(out.contains("no hook records this heap's own allocs and frees"), "{out}");
+        assert!(out.contains("memory call over the bad block's header") && out.contains("hookless-test-marker"), "{out}");
+        assert!(!out.contains("block record") && !out.contains("GPU writes touching"), "{out}");
     }
 
     /// The freed set: a block freed, a hole carved by an alloc inside it, the overlap queries and the edges.

@@ -196,6 +196,16 @@ pub fn covering(addr: u64) -> Vec<String> {
     g.iter().rev().filter(|r| r.lo <= addr && addr < r.hi).take(COVERING_MAX).map(|r| r.line.clone()).collect()
 }
 
+/// Test helper for other modules' tests: one record over `[lo, hi)`, serialised with this module's own ring tests.
+#[cfg(test)]
+pub(crate) fn test_record(lo: u64, hi: u64, line: &str) {
+    RING.lock().push_back(Rec { lo, hi, line: line.to_string() });
+}
+
+/// Serialises every test that fills or clears the one ring.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +218,7 @@ mod tests {
     /// The ring answers every record over an address, newest first, capped, and the off switch answers nothing.
     #[test]
     fn the_ring_answers_every_call_over_an_address_newest_first() {
+        let _t = TEST_LOCK.lock();
         RING.lock().clear();
         rec(0x1000, 0x2000, "map a");
         rec(0x1800, 0x1900, "protect b");

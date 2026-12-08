@@ -42,7 +42,7 @@ use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, Span, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -1532,8 +1532,10 @@ struct WriteLedger {
     /// Live host only (`ImageStore::track_writers`): the bases fetched for writing or refused since the host last took them
     /// (`take_attempted`). Bounded by `ATTEMPTS_MAX`; never filled in a replay.
     track: bool,
-    /// Per queue slot (the slot whose call is running: `slot`, set by `live_caller`): queues record at the same time, each its own list.
-    fresh: Vec<Vec<u64>>,
+    /// Per queue slot (the slot whose call is running: `slot`, set by `live_caller`): queues record at the same time, each its own lists:
+    /// the spans fetched for writing or refused (`fresh`), and the spans recorded work went into (`wrote`).
+    fresh: Vec<Vec<Span>>,
+    wrote: Vec<Vec<Span>>,
     slot: usize,
 }
 
@@ -1569,26 +1571,29 @@ impl WriteLedger {
     /// A surface fetched for writing, levels not known: level 0 stands for it.
     fn attempt(&mut self, base: u64) {
         self.attempted.insert((base, 0));
-        self.note_attempt(base);
+        // (No level or layer is named: any of them may be written.)
+        self.note_span(Span::whole(base), false);
     }
 
     /// Live host only (`track`): `base` was fetched for writing, or a refused or skipped writer would have written it, by the command the
     /// host is running. One flag read when off; when on, a push of a base unless it repeats the last one (at most `ATTEMPTS_MAX` kept per call).
-    fn note_attempt(&mut self, base: u64) {
+    fn note_span(&mut self, span: Span, recorded: bool) {
         if !self.track {
             return;
         }
-        if self.fresh.len() <= self.slot {
-            self.fresh.resize_with(self.slot + 1, Vec::new);
+        let lists = if recorded { &mut self.wrote } else { &mut self.fresh };
+        if lists.len() <= self.slot {
+            lists.resize_with(self.slot + 1, Vec::new);
         }
-        let list = &mut self.fresh[self.slot];
-        if list.len() < ATTEMPTS_MAX && list.last() != Some(&base) {
-            list.push(base);
+        let list = &mut lists[self.slot];
+        if list.len() < ATTEMPTS_MAX && list.last() != Some(&span) {
+            list.push(span);
         }
     }
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
     fn record_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, true);
         let stamp = super::issue::arena::write_stamp();
         self.latest.insert(base, stamp);
         for y in layer_span(layers) {
@@ -1608,7 +1613,7 @@ impl WriteLedger {
 
     /// A writer of levels `lo..=hi` and the layers `layers` (first, count) was refused or skipped.
     fn refuse_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.note_attempt(base);
+        self.note_span(Span { base, lo, hi: hi.max(lo), first: layers.0, count: layers.1.max(1) }, false);
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -2731,6 +2736,9 @@ impl NativeImages {
             self.touches_native[slot] += 1;
         }
         match verdict {
+            // (A replacement another queue's call holds the surface against is not made: the fetch that asked is refused by name,
+            // `live_reshape_hit`, before anything changes.)
+            Touch::Replace if self.pinned_by_other(base) => self.reshape_hit = true,
             Touch::Replace => self.retire(base),
             t => {
                 let frame_no = self.frame_no;
@@ -3472,6 +3480,7 @@ impl NativeImages {
                     return Err(name::SURFACE_ALIAS);
                 }
                 layers = layers.max(f.layers);
+                self.refuse_if_pinned(t.base)?;
                 if let Some(old) = self.take_surface(t.base) {
                     planes.push((t.base, PlaneOf::Depth, old));
                 }
@@ -3500,6 +3509,9 @@ impl NativeImages {
                 Some(f) if holds_stencil_plane(&f, &t) => {
                     if self.surfaces.get(&t.stencil_base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
                         return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
+                    }
+                    if let Err(why) = self.refuse_if_pinned(t.stencil_base) {
+                        return Err(self.put_back_planes(planes, why));
                     }
                     if let Some(old) = self.take_surface(t.stencil_base) {
                         planes.push((t.stencil_base, PlaneOf::Stencil, old));
@@ -3776,6 +3788,7 @@ impl NativeImages {
             None
         };
         let (layers, extent, stencil_sw) = (e.layers, (e.width, e.height), e.stencil_sw_mode);
+        self.refuse_if_pinned(base)?;
         let Some(old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
         // The colour images are made by a clear, not from the save (`dcc_clear`): the copies overwrite every texel, so nothing of
         // the save is read, nothing is uploaded and no hole is named for the creation.
@@ -4352,6 +4365,7 @@ impl NativeImages {
             && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, s.levels, s.layers))
             && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
         {
+            self.refuse_if_pinned(t.base)?;
             self.retire(t.base);
         }
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
@@ -5060,10 +5074,14 @@ impl ImageStore for NativeImages {
         self.ledger.track = true;
     }
 
-    fn take_attempted(&mut self, slot: usize, out: &mut Vec<u64>) {
-        out.clear();
+    fn take_attempted(&mut self, slot: usize, attempted: &mut Vec<Span>, written: &mut Vec<Span>) {
+        attempted.clear();
+        written.clear();
         if let Some(list) = self.ledger.fresh.get_mut(slot) {
-            out.append(list);
+            attempted.append(list);
+        }
+        if let Some(list) = self.ledger.wrote.get_mut(slot) {
+            written.append(list);
         }
     }
 

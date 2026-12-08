@@ -1279,6 +1279,36 @@ pub trait RetireGate {
     fn forget(&self, image: vk::Image);
 }
 
+/// The part of a surface a write names: the levels `lo..=hi` of the surface at `base` and the layers `first..first + count` (a fetch for
+/// writing that names no level or layer is the whole surface: `Span::whole`). The live host books refused writers by it and ends a
+/// booking by a recorded write that covers it (`ImageStore::take_attempted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub base: u64,
+    pub lo: u32,
+    pub hi: u32,
+    pub first: u32,
+    pub count: u32,
+}
+
+impl Span {
+    /// Every level and layer of the surface at `base`.
+    pub fn whole(base: u64) -> Span {
+        Span { base, lo: 0, hi: u32::MAX, first: 0, count: u32::MAX }
+    }
+
+    /// Whether level `l` is one of the span's.
+    pub fn has_level(&self, l: u32) -> bool {
+        self.lo <= l && l <= self.hi
+    }
+
+    /// Whether `self` names every level and layer `o` names (the same surface).
+    pub fn covers(&self, o: &Span) -> bool {
+        let end = |s: &Span| u64::from(s.first) + u64::from(s.count);
+        self.base == o.base && self.lo <= o.lo && o.hi <= self.hi && self.first <= o.first && end(o) <= end(self)
+    }
+}
+
 pub trait ImageStore {
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
@@ -1524,11 +1554,13 @@ pub trait ImageStore {
     /// would have written ([`ImageStore::take_attempted`]), so the host can name the command that left a surface unwritten. Off (and
     /// free) by default; the replay never turns it on.
     fn track_writers(&mut self) {}
-    /// The surface bases queue `slot` fetched for writing, or that a refused or skipped writer of its call would have written, since the
-    /// last call (the command the host just ran is the one that did it; queues record at the same time, so each has its own list).
-    /// Replaces `out`'s contents; empty unless [`ImageStore::track_writers`] is on.
-    fn take_attempted(&mut self, _slot: usize, out: &mut Vec<u64>) {
-        out.clear();
+    /// The surface spans queue `slot` fetched for writing, or that a refused or skipped writer of its call would have written, since the
+    /// last call (`attempted`), and the spans its call recorded work into (`written`: what ends a link from a reader to an earlier refused
+    /// writer). The command the host just ran is the one that did it; queues record at the same time, so each has its own lists.
+    /// Replaces both vectors' contents; empty unless [`ImageStore::track_writers`] is on.
+    fn take_attempted(&mut self, _slot: usize, attempted: &mut Vec<Span>, written: &mut Vec<Span>) {
+        attempted.clear();
+        written.clear();
     }
     /// A live engine's flip: the game gave back these guest ranges (sorted, joined, `[start, end)`): every surface whose memory meets one
     /// is retired (`set_live_retire`). Nothing by default.

@@ -28,7 +28,7 @@ use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::imagelife::{BindlessReach, ImageLife, Need};
 use super::live_draw::{self, RenderLeaf};
 use super::issue::barrier::{Hazards, ImgStep};
-use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Surface, Unrun, UnrunBook, Use, hole};
+use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
@@ -1408,6 +1408,8 @@ static LINK_NS: AtomicU64 = AtomicU64::new(0);
 const MAX_CHAIN: usize = 32;
 /// Most surfaces the book of writers keeps (the oldest address goes first past it).
 const IMG_CAP: usize = 1 << 15;
+/// Most parts (levels and layers) of one surface the book of writers keeps (the oldest booking goes first past it).
+const IMG_SPANS: usize = 16;
 
 /// Names of a refusal that read something a refused or skipped command was to write: its writer is looked for (memory ranges on the word
 /// book, surfaces on the book of writers). Anything else is a root: the command is refused for its own reason.
@@ -1468,9 +1470,10 @@ const RING_CAP: usize = 1 << 16;
 pub struct RefusedRing {
     by_rseq: BTreeMap<u64, Refused>,
     by_cmd: HashMap<(usize, u64), u64>,
-    /// The newest command that fetched each surface (by base) for writing, or would have written it, with no write recorded by the
-    /// call: what a reader of the surface names as its writer. Bounded by `IMG_CAP`.
-    img: BTreeMap<u64, Refused>,
+    /// The newest command that fetched each part of a surface (by base, then by levels and layers) for writing, or would have written it,
+    /// with no write recorded over it since: what a reader of the surface names as its writer. A recorded write that covers a booked part
+    /// ends its booking (`clear_written`). Bounded by `IMG_CAP` surfaces and `IMG_SPANS` parts of each.
+    img: BTreeMap<u64, Vec<(Span, Refused)>>,
     next_id: u64,
     img_dropped: u64,
 }
@@ -1498,25 +1501,53 @@ impl RefusedRing {
     }
 
     /// Books a refused or skipped command: a ring entry under `rseq` when it made notes on the word book, and the book of surfaces for
-    /// each of `bases` (the surfaces it fetched for writing or would have written). Gives the command its booking number.
-    fn book(&mut self, rseq: Option<u64>, mut r: Refused, bases: &[u64]) {
+    /// each of `spans` (the levels and layers of the surfaces it fetched for writing or would have written; a booking of the same part
+    /// is replaced). Gives the command its booking number.
+    fn book(&mut self, rseq: Option<u64>, mut r: Refused, spans: &[Span]) {
         self.next_id += 1;
         r.id = self.next_id;
-        for &b in bases {
-            if self.img.len() >= IMG_CAP && !self.img.contains_key(&b) {
+        for &s in spans {
+            if self.img.len() >= IMG_CAP && !self.img.contains_key(&s.base) {
                 self.img.pop_first();
                 self.img_dropped += 1;
             }
-            self.img.insert(b, r);
+            let list = self.img.entry(s.base).or_default();
+            match list.iter_mut().find(|(o, _)| *o == s) {
+                Some(e) => e.1 = r,
+                None => {
+                    if list.len() >= IMG_SPANS {
+                        // (The oldest booking of the surface goes.)
+                        if let Some(i) = list.iter().enumerate().min_by_key(|(_, e)| e.1.id).map(|(i, _)| i) {
+                            list.swap_remove(i);
+                        }
+                        self.img_dropped += 1;
+                    }
+                    list.push((s, r));
+                }
+            }
         }
         if let Some(rs) = rseq {
             self.put(rs, r);
         }
     }
 
-    /// The booked writer of the surface at `base` (or of the surface its hole's area names): the link a reader of it carries.
-    fn image_link(&self, base: u64, surface: u64) -> Option<Link> {
-        [base, surface].into_iter().find_map(|b| self.img.get(&b).map(|e| Link::Image { base: b, id: e.id }))
+    /// Work was recorded into `w` (levels and layers of a surface): the bookings it covers end, since what they left unwritten is written.
+    fn clear_written(&mut self, w: &Span) {
+        if let Some(list) = self.img.get_mut(&w.base) {
+            list.retain(|(s, _)| !w.covers(s));
+            if list.is_empty() {
+                self.img.remove(&w.base);
+            }
+        }
+    }
+
+    /// The booked writer of the surface at `base` (or of the surface its hole's area names): the link a reader of it carries. `level`: the
+    /// level the reader named (a reader that names none matches any); the newest booking of a part that holds it.
+    fn image_link(&self, base: u64, surface: u64, level: Option<u32>) -> Option<Link> {
+        [base, surface].into_iter().find_map(|b| {
+            let list = self.img.get(&b)?;
+            list.iter().filter(|(s, _)| level.is_none_or(|l| s.has_level(l))).max_by_key(|(_, e)| e.id).map(|(_, e)| Link::Image { base: b, id: e.id })
+        })
     }
 
     /// The command a reader's link leads to (a copy), or how the chain ends.
@@ -1524,9 +1555,9 @@ impl RefusedRing {
         match cur.writer {
             Some(Link::Unbooked { addr }) => Err(End::Unbooked(addr)),
             Some(Link::Rseq(rs)) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
-            Some(Link::Image { base, id }) => match self.img.get(&base) {
-                Some(e) if e.id == id => Ok(*e),
-                _ => Err(End::Overwritten),
+            Some(Link::Image { base, id }) => match self.img.get(&base).and_then(|l| l.iter().find(|(_, e)| e.id == id)) {
+                Some((_, e)) => Ok(*e),
+                None => Err(End::Overwritten),
             },
             // (No link: a reader that named no writer by address. The detail, when it names a command, is the first command that noted a
             // write of the range; the live engine numbers a command by its queue's packet counter alone, so the same queue's command first,
@@ -1775,7 +1806,7 @@ impl LiveShared {
     /// that ran and made no note books nothing: the cost is `publish`'s compares. A refused call costs one lookup of the word book and one of
     /// the book of surfaces for a reader, and one insert per surface.
     #[allow(clippy::too_many_arguments)]
-    fn book_command(&self, attempts: &[u64], delta: &Unrun, slot: usize, spine: &Spine, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, skipped: bool) {
+    fn book_command(&self, attempts: &[Span], written: &[Span], delta: &Unrun, slot: usize, spine: &Spine, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, skipped: bool) {
         let refused = skipped || first.is_some();
         // A reader's input is looked up on the word book before this call's own notes go on it (`publish`): the call may write what it
         // read, and its own note must not be named as the writer of its input. (Leaf lock, one read.)
@@ -1783,13 +1814,20 @@ impl LiveShared {
         let t = reader.then(std::time::Instant::now);
         let mem = if reader { first.and_then(|f| self.words.look(f.addr, 4).refused).map(|(rs, _)| rs) } else { None };
         let fed = self.publish(delta, slot, spine);
+        if !written.is_empty() {
+            // (Work this call recorded over a part a refused writer was booked for: that booking ends, before the call books its own.)
+            let mut ring = self.ring.lock();
+            for w in written {
+                ring.clear_written(w);
+            }
+        }
         self.book_ring(fed, mem, t, attempts, slot, at, program, first, fallback, refused);
     }
 
     /// The booking of `book_command` once the call's notes are published (`mem`: the record sequence the word book named as the writer of
     /// the reader's input, `t`: the clock of a reader's look).
     #[allow(clippy::too_many_arguments)]
-    fn book_ring(&self, fed: Option<Fed2>, mem: Option<u64>, t: Option<std::time::Instant>, attempts: &[u64], slot: usize, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, refused: bool) {
+    fn book_ring(&self, fed: Option<Fed2>, mem: Option<u64>, t: Option<std::time::Instant>, attempts: &[Span], slot: usize, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, refused: bool) {
         if fed.is_none() && !(refused && !attempts.is_empty()) {
             return;
         }
@@ -1812,11 +1850,13 @@ impl LiveShared {
             would: fed.and_then(|f| f.would),
             ranges: fed.map_or(0, |f| f.ranges),
         };
-        let bases: &[u64] = if refused { attempts } else { &[] };
+        let bases: &[Span] = if refused { attempts } else { &[] };
         let mut ring = self.ring.lock();
         if let (true, Some(f)) = (reader, first) {
             r.writer = if is_image_reader(name) {
-                ring.image_link(f.addr, f.surface).or(mem.map(Link::Rseq)).or(Some(Link::Unbooked { addr: f.addr }))
+                // (A reader of `image_contents_unproven` or `read_before_write` names the first level nothing proved in its detail, `Hole::detail`.)
+                let level = if name == hole::READ_BEFORE_WRITE || name == hole::IMAGE_CONTENTS_UNPROVEN { f.detail } else { None };
+                ring.image_link(f.addr, f.surface, level).or(mem.map(Link::Rseq)).or(Some(Link::Unbooked { addr: f.addr }))
             } else if is_memory_reader(name) {
                 mem.map(Link::Rseq)
             } else {
@@ -1879,7 +1919,7 @@ impl LiveShared {
     fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine, why: &'static str) {
         let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
         delta.note(r);
-        self.book_command(&[], &delta, slot, spine, None, 0, None, why, true);
+        self.book_command(&[], &[], &delta, slot, spine, None, 0, None, why, true);
     }
 
     /// A CP copy of `src` to `dst` was recorded. A source that a refused or skipped command is known to have written holds
@@ -1952,13 +1992,15 @@ pub struct LockedImages {
     pinned: bool,
     /// The call named a surface a refused or skipped writer would have written (the store lists it for the host's book).
     touched: bool,
-    /// The surface bases the last finished call fetched for writing or would have written (`ImageStore::take_attempted`; one buffer, reused).
-    attempts: Vec<u64>,
+    /// The surface spans the last finished call fetched for writing or would have written, and the ones its recorded work went into
+    /// (`ImageStore::take_attempted`; two buffers, reused).
+    attempts: Vec<Span>,
+    wrote: Vec<Span>,
 }
 
 impl LockedImages {
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, pinned: false, touched: false, attempts: Vec::new() }
+        LockedImages { shared, slot, pinned: false, touched: false, attempts: Vec::new(), wrote: Vec::new() }
     }
 
     /// The consumer call ended, in one take of the image store (none when the call touched no surface): the surfaces it pinned may be made
@@ -1966,20 +2008,26 @@ impl LockedImages {
     /// and the bases it fetched for writing or would have written are listed (`attempted`).
     pub fn finish(&mut self, keep_pins: bool) {
         self.attempts.clear();
+        self.wrote.clear();
         if self.pinned || self.touched {
             let mut g = self.shared.lock_images();
             if self.pinned && !keep_pins {
                 g.0.live_unpin(self.slot);
                 self.pinned = false;
             }
-            g.0.take_attempted(self.slot, &mut self.attempts);
+            g.0.take_attempted(self.slot, &mut self.attempts, &mut self.wrote);
             self.touched = false;
         }
     }
 
-    /// The surface bases the call `finish` ended fetched for writing or would have written.
-    pub fn attempted(&self) -> &[u64] {
+    /// The surface spans the call `finish` ended fetched for writing or would have written.
+    pub fn attempted(&self) -> &[Span] {
         &self.attempts
+    }
+
+    /// The surface spans the call `finish` ended recorded work into.
+    pub fn written(&self) -> &[Span] {
+        &self.wrote
     }
 
     /// The consumer call ended (the surfaces it pinned may be made larger or replaced by another queue).
@@ -2474,7 +2522,7 @@ impl DispatchSink for LiveDispatch {
             Verdict::Done => (false, "dispatch_not_run"),
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
         };
-        sh.book_command(self.images.attempted(), &delta, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
+        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
         sh.call_time(self.slot, clock);
         flip_cost_dispatch(clock);
         verdict
@@ -2492,7 +2540,7 @@ impl DispatchSink for LiveDispatch {
             self.consumer.skipped_before(at, addr, regs, why, &mut cx);
         }
         self.images.finish(false);
-        sh.book_command(self.images.attempted(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
+        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
         sh.call_time(self.slot, clock);
     }
 }
@@ -2582,7 +2630,7 @@ impl CommandHook for LiveDraws {
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
         self.images.finish(group_open);
-        sh.book_command(self.images.attempted(), &delta, self.slot, &self.spine, Some(&at), 0, holes.1, fallback, skipped);
+        sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(&at), 0, holes.1, fallback, skipped);
         sh.call_time(self.slot, clock);
         flip_cost_draw(clock);
     }
@@ -4220,7 +4268,8 @@ mod tests {
         for w in would {
             delta.note(*w);
         }
-        r.queue.shared.book_command(bases, &delta, slot, &r.spine, at, 0, first, fallback, skipped);
+        let spans: Vec<Span> = bases.iter().map(|&b| Span::whole(b)).collect();
+        r.queue.shared.book_command(&spans, &[], &delta, slot, &r.spine, at, 0, first, fallback, skipped);
     }
 
     fn stop_of(r: &Rig, hooks: &Hooks, w: u64) -> String {
@@ -4272,6 +4321,31 @@ mod tests {
         assert!(line.contains("(after 0 steps) chain ") && line.contains(&format!("end writer_unbooked {b:#x}")), "{line}");
     }
 
+    /// The book of writers keeps the levels and layers a writer was booked for: a reader that names a level is linked to the writer of that
+    /// level, not to a later refusal of another level of the same surface; a recorded write that covers a booking ends it.
+    #[test]
+    fn live_chain_the_book_of_writers_carries_levels_and_layers_and_a_recorded_write_clears_its_link() {
+        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0 };
+        let mut ring = RefusedRing::default();
+        let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
+        ring.book(None, rf(0), &[part(0, 0, 0, 1)]); // booking 1: level 0, layer 0
+        ring.book(None, rf(0), &[part(2, 2, 0, 1)]); // booking 2: level 2, layer 0
+        let link = |l: Option<u32>| ring.image_link(0x7000, 0x7000, l);
+        assert_eq!(link(Some(0)), Some(Link::Image { base: 0x7000, id: 1 }), "level 0 names the first writer, not the later refusal of level 2");
+        assert_eq!(link(Some(2)), Some(Link::Image { base: 0x7000, id: 2 }));
+        assert_eq!(link(Some(1)), None, "no booking holds level 1");
+        assert_eq!(link(None), Some(Link::Image { base: 0x7000, id: 2 }), "a reader that names no level gets the newest booking");
+        // A recorded write over level 0, layer 0 ends booking 1 and nothing else; one over level 2 of layer 1 covers neither.
+        ring.clear_written(&part(2, 2, 1, 1));
+        assert_eq!(ring.image_link(0x7000, 0x7000, Some(2)), Some(Link::Image { base: 0x7000, id: 2 }));
+        ring.clear_written(&part(0, 1, 0, 2));
+        assert_eq!(ring.image_link(0x7000, 0x7000, Some(0)), None, "booking 1 is cleared");
+        assert_eq!(ring.image_link(0x7000, 0x7000, Some(2)), Some(Link::Image { base: 0x7000, id: 2 }), "booking 2 stays: its level was not written");
+        ring.clear_written(&Span::whole(0x7000));
+        assert_eq!(ring.image_link(0x7000, 0x7000, None), None);
+        assert!(ring.img.is_empty());
+    }
+
     #[test]
     fn live_chain_a_memory_reader_follows_the_exact_queue_slot_when_two_queues_share_a_command_number() {
         let r = Rig::new(true);
@@ -4294,7 +4368,7 @@ mod tests {
         // A writer that left the ring.
         assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 1, Some(Link::Rseq(999)))).end, End::Evicted);
         // A surface whose booked writer was replaced since: the book holds another booking number.
-        ring.book(None, rf(name::LIVE_DRAW_NOT_RUN, 0, None), &[0x5000]);
+        ring.book(None, rf(name::LIVE_DRAW_NOT_RUN, 0, None), &[Span::whole(0x5000)]);
         let w = ring.walk(&rf(hole::READ_BEFORE_WRITE, 2, Some(Link::Image { base: 0x5000, id: 1 })));
         assert_eq!((w.end, w.steps.len()), (End::Root, 2), "the booking number matches: the draw is the root");
         assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 2, Some(Link::Image { base: 0x5000, id: 77 }))).end, End::Overwritten);

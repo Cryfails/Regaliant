@@ -2222,13 +2222,13 @@ fn the_write_ledger_lists_the_bases_a_live_host_asked_for_only_when_tracking() {
     let mut l = WriteLedger::default();
     l.attempt(0x1000);
     l.refuse_levels(0x2000, 0, 1, (0, 1));
-    assert!(l.fresh.iter().all(Vec::is_empty), "off: nothing is listed");
+    assert!(l.fresh.iter().all(Vec::is_empty) && l.wrote.iter().all(Vec::is_empty), "off: nothing is listed");
     l.track = true;
     l.attempt(0x1000);
     l.attempt(0x1000);
     l.refuse_levels(0x2000, 0, 3, (0, 2));
     l.refuse_levels(0x2000, 0, 0, (0, 1));
-    assert_eq!(l.fresh[0], vec![0x1000, 0x2000], "a base once; levels and layers add nothing");
+    assert_eq!(l.fresh[0], vec![Span::whole(0x1000), Span { base: 0x2000, lo: 0, hi: 3, first: 0, count: 2 }, Span { base: 0x2000, lo: 0, hi: 0, first: 0, count: 1 }], "a fetch names the whole surface; a refused writer its levels and layers");
     assert!(l.refused.contains(&(0x2000, 3, 1)), "the ledger's own rows are as before");
     for b in 0..(ATTEMPTS_MAX as u64 + 10) {
         l.attempt(0x10_0000 + b * 0x1000);
@@ -2237,6 +2237,9 @@ fn the_write_ledger_lists_the_bases_a_live_host_asked_for_only_when_tracking() {
     // Another queue's call lists its own bases.
     l.slot = 1;
     l.attempt(0x9000);
-    assert_eq!(l.fresh[1], vec![0x9000]);
+    assert_eq!(l.fresh[1], vec![Span::whole(0x9000)]);
+    // A recorded write is listed apart, with its levels and layers.
+    l.record_levels(0x2000, 1, 2, (0, 2));
+    assert_eq!(l.wrote[1], vec![Span { base: 0x2000, lo: 1, hi: 2, first: 0, count: 2 }]);
     assert_eq!(l.fresh[0].len(), ATTEMPTS_MAX);
 }

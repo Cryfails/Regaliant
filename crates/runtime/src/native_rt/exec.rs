@@ -1767,7 +1767,9 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "slowrec" => &AB_SLOW_REC,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu)")),
+        "skiploads" => &AB_SKIP_LOADS,
+        "skiptakes" => &AB_SKIP_TAKES,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3293,6 +3295,19 @@ pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// pre-walk drops the draws and dispatches of the programs `DS_NATIVE_SKIP_PROGS` names
 /// (`shadow::skip_prog`), so the rate's gain bounds what a pass of them made native could give.
 pub static AB_SKIP_PROGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `native set skiploads|skiptakes 0|1` (bounds, off by default, the picture wrong while on):
+/// the executor leaves out the records' load words of every op (`snap_disp` and the draws' branch
+/// of `snap_apply`: no checks, no words read again, no copies from the mirror) or every op's takes
+/// (`take_op`: no looks, no copies), so the rate's gain bounds what section 10 step 2's
+/// remaining pieces (a command's load words not read again, no takes of its own) could give.
+pub static AB_SKIP_LOADS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static AB_SKIP_TAKES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The ops whose load words and the takes `AB_SKIP_LOADS` and `AB_SKIP_TAKES` left out, and their
+/// counts at the last A/B phase's start.
+static LOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static TAKES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static BOUNDS_AT_PHASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// `shadow::SKIPPED` at the last A/B phase's start.
 static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -12205,6 +12220,9 @@ impl Run {
     #[inline(never)]
     fn snap_disp(&mut self, d: &mut Disp) {
         if d.loads_done {
+        } else if AB_SKIP_LOADS.load(Ordering::Relaxed) == 1 && d.snap.is_none() && !d.rec.srcs().loads.is_empty() {
+            d.loads_done = true;
+            LOADS_SKIPPED.fetch_add(1, Ordering::Relaxed);
         } else if let Some(si) = d.snap {
             d.loads_done = true;
             let pre = d.rec.pre.clone();
@@ -12442,6 +12460,9 @@ impl Run {
             Op::Dispatch(d) => self.snap_disp(d),
             Op::Draw(d) => {
                 if d.loads_done {
+                } else if AB_SKIP_LOADS.load(Ordering::Relaxed) == 1 && d.snap.is_none() {
+                    d.loads_done = true;
+                    LOADS_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 } else if let Some(si) = d.snap {
                     d.loads_done = true;
                     let g = SNAPS.lock();
@@ -13443,6 +13464,10 @@ impl Run {
     }
 
     fn take_op(&mut self, mut ranges: Vec<(u64, u64)>, at: u64) -> Result<(), String> {
+        if AB_SKIP_TAKES.load(Ordering::Relaxed) == 1 {
+            TAKES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         fn page_faults() -> u64 {
             use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -15678,8 +15703,23 @@ impl Run {
                     let rec = super::shadow::REC_THREAD_NS.load(Ordering::Relaxed);
                     let skipped = super::shadow::SKIPPED.load(Ordering::Relaxed);
                     let dropped = skipped.saturating_sub(SKIP_AT_PHASE.swap(skipped, Ordering::Relaxed));
+                    let bound = |k: usize, v: &AtomicU64| {
+                        let now = v.load(Ordering::Relaxed);
+                        now.saturating_sub(BOUNDS_AT_PHASE[k].swap(now, Ordering::Relaxed))
+                    };
+                    let (lo, ta) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED));
                     if f0 > 0 {
-                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64, if dropped > 0 { format!(", {:.0} commands a flip dropped by skipprogs", dropped as f64 / n as f64) } else { String::new() });
+                        let mut more = String::new();
+                        if dropped > 0 {
+                            more += &format!(", {:.0} commands a flip dropped by skipprogs", dropped as f64 / n as f64);
+                        }
+                        if lo > 0 {
+                            more += &format!(", {:.0} ops' load words a flip left out by skiploads", lo as f64 / n as f64);
+                        }
+                        if ta > 0 {
+                            more += &format!(", {:.0} takes a flip left out by skiptakes", ta as f64 / n as f64);
+                        }
+                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
                     self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy, rec);
                 }

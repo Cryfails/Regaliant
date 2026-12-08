@@ -50,11 +50,10 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,smemwide] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
-//!   subgroup, `smemwide`: scalar buffer loads read whole; a comma list combines them, `+`
-//!   between forms), each pipeline made with the
+//!   subgroup; a comma list combines them, `+` between forms), each pipeline made with the
 //!   driver's statistics captured
 //!   (VK_KHR_pipeline_executable_properties): its registers, instructions and memory as the driver
 //!   reports them, beside the module's words. The translator's forms judged without the game.
@@ -820,9 +819,6 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     }
                     if has("wavesg") {
                         q.spec.wave_sg = true;
-                    }
-                    if has("smemwide") {
-                        q.spec.smem_wide = true;
                     }
                     let (out, _) = match native::compile::compile(&q) {
                         Ok(x) => x,

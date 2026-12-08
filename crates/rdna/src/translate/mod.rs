@@ -373,11 +373,6 @@ pub struct Spec {
     /// binds such a buffer to end where the checks did, and an empty or
     /// unmapped resource as a null descriptor.
     pub hw_bounds: bool,
-    /// Scalar buffer loads of two or more dwords read whole (NATIVE-DESIGN.md 10, step 6): where
-    /// the load lies inside its records and its binding's range and its address is aligned to the
-    /// vector, one 8/16-byte read for every two or four dwords with one check for the load,
-    /// uniform (the wave's scalar registers); otherwise dword by dword with each one's checks.
-    pub smem_wide: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -680,9 +675,6 @@ impl std::hash::Hash for Spec {
         }
         if self.wave_sg {
             0x5741_5653u32.hash(state);
-        }
-        if self.smem_wide {
-            0x534D_5744u32.hash(state);
         }
     }
 }
@@ -4889,7 +4881,6 @@ impl Spec {
             pt_linear,
             outlier,
             dyn_classes,
-            smem_wide,
         } = self;
         let flags = [
             *wave64,
@@ -4927,7 +4918,6 @@ impl Spec {
             *marks_call,
             *dyn_classes,
             *wave_sg,
-            *smem_wide,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5192,7 +5182,6 @@ impl Spec {
             outlier,
             dyn_classes: f(33),
             wave_sg: f(34),
-            smem_wide: f(35),
         })
     }
 }
@@ -5270,7 +5259,6 @@ mod tests {
         s.outlier = Some((11, 0xabc));
         s.dyn_classes = b();
         s.wave_sg = b();
-        s.smem_wide = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5363,7 +5351,6 @@ mod tests {
             outlier: None,
             dyn_classes: false,
             wave_sg: false,
-            smem_wide: false,
         }
     }
 

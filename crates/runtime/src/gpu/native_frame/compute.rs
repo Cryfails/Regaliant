@@ -2629,7 +2629,8 @@ impl SeamCompute {
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
             },
             Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
-            Err(_) => {}
+            Err(e) => {
+            }
         }
         Ok(())
     }

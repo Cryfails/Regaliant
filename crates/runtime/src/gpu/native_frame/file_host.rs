@@ -411,6 +411,13 @@ pub struct FileHost {
     /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
     /// remember what they read.
     vers: Arc<super::issue::arena::PageVersions>,
+    /// The pages the CPU wrote in the frame (`cpuw-<i>.pages`), read once per frame (`frame_start_stale`).
+    cpuw: Mutex<Option<(usize, Arc<std::collections::HashSet<u64>>)>>,
+    /// What the walk wrote this run (`wr32`, `wr64`, fills and copies): a word in it holds the frame's own value.
+    wrote: Mutex<super::issue::arena::RangeSet>,
+    /// What the reader-only pass of the frame wrote (`keep_planned_writes`): the words the frame's own commands set. A wait on
+    /// such a word on a page the CPU rewrote waits for that write (`frame_start_stale`).
+    planned: Mutex<super::issue::arena::RangeSet>,
 }
 
 impl FileHost {
@@ -427,6 +434,9 @@ impl FileHost {
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
             vers: Arc::new(Default::default()),
+            cpuw: Mutex::new(None),
+            wrote: Mutex::new(Default::default()),
+            planned: Mutex::new(Default::default()),
         })
     }
 
@@ -472,6 +482,7 @@ impl FileHost {
         st.list = list;
         st.holes.clear();
         st.clock = 0;
+        *self.wrote.lock() = Default::default();
         self.flips.store(0, Ordering::Relaxed);
         self.eops.store(0, Ordering::Relaxed);
         self.flip_log.lock().clear();
@@ -505,7 +516,29 @@ impl FileHost {
 
     fn write_bytes(&self, a: u64, data: &[u8]) {
         self.scatter(a, data, None);
+        self.wrote.lock().add(a, a.saturating_add(data.len() as u64));
         self.mirror_bytes(a, data);
+    }
+
+    /// Keeps what the walk wrote so far as the frame's own writes (`planned`): called at the end of the reader-only pass, which
+    /// walks every queue's commands once and so knows every word the frame sets before the session's walk waits on one.
+    pub fn keep_planned_writes(&self) {
+        let w = self.wrote.lock().clone();
+        *self.planned.lock() = w;
+    }
+
+    /// The pages the CPU wrote during frame `frame` (`cpuw-<i>.pages`); empty for a save that lists none (the CPU's writes are
+    /// then unknown and a word is taken as the save holds it).
+    fn cpu_written_pages(&self, frame: usize) -> Arc<std::collections::HashSet<u64>> {
+        let mut g = self.cpuw.lock();
+        if let Some((f, s)) = g.as_ref() {
+            if *f == frame {
+                return s.clone();
+            }
+        }
+        let set: Arc<std::collections::HashSet<u64>> = Arc::new(if self.save.dir.join(format!("cpuw-{frame}.pages")).exists() { super::savefmt::read_cpuw_pages(&self.save.dir, frame).unwrap_or_default().into_iter().collect() } else { Default::default() });
+        *g = Some((frame, set.clone()));
+        set
     }
 
     /// A read of `N` bytes inside one block whose bytes are all known: by pointer, no lock.
@@ -703,8 +736,35 @@ impl Host for FileHost {
             while i < n && known[i] {
                 i += 1;
             }
+            self.wrote.lock().add(dst + start as u64, dst + i as u64);
             self.mirror_bytes(dst + start as u64, &data[start..i]);
         }
+    }
+
+    /// The save's `cpuw` pages are the pages the CPU wrote during the frame; a wait's word is read from the frame-start block
+    /// (never from a version of the page), so a word of such a page that the frame's own commands set (`planned`) is the value
+    /// from before the CPU's reset until the walk writes it (see [`Host::frame_start_stale`]). A word no command of the frame
+    /// sets has no later value to wait for: it stays as the save holds it. Cost: a set lookup per page of each wait, replay only.
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let frame = self.st.lock().frame;
+        let pages = self.cpu_written_pages(frame);
+        if pages.is_empty() {
+            return false;
+        }
+        let end = a.saturating_add(len);
+        let mut p = a & !0xFFF;
+        let mut on_cpu_page = false;
+        while p < end {
+            if pages.contains(&p) {
+                on_cpu_page = true;
+                break;
+            }
+            p += 0x1000;
+        }
+        on_cpu_page && !self.wrote.lock().covers(a, end) && self.planned.lock().overlaps(a, end)
     }
 
     fn clock(&self) -> u64 {

@@ -174,7 +174,9 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     let seeds = save.regs(i)?;
     let one = |host: &Arc<FileHost>| -> Result<trace::ReplayReport, String> {
         host.reset(i)?;
-        Ok(trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), seeds.as_deref().unwrap_or(&[])))
+        let report = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), seeds.as_deref().unwrap_or(&[]));
+        host.keep_planned_writes();
+        Ok(report)
     };
     let t = Instant::now();
     let report = one(host)?;

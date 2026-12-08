@@ -52,6 +52,8 @@ pub(crate) struct BuildRow {
     /// `Ok(note)`: built and proven (the note names a caveat, or is empty); `Err`: the refusal.
     pub result: Result<String, Refusal>,
     pub create_us: u128,
+    /// The wall time of the threaded read, check and create pass (`create_us` is the sum over threads).
+    pub wall_us: u128,
 }
 
 impl BuildRow {
@@ -316,17 +318,26 @@ pub(super) fn load_shared(
 }
 
 fn load_with(
-    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, folder_of: &dyn Fn(u64) -> Result<Folder, String>,
+    c: &runtime_vk::Ctx, d: &Device, programs: Vec<Lowered>, census: Census, folder_of: &(dyn Fn(u64) -> Result<Folder, String> + Sync),
 ) -> Result<(ComputeIndex, LoadReport), String> {
     let mut report = LoadReport { census, ..Default::default() };
     let mut index = ComputeIndex::new();
-    for lowered in &programs {
-        let program = &lowered.program;
+    // The objects are read, checked and created on threads (each program's own files and its own driver object, as the
+    // graphics half of a shared load does); the index is filled here in program order, so it is what a single-threaded
+    // load would make.
+    let wall = Instant::now();
+    let made = super::wholetool::parallel(&programs, super::startup::load_threads(), |lowered| {
         let start = Instant::now();
-        let folder = folder_of(program.id())?;
-        match reload(c, d, &folder, program) {
+        let object = folder_of(lowered.program.id()).map_err(|e| Refusal::with(refusal::BINARY_UNREADABLE, e))
+            .and_then(|folder| reload(c, d, &folder, &lowered.program));
+        (object, start.elapsed().as_micros())
+    });
+    report.wall_us = wall.elapsed().as_micros();
+    for (lowered, (object, us)) in programs.iter().zip(made) {
+        let program = &lowered.program;
+        report.create_us += us;
+        match object {
             Ok(object) => {
-                report.create_us += start.elapsed().as_micros();
                 match index.insert(program, &lowered.resources).and_then(|()| index.set_recipe(program.id(), &lowered.recipe).map_err(String::from)) {
                     Ok(()) => {
                         index.set_object(program.id(), object);

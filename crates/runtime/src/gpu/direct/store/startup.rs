@@ -947,7 +947,7 @@ fn stage_record<'a>(
 const LOAD_BATCH: usize = 256;
 
 /// The threads a shared load stages keys on: `DS_LOAD_THREADS`, else the machine's, at most 16.
-fn load_threads() -> usize {
+pub(in crate::gpu) fn load_threads() -> usize {
     std::env::var("DS_LOAD_THREADS").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(16))
 }

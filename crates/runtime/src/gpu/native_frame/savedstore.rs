@@ -291,8 +291,9 @@ impl SavedStore {
         let (store, keys) = NativeStore::load_shared_all(c, root)?;
         let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
         crate::info!(
-            "live store {}: {} graphics keys, {} compute programs loaded, {} failed to load, {} ms (the whole store before the first flip)",
-            root.display(), keys.graphics.len(), report.loaded, report.failed.len(), t.elapsed().as_millis()
+            "live store {}: {} graphics keys, {} compute programs loaded, {} failed to load, {} ms (the whole store before the first flip; compute objects {} ms on {} threads, {} ms of work)",
+            root.display(), keys.graphics.len(), report.loaded, report.failed.len(), t.elapsed().as_millis(),
+            report.wall_us / 1000, startup::load_threads(), report.create_us / 1000
         );
         // The key spec this process asks the store with (a store miss is named with it: the saved stores were built with the
         // write-back marks off, `replay_cli.rs`, and this process reads the old front end's switches for them, `stagedecode.rs`

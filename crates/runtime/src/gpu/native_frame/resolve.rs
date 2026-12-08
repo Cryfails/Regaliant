@@ -1104,7 +1104,7 @@ mod tests {
             let mut tb = super::super::bindless::table().unwrap();
             tb.test_key(Key::tsharp(&t(1), Purpose::SampledReadOnly), Value { index: 7, dim: 0, class: 0, binding: 1, layout_ok: 1 });
             tb.test_key(Key::tsharp(&t(3), Purpose::SampledReadOnly), Value { index: 9, dim: 0, class: 0, binding: 1, layout_ok: 0 });
-            tb.test_key(Key::ssharp(&[9, 8, 7, 6], false), Value { index: 4, dim: 0, class: 0, binding: 0, layout_ok: 1 });
+            tb.test_key(Key::ssharp(&[9, 8, 7, 6], false, None), Value { index: 4, dim: 0, class: 0, binding: 0, layout_ok: 1 });
             tb.test_key(Key::tsharp(&t(4), Purpose::SampledReadOnly), Value { index: 11, dim: 0, class: 0, binding: 1, layout_ok: 0 });
             tb.test_key(Key::tsharp(&t(4), Purpose::Sampled), Value { index: 12, dim: 0, class: 0, binding: 1, layout_ok: 1 });
         }
@@ -1252,7 +1252,7 @@ mod tests {
                     _ => continue,
                 };
                 tb.test_key(Key::tsharp(&t(0x100 + n), Purpose::SampledReadOnly), Value { index: 100 + n, dim: 0, class: 0, binding, layout_ok: ok });
-                tb.test_key(Key::ssharp(&s_(0x200 + n), false), Value { index: 200 + n, dim: 0, class: 0, binding: if n % 4 == 2 { 3 } else { 0 }, layout_ok: if n % 4 == 3 { 0 } else { 1 } });
+                tb.test_key(Key::ssharp(&s_(0x200 + n), false, None), Value { index: 200 + n, dim: 0, class: 0, binding: if n % 4 == 2 { 3 } else { 0 }, layout_ok: if n % 4 == 3 { 0 } else { 1 } });
             }
         }
         // The V# cases.

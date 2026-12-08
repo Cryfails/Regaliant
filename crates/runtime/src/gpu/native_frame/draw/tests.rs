@@ -889,7 +889,7 @@ fn uses_io(ty: u32, uses: Vec<(usize, usize, bool, u32)>) -> StageIo {
 
 #[test]
 fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
-    let plain = |s: &StageIo| s.uses_of(1).plain_2d_only;
+    let plain = |s: &StageIo| s.uses_of(1, false).unwrap().plain_2d_only;
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1)])));
     assert!(plain(&uses_io(9, vec![(0, 1, true, 1), (0, 1, true, 1)])));
     // A gather4 (not a plain image_sample), a dim other than 2D, a T# type other than 2D, and no use at all: no proof.
@@ -904,6 +904,28 @@ fn sampler_uses_prove_plain_2d_only_when_every_use_is() {
     assert!(!plain(&uses_io(9, vec![(0, 0, true, 1)])));
     // The image resource is not a T# at all.
     assert!(!plain(&uses_io(9, vec![(1, 1, true, 1)])));
+}
+
+/// One image (res 0) whose T# has `dst_sel` and one sampler (res 1) of this border type (S# word 3, bits 30 and 31), one plain sample.
+fn border_io(dst_sel: u32, border: u32) -> StageIo {
+    let t = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | dst_sel, 0, 0, 0, 0]));
+    let mut s = io(0xbb, vec![], vec![t, Resolved::Sampler([5, 0, 0, border << 30])]);
+    s.sample_uses = vec![(0, 1, true, 1)];
+    s
+}
+
+/// Vulkan leaves an opaque black border undefined under a view whose components are not the identity unless the sampler carries the
+/// view's mapping (`borderColorSwizzle`); without the feature (this test has no device) the draw is refused by name, for the compare
+/// sampler by the compare rule's name. A border that is not opaque black, and the identity DST_SEL, need nothing.
+#[test]
+fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
+    const IDENTITY: u32 = 0xfac;
+    assert_eq!(border_io(0x1a4, 1).uses_of(1, false).unwrap_err(), refusal::SAMPLER_BORDER_SWIZZLE);
+    assert_eq!(border_io(0x1a4, 1).uses_of(1, true).unwrap_err(), refusal::COMPARE_SAMPLER_SWIZZLE);
+    for border in [0, 2] {
+        assert_eq!(border_io(0x1a4, border).uses_of(1, false).unwrap().border_dst_sel, None);
+    }
+    assert_eq!(border_io(IDENTITY, 1).uses_of(1, false).unwrap().border_dst_sel, None);
 }
 
 #[test]

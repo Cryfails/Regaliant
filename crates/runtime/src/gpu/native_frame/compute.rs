@@ -2381,7 +2381,7 @@ impl SeamCompute {
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
                     Bound::Sampler { res, binding, sampler, words } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false)).map_err(Why::new)?;
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false, None)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }

@@ -250,9 +250,14 @@ impl Key {
         Key { words: *t, purpose }
     }
 
-    pub fn ssharp(s: &[u32; 4], compare: bool) -> Key {
+    /// A sampler's key: the S# words, the compare flag and the border colour mapping its object carries (the T# DST_SEL and the sRGB flag,
+    /// `SampleUses::border_dst_sel`): the same S# under two mappings is two sampler objects.
+    pub fn ssharp(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
+        if let Some((dst, srgb)) = border {
+            words[4] = 0x1_0000 | u32::from(dst) | (u32::from(srgb) << 17);
+        }
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }
 
@@ -1170,6 +1175,17 @@ mod tests {
         assert_eq!(sampled_twin(L::GENERAL, Purpose::Sampled), Some((L::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly)));
         assert_eq!(sampled_twin(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead), None);
         assert_eq!(sampled_twin(L::GENERAL, Purpose::Storage), None);
+    }
+
+    /// The same S# under two border colour mappings is two sampler keys (two sampler objects); no mapping is the plain key.
+    #[test]
+    fn a_sampler_key_names_its_border_mapping() {
+        let s = [1, 2, 3, 4];
+        let plain = Key::ssharp(&s, false, None);
+        assert_ne!(plain, Key::ssharp(&s, false, Some((0x3a4, false))));
+        assert_ne!(Key::ssharp(&s, false, Some((0x3a4, false))), Key::ssharp(&s, false, Some((0x3a4, true))));
+        assert_ne!(Key::ssharp(&s, false, Some((0x3a4, false))), Key::ssharp(&s, false, Some((0x3a5, false))));
+        assert_eq!(plain, Key::ssharp(&s, false, None));
     }
 
     #[test]

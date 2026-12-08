@@ -113,6 +113,8 @@ pub mod name {
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
     /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
+    /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
+    pub const BORDER_SWIZZLE_UNSUPPORTED: &str = "sampler_border_swizzle_unsupported";
     /// The staging buffer for the upload could not be made.
     pub const IMAGE_UPLOAD: &str = "image_upload_failed";
     /// Frame-start colour contents are DCC compressed (native does not use DCC).
@@ -415,6 +417,15 @@ fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
         7 => vk::ComponentSwizzle::A,
         _ => return None,
     })
+}
+
+/// Whether the T#'s format makes a Vulkan view of an sRGB encoded format.
+pub fn view_format_is_srgb(t: &[u32; 8]) -> bool {
+    use vk::Format as F;
+    matches!(
+        old::vk_format(Tsharp::decode(t).format),
+        Some(F::R8_SRGB | F::R8G8_SRGB | F::R8G8B8A8_SRGB | F::B8G8R8A8_SRGB | F::BC1_RGB_SRGB_BLOCK | F::BC1_RGBA_SRGB_BLOCK | F::BC2_SRGB_BLOCK | F::BC3_SRGB_BLOCK | F::BC7_SRGB_BLOCK)
+    )
 }
 
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
@@ -1362,10 +1373,10 @@ pub struct NativeImages {
     /// Images made larger in layers (`grow`) so far: a fetch that spans one may hold the image it replaced.
     grown: u64,
     ledger: WriteLedger,
-    samplers: HashMap<([u32; 4], bool), vk::Sampler>,
+    samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
-    sampler_states: HashMap<rres_sampler::SamplerSpec, vk::Sampler>,
+    sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
     compare_formats: HashMap<vk::Format, bool>,
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
@@ -2176,7 +2187,8 @@ impl NativeImages {
     }
 
     fn sampler_inner(&mut self, s: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
-        if let Some(&v) = self.samplers.get(&(*s, compare)) {
+        let border = uses.border_dst_sel;
+        if let Some(&v) = self.samplers.get(&(*s, compare, border)) {
             return Ok(v);
         }
         let c = ctx();
@@ -2186,8 +2198,8 @@ impl NativeImages {
             rres_sampler::refusal_name(r)
         })?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
-        if let Some(&v) = self.sampler_states.get(&spec) {
-            self.samplers.insert((*s, compare), v);
+        if let Some(&v) = self.sampler_states.get(&(spec, border)) {
+            self.samplers.insert((*s, compare, border), v);
             return Ok(v);
         }
         // Vulkan spec, `VkPhysicalDeviceLimits::maxSamplerAllocationCount`: "the maximum number of sampler objects, as created by
@@ -2196,12 +2208,27 @@ impl NativeImages {
             return Err(name::SAMPLER_ALLOCATION_LIMIT);
         }
         let ci = rres_sampler::create_info(&spec);
+        // The border colour's remapping from the T# DST_SEL (`StageIo::uses_of`): the view's own components (Vulkan,
+        // VkSamplerBorderColorComponentMappingCreateInfoEXT: "a remapping from components of the border color to components of the vector
+        // returned by shader image instructions"; `srgb`: the sampler is combined with an image view of an sRGB encoded format).
+        let mut mapping;
+        let ci = match border {
+            Some((dst, srgb)) => {
+                if !crate::gpu::vk::border_color_swizzle() {
+                    return Err(name::BORDER_SWIZZLE_UNSUPPORTED);
+                }
+                let comps = swizzle_of(dst).ok_or(name::TEXTURE_DST_SEL)?;
+                mapping = vk::SamplerBorderColorComponentMappingCreateInfoEXT::default().components(comps).srgb(srgb);
+                ci.push_next(&mut mapping)
+            }
+            None => ci,
+        };
         let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");
             name::IMAGE_CREATE
         })?;
-        self.sampler_states.insert(spec, sampler);
-        self.samplers.insert((*s, compare), sampler);
+        self.sampler_states.insert((spec, border), sampler);
+        self.samplers.insert((*s, compare, border), sampler);
         Ok(sampler)
     }
 
@@ -3984,7 +4011,7 @@ impl ImageStore for NativeImages {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.samplers.contains_key(&(*ssharp, compare)) {
+        if self.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel)) {
             return None;
         }
         let c = ctx();

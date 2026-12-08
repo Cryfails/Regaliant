@@ -272,8 +272,14 @@ impl DrawLane {
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => match io.sampler(res) {
                         Err(n) => out.push(Reason::own(n)),
                         Ok(s) => {
-                            if let Some(n) = cx.images.survey_sampler_compare(&s, matches!(*item, Item::CompareSampler { .. }), io.uses_of(res)) {
-                                out.push(Reason::own(n));
+                            let compare = matches!(*item, Item::CompareSampler { .. });
+                            match io.uses_of(res, compare) {
+                                Err(n) => out.push(Reason::own(n)),
+                                Ok(uses) => {
+                                    if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                        out.push(Reason::own(n));
+                                    }
+                                }
                             }
                         }
                     },

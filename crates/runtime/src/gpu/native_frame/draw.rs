@@ -112,6 +112,9 @@ pub mod refusal {
     pub const COMPARE_SAMPLER_NOT_DEPTH: &str = "compare_sampler_not_depth";
     pub const COMPARE_SAMPLER_FORMAT: &str = "compare_sampler_depth_format_unsupported";
     pub const COMPARE_SAMPLER_SWIZZLE: &str = "compare_sampler_swizzle_unsupported";
+    /// A sampler with an opaque black border used with image views whose T# DST_SEL is not the identity: the device has no `borderColorSwizzle`, or
+    /// images of two DST_SELs share the S# (one sampler object holds one border component mapping). Vulkan leaves such a border undefined.
+    pub const SAMPLER_BORDER_SWIZZLE: &str = "sampler_border_swizzle_unsupported";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
     /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
@@ -1577,13 +1580,50 @@ impl StageIo {
         }
     }
 
-    fn uses_of(&self, smp: usize) -> crate::gpu::native_pass::rres_sampler::SampleUses {
+    /// What the stage proved about every instruction that samples with sampler resource `smp`, and the border colour mapping the
+    /// sampler needs. RDNA2 ISA (section 8.2.7, S# BORDER_COLOR_TYPE 1 = opaque black; T# dst_sel x/y/z/w 0 = 0, 1 = 1, 4 to 7 = R, G, B, A):
+    /// the border colour is returned as a texel, through the T#'s DST_SEL. Vulkan (VkPhysicalDeviceBorderColorSwizzleFeaturesEXT, VkSamplerBorderColorComponentMappingCreateInfoEXT):
+    /// a sampler used with an image view whose components are not the identity returns defined border values only with
+    /// `borderColorSwizzle`, the mapping "from components of the border color to components of the vector returned by shader image
+    /// instructions" being the view's own. Only an opaque black border needs it (transparent black and opaque white are the same value in
+    /// every component the mapping moves: a selector of 0 or 1 gives the constant the T# names whatever the border holds). One sampler object
+    /// holds one mapping, so images of different DST_SELs under one S# are refused by name (`compare` picks the name of the compare
+    /// rule); a device without the feature refuses by name too, never an unmapped border (which Vulkan leaves undefined).
+    /// Every use is an image of a Resolved::Image T# of this stage (a table's entries have no one T#).
+    fn uses_of(&self, smp: usize, compare: bool) -> Result<crate::gpu::native_pass::rres_sampler::SampleUses, &'static str> {
+        const IDENTITY_DST_SEL: u16 = 0xfac;
         let mut any = false;
         let ok = self.sample_uses.iter().filter(|u| u.1 == smp).all(|&(img, _, plain, dim)| {
             any = true;
             plain && dim == 1 && matches!(self.resources.get(img), Some(Resolved::Image(t)) if (t.raw[3] >> 28) == 9)
         });
-        crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok }
+        let mut border_dst_sel = None;
+        let opaque_black = matches!(self.resources.get(smp), Some(Resolved::Sampler(s)) if s[3] >> 30 == 1);
+        if opaque_black {
+            let mut seen: Option<u16> = None;
+            let mut srgb = false;
+            for &(img, _, _, _) in self.sample_uses.iter().filter(|u| u.1 == smp) {
+                if let Some(Resolved::Image(t)) = self.resources.get(img) {
+                    let dst = (t.raw[3] & 0xfff) as u16;
+                    match seen {
+                        Some(d) if d != dst => return Err(if compare { refusal::COMPARE_SAMPLER_SWIZZLE } else { refusal::SAMPLER_BORDER_SWIZZLE }),
+                        _ => {}
+                    }
+                    seen = Some(dst);
+                    srgb |= super::images::view_format_is_srgb(&t.raw);
+                }
+            }
+            if let Some(dst) = seen.filter(|d| *d != IDENTITY_DST_SEL) {
+                if !crate::gpu::vk::border_color_swizzle() {
+                    return Err(if compare { refusal::COMPARE_SAMPLER_SWIZZLE } else { refusal::SAMPLER_BORDER_SWIZZLE });
+                }
+                // `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none.
+                if !crate::gpu::vk::border_color_swizzle_from_image() {
+                    border_dst_sel = Some((dst, srgb));
+                }
+            }
+        }
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel })
     }
 
     /// What the stage's instructions do with image resource `res`.
@@ -3377,19 +3417,19 @@ impl DrawLane {
                         }
                     }
                     Item::Sampler { binding, res } => {
-                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let s = (io.sampler(res)?, io.uses_of(res, false)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, false, s.1.border_dst_sel)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
                     }
                     Item::CompareSampler { binding, res } => {
-                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let s = (io.sampler(res)?, io.uses_of(res, true)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp(&s.0, true, s.1.border_dst_sel)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -3893,7 +3933,7 @@ impl DrawLane {
                     }
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => {
                         let compare = matches!(*item, Item::CompareSampler { .. });
-                        let s = (io.sampler(res)?, io.uses_of(res));
+                        let s = (io.sampler(res)?, io.uses_of(res, compare)?);
                         if g.samplers.iter().any(|(k, _)| *k == (s, compare)) {
                             continue;
                         }
@@ -3945,10 +3985,8 @@ impl DrawLane {
                 } else if !cx.images.depth_compare_format(surface.format) {
                     return Err(refusal::COMPARE_SAMPLER_FORMAT);
                 }
-                // Vulkan Sampling: opaque black with a non-identity component mapping produces poison.
-                // RDNA2 ISA Tables 45/46: DST_SEL identity is XYZW, S# border type 1 is opaque black.
-                let sampler = io.sampler(smp)?;
-                if (t[3] & 7) != 4 || (sampler[3] >> 30 == 1 && t[3] & 0xfff != 0xfac) {
+                // (An opaque black border under another DST_SEL is the sampler's own border mapping: `StageIo::uses_of`.)
+                if (t[3] & 7) != 4 {
                     return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
                 }
             }

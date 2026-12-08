@@ -31,12 +31,15 @@
 
 #![allow(dead_code)]
 
+mod alias;
 mod envelope;
 mod guestsync;
 mod sheet;
 mod standin;
 
 use super::dccextent;
+
+use alias::{AliasHoles, CreatedHoles, Extent};
 
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
@@ -1614,26 +1617,27 @@ impl WriteLedger {
     /// wrote it this frame (and no writer of it was refused or skipped since), else by the save: the surface was made
     /// with no named holes and was not carried incomplete from an earlier frame. `created_holes` and `incomplete` are
     /// the surface's own.
-    fn unproven(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32)> {
+    fn unproven<'a>(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: impl Into<CreatedHoles<'a>>, incomplete: bool) -> Option<(&'static str, u32)> {
         self.unproven_of(base, base, lo, hi, layers, created_holes, incomplete)
     }
 
     /// [`WriteLedger::unproven`] for a read through `key` of the surface at `base` (a depth image's stencil plane is named
     /// once of its own, by [`WriteLedger::read_needs_name_of`]).
     #[allow(clippy::too_many_arguments)]
-    fn unproven_of(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32)> {
+    fn unproven_of<'a>(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: impl Into<CreatedHoles<'a>>, incomplete: bool) -> Option<(&'static str, u32)> {
         self.unproven_of_why(base, key, lo, hi, layers, created_holes, incomplete).map(|(n, l, _)| (n, l))
     }
 
     /// [`WriteLedger::unproven_of`] with whether the first unproven (level, layer) is so because a writer of it was refused
     /// or skipped.
-    fn unproven_of_why(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32, bool)> {
+    fn unproven_of_why<'a>(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: impl Into<CreatedHoles<'a>>, incomplete: bool) -> Option<(&'static str, u32, bool)> {
         let named = self.named.contains(&key);
+        let holes: CreatedHoles<'a> = created_holes.into();
         (lo..=hi.max(lo)).find_map(|l| {
             layer_span(layers).find_map(|y| {
                 let k = (base, l, y);
                 let refused = self.refused.contains(&k);
-                unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes, incomplete).map(|n| (n, l, refused))
+                unproven_name(self.recorded.contains(&k) && !refused, refused, named, holes.at(l, y), incomplete).map(|n| (n, l, refused))
             })
         })
     }
@@ -1684,6 +1688,9 @@ struct Entry {
     native_made: bool,
     /// It was made with holes named: what the contents cover is unknown.
     created_holes: bool,
+    /// The (level, layer) subresources another surface's write over shared bytes reached (`images/alias.rs`): unproven like
+    /// `created_holes`, for those subresources only.
+    alias_holes: AliasHoles,
     /// A preceding shape wrote the backing bytes before this image was created.
     prior_shape_wrote: bool,
     /// A block of its range differs in the save from the one it was filled from.
@@ -1809,8 +1816,8 @@ pub struct NativeImages {
     /// The surfaces whose guest memory overlaps another surface's at a different base (a transient resource pool puts
     /// several shapes over one block): each base to the bases it shares bytes with, made when an image is made.
     overlap: HashMap<u64, Vec<u64>>,
-    /// The surface a write was last reported for (consecutive writes of one surface report once).
-    alias_last: u64,
+    /// The surface and extent a write was last reported for (consecutive writes of one extent of one surface report once).
+    alias_last: (u64, Extent),
     /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
     stand: standin::State,
     /// A number that changes whenever a surface is inserted or taken out (`surf_insert`, `surf_remove`) or made larger: the sorted index of
@@ -2309,7 +2316,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2469,9 +2476,12 @@ impl NativeImages {
             // A fill during creation cannot certify bytes after the preceding shape's writer.
             self.ledger.take_rows(base);
             self.unprove(base);
-        } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
-            // Made from the save over bytes another surface's writer wrote: the save does not hold them.
-            self.unprove_shared(base);
+        } else if !self.ledger.is_recorded(base) {
+            // Made from the save over bytes another surface's writer wrote: the save does not hold them (the subresources those
+            // writers reached; every one where a writer's extent is not known).
+            if let Some(marks) = self.marks_at_creation(base) {
+                self.apply_marks(base, marks);
+            }
         }
         self.early_readers_named(io, base);
         Ok(())
@@ -2532,7 +2542,7 @@ impl NativeImages {
                 _ => Layer::Gpu,
             })
             .collect();
-        let facts = TouchFacts { same_spec, native_made: e.native_made, saved_gpu: e.saved_gpu, layers: &layers, created_holes: e.created_holes, stale: e.stale, incomplete: e.incomplete };
+        let facts = TouchFacts { same_spec, native_made: e.native_made, saved_gpu: e.saved_gpu, layers: &layers, created_holes: e.any_created_holes(), stale: e.stale, incomplete: e.incomplete };
         let verdict = if refilled { Touch::Replace } else { first_touch(&facts) };
         let slot = match verdict {
             Touch::Keep => 0,
@@ -2919,6 +2929,7 @@ impl NativeImages {
                 native_made: false,
                 cube_ok,
                 created_holes,
+                alias_holes: AliasHoles::default(),
                 prior_shape_wrote: false,
                 stale: false,
                 incomplete: carry_dirty,
@@ -2958,30 +2969,6 @@ impl NativeImages {
         }
         if !partners.is_empty() {
             self.overlap.insert(base, partners);
-        }
-    }
-
-    /// A write (recorded, or one a refused or skipped command would have made) of the surface at `base`: the bytes it
-    /// covers are no longer those of the surfaces that share them at another base. Their contents are unproven until a
-    /// write of their own is recorded, and what was recorded to them before no longer proves them. The one native rule
-    /// for memory seen through several images (Vulkan, Memory Aliasing: a write through one alias leaves the other's
-    /// contents undefined unless both are the identical image). Cost: a hash lookup per write; the work (a pass over the
-    /// partners) only when another surface's write came between.
-    fn alias_write(&mut self, base: u64) {
-        let base = self.canon(base);
-        if std::mem::replace(&mut self.alias_last, base) == base {
-            return;
-        }
-        let Some(partners) = self.overlap.get(&base).cloned() else { return };
-        for b in partners {
-            if !self.surfaces.contains_key(&b) {
-                continue;
-            }
-            let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
-            for k in rows {
-                self.ledger.recorded.remove(&k);
-            }
-            self.unprove_shared(b);
         }
     }
 
@@ -3524,7 +3511,7 @@ impl NativeImages {
                     new.stencil_fill = None;
                     new.stencil_absorbed = false;
                 }
-                new.created_holes |= old.created_holes;
+                new.created_holes |= old.any_created_holes();
                 new.native_made |= old.native_made;
                 new.prior_shape_wrote |= old.prior_shape_wrote;
                 new.stale |= old.stale;
@@ -3669,7 +3656,7 @@ impl NativeImages {
         if let Some(new) = self.surfaces.get_mut(&base) {
             // The copy overwrote every texel of the plane: what the colour image holds, and what is unproven of it, is what the
             // depth image held (the clear that made the image is not its contents).
-            new.created_holes = old_entry.created_holes;
+            new.created_holes = old_entry.any_created_holes();
             new.native_made |= old_entry.native_made;
             new.prior_shape_wrote |= old_entry.prior_shape_wrote;
             new.stale = old_entry.stale;
@@ -3681,7 +3668,7 @@ impl NativeImages {
             // The stencil plane holds what the depth image's stencil aspect held: a hole where it was one, and every writer of the
             // depth image that was refused or skipped (the ledger does not tell the planes apart, so the plane is named for all of them).
             let refused = self.ledger.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).next().is_some();
-            let hole = old_entry.created_holes || old_entry.stencil_hole || old_entry.pending.iter().any(|n| n == name::TARGET_STENCIL);
+            let hole = old_entry.any_created_holes() || old_entry.stencil_hole || old_entry.pending.iter().any(|n| n == name::TARGET_STENCIL);
             if refused {
                 self.ledger.refused.insert((sbase, 0, 0));
             }
@@ -3858,7 +3845,7 @@ impl NativeImages {
                 new.pending.push(n.clone());
             }
         }
-        new.created_holes |= old.created_holes;
+        new.created_holes |= old.any_created_holes();
         new.native_made = old.native_made;
         new.stale = old.stale;
         new.incomplete = old.incomplete;
@@ -4042,6 +4029,7 @@ impl NativeImages {
                 e.filled = (0, e.levels.saturating_sub(1));
                 // The clear wrote every byte of the image: what another shape's writer left under it is gone.
                 e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
+                e.alias_holes.clear();
                 e.created_holes = !e.pending.is_empty();
                 e.incomplete = false;
                 self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), (0, e.layers));
@@ -4535,7 +4523,7 @@ impl ImageStore for NativeImages {
 
     fn mark_written(&mut self, base: u64) {
         self.stand.epoch += 1;
-        self.alias_write(base);
+        self.alias_write_extent(base, None);
         let layers = self.whole_layers(base);
         self.ledger.record_levels(base, 0, 0, layers);
         // A write through the surface leaves a proven fill of its memory standing only around it.
@@ -4611,6 +4599,7 @@ impl ImageStore for NativeImages {
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
                     e.created_holes = false;
+                    e.alias_holes.clear();
                     e.incomplete = false;
                     let (levels, layers) = (e.levels, e.layers);
                     self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
@@ -4673,7 +4662,7 @@ impl ImageStore for NativeImages {
     }
 
     fn refused_write(&mut self, base: u64) {
-        self.alias_write(base);
+        self.alias_write_extent(base, None);
         let base = self.canon(base);
         let layers = self.whole_layers(base);
         self.ledger.refuse_levels(base, 0, 0, layers);
@@ -4681,12 +4670,12 @@ impl ImageStore for NativeImages {
 
     fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
         self.stand.epoch += 1;
-        self.alias_write(base);
+        self.alias_write_extent(base, Some((lo, hi, layers)));
         self.ledger.record_levels(base, lo, hi, layers);
     }
 
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
-        self.alias_write(base);
+        self.alias_write_extent(base, Some((lo, hi, layers)));
         let base = self.canon(base);
         self.ledger.refuse_levels(base, lo, hi, layers);
     }
@@ -4707,7 +4696,7 @@ impl ImageStore for NativeImages {
             levels: e.levels,
             layers: e.layers,
             volume_depth: if e.volume { e.depth } else { 0 },
-            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.created_holes, e.incomplete).map(|(n, _, refused)| (n, refused)),
+            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.holes(), e.incomplete).map(|(n, _, refused)| (n, refused)),
             writers: self.ledger.writers.get(&key).map(|w| w.iter().copied().collect()).unwrap_or_default(),
             refused_writer: self.ledger.refused.contains(&key),
             start_holes: e.pending.clone(),
@@ -4739,13 +4728,13 @@ impl ImageStore for NativeImages {
     fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        self.ledger.unproven_of(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+        self.ledger.unproven_of(image, base, lo, hi, layers, e.holes(), e.incomplete)
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.holes(), e.incomplete)
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {

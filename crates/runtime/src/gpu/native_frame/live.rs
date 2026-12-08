@@ -28,7 +28,8 @@ use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::imagelife::{BindlessReach, ImageLife, Need};
 use super::live_draw::{self, RenderLeaf};
 use super::issue::barrier::{Hazards, ImgStep};
-use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, Use, hole};
+use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Surface, Unrun, UnrunBook, Use, hole};
+use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
 use super::submit::{MAX_QUEUES, Spine, Stop};
@@ -57,6 +58,8 @@ pub mod name {
     pub const LIVE_NO_READ_BACK: &str = "live_no_read_back";
     /// A draw: slice 1 does not run draws.
     pub const LIVE_DRAW_NOT_RUN: &str = "live_draw_not_run";
+    /// The queue's draw lane could not be made (the device refused its objects): the draw is not run and may have written anywhere.
+    pub const LIVE_DRAW_LANE_UNAVAILABLE: &str = "live_draw_lane_unavailable";
     /// The unrun book's unknown writers of an earlier flip were forgotten at this flip (a named gap).
     pub const UNRUN_UNKNOWN_EARLIER_FLIP: &str = "unrun_unknown_earlier_flip";
     /// A descriptor word a pending GPU write covers: the CPU's bytes are not the device's yet, and no CPU read of GPU memory decides what to bind.
@@ -232,7 +235,7 @@ pub struct LiveArena {
     pub(crate) mem: Mutex<Mem>,
     /// The engine's images across queues (`imagelife`): which are made, their home layout, which queue used them last.
     life: ImageLife,
-    /// What the unrun book says of a word, for the waits and the CPU hooks (leaf lock; never read under the world lock). Shared with
+    /// What the unrun book says of a word, for the waits and the CPU hooks (leaf lock; never read under the book lock). Shared with
     /// `LiveShared`, which feeds it.
     pub(crate) words: Arc<super::wordbook::WordBook>,
     /// Native writes recorded since the last `feed` (guest ranges), kept only while the word book holds a note: the call that fed the book
@@ -1213,37 +1216,45 @@ impl DrawSkip for DrawLane {
     }
 }
 
-struct Inner {
-    images: Box<dyn ImageStore>,
-    unrun: Unrun,
-    draw: Box<dyn DrawSkip>,
-    /// How much of the unrun book the word book has been given (`LiveShared::feed`).
-    fed: Fed,
-}
-
-/// The part of the unrun book already copied to the word book: the log's length and the unknown count.
-#[derive(Default, Clone)]
-struct Fed {
-    log: usize,
-    unknown: u64,
-    /// The unrun book's causes of its unknown writers as of the last feed: the one that grew is the cause of the call's raise.
-    why: BTreeMap<&'static str, u64>,
-}
-
-/// `Inner` holds trait objects of lanes that are not `Send`. Every touch of it is under the shared mutex, so it is never
-/// used by two threads at once (the replay's `Guarded` world, `issue/sched.rs`).
-struct Guarded(Inner);
+/// The image store: a trait object of a lane that is not `Send`. Every touch of it is under the shared mutex (`LiveShared::lock_images`),
+/// so it is never used by two threads at once.
+struct Guarded(Box<dyn ImageStore>);
 unsafe impl Send for Guarded {}
 
-/// What every live queue's consumers share: the arena, the shader store, the image store, the draw lane's skip path and the
-/// unrun book (one for all queues, in the replay's form).
+/// A draw lane of one queue (a trait object of a lane that is not `Send`): made and used by that queue's reader thread only, once it
+/// is out of the spare slot.
+struct SendDraw(Box<dyn DrawSkip>);
+unsafe impl Send for SendDraw {}
+
+/// A queue's draw lane, made on its first draw and shared by the queue's draw hook, its dispatch sink (a dispatch on the gfx queue ends the
+/// lane's rendering instance) and its queue (the flip moves the lane to the next frame). All three run on the queue's reader thread, one
+/// after the other: the lock is never contended, and no other lock is taken while it is held but the recorder's (hook: recorder, then lane).
+type DrawCell = Arc<Mutex<Option<SendDraw>>>;
+
+/// Makes a draw lane for a queue that draws (`LiveShared::draw_lane`).
+pub type DrawMaker = Box<dyn Fn() -> Result<Box<dyn DrawSkip>, String> + Send + Sync>;
+
+/// What every live queue's consumers share. There is no lock over the world: each queue records alone (its recorder, its hole log, its
+/// consumers and its draw lane are its own), and what is shared is behind its own short lock:
+///
+/// * the image store: one mutex, held for one store method at a time (`LockedImages`), never across a consumer call;
+/// * the unrun book: a read-write lock (`LiveBook`); a call notes on its own delta and publishes it in one write take (`publish`);
+/// * the arena, the word book, the refused ring, the bindless table and the image life table: their own leaf locks.
+///
+/// GPU order between queues is the spine's timeline waits and `imagelife`'s first-use waits, never a lock (Vulkan: a queue submit is
+/// externally synchronized per queue and per command buffer; semaphore waits order the batches).
 pub struct LiveShared {
     arena: Arc<LiveArena>,
     shaders: Arc<dyn ShaderStore>,
-    inner: Mutex<Guarded>,
+    images: Mutex<Guarded>,
+    /// The unrun book of every queue, with the lock counters.
+    book: LiveBook,
+    /// A draw lane for a queue that draws, and the one `install` made first (the first queue to draw takes it).
+    draw_make: DrawMaker,
+    spare_draw: Mutex<Option<SendDraw>>,
     /// The epochs the bindless table's slots are recycled by (`Epochs`).
     epochs: Mutex<Epochs>,
-    /// What the unrun book says of a word, for the waits and the hooks (leaf lock; never read under the world lock). The arena's.
+    /// What the unrun book says of a word, for the waits and the hooks (leaf lock). The arena's.
     words: Arc<super::wordbook::WordBook>,
     /// The refused and skipped commands that made notes, by record sequence: what a STOP names (leaf lock, never held across a call).
     ring: Mutex<RefusedRing>,
@@ -1251,6 +1262,10 @@ pub struct LiveShared {
     leaf: Arc<RenderLeaf>,
     /// Every draw is refused by this name before it reaches the lane (the queue families differ: `image_family_transfer_missing`).
     draws_refused: Mutex<Option<&'static str>>,
+    /// Which queues are inside a consumer call (the freeing of images and bindless slots waits for them).
+    flight: Arc<Flight>,
+    /// Flips, consumer calls and their time, draw lanes made.
+    counts: Counts,
 }
 
 /// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
@@ -1339,18 +1354,30 @@ impl RefusedRing {
 #[derive(Default)]
 pub(crate) struct Epochs {
     cur: u64,
-    waiting: std::collections::VecDeque<(u64, [u64; MAX_QUEUES])>,
+    waiting: std::collections::VecDeque<(u64, [u64; MAX_QUEUES], u64)>,
 }
 
 impl Epochs {
     /// A flip ends epoch `cur`; `snap` is what every queue has recorded so far, `done` what it has finished. Returns the epoch recorded
     /// from now on, and the newest epoch every queue has finished (None: no new one).
     pub(crate) fn end(&mut self, snap: [u64; MAX_QUEUES], done: &dyn Fn(usize) -> u64) -> (u64, Option<u64>) {
-        self.waiting.push_back((self.cur, snap));
+        self.end_quiet(snap, 0, done, &|_| true)
+    }
+
+    /// [`Epochs::end`] with the engine's record of in-flight consumer calls: `tick` is `Flight::now` at this flip and `quiet(t)` says no
+    /// call that began at or before tick `t` is still running. An epoch is complete when, besides the queues' progress, no call that began
+    /// before the end of the epoch after it is still running (such a call may hold a slot the epoch released and not have recorded it
+    /// yet); the one epoch of grace stays on top.
+    pub(crate) fn end_quiet(&mut self, snap: [u64; MAX_QUEUES], tick: u64, done: &dyn Fn(usize) -> u64, quiet: &dyn Fn(u64) -> bool) -> (u64, Option<u64>) {
+        self.waiting.push_back((self.cur, snap, tick));
         self.cur += 1;
         let mut complete = None;
         while self.waiting.len() >= 2 && self.waiting[1].1.iter().enumerate().all(|(s, &v)| done(s) >= v) {
-            complete = self.waiting.pop_front().map(|(e, _)| e);
+            if !quiet(self.waiting[1].2) {
+                lockstat::EBR_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            complete = self.waiting.pop_front().map(|(e, _, _)| e);
         }
         (self.cur, complete)
     }
@@ -1409,108 +1436,108 @@ impl super::issue::seam::RetireGate for RetireGate<'_> {
     }
 }
 
-/// The world lock's takes (one per command of every queue) and the ones that found it held by another queue, with the time
-/// those waited (hole U16, the plan addendum): the `NFRAME LIVE` row prints them. A take costs one relaxed add besides the lock.
-static WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
-static WORLD_CONTENDED: AtomicU64 = AtomicU64::new(0);
-static WORLD_WAIT_US: AtomicU64 = AtomicU64::new(0);
-static WORLD_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
-/// The CP copies that took the world lock (a source a skipped command wrote; `LiveShared::note_copy`). Before round 7 every copy did.
+/// The CP copies that took the book's write lock (a source a skipped command wrote; `LiveShared::note_copy`). Before round 7 every copy took the world lock.
 static COPY_WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 
 impl LiveShared {
-    pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
+    pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, first_draw: Option<Box<dyn DrawSkip>>, draw_make: DrawMaker) -> Arc<LiveShared> {
         let words = arena.words.clone();
-        let leaf = draw.leaf().unwrap_or_else(|| Arc::new(RenderLeaf::new(Box::new(|_| {}))));
-        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words, ring: Mutex::new(RefusedRing::default()), leaf, draws_refused: Mutex::new(None) })
+        let leaf = first_draw.as_ref().and_then(|d| d.leaf()).unwrap_or_else(|| Arc::new(RenderLeaf::new(Box::new(|_| {}))));
+        let flight = Arc::new(Flight::default());
+        let mut images = images;
+        images.set_live_flight(flight.clone());
+        Arc::new(LiveShared {
+            arena,
+            shaders,
+            images: Mutex::new(Guarded(images)),
+            book: LiveBook::default(),
+            draw_make,
+            spare_draw: Mutex::new(first_draw.map(SendDraw)),
+            epochs: Mutex::new(Epochs::default()),
+            words,
+            ring: Mutex::new(RefusedRing::default()),
+            leaf,
+            draws_refused: Mutex::new(None),
+            flight,
+            counts: Counts::default(),
+        })
     }
 
-    /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
-    ///
-    /// (`DS_HEAP_PROBE`: each take is also counted per call site, `#[track_caller]`, and a wait is charged to the site that held the lock
-    /// when the waiter looked; one relaxed flag read per take when off.)
-    #[track_caller]
-    fn world(&self) -> parking_lot::MutexGuard<'_, Guarded> {
-        WORLD_TAKES.fetch_add(1, Ordering::Relaxed);
-        let probe = crate::heapprobe::on();
-        let loc = std::panic::Location::caller();
-        if let Some(g) = self.inner.try_lock() {
-            if probe {
-                crate::heapprobe::world_taken(loc);
+    /// The image store for one method (a try first; the wait is timed when another queue holds it).
+    fn lock_images(&self) -> lockstat::Timed<'_, parking_lot::MutexGuard<'_, Guarded>> {
+        self.book.stats.img.mutex(&self.images)
+    }
+
+    /// A draw lane for a queue that draws for the first time: the gfx queue takes the one `install` made (the engine's, it records on the
+    /// gfx spine, sharing the rendering-instance leaf of the recorders); any other queue's lane is a new one that only skips by name.
+    fn draw_lane(&self, gfx: bool) -> Result<Box<dyn DrawSkip>, String> {
+        self.counts.draw_lanes.fetch_add(1, Ordering::Relaxed);
+        if gfx {
+            if let Some(SendDraw(l)) = self.spare_draw.lock().take() {
+                return Ok(l);
             }
-            return g;
         }
-        let holder = if probe { crate::heapprobe::world_holder() } else { 0 };
-        let t = std::time::Instant::now();
-        let g = self.inner.lock();
-        let us = t.elapsed().as_micros() as u64;
-        WORLD_CONTENDED.fetch_add(1, Ordering::Relaxed);
-        WORLD_WAIT_US.fetch_add(us, Ordering::Relaxed);
-        WORLD_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
-        if probe {
-            crate::heapprobe::world_waited(loc, us, holder);
-        }
-        g
+        (self.draw_make)()
     }
 
     /// The gfx queue's flip: the unrun book forgets its unknown writers (their number is counted by name, a named gap),
-    /// keeps its ranges. True: there were some.
+    /// keeps its ranges. True: there were some. One write take of the book, the word book's flip inside it (a publish is atomic
+    /// against it).
     fn flip(&self) -> bool {
-        let mut g = self.inner.lock();
-        let u = &mut g.0.unrun;
-        let had = u.unknown > 0;
-        u.unknown = 0;
-        u.why.clear();
-        u.first = None;
-        u.clear_log();
-        g.0.fed = Fed::default();
-        // The draw lane's frame (L4): its instance and state are dropped (the batch ended at the flip) and its device moves to the next
-        // frame's resources, once the device has finished them.
-        g.0.draw.flip();
+        let mut b = self.book.write();
+        let had = b.unknown > 0;
+        b.unknown = 0;
+        b.why.clear();
+        b.first = None;
+        b.clear_log();
         self.words.flip();
-        note_flip_cost();
+        note_flip_cost(self.book.stats.wait_us_total());
         had
     }
 
-    /// After a consumer call of queue `slot`, the world lock held: copies what the call added to the unrun book (ranges a refused or
-    /// skipped command would have written, a command that may have written anywhere) to the word book, stamped with the next record
-    /// sequence. A call that added nothing costs two compares; a note costs a stamp and one insert under the word book's leaf lock.
+    /// After a consumer call of queue `slot`: the call's notes (ranges a refused or skipped command would have written, a command that
+    /// may have written anywhere) go on the shared book and to the word book, stamped with the next record sequence, in ONE write take of the
+    /// book: the stamp order is the book order, and the call's notes appear all at once (and before the call's batch can be submitted: the
+    /// queue's own thread submits it, after the call). A call that added nothing costs the arena's fresh-write check and two compares.
     ///
-    /// Native writes the arena was told of since the last feed cut the older notes over their ranges first (`WordBook::cut_written`, the
-    /// newest writer of those bytes is a native one); this call's own notes, stamped by the same number, stay. With no note in the book
-    /// and no native write pending a call costs what it did: two compares and a relaxed load.
+    /// Native writes the arena was told of since the last publish cut the older notes over their ranges first (`WordBook::cut_written`, the
+    /// newest writer of those bytes is a native one); this call's own notes, stamped by the same number, stay.
     ///
     /// Returns the stamp when the call added a note or an unknown writer (what the refused-command ring is keyed by).
-    fn feed(&self, g: &mut Guarded, slot: usize, spine: &Spine) -> Option<Fed2> {
-        let fresh = self.arena.take_fresh();
-        let Inner { unrun, fed, .. } = &mut g.0;
-        let added = unrun.log.len() != fed.log || unrun.unknown != fed.unknown;
-        if !added && fresh.is_empty() {
+    fn publish(&self, delta: &Unrun, slot: usize, spine: &Spine) -> Option<Fed2> {
+        let noted = !delta.log.is_empty() || delta.unknown > 0;
+        if !noted && delta.ranged == 0 {
+            self.cut_fresh(spine);
             return None;
         }
-        let stamp = spine.next_rseq();
-        if !fresh.is_empty() {
+        let mut b = self.book.write();
+        self.publish_into(&mut b, delta, slot, spine)
+    }
+
+    /// `publish` with the book's write lock held by the caller.
+    fn publish_into(&self, book: &mut Unrun, delta: &Unrun, slot: usize, spine: &Spine) -> Option<Fed2> {
+        let fresh = self.arena.take_fresh();
+        let noted = !delta.log.is_empty() || delta.unknown > 0;
+        let stamp = (noted || !fresh.is_empty()).then(|| spine.next_rseq());
+        if let (Some(stamp), false) = (stamp, fresh.is_empty()) {
             self.words.cut_written(fresh.iter().copied(), stamp);
         }
-        if !added {
-            return None;
-        }
+        book.absorb(delta);
+        self.book.mark();
+        let stamp = stamp.filter(|_| noted)?;
         // The call's whole addition under one take of the word book's lock.
-        self.words.note_all(unrun.log[fed.log.min(unrun.log.len())..].iter().map(|&(start, end, _, _)| (start, end)), stamp, slot);
+        self.words.note_all(delta.log.iter().map(|&(start, end, _, _)| (start, end)), stamp, slot);
         let mut cause = None;
-        if unrun.unknown > fed.unknown {
+        if delta.unknown > 0 {
             self.words.raise(slot, stamp);
             // (A raise is rare enough to look at the causes: a handful of names.)
-            cause = unrun.why.iter().find(|&(k, v)| fed.why.get(k) != Some(v)).map(|(k, _)| *k);
-            fed.why = unrun.why.clone();
+            cause = delta.why.keys().next().copied();
         }
-        fed.log = unrun.log.len();
-        fed.unknown = unrun.unknown;
         Some(Fed2 { stamp, cause })
     }
 
     /// Native writes made outside a consumer call (CP words, copies and fills the queue recorded) cut the notes they cover at once. A
-    /// relaxed load when there are none. Never called under the world lock by a path that has not the lock (the word book's lock is a leaf).
+    /// relaxed load when there are none (the word book's lock is a leaf).
     fn cut_fresh(&self, spine: &Spine) {
         let fresh = self.arena.take_fresh();
         if !fresh.is_empty() {
@@ -1533,40 +1560,40 @@ impl LiveShared {
     }
 
     /// The gfx queue's flip ends an epoch: the bindless table records into the next one, and the slots released in epochs every queue has
-    /// finished are handed out again. Per flip: one lock of each queue's batch state, the epoch list and the table.
+    /// finished (and no consumer call that began before the epoch's end is still running, `Flight`) are handed out again. Per flip: one lock
+    /// of each queue's batch state, the epoch list and the table.
     fn end_epoch(&self, spine: &Spine) {
         let snap: [u64; MAX_QUEUES] = std::array::from_fn(|s| spine.recorded_through(s));
-        let (cur, complete) = self.epochs.lock().end(snap, &|s| spine.done_value(s));
+        let tick = self.flight.now();
+        let (cur, complete) = self.epochs.lock().end_quiet(snap, tick, &|s| spine.done_value(s), &|t| self.flight.clear(t));
         if let Some(mut table) = super::bindless::existing() {
             table.set_frame(cur);
             if let Some(e) = complete {
                 table.complete_through(e);
             }
         }
-        // Retired surfaces whose last use every queue has finished are freed (VkImage, views, memory). One take of the world lock
-        // per flip (the flip's own `flip()` takes it too) and one pass over the retired list.
+        // Retired surfaces whose last use every queue has finished (and no call that could hold them is running) are freed (VkImage, views,
+        // memory): one take of the image store per flip and one pass over the retired list.
         let done = |s: usize| spine.done_value(s);
         let gate = RetireGate { life: self.arena.life(), done: &done };
         let gone = std::mem::take(&mut *GONE.lock());
-        let mut g = self.inner.lock();
+        let mut g = self.lock_images();
         if !gone.is_empty() {
             // Surfaces over memory the game gave back are retired (their views leave the table, the image is freed once the queues are
             // done with it).
             let gone = merged(gone);
             self.words.forget(&gone);
-            g.0.images.retire_ranges(&gone);
+            g.0.retire_ranges(&gone);
         }
-        g.0.images.reap(&gate);
+        g.0.reap(&gate);
     }
 
     /// What the unrun book says of the word at `addr`: `refused_writer=` the command (seq) a skipped or refused command noted a
     /// write over it, `unknown_writers=` how many skipped commands since the last flip may have written anywhere. A report waits for
-    /// the world a short while, not for ever: the first live boot with a level load answered "busy" to 176 of 178 reports (the other
-    /// queues' consumers hold the world nearly all the time then), which hid exactly the facts a stuck wait needs. The waiting queue
-    /// holds no lock and is stalled anyway; a report comes at most every few seconds per waiting queue.
+    /// the book a short while, not for ever. The waiting queue holds no lock and is stalled anyway; a report comes at most every few
+    /// seconds per waiting queue.
     fn wait_note(&self, addr: u64) -> String {
-        let Some(g) = self.inner.try_lock_for(std::time::Duration::from_millis(400)) else { return "unrun_book=busy".into() };
-        let u = &g.0.unrun;
+        let Some(u) = self.book.book.try_read_for(std::time::Duration::from_millis(400)) else { return "unrun_book=busy".into() };
         let cover = u.log.iter().rev().find(|&&(s, e, _, _)| s <= addr && addr < e).map(|&(_, _, c, _)| c);
         format!(
             "refused_writer={} ranges_cover={} unknown_writers={} first_unknown={}",
@@ -1579,10 +1606,9 @@ impl LiveShared {
 
     /// Notes a range the stream does not hold on the book (a CP operation that was not recorded).
     fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine, why: &str) {
-        let mut g = self.inner.lock();
-        g.0.unrun.cmd = Unrun::NO_CMD;
-        g.0.unrun.note(r);
-        if let Some(fed) = self.feed(&mut g, slot, spine) {
+        let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
+        delta.note(r);
+        if let Some(fed) = self.publish(&delta, slot, spine) {
             self.ring_put(fed, slot, None, 0, None, why);
         }
     }
@@ -1593,24 +1619,341 @@ impl LiveShared {
     /// not carried through copies: they would put every copy of the frame on the book.)
     ///
     /// The question "has a skipped command written the source" is asked of the word book first (its own leaf lock, shared with the
-    /// readers): a copy of a source nothing skipped wrote, which is nearly every copy, takes no world lock at all. The word book holds
-    /// every range the unrun book was given (`feed`, in the same world-lock hold as the note), so a "no" from it is the unrun book's
+    /// readers): a copy of a source nothing skipped wrote, which is nearly every copy, takes no book lock at all. The word book holds
+    /// every range the unrun book was given (`publish_into`, in the same write take as the note), so a "no" from it is the unrun book's
     /// "no"; past an overflow it says "yes" and the unrun book answers (`WordBook::covers`).
     fn note_copy(&self, src: GuestRange, dst: GuestRange, slot: usize, spine: &Spine) {
         if !self.words.covers(src.base, src.len) {
             return;
         }
         COPY_WORLD_TAKES.fetch_add(1, Ordering::Relaxed);
-        let mut g = self.inner.lock();
-        if !g.0.unrun.covers_known(src) {
+        let mut b = self.book.write();
+        if !b.covers_known(src) {
             return;
         }
-        g.0.unrun.cmd = Unrun::NO_CMD;
-        g.0.unrun.note(dst);
-        if let Some(fed) = self.feed(&mut g, slot, spine) {
+        let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
+        delta.note(dst);
+        if let Some(fed) = self.publish_into(&mut b, &delta, slot, spine) {
             self.ring_put(fed, slot, None, 0, None, "cp_copy_of_unrun_source");
         }
     }
+
+    /// The `NFRAME LIVE LOCKS` row: the short locks that replaced the world lock, what each queue's calls cost, and what the engine refused
+    /// or deferred for being a shared engine. `world_takes` is 0 by construction (there is no world lock). The hold times are sampled one
+    /// take in 64, on unless `DS_LIVE_LOCKS=0` (`lockstat`); the rest is counted always.
+    fn locks_row(&self) -> String {
+        let flips = self.counts.flips.load(Ordering::Relaxed);
+        let flip_us = self.counts.flip_us.load(Ordering::Relaxed);
+        let flip_ms_mean = if flips == 0 { 0.0 } else { flip_us as f64 / flips as f64 / 1000.0 };
+        let st = &self.book.stats;
+        let mut rec = String::new();
+        for s in 0..MAX_QUEUES {
+            let n = self.counts.calls[s].load(Ordering::Relaxed);
+            if n != 0 {
+                rec.push_str(&format!(" rec_calls_q{s}={n} rec_ms_q{s}={}", self.counts.call_us[s].load(Ordering::Relaxed) / 1000));
+            }
+        }
+        format!(
+            "NFRAME LIVE LOCKS world_takes=0 {} {} {} flips={flips} flip_ms_mean={flip_ms_mean:.3}{rec} surface_reshape_in_use={} ebr_deferred={} draw_lanes_made={} timing={}",
+            st.img.text("img"),
+            st.book_r.text("book_r"),
+            st.book_w.text("book_w"),
+            lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed),
+            lockstat::EBR_DEFERRED.load(Ordering::Relaxed),
+            self.counts.draw_lanes.load(Ordering::Relaxed),
+            u8::from(lockstat::timing())
+        )
+    }
+
+    /// One consumer call's time on its queue (two clock reads a call, unless `DS_LIVE_LOCKS=0`).
+    fn call_time(&self, slot: usize, t: Option<std::time::Instant>) {
+        self.counts.calls[slot].fetch_add(1, Ordering::Relaxed);
+        if let Some(t) = t {
+            self.counts.call_us[slot].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The image store behind its own short lock, as one queue's [`ImageStore`]: every method takes the lock, forwards to the store and
+/// lets go (the lock is held for one method, never across a consumer call). The fetches (a texture, a target) also pin the surface they
+/// return for the queue's call (`ImageStore::live_pin`), and `release` ends the call's pins in one take. The queue's recorder is the
+/// caller's own (`Io`), so a method that records takes this lock inside the recorder's.
+pub struct LockedImages {
+    shared: Arc<LiveShared>,
+    slot: usize,
+    pinned: bool,
+}
+
+impl LockedImages {
+    pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
+        LockedImages { shared, slot, pinned: false }
+    }
+
+    /// The consumer call ended: the surfaces it pinned may be made larger or replaced by another queue.
+    pub fn release(&mut self) {
+        if std::mem::take(&mut self.pinned) {
+            self.shared.lock_images().0.live_unpin(self.slot);
+        }
+    }
+
+    /// A fetch's answer: a surface another queue's call holds that the fetch made larger or replaced is named, else the surface is pinned.
+    fn fetched(slot: usize, pinned: &mut bool, g: &mut dyn ImageStore, r: Result<Surface, &'static str>) -> Result<Surface, &'static str> {
+        let hit = g.live_reshape_hit();
+        match r {
+            Ok(_) if hit => {
+                super::lockstat::RESHAPE_IN_USE.fetch_add(1, Ordering::Relaxed);
+                Err(super::images::name::SURFACE_RESHAPE_IN_USE)
+            }
+            Ok(s) => {
+                g.live_pin(slot, s.base);
+                *pinned = true;
+                Ok(s)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl ImageStore for LockedImages {
+    fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.texture(io, tsharp, write);
+        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+    }
+
+    fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.texture_used(io, tsharp, write, uses);
+        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+    }
+
+    fn set_run_all(&mut self, on: bool) {
+        self.shared.lock_images().0.set_run_all(on)
+    }
+
+    fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
+        self.shared.lock_images().0.take_stand_ins()
+    }
+
+    fn texture_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.texture_copy(io, tsharp, uses);
+        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+    }
+
+    fn sampler_compare_stand_in(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        self.shared.lock_images().0.sampler_compare_stand_in(ssharp)
+    }
+
+    fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.color_target(io, regs, slot);
+        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+    }
+
+    fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        let r = g.0.depth_target(io, regs);
+        Self::fetched(self.slot, &mut self.pinned, &mut *g.0, r)
+    }
+
+    fn sampler(&mut self, ssharp: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+        self.shared.lock_images().0.sampler(ssharp)
+    }
+
+    fn sampler_used(&mut self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.shared.lock_images().0.sampler_used(ssharp, uses)
+    }
+
+    fn sampler_compare(&mut self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+        self.shared.lock_images().0.sampler_compare(ssharp, compare, uses)
+    }
+
+    fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
+        self.shared.lock_images().0.depth_compare_format(_format)
+    }
+
+    fn written(&self, base: u64) -> Option<Surface> {
+        self.shared.lock_images().0.written(base)
+    }
+
+    fn held(&self, base: u64) -> Option<Surface> {
+        self.shared.lock_images().0.held(base)
+    }
+
+    fn grown(&self) -> u64 {
+        self.shared.lock_images().0.grown()
+    }
+
+    fn mark_written(&mut self, base: u64) {
+        self.shared.lock_images().0.mark_written(base)
+    }
+
+    fn memory_written(&mut self, r: GuestRange) {
+        self.shared.lock_images().0.memory_written(r)
+    }
+
+    fn skipped_wrote(&mut self, r: GuestRange, image: bool, over: &[(u64, u64)]) {
+        self.shared.lock_images().0.skipped_wrote(r, image, over)
+    }
+
+    fn memory_write_unknown(&mut self) {
+        self.shared.lock_images().0.memory_write_unknown()
+    }
+
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        self.shared.lock_images().0.unrun_texture_write(tsharp)
+    }
+
+    fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
+        self.shared.lock_images().0.unrun_target_write(regs, color_slot)
+    }
+
+    fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
+        self.shared.lock_images().0.memory_filled(io, r, byte)
+    }
+
+    fn meta_filled(&mut self, r: GuestRange, word: u32) {
+        self.shared.lock_images().0.meta_filled(r, word)
+    }
+
+    fn note_fill(&mut self, line: String) {
+        self.shared.lock_images().0.note_fill(line)
+    }
+
+    fn fill_notes(&self) -> Vec<String> {
+        self.shared.lock_images().0.fill_notes()
+    }
+
+    fn refused_write(&mut self, base: u64) {
+        self.shared.lock_images().0.refused_write(base)
+    }
+
+    fn mark_written_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.shared.lock_images().0.mark_written_levels(base, lo, hi, layers)
+    }
+
+    fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {
+        self.shared.lock_images().0.mark_written_layers(base, layers)
+    }
+
+    fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.shared.lock_images().0.refused_write_levels(base, lo, hi, layers)
+    }
+
+    fn refused_write_layers(&mut self, base: u64, layers: (u32, u32)) {
+        self.shared.lock_images().0.refused_write_layers(base, layers)
+    }
+
+    fn unproven_contents(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32)> {
+        self.shared.lock_images().0.unproven_contents(base, lo, hi, layers)
+    }
+
+    fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
+        self.shared.lock_images().0.survey_texture(tsharp, write, uses)
+    }
+
+    fn survey_sampler(&self, ssharp: &[u32; 4], uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        self.shared.lock_images().0.survey_sampler(ssharp, uses)
+    }
+
+    fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<&'static str> {
+        self.shared.lock_images().0.survey_sampler_compare(ssharp, compare, uses)
+    }
+
+    fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
+        self.shared.lock_images().0.unproven_contents_why(base, lo, hi, layers)
+    }
+
+    fn set_command(&mut self, seq: u64) {
+        self.shared.lock_images().0.set_command(seq)
+    }
+
+    fn dump_facts(&self, base: u64, level: u32, layer: u32) -> Option<DumpFacts> {
+        self.shared.lock_images().0.dump_facts(base, level, layer)
+    }
+
+    fn compare_facts(&self, base: u64) -> Option<CompareFacts> {
+        self.shared.lock_images().0.compare_facts(base)
+    }
+
+    fn command_reads(&self) -> std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> {
+        self.shared.lock_images().0.command_reads()
+    }
+
+    fn start_holes(&self, base: u64) -> Vec<Hole> {
+        self.shared.lock_images().0.start_holes(base)
+    }
+
+    fn depth_planned(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.depth_planned(regs)
+    }
+
+    fn carry_note(&self) -> Option<String> {
+        self.shared.lock_images().0.carry_note()
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.shared.lock_images().0.held_bytes()
+    }
+
+    fn settled(&mut self, _rec: &mut dyn Recorder) {
+        self.shared.lock_images().0.settled(_rec)
+    }
+
+    fn begin_frame(&mut self, f: &FrameStart) {
+        self.shared.lock_images().0.begin_frame(f)
+    }
+
+    fn held_ranges(&self) -> Vec<(u64, u64)> {
+        self.shared.lock_images().0.held_ranges()
+    }
+
+    fn set_live_retire(&mut self) {
+        self.shared.lock_images().0.set_live_retire()
+    }
+
+    fn retire_ranges(&mut self, gone: &[(u64, u64)]) {
+        self.shared.lock_images().0.retire_ranges(gone)
+    }
+
+    fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.shared.lock_images().0.reap(gate)
+    }
+
+    fn written_bases(&self) -> BTreeSet<u64> {
+        self.shared.lock_images().0.written_bases()
+    }
+
+    fn written_ranges(&self) -> super::issue::arena::RangeSet {
+        self.shared.lock_images().0.written_ranges()
+    }
+
+    fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
+        self.shared.lock_images().0.guest_cut(arena, base)
+    }
+
+    fn guest_sync_owed(&self, arena: &dyn Arena, r: GuestRange) -> bool {
+        self.shared.lock_images().0.guest_sync_owed(arena, r)
+    }
+
+    fn guest_sync_refusal(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
+        self.shared.lock_images().0.guest_sync_refusal(arena, r)
+    }
+
+    fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        self.shared.lock_images().0.sync_to_arena(io, r)
+    }
+
+    fn guest_syncs(&self) -> (u64, u64) {
+        self.shared.lock_images().0.guest_syncs()
+    }
+
 }
 
 /// One game queue's live side: its recorder, its hole log and its CP operations (the reader's [`LiveCp`]).
@@ -1621,6 +1964,8 @@ pub struct LiveQueue {
     gfx: bool,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
+    /// The queue's draw lane (shared with its draw hook and dispatch sink): the flip moves it to the next frame.
+    draw: DrawCell,
     /// The gfx queue's present ring (`livepresent`); no use on another queue.
     present: Mutex<super::livepresent::Presenter>,
 }
@@ -1729,24 +2074,36 @@ impl LiveCp for LiveQueue {
         if !self.gfx || !super::present::started() {
             return None;
         }
-        let surface = self.shared.world().0.images.written(info.address);
+        // A call of this queue like a consumer's: the surface it names is not freed before the copy is recorded (`Flight`).
+        let _call = InCall::new(&self.shared.flight, self.slot);
+        let surface = self.shared.lock_images().0.written(info.address);
         let mut rec = self.rec.lock();
         let t = self.present.lock().prepare(surface, info, &mut *rec, &self.shared.leaf);
         t.ok()
     }
 
     fn flip(&self) {
+        let t = self.gfx.then(std::time::Instant::now);
         if self.gfx && self.shared.flip() {
             self.holes.lock().note(name::UNRUN_UNKNOWN_EARLIER_FLIP, 1);
         }
         if self.gfx {
             self.shared.end_epoch(&self.spine);
+            // The draw lane's frame (L4): its instance and state are dropped (the batch ended at the flip) and its device moves to the next
+            // frame's resources, once the device has finished them.
+            if let Some(SendDraw(draw)) = self.draw.lock().as_mut() {
+                draw.flip();
+            }
         }
         // The counted write-watch probe (off unless DS_LIVE_WW_PROBE=1): one cached bool read per flip when off.
         if self.gfx && super::wwprobe::on() {
             if let Some(w) = LIVE_WINDOWS.get() {
-                super::wwprobe::flip(&w.ranges(), &|| self.shared.inner.lock().0.images.held_ranges());
+                super::wwprobe::flip(&w.ranges(), &|| self.shared.lock_images().0.held_ranges());
             }
+        }
+        if let Some(t) = t {
+            self.shared.counts.flips.fetch_add(1, Ordering::Relaxed);
+            self.shared.counts.flip_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
 
@@ -1758,7 +2115,8 @@ impl LiveCp for LiveQueue {
 }
 
 /// The reader's dispatch sink: a dispatch of an identified program goes to the queue's `SeamCompute` through the live
-/// context (the sched.rs adapter, with no baton and no read back).
+/// context (the sched.rs adapter, with no baton and no read back). The queue's call holds its recorder and nothing else: the image
+/// store is taken per method (`LockedImages`), the unrun book per query, and the call's notes are published once at its end.
 pub struct LiveDispatch {
     shared: Arc<LiveShared>,
     spine: Arc<Spine>,
@@ -1768,53 +2126,68 @@ pub struct LiveDispatch {
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
     consumer: SeamCompute,
+    images: LockedImages,
+    /// The queue's draw lane (see `DrawCell`).
+    draw: DrawCell,
 }
 
 // SAFETY: the sink is used by its queue's reader thread only (the compute book owns it); the consumer's device objects are
-// plain handles.
+// plain handles, and its image store is behind the shared mutex.
 unsafe impl Send for LiveDispatch {}
 
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
-        let t0 = std::time::Instant::now();
         let sh = self.shared.clone();
-        let mut g = sh.world();
-        let Inner { images, unrun, draw, .. } = &mut g.0;
+        let clock = lockstat::timing().then(std::time::Instant::now);
+        let _call = InCall::new(&sh.flight, self.slot);
         if self.gfx {
-            draw.close();
+            // (L4: a dispatch on the gfx queue ends the open rendering instance and drops the draw lane's batch state first.)
+            if let Some(SendDraw(draw)) = self.draw.lock().as_mut() {
+                draw.close();
+            }
         }
-        unrun.cmd = at.seq;
+        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
-        let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
-        let verdict = self.consumer.dispatch(at, d, program, regs, &mut cx);
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+        let verdict = {
+            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            self.consumer.dispatch(at, d, program, regs, &mut cx)
+        };
+        self.images.release();
+        if let Some(fed) = sh.publish(&delta, self.slot, &self.spine) {
             sh.ring_put(fed, self.slot, Some(at), program, holes.1.as_ref(), "dispatch_not_run");
         }
-        FLIP_DISPATCH_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        sh.call_time(self.slot, clock);
+        flip_cost_dispatch(clock);
         verdict
     }
 
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let sh = self.shared.clone();
-        let mut g = sh.world();
-        let Inner { images, unrun, .. } = &mut g.0;
-        unrun.cmd = at.seq;
+        let clock = lockstat::timing().then(std::time::Instant::now);
+        let _call = InCall::new(&sh.flight, self.slot);
+        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
         let mut holes = LiveHoles::new(self.holes.clone());
-        let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
-        self.consumer.skipped_before(at, addr, regs, why, &mut cx);
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+        {
+            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            self.consumer.skipped_before(at, addr, regs, why, &mut cx);
+        }
+        self.images.release();
+        if let Some(fed) = sh.publish(&delta, self.slot, &self.spine) {
             sh.ring_put(fed, self.slot, Some(at), 0, holes.1.as_ref(), why);
         }
+        sh.call_time(self.slot, clock);
     }
 }
 
 /// The reader's command hook: a draw goes to the live draw lane (L4), which records it on the gfx queue's recorder; a draw the lane
 /// does not run is skipped by name (its writes go on the unrun book: `live_draw_not_run` with a fake lane, `draw_not_on_graphics_queue`
-/// on another queue, `image_family_transfer_missing` when compute has its own queue family). A dispatch is the compute book's.
+/// on another queue, `image_family_transfer_missing` when the images are not shared across the queue families). A dispatch is the compute
+/// book's. Each queue has its own draw lane, made the first time the queue draws; the gfx queue's is the engine's (it records), the others'
+/// only skip.
 pub struct LiveDraws {
     shared: Arc<LiveShared>,
     spine: Arc<Spine>,
@@ -1822,14 +2195,18 @@ pub struct LiveDraws {
     gfx: bool,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
+    images: LockedImages,
+    /// The queue's draw lane, made on the queue's first draw (see `DrawCell`).
+    draw: DrawCell,
 }
 
 /// Draws the live lane ran, and the ones it refused or skipped (by name: the holes of the status row), since the process began.
 static DRAWS_DONE: AtomicU64 = AtomicU64::new(0);
 static DRAWS_REFUSED: AtomicU64 = AtomicU64::new(0);
-/// The gfx reader's time in the draw hook and in its dispatches since the last flip (ns), taken at the flip into `FLIPS`.
-static FLIP_DRAW_NS: AtomicU64 = AtomicU64::new(0);
-static FLIP_DISPATCH_NS: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: the hook is used by its queue's reader thread only (the reader owns it); its draw lane is made there, on the first draw, and
+// never leaves it (a lane `install` made first is handed over before any draw, the only move).
+unsafe impl Send for LiveDraws {}
 
 impl CommandHook for LiveDraws {
     fn command(&mut self, c: &CommandCtx<'_>) {
@@ -1837,42 +2214,60 @@ impl CommandHook for LiveDraws {
         if matches!(c.opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) {
             return;
         }
-        let t0 = std::time::Instant::now();
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         let sh = self.shared.clone();
-        let mut g = sh.world();
-        let Inner { images, unrun, draw, .. } = &mut g.0;
-        unrun.cmd = at.seq;
+        let clock = lockstat::timing().then(std::time::Instant::now);
+        let _call = InCall::new(&sh.flight, self.slot);
+        let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
         let mut holes = LiveHoles::new(self.holes.clone());
-        let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
-        // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
-        let refused = if !draw.runs() {
-            Some(name::LIVE_DRAW_NOT_RUN)
-        } else if let Some(n) = *sh.draws_refused.lock() {
-            Some(n)
-        } else if !self.gfx {
-            Some(live_draw::name::DRAW_NOT_ON_GRAPHICS_QUEUE)
-        } else {
-            None
-        };
-        let (verdict, fallback) = match refused {
-            Some(n) => (draw.skip(&at, c, &mut cx, n), n),
-            None => (draw.run(&at, c, &mut cx), "draw_refused"),
-        };
-        let fallback = match verdict {
-            Verdict::Skip(n) | Verdict::SkipDetail(n, _) => n,
-            Verdict::Done => fallback,
-        };
-        if verdict == Verdict::Done {
-            DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
-        } else {
-            DRAWS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        let mut holes = LiveHoles::new(self.holes.clone());
+        let mut lane = self.draw.lock();
+        if lane.is_none() {
+            match sh.draw_lane(self.gfx) {
+                Ok(l) => *lane = Some(SendDraw(l)),
+                Err(e) => {
+                    // No lane: the draw is not run and cannot say what it writes (a named unknown writer, as a draw the lane cannot prepare).
+                    crate::warn!("native_frame live: the draw lane of queue slot {} could not be made: {e}", self.slot);
+                    delta.raise(name::LIVE_DRAW_LANE_UNAVAILABLE);
+                    holes.hole(Hole::new(name::LIVE_DRAW_LANE_UNAVAILABLE, c.at));
+                }
+            }
         }
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+        let mut fallback = name::LIVE_DRAW_NOT_RUN;
+        if let Some(SendDraw(draw)) = lane.as_mut() {
+            let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
+            let refused = if !draw.runs() {
+                Some(name::LIVE_DRAW_NOT_RUN)
+            } else if let Some(n) = *sh.draws_refused.lock() {
+                Some(n)
+            } else if !self.gfx {
+                Some(live_draw::name::DRAW_NOT_ON_GRAPHICS_QUEUE)
+            } else {
+                None
+            };
+            let (verdict, named) = match refused {
+                Some(n) => (draw.skip(&at, c, &mut cx, n), n),
+                None => (draw.run(&at, c, &mut cx), "draw_refused"),
+            };
+            fallback = match verdict {
+                Verdict::Skip(n) | Verdict::SkipDetail(n, _) => n,
+                Verdict::Done => named,
+            };
+            if verdict == Verdict::Done {
+                DRAWS_DONE.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DRAWS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        drop(lane);
+        self.images.release();
+        if let Some(fed) = sh.publish(&delta, self.slot, &self.spine) {
             sh.ring_put(fed, self.slot, Some(&at), 0, holes.1.as_ref(), fallback);
         }
-        FLIP_DRAW_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        sh.call_time(self.slot, clock);
+        flip_cost_draw(clock);
     }
 }
 
@@ -1882,9 +2277,10 @@ pub fn queue_parts(
 ) -> (Arc<LiveQueue>, LiveDispatch, LiveDraws) {
     let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops, shared.leaf.clone())));
     let holes = Arc::new(Mutex::new(HoleLog::default()));
-    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))) });
-    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu) };
-    let draws = LiveDraws { shared, spine, slot, gfx, rec, holes };
+    let draw: DrawCell = Arc::new(Mutex::new(None));
+    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))) });
+    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu), images: LockedImages::new(shared.clone(), slot), draw: draw.clone() };
+    let draws = LiveDraws { images: LockedImages::new(shared.clone(), slot), shared, spine, slot, gfx, rec, holes, draw };
     (queue, dispatch, draws)
 }
 
@@ -2419,7 +2815,7 @@ impl Hooks {
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={} copy_world_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes=0 world_contended=0 world_wait_ms=0 world_wait_max_us=0 copy_book_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
             IMPORTS.load(Ordering::Relaxed),
             IMPORT_BYTES.load(Ordering::Relaxed),
             IMPORT_FAILS.load(Ordering::Relaxed),
@@ -2440,10 +2836,6 @@ impl Hooks {
             self.waited_us.load(Ordering::Relaxed) / 1000,
             name::READBACK_WAIT_TIMEOUT,
             self.timeouts.load(Ordering::Relaxed),
-            WORLD_TAKES.load(Ordering::Relaxed),
-            WORLD_CONTENDED.load(Ordering::Relaxed),
-            WORLD_WAIT_US.load(Ordering::Relaxed) / 1000,
-            WORLD_WAIT_MAX_US.load(Ordering::Relaxed),
             COPY_WORLD_TAKES.load(Ordering::Relaxed),
             SNAPSHOTS.load(Ordering::Relaxed),
             SNAPSHOT_BYTES.load(Ordering::Relaxed),
@@ -2537,32 +2929,55 @@ fn end_session(report: &str) -> ! {
 /// The live store (its miss log counts go on the status row).
 static STORE: OnceLock<Arc<super::savedstore::SavedStore>> = OnceLock::new();
 
-/// What one gfx flip cost (G307 item 4): the reader's time in its draws and in its dispatches (the world lock's wait included, it is
-/// the lock the time is spent under), the time every queue waited for the world lock, and the time since the flip before.
+/// What one gfx flip cost (G307 item 4): the reader's time in its draws and in its dispatches (the waits for the short locks included),
+/// the time every queue waited for the image store's and the book's locks, and the time since the flip before.
 #[derive(Clone, Copy)]
 struct FlipCost {
     draw_ns: u64,
     dispatch_ns: u64,
-    world_wait_us: u64,
+    lock_wait_us: u64,
     interval_us: u64,
 }
 
-/// The flips' costs (the most `COST_CAP`), the time of the last flip, and the world wait counted at it.
+/// The flips' costs (the most `COST_CAP`), the time of the last flip, and the lock wait counted at it.
 static FLIP_COSTS: Mutex<(Vec<FlipCost>, Option<std::time::Instant>, u64)> = Mutex::new((Vec::new(), None, 0));
 const COST_CAP: usize = 1 << 15;
 
-/// At the gfx queue's flip: four relaxed loads and swaps, one clock read, one push under a leaf lock.
-fn note_flip_cost() {
+/// The gfx reader's time in the draw hook and in its dispatches since the last flip (ns), taken at the flip into `FLIP_COSTS`.
+static FLIP_DRAW_NS: AtomicU64 = AtomicU64::new(0);
+static FLIP_DISPATCH_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A draw hook call's time (the clock is read only when the timing is on: `lockstat::timing`).
+#[inline]
+fn flip_cost_draw(t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        FLIP_DRAW_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// A dispatch call's time.
+#[inline]
+fn flip_cost_dispatch(t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        FLIP_DISPATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// At the gfx queue's flip, with the time every queue has waited for the short locks so far: four relaxed loads and swaps, one clock read,
+/// one push under a leaf lock (nothing when the timing is off).
+fn note_flip_cost(wait: u64) {
+    if !lockstat::timing() {
+        return;
+    }
     let now = std::time::Instant::now();
-    let wait = WORLD_WAIT_US.load(Ordering::Relaxed);
     let (draw_ns, dispatch_ns) = (FLIP_DRAW_NS.swap(0, Ordering::Relaxed), FLIP_DISPATCH_NS.swap(0, Ordering::Relaxed));
     let mut g = FLIP_COSTS.lock();
     let interval_us = g.1.map_or(0, |t| now.duration_since(t).as_micros() as u64);
-    let world_wait_us = wait.saturating_sub(g.2);
+    let lock_wait_us = wait.saturating_sub(g.2);
     g.1 = Some(now);
     g.2 = wait;
     if g.0.len() < COST_CAP {
-        g.0.push(FlipCost { draw_ns, dispatch_ns, world_wait_us, interval_us });
+        g.0.push(FlipCost { draw_ns, dispatch_ns, lock_wait_us, interval_us });
     }
 }
 
@@ -2576,7 +2991,7 @@ fn stats3(mut v: Vec<u64>) -> (f64, u64, u64) {
     (mean, v[v.len() / 2], v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)])
 }
 
-/// The cost per flip row part: CPU ms per flip of the draws and of the dispatches (mean, p99), the world-lock wait per flip, the flip interval.
+/// The cost per flip row part: CPU ms per flip of the draws and of the dispatches (mean, p99), the short-lock wait per flip, the flip interval.
 fn cost_row() -> String {
     let g = FLIP_COSTS.lock();
     let n = g.0.len();
@@ -2586,13 +3001,18 @@ fn cost_row() -> String {
     };
     let (dm, dp) = ms(g.0.iter().map(|c| c.draw_ns).collect(), 1e6);
     let (sm, sp) = ms(g.0.iter().map(|c| c.dispatch_ns).collect(), 1e6);
-    let (wm, wp) = ms(g.0.iter().map(|c| c.world_wait_us).collect(), 1e3);
+    let (wm, wp) = ms(g.0.iter().map(|c| c.lock_wait_us).collect(), 1e3);
     let (_, imed, ip99) = stats3(g.0.iter().skip(1).map(|c| c.interval_us).collect());
     format!(
-        "flips_costed={n} draw_ms_per_flip_mean={dm:.3} draw_ms_per_flip_p99={dp:.3} dispatch_ms_per_flip_mean={sm:.3} dispatch_ms_per_flip_p99={sp:.3} world_wait_ms_per_flip_mean={wm:.3} world_wait_ms_per_flip_p99={wp:.3} flip_interval_ms_median={:.3} flip_interval_ms_p99={:.3}",
+        "flips_costed={n} draw_ms_per_flip_mean={dm:.3} draw_ms_per_flip_p99={dp:.3} dispatch_ms_per_flip_mean={sm:.3} dispatch_ms_per_flip_p99={sp:.3} lock_wait_ms_per_flip_mean={wm:.3} lock_wait_ms_per_flip_p99={wp:.3} flip_interval_ms_median={:.3} flip_interval_ms_p99={:.3}",
         imed as f64 / 1e3,
         ip99 as f64 / 1e3
     )
+}
+
+/// The `NFRAME LIVE LOCKS` status row, once the engine is installed.
+pub fn locks_row() -> Option<String> {
+    GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|g| g.shared.locks_row())
 }
 
 /// The `NFRAME LIVE` status row, once the engine is installed.
@@ -2659,18 +3079,17 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // (`image_family_transfer_missing`) and the lane stays the one that runs none.
     let families: Vec<u32> = crate::gpu::vk::try_ctx().map_or_else(Vec::new, |c| std::iter::once(c.queue_family).chain(c.compute.as_ref().map(|k| k.family)).collect());
     let split = families.iter().any(|f| *f != families[0]) && super::imagelife::sharing_families(true, &families).is_none();
-    let draw = if split {
-        DrawLane::live_shared_mapped()
-    } else {
-        // (The gfx queue is slot 0 of the spine, `Spine::attach`.)
-        DrawLane::live_engine(Arc::new(RenderLeaf::vk()), Box::new(live_draw::SpineTimeline { spine: spine.clone(), slot: 0 }))
-    }
-    .map_err(|e| format!("draw lane: {e}"))?;
+    // The gfx queue's lane is the engine's (it records on the gfx spine; the gfx queue is slot 0 of the spine, `Spine::attach`); it is made now
+    // so that a device that cannot make one stops the install, and the first draw of the gfx queue takes it. Another queue's lane only skips.
+    let (gfx_leaf, gfx_spine) = (Arc::new(RenderLeaf::vk()), spine.clone());
+    let make_gfx = move || DrawLane::live_engine(gfx_leaf.clone(), Box::new(live_draw::SpineTimeline { spine: gfx_spine.clone(), slot: 0 }));
+    let draw = if split { DrawLane::live_shared_mapped() } else { make_gfx() }.map_err(|e| format!("draw lane: {e}"))?;
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
     GONE_ON.store(true, Ordering::Release);
-    let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Box::new(draw));
+    let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
+    let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
     if split {
         *shared.draws_refused.lock() = Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING);
     }
@@ -2682,7 +3101,7 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     let noted = shared.clone();
     spine.set_wait_note(Box::new(move |addr| noted.wait_note(addr)));
     // A wait no native write can end reads what the book says of its word (a note after the word's last native write, an unknown
-    // writer raised since the last flip) from the word book, never under the world lock.
+    // writer raised since the last flip) from the word book, never under the book lock.
     let book = shared.clone();
     spine.set_word_book(Box::new(move |addr, len| book.words.look(addr, len)));
     // L2: a wait on a word a recorded shader writes has a known writer (the arena's pending GPU writes).
@@ -2902,6 +3321,13 @@ mod tests {
         runs: bool,
     }
 
+    impl NoDraw {
+        /// A lane no test looks at (its own leaf, nothing shared).
+        fn plain() -> NoDraw {
+            NoDraw { leaf: Arc::new(RenderLeaf::new(Box::new(|_| {}))), closed: Arc::new(AtomicU64::new(0)), skipped: Arc::new(Mutex::new(Vec::new())), runs: false }
+        }
+    }
+
     impl DrawSkip for NoDraw {
         fn skip(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
             self.skipped.lock().push(name);
@@ -3007,10 +3433,18 @@ mod tests {
 
     impl Rig {
         fn new(live: bool) -> Rig {
-            Rig::with(live, false)
+            Rig::build(live, false, Box::new(NoImages))
         }
 
         fn with(live: bool, runs: bool) -> Rig {
+            Rig::build(live, runs, Box::new(NoImages))
+        }
+
+        fn with_images(live: bool, images: Box<dyn ImageStore>) -> Rig {
+            Rig::build(live, false, images)
+        }
+
+        fn build(live: bool, runs: bool, images: Box<dyn ImageStore>) -> Rig {
             let fake = Arc::new(Fake::default());
             let host = Arc::new(SparseHost::new());
             *fake.mem.lock() = Some(host.clone());
@@ -3025,7 +3459,14 @@ mod tests {
             let leaf = Arc::new(RenderLeaf::new(Box::new(move |cb| ended.lock().push((cb.as_raw(), "end_rendering".into())))));
             let (closed, skipped) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::new())));
             let draw = NoDraw { leaf: leaf.clone(), closed: closed.clone(), skipped: skipped.clone(), runs };
-            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages), Box::new(draw));
+            // The gfx queue takes the lane the install made first; another queue's lane is made on its first draw (it skips by name).
+            let other = NoDraw { leaf: leaf.clone(), closed: closed.clone(), skipped: skipped.clone(), runs };
+            let other = Mutex::new(Some(other));
+            let make: DrawMaker = Box::new(move || {
+                let d = other.lock().take().unwrap_or_else(NoDraw::plain);
+                Ok(Box::new(d) as Box<dyn DrawSkip>)
+            });
+            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), images, Some(Box::new(draw)), make);
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
             let (queue, dispatch, draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
             Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot, leaf, closed, skipped, draws: Mutex::new(draws) }
@@ -3042,14 +3483,14 @@ mod tests {
         }
     }
 
-    // ---- a CP copy asks the word book, not the world lock, whether its source was written by a skipped command ----
+    // ---- a CP copy asks the word book, not the book or the image store, whether its source was written by a skipped command ----
 
     #[test]
-    fn live_cp_copy_of_a_source_no_skipped_command_wrote_takes_no_world_lock() {
+    fn live_cp_copy_of_a_source_no_skipped_command_wrote_takes_no_book_lock() {
         let r = Rig::new(true);
         let a = BASE + 0x1000;
-        // The world lock is held here for the whole copy: a copy that asked for it would block and never finish.
-        let world = r.queue.shared.inner.lock();
+        // The book's write lock and the image store are held here for the whole copy: a copy that asked for either would block and never finish.
+        let world = (r.queue.shared.book.book.write(), r.queue.shared.images.lock());
         let (tx, rx) = std::sync::mpsc::channel();
         let q = r.queue.clone();
         let t = std::thread::spawn(move || {
@@ -3058,7 +3499,7 @@ mod tests {
             }
             tx.send(()).unwrap();
         });
-        rx.recv_timeout(Duration::from_secs(5)).expect("64 CP copies finished while another thread held the world lock");
+        rx.recv_timeout(Duration::from_secs(5)).expect("64 CP copies finished while another thread held the book and the image store");
         drop(world);
         t.join().unwrap();
         assert!(!r.queue.shared.words.covers(a + 0x4000, 0x4000), "nothing was noted: the destinations are clean");
@@ -3073,7 +3514,7 @@ mod tests {
         assert!(r.queue.shared.words.covers(a + 0x40, 4));
         // A copy from the middle of it: the destination is noted by the CP (NO_CMD) on the unrun book and on the word book.
         r.queue.copy(a + 0x2000, a + 0x40, 0x20).unwrap();
-        assert!(r.queue.shared.inner.lock().0.unrun.covers_known(GuestRange { base: a + 0x2000, len: 0x20 }));
+        assert!(r.queue.shared.book.book.read().covers_known(GuestRange { base: a + 0x2000, len: 0x20 }));
         assert!(r.queue.shared.words.covers(a + 0x2000, 0x20));
         assert!(!r.queue.shared.words.covers(a + 0x2020, 0x20), "only the copied bytes");
         // A copy from the destination follows the chain.
@@ -3344,10 +3785,7 @@ mod tests {
         assert!(r.arena.words.covers(a + 0x40, 0x40));
         // A write over the rest, recorded through a consumer's own feed (the stamp of the call): cut too.
         r.queue.rec.lock().buffer_use(r.buf(a + 0x40, 0x40), Use::Write);
-        {
-            let mut g = r.queue.shared.inner.lock();
-            r.queue.shared.feed(&mut g, r.slot, &r.spine);
-        }
+        r.queue.shared.publish(&Unrun::default(), r.slot, &r.spine);
         assert!(!r.arena.words.covers(a, 0x80));
         r.spine.end_submission(r.slot, 1, true).unwrap();
         assert!(matches!(hooks.wait_for_writers(a, 0x80), Wait::Done | Wait::NoWriter));
@@ -3805,6 +4243,285 @@ mod tests {
         assert_eq!(merged(vec![(0, 100), (10, 20)]), vec![(0, 100)]);
     }
 
+    // ---- the world lock is gone: each queue records alone; the image store and the book are behind short locks ----
+
+    /// A store that keeps what `NativeImages` keeps for a live engine: who holds which surface, and whether a fetch took a held one away
+    /// (here: a T# whose second dword is 1 asks for a reshape of its base).
+    #[derive(Default)]
+    struct PinStore {
+        caller: usize,
+        pins: HashMap<u64, u32>,
+        hit: bool,
+        by: Vec<Vec<u64>>,
+    }
+
+    impl ImageStore for PinStore {
+        fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+            let base = u64::from(t[0]);
+            if t[1] == 1 && self.pins.get(&base).is_some_and(|m| m & !(1u32 << self.caller) != 0) {
+                self.hit = true;
+            }
+            Ok(Surface { base, image: vk::Image::null(), view: vk::ImageView::null(), format: vk::Format::UNDEFINED, extent: vk::Extent3D::default(), aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR })
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _r: &Regs, _s: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _r: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Err("sampler_unresolved")
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+        fn live_caller(&mut self, slot: usize) {
+            self.caller = slot;
+        }
+        fn live_pin(&mut self, slot: usize, base: u64) {
+            *self.pins.entry(base).or_insert(0) |= 1 << slot;
+            if self.by.len() <= slot {
+                self.by.resize_with(slot + 1, Vec::new);
+            }
+            self.by[slot].push(base);
+        }
+        fn live_unpin(&mut self, slot: usize) {
+            for b in self.by.get_mut(slot).map(std::mem::take).unwrap_or_default() {
+                if let Some(m) = self.pins.get_mut(&b) {
+                    *m &= !(1u32 << slot);
+                }
+            }
+        }
+        fn live_reshape_hit(&mut self) -> bool {
+            std::mem::take(&mut self.hit)
+        }
+    }
+
+    #[test]
+    fn live_locked_images_pin_a_surface_for_the_call_and_refuse_another_queues_reshape_of_it() {
+        let r = Rig::with_images(true, Box::new(PinStore::default()));
+        let sh = r.queue.shared.clone();
+        let (mut a, mut b) = (LockedImages::new(sh.clone(), 0), LockedImages::new(sh.clone(), 1));
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let plain = [0x40u32, 0, 0, 0, 0, 0, 0, 0];
+        let reshape = [0x40u32, 1, 0, 0, 0, 0, 0, 0];
+        assert_eq!(a.texture(&mut io, &plain, false).unwrap().base, 0x40, "queue 0's call takes the surface");
+        let before = lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed);
+        assert_eq!(b.texture(&mut io, &reshape, false), Err(super::super::images::name::SURFACE_RESHAPE_IN_USE), "queue 1 may not make it larger while queue 0's call holds it");
+        assert!(lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed) > before, "the refusal is counted");
+        assert!(b.texture(&mut io, &plain, false).is_ok(), "a fetch that changes nothing is served");
+        b.release();
+        assert!(a.texture(&mut io, &reshape, false).is_ok(), "a call may reshape what only it holds");
+        a.release();
+        assert!(b.texture(&mut io, &reshape, false).is_ok(), "nothing holds it once both calls ended");
+    }
+
+    #[test]
+    fn live_flight_frees_only_what_no_earlier_call_can_hold_and_a_fake_destroy_never_frees_a_held_image() {
+        // The protocol: a call enters, takes the current image under the store's lock; the burier replaces it under the same lock and
+        // stamps the old one with the tick; it is freed only when no call that began at or before the stamp is still running.
+        let f = Flight::default();
+        f.enter(0);
+        let t = f.now();
+        assert!(!f.clear(t), "queue 0 began its call before the stamp");
+        f.enter(1);
+        assert!(!f.clear(t));
+        f.leave(0);
+        assert!(f.clear(t), "queue 1 began after the stamp: it cannot hold the old image");
+        f.leave(1);
+        assert!(f.clear(f.now()));
+
+        struct State {
+            current: u32,
+            doomed: Vec<(u32, u64)>,
+            freed: u32,
+        }
+        let flight = Arc::new(Flight::default());
+        let state = Arc::new(std::sync::Mutex::new(State { current: 0, doomed: Vec::new(), freed: 0 }));
+        let held: Arc<std::sync::Mutex<HashMap<u32, u32>>> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for slot in 0..MAX_QUEUES.min(4) {
+            let (flight, state, held, stop) = (flight.clone(), state.clone(), held.clone(), stop.clone());
+            workers.push(std::thread::spawn(move || {
+                let mut calls = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let _call = InCall::new(&flight, slot);
+                    let id = state.lock().unwrap().current;
+                    *held.lock().unwrap().entry(id).or_insert(0) += 1;
+                    std::thread::yield_now();
+                    *held.lock().unwrap().get_mut(&id).unwrap() -= 1;
+                    calls += 1;
+                }
+                calls
+            }));
+        }
+        let burier = {
+            let (flight, state, held, stop) = (flight.clone(), state.clone(), held.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for _ in 0..3000 {
+                    let mut st = state.lock().unwrap();
+                    let old = st.current;
+                    st.current += 1;
+                    let at = flight.now();
+                    st.doomed.push((old, at));
+                    let (free, keep): (Vec<_>, Vec<_>) = st.doomed.drain(..).partition(|&(_, t)| flight.clear(t));
+                    st.doomed = keep;
+                    for (id, _) in free {
+                        // The fake destroy: nothing a call holds may be freed.
+                        assert_eq!(held.lock().unwrap().get(&id).copied().unwrap_or(0), 0, "image {id} was freed while a call held it");
+                        st.freed += 1;
+                    }
+                    drop(st);
+                    std::thread::yield_now();
+                }
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            burier.join().unwrap();
+            let calls: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+            tx.send(calls).unwrap();
+        });
+        let calls = rx.recv_timeout(Duration::from_secs(30)).expect("the watchdog: the threads finished");
+        assert!(calls > 0 && state.lock().unwrap().freed > 0, "calls {calls}, freed {}", state.lock().unwrap().freed);
+    }
+
+    /// Four queues, each on its own thread, run refused dispatches (each a note and an unknown writer) while a fifth thread flips
+    /// and a pump completes batches. No world lock: the queues record alone. A 30 s watchdog; the stamps the queues got increase.
+    #[test]
+    fn live_four_queues_dispatch_and_skip_while_flips_retires_and_grows_run_on_a_fifth_thread() {
+        let fake = Arc::new(Fake::default());
+        let host = Arc::new(SparseHost::new());
+        *fake.mem.lock() = Some(host.clone());
+        let spine = Spine::new(fake.clone(), host.clone(), quick());
+        spine.set_live();
+        let arena = Arc::new(LiveArena::new(host.clone(), Arc::new(OneWindow), spine.clone()));
+        let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(PinStore::default()), None, Box::new(|| Ok(Box::new(NoDraw::plain()) as Box<dyn DrawSkip>)));
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let mut queues = Vec::new();
+        for (i, id) in [crate::gpu::GFX, 1, 2, 3].into_iter().enumerate() {
+            let slot = spine.attach(id, &format!("q{i}")).unwrap();
+            let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
+            let (queue, dispatch, _draws) = queue_parts(shared.clone(), spine.clone(), slot, id == crate::gpu::GFX, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
+            queues.push((id, slot, queue, dispatch));
+        }
+        let pump = Pump::start(&fake, &spine);
+        let per_queue = 1500u64;
+        let flipper_queue = queues[0].2.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flips = {
+            let (stop, shared) = (stop.clone(), shared.clone());
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    flipper_queue.flip();
+                    // (A reader of the book while the queues publish: the wait report and a CP copy's check.)
+                    let _ = shared.wait_note(BASE);
+                    n += 1;
+                    std::thread::yield_now();
+                }
+                n
+            })
+        };
+        let mut threads = Vec::new();
+        for (id, slot, _queue, mut dispatch) in queues {
+            threads.push(std::thread::spawn(move || {
+                let regs = Regs::new();
+                let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+                let mut skips = 0u64;
+                for k in 0..per_queue {
+                    let at = At { queue: id, submit: 1, packet: 0x500 + 4 * k, seq: 2 * k };
+                    if matches!(dispatch.dispatch(&at, &d, 0xd07cc984c3426d63, &regs), Verdict::Skip(_)) {
+                        skips += 1;
+                    }
+                    dispatch.skipped(&At { seq: 2 * k + 1, ..at }, 0x1234, &regs, "test_skipped");
+                }
+                (slot, skips)
+            }));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let done: Vec<(usize, u64)> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            tx.send(done).unwrap();
+        });
+        let done = rx.recv_timeout(Duration::from_secs(30)).expect("the watchdog: four queues of dispatches finished");
+        stop.store(true, Ordering::SeqCst);
+        let flipped = flips.join().unwrap();
+        drop(pump);
+        assert!(flipped > 0);
+        assert!(done.iter().all(|&(_, skips)| skips == per_queue), "every dispatch was refused by name: {done:?}");
+        // The ring (keyed by the stamp) holds each publishing call once; per queue the commands come in the order the queue made them.
+        let ring = shared.ring.lock();
+        let mut by_slot: HashMap<usize, Vec<u64>> = HashMap::new();
+        for (_, r) in ring.by_rseq.iter() {
+            by_slot.entry(r.slot).or_default().push(r.seq);
+        }
+        for (slot, seqs) in by_slot {
+            assert!(seqs.windows(2).all(|w| w[0] < w[1]), "slot {slot}: stamps increase with the queue's own order");
+        }
+        assert!(shared.book.stats.book_w.takes() >= 4 * per_queue, "each noting call took the book's write lock once");
+    }
+
+    #[test]
+    fn live_the_image_store_and_the_book_are_independent_locks() {
+        let r = Rig::with_images(true, Box::new(PinStore::default()));
+        let sh = r.queue.shared.clone();
+        // The book's write lock is held: an image fetch needs no book and finishes.
+        let book = sh.book.book.write();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = sh.clone();
+        std::thread::spawn(move || {
+            let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+            let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            let mut a = LockedImages::new(s2, 0);
+            a.texture(&mut io, &[0x40, 0, 0, 0, 0, 0, 0, 0], false).unwrap();
+            a.release();
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("an image fetch finished while the book was write-locked");
+        drop(book);
+        // The image store is held: a publish needs no image store and finishes.
+        let images = sh.images.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s3, spine) = (sh.clone(), r.spine.clone());
+        let slot = r.slot;
+        std::thread::spawn(move || {
+            let mut delta = Unrun { cmd: 5, ..Unrun::default() };
+            delta.note(GuestRange { base: BASE + 0x2000, len: 0x40 });
+            assert!(s3.publish(&delta, slot, &spine).is_some());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("a publish finished while the image store was locked");
+        drop(images);
+        assert!(r.arena.words.covers(BASE + 0x2000, 0x40), "the publish reached the word book");
+    }
+
+    #[test]
+    fn live_a_calls_notes_reach_the_book_and_the_word_book_together_and_its_ring_entry_names_the_command() {
+        let r = Rig::new(true);
+        let sh = r.queue.shared.clone();
+        let mut delta = Unrun { cmd: 9, ..Unrun::default() };
+        delta.note(GuestRange { base: BASE + 0x100, len: 0x20 });
+        delta.raise("some_cause");
+        assert!(!sh.book.book.read().covers(GuestRange { base: BASE + 0x100, len: 4 }), "nothing before the call publishes");
+        let fed = sh.publish(&delta, r.slot, &r.spine).expect("a note and an unknown writer");
+        assert_eq!(fed.cause, Some("some_cause"));
+        assert!(sh.book.book.read().covers_known(GuestRange { base: BASE + 0x110, len: 4 }));
+        assert!(r.arena.words.covers(BASE + 0x100, 0x20));
+        assert_eq!(r.arena.words.look(BASE + 0x100, 4).refused.map(|x| x.1), Some(r.slot));
+        assert!(!sh.book.is_clear());
+        // A call that noted nothing publishes nothing (and takes no stamp).
+        assert!(sh.publish(&Unrun::default(), r.slot, &r.spine).is_none());
+        // A flip forgets the unknown writer and keeps the ranges.
+        assert!(sh.flip());
+        assert!(sh.book.book.read().covers_known(GuestRange { base: BASE + 0x110, len: 4 }) && sh.book.book.read().unknown == 0);
+    }
+
     #[test]
     fn live_draws_are_named_not_run() {
         assert_eq!(name::LIVE_DRAW_NOT_RUN, "live_draw_not_run");
@@ -3899,6 +4616,9 @@ mod tests {
         let r = Rig::new(true);
         let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
         let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        // (The queue's lane is made at its first draw: a dispatch before any draw has nothing to close.)
+        let regs = Regs::new();
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 6));
         assert_eq!(r.closed.load(Ordering::SeqCst), 0);
         let v = r.dispatch.lock().dispatch(&at, &d, 0xd07cc984c3426d63, &Regs::new());
         assert!(matches!(v, Verdict::Skip(_)), "{v:?}");

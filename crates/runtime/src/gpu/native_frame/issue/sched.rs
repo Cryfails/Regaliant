@@ -628,7 +628,7 @@ impl CommandHook for Hook {
             let log = std::cell::Cell::new(0);
             super::super::live5time::timed(false, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
                 let v = draw.not_run(&at, c, cx);
-                log.set(cx.unrun.book().map_or(0, |u| u.log.len()));
+                log.set(cx.unrun.book().map_or(0, |u| u.log_len()));
                 v
             })
         });
@@ -672,7 +672,7 @@ impl DispatchSink for DispatchAdapter {
                     super::super::live5time::mark(super::super::live5time::Part::DStore);
                     let v = dispatch.dispatch(at, d, program, regs, cx);
                     super::super::live5time::mark(super::super::live5time::Part::Idle);
-                    log.set(cx.unrun.book().map_or(0, |u| u.log.len()));
+                    log.set(cx.unrun.book().map_or(0, |u| u.log_len()));
                     v
                 });
             }

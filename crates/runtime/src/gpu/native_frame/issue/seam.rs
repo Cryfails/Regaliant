@@ -747,60 +747,233 @@ impl Unrun {
     }
 }
 
-/// The unrun book as a consumer sees it: present only in a replay, where commands are skipped and a later reader of
-/// what they may have written cannot be proven. A live engine runs every command, so it has no book: it passes
-/// [`UnrunBook::live`], notes nothing, and checks no read against one (`covers*` are false, `unknown` is 0).
-pub struct UnrunBook<'a>(Option<&'a mut Unrun>);
+impl Unrun {
+    /// A live call's notes are made on its own `Unrun` (the delta); this adds them to the shared book in the order they were made. Noting
+    /// the same things directly on the shared book gives the same book (a test says so for every field): the log, the ranges, the first
+    /// writer of each byte, the unknown writers by cause and the commands that raised them. The taint book and the report notes are not
+    /// carried (a live engine reads neither across calls).
+    pub fn absorb(&mut self, d: &Unrun) {
+        for &(start, end, cmd, image) in &d.log {
+            if image {
+                self.images.add(start, end);
+            } else {
+                self.ranges.add(start, end);
+            }
+            self.earliest.add(start, end, cmd);
+            self.log.push((start, end, cmd, image));
+        }
+        self.unknown += d.unknown;
+        for (&k, &v) in &d.why {
+            *self.why.entry(k).or_insert(0) += v;
+        }
+        if self.first.is_none() {
+            self.first = d.first;
+        }
+        for &c in &d.unknown_cmds {
+            if self.unknown_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.unknown_cmds.contains(&c) {
+                self.unknown_cmds.push(c);
+            }
+        }
+        self.ranged += d.ranged;
+        for &c in &d.ranged_cmds {
+            if self.ranged_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.ranged_cmds.contains(&c) {
+                self.ranged_cmds.push(c);
+            }
+        }
+    }
+
+    /// Whether the delta added nothing the shared book keeps.
+    pub fn adds_nothing(&self) -> bool {
+        self.log.is_empty() && self.unknown == 0 && self.ranged == 0
+    }
+
+    /// Whether anything is on the book (a note, an unknown writer, a ranged writer).
+    pub fn is_empty(&self) -> bool {
+        self.log.is_empty() && self.unknown == 0 && self.ranged == 0 && self.ranges.len() == 0 && self.images.len() == 0
+    }
+}
+
+/// The live engine's unrun book: the shared book behind a read-write lock, and a flag that says whether anything is on it (a read of an
+/// empty book takes no lock). Every call of every queue notes on its own delta and publishes it in one write take (`LiveShared::publish`).
+#[derive(Default)]
+pub struct LiveBook {
+    pub book: parking_lot::RwLock<Unrun>,
+    nonempty: super::super::lockstat::Flag,
+    pub stats: super::super::lockstat::Locks,
+}
+
+impl LiveBook {
+    /// The shared book for a query, or None while nothing was ever put on it.
+    fn read(&self) -> Option<super::super::lockstat::Timed<'_, parking_lot::RwLockReadGuard<'_, Unrun>>> {
+        self.nonempty.get().then(|| self.stats.book_r.read(&self.book))
+    }
+
+    pub fn write(&self) -> super::super::lockstat::Timed<'_, parking_lot::RwLockWriteGuard<'_, Unrun>> {
+        self.stats.book_w.write(&self.book)
+    }
+
+    /// Marks the book as holding something (called under the write lock that put it there).
+    pub fn mark(&self) {
+        self.nonempty.set();
+    }
+
+    /// Whether anything was ever put on the book.
+    pub fn is_clear(&self) -> bool {
+        !self.nonempty.get()
+    }
+}
+
+/// How a consumer sees the unrun book: a replay's `&mut Unrun`, or a live call's own delta over the shared [`LiveBook`].
+enum Kind<'a> {
+    None,
+    Replay(&'a mut Unrun),
+    Live(&'a LiveBook, &'a mut Unrun),
+}
+
+/// The unrun book as a consumer sees it. In a replay it is the walk's book, where commands are skipped and a later reader of what they
+/// may have written cannot be proven. A live call holds its own delta: its notes go there, and a query asks the shared book (a short read
+/// lock, none while the book is clear) and the delta. [`UnrunBook::live`] is no book (`covers*` are false, `unknown` is 0).
+pub struct UnrunBook<'a>(Kind<'a>);
+
+/// The book as a query reads it: a plain `Unrun`, or a live call's shared book and delta together. Copyable; the same question gives
+/// the answer one book holding both would.
+#[derive(Clone, Copy)]
+pub enum BookRef<'a> {
+    Plain(&'a Unrun),
+    Live(&'a LiveBook, &'a Unrun),
+}
+
+impl BookRef<'_> {
+    /// See [`Unrun::covers`].
+    pub fn covers(&self, r: GuestRange) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.covers(r),
+            BookRef::Live(b, d) => d.covers(r) || b.read().is_some_and(|g| g.covers(r)),
+        }
+    }
+
+    /// See [`Unrun::covers_known`].
+    pub fn covers_known(&self, r: GuestRange) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.covers_known(r),
+            BookRef::Live(b, d) => d.covers_known(r) || b.read().is_some_and(|g| g.covers_known(r)),
+        }
+    }
+
+    /// See [`Unrun::covers_memory`].
+    pub fn covers_memory(&self, r: GuestRange) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.covers_memory(r),
+            BookRef::Live(b, d) => d.covers_memory(r) || b.read().is_some_and(|g| g.covers_memory(r)),
+        }
+    }
+
+    /// How many notes the book's log holds (a live call: the shared log and the delta's).
+    pub fn log_len(&self) -> usize {
+        match *self {
+            BookRef::Plain(u) => u.log.len(),
+            BookRef::Live(b, d) => d.log.len() + b.read().map_or(0, |g| g.log.len()),
+        }
+    }
+
+    pub fn unknown(&self) -> u64 {
+        match *self {
+            BookRef::Plain(u) => u.unknown,
+            BookRef::Live(b, d) => d.unknown + b.read().map_or(0, |g| g.unknown),
+        }
+    }
+
+    /// The cause of the first unknown writer (a live call: the shared book's, else the call's own).
+    pub fn first(&self) -> Option<&'static str> {
+        match *self {
+            BookRef::Plain(u) => u.first,
+            BookRef::Live(b, d) => b.read().and_then(|g| g.first).or(d.first),
+        }
+    }
+
+    pub fn run_all(&self) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.run_all,
+            BookRef::Live(..) => false,
+        }
+    }
+}
 
 impl<'a> UnrunBook<'a> {
     /// The replay's book.
     pub fn replay(book: &'a mut Unrun) -> UnrunBook<'a> {
-        UnrunBook(Some(book))
+        UnrunBook(Kind::Replay(book))
+    }
+
+    /// A live call's book: the shared book and this call's own delta (empty at the start; `Unrun::cmd` is set by the caller).
+    pub fn live_call(shared: &'a LiveBook, delta: &'a mut Unrun) -> UnrunBook<'a> {
+        UnrunBook(Kind::Live(shared, delta))
     }
 
     /// No book: every command runs.
     pub fn live() -> UnrunBook<'a> {
-        UnrunBook(None)
+        UnrunBook(Kind::None)
     }
 
-    /// The book, in a replay.
-    pub fn book(&self) -> Option<&Unrun> {
-        self.0.as_deref()
+    /// The book, in a replay or a live call.
+    pub fn book(&self) -> Option<BookRef<'_>> {
+        match &self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => Some(BookRef::Plain(u)),
+            Kind::Live(b, d) => Some(BookRef::Live(b, d)),
+        }
+    }
+
+    /// The part of the book a note goes to: the replay's book, or a live call's delta.
+    fn local(&self) -> Option<&Unrun> {
+        match &self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => Some(u),
+            Kind::Live(_, d) => Some(d),
+        }
+    }
+
+    fn local_mut(&mut self) -> Option<&mut Unrun> {
+        match &mut self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => Some(u),
+            Kind::Live(_, d) => Some(d),
+        }
     }
 
     pub fn is_replay(&self) -> bool {
-        self.0.is_some()
+        !matches!(self.0, Kind::None)
     }
 
     /// Skipped commands that may have written anywhere (0 without a book).
     pub fn unknown(&self) -> u64 {
-        self.0.as_deref().map_or(0, |u| u.unknown)
+        self.book().map_or(0, |b| b.unknown())
     }
 
     /// See [`Unrun::raise`]; nothing without a book.
     pub fn raise(&mut self, why: &'static str) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.raise(why);
         }
     }
 
     /// See [`Unrun::device_ranged`]; nothing without a book (a live engine runs every command and reads no CPU view of memory).
     pub fn device_ranged(&mut self, why: &'static str) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.device_ranged(why);
         }
     }
 
     /// See [`Unrun::note`]; nothing without a book.
     pub fn note(&mut self, r: GuestRange) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.note(r);
         }
     }
 
     /// See [`Unrun::note_image`]; nothing without a book.
     pub fn note_image(&mut self, r: GuestRange) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.note_image(r);
         }
     }
@@ -808,7 +981,7 @@ impl<'a> UnrunBook<'a> {
     /// Names the program of the command the walk is at in the `--compare-gimg` table; nothing without a book or without the table.
     /// `text` runs only when the table is on.
     pub fn note_program(&mut self, text: impl FnOnce() -> String) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             let cmd = u.cmd;
             if let Some(n) = u.notes.as_mut().and_then(|n| n.get_mut(&cmd)) {
                 n.program = text();
@@ -818,32 +991,66 @@ impl<'a> UnrunBook<'a> {
 
     /// Whether the replay runs every command it can (`--run-all`); false in a live engine and in a plain replay.
     pub fn run_all(&self) -> bool {
-        self.0.as_deref().is_some_and(|u| u.run_all)
+        self.book().is_some_and(|b| b.run_all())
     }
 
     /// The commands that noted a write meeting `r` (empty without a book).
     pub fn roots(&self, r: GuestRange) -> Vec<u64> {
-        self.0.as_deref().map(|u| u.roots(r)).unwrap_or_default()
+        match &self.0 {
+            Kind::None => Vec::new(),
+            Kind::Replay(u) => u.roots(r),
+            Kind::Live(b, d) => {
+                let mut v = d.roots(r);
+                if let Some(g) = b.read() {
+                    v.extend(g.roots(r));
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                v
+            }
+        }
     }
 
     /// The commands whose writes (noted or unknown) a read of `r` may see (empty without a book).
     pub fn roots_or_unknown(&self, r: GuestRange) -> Vec<u64> {
-        self.0.as_deref().map(|u| u.roots_or_unknown(r)).unwrap_or_default()
+        match &self.0 {
+            Kind::None => Vec::new(),
+            Kind::Replay(u) => u.roots_or_unknown(r),
+            Kind::Live(b, d) => {
+                let mut v = d.roots_or_unknown(r);
+                if let Some(g) = b.read() {
+                    v.extend(g.roots_or_unknown(r));
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                v
+            }
+        }
     }
 
     /// The roots of every command that raised an unknown writer.
     pub fn unknown_roots(&self) -> Vec<u64> {
-        self.0.as_deref().map(|u| u.unknown_cmds.clone()).unwrap_or_default()
+        match &self.0 {
+            Kind::None => Vec::new(),
+            Kind::Replay(u) => u.unknown_cmds.clone(),
+            Kind::Live(b, d) => {
+                let mut v = d.unknown_cmds.clone();
+                if let Some(g) = b.read() {
+                    v.extend(g.unknown_cmds.iter().copied());
+                }
+                v
+            }
+        }
     }
 
-    /// The taint book (a replay's).
+    /// The taint book (a replay's; a live call's own, which a live engine never reads across calls).
     pub fn taint(&self) -> Option<&super::taint::Taint> {
-        self.0.as_deref().map(|u| &u.taint)
+        self.local().map(|u| &u.taint)
     }
 
     /// A reason the command being decided is tainted (`--run-all`). Nothing without a book.
     pub fn taint_note(&mut self, kind: &str, addr: u64, roots: &[u64]) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.taint.note(kind, addr, roots);
         }
     }
@@ -855,53 +1062,64 @@ impl<'a> UnrunBook<'a> {
     }
 
     pub fn taint_begin(&mut self) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.taint.begin();
         }
     }
 
     pub fn taint_discard(&mut self) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             u.taint.discard();
         }
     }
 
     /// Whether a reason was found for the command being decided.
     pub fn tainted_now(&self) -> bool {
-        self.0.as_deref().is_some_and(|u| u.taint.is_tainted_now())
+        self.local().is_some_and(|u| u.taint.is_tainted_now())
     }
 
     /// The command ran: tainted when reasons were found.
     pub fn taint_finish(&mut self, cmd: u64) -> bool {
-        self.0.as_deref_mut().is_some_and(|u| u.taint.finish(cmd))
+        self.local_mut().is_some_and(|u| u.taint.finish(cmd))
     }
 
     /// A refused, skipped or tainted command wrote (or should have written) `rect` of the surface at `base`.
     pub fn taint_image(&mut self, base: u64, rect: super::taint::Rect) {
-        if let Some(u) = self.0.as_deref_mut() {
+        if let Some(u) = self.local_mut() {
             let cmd = u.cmd;
             u.taint.image_note(base, rect, cmd);
         }
     }
 
-    /// The commands that wrote the surface at `base` tainted or not at all (None: none did).
+    /// The commands that wrote the surface at `base` tainted or not at all (None: none did). A live call knows its own only.
     pub fn image_taint_roots(&self, base: u64) -> Option<Vec<u64>> {
-        self.0.as_deref().and_then(|u| u.taint.image_roots(base))
+        self.local().and_then(|u| u.taint.image_roots(base))
     }
 
     /// See [`Unrun::covers`]; false without a book.
     pub fn covers(&self, r: GuestRange) -> bool {
-        self.0.as_deref().is_some_and(|u| u.covers(r))
+        self.book().is_some_and(|b| b.covers(r))
     }
 
-    /// See [`Unrun::writer`]; none without a book.
+    /// See [`Unrun::writer`]; none without a book. A live call: the lowest of the shared book's and the delta's.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
-        self.0.as_deref().and_then(|u| u.writer(r))
+        match &self.0 {
+            Kind::None => None,
+            Kind::Replay(u) => u.writer(r),
+            Kind::Live(b, d) => {
+                let a = d.writer(r);
+                let s = b.read().and_then(|g| g.writer(r));
+                match (a, s) {
+                    (Some(a), Some(s)) => Some(a.min(s)),
+                    (a, s) => a.or(s),
+                }
+            }
+        }
     }
 
     /// See [`Unrun::covers_memory`]; false without a book.
     pub fn covers_memory(&self, r: GuestRange) -> bool {
-        self.0.as_deref().is_some_and(|u| u.covers_memory(r))
+        self.book().is_some_and(|b| b.covers_memory(r))
     }
 }
 
@@ -1353,6 +1571,29 @@ pub trait ImageStore {
     fn guest_syncs(&self) -> (u64, u64) {
         (0, 0)
     }
+    /// A live engine, one store behind a short lock for every queue (`live::LockedImages`): the queue (`slot`) whose fetch follows (the
+    /// surface-taken-away flag starts clear). A reshape the fetch makes is judged against the surfaces the OTHER queues' calls hold
+    /// (`live_pin`). Nothing by default.
+    fn live_caller(&mut self, slot: usize) {
+        let _ = slot;
+    }
+    /// A live call of queue `slot` took the surface at `base` and uses its image until the call ends (`live_unpin`). Nothing by default.
+    fn live_pin(&mut self, slot: usize, base: u64) {
+        let _ = (slot, base);
+    }
+    /// The call of queue `slot` ended: every surface it pinned is free to be made larger or replaced. Nothing by default.
+    fn live_unpin(&mut self, slot: usize) {
+        let _ = slot;
+    }
+    /// Whether the fetch just made grew or replaced a surface another queue's call holds (taken: the flag is cleared). False by default.
+    fn live_reshape_hit(&mut self) -> bool {
+        false
+    }
+    /// A live engine's record of its in-flight consumer calls: a retired image is freed only when no call that began before its
+    /// retirement is still running (`lockstat::Flight`). Nothing by default.
+    fn set_live_flight(&mut self, flight: Arc<super::super::lockstat::Flight>) {
+        let _ = flight;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1484,6 +1725,11 @@ impl<'a> Ctx<'a> {
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
         Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None }
+    }
+
+    /// A live call's context: the call's own delta over the shared book (`UnrunBook::live_call`).
+    pub fn live_call(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: UnrunBook<'a>) -> Ctx<'a> {
+        Ctx { io, images, shaders, unrun, ring: 0, notes: None }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
@@ -1724,6 +1970,98 @@ mod tests {
         assert_eq!(d.to_string(), "hole unrun_writer_read 0x10093622b0 q0 #3 detail 2044");
     }
 
+    /// A live call's notes made on a delta and absorbed into the shared book are the notes made on the shared book directly: every field.
+    #[test]
+    fn absorbing_a_calls_delta_equals_noting_on_the_book() {
+        // A fixed pseudo-random run of calls (a linear congruential sequence): each call has a command number and a few notes.
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x >> 33
+        };
+        let mut direct = Unrun::default();
+        let mut shared = Unrun::default();
+        for call in 0..400u64 {
+            let cmd = if next() % 17 == 0 { Unrun::NO_CMD } else { call };
+            let mut delta = Unrun { cmd, ..Unrun::default() };
+            direct.cmd = cmd;
+            for _ in 0..(next() % 5) {
+                let (base, len) = (0x1000 + (next() % 64) * 0x100, (next() % 4) * 0x80);
+                let r = GuestRange { base, len };
+                if next() % 3 == 0 {
+                    delta.note_image(r);
+                    direct.note_image(r);
+                } else {
+                    delta.note(r);
+                    direct.note(r);
+                }
+            }
+            if next() % 11 == 0 {
+                delta.raise("cause_a");
+                direct.raise("cause_a");
+            }
+            if next() % 13 == 0 {
+                delta.raise("cause_b");
+                direct.raise("cause_b");
+            }
+            if next() % 19 == 0 {
+                delta.device_ranged("ranged");
+                direct.device_ranged("ranged");
+            }
+            shared.absorb(&delta);
+            if call % 50 == 49 {
+                // (A flip forgets the unknown writers and the log, keeps the ranges: the same on both.)
+                for u in [&mut direct, &mut shared] {
+                    u.unknown = 0;
+                    u.why.clear();
+                    u.first = None;
+                    u.clear_log();
+                }
+            }
+        }
+        assert_eq!(shared.unknown, direct.unknown);
+        assert_eq!(shared.why, direct.why);
+        assert_eq!(shared.first, direct.first);
+        assert_eq!(shared.ranges, direct.ranges);
+        assert_eq!(shared.images, direct.images);
+        assert_eq!(shared.log, direct.log);
+        assert_eq!(shared.earliest, direct.earliest);
+        assert_eq!(shared.unknown_cmds, direct.unknown_cmds);
+        assert_eq!(shared.ranged, direct.ranged);
+        assert_eq!(shared.ranged_cmds, direct.ranged_cmds);
+    }
+
+    /// A live call asks the shared book and its own delta as one book.
+    #[test]
+    fn a_live_calls_queries_see_the_shared_book_and_its_delta() {
+        let book = LiveBook::default();
+        let r = |base: u64| GuestRange { base, len: 16 };
+        {
+            let mut delta = Unrun { cmd: 4, ..Unrun::default() };
+            let mut b = UnrunBook::live_call(&book, &mut delta);
+            assert!(!b.covers(r(0x1000)), "an empty book covers nothing");
+            b.note(r(0x1000));
+            assert!(b.covers(r(0x1000)), "the call sees its own note");
+            assert_eq!(b.writer(r(0x1000)), Some(4));
+            let mut w = book.write();
+            w.absorb(&delta);
+            book.mark();
+        }
+        let mut delta = Unrun { cmd: 9, ..Unrun::default() };
+        let mut b = UnrunBook::live_call(&book, &mut delta);
+        assert!(b.covers(r(0x1008)), "the call sees an earlier call's note on the shared book");
+        assert_eq!(b.writer(r(0x1000)), Some(4));
+        assert!(!b.covers(r(0x2000)));
+        b.note(r(0x1000));
+        assert_eq!(b.writer(r(0x1000)), Some(4), "the lowest command of the two");
+        assert_eq!(b.roots(r(0x1000)), vec![4, 9]);
+        b.raise("a_cause");
+        assert_eq!(b.unknown(), 1);
+        assert!(b.covers(r(0x9000)), "an unknown writer may have written anywhere");
+        assert_eq!(book.book.read().unknown, 0, "nothing reaches the shared book before the call is published");
+        assert!(b.is_replay() && !b.run_all());
+    }
+
     #[test]
     fn unrun_covers_by_unknown_or_by_range() {
         let mut u = Unrun::default();
@@ -1822,7 +2160,7 @@ mod tests {
         let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &mut images, &NoShaders, &mut unrun);
         let at = At { queue: 0, submit: 1, packet: 0x2000, seq: 3 };
         Skipper.skipped_before(&at, 0x1000, &Regs::new(), "cs_pgm_unregistered", &mut cx);
-        assert_eq!((cx.unrun.unknown(), cx.unrun.book().and_then(|u| u.first)), (1, Some("dispatch_not_identified")));
+        assert_eq!((cx.unrun.unknown(), cx.unrun.book().and_then(|u| u.first())), (1, Some("dispatch_not_identified")));
     }
 
     #[test]

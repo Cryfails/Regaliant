@@ -1529,7 +1529,16 @@ struct WriteLedger {
     writers: BTreeMap<(u64, u32, u32), BTreeSet<u64>>,
     /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
     reads: BTreeMap<u64, BTreeSet<u64>>,
+    /// Live host only (`ImageStore::track_writers`): the bases fetched for writing or refused since the host last took them
+    /// (`take_attempted`). Bounded by `ATTEMPTS_MAX`; never filled in a replay.
+    track: bool,
+    /// Per queue slot (the slot whose call is running: `slot`, set by `live_caller`): queues record at the same time, each its own list.
+    fresh: Vec<Vec<u64>>,
+    slot: usize,
 }
+
+/// Most bases the live host's per-command list holds (one command names a few targets; past it the rest are not listed).
+const ATTEMPTS_MAX: usize = 1024;
 
 /// The ledger rows of one base: kept with an image that another shape of the base took the place of.
 #[derive(Default)]
@@ -1560,6 +1569,22 @@ impl WriteLedger {
     /// A surface fetched for writing, levels not known: level 0 stands for it.
     fn attempt(&mut self, base: u64) {
         self.attempted.insert((base, 0));
+        self.note_attempt(base);
+    }
+
+    /// Live host only (`track`): `base` was fetched for writing, or a refused or skipped writer would have written it, by the command the
+    /// host is running. One flag read when off; when on, a push of a base unless it repeats the last one (at most `ATTEMPTS_MAX` kept per call).
+    fn note_attempt(&mut self, base: u64) {
+        if !self.track {
+            return;
+        }
+        if self.fresh.len() <= self.slot {
+            self.fresh.resize_with(self.slot + 1, Vec::new);
+        }
+        let list = &mut self.fresh[self.slot];
+        if list.len() < ATTEMPTS_MAX && list.last() != Some(&base) {
+            list.push(base);
+        }
     }
 
     /// Work was recorded to levels `lo..=hi` and the layers `layers` (first, count).
@@ -1583,6 +1608,7 @@ impl WriteLedger {
 
     /// A writer of levels `lo..=hi` and the layers `layers` (first, count) was refused or skipped.
     fn refuse_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        self.note_attempt(base);
         for l in lo..=hi.max(lo) {
             self.attempted.insert((base, l));
             for y in layer_span(layers) {
@@ -4996,6 +5022,7 @@ impl ImageStore for NativeImages {
 
     fn live_caller(&mut self, slot: usize) {
         self.caller = slot;
+        self.ledger.slot = slot;
         // (A surface a method that is no fetch took away is not this fetch's: the flag starts clear.)
         self.reshape_hit = false;
     }
@@ -5027,6 +5054,17 @@ impl ImageStore for NativeImages {
 
     fn live_reshape_hit(&mut self) -> bool {
         std::mem::take(&mut self.reshape_hit)
+    }
+
+    fn track_writers(&mut self) {
+        self.ledger.track = true;
+    }
+
+    fn take_attempted(&mut self, slot: usize, out: &mut Vec<u64>) {
+        out.clear();
+        if let Some(list) = self.ledger.fresh.get_mut(slot) {
+            out.append(list);
+        }
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {

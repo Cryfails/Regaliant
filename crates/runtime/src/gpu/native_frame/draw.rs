@@ -2836,7 +2836,7 @@ impl DrawLane {
         self.vin = None;
     }
 
-    /// Whether a rendering instance is open (tests).
+    /// Whether a draw group is open (a rendering instance, when it has begun one): it draws into its surfaces after the call that began it.
     pub fn is_open(&self) -> bool {
         self.group.is_some()
     }

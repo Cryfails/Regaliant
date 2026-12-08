@@ -1520,6 +1520,16 @@ pub trait ImageStore {
     /// A live engine's store frees the surfaces it retires (replaced, grown, their plane taken) once the device is finished with
     /// them, instead of keeping them until the store goes. Called once before the first frame. Nothing by default.
     fn set_live_retire(&mut self) {}
+    /// The live host's book of its own refused work: from now on the store lists the surface bases a command fetched for writing or
+    /// would have written ([`ImageStore::take_attempted`]), so the host can name the command that left a surface unwritten. Off (and
+    /// free) by default; the replay never turns it on.
+    fn track_writers(&mut self) {}
+    /// The surface bases queue `slot` fetched for writing, or that a refused or skipped writer of its call would have written, since the
+    /// last call (the command the host just ran is the one that did it; queues record at the same time, so each has its own list).
+    /// Replaces `out`'s contents; empty unless [`ImageStore::track_writers`] is on.
+    fn take_attempted(&mut self, _slot: usize, out: &mut Vec<u64>) {
+        out.clear();
+    }
     /// A live engine's flip: the game gave back these guest ranges (sorted, joined, `[start, end)`): every surface whose memory meets one
     /// is retired (`set_live_retire`). Nothing by default.
     fn retire_ranges(&mut self, gone: &[(u64, u64)]) {

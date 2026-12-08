@@ -290,6 +290,10 @@ pub struct StageIo {
     /// the refusal ring told of every lane outside the extent the CPU binds (`rdna::translate::unproven_global`): the span need
     /// not be guessed, the run reports what the arena did not hold.
     pub ring_global: bool,
+    /// The stage is translated to read and write buffers by address with the refusal ring (`rdna::translate::ring_writes`: a bindless
+    /// program with a buffer): a lane outside the bytes of a V# that does not check the byte offset (`Vsharp::unchecked`) names itself
+    /// (`ADDR_RANGE_UNCHECKED`), so such a V# is bound by the bytes it states.
+    pub ring_buffers: bool,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -362,6 +366,7 @@ impl StageIo {
             compare_pairs: Vec::new(),
             unbounded_store: None,
             ring_global: false,
+            ring_buffers: false,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -423,6 +428,7 @@ impl StageIo {
             compare_pairs,
             unbounded_store: rdna::analysis::unbounded_store(insts),
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
+            ring_buffers: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(|r| r.kind == rdna::analysis::ResKind::Buffer),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
@@ -1520,10 +1526,19 @@ impl StageIo {
         items
     }
 
+    /// Whether a lane of this stage that leaves the bytes of resource `res`'s V# names itself to the refusal ring, so that a V# that does not
+    /// check the byte offset (`Vsharp::unchecked`) is bound by the bytes it states: a stage that reads buffers by address with the ring
+    /// (`ring_buffers`, `addressing`) names the lane of every access form (a vector or scalar access by address, a texel view's element, a
+    /// vertex attribute's element). One V# with both a texel view and vertex attributes is the exception: the two forms read the info
+    /// block's dwords for different things, so that V# keeps its refusal.
+    pub(super) fn names_unchecked(&self, res: usize) -> bool {
+        self.ring_buffers && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
+    }
+
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes(), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (v.base, if v.unchecked() && self.names_unchecked(res) { Some(v.extent()) } else { v.isa_bytes() }, v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -3262,13 +3277,21 @@ impl DrawLane {
                             let mine: Vec<_> = io.fmt.unpacked.iter().filter(|u| u.res == res).collect();
                             super::fmtbuf::unpacked_ok(v, &mine)?;
                         }
-                        let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
-                        let va = self.dev.address_of(placed.buffer)? + placed.offset;
+                        let va = if r.len == 0 {
+                            self.dev.zero_page()?
+                        } else {
+                            let (_, placed) = group.buffers.iter().find(|(k, _)| *k == (r.base, r.len)).ok_or(refusal::BINDING_MISMATCH)?;
+                            self.dev.address_of(placed.buffer)? + placed.offset
+                        };
                         let len = r.len.min(u64::from(u32::MAX)) as u32;
                         let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
-                        data.get_mut(ai..ai + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX]);
+                        let kind = match io.resources.get(res) {
+                            Some(Resolved::Buffer(v)) if v.unchecked() => tr::ADDR_RANGE_UNCHECKED,
+                            _ => 0,
+                        };
+                        data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);
                     }
                     Item::Formatted { res } => {
                         // An attribute has nothing to bind here (the vertex input state carries it, `vtxin`); a texel buffer is a view
@@ -3296,14 +3319,24 @@ impl DrawLane {
                                 class_word = class_word.or(attr_class);
                             }
                             // (The class of a view the code gave none, and the swizzle word the loads apply: `fmtbuf::bind_word`.)
-                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead);
+                            let unchecked = matches!(io.resources.get(res), Some(Resolved::Buffer(v)) if v.unchecked());
+                            *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, info.swizzle, info.lead, unchecked);
                         } else if io.fmt.has_form(res, Form::Attribute) {
                             // A vertex attribute: the V#'s DST_SEL, for the loads that take it, in the bind block (a program with no bind
                             // block has no word for it: a swizzle is the named refusal there).
                             let Some(Resolved::Buffer(v)) = io.resources.get(res) else { return Err(refusal::BINDING_MISMATCH) };
                             let mine: Vec<_> = io.fmt.attrs.iter().filter(|a| a.res == res).collect();
-                            let (swizzle, _, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
-                            if swizzle != 0 || class_word.is_some() {
+                            let (swizzle, used, class_word) = super::fmtbuf::attribute_swizzle(v, &mine)?;
+                            // A V# that does not check the byte offset: the bind word flags it, and the info block gives the shader what it tests
+                            // each attribute's element against (the stride, the bytes the V# states, the bytes of the element of its format).
+                            let unchecked = v.unchecked();
+                            if unchecked {
+                                let (r, stride, _) = io.buffer(res)?;
+                                let bytes = super::fmtbuf::attribute_bytes(v, &mine, used)?;
+                                let ri = io.res_info + tr::RES_INFO_DWORDS as usize * res;
+                                data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, r.len.min(u64::from(u32::MAX)) as u32, bytes]);
+                            }
+                            if swizzle != 0 || class_word.is_some() || unchecked {
                                 if !program.bindless {
                                     // (No word to choose by: the float input only, an integer V# is the named mismatch.)
                                     if swizzle != 0 {
@@ -3313,7 +3346,7 @@ impl DrawLane {
                                         return Err(super::fmtbuf::refusal::VERTEX_ATTR_CLASS_MISMATCH);
                                     }
                                 }
-                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0);
+                                *data.get_mut(bind_at + tr::BIND_INFO_DWORDS as usize * res + 1).ok_or(refusal::BINDING_MISMATCH)? = super::fmtbuf::bind_word(class_word, swizzle, 0, unchecked);
                             }
                         }
                     }
@@ -3846,6 +3879,11 @@ impl DrawLane {
                         if g.buffers.iter().any(|(k, _)| *k == (r.base, r.len)) {
                             continue;
                         }
+                        // A range read by address with no byte in it (a V# of no records, a pointer with no memory behind it): every lane is
+                        // out of range, reads 0 and drops its write (RDNA2 ISA 8.1, Table 35, notes 1 and 2), and the address entry is the zero page's.
+                        if r.len == 0 && matches!(*item, Item::Address { .. }) {
+                            continue;
+                        }
                         let placed = if r.len == 0 { return Err(refusal::BUFFER_EMPTY) } else { cx.io.arena.locate(r)? };
                         g.buffers.push(((r.base, r.len), placed));
                     }
@@ -4018,6 +4056,10 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
                 if !by_address {
                     found.push(*base);
                 }
+            } else if by_address {
+                // No memory behind the pointer in the arena: no byte to bind. The extent is zero, every lane that reaches through it names
+                // itself to the ring (`global_out_of_extent`) and reads 0, and the range is the zero page's (as an empty V#'s is).
+                *extent = Some(0);
             }
         }
     }

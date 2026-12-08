@@ -36,6 +36,9 @@ pub mod refusal {
     /// A draw with no attachment whose render area (the game's scissors) is larger than the device's maxFramebufferWidth or
     /// maxFramebufferHeight (VUID-VkRenderingInfo-renderArea-07815 and -07816).
     pub const ATTACHLESS_AREA_OVER_DEVICE: &str = "attachless_area_over_device";
+    /// A draw with no attachment has DB_RENDER_CONTROL bits outside 4 to 6 set (a depth or stencil clear, a copy, DECOMPRESS_ENABLE): the
+    /// registers act on a depth or stencil surface, and what they do with none bound is not proven, so the draw is not run as a plain one.
+    pub const ATTACHLESS_DB_RENDER_CONTROL: &str = "attachless_db_render_control";
     /// The pixel stage exports the stencil test or op value (DB_SHADER_CONTROL bits 1 and 2), stencil is tested, and the stencil
     /// test or an operation reads a reference value (not both faces ALWAYS with every operation KEEP).
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
@@ -343,7 +346,14 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
             }
         }
         // (One sample: the MSAA refusal above is the only sample count a draw has, so the instance's is one.)
-        None => t.attachless = Some(attachless_area(regs)),
+        None => {
+            // DB_RENDER_CONTROL (0x28000): only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE, DEPTH_COMPRESS_DISABLE) are
+            // left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD field names, gc_10_1_0_sh_mask.h).
+            if ctx(regs, 0x28000) & !0x70 != 0 {
+                return Err(refusal::ATTACHLESS_DB_RENDER_CONTROL);
+            }
+            t.attachless = Some(attachless_area(regs));
+        }
     }
     Ok((t, facts))
 }
@@ -539,6 +549,26 @@ mod tests {
         set(&mut r, 0x28240, 0x0003_0003);
         set(&mut r, 0x28244, 0x0005_0005);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.attachless, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_draw_with_no_attachment_and_db_render_control_effect_bits_refuses_by_name() {
+        let mut r = Regs::new();
+        screen_scissor(&mut r, 3840, 2160);
+        // Bits 4 to 6 only (the title's resummarize word 0x10 among them) leave it a plain draw.
+        for word in [0u32, 0x10, 0x20, 0x40, 0x70] {
+            set(&mut r, 0x28000, word);
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {word:#x}");
+        }
+        // A clear, a copy, a centroid or sample copy, DECOMPRESS_ENABLE: refused by name with no plane bound.
+        for bit in [0x1u32, 0x2, 0x4, 0x8, 0x80, 0x100, 0x1000] {
+            set(&mut r, 0x28000, 0x10 | bit);
+            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+        }
+        // Must change nothing for a draw with an attachment: the word is read as it was (a written colour slot).
+        color0(&mut r);
+        set(&mut r, 0x28000, 0x1000);
+        assert!(decode(&r, sel(&r)).is_ok());
     }
 
     #[test]

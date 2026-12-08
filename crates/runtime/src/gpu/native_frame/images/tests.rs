@@ -1296,6 +1296,14 @@ fn a_surface_wholly_outside_the_save_takes_the_saved_record_of_its_spec() {
     // A surface with a hole of the save's own (`texture_unmapped`) or with a start hole of its own (DCC) is not this rule's.
     let held = WithTexels { run: run(vec![(GuestRange { base, len: 3 * layout.slice_size }, "texture_unmapped".to_string())]), texels: fits.texels.clone() };
     assert_eq!(take(&held, &plan_of(&s)).0, vec!["texture_unmapped".to_string()]);
+    // A base the save names `target_contents` first and `gpu_image_contents` after (a target bound and read in the frame) is the
+    // same image: the record is taken whichever name is listed first.
+    let named = |kinds: &[&str]| WithTexels { run: run(kinds.iter().map(|k| (GuestRange { base, len: 3 * layout.slice_size }, k.to_string())).collect()), texels: fits.texels.clone() };
+    for kinds in [vec!["target_contents", "gpu_image_contents"], vec!["gpu_image_contents"], vec!["target_contents"]] {
+        let arena = named(&kinds);
+        assert_eq!(take(&arena, &plan_of(&s)).0, Vec::<String>::new(), "{kinds:?}");
+        assert!(saved_whole(&arena, Made::Texture, false, base, s.format, s.t.width, s.t.height, s.layers, s.depth, s.levels).is_some(), "{kinds:?}");
+    }
     // A record that fits only a plan of fewer levels than the view needs is not whole for the view.
     let mut short = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
     short.levels = 5;

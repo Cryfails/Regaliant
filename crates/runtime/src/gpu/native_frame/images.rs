@@ -957,7 +957,7 @@ pub fn upload_saved_blocks(t: &SavedTexels, width: u32, height: u32, mips: std::
 #[allow(clippy::too_many_arguments)]
 fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, levels: u32) -> Option<&'a SavedTexels> {
     let kind_ok = match (made, arena.save_hole_at(base)) {
-        (Made::Texture, Some(k)) => k == GPU_IMAGE_HOLE,
+        (Made::Texture, Some(k)) => texture_hole_kind(k),
         (Made::Color, Some(k)) => color_dcc && (k == GPU_IMAGE_HOLE || k == "target_contents"),
         _ => false,
     };
@@ -965,6 +965,14 @@ fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64,
         return None;
     }
     arena.gpu_image_where(base, &|t| saved_texels_fit(t, format, width, height, layers, depth, levels.saturating_sub(1)))
+}
+
+/// Whether a save hole kind at a texture's base names the device's contents there that the save holds the texels of. A base the
+/// frame both binds as a colour target and reads as a texture carries two names (`target_contents` for the bind,
+/// `gpu_image_contents` for the read): the save lists them in the order its walk met them, and either one names the one image the
+/// old core's record is of, so the first listed does not decide.
+fn texture_hole_kind(kind: &str) -> bool {
+    matches!(kind, GPU_IMAGE_HOLE | "target_contents")
 }
 
 /// The save hole kinds at a depth target's base that name its frame-start depth as GPU contents the save could not hold
@@ -1025,7 +1033,7 @@ fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut 
 fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let kind_ok = match p.made {
-        Made::Texture => kind == Some(GPU_IMAGE_HOLE),
+        Made::Texture => kind.is_some_and(texture_hole_kind),
         Made::Color => p.dcc_saved && (kind == Some(GPU_IMAGE_HOLE) || kind == Some("target_contents")),
         Made::Depth => p.dcc_saved && depth_hole_kind(kind),
     };

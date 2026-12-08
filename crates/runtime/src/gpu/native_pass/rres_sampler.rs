@@ -65,7 +65,7 @@ fn refuse<T>(name: &'static str, field: &'static str) -> Result<T, SamplerRefusa
 /// Every field name `decode` can refuse under `BITS_UNMAPPED`, with the refusal name that carries the field:
 /// `rres_sampler_bits_unmapped:<field>`. The names are static strings so a hole row says which S# field refused.
 /// A field not listed keeps the plain `BITS_UNMAPPED` name (never silently another name).
-const BITS_UNMAPPED_NAMED: [(&str, &str); 19] = [
+const BITS_UNMAPPED_NAMED: [(&str, &str); 18] = [
     ("force_unnormalized", "rres_sampler_bits_unmapped:force_unnormalized"),
     ("mc_coord_trunc", "rres_sampler_bits_unmapped:mc_coord_trunc"),
     ("force_degamma", "rres_sampler_bits_unmapped:force_degamma"),
@@ -76,7 +76,6 @@ const BITS_UNMAPPED_NAMED: [(&str, &str); 19] = [
     ("z_filter", "rres_sampler_bits_unmapped:z_filter"),
     ("mip_point_preclamp", "rres_sampler_bits_unmapped:mip_point_preclamp"),
     ("aniso_override", "rres_sampler_bits_unmapped:aniso_override"),
-    ("blend_zero_prt", "rres_sampler_bits_unmapped:blend_zero_prt"),
     ("deriv_adjust_en", "rres_sampler_bits_unmapped:deriv_adjust_en"),
     ("border_color_ptr", "rres_sampler_bits_unmapped:border_color_ptr"),
     ("s3_reserved", "rres_sampler_bits_unmapped:s3_reserved"),
@@ -190,8 +189,7 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
         (1 << 28, "mip_point_preclamp"),
         // PAL: turns anisotropy off for single-mip views; set only by a driver setting.
         (1 << 29, "aniso_override"),
-        // PAL: changes what unmapped PRT texels return.
-        (1 << 30, "blend_zero_prt"),
+        // (Bit 30, `blend_zero_prt`, is read, not listed here: see `blend_zero_prt` below.)
         (1 << 31, "deriv_adjust_en"),
     ],
     &[(0xfff, "border_color_ptr"), (0x3_ffff << 12, "s3_reserved")],
@@ -252,6 +250,17 @@ fn proven_unmapped(s: [u32; 4], name: &str) -> bool {
         },
         _ => false,
     }
+}
+
+/// S# word 2 bit 30, `blend_zero_prt` (PAL `gfx10_sq_ko_reg.h`: `sq_img_samp_t` `blend_prt`, `SqImgSampTWord2BlendPrtShift = 30`,
+/// set by `gfx9Device.cpp` `CreateSamplerSrds` from `pInfo->flags.prtBlendZeroMode`). RDNA 2 ISA, sampler word 2: "blend_zero_prt:
+/// For PRT fetches, zero out texel if not resident". It affects fetches of partially resident textures only, so the decode takes it
+/// whatever its value (a Vulkan sampler has no such state: a non-resident span of an image is a decision of the image's upload,
+/// `NativeImages::fill`, which keeps its zero only where every fetch of the image has this bit set and no TFE or LWE:
+/// `ImageUses::prt_zero_ok`, else the named refusal `prt_nonresident_value_unproven`). Mesa's GFX9 table
+/// (`gfx9.json` `SQ_IMG_SAMP_WORD2`) has the field at bit 29 for GFX9 only; the RDNA 2 position is PAL's.
+pub(in crate::gpu) fn blend_zero_prt(s: [u32; 4]) -> bool {
+    s[2] & (1 << 30) != 0
 }
 
 /// The name a nonzero `UNMAPPED` field refuses under, or `None` when it maps. One function for `decode` and
@@ -758,11 +767,11 @@ mod tests {
 
     #[test]
     fn rres_sampler_bits_unmapped_names_every_unread_field() {
-        let cases: [(usize, u32, &str); 16] = [
+        let cases: [(usize, u32, &str); 15] = [
             (0, 1 << 15, "force_unnormalized"), (0, 1 << 19, "mc_coord_trunc"), (0, 1 << 20, "force_degamma"),
             (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode"), (0, 1 << 31, "skip_degamma"),
             (1, 1 << 28, "perf_z"), (1, 1 << 31, "perf_z"), (2, 1 << 24, "z_filter"),
-            (2, 1 << 28, "mip_point_preclamp"), (2, 1 << 29, "aniso_override"), (2, 1 << 30, "blend_zero_prt"),
+            (2, 1 << 28, "mip_point_preclamp"), (2, 1 << 29, "aniso_override"),
             (2, 1 << 31, "deriv_adjust_en"), (3, 1, "border_color_ptr"), (3, 1 << 12, "s3_reserved"), (3, 1 << 29, "s3_reserved"),
         ];
         for (word, bit, name) in cases {
@@ -774,6 +783,23 @@ mod tests {
             assert!(!source.is_empty(), "{name}");
             assert!(decode(with(plain(), word, plain()[word] | mask), false, CAPS).is_ok(), "{name}");
         }
+    }
+
+    /// `blend_zero_prt` is read, not refused: the S# decodes the same with the bit set and clear (the Vulkan sampler has no state for it),
+    /// `unread_fields` does not list it, and `blend_zero_prt` says what it holds.
+    #[test]
+    fn rres_sampler_blend_zero_prt_is_read_and_changes_no_sampler() {
+        let set = with(plain(), 2, plain()[2] | (1 << 30));
+        assert!(blend_zero_prt(set));
+        assert!(!blend_zero_prt(plain()));
+        assert_eq!(decode(set, false, CAPS).unwrap(), decode(plain(), false, CAPS).unwrap());
+        assert!(unread_fields(set).is_empty());
+        // Only bit 30 of word 2: the neighbours (mip_point_preclamp 28, aniso_override 29, deriv_adjust_en 31) are not it.
+        for bit in [28u32, 29, 31] {
+            assert!(!blend_zero_prt(with(plain(), 2, plain()[2] | (1 << bit))), "bit {bit}");
+        }
+        // The other words' bit 30 is not it either.
+        assert!(!blend_zero_prt(with(plain(), 3, plain()[3] | (1 << 30))));
     }
 
     /// z_filter is the same request as the xy filters: z 2 with both xy filters linear-class (bit 0 set), z 1 with both

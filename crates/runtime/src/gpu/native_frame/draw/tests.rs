@@ -3725,3 +3725,26 @@ fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
     assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_other_target_written"));
     assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
 }
+
+#[test]
+fn a_fetch_is_proven_for_the_prt_zero_only_as_a_sampler_fetch_with_the_bit_and_no_status() {
+    // The bit set, a plain sample or a non-compare gather, TFE and LWE clear: proven.
+    for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_d", "image_gather4_lz"] {
+        assert_eq!(prt_fetch(Some(n), 0, true), PrtFetch::Proven, "{n}");
+        // The bit clear (the S# says nothing of a non-resident texel): not proven.
+        assert_eq!(prt_fetch(Some(n), 0, false), PrtFetch::Unproven, "{n} with the bit clear");
+        // TFE (bit 16) or LWE (bit 17) set, MIMG dword 0: a status the engine does not give.
+        assert_eq!(prt_fetch(Some(n), 1 << 16, true), PrtFetch::Unproven, "{n} TFE");
+        assert_eq!(prt_fetch(Some(n), 1 << 17, true), PrtFetch::Unproven, "{n} LWE");
+        // Other dword 0 bits are not the status bits.
+        assert_eq!(prt_fetch(Some(n), 0xFFFC_FFFF | (1 << 15), true), PrtFetch::Proven, "{n} other bits");
+    }
+    // No sampler on a load or a store (the bit is a sampler field), a compare, an atomic, an unnamed opcode.
+    for n in ["image_load", "image_load_mip", "image_store", "image_sample_c_lz", "image_gather4_c_lz_o", "image_atomic_add"] {
+        assert_eq!(prt_fetch(Some(n), 0, true), PrtFetch::Unproven, "{n}");
+    }
+    assert_eq!(prt_fetch(None, 0, true), PrtFetch::Unproven);
+    // A query of the size or the lod fetches no texel.
+    assert_eq!(prt_fetch(Some("image_get_resinfo"), 1 << 16, false), PrtFetch::NoTexel);
+    assert_eq!(prt_fetch(Some("image_get_lod"), 0, false), PrtFetch::NoTexel);
+}

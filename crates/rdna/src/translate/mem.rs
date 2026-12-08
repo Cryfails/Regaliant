@@ -284,13 +284,32 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
             (u64_of(tr, lo, hi)?, range)
         }
     };
-    // off + bytes <= range without wrapping: range >= bytes, off <= range - bytes.
-    let nb = tr.u(bytes);
-    let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
-    let lim = e(tr.b.i_sub(u, None, range, nb))?;
-    let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
-    let inr = e(tr.b.logical_and(b, None, fits, le))?;
-    let o = e(tr.b.u_convert(u64t, None, off))?;
+    // A swizzled instruction's offset is virtual (`Swz`): the byte it names is `p0 + dword * mult` of the range, 64-bit so no sum wraps, and it is
+    // inside when its whole access is below the range's end and the lane's own checks held. `off` below is then that byte's low 32 bits.
+    let (o, inr, off) = if let Some(sw) = tr.swz.filter(|x| x.r == r) {
+        let two = tr.u(2);
+        let vdw = e(tr.b.shift_right_logical(u, None, off, two))?;
+        let vdw64 = e(tr.b.u_convert(u64t, None, vdw))?;
+        let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
+        let step = e(tr.b.i_mul(u64t, None, vdw64, mult64))?;
+        let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
+        let nb64 = tr.u64c(u64::from(bytes));
+        let end = e(tr.b.i_add(u64t, None, ph, nb64))?;
+        let range64 = e(tr.b.u_convert(u64t, None, range))?;
+        let fit = e(tr.b.u_less_than_equal(b, None, end, range64))?;
+        let inr = e(tr.b.logical_and(b, None, fit, sw.ok))?;
+        let off32 = e(tr.b.u_convert(u, None, ph))?;
+        (ph, inr, off32)
+    } else {
+        // off + bytes <= range without wrapping: range >= bytes, off <= range - bytes.
+        let nb = tr.u(bytes);
+        let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
+        let lim = e(tr.b.i_sub(u, None, range, nb))?;
+        let le = e(tr.b.u_less_than_equal(b, None, off, lim))?;
+        let inr = e(tr.b.logical_and(b, None, fits, le))?;
+        let o = e(tr.b.u_convert(u64t, None, off))?;
+        (o, inr, off)
+    };
     let a = e(tr.b.i_add(u64t, None, base, o))?;
     let z = match tr.zero_addr {
         Some(z) => z,
@@ -333,6 +352,7 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         tr.guarded(out, &mut |tr| {
             let kind = tr.addr_info(r, 4)?;
             let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
+            let kind = e(tr.b.bitwise_and(tr.t.u32, None, kind, unchecked))?;
             let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
             tr.guarded(set, &mut |tr| ring_hole(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, rc))
         })?;
@@ -624,6 +644,8 @@ pub fn preload_addresses(tr: &mut T) -> R<()> {
         let range = tr.addr_info(r, 2)?;
         let base = u64_of(tr, lo, hi)?;
         tr.addr_vals.insert(r, (base, range));
+        let kind = tr.addr_info(r, 4)?;
+        tr.addr_kinds.insert(r, kind);
     }
     let zlo = tr.addr_header(0)?;
     let zhi = tr.addr_header(1)?;
@@ -684,7 +706,8 @@ enum VecAccess {
 }
 
 fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>> {
-    if n != 2 && n != 4 {
+    // (The dwords of a swizzled instruction are not adjacent: no vector access.)
+    if (n != 2 && n != 4) || tr.swz_side {
         return Ok(None);
     }
     if let Some(r) = addressed(tr, var) {
@@ -1674,6 +1697,9 @@ fn atomic_op_in(tr: &mut T, u: Word, op: &str, p: Word, scope: spirv::Scope, v: 
 
 /// Byte address (relative to the binding) of a MUBUF/MTBUF access.
 fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
+    if tr.swz_side {
+        return buffer_addr_swz(tr, ins, r);
+    }
     let u = tr.t.u32;
     let mut addr = tr.u(ins.buf_offset());
     let mut vreg = ins.buf_vaddr() as u32;
@@ -1722,6 +1748,134 @@ fn buffer_addr(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     }
 }
 
+/// The address of a MUBUF/MTBUF access for the lanes whose V# is swizzled or adds the thread id (the kind word's `ADDR_SWIZZLED`,
+/// `ADDR_ADD_TID`; `swz_branch`): the virtual offset, and in `tr.swz` where the dwords of the offset space lie in the bound range.
+///
+/// RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing": `Index = (inst_idxen ? vgpr_index : 0) + (const_add_tid_enable ? thread_id[5:0] : 0)`,
+/// `Offset = (inst_offen ? vgpr_offset : 0) + inst_offset`, `index_msb = index / const_index_stride`, `index_lsb = index % const_index_stride`,
+/// `offset_msb = offset / element_size`, `offset_lsb = offset % element_size`, `buffer_offset = (index_msb * const_stride + offset_msb *
+/// element_size) * const_index_stride + index_lsb * element_size + offset_lsb`, `Final Address = const_base + sgpr_offset + buffer_offset`
+/// ("Remember that the "sgpr_offset" is not a part of the "offset" term"), with `element_size` "fixed at 4 bytes" (8.1.5) and the index stride
+/// 8, 16, 32 or 64 (Table 37). So the byte of dword `j = offset / 4` of the access is at `sgpr_offset + (index_msb * stride) * IS + 4 * index_lsb +
+/// 4 * IS * j`: `p0` and `mult = 4 * IS` of the `Swz`, the virtual offset being `Offset`. A lane whose start is not dword aligned is out of
+/// range ("Swizzled addressing also requires Dword-aligned accesses", 8.1.5): it reads 0 and drops its write.
+///
+/// A V# with ADD_TID and no SWIZZLE_ENABLE is "else linear (stride * index + offset)" (Table 37) with the thread id in the index ("Add thread ID to
+/// the index ... when true", Table 33): the virtual offset is the whole linear address and the layout is `p0` 0, `mult` 4. The index is checked
+/// against the V#'s index limit (Table 35: `index >= NumRecords` is out of range, OOB_SELECT 0 and 1) and, for OOB_SELECT 0 (`ADDR_OFFSET_CHECKED`),
+/// the offset against the stride (`offset >= stride`); the bytes past what the draw or dispatch bound are the funnel's (`addr_ref`).
+///
+/// Cost per access: about 25 integer instructions (two selects between the layouts, a 64-bit multiply, the index and offset checks) and the
+/// funnel's 64-bit address of each dword (a multiply-add and a compare); nothing for a lane that is not swizzled (`swz_branch`).
+fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let kind = *tr.addr_kinds.get(&r).ok_or("a swizzled access of a resource without its address entry")?;
+    let z = tr.u(0);
+    let test = |tr: &mut T, m: u32| -> R<Word> {
+        let k = tr.u(m);
+        let x = e(tr.b.bitwise_and(u, None, kind, k))?;
+        e(tr.b.i_not_equal(b, None, x, z))
+    };
+    let sw = test(tr, super::ADDR_SWIZZLED)?;
+    let tid = test(tr, super::ADDR_ADD_TID)?;
+    let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
+    let mut vreg = ins.buf_vaddr() as u32;
+    let idx_v = if ins.buf_idxen() {
+        let i = tr.vreg(vreg)?;
+        vreg += 1;
+        i
+    } else {
+        z
+    };
+    let lane = tr.lane()?;
+    let tid_v = e(tr.b.select(u, None, tid, lane, z))?;
+    let idx = e(tr.b.i_add(u, None, idx_v, tid_v))?;
+    let mut off = tr.u(ins.buf_offset());
+    if ins.buf_offen() {
+        let o = tr.vreg(vreg)?;
+        off = e(tr.b.i_add(u, None, off, o))?;
+    }
+    let stride = tr.res_info(r, 1)?;
+    let limit = tr.res_info(r, 3)?;
+    let bias = tr.res_info(r, 0)?;
+    let soff = tr.operand(ins, ins.buf_soffset())?;
+    let idx_ok = e(tr.b.u_less_than(b, None, idx, limit))?;
+    let off_in = e(tr.b.u_less_than(b, None, off, stride))?;
+    let not_oc = e(tr.b.logical_not(b, None, oc))?;
+    let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
+    let checks = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
+    tr.buf_index_ok = Some(checks);
+    // The swizzled layout (64-bit: the sum is not wrapped).
+    let k2 = tr.u(2);
+    let k3 = tr.u(3);
+    let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
+    let code = e(tr.b.bitwise_and(u, None, code, k3))?;
+    let sh = e(tr.b.i_add(u, None, code, k3))?;
+    let one = tr.u(1);
+    let is = e(tr.b.shift_left_logical(u, None, one, sh))?;
+    let is_m1 = e(tr.b.i_sub(u, None, is, one))?;
+    let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
+    let sh64 = e(tr.b.u_convert(u64t, None, sh))?;
+    let msb = e(tr.b.shift_right_logical(u64t, None, idx64, sh64))?;
+    let rec = e(tr.b.i_mul(u64t, None, msb, stride64))?;
+    let rec = e(tr.b.shift_left_logical(u64t, None, rec, sh64))?;
+    let lsb = e(tr.b.bitwise_and(u, None, idx, is_m1))?;
+    let lsb = e(tr.b.shift_left_logical(u, None, lsb, k2))?;
+    let lsb64 = e(tr.b.u_convert(u64t, None, lsb))?;
+    let (soff64, bias64) = (e(tr.b.u_convert(u64t, None, soff))?, e(tr.b.u_convert(u64t, None, bias))?);
+    let p_sw = e(tr.b.i_add(u64t, None, rec, lsb64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, soff64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, bias64))?;
+    // The linear layout (the existing address, 32 bits: `buffer_addr`).
+    let m = e(tr.b.i_mul(u, None, idx, stride))?;
+    let lin = e(tr.b.i_add(u, None, off, m))?;
+    let lin = e(tr.b.i_add(u, None, lin, soff))?;
+    let lin = e(tr.b.i_add(u, None, lin, bias))?;
+    let virt = e(tr.b.select(u, None, sw, off, lin))?;
+    let z64 = tr.u64c(0);
+    let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
+    let k4 = tr.u(4);
+    let mult_sw = e(tr.b.shift_left_logical(u, None, k4, sh))?;
+    let mult = e(tr.b.select(u, None, sw, mult_sw, k4))?;
+    let low = e(tr.b.u_convert(u, None, p_sw))?;
+    let low = e(tr.b.bitwise_and(u, None, low, k3))?;
+    let aligned_ = e(tr.b.i_equal(b, None, low, z))?;
+    let not_sw = e(tr.b.logical_not(b, None, sw))?;
+    let aligned_ = e(tr.b.logical_or(b, None, not_sw, aligned_))?;
+    let ok_ = e(tr.b.logical_and(b, None, checks, aligned_))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    Ok(virt)
+}
+
+/// Emits `body` twice for the instruction of address-mode resource `r`: for the lanes whose V# is swizzled or adds the thread id (the address
+/// entry's kind word has `ADDR_SWIZZLED` or `ADDR_ADD_TID`: the resource's V# is known when the command runs) with `buffer_addr_swz`'s
+/// layout, and for every other lane as it was. One uniform branch on a word loaded once in the entry block; the V# is one value of the
+/// command, so the branch is uniform. A resource not read by address has no word and no second side.
+fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
+    let Some(&kind) = tr.addr_kinds.get(&r) else { return body(tr) };
+    let (u, b) = (tr.t.u32, tr.t.bool_);
+    let mask = tr.u(super::ADDR_SWIZZLED | super::ADDR_ADD_TID);
+    let x = e(tr.b.bitwise_and(u, None, kind, mask))?;
+    let z = tr.u(0);
+    let any = e(tr.b.i_not_equal(b, None, x, z))?;
+    let (merge, b_sw, b_lin) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(any, b_sw, b_lin, []))?;
+    e(tr.b.begin_block(Some(b_sw)))?;
+    tr.swz_side = true;
+    let res = body(tr);
+    tr.swz_side = false;
+    tr.swz = None;
+    tr.buf_index_ok = None;
+    res?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(b_lin)))?;
+    body(tr)?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    Ok(())
+}
+
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     let name = ins.name().unwrap_or("");
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
@@ -1735,7 +1889,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     if matches!(tr.spec.resources.get(r), Some(ResSpec::Buffer { format: super::FORMAT_NATIVE, .. })) && name.contains("_format_") {
         let unpacked = tr.fmt_plan.as_ref().and_then(|p| p.unpacked.iter().find(|u| u.pc == ins.pc)).copied();
         if let Some(u) = unpacked {
-            return native_unpacked(tr, ins, r, var, u);
+            return swz_branch(tr, r, &mut |tr| native_unpacked(tr, ins, r, var, u));
         }
         return native_formatted(tr, ins, r);
     }
@@ -1743,7 +1897,13 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         let v = rt_vsharp(tr, r, ins.buf_srsrc() as u32)?;
         check_rt_base(tr, v)?;
         tr.rt_vsharp = Some(v);
+        return buffer_tail(tr, ins, name, r, var);
     }
+    swz_branch(tr, r, &mut |tr| buffer_tail(tr, ins, name, r, var))
+}
+
+/// The rest of `buffer`: the address and the access, for the layout `tr.swz_side` names.
+fn buffer_tail(tr: &mut T, ins: &Inst, name: &str, r: usize, var: Word) -> R<()> {
     let addr = buffer_addr(tr, ins, r)?;
     let (vfmt, dst_sel) = match tr.spec.resources.get(r) {
         Some(ResSpec::Buffer { format, dst_sel }) => (*format as u16, *dst_sel),
@@ -2682,6 +2842,13 @@ struct RawAcc {
 }
 
 fn raw_access(tr: &mut T, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
+    let res = raw_access_in(tr, ins, r, word, acc);
+    // (`raw_texel_position` leaves the swizzled layout of its lanes for the dword accesses of the element.)
+    tr.swz = None;
+    res
+}
+
+fn raw_access_in(tr: &mut T, ins: &Inst, r: usize, word: Word, acc: &RawAcc) -> R<()> {
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let var = tr.buffers[&r];
     let (ea, inr, below) = raw_texel_position(tr, ins, r, acc)?;
@@ -2944,25 +3111,49 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     let records = tr.res_info(r, 2)?;
     let element = tr.res_info(r, 3)?;
     let zero = tr.u(0);
-    let idx = if acc.idxen { tr.vreg(ins.buf_vaddr() as u32)? } else { zero };
+    let mut idx = if acc.idxen { tr.vreg(ins.buf_vaddr() as u32)? } else { zero };
+    // The V#'s layout (the address entry's kind word, known when the command runs): with ADD_TID the thread id is in the index, and with
+    // SWIZZLE_ENABLE the address is the swizzled one (below; `buffer_addr_swz` states the formula). Both are selected by the word, as the
+    // view-or-raw choice is: no second copy of the access.
+    let kind = tr.addr_kinds.get(&r).copied();
+    let flags = match kind {
+        Some(kind) => {
+            let test = |tr: &mut T, m: u32| -> R<Word> {
+                let k = tr.u(m);
+                let x = e(tr.b.bitwise_and(u, None, kind, k))?;
+                e(tr.b.i_not_equal(b, None, x, zero))
+            };
+            let (sw, tid, oc) = (test(tr, super::ADDR_SWIZZLED)?, test(tr, super::ADDR_ADD_TID)?, test(tr, super::ADDR_OFFSET_CHECKED)?);
+            let lane = tr.lane()?;
+            let t = e(tr.b.select(u, None, tid, lane, zero))?;
+            idx = e(tr.b.i_add(u, None, idx, t))?;
+            Some((kind, sw, oc))
+        }
+        None => None,
+    };
     let no_index = e(tr.b.i_equal(b, None, stride, zero))?;
     let idx_ok = e(tr.b.u_less_than(b, None, idx, records))?;
-    let below = e(tr.b.logical_or(b, None, no_index, idx_ok))?;
+    let below_lin = e(tr.b.logical_or(b, None, no_index, idx_ok))?;
     let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
     let start = e(tr.b.i_mul(u64t, None, idx64, stride64))?;
     let k = tr.u64c(u64::from(acc.offset));
     let mut start = e(tr.b.i_add(u64t, None, start, k))?;
+    // The offset term (the instruction's constant and the VGPR offset) apart from the SGPR offset, which the swizzled address adds unscaled.
+    let mut off_v = tr.u(acc.offset);
+    let mut soff64 = tr.u64c(0);
     // The register parts of the offset (RDNA 2 ISA 8.1, Table 34: the SGPR offset, and the VGPR offset after the index's register).
     if acc.dynamic {
         if ins.buf_offen() {
             let at = ins.buf_vaddr() as u32 + u32::from(acc.idxen);
             let v = tr.vreg(at)?;
+            off_v = e(tr.b.i_add(u, None, off_v, v))?;
             let v = e(tr.b.u_convert(u64t, None, v))?;
             start = e(tr.b.i_add(u64t, None, start, v))?;
         }
         if ins.buf_soffset() != 128 {
             let so = tr.operand(ins, ins.buf_soffset())?;
             let so = e(tr.b.u_convert(u64t, None, so))?;
+            soff64 = so;
             start = e(tr.b.i_add(u64t, None, start, so))?;
         }
     }
@@ -2970,8 +3161,58 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     let end = e(tr.b.i_add(u64t, None, start, element64))?;
     let held64 = e(tr.b.u_convert(u64t, None, held))?;
     let fits = e(tr.b.u_less_than_equal(b, None, end, held64))?;
-    let inr = e(tr.b.logical_and(b, None, below, fits))?;
+    let inr = e(tr.b.logical_and(b, None, below_lin, fits))?;
     let at = e(tr.b.u_convert(u, None, start))?;
+    let Some((kind, sw, oc)) = flags else { return Ok((at, inr, below_lin)) };
+    // The swizzled address of dword `j` of the offset space: `p0 + j * mult` (`Swz`), the element's dwords from `off_v / 4` to its last byte's.
+    let (k2, k3, one) = (tr.u(2), tr.u(3), tr.u(1));
+    let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
+    let code = e(tr.b.bitwise_and(u, None, code, k3))?;
+    let sh = e(tr.b.i_add(u, None, code, k3))?;
+    let is = e(tr.b.shift_left_logical(u, None, one, sh))?;
+    let is_m1 = e(tr.b.i_sub(u, None, is, one))?;
+    let sh64 = e(tr.b.u_convert(u64t, None, sh))?;
+    let msb = e(tr.b.shift_right_logical(u64t, None, idx64, sh64))?;
+    let rec = e(tr.b.i_mul(u64t, None, msb, stride64))?;
+    let rec = e(tr.b.shift_left_logical(u64t, None, rec, sh64))?;
+    let lsb = e(tr.b.bitwise_and(u, None, idx, is_m1))?;
+    let lsb = e(tr.b.shift_left_logical(u, None, lsb, k2))?;
+    let lsb64 = e(tr.b.u_convert(u64t, None, lsb))?;
+    let p_sw = e(tr.b.i_add(u64t, None, rec, lsb64))?;
+    let p_sw = e(tr.b.i_add(u64t, None, p_sw, soff64))?;
+    let k4 = tr.u(4);
+    let mult_sw = e(tr.b.shift_left_logical(u, None, k4, sh))?;
+    let mult64 = e(tr.b.u_convert(u64t, None, mult_sw))?;
+    let one_e = e(tr.b.i_sub(u, None, element, one))?;
+    let last = e(tr.b.i_add(u, None, off_v, one_e))?;
+    let jl = e(tr.b.shift_right_logical(u, None, last, k2))?;
+    let jl64 = e(tr.b.u_convert(u64t, None, jl))?;
+    let step = e(tr.b.i_mul(u64t, None, jl64, mult64))?;
+    let top = e(tr.b.i_add(u64t, None, p_sw, step))?;
+    let four64 = tr.u64c(4);
+    let top = e(tr.b.i_add(u64t, None, top, four64))?;
+    let range = tr.addr_info(r, 2)?;
+    let range64 = e(tr.b.u_convert(u64t, None, range))?;
+    let fits_sw = e(tr.b.u_less_than_equal(b, None, top, range64))?;
+    let low = e(tr.b.u_convert(u, None, p_sw))?;
+    let low = e(tr.b.bitwise_and(u, None, low, k3))?;
+    let aligned_ = e(tr.b.i_equal(b, None, low, zero))?;
+    let off_in = e(tr.b.u_less_than(b, None, off_v, stride))?;
+    let not_oc = e(tr.b.logical_not(b, None, oc))?;
+    let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
+    let below_sw = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
+    let inr_sw = e(tr.b.logical_and(b, None, below_sw, fits_sw))?;
+    let inr_sw = e(tr.b.logical_and(b, None, inr_sw, aligned_))?;
+    let z64 = tr.u64c(0);
+    let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
+    let four = tr.u(4);
+    let mult = e(tr.b.select(u, None, sw, mult_sw, four))?;
+    let tru = tr.bool_c(true);
+    let ok_ = e(tr.b.select(b, None, sw, aligned_, tru))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    let inr = e(tr.b.select(b, None, sw, inr_sw, inr))?;
+    let below = e(tr.b.select(b, None, sw, below_sw, below_lin))?;
+    let at = e(tr.b.select(u, None, sw, off_v, at))?;
     Ok((at, inr, below))
 }
 
@@ -3226,6 +3467,30 @@ pub fn global(tr: &mut T, ins: &Inst) -> R<()> {
 /// the resource is marked and the dwords lie inside its bound bytes. Run it
 /// where the store happens (active lanes). (`Spec::mark_twice`: twice.)
 fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
+    // A swizzled instruction's dwords are not adjacent in the range: each is marked at its own physical dword (a lane whose access was out of
+    // range wrote nothing and marks nothing).
+    if let Some(sw) = tr.swz.filter(|x| x.r == r) {
+        let (u, u64t) = (tr.t.u32, tr.t.u64);
+        let d064 = e(tr.b.u_convert(u64t, None, d0))?;
+        let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
+        let two = tr.u(2);
+        for k in 0..n {
+            let kk = tr.u64c(u64::from(k));
+            let d = e(tr.b.i_add(u64t, None, d064, kk))?;
+            let step = e(tr.b.i_mul(u64t, None, d, mult64))?;
+            let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
+            let ph32 = e(tr.b.u_convert(u, None, ph))?;
+            let dw = e(tr.b.shift_right_logical(u, None, ph32, two))?;
+            tr.guarded(sw.ok, &mut |tr| {
+                mark_dwords_once(tr, r, dw, 1)?;
+                if tr.spec.mark_twice {
+                    mark_dwords_once(tr, r, dw, 1)?;
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
     mark_dwords_once(tr, r, d0, n)?;
     if tr.spec.mark_twice {
         mark_dwords_once(tr, r, d0, n)?;

@@ -1811,7 +1811,8 @@ impl SeamCompute {
             return Err(Why::new(refusal::PREDICATION_UNPROVEN));
         }
         let cs = NonZeroU64::new(program).ok_or(Why::new(refusal::PGM_EMPTY))?;
-        let id = ComputeId { cs, spec: ComputeSpec { wave64: d.initiator & INITIATOR_W32 == 0 } };
+        let wave64 = d.initiator & INITIATOR_W32 == 0;
+        let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
         // One id under several stored programs of different resource facts (`STORE_SPEC_AMBIGUOUS`): the store's lookup
         // chooses by the dispatch's own descriptors, by the equality the loop below checks again against what it chose.
         // A store with no program for it (`STORE_MISS`) is the store input's own refusal of this dispatch, when it recorded one.
@@ -2145,11 +2146,22 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        // (AMD's swizzled layout has another address formula than the linear one the translated accesses compute: `StageIo::buffer`.)
-                        if super::fmtbuf::swizzled(&v) {
-                            return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_ADDRESSING, v.base));
-                        }
-                        (v.base, buffer_bytes(&v, res), v.stride, v.index_limit())
+                        // (AMD's swizzled layout, served by the swizzled side of the translated accesses where the program reads its buffers by
+                        // address, `rdna::translate::mem::swz_branch`; its bound is `fmtbuf::swizzled_bytes`, as `StageIo::buffer` has it. A scalar
+                        // read does not support the layout, and a program that reads through bindings has no swizzled side.)
+                        let size = if super::fmtbuf::swizzled(&v) {
+                            if !addressed {
+                                return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_ADDRESSING, v.base));
+                            }
+                            if res.scalar {
+                                return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
+                            }
+                            let u = super::fmtbuf::SwzUse::of(res);
+                            super::fmtbuf::swizzled_bytes(&v, u.reach, if wave64 { 64 } else { 32 }).map_err(|n| Why::at(n, v.base))?
+                        } else {
+                            buffer_bytes(&v, res)
+                        };
+                        (v.base, size, v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
@@ -2233,7 +2245,7 @@ impl SeamCompute {
                         block[ai + 1] = (va >> 32) as u32;
                         block[ai + 2] = len as u32;
                         block[ai + 3] = u32::MAX;
-                        block[ai + 4] = if vsharp.is_some_and(|v| v.unchecked()) { tr::ADDR_RANGE_UNCHECKED } else { 0 };
+                        block[ai + 4] = vsharp.map_or(0, |v| (if v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(&v));
                     }
                     // A formatted buffer is a texel buffer view (`fmtplan::Form::Texel`; a dispatch has no vertex input): the V#'s range in
                     // the V#'s format, checked by name before any view is made.

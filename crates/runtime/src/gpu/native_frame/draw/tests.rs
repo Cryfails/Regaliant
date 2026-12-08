@@ -589,6 +589,8 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         ring_buffer: false,
         unchecked_runs: Vec::new(),
         reach: Vec::new(),
+        swz_use: Vec::new(),
+        wave64: false,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         fixed_end: 0,

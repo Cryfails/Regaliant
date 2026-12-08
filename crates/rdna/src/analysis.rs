@@ -103,6 +103,14 @@ pub struct Resource {
     /// `stride * index` plus the offsets); `proven_extent` is then the bytes past that term. 0 for a V# no access of which takes an index.
     /// The bytes from the base are `proven_extent + proven_index * stride` (`Resource::reach`). Read only by the native path.
     pub proven_index: u32,
+    /// Buffers (round 9, swizzled addressing): the highest VGPR offset plus instruction offset plus the bytes an access moves, apart from the SGPR
+    /// offset (`proven_extent` is the sum of the two highest ones), and the highest SGPR offset (`SOFFSET`). The swizzled address scales the
+    /// first and adds the second unscaled (RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing": "the sgpr_offset is not a part of the offset term"),
+    /// so its reach needs them apart. Meaningful only where `proven_extent` is Some. Read only by the native path.
+    pub proven_voffset: u32,
+    pub proven_soffset: u32,
+    /// Buffers: a scalar memory load (`s_buffer_load`) reads the V#. "Scalar memory read does not support swizzled buffers" (RDNA 2 ISA 8.1.5).
+    pub scalar: bool,
 }
 
 impl Resource {
@@ -196,6 +204,9 @@ impl Plan {
                 _ => None,
             };
             x.proven_index = x.proven_index.max(r.proven_index);
+            x.proven_voffset = x.proven_voffset.max(r.proven_voffset);
+            x.proven_soffset = x.proven_soffset.max(r.proven_soffset);
+            x.scalar |= r.scalar;
             return i;
         }
         self.resources.push(r);
@@ -367,7 +378,7 @@ fn first_lane_range(st: &State, ins: &Inst) -> Option<(u32, u32)> {
 /// (the data goes to LDS) and a sum that passes 2^32 (the hardware address does not wrap here, so a wrap is not claimed). The runtime
 /// applies this only to a V# that has no add-tid or swizzle layout (`Vsharp::unchecked` and a linear V#). An access with no proof makes the
 /// resource's reach None (`Plan::resource`), by name in the census.
-fn buffer_access_extent(st: &State, ins: &Inst) -> Option<(u32, u32)> {
+fn buffer_access_extent(st: &State, ins: &Inst) -> Option<(u32, u32, u32, u32)> {
     let name = ins.base_name()?;
     let bytes: u64 = match ins.enc {
         Enc::Mubuf => match name {
@@ -400,7 +411,9 @@ fn buffer_access_extent(st: &State, ins: &Inst) -> Option<(u32, u32)> {
     let voffset = if ins.buf_offen() { st.lm.reg_range(vaddr + u16::from(ins.buf_idxen()))? } else { (0, 0) };
     let soffset = if ins.buf_soffset() == crate::OP_NULL { (0, 0) } else { operand_range(st, ins, ins.buf_soffset())? };
     let hi = u64::from(voffset.1) + u64::from(soffset.1) + u64::from(ins.buf_offset()) + bytes;
-    Some((u32::try_from(hi).ok()?, index.1))
+    // (The VGPR offset part apart from the SGPR offset, for the swizzled address: `Resource::proven_voffset`.)
+    let v_part = u64::from(voffset.1) + u64::from(ins.buf_offset()) + bytes;
+    Some((u32::try_from(hi).ok()?, index.1, u32::try_from(v_part).ok()?, soffset.1))
 }
 
 /// Whether the slice operand of a 2D-array image instruction is 0 in every lane that runs it (RDNA 2 ISA, section 8.2.3 Table
@@ -1283,7 +1296,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                         // `extent` stays what it was.
                         let range = if soff == crate::OP_NULL { Some((0, 0)) } else { st.range(soff) };
                         let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
-                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven, proven_index: 0 });
+                        let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent, proven_extent: proven, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false });
                         plan.inst_res.insert(ins.pc, (r, None));
                         if n == 8 && off.is_none() {
                             // A T#-sized load at a run-time offset (the title's
@@ -1319,7 +1332,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 // OFFSET as for `s_load` above).
                 let range = if soff == crate::OP_NULL { Some((0, 0)) } else { st.range(soff) };
                 let proven = range.and_then(|r| access_extent(r, i64::from(ins.smem_offset()), i64::from(4 * n)));
-                let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: if last { proven } else { None }, proven_index: 0 });
+                let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: if last { proven } else { None }, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: true });
                 plan.inst_res.insert(ins.pc, (r, None));
                 for k in 0..n {
                     st.set(d + k as u16, Prov::Table(ins.pc, k as u8));
@@ -1337,8 +1350,8 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             let atomic = name.contains("_atomic");
             let formatted = name.contains("_format") || ins.enc == Enc::Mtbuf;
             // (What a MUBUF or MTBUF access reaches from the V#'s base, `buffer_access_extent`; an access it does not follow leaves it None.)
-            let (proven, index) = buffer_extent.map_or((None, 0), |(bytes, index)| (Some(bytes), index));
-            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, proven_extent: proven, proven_index: index });
+            let (proven, index, voff, soff) = buffer_extent.map_or((None, 0, 0, 0), |(bytes, index, voff, soff)| (Some(bytes), index, voff, soff));
+            let r = plan.resource(Resource { kind: ResKind::Buffer, dwords, written: store, read: !store || atomic, formatted, atomic, table: None, extent: None, proven_extent: proven, proven_index: index, proven_voffset: voff, proven_soffset: soff, scalar: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         Enc::Mimg => {
@@ -1351,13 +1364,13 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
                 _ => None,
             };
             let img = match table {
-                Some((pc, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None, proven_index: 0 }),
-                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: name.starts_with("image_atomic"), table: None, extent: None, proven_extent: None, proven_index: 0 }),
+                Some((pc, v)) => plan.resource(Resource { kind: ResKind::ImageTable, dwords: v, written: store, read: !store, formatted: false, atomic: false, table: Some(pc), extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false }),
+                None => plan.resource(Resource { kind: ResKind::Image, dwords, written: store, read: !store, formatted: false, atomic: name.starts_with("image_atomic"), table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false }),
             };
             let samp = if name.starts_with("image_sample") || name.starts_with("image_gather4") || name == "image_get_lod" {
                 let sb = ins.mimg_ssamp();
                 let sd = (0..4).map(|k| st.get(sb + k)).collect();
-                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0 }))
+                Some(plan.resource(Resource { kind: ResKind::Sampler, dwords: sd, written: false, read: false, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false }))
             } else {
                 None
             };
@@ -1406,7 +1419,7 @@ fn step(st: &mut State, ins: &Inst, plan: &mut Plan, force: &HashSet<u32>, last:
             let dwords = vec![st.get(sa), st.get(sa + 1)];
             let store = name.starts_with("global_store") || name.starts_with("global_atomic");
             let atomic = name.starts_with("global_atomic");
-            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, proven_extent: extent, proven_index: 0 });
+            let r = plan.resource(Resource { kind: ResKind::Global, dwords, written: store, read: !store || atomic, formatted: false, atomic, table: None, extent: None, proven_extent: extent, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false });
             plan.inst_res.insert(ins.pc, (r, None));
         }
         _ => {}

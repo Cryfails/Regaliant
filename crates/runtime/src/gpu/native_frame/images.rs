@@ -3638,6 +3638,10 @@ impl NativeImages {
             let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
+            if s.dcc && !dcc_saved && dcc_clear.is_none() {
+                let rec = io.arena.gpu_image(t.base).map(|r| (r.vkformat, r.width, r.height, r.layers, r.levels, r.depth));
+                eprintln!("DCCDIAG base {:#x} fmt {:?} {}x{} lv{} ly{} d{} kind {:?} fill_over {:?} rec {:?} layout_ok {}", t.base, s.format, t.width, t.height, s.levels, s.layers, s.depth, io.arena.save_hole_at(t.base), s.layout.as_ref().ok().and_then(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64)), rec, s.layout.is_ok());
+            }
             let plan = Plan {
                 base: t.base,
                 format: s.format,

@@ -182,11 +182,15 @@ fn read_wait_inner(r10: u64, mut observed: Option<&mut DepthObservation>) {
 /// (the walk then does what it always did).
 fn live_wait(start: u64, len: u64) -> Option<u64> {
     use crate::gpu::native_frame::live::Wait;
-    crate::gpu::native_frame::live::wait_for_writers(start, len).map(|w| match w {
-        Wait::NoWriter => vis::NO_PENDING,
-        Wait::Done => vis::WAITED,
-        Wait::TimedOut => vis::TIMED_OUT,
-    })
+    match crate::gpu::native_frame::live::wait_for_writers(start, len) {
+        Some(Wait::NoWriter) => Some(vis::NO_PENDING),
+        Some(Wait::Done) => Some(vis::WAITED),
+        Some(Wait::TimedOut) => Some(vis::TIMED_OUT),
+        // A native boot without live consumers runs no GPU work, so no writer is pending, and the old executor's table
+        // (`exec::pending_writes`, which a native boot never fills) is not asked.
+        None if crate::gpu::native_frame::selected() => Some(vis::NO_PENDING),
+        None => None,
+    }
 }
 
 fn wait_result(ok: bool, waited: std::time::Duration) -> u64 {

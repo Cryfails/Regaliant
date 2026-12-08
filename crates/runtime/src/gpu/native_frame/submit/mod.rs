@@ -342,6 +342,8 @@ pub struct Spine {
     fatal: OnceLock<&'static str>,
     /// Live consumers record GPU work into the queues (`live::install`): a WRITE_DATA behind such work waits for it.
     live: AtomicBool,
+    /// What a live engine can say of a word a wait is stuck on (`set_wait_note`); read only when a wait reports.
+    wait_note: OnceLock<Box<dyn Fn(u64) -> String + Send + Sync>>,
 }
 
 fn warn_rows(what: &str) {
@@ -368,6 +370,7 @@ impl Spine {
             wseq: AtomicU64::new(0),
             fatal: OnceLock::new(),
             live: AtomicBool::new(false),
+            wait_note: OnceLock::new(),
         })
     }
 
@@ -375,6 +378,11 @@ impl Spine {
     /// effect rules that assumed no GPU work ahead of a WRITE_DATA take it into account.
     pub fn set_live(&self) {
         self.live.store(true, Ordering::Release);
+    }
+
+    /// A live engine's account of a word a wait is stuck on, for the wait's report line (a diagnosis: nothing decides by it).
+    pub fn set_wait_note(&self, f: Box<dyn Fn(u64) -> String + Send + Sync>) {
+        let _ = self.wait_note.set(f);
     }
 
     pub fn cfg(&self) -> &Cfg {
@@ -1345,7 +1353,7 @@ impl Spine {
                     next_report += self.cfg.report;
                     facts.cycle = self.in_cycle(slot);
                     warn_rows(&format!(
-                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} history={} cycle={}",
+                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} history={} cycle={}{}",
                         (now - start).as_millis(),
                         req.addr,
                         req.func,
@@ -1353,7 +1361,8 @@ impl Spine {
                         req.mask,
                         p.mask,
                         history_any,
-                        facts.cycle
+                        facts.cycle,
+                        self.wait_note.get().map_or(String::new(), |f| format!(" {}", f(req.addr)))
                     ));
                 }
                 // A reached batch can still be writing the word and recording its history.

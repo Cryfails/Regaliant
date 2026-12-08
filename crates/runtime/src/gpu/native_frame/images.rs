@@ -3859,6 +3859,10 @@ impl ImageStore for NativeImages {
         self.surfaces.get(&base).and_then(|e| e.last)
     }
 
+    fn held_ranges(&self) -> Vec<(u64, u64)> {
+        self.surfaces.values().filter_map(|e| e.range).collect()
+    }
+
     fn written_bases(&self) -> BTreeSet<u64> {
         self.session_written.clone()
     }

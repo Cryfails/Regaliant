@@ -17,7 +17,7 @@ use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,6 +53,52 @@ pub struct SavedStore {
     found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>, Option<Result<u64, &'static str>>), Result<Arc<GraphicsProgram>, &'static str>>>,
     /// `--run-all --lax-store`: the lax store, asked only after this store has no program for a dispatch (`lax_compute`).
     lax: Option<LaxStore>,
+    /// The live engine's miss log (`open_live`); None in a replay.
+    misses: Option<MissLog>,
+}
+
+/// A program the live store has no entry for is refused by name and logged once, with its key, for the next store build:
+/// nothing compiles in play (owner D171, G181). One line per (program, refusal name); the lookup of a program the store
+/// holds never reaches it. Cost of a miss: one lock and one set probe (a miss is a refusal, the rare path); a hit, none.
+#[derive(Default)]
+pub struct MissLog {
+    seen: Mutex<HashSet<(u8, u64, u64, u64, u64, &'static str)>>,
+    graphics: std::sync::atomic::AtomicU64,
+    compute: std::sync::atomic::AtomicU64,
+    /// The write-back marks of the key spec this process asks with (`DeviceFacts::marks`): a miss with it true may be the
+    /// spec mismatch (the stores were built with marks off), not a coverage gap.
+    marks: bool,
+}
+
+/// The most miss lines one process writes (the counts are kept without a limit).
+const MISS_LINES_MAX: u64 = 4000;
+
+impl MissLog {
+    /// Notes a refused graphics lookup; the first of its (program, name) logs.
+    fn graphics(&self, key: &GraphicsKey, name: &'static str) {
+        let id = (1, key.vertex, key.pixel.unwrap_or(0), key.key.unwrap_or(0), u64::from(key.instance_slot.map_or(0, |s| u16::from(s) + 1)) | u64::from(key.pixel.is_some()) << 16 | u64::from(key.key.is_some()) << 17 | u64::from(key.rt.is_some()) << 18, name);
+        if self.seen.lock().insert(id) && self.graphics.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_LINES_MAX {
+            let opt = |v: Option<u64>| v.map_or("none".to_string(), |v| format!("{v:016x}"));
+            crate::info!(
+                "NFRAME LIVE store_refused {name} graphics key={} vs={:016x} ps={} instance_slot={} rt={} spec_marks={}",
+                opt(key.key), key.vertex, opt(key.pixel), key.instance_slot.map_or("none".to_string(), |s| s.to_string()),
+                match key.rt { None => "none".to_string(), Some(Ok(k)) => format!("{k:016x}"), Some(Err(n)) => n.to_string() }, self.marks
+            );
+        }
+    }
+
+    /// Notes a refused compute lookup; the first of its (program, name) logs.
+    fn compute(&self, id: &ComputeId, name: &'static str) {
+        let at = (2, id.cs.get(), u64::from(id.spec.wave64), 0, 0, name);
+        if self.seen.lock().insert(at) && self.compute.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MISS_LINES_MAX {
+            crate::info!("NFRAME LIVE store_refused {name} compute id={:016x} wave64={} spec_marks={}", id.cs.get(), id.spec.wave64, self.marks);
+        }
+    }
+
+    /// (graphics programs, compute programs) refused so far, each once.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.graphics.load(std::sync::atomic::Ordering::Relaxed), self.compute.load(std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// The lax compute store of a save (`direct/store/lax.rs`): programs the strict translator or capture refused for a form, each
@@ -183,7 +229,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None, misses: None })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -201,7 +247,7 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: None })
     }
 
     /// Adds the lax store (`--run-all --lax-store`).
@@ -212,6 +258,15 @@ impl SavedStore {
     /// A miss (`store_miss`) of `id` by the name the build's lowering refused it with, when it did.
     fn named_miss(&self, id: &ComputeId, miss: &'static str) -> &'static str {
         named_miss(&self.compute_refused, id, miss)
+    }
+
+    /// The refusal of a compute lookup, named, and logged once per program in a live store.
+    fn refused(&self, id: &ComputeId, n: &'static str) -> &'static str {
+        let name = self.named_miss(id, n);
+        if let Some(log) = &self.misses {
+            log.compute(id, name);
+        }
+        name
     }
 }
 
@@ -229,20 +284,42 @@ impl SavedStore {
     /// compile. Vulkan is up (the shader-object device). Reads the store; writes nothing.
     pub fn open_live(root: &Path) -> Result<SavedStore, String> {
         let c = crate::gpu::vk::ctx();
+        // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
+        crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
+        super::stagedecode::set_whole_rt(false);
+        let t = std::time::Instant::now();
         let (store, keys) = NativeStore::load_shared_all(c, root)?;
         let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
-        crate::info!("live store {}: {} graphics keys, {} compute programs loaded, {} failed to load", root.display(), keys.graphics.len(), report.loaded, report.failed.len());
-        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), found: Mutex::new(BTreeMap::new()) })
+        crate::info!(
+            "live store {}: {} graphics keys, {} compute programs loaded, {} failed to load, {} ms (the whole store before the first flip)",
+            root.display(), keys.graphics.len(), report.loaded, report.failed.len(), t.elapsed().as_millis()
+        );
+        // The key spec this process asks the store with (a store miss is named with it: the saved stores were built with the
+        // write-back marks off, `replay_cli.rs`, and this process reads the old front end's switches for them, `stagedecode.rs`
+        // DeviceFacts::of_device: a miss while `marks` is true may be that mismatch, not a coverage gap, until lane nsrc lands).
+        let f = super::stagedecode::DeviceFacts::of_device();
+        crate::info!(
+            "NFRAME LIVE store key spec: marks={} marks_untouched={} touch_test={} marks_part={} marks_held={} barycentric={} subgroup_partitioned={} max_push={}",
+            f.marks, f.marks_untouched, f.touch_test, f.marks_part, f.marks_held, f.barycentric, f.subgroup_partitioned, f.max_push
+        );
+        let intern = crate::gpu::native_pass::direct::store::shared::intern;
+        let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
+        Ok(SavedStore { store, compute, shared: true, refusals: BTreeMap::new(), compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, misses: Some(MissLog { marks: f.marks, ..MissLog::default() }) })
+    }
+
+    /// The live miss log's counts (None: not a live store).
+    pub fn miss_counts(&self) -> Option<(u64, u64)> {
+        self.misses.as_ref().map(MissLog::counts)
     }
 }
 
 impl ComputeStore for SavedStore {
     fn compute(&self, id: &ComputeId) -> Result<CsProgram, &'static str> {
-        self.compute.compute(id).map_err(|n| self.named_miss(id, n))
+        self.compute.compute(id).map_err(|n| self.refused(id, n))
     }
 
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
-        self.compute.compute_for(id, specs, addresses).map_err(|n| self.named_miss(id, n))
+        self.compute.compute_for(id, specs, addresses).map_err(|n| self.refused(id, n))
     }
 }
 
@@ -327,6 +404,9 @@ impl ShaderStore for SavedStore {
             (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
         };
         let made = entry.and_then(program_of).map(Arc::new);
+        if let (Err(name), Some(log)) = (&made, &self.misses) {
+            log.graphics(key, name);
+        }
         self.found.lock().insert(k, made.clone());
         made
     }

@@ -1028,6 +1028,11 @@ pub trait ImageStore {
     fn begin_frame(&mut self, f: &FrameStart) {
         let _ = f;
     }
+    /// The guest memory `(start, bytes)` of every surface the store holds (the live write-watch probe counts CPU-written pages
+    /// under them: `wwprobe`). Empty by default.
+    fn held_ranges(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
     /// The surfaces (guest base) a command of an earlier frame of the session wrote, tried to write (fetched for writing), or
     /// a refused or skipped one would have written: the save's GPU texels (`Arena::gpu_image`) no longer hold their contents.
     /// Empty by default.

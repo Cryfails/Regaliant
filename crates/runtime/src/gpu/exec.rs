@@ -1138,11 +1138,21 @@ pub fn enabled() -> bool {
                 crate::info!("gpu: executing the GPU work on Vulkan");
                 super::reconv::check();
                 super::reconv::nan_check();
-                super::resident::init();
-                super::fe2::init();
-                super::resident::section_test_maybe();
-                super::resident::mixed_test_maybe();
-                super::resident::protect_test_maybe();
+                // (A native boot starts none of the old memory machinery: the live arena uses the game's memory in place,
+                // `native_frame::boot`.)
+                let resident_down = super::native_frame::boot::down(super::native_frame::boot::Old::Resident);
+                let fe2_down = super::native_frame::boot::down(super::native_frame::boot::Old::FrontEnd2);
+                if !resident_down {
+                    super::resident::init();
+                }
+                if !fe2_down {
+                    super::fe2::init();
+                }
+                if !resident_down {
+                    super::resident::section_test_maybe();
+                    super::resident::mixed_test_maybe();
+                    super::resident::protect_test_maybe();
+                }
                 true
             }
             Err(e) => {

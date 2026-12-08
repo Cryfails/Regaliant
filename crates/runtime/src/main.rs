@@ -2913,10 +2913,13 @@ This happens when other software takes that range. Restart the PC and try again.
     let pipe_dir = std::env::var("DS_PIPELINE_DIR").ok().filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     // A translator switch makes other SPIR-V under the same pipeline keys:
     // no pipeline store then unless one is named for the experiment.
-    match (pipe_dir, gpu::trcache::translator_switch()) {
-        (Some(d), _) => gpu::pcache::set_dir(cache_root.join(d)),
-        (None, Some(v)) => info!("pipeline store: off while {v} is set (DS_PIPELINE_DIR=<name> keeps one)"),
-        (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
+    // (A native boot, `DS_NATIVE_FRAME=1`, never opens the old pipeline store: the native store stands in, `native_frame::boot`.)
+    if !gpu::native_frame::boot::down(gpu::native_frame::boot::Old::PipelineCache) {
+        match (pipe_dir, gpu::trcache::translator_switch()) {
+            (Some(d), _) => gpu::pcache::set_dir(cache_root.join(d)),
+            (None, Some(v)) => info!("pipeline store: off while {v} is set (DS_PIPELINE_DIR=<name> keeps one)"),
+            (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
+        }
     }
     if !cfg.headless {
         if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {

@@ -1529,12 +1529,6 @@ pub struct SeamCompute {
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
-    /// Ranges asked of the walk by the last call, for `take_wants`.
-    wants: Vec<GuestRange>,
-    /// The command the asks below belong to.
-    asking: Option<At>,
-    /// The refused addresses already asked for in that command.
-    asked: Vec<u64>,
     /// A live engine's consumer (`live.rs`): the arena is the guard of what a dispatch wrote (its pending-write table), so
     /// the written and stale sets of a replay are not kept.
     live: bool,
@@ -1550,7 +1544,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), wants: Vec::new(), asking: None, asked: Vec::new(), live: false }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), live: false }
     }
 
     /// A live engine's consumer: as [`SeamCompute::new`], with the arena as the guard of dispatch writes.
@@ -2838,9 +2832,10 @@ impl VkGpu {
         VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), host_ring: None, host_at: 0, zero: None }
     }
 
-    /// Whether a block of `bytes` fits in what is left of the ring.
+    /// Whether a block of `bytes` fits in what is left of the rings a dispatch fills: the device ring (`upload`), the host ring of
+    /// the blocks the resolver completes (`upload_resolved`) and, below half full, the resolver's job and argument rings.
     pub(super) fn fits(&self, bytes: u64) -> bool {
-        self.at.next_multiple_of(SGPR_ALIGN) + bytes <= SGPR_RING_BYTES
+        self.at.next_multiple_of(SGPR_ALIGN) + bytes <= SGPR_RING_BYTES && self.host_at.next_multiple_of(SGPR_ALIGN) + bytes <= SGPR_RING_BYTES && !self.resolver.pressed()
     }
 
     fn ring(&mut self) -> Result<vk::Buffer, &'static str> {

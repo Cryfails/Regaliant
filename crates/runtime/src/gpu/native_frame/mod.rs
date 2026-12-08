@@ -19,6 +19,7 @@
 //! Rows (the NFRAME rows, once per armed NPASS window, token order append-only, lane T scores
 //! them): see `render_rows`.
 
+pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
@@ -57,6 +58,7 @@ pub mod submit;
 pub mod targets;
 pub mod trace;
 pub(crate) mod worker;
+pub mod wwprobe;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};

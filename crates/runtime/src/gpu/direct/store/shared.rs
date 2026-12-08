@@ -576,7 +576,22 @@ impl KeyList {
             let list = Self::read(root, name)?;
             all.graphics.extend(list.graphics);
             all.compute.extend(list.compute);
+            // A program the build refused by name keeps that name for its misses; two lists that name it differently drop it
+            // (a lookup then stays `store_miss`: no guess between two refusals), as one build's own list does.
+            all.ambiguous.extend(list.ambiguous);
+            for (id, why) in list.refused {
+                match all.refused.get(&id) {
+                    Some(have) if *have != why => {
+                        all.ambiguous.insert(id);
+                    }
+                    _ => {
+                        all.refused.insert(id, why);
+                    }
+                }
+            }
         }
+        let ambiguous = all.ambiguous.clone();
+        all.refused.retain(|id, _| !ambiguous.contains(id));
         Ok(all)
     }
 

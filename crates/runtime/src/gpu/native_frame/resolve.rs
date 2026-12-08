@@ -557,6 +557,12 @@ impl Resolver {
         }
     }
 
+    /// Whether more than half of a ring this lane fills is used (a live engine wraps its rings together, once every batch that
+    /// reads them is done: `live::LiveGpu::reserve`). Two compares.
+    pub fn pressed(&self) -> bool {
+        self.args_at > ARGS_RING_BYTES / 2 || self.at > BUFFER_BYTES / 2
+    }
+
     /// A place for `bytes` of indirect arguments in the frame's ring: (buffer, byte offset, device address of the place). A place
     /// is used once in a frame, so no earlier command reads what a later job writes. The offset is a multiple of 16 (Vulkan
     /// needs 4 for an indirect offset and a count offset).

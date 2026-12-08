@@ -1134,7 +1134,9 @@ fn init_inner() -> Result<(), String> {
         // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
-        let store_off = if tool {
+        // (A native boot has no old pipeline store: no identity, no binaries mode, no pipeline binaries, `native_frame::boot`.)
+        let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
+        let store_off = if tool || native_boot {
             None
         } else {
             crate::gpu::pcache::set_identity(&device_name, &cache_id);
@@ -1143,7 +1145,7 @@ fn init_inner() -> Result<(), String> {
         if let Some(why) = &store_off {
             crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");
         }
-        let want_pbins = !tool && pipeline_binaries();
+        let want_pbins = !tool && !native_boot && pipeline_binaries();
         let pbins = want_pbins && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
         if want_pbins && store_off.is_none() && !pbins {
             crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");

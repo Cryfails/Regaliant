@@ -37,6 +37,7 @@ pub mod copyproof;
 pub mod fillproof;
 mod guest;
 pub mod imagelife;
+pub mod flipstats;
 pub mod gputime;
 pub mod lockstat;
 pub mod images;
@@ -759,6 +760,10 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         Ok(spine) => reader.attach_spine(spine),
         Err(n) => reader.spine_error = Some(n),
     }
+    // The reader is an engine thread of its queue: its blocked time and its CPU time are booked to the queue (`flipstats`).
+    if let Some((_, slot)) = &reader.spine {
+        flipstats::register_thread(flipstats::reader_role(*slot));
+    }
     let mut cs = compute::ComputeBook::live();
     cs.spine = reader.spine.clone();
     reader.cs = Some(cs);
@@ -779,7 +784,10 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
                 if let Some(b) = g.pop_front() {
                     break b;
                 }
+                // (The reader has nothing to take: idle, booked by site and queue.)
+                let idle = std::time::Instant::now();
                 q.cv.wait(&mut g);
+                flipstats::blocked_since(flipstats::SITE_FEED_IDLE, idle);
             }
         };
         if batch.ctl.is_none() {

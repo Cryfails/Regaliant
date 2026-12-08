@@ -586,7 +586,7 @@ impl Spine {
         self.wake.1.notify_all();
     }
 
-    fn wait_wake(&self, site: usize, d: Duration) {
+    fn wait_wake(&self, site: usize, fsite: usize, d: Duration) {
         let t = Instant::now();
         {
             let mut g = self.wake.0.lock();
@@ -596,6 +596,8 @@ impl Spine {
         // The time a calling thread spends blocked, by site (two relaxed adds; the clock is read here because the thread blocks anyway).
         self.wait_ns[site].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.wait_n[site].fetch_add(1, Ordering::Relaxed);
+        // (And by thread role, for the engine's per-flip statistics.)
+        super::flipstats::blocked(fsite, t.elapsed().as_nanos() as u64);
     }
 
     /// The blocking the spine did so far, by site: (name, blocking calls, nanoseconds blocked). A site is one place a thread of the engine
@@ -742,7 +744,7 @@ impl Spine {
             if self.host.shutting_down() || start.elapsed() >= self.cfg.gpu_stall {
                 return Err(Stop(name::WAIT_NATIVE_LABEL));
             }
-            self.wait_wake(SITE_AT_FLIP, Duration::from_millis(1));
+            self.wait_wake(SITE_AT_FLIP, super::flipstats::SITE_AT_FLIP, Duration::from_millis(1));
         }
         Ok(last)
     }
@@ -1014,12 +1016,17 @@ impl Spine {
     /// Holds the calling thread (not the queue's reader) until batch `value` of `slot` is done and its effects are
     /// published, at most `timeout`. True: done. Does not submit: ask for that first (`request_flush`).
     pub fn wait_done(&self, slot: usize, value: u64, timeout: Duration) -> bool {
+        self.wait_done_at(slot, value, timeout, super::flipstats::SITE_DONE_OTHER)
+    }
+
+    /// [`Spine::wait_done`], with the `flipstats` site the blocked time is booked at (who is waiting: the draw ring, a CPU read, other).
+    pub fn wait_done_at(&self, slot: usize, value: u64, timeout: Duration, fsite: usize) -> bool {
         let start = Instant::now();
         while self.done_a[slot].load(Ordering::Acquire) < value {
             if self.fatal.get().is_some() || self.host.shutting_down() || start.elapsed() >= timeout {
                 return false;
             }
-            self.wait_wake(SITE_DONE, Duration::from_micros(500));
+            self.wait_wake(SITE_DONE, fsite, Duration::from_micros(500));
         }
         true
     }
@@ -1070,7 +1077,7 @@ impl Spine {
                 return Err(Stop(name::RING_FULL_TIMEOUT));
             }
             drop(q);
-            self.wait_wake(SITE_RING_FULL, Duration::from_millis(1));
+            self.wait_wake(SITE_RING_FULL, super::flipstats::SITE_RING_FULL, Duration::from_millis(1));
         }
     }
 
@@ -1428,7 +1435,7 @@ impl Spine {
             if self.host.shutting_down() || started.elapsed() >= self.cfg.gpu_stall {
                 return Err(Stop(name::WAIT_NATIVE_LABEL));
             }
-            self.wait_wake(SITE_CPU_READ, Duration::from_micros(500));
+            self.wait_wake(SITE_CPU_READ, super::flipstats::SITE_CPU_READ, Duration::from_micros(500));
         }
         Ok(())
     }
@@ -1626,7 +1633,7 @@ impl Spine {
             if spins < 200 {
                 self.host.pause(spins);
             } else {
-                self.wait_wake(SITE_LABEL, Duration::from_micros(500));
+                self.wait_wake(SITE_LABEL, super::flipstats::SITE_LABEL, Duration::from_micros(500));
             }
             spins = spins.wrapping_add(1);
         };
@@ -1723,7 +1730,10 @@ pub fn global() -> Result<Arc<Spine>, &'static str> {
             let backend = device::VkBackend::new()?;
             let spine = Spine::new(Arc::new(backend), Arc::new(super::effects::LiveHost::new()), Cfg::default());
             let s = spine.clone();
-            if crate::thread::spawn_host("nframe-complete", 1 << 20, Box::new(move || s.run())).is_err() {
+            if crate::thread::spawn_host("nframe-complete", 1 << 20, Box::new(move || {
+                super::flipstats::set_role(super::flipstats::ROLE_OTHER);
+                s.run()
+            })).is_err() {
                 return Err(name::STOP_DEVICE_SETUP);
             }
             Ok(spine)

@@ -451,9 +451,9 @@ pub trait CmdOps: Send + Sync {
     /// Before a CP operation executes: every earlier command has completed and its writes are available to the transfer
     /// and to the host, so a CP write that is a label cannot be seen by the game ahead of the work it follows.
     fn barrier_cp(&self, cb: vk::CommandBuffer);
-    /// A batch of queue `slot` begins (`end` false: its first command) or ends (`end` true: its last, after the images went home) in `cb`:
-    /// the GPU time probe of a measuring boot writes a timestamp (`gputime`). Nothing by default.
-    fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool) {}
+    /// A batch of queue `slot` begins (`end` false: its first command; it completes at timeline value `value`) or ends (`end` true: its last,
+    /// after the images went home; `value` is not used) in `cb`: the engine's GPU timer writes a timestamp (`gputime`). Nothing by default.
+    fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool, _value: u64) {}
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
     /// The images a closing batch returns to their home layout (`imagelife`), in one call.
     fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
@@ -475,8 +475,8 @@ pub trait CmdOps: Send + Sync {
 pub struct VkOps;
 
 impl CmdOps for VkOps {
-    fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool) {
-        super::gputime::stamp(slot, cb, end);
+    fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
+        super::gputime::stamp(slot, cb, end, value);
     }
 
     fn barrier_all(&self, cb: vk::CommandBuffer) {
@@ -599,8 +599,8 @@ impl SpineRecorder {
             // VUID-vkEndCommandBuffer-commandBuffer-00060, "there must not be an active render pass instance".)
             l.close_if(cb);
             a.life().close_batch(slot, cb);
-            // (The GPU time probe's end stamp is the batch's last command; a no-op unless a measuring boot asked for it.)
-            o.gpu_stamp(slot, cb, true);
+            // (The GPU timer's end stamp is the batch's last command.)
+            o.gpu_stamp(slot, cb, true, 0);
         }));
         SpineRecorder {
             spine,
@@ -634,7 +634,7 @@ impl SpineRecorder {
                 self.cb = vk::CommandBuffer::from_raw(raw);
                 if fresh {
                     self.ops.barrier_all(self.cb);
-                    self.ops.gpu_stamp(self.slot, self.cb, false);
+                    self.ops.gpu_stamp(self.slot, self.cb, false, self.spine.open_value(self.slot));
                     self.hazards.reset();
                     self.unbounded_owed = false;
                     self.recording += 1;
@@ -1734,14 +1734,17 @@ impl LiveShared {
     /// keeps its ranges. True: there were some. One write take of the book, the word book's flip inside it (a publish is atomic
     /// against it).
     fn flip(&self) -> bool {
-        let mut b = self.book.write();
-        let had = b.unknown > 0;
-        b.unknown = 0;
-        b.why.clear();
-        b.first = None;
-        b.clear_log();
-        self.words.flip();
-        note_flip_cost(self.book.stats.wait_us_total());
+        let had = {
+            let mut b = self.book.write();
+            let had = b.unknown > 0;
+            b.unknown = 0;
+            b.why.clear();
+            b.first = None;
+            b.clear_log();
+            self.words.flip();
+            had
+        };
+        note_flip_stats();
         had
     }
 
@@ -1946,9 +1949,9 @@ impl LiveShared {
         self.book_ring(fed, None, None, &[], slot, None, 0, None, "cp_copy_of_unrun_source", true);
     }
 
-    /// The `NFRAME LIVE LOCKS` row: the short locks that replaced the world lock, what each queue's calls cost, and what the engine refused
-    /// or deferred for being a shared engine. `world_takes` is 0 by construction (there is no world lock). The hold times are sampled one
-    /// take in 64, only with `DS_LIVE_COSTS=1` (`lockstat`); the rest is counted always.
+    /// The `NFRAME LIVE LOCKS` row: the short locks that replaced the world lock, what each queue's calls count, and what the engine refused
+    /// or deferred for being a shared engine. `world_takes` is 0 by construction (there is no world lock). All of it is counted always (a take
+    /// is one relaxed add; the waits are timed where a thread blocks anyway, `flipstats`).
     fn locks_row(&self) -> String {
         let flips = self.counts.flips.load(Ordering::Relaxed);
         let flip_us = self.counts.flip_us.load(Ordering::Relaxed);
@@ -1958,27 +1961,23 @@ impl LiveShared {
         for s in 0..MAX_QUEUES {
             let n = self.counts.calls[s].load(Ordering::Relaxed);
             if n != 0 {
-                rec.push_str(&format!(" rec_calls_q{s}={n} rec_ms_q{s}={}", self.counts.call_us[s].load(Ordering::Relaxed) / 1000));
+                rec.push_str(&format!(" rec_calls_q{s}={n}"));
             }
         }
         format!(
-            "NFRAME LIVE LOCKS world_takes=0 {} {} {} flips={flips} flip_ms_mean={flip_ms_mean:.3}{rec} surface_reshape_in_use={} ebr_deferred={} draw_lanes_made={} timing={}",
+            "NFRAME LIVE LOCKS world_takes=0 {} {} {} flips={flips} flip_ms_mean={flip_ms_mean:.3}{rec} surface_reshape_in_use={} ebr_deferred={} draw_lanes_made={}",
             st.img.text("img"),
             st.book_r.text("book_r"),
             st.book_w.text("book_w"),
             lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed),
             lockstat::EBR_DEFERRED.load(Ordering::Relaxed),
-            self.counts.draw_lanes.load(Ordering::Relaxed),
-            u8::from(lockstat::timing())
+            self.counts.draw_lanes.load(Ordering::Relaxed)
         )
     }
 
-    /// One consumer call's time on its queue (two clock reads a call, only with `DS_LIVE_COSTS=1`).
-    fn call_time(&self, slot: usize, t: Option<std::time::Instant>) {
+    /// One consumer call of the queue (one relaxed add; no clock is read for it).
+    fn call_time(&self, slot: usize) {
         self.counts.calls[slot].fetch_add(1, Ordering::Relaxed);
-        if let Some(t) = t {
-            self.counts.call_us[slot].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
     }
 }
 
@@ -2495,7 +2494,6 @@ unsafe impl Send for LiveDispatch {}
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         let sh = self.shared.clone();
-        let clock = lockstat::timing().then(std::time::Instant::now);
         let _call = InCall::new(&sh.flight, self.slot);
         if self.gfx {
             // (L4: a dispatch on the gfx queue ends the open rendering instance and drops the draw lane's batch state first.)
@@ -2523,14 +2521,12 @@ impl DispatchSink for LiveDispatch {
             Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
         };
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
-        sh.call_time(self.slot, clock);
-        flip_cost_dispatch(clock);
+        sh.call_time(self.slot);
         verdict
     }
 
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let sh = self.shared.clone();
-        let clock = lockstat::timing().then(std::time::Instant::now);
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
@@ -2541,7 +2537,7 @@ impl DispatchSink for LiveDispatch {
         }
         self.images.finish(false);
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
-        sh.call_time(self.slot, clock);
+        sh.call_time(self.slot);
     }
 }
 
@@ -2578,7 +2574,6 @@ impl CommandHook for LiveDraws {
         }
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         let sh = self.shared.clone();
-        let clock = lockstat::timing().then(std::time::Instant::now);
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
@@ -2631,8 +2626,7 @@ impl CommandHook for LiveDraws {
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
         self.images.finish(group_open);
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(&at), 0, holes.1, fallback, skipped);
-        sh.call_time(self.slot, clock);
-        flip_cost_draw(clock);
+        sh.call_time(self.slot);
     }
 }
 
@@ -3124,6 +3118,7 @@ impl Hooks {
             let ok = (self.catch_up)(stall);
             self.caught_waits.fetch_add(1, Ordering::Relaxed);
             self.caught_us.fetch_add(c.elapsed().as_micros() as u64, Ordering::Relaxed);
+            super::flipstats::blocked_since(super::flipstats::SITE_HOOK_CATCH_UP, c);
             if !ok {
                 self.behind.fetch_add(1, Ordering::Relaxed);
                 return Wait::ReaderBehind;
@@ -3137,9 +3132,11 @@ impl Hooks {
             for &(slot, _) in &writers {
                 self.spine.request_flush(slot);
             }
-            let ok = writers.iter().all(|&(slot, value)| self.spine.wait_done(slot, value, stall.saturating_sub(t.elapsed())));
+            let ok = writers.iter().all(|&(slot, value)| self.spine.wait_done_at(slot, value, stall.saturating_sub(t.elapsed()), super::flipstats::SITE_DONE_READBACK));
             self.waits.fetch_add(1, Ordering::Relaxed);
             self.waited_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            // (The whole wait for the writers of the range; the time the spine blocked inside it is also booked, by site, as `batch_done_readback`.)
+            super::flipstats::blocked_since(super::flipstats::SITE_HOOK_WAIT, t);
             if !ok {
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
                 return Wait::TimedOut;
@@ -3302,141 +3299,21 @@ fn end_session(report: &str) -> ! {
 /// The live store (its miss log counts go on the status row).
 static STORE: OnceLock<Arc<super::savedstore::SavedStore>> = OnceLock::new();
 
-/// What one gfx flip cost (G307 item 4, G315): the reader's time in its draws and in its dispatches (the waits for the short locks
-/// included), the time every queue waited for the image store's and the book's locks, the time since the flip before, the GPU time the
-/// batches of the graphics queue and of the other queues took (`gputime`), and the CPU time of the whole process.
-#[derive(Clone, Copy)]
-struct FlipCost {
-    draw_ns: u64,
-    dispatch_ns: u64,
-    lock_wait_us: u64,
-    interval_us: u64,
-    gpu_gfx_ns: u64,
-    gpu_other_ns: u64,
-    cpu_us: u64,
-}
-
-/// What the last flip saw (the counters below are running totals; a flip's cost is the difference).
-#[derive(Default)]
-struct FlipLast {
-    at: Option<std::time::Instant>,
-    lock_wait_us: u64,
-    gpu: (u64, u64),
-    cpu_us: u64,
-}
-
-/// The flips' costs (the most `COST_CAP`) and what the last flip saw. Only filled with `DS_LIVE_COSTS=1` (`lockstat::timing`).
-static FLIP_COSTS: Mutex<(Vec<FlipCost>, FlipLast)> = Mutex::new((Vec::new(), FlipLast { at: None, lock_wait_us: 0, gpu: (0, 0), cpu_us: 0 }));
-const COST_CAP: usize = 1 << 15;
-
-/// The gfx reader's time in the draw hook and in its dispatches since the last flip (ns), taken at the flip into `FLIP_COSTS`.
-static FLIP_DRAW_NS: AtomicU64 = AtomicU64::new(0);
-static FLIP_DISPATCH_NS: AtomicU64 = AtomicU64::new(0);
-
-/// A draw hook call's time (the clock is read only when the timing is on: `lockstat::timing`).
-#[inline]
-fn flip_cost_draw(t: Option<std::time::Instant>) {
-    if let Some(t) = t {
-        FLIP_DRAW_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+/// At the gfx queue's flip: the batches the device finished are read (`gputime::drain`, never a wait) and the flip's numbers go into the
+/// engine's statistics (`flipstats`). One leaf lock and about a microsecond (see `flipstats`).
+fn note_flip_stats() {
+    let mut gpu = Vec::new();
+    if let Some(h) = HOOKS.get() {
+        super::gputime::drain(&h.spine, &mut gpu);
     }
+    super::flipstats::flip(std::time::Instant::now(), &gpu);
 }
 
-/// A dispatch call's time.
-#[inline]
-fn flip_cost_dispatch(t: Option<std::time::Instant>) {
-    if let Some(t) = t {
-        FLIP_DISPATCH_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-}
-
-/// The CPU time (kernel plus user) every thread of the process has used so far, in microseconds: the whole process, the game's threads and
-/// the engine's alike (Win32 GetProcessTimes; its counts are in 100 ns units and advance in clock ticks, so a single flip's difference is
-/// coarse, the mean over many flips is exact). 0 when the call fails.
-fn process_cpu_us() -> u64 {
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetCurrentProcess, GetProcessTimes},
-    };
-    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: the four out-pointers name live locals; the pseudo-handle of the current process needs no close.
-    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } != 0;
-    let count = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-    if ok { (count(kernel) + count(user)) / 10 } else { 0 }
-}
-
-/// At the gfx queue's flip, with the time every queue has waited for the short locks so far: the batches the device finished are read
-/// (`gputime::drain`), a few relaxed loads and swaps, two clock reads, one system call and one push under a leaf lock. Nothing when the
-/// timing is off.
-fn note_flip_cost(wait: u64) {
-    if !lockstat::timing() {
-        return;
-    }
-    super::gputime::drain();
-    let now = std::time::Instant::now();
-    let (draw_ns, dispatch_ns) = (FLIP_DRAW_NS.swap(0, Ordering::Relaxed), FLIP_DISPATCH_NS.swap(0, Ordering::Relaxed));
-    let gpu = super::gputime::totals();
-    let cpu = process_cpu_us();
-    let mut g = FLIP_COSTS.lock();
-    let last = &mut g.1;
-    let c = FlipCost {
-        draw_ns,
-        dispatch_ns,
-        lock_wait_us: wait.saturating_sub(last.lock_wait_us),
-        interval_us: last.at.map_or(0, |t| now.duration_since(t).as_micros() as u64),
-        gpu_gfx_ns: gpu.0.saturating_sub(last.gpu.0),
-        gpu_other_ns: gpu.1.saturating_sub(last.gpu.1),
-        cpu_us: if last.at.is_some() { cpu.saturating_sub(last.cpu_us) } else { 0 },
-    };
-    *last = FlipLast { at: Some(now), lock_wait_us: wait, gpu, cpu_us: cpu };
-    if g.0.len() < COST_CAP {
-        g.0.push(c);
-    }
-}
-
-/// (mean, median, p99) of `v` (unsorted); zeros for none.
-fn stats3(mut v: Vec<u64>) -> (f64, u64, u64) {
-    if v.is_empty() {
-        return (0.0, 0, 0);
-    }
-    v.sort_unstable();
-    let mean = v.iter().sum::<u64>() as f64 / v.len() as f64;
-    (mean, v[v.len() / 2], v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)])
-}
-
-/// The cost per flip row part (RPERF-G307 item 4, G315): CPU ms per flip of the draws and of the dispatches (mean, p99), the whole process's
-/// CPU ms per flip (mean), the GPU ms per flip of the graphics queue's batches and of the other queues' (mean, p99; a queue's batches are
-/// timed on their own, queues overlap), the short-lock wait per flip, the flip interval, and every place a thread blocks for the device or
-/// another queue (`Spine::wait_sites`: blocking calls and ms blocked per flip). The per-flip fields exist only with `DS_LIVE_COSTS=1`
-/// (`costs=off` says so); the blocking counts are always kept.
+/// The speed row part (RPERF-G315): per gfx flip, the flip interval, the GPU time per queue, each engine thread's busy time, the time blocked
+/// at every site (calls and ms per flip, mean and p99, by thread role), and the CPU time per flip of the process and of each engine thread.
+/// Always kept (`flipstats`, `gputime`).
 fn cost_row() -> String {
-    let flips = crate::gpu::FRAMES.load(Ordering::Relaxed).max(1) as f64;
-    let waits: String = HOOKS
-        .get()
-        .map(|h| h.spine.wait_sites().iter().map(|&(n, c, ns)| format!(" wait_{n}_calls_per_flip={:.3} wait_{n}_ms_per_flip={:.3}", c as f64 / flips, ns as f64 / 1e6 / flips)).collect())
-        .unwrap_or_default();
-    if !lockstat::timing() {
-        return format!("costs=off {}{waits}", super::gputime::row());
-    }
-    let g = FLIP_COSTS.lock();
-    let n = g.0.len();
-    let ms = |v: Vec<u64>, per: f64| {
-        let (mean, _, p99) = stats3(v);
-        (mean / per, p99 as f64 / per)
-    };
-    let (dm, dp) = ms(g.0.iter().map(|c| c.draw_ns).collect(), 1e6);
-    let (sm, sp) = ms(g.0.iter().map(|c| c.dispatch_ns).collect(), 1e6);
-    let (wm, wp) = ms(g.0.iter().map(|c| c.lock_wait_us).collect(), 1e3);
-    let (gm, gp) = ms(g.0.iter().map(|c| c.gpu_gfx_ns).collect(), 1e6);
-    let (om, op) = ms(g.0.iter().map(|c| c.gpu_other_ns).collect(), 1e6);
-    let (cm, _) = ms(g.0.iter().map(|c| c.cpu_us).collect(), 1e3);
-    let (_, imed, ip99) = stats3(g.0.iter().skip(1).map(|c| c.interval_us).collect());
-    format!(
-        "costs=on flips_costed={n} draw_ms_per_flip_mean={dm:.3} draw_ms_per_flip_p99={dp:.3} dispatch_ms_per_flip_mean={sm:.3} dispatch_ms_per_flip_p99={sp:.3} process_cpu_ms_per_flip_mean={cm:.3} gpu_gfx_ms_per_flip_mean={gm:.3} gpu_gfx_ms_per_flip_p99={gp:.3} gpu_other_ms_per_flip_mean={om:.3} gpu_other_ms_per_flip_p99={op:.3} {} lock_wait_ms_per_flip_mean={wm:.3} lock_wait_ms_per_flip_p99={wp:.3} flip_interval_ms_median={:.3} flip_interval_ms_p99={:.3}{waits}",
-        super::gputime::row(),
-        imed as f64 / 1e3,
-        ip99 as f64 / 1e3
-    )
+    format!("costs=always {} {}", super::gputime::row(), super::flipstats::row())
 }
 
 /// The `NFRAME LIVE LOCKS` status row, once the engine is installed.

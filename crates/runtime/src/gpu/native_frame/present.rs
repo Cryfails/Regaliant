@@ -103,7 +103,9 @@ impl Mailbox {
             if s.closed {
                 return None;
             }
+            let idle = std::time::Instant::now();
             self.cv.wait(&mut s);
+            super::flipstats::blocked_since(super::flipstats::SITE_PRESENT_MAILBOX_IDLE, idle);
         }
     }
 

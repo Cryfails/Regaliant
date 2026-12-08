@@ -130,7 +130,7 @@ impl Timeline for SpineTimeline {
         if self.spine.flush(self.slot).is_err() {
             return false;
         }
-        self.spine.wait_done(self.slot, value, self.spine.cfg().gpu_stall)
+        self.spine.wait_done_at(self.slot, value, self.spine.cfg().gpu_stall, super::flipstats::SITE_DONE_DRAW_RING)
     }
 }
 

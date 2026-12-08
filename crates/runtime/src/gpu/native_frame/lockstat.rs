@@ -2,20 +2,15 @@
 //! of in-flight consumer calls (`Flight`). The world lock these replace was counted by `world_takes` and `world_wait_ms`; the same
 //! numbers are kept per lock so the boot row says where a wait is.
 //!
-//! Cost. A take is one relaxed add, plus a `try_lock` first: only a take that finds the lock held reads the clock (the wait). The
-//! HOLD time is sampled, one take in 64 (two clock reads, about 1 ns a take on average), and a consumer call's time costs two clock reads
-//! a call; both are OFF unless the measuring boot sets `DS_LIVE_COSTS=1` (one cached bool read per take when off). The
-//! row prints the sampled hold scaled by the take count (an estimate, said so by the field name `hold_ms_est`). The same switch turns on the
-//! per-flip cost vector, the per-call clock reads and the GPU timestamps (`gputime`): the instruments of a measuring boot, not of play.
+//! Cost. A take is one relaxed add, plus a `try_lock` first: only a take that finds the lock held reads the clock (the wait), and that wait is
+//! booked by site and thread role in `flipstats`. Nothing else reads a clock (the hold-time sampler and the per-call clocks of the first
+//! measuring rounds were test instruments and are gone).
 
 use super::submit::MAX_QUEUES;
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
-
-/// One take in this many has its hold time measured (when the switch is on).
-const SAMPLE: u64 = 64;
 
 /// Lock order (a test build checks it): a queue's recorder first, then the image store or the book, never both nested, then the leaf locks
 /// (arena, word book, image life, bindless table, ring). A thread that takes the image store or the book while holding one of them panics.
@@ -37,54 +32,43 @@ fn nest_leave() {
     HELD.with(|h| h.set(h.get().saturating_sub(1)));
 }
 
-/// Whether the cost instruments are on: `DS_LIVE_COSTS=1` (read once). OFF by default: the engine's shipping path then reads no clock
-/// for them and records no timestamp (what is counted always is one relaxed add per take or per wait, and the flips).
-pub fn timing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LIVE_COSTS").is_ok_and(|v| v.trim() == "1"))
-}
-
 /// The counters of one lock.
-#[derive(Default)]
 pub struct Stat {
     takes: AtomicU64,
     contended: AtomicU64,
     wait_us: AtomicU64,
-    /// Sampled holds: their number, their total time and the longest.
-    samples: AtomicU64,
-    hold_us: AtomicU64,
-    hold_max_us: AtomicU64,
+    /// The `flipstats` site a wait for this lock is booked at.
+    site: usize,
+}
+
+impl Default for Stat {
+    fn default() -> Stat {
+        Stat::new(super::flipstats::SITE_IMG_LOCK)
+    }
 }
 
 impl Stat {
-    pub const fn new() -> Stat {
-        Stat { takes: AtomicU64::new(0), contended: AtomicU64::new(0), wait_us: AtomicU64::new(0), samples: AtomicU64::new(0), hold_us: AtomicU64::new(0), hold_max_us: AtomicU64::new(0) }
+    pub const fn new(site: usize) -> Stat {
+        Stat { takes: AtomicU64::new(0), contended: AtomicU64::new(0), wait_us: AtomicU64::new(0), site }
     }
 
-    /// A take is counted; returns the clock when this take is one whose hold is measured.
+    /// A take is counted.
     #[inline]
-    fn begin(&self) -> Option<Instant> {
+    fn begin(&self) {
         #[cfg(test)]
         nest_enter();
-        let n = self.takes.fetch_add(1, Ordering::Relaxed);
-        (n % SAMPLE == 0 && timing()).then(Instant::now)
+        self.takes.fetch_add(1, Ordering::Relaxed);
     }
 
     fn waited(&self, t: Instant) {
-        let us = t.elapsed().as_micros() as u64;
+        let ns = t.elapsed().as_nanos() as u64;
         self.contended.fetch_add(1, Ordering::Relaxed);
-        self.wait_us.fetch_add(us, Ordering::Relaxed);
-    }
-
-    fn held(&self, t: Instant) {
-        let us = t.elapsed().as_micros() as u64;
-        self.samples.fetch_add(1, Ordering::Relaxed);
-        self.hold_us.fetch_add(us, Ordering::Relaxed);
-        self.hold_max_us.fetch_max(us, Ordering::Relaxed);
+        self.wait_us.fetch_add(ns / 1000, Ordering::Relaxed);
+        super::flipstats::blocked(self.site, ns);
     }
 
     pub fn mutex<'a, T>(&'a self, m: &'a Mutex<T>) -> Timed<'a, MutexGuard<'a, T>> {
-        let t = self.begin();
+        self.begin();
         let g = match m.try_lock() {
             Some(g) => g,
             None => {
@@ -94,11 +78,11 @@ impl Stat {
                 g
             }
         };
-        Timed { g, stat: self, t }
+        Timed { g, _stat: std::marker::PhantomData }
     }
 
     pub fn read<'a, T>(&'a self, l: &'a RwLock<T>) -> Timed<'a, RwLockReadGuard<'a, T>> {
-        let t = self.begin();
+        self.begin();
         let g = match l.try_read() {
             Some(g) => g,
             None => {
@@ -108,11 +92,11 @@ impl Stat {
                 g
             }
         };
-        Timed { g, stat: self, t }
+        Timed { g, _stat: std::marker::PhantomData }
     }
 
     pub fn write<'a, T>(&'a self, l: &'a RwLock<T>) -> Timed<'a, RwLockWriteGuard<'a, T>> {
-        let t = self.begin();
+        self.begin();
         let g = match l.try_write() {
             Some(g) => g,
             None => {
@@ -122,18 +106,16 @@ impl Stat {
                 g
             }
         };
-        Timed { g, stat: self, t }
+        Timed { g, _stat: std::marker::PhantomData }
     }
 
-    /// `takes=.. contended=.. wait_ms=.. hold_ms_est=.. hold_max_us=..` (the hold fields are 0 without `DS_LIVE_COSTS=1`).
+    /// `takes=.. contended=.. wait_ms=..`
     pub fn text(&self, prefix: &str) -> String {
-        let (n, s) = (self.takes.load(Ordering::Relaxed), self.samples.load(Ordering::Relaxed));
-        let est = if s == 0 { 0 } else { (self.hold_us.load(Ordering::Relaxed) as u128 * u128::from(n) / u128::from(s) / 1000) as u64 };
         format!(
-            "{prefix}_takes={n} {prefix}_contended={} {prefix}_wait_ms={} {prefix}_hold_ms_est={est} {prefix}_hold_max_us={}",
+            "{prefix}_takes={} {prefix}_contended={} {prefix}_wait_ms={}",
+            self.takes.load(Ordering::Relaxed),
             self.contended.load(Ordering::Relaxed),
-            self.wait_us.load(Ordering::Relaxed) / 1000,
-            self.hold_max_us.load(Ordering::Relaxed)
+            self.wait_us.load(Ordering::Relaxed) / 1000
         )
     }
 
@@ -150,20 +132,16 @@ impl Stat {
     }
 }
 
-/// A guard that adds its sampled hold time to its lock's counters when it drops.
+/// A guard that holds a lock (a test build checks the lock order when it drops).
 pub struct Timed<'a, G> {
     g: G,
-    stat: &'a Stat,
-    t: Option<Instant>,
+    _stat: std::marker::PhantomData<&'a Stat>,
 }
 
 impl<G> Drop for Timed<'_, G> {
     fn drop(&mut self) {
         #[cfg(test)]
         nest_leave();
-        if let Some(t) = self.t {
-            self.stat.held(t);
-        }
     }
 }
 
@@ -181,11 +159,17 @@ impl<G: DerefMut> DerefMut for Timed<'_, G> {
 }
 
 /// The image store's mutex, the book's read and write takes.
-#[derive(Default)]
 pub struct Locks {
     pub img: Stat,
     pub book_r: Stat,
     pub book_w: Stat,
+}
+
+impl Default for Locks {
+    fn default() -> Locks {
+        use super::flipstats::{SITE_BOOK_LOCK, SITE_IMG_LOCK};
+        Locks { img: Stat::new(SITE_IMG_LOCK), book_r: Stat::new(SITE_BOOK_LOCK), book_w: Stat::new(SITE_BOOK_LOCK) }
+    }
 }
 
 impl Locks {
@@ -200,9 +184,8 @@ impl Locks {
 pub struct Counts {
     pub flips: AtomicU64,
     pub flip_us: AtomicU64,
-    /// Per queue slot: consumer calls and their summed time (the time is read only with `DS_LIVE_COSTS=1`).
+    /// Per queue slot: consumer calls.
     pub calls: [AtomicU64; MAX_QUEUES],
-    pub call_us: [AtomicU64; MAX_QUEUES],
     /// Draw lanes made (one per queue that drew).
     pub draw_lanes: AtomicU64,
 }

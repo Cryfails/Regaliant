@@ -70,6 +70,7 @@ impl Drop for Worker {
 
 fn run(mailbox: Arc<Mailbox>) {
     crate::log::set_thread_name("native-frame-present");
+    super::flipstats::register_thread(super::flipstats::ROLE_PRESENT);
     let mut state = match Clearer::new() {
         Ok(s) => s,
         Err(e) => {
@@ -115,6 +116,9 @@ fn run(mailbox: Arc<Mailbox>) {
             },
         };
         let (acquire_us, present_us) = vk::present::last_times();
+        // (The present call's two blocking parts, by site: the acquire of a swapchain image, and the queue's present.)
+        super::flipstats::blocked(super::flipstats::SITE_PRESENT_ACQUIRE, u64::from(acquire_us) * 1000);
+        super::flipstats::blocked(super::flipstats::SITE_PRESENT_QUEUE, u64::from(present_us) * 1000);
         present::note_present(ok, PresentTimes { acquire_us, present_us }, Instant::now());
     }
     vk::present::TIMED.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -189,7 +193,9 @@ impl Clearer {
         self.slot = (self.slot + 1) % SLOTS;
         let (cmd, fence) = (self.cmds[slot], self.fences[slot]);
         unsafe {
+            let fence_t = Instant::now();
             let waited = c.device.wait_for_fences(&[fence], true, present::FENCE_WAIT.as_nanos() as u64);
+            super::flipstats::blocked_since(super::flipstats::SITE_PRESENT_FENCE, fence_t);
             if waited.is_err() {
                 return Err(format!("the clear's fence did not signal within {:?}: {waited:?}", present::FENCE_WAIT));
             }

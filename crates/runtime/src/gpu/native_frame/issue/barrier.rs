@@ -33,7 +33,7 @@ fn meet(a: &Span, b: &Span) -> bool {
 
 /// Whether a use writes what it touches.
 pub fn writes(u: Use) -> bool {
-    matches!(u, Use::Write | Use::Color | Use::Depth { write: true } | Use::TransferDst)
+    matches!(u, Use::Write | Use::Color | Use::Depth { write: true } | Use::DepthSplit { .. } | Use::TransferDst)
 }
 
 /// The buffer ranges used since the last barrier.
@@ -113,6 +113,9 @@ pub fn layout_of(u: Use, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
         Use::Color => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         Use::Depth { write: true } => vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         Use::Depth { write: false } => vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        // Vulkan, "Depth/Stencil and Input Attachments": one aspect read through a descriptor while the other is written.
+        Use::DepthSplit { depth_writes: false } => vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+        Use::DepthSplit { depth_writes: true } => vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
         Use::TransferSrc => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         Use::TransferDst => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
     }
@@ -136,7 +139,12 @@ pub fn image_step(state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags)
     let after = ImgState { layout: new, last: Some(u) };
     let after_write = st.last.is_some_and(writes);
     // A target used as a target again (the next draw's pass): the rendering order is the walk's, no barrier in between.
-    let same_target = st.layout == new && matches!((st.last, u), (Some(Use::Color), Use::Color) | (Some(Use::Depth { write: true }), Use::Depth { write: true }));
+    let same_target = st.layout == new
+        && match (st.last, u) {
+            (Some(Use::Color), Use::Color) | (Some(Use::Depth { write: true }), Use::Depth { write: true }) => true,
+            (Some(Use::DepthSplit { depth_writes: a }), Use::DepthSplit { depth_writes: b }) => a == b,
+            _ => false,
+        };
     let hazard = st.last.is_some() && (after_write || writes(u));
     let step = if st.layout != new || (hazard && !same_target) { Some(ImgStep { old: st.layout, new, after_write }) } else { None };
     (step, after)
@@ -796,6 +804,23 @@ mod tests {
         assert!(!h.note(1, 32, 96, Use::Read));
         assert!(!h.note(1, 0, 64, Use::Read), "the write was before the barrier");
         assert_eq!(h.barriers, 1);
+    }
+
+    /// Depth read through a descriptor while stencil is written: the image is in the split layout, and a second draw in the same split
+    /// form needs no barrier; the other split form or a plain attachment is a layout change.
+    #[test]
+    fn the_split_depth_stencil_uses_take_their_layouts_and_join_only_their_own_form() {
+        use vk::ImageLayout as L;
+        let a = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        let (_, s1) = image_step(None, Use::DepthSplit { depth_writes: false }, a);
+        assert_eq!(s1.layout, L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL);
+        assert!(writes(Use::DepthSplit { depth_writes: false }) && writes(Use::DepthSplit { depth_writes: true }));
+        let (again, _) = image_step(Some(s1), Use::DepthSplit { depth_writes: false }, a);
+        assert_eq!(again, None, "the next draw of the same split form");
+        let (other, s2) = image_step(Some(s1), Use::DepthSplit { depth_writes: true }, a);
+        assert_eq!(other.map(|x| (x.old, x.new)), Some((L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL, L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)));
+        let (back, _) = image_step(Some(s2), Use::Depth { write: true }, a);
+        assert_eq!(back.map(|x| x.new), Some(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
     }
 
     #[test]

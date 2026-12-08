@@ -24,10 +24,13 @@ pub enum Old {
     Resident,
     /// `fe2::init` (front end 2: armed pages, the old coherence scheme).
     FrontEnd2,
+    /// The old core's pipeline precompile threads (`gpu::precompile`: a translation and a pipeline per shader object the game
+    /// creates, from eight threads, while the store loads): a native boot makes no pipeline in play.
+    Precompile,
 }
 
 impl Old {
-    pub const ALL: [Old; 4] = [Old::PipelineCache, Old::StartupPreload, Old::Resident, Old::FrontEnd2];
+    pub const ALL: [Old; 5] = [Old::PipelineCache, Old::StartupPreload, Old::Resident, Old::FrontEnd2, Old::Precompile];
 
     /// The log line when a native boot leaves it down (named: what, and what stands in for it).
     pub fn line(self) -> &'static str {
@@ -36,6 +39,7 @@ impl Old {
             Old::StartupPreload => "native_boot: the startup pipeline preload does not run: DS_NATIVE_FRAME=1 loads the native store instead",
             Old::Resident => "native_boot: the resident mirror (resident::init) is not started: DS_NATIVE_FRAME=1 uses the game's memory in place",
             Old::FrontEnd2 => "native_boot: front end 2 (fe2::init) is not started: DS_NATIVE_FRAME=1 arms no pages (write-watch is a counted probe only, DS_LIVE_WW_PROBE=1, off by default)",
+            Old::Precompile => "native_boot: the old pipeline precompile threads (gpu::precompile) do not start: DS_NATIVE_FRAME=1 loads the native store instead and makes no pipeline in play",
         }
     }
 

@@ -1102,6 +1102,12 @@ fn native_boot_reaches_no_old_machinery() {
         assert_eq!(body[guard].trim(), flag, "{start} is not behind {flag}");
         assert!(guard > r_down.max(f_down), "{start}: its gate flag is taken after it");
     }
+    // The old pipeline precompile threads: neither entry point queues a program or starts a worker in a native boot.
+    let pc = code_only(include_str!("../precompile.rs"));
+    for sig in ["pub fn created(addr: u64", "pub fn created_graphics(addr: u64"] {
+        let at = pc.iter().position(|l| l.contains(sig)).unwrap_or_else(|| panic!("precompile lost {sig}"));
+        assert!(pc[at + 1].contains(GATE) && pc[at + 1].contains("Old::Precompile"), "{sig}: {}", pc[at + 1]);
+    }
     // The readback hooks (cullread) do not ask the old executor's table in a native boot.
     let cull = code_only(include_str!("../../cullread.rs"));
     let lw = cull.iter().position(|l| l.contains("fn live_wait(")).unwrap();

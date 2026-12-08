@@ -95,7 +95,7 @@ fn build_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Dwords per entry of `shadow_merge_many`'s table.
@@ -243,7 +243,7 @@ fn build_merge_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MERGE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The written-bit map's layout (`Spec::write_marks`), in u32 words of its
@@ -465,7 +465,7 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [GATHER_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Counters of `mirror_scatter` (binding 1): pages written back, dwords,
@@ -1253,7 +1253,7 @@ fn build_scatter(reset: bool, count: bool, hold: bool, same: u8, split: bool, sk
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SCATTER_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size of `zero_store`: invocation t stores dwords t, t + 256,
@@ -1487,7 +1487,7 @@ fn build_zero_store() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid_v, wid_v]);
     b.execution_mode(f, ExecutionMode::LocalSize, [ZERO_STORE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// A GPU timestamp stored in the title's GPU clock (an end-of-pipe
@@ -1571,7 +1571,7 @@ fn build_timestamp() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Timestamps `timestamp_store_many` stores per dispatch (its push
@@ -1681,7 +1681,7 @@ fn build_timestamp_many() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [lid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [16, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 #[cfg(test)]
@@ -2219,7 +2219,7 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [DETILE_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size of `latency_test`.
@@ -2302,7 +2302,7 @@ fn build_latency(salt: u32) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [LATENCY_LOCAL_SIZE, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Workgroup size (each axis) of `sharpen`.
@@ -2455,7 +2455,7 @@ fn build_rgb_merge() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The upscalers' output made ready for the title's composite at the output's size
@@ -2575,7 +2575,7 @@ fn build_rgb_merge_up() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// The game's exposure for the upscalers (`gpu::upmerge::exposure`): the first float of binding 0
@@ -2631,7 +2631,7 @@ fn build_exposure_copy() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", []);
     b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 /// Push-constant bytes of `upscale_mask` (w, h: u32; gain, cap: f32).
@@ -2729,7 +2729,7 @@ fn build_upscale_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [RGB_MERGE_LOCAL, RGB_MERGE_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 pub fn sharpen() -> Vec<u32> {
@@ -2854,7 +2854,7 @@ fn build_sharpen() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [SHARPEN_LOCAL, SHARPEN_LOCAL, 1]);
-    Ok(b.module().assemble())
+    Ok(finish(b))
 }
 
 
@@ -4200,9 +4200,15 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
     k.b.end_function()?;
     k.b.entry_point(ExecutionModel::GLCompute, f, "main", [gid_v]);
     k.b.execution_mode(f, ExecutionMode::LocalSize, [RESOLVE_LOCAL_SIZE, 1, 1]);
-    let mut module = k.b.module();
+    Ok(finish(k.b))
+}
+
+/// The one place every kernel is finished: the module is taken out of the builder, its function-scope variables are placed as the
+/// SPIR-V rule requires, and it is assembled. Every kernel built now or later ends here.
+fn finish(b: Builder) -> Vec<u32> {
+    let mut module = b.module();
     hoist_function_variables(&mut module);
-    Ok(module.assemble())
+    module.assemble()
 }
 
 /// Every function-scope OpVariable of every function goes to the head of its first block, as the SPIR-V rule requires (spirv-val:

@@ -198,6 +198,43 @@ impl Meta {
 // The save on disk
 // ---------------------------------------------------------------------------------------------
 
+/// What loading the save costs: the files it read, their bytes, the wall time in those reads, and the blocks' inflating and
+/// hashing (the replay prints one line from it, `replay_cli`). Per file and per block, never per command: one clock read and
+/// three relaxed adds each.
+pub(super) mod load {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static FILES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static READ_NS: AtomicU64 = AtomicU64::new(0);
+    static INFLATE_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// A whole save file, counted.
+    pub fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        let t = Instant::now();
+        let r = std::fs::read(path);
+        READ_NS.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        FILES.fetch_add(1, Relaxed);
+        if let Ok(b) = &r {
+            BYTES.fetch_add(b.len() as u64, Relaxed);
+        }
+        r
+    }
+
+    /// One block's compressed bytes read from `blocks.bin` and the inflate and hash check after it (`read_ns` the read alone).
+    pub fn block(clen: u64, read_ns: u64, total_ns: u64) {
+        BYTES.fetch_add(clen, Relaxed);
+        READ_NS.fetch_add(read_ns, Relaxed);
+        INFLATE_NS.fetch_add(total_ns.saturating_sub(read_ns), Relaxed);
+    }
+
+    /// (files, bytes, seconds in file reads, seconds inflating and hashing blocks).
+    pub fn totals() -> (u64, u64, f64, f64) {
+        (FILES.load(Relaxed), BYTES.load(Relaxed), READ_NS.load(Relaxed) as f64 * 1e-9, INFLATE_NS.load(Relaxed) as f64 * 1e-9)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct IdxEntry {
     len: u32,
@@ -239,7 +276,7 @@ pub struct Save {
 
 impl Save {
     pub fn open(dir: &Path) -> Result<Save, String> {
-        let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
+        let read = |name: &str| load::read(&dir.join(name)).map_err(|e| format!("{}: {e}", dir.join(name).display()));
         let meta = Meta::parse(&String::from_utf8(read("meta.txt")?).map_err(|_| "meta.txt is not UTF-8".to_string())?)?;
         let idx_bytes = read("blocks.idx")?;
         if idx_bytes.len() % IDX_RECORD != 0 {
@@ -312,7 +349,7 @@ impl Save {
             return Ok(m.clone());
         }
         let path = self.dir.join(format!("frame-{i}.blocks"));
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if bytes.len() % LIST_RECORD != 0 {
             return Err(format!("{}: {} bytes is not a whole number of {LIST_RECORD}-byte records", path.display(), bytes.len()));
         }
@@ -421,11 +458,13 @@ impl Save {
         if e.offset.checked_add(e.clen as u64).is_none_or(|end| end > self.bin_len) {
             return Err(format!("hash {hash:016x}: bytes {}+{} are past the end of blocks.bin ({})", e.offset, e.clen, self.bin_len));
         }
+        let t0 = std::time::Instant::now();
         let mut z = vec![0u8; e.clen as usize];
         {
             let mut f = self.bin.lock();
             f.seek(SeekFrom::Start(e.offset)).and_then(|_| f.read_exact(&mut z)).map_err(|err| format!("hash {hash:016x}: blocks.bin: {err}"))?;
         }
+        let read_ns = t0.elapsed().as_nanos() as u64;
         let limit = e.len as usize;
         let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&z, limit)
             .ok()
@@ -436,6 +475,7 @@ impl Save {
         if got != hash {
             return Err(format!("hash {hash:016x}: the inflated bytes hash to {got:016x}"));
         }
+        load::block(e.clen as u64, read_ns, t0.elapsed().as_nanos() as u64);
         Ok(raw)
     }
 }

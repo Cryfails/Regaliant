@@ -467,7 +467,7 @@ pub fn cmd_name(key: u64) -> String {
 /// when it starts where the binding does and stays inside it.
 pub(super) fn bytes_written(placed: GuestRange, fill: Option<GuestRange>) -> GuestRange {
     match fill {
-        Some(f) if f.base == placed.base && f.len <= placed.len && std::env::var_os("MEM5T_WIDEFILL").is_none() => f,
+        Some(f) if f.base == placed.base && f.len <= placed.len => f,
         _ => placed,
     }
 }

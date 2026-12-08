@@ -3436,11 +3436,7 @@ impl NativeImages {
             if write {
                 let first = ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8;
                 let end = texture_dcc_meta(&s).map_or(u64::MAX, |(lo, size)| lo + size);
-                let before = self.meta.trace(first, end);
                 self.meta.take(first, end);
-                if !before.is_empty() {
-                    eprintln!("[mem5t] meta take by a DCC T# write {} texture {:#x} {:?} first {:#x} end {:#x} at images.rs:3436 fills before {}", super::compute::cmd_name(self.ledger.cmd), t.base, s.format, first, end, before);
-                }
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
             }) {

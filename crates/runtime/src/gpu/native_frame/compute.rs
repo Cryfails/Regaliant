@@ -2820,7 +2820,7 @@ impl DispatchConsumer for SeamCompute {
                 // What was found for it as tainted is dropped: it does not run (the survey names its reasons).
                 cx.unrun.taint_discard();
                 // Report only, before its own unknown writes are booked: every other reason it fails for.
-                let reasons = cx.unrun.is_replay().then(|| self.survey(at, d, program, regs, cx, &why));
+                let reasons = (cx.unrun.is_replay() && cx.io.holes.wants_reasons()).then(|| self.survey(at, d, program, regs, cx, &why));
                 cx.io.holes.hole(Hole { name: why.hole.clone(), addr: why.addr.unwrap_or(at.packet), at: Some(*at), area: None, detail: why.detail });
                 if let Some(r) = reasons {
                     cx.io.holes.also(r);

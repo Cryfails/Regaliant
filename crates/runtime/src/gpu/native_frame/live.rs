@@ -789,6 +789,11 @@ impl HoleSink for LiveHoles {
         }
         self.0.lock().note(intern(&h.name), 1);
     }
+
+    /// The live engine keeps no report of a refused command's other reasons (`also` is dropped), so its commands are not surveyed.
+    fn wants_reasons(&self) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -941,7 +946,7 @@ impl LiveShared {
         u.unknown = 0;
         u.why.clear();
         u.first = None;
-        u.log.clear();
+        u.clear_log();
         had
     }
 

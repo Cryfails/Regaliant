@@ -722,6 +722,8 @@ pub struct NativeStages {
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
     /// The arena-reading part of the stage decodes of this frame, by everything it is a function of.
     memo: HashMap<MemoKey, Memo>,
+    /// Whether the code of a program (by its hash) is closed and stores nothing (`Stages::stores_nothing`).
+    store_free: HashMap<u64, bool>,
     /// Words the decode reads, in order (address, bytes): one stage's.
     log: RefCell<Vec<(u64, u64)>>,
     /// The unrun book a draw's reads are not asked (`Guest::log`); the lane checks the logged ranges itself.
@@ -1092,6 +1094,7 @@ impl NativeStages {
             translations: HashMap::new(),
             rt_forms: HashMap::new(),
             memo: HashMap::new(),
+            store_free: HashMap::new(),
             log: RefCell::new(Vec::new()),
             none: Unrun::default(),
             run_all: false,
@@ -1735,6 +1738,27 @@ impl Stages for NativeStages {
             }
         }
         Ok(stores)
+    }
+
+    fn stores_nothing(&mut self, regs: &Regs, mem: &StageMem<'_>) -> bool {
+        let vs_addr = program_addr(sh(regs, ES_PGM_LO), sh(regs, ES_PGM_HI));
+        let ps_addr = program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI));
+        for (k, addr) in [vs_addr, ps_addr].into_iter().enumerate() {
+            // (A draw with no pixel stage has none to read.)
+            if k == 1 && addr == 0 {
+                continue;
+            }
+            let Ok(code) = self.program(mem, addr) else { return false };
+            let hash = code.hash;
+            let free = *self.store_free.entry(hash).or_insert_with(|| {
+                // The same three facts `code_only` states for a stage it leaves out of its answer.
+                closed_prefix(&code.insts) && rdna::analysis::unbounded_store(&code.insts).is_none() && !rdna::analysis::has_store(&code.insts)
+            });
+            if !free {
+                return false;
+            }
+        }
+        true
     }
 
     fn begin_frame(&mut self) {

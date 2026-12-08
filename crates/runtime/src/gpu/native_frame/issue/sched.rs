@@ -203,6 +203,12 @@ impl HoleSink for HoleBook {
         self.0.push(h);
     }
 
+    #[cfg(feature = "live5-timing")]
+    fn wants_reasons(&self) -> bool {
+        // Research build: the timing run hands the walk the live engine's sink, which keeps no survey.
+        !super::super::live5time::on()
+    }
+
     fn also(&mut self, reasons: Reasons) {
         if let Some(last) = self.0.len().checked_sub(1) {
             self.1.push((last, reasons));

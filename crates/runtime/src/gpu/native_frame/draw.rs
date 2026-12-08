@@ -707,6 +707,12 @@ pub trait Stages {
     fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, &'static str> {
         Err("draw_stages_unprepared")
     }
+    /// Whether the code of every stage of the draw is a closed program that stores nothing (no store, atomic or write of any
+    /// kind, bounded or not): such a draw writes nothing through its stages, whatever it binds. False when a stage cannot be read
+    /// or stores. The answer for a program is kept by its code hash. Used for a draw that does not run (`note_skipped_writes`).
+    fn stores_nothing(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> bool {
+        false
+    }
     /// The next frame of a session starts.
     fn begin_frame(&mut self) {}
     /// `--run-all` (a replay only): a word the save does not prove is read as the arena holds it, and the lane names the
@@ -2539,9 +2545,16 @@ impl DrawLane {
     /// modelled) raises `unknown`, with its cause.
     fn note_skipped_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, prepared: Option<&StagePair>, refusal_name: &'static str, rect: taint::Rect) {
         let fresh;
+        // A stage whose code stores nothing names nothing here, and the stages are not prepared for a draw that does not run when
+        // neither stage of it stores (the code's own fact, kept by its hash): what a native engine would not decode for work it
+        // does not do. A stage that stores, or whose code cannot be read as a closed program, is prepared as it was.
+        let stages_store_nothing = prepared.is_none()
+            && refusal_name != refusal::STAGE_PREPARE_FAILED
+            && self.stages.stores_nothing(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) });
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
+            None if stages_store_nothing => None,
             None => match {
                 #[cfg(feature = "live5-timing")]
                 let _t = super::live5time::part(super::live5time::Part::Prepare);
@@ -2564,6 +2577,7 @@ impl DrawLane {
                     note_stage_writes(px, cx, &mut unknown);
                 }
             }
+            None if stages_store_nothing => {}
             None => {
                 #[cfg(feature = "live5-timing")]
                 let _t = super::live5time::part(super::live5time::Part::CodeWrites);
@@ -4260,7 +4274,7 @@ impl DrawConsumer for DrawLane {
                     },
                 };
                 // Report only, before this command's own unknown writes are booked: every other reason it fails for.
-                let reasons = cx.unrun.is_replay().then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
+                let reasons = (cx.unrun.is_replay() && cx.io.holes.wants_reasons()).then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
                 self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
                 for base in std::mem::take(&mut self.stored) {

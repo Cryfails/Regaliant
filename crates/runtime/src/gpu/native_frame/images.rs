@@ -814,11 +814,35 @@ fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
 
 /// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
 /// permutes addresses inside the selected block and leaves the extent unchanged. An unknown layout names its refusal.
+///
+/// The size of one slice is a function of the description alone (the layout's tables are made from the swizzle mode, the format and
+/// the size: `NativeLayout::for_game` builds an offset table per row and column, tens of microseconds for a screen-sized target),
+/// so it is made once per description on each thread and kept (at most [`EXTENT_MEMO_MAX`] descriptions, then the memo starts over).
+/// A draw the engine does not run names its targets' memory at every draw; a target repeats for thousands of them.
 pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
-    let one = SurfaceDesc { slices: 1, ..*desc };
-    let layout = NativeLayout::for_game(&one).map_err(|r| r.name())?;
-    layout.slice_size.checked_mul(u64::from(desc.slices.max(1))).ok_or("extent_overflow")
+    type Key = (u32, u16, u32, u32, u32, Option<u32>);
+    thread_local! {
+        static ONE_SLICE: std::cell::RefCell<std::collections::HashMap<Key, Result<u64, &'static str>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.levels, desc.linear_pitch);
+    let slice = ONE_SLICE.with(|m| {
+        if let Some(&hit) = m.borrow().get(&key) {
+            return hit;
+        }
+        let one = SurfaceDesc { slices: 1, ..*desc };
+        let made = NativeLayout::for_game(&one).map_err(|r| r.name()).map(|l| l.slice_size);
+        let mut m = m.borrow_mut();
+        if m.len() >= EXTENT_MEMO_MAX {
+            m.clear();
+        }
+        m.insert(key, made);
+        made
+    })?;
+    slice.checked_mul(u64::from(desc.slices.max(1))).ok_or("extent_overflow")
 }
+
+/// How many descriptions a thread's extent memo keeps (`extent_bytes`).
+const EXTENT_MEMO_MAX: usize = 4096;
 
 /// The bytes of one array slice of a surface whose layout refused as `detile_slice_xor_unmodeled`, and only then. The
 /// fallback accepts the extent of a proven one-slice layout of the same description. Other refusals leave the extent unknown.
@@ -4717,3 +4741,23 @@ impl Drop for NativeImages {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extent_memo_tests {
+    use super::*;
+
+    /// The memo answers what the layout answers, for a description it has seen and one it has not, and a refusal by its name.
+    #[test]
+    fn extent_bytes_is_the_layouts_slice_size_times_the_slices_whether_or_not_it_was_asked_before() {
+        let d = SurfaceDesc { sw_mode: 27, format: layout_format(4), width: 1920, height: 1080, levels: 1, slices: 1, linear_pitch: None };
+        let want = NativeLayout::for_game(&d).map(|l| l.slice_size).map_err(|r| r.name());
+        assert_eq!(extent_bytes(&d), want);
+        assert_eq!(extent_bytes(&d), want, "asked again");
+        let three = SurfaceDesc { slices: 3, ..d };
+        assert_eq!(extent_bytes(&three), want.map(|s| s * 3));
+        let bad = SurfaceDesc { sw_mode: 31, ..d };
+        let refused = NativeLayout::for_game(&bad).map(|l| l.slice_size).map_err(|r| r.name());
+        assert_eq!(extent_bytes(&bad), refused);
+        assert_eq!(extent_bytes(&bad), refused, "a refusal is kept by its name");
+    }
+}

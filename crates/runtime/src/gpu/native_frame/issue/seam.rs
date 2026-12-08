@@ -127,6 +127,12 @@ pub trait HoleSink {
     /// The replay report for the refused command whose hole was just named: every other reason it fails for on its own.
     /// Report only; nothing recorded or decided depends on it. Nothing by default.
     fn also(&mut self, _reasons: Reasons) {}
+    /// Whether [`HoleSink::also`] keeps what it is given. A sink that drops it (the live engine's) is not handed the survey of a
+    /// refused command, which is a second pass over every check the command's refusal skipped: a native engine does not work out
+    /// reasons nobody reads. True by default (the replay's report).
+    fn wants_reasons(&self) -> bool {
+        true
+    }
 }
 
 /// One reason a refused command fails for on its own (the replay's report; never a verdict).
@@ -484,8 +490,12 @@ pub struct Unrun {
     /// The number (`At::seq`) of the command the walk is at: the command a `note` or `note_image` is made for. [`Unrun::NO_CMD`]
     /// for a CP write, fill or copy (no command of the consumers).
     pub cmd: u64,
-    /// Each noted range with the command that noted it: (start, end, command, whether it is an image's memory). `writer` answers from it.
+    /// Each noted range with the command that noted it: (start, end, command, whether it is an image's memory). The replay's
+    /// reports and `roots` read it (a pass over the log); `writer` answers from `earliest` instead.
     pub log: Vec<(u64, u64, u64, bool)>,
+    /// The lowest command that noted each byte of the log, as disjoint segments: what `writer` answers from, in the time of a
+    /// search of the segments the range meets (not of the commands before it in the flip).
+    pub earliest: FirstWriters,
     /// The replay runs every command it can (`--run-all`): input data nothing proved taints a command instead of refusing it.
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
@@ -502,6 +512,81 @@ pub struct Unrun {
     /// Replay test tool (`--compare-gimg`), None otherwise: what each command the walk met is (`CmdNote`), by command key. Nothing
     /// reads it but the comparison table; a live engine and a plain replay never set it.
     pub notes: Option<std::collections::BTreeMap<u64, CmdNote>>,
+}
+
+/// The lowest command that noted each byte: disjoint segments `[start, end)` with that command, kept by splitting at the ends of
+/// every note. The answer for a range is the lowest over the segments it meets, which is the lowest over the notes it meets (every
+/// note is a union of whole segments). A note costs a search and the segments it covers; an answer a search and the segments the
+/// range meets: neither grows with the number of notes before it. (A note with no length meets no byte of its own and only a range
+/// that strictly contains its point: those few are kept apart.)
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct FirstWriters {
+    /// start -> (end, lowest command)
+    seg: std::collections::BTreeMap<u64, (u64, u64)>,
+    /// (point, command) of the notes with no length.
+    points: Vec<(u64, u64)>,
+}
+
+impl FirstWriters {
+    /// Notes `[start, end)` made by `cmd`.
+    pub fn add(&mut self, start: u64, end: u64, cmd: u64) {
+        if start >= end {
+            self.points.push((start, cmd));
+            return;
+        }
+        self.split(start);
+        self.split(end);
+        // The segments inside [start, end) take the lower command; what lies between them is new.
+        let mut at = start;
+        let mut gaps: Vec<(u64, u64)> = Vec::new();
+        for (&s, v) in self.seg.range_mut(start..end) {
+            if s > at {
+                gaps.push((at, s));
+            }
+            v.1 = v.1.min(cmd);
+            at = v.0;
+        }
+        if at < end {
+            gaps.push((at, end));
+        }
+        for (s, e) in gaps {
+            self.seg.insert(s, (e, cmd));
+        }
+    }
+
+    /// Cuts the segment that holds `at` strictly inside it into two (both keep its command).
+    fn split(&mut self, at: u64) {
+        if let Some((&s, &(e, c))) = self.seg.range(..at).next_back() {
+            if e > at {
+                self.seg.insert(s, (at, c));
+                self.seg.insert(at, (e, c));
+            }
+        }
+    }
+
+    /// The lowest command that noted a byte of `[start, end)` (or a point strictly inside it), if any. A range with no length meets
+    /// no byte: None (as `RangeSet::overlaps` says; a read of no bytes has no writer, and no caller asks).
+    pub fn min_over(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let mut best: Option<u64> = None;
+        let mut take = |c: u64| best = Some(best.map_or(c, |b| b.min(c)));
+        if let Some((_, &(e, c))) = self.seg.range(..start).next_back() {
+            if e > start {
+                take(c);
+            }
+        }
+        for (_, &(_, c)) in self.seg.range(start..end) {
+            take(c);
+        }
+        for &(p, c) in &self.points {
+            if p < end && start < p {
+                take(c);
+            }
+        }
+        best
+    }
 }
 
 /// One command of the walk as `--compare-gimg` names it.
@@ -579,6 +664,7 @@ impl Unrun {
         let _t = super::super::live5time::part(super::super::live5time::Part::Note);
         let end = r.base.saturating_add(r.len);
         self.ranges.add(r.base, end);
+        self.earliest.add(r.base, end, self.cmd);
         self.log.push((r.base, end, self.cmd, false));
     }
 
@@ -588,6 +674,7 @@ impl Unrun {
         let _t = super::super::live5time::part(super::super::live5time::Part::Note);
         let end = r.base.saturating_add(r.len);
         self.images.add(r.base, end);
+        self.earliest.add(r.base, end, self.cmd);
         self.log.push((r.base, end, self.cmd, true));
     }
 
@@ -596,8 +683,13 @@ impl Unrun {
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
         #[cfg(feature = "live5-timing")]
         let _t = super::super::live5time::part(super::super::live5time::Part::Writer);
-        let end = r.base.saturating_add(r.len);
-        self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).min()
+        self.earliest.min_over(r.base, r.base.saturating_add(r.len))
+    }
+
+    /// Forgets every note (the log and what answers from it); the unknown writers are the caller's.
+    pub fn clear_log(&mut self) {
+        self.log.clear();
+        self.earliest = FirstWriters::default();
     }
 
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
@@ -1675,4 +1767,31 @@ mod tests {
             assert!(!cx.unrun.covers(r) && !cx.unrun.covers_memory(r), "{r:?}");
         }
     }
+
+    /// The segments answer what a pass over the log answers, for every range with a length, and the answer does not depend on how many notes came
+    /// before (the book of a long flip is as cheap to ask as a short one).
+    #[test]
+    fn the_first_writer_index_answers_what_the_log_answers() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |m: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % m
+        };
+        let mut u = Unrun::default();
+        for n in 0..600u64 {
+            let (s, len) = (next(64) * 16, if n % 53 == 0 { 0 } else { 1 + next(9) * 16 });
+            u.cmd = if n % 7 == 0 { 1000 - n } else { n };
+            if n % 3 == 0 { u.note_image(GuestRange { base: s, len }) } else { u.note(GuestRange { base: s, len }) }
+            let (qs, ql) = (next(70) * 16 + next(3), 1 + next(6) * 16);
+            let end = qs + ql;
+            let want = u.log.iter().filter(|&&(a, b, _, _)| a < end && qs < b).map(|&(_, _, c, _)| c).min();
+            assert_eq!(u.writer(GuestRange { base: qs, len: ql }), want, "note {n}, query {qs:#x}+{ql:#x}");
+        }
+        u.clear_log();
+        assert_eq!(u.writer(GuestRange { base: 0, len: 1 << 20 }), None);
+        assert!(u.log.is_empty());
+    }
+
 }

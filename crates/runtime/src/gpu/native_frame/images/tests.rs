@@ -1495,6 +1495,70 @@ fn a_store_through_a_dcc_t_sharp_voids_the_pending_metadata_fills_over_its_metad
 }
 
 #[test]
+fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_it_would_have_written() {
+    // The registers of the metadata test above: colour slot 1 (DCC 0x10ea7f8000 + 0x48000) and the HTILE depth target
+    // (0x1102790000 + 0x8000).
+    let mut r = Regs::new();
+    let slot = 1u32;
+    set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28C70 + 0x3C * slot, (12 << 2) | (7 << 8) | (1 << 28));
+    set(&mut r, 0x28EC0 + 4 * slot, (3839 << 14) | 2159);
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24) | (1 << 30));
+    set(&mut r, 0x28C94 + 0x3C * slot, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
+    set(&mut r, 0x28048, 0x1102_5900);
+    set(&mut r, 0x2801C, 1023 | (511 << 16));
+    set(&mut r, 0x28040, 0xa000_0183);
+    set(&mut r, 0x28014, 0x1102_7900);
+    set(&mut r, 0x28ABC, 1 << 18);
+    let (dlo, dsize, hlo, hsize) = (0x10ea_7f80_00u64, 0x48000u64, 0x11_0279_0000u64, 0x8000u64);
+    // The one rule: the extent of the metadata a target that binds voids (`MetaBind::void_range`).
+    assert_eq!(color_meta_write_void(&r, slot), Some((dlo, dlo + dsize)));
+    assert_eq!(depth_meta_write_void(&r), Some((hlo, hlo + hsize)));
+    let filled = || {
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: dlo, len: dsize }, 0x1234_5678);
+        s.meta_filled(GuestRange { base: hlo, len: hsize }, 0x9abc_def0);
+        s.meta_filled(GuestRange { base: dlo + dsize, len: 0x100 }, 0x1111_1111);
+        s
+    };
+    // The colour target: its DCC fill is gone, the HTILE fill and a fill just past the DCC stay.
+    let mut s = filled();
+    ImageStore::unrun_target_write(&mut s, &r, Some(slot));
+    assert_eq!(s.meta.find(dlo, dlo + dsize), metaclear::Found::None);
+    assert_ne!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    assert_ne!(s.meta.find(dlo + dsize, dlo + dsize + 0x100), metaclear::Found::None);
+    // The depth target: its HTILE fill is gone, the DCC fill stays.
+    let mut s = filled();
+    ImageStore::unrun_target_write(&mut s, &r, None);
+    assert_eq!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    assert_ne!(s.meta.find(dlo, dlo + dsize), metaclear::Found::None);
+    // A target whose spec the registers do not prove (a 3D view): voided from its metadata base on, as far as any fill goes (the HTILE fill lies above it).
+    let mut bad = r.clone();
+    set(&mut bad, 0x28EC0 + 4 * slot, (3839 << 14) | 2159 | (1 << 28));
+    assert!(color_target_spec(&bad, slot).is_err());
+    assert_eq!(color_meta_write_void(&bad, slot), Some((dlo, u64::MAX)));
+    let mut s = filled();
+    ImageStore::unrun_target_write(&mut s, &bad, Some(slot));
+    assert_eq!(s.meta.find(dlo, dlo + dsize + 0x100), metaclear::Found::None);
+    assert_eq!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    // Where it must change nothing: a slot with no target, a target without DCC or HTILE, and no pending fill.
+    assert_eq!(color_meta_write_void(&r, 0), None);
+    let mut plain = r.clone();
+    set(&mut plain, 0x28C70 + 0x3C * slot, (12 << 2) | (7 << 8));
+    set(&mut plain, 0x28040, 0x0000_0183);
+    assert_eq!((color_meta_write_void(&plain, slot), depth_meta_write_void(&plain)), (None, None));
+    let mut s = filled();
+    ImageStore::unrun_target_write(&mut s, &plain, Some(slot));
+    ImageStore::unrun_target_write(&mut s, &plain, None);
+    ImageStore::unrun_target_write(&mut s, &r, Some(0));
+    assert_ne!(s.meta.find(dlo, dlo + dsize), metaclear::Found::None);
+    assert_ne!(s.meta.find(hlo, hlo + hsize), metaclear::Found::None);
+    let mut s = NativeImages::new();
+    ImageStore::unrun_target_write(&mut s, &r, Some(slot));
+    assert!(s.meta.is_empty());
+}
+
+#[test]
 fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_describes() {
     // RGBA16F in 64 KiB R_X (27) with the DCC fields of the T#: pipe aligned (w6 bit 19), compression enable (bit 21),
     // the metadata address 0x10ea7f8000 (address bits 47:8 = 0x10ea7f80: low byte in w6 bits 31:24, the rest in w7).

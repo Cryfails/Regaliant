@@ -974,6 +974,13 @@ pub trait ImageStore {
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
         let _ = tsharp;
     }
+    /// A draw that was not recorded (skipped, refused, or run-all tainted) would have written the colour target of slot
+    /// `color_slot` (or, `None`, the depth and stencil target): the metadata fills pending over that target's DCC (or HTILE)
+    /// no longer describe the image, as for a target a recorded draw binds (`images::color_meta_write_void`,
+    /// `images::depth_meta_write_void`). Nothing by default.
+    fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
+        let _ = (regs, color_slot);
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

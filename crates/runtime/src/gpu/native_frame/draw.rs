@@ -2318,12 +2318,17 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
     let sel = ColorSelect::of(regs, 0xFF);
     if cb_mode > 1 {
+        // A decompress or fast-clear eliminate pass rewrites the colour metadata of any bound target: every slot's DCC is void.
+        for i in 0..8u32 {
+            cx.images.unrun_target_write(regs, Some(i));
+        }
         unknown.get_or_insert("target_cb_mode");
     } else if cb_mode == 1 {
         for i in 0..8usize {
             if sel.mask(i) == 0 {
                 continue;
             }
+            cx.images.unrun_target_write(regs, Some(i as u32));
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
@@ -2345,6 +2350,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     if depth_bound || stencil_bound {
         let f = targets::ds_regs(regs, depth_bound, stencil_bound).facts();
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
+            cx.images.unrun_target_write(regs, None);
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));

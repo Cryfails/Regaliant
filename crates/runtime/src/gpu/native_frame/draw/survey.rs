@@ -27,7 +27,7 @@ impl DrawLane {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn survey_into(&mut self, _at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: Option<&StagePair>, prepare_err: Option<&'static str>, out: &mut Vec<Reason>) {
+    fn survey_into(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: Option<&StagePair>, prepare_err: Option<&'static str>, out: &mut Vec<Reason>) {
         let regs = c.regs;
         let replay = cx.unrun.is_replay();
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
@@ -337,7 +337,7 @@ impl DrawLane {
             match (&v_items, &p_items) {
                 (Ok(v), Ok(p)) => {
                     let dummy = Issue::Auto(0);
-                    let (findings, _) = unrun_findings(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), true);
+                    let (findings, _) = unrun_findings(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), cx.io.arena.submission(at.queue, at.submit), true);
                     for f in findings {
                         out.push(Reason::with(f.kind, f.cascade, f.roots));
                     }

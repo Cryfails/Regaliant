@@ -223,6 +223,8 @@ struct Spy {
     /// The content stamp, and the (address, stamp) of each rewrite after it was first taken.
     stamp: Cell<u64>,
     rewrites: RefCell<Vec<(u64, u64)>>,
+    /// The save's versions of CPU-rewritten pages; with some, the frame's submissions are numbered by their `At::submit`.
+    vers: Vec<super::super::savefmt::CpuVer>,
 }
 
 impl seam::Arena for Spy {
@@ -242,6 +244,18 @@ impl seam::Arena for Spy {
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
+    }
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.inner.save_holes.iter().find(|(h, n)| n != kind && h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+    }
+    fn submission(&self, _queue: u32, submit: u64) -> Option<u32> {
+        (!self.vers.is_empty()).then_some(submit as u32)
+    }
+    fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+        super::super::issue::arena::cpu_word_of(&self.vers, sub, addr)
+    }
+    fn cpu_page(&self, sub: u32, page: u64) -> Option<(u32, &[u8])> {
+        super::super::issue::arena::cpu_page_of(&self.vers, sub, page)
     }
     fn device_runs(&self) -> Option<super::super::issue::arena::DeviceRuns> {
         use super::super::issue::arena::{DevRun, DeviceRuns};
@@ -468,7 +482,7 @@ fn rig() -> Rig {
         uploads,
         script,
         cb: cb.clone(),
-        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
+        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
@@ -3914,4 +3928,47 @@ fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
     set(&mut regs, 0x28780, DUAL_BLEND);
     assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_other_target_written"));
     assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+}
+
+/// `--run-all`: the words a stage was prepared from (its descriptors, pointers and constants) in a page the CPU rewrote
+/// between reads are the version the draw's submission sees, as `Guest::word` reads them (strict too), so they taint
+/// nothing; a page with no version for the submission, another hole kind, or both kinds over one word keep their names.
+#[test]
+fn run_all_reads_of_a_rewritten_page_with_the_submissions_version_taint_nothing() {
+    use super::super::savefmt::CpuVer;
+    const PAGE: u64 = 0x10_2000;
+    const REWROTE: &str = "cpu_rewrote_between_reads";
+    // The stage's reads: its descriptor words (16 bytes) and a constant, all inside the page.
+    let go = |holes: Vec<(GuestRange, String)>, vers: Vec<CpuVer>, run_all: bool| {
+        let mut r = indexed_rig();
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+        vs.reads = vec![(PAGE + 0x200, 16), (PAGE + 0x300, 4)];
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        r.arena.inner.save_holes = holes;
+        r.arena.vers = vers;
+        r.unrun.run_all = run_all;
+        let v = r.auto(&regs_with(0x10d0980000));
+        let kinds: Vec<String> = r.unrun.taint.cmds.get(&3).map(|t| t.iter().map(|t| t.kind.clone()).collect()).unwrap_or_default();
+        (v, kinds)
+    };
+    let hole = |kind: &str| (GuestRange { base: PAGE, len: 0x1000 }, kind.to_string());
+    // The draw is in submission 1 (`At::submit`): a version for submissions 0 to 2 is the one it sees.
+    let seen = CpuVer { page: PAGE, first_sub: 0, last_sub: 2, bytes: vec![0; 4096] };
+    let other = CpuVer { page: PAGE, first_sub: 5, last_sub: 6, bytes: vec![0; 4096] };
+    // The version: the reads are not named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![seen.clone()], true), (Verdict::Done, vec![]));
+    // The page has no version for this submission: the hole is named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![other], true), (Verdict::Done, vec![REWROTE.to_string()]));
+    // The save holds no versions at all (no submission numbering): named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![], true), (Verdict::Done, vec![REWROTE.to_string()]));
+    // Another hole kind: named, a version or not.
+    assert_eq!(go(vec![hole("cpu_write_during_frame")], vec![seen.clone()], true), (Verdict::Done, vec!["cpu_write_during_frame".to_string()]));
+    // Another kind beside the rewritten one: over no word of the reads it lifts nothing and names nothing; over a word of them the version is not lifted.
+    let beside = (GuestRange { base: PAGE + 0x304, len: 4 }, "cp_write_not_undone".to_string());
+    assert_eq!(go(vec![hole(REWROTE), beside], vec![seen.clone()], true), (Verdict::Done, vec![]), "the hole beside the reads is not theirs");
+    let on_a_word = (GuestRange { base: PAGE + 0x208, len: 4 }, "cp_write_not_undone".to_string());
+    assert_eq!(go(vec![hole(REWROTE), on_a_word], vec![seen.clone()], true), (Verdict::Done, vec![REWROTE.to_string()]), "named by the first hole, as `Guest::word` names it");
+    // Where it must change nothing: without run-all the draw is not tainted either way (the reads were the stage's, read by the walk).
+    assert_eq!(go(vec![hole(REWROTE)], vec![seen], false), (Verdict::Done, vec![]));
 }

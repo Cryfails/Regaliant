@@ -2496,7 +2496,7 @@ pub(super) fn image_roots(cx: &Ctx<'_>, base: u64, range: Option<GuestRange>) ->
 /// Returns every finding up to the first error of resolving what is read (`all`), or only the first finding (not `all`:
 /// then the first finding is what the refusal is named by, as it always was), and the error that stopped the walk over
 /// the draw's items, if one did (it is the refusal when no finding came before it).
-fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, all: bool) -> (Vec<Finding>, Option<&'static str>) {
+fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, all: bool) -> (Vec<Finding>, Option<&'static str>) {
     let mut out: Vec<Finding> = Vec::new();
     // A live engine runs every command: nothing was skipped, so no read follows a skipped writer, and the image store
     // keeps no unproven contents to name. Only a replay (the unrun book) checks.
@@ -2546,7 +2546,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
         // `--run-all`: the words were read as the arena holds them where the save does not prove them.
         if run_all {
             for &(base, len) in &io.reads {
-                if let Some(kind) = cx.io.arena.save_hole(GuestRange { base, len }) {
+                if let Some(kind) = super::guest::unversioned_save_hole(cx.io.arena, sub, GuestRange { base, len }) {
                     found!(save_kind_name(kind), base, Vec::new(), false);
                 }
             }
@@ -2617,12 +2617,12 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
 
 /// Reads that follow a skipped writer (after the other checks, so those keep their names): the draw refuses; under
 /// `--run-all` it is tainted by each of them instead.
-fn check_unrun_reads(cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue) -> Result<(), &'static str> {
+fn check_unrun_reads(cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>) -> Result<(), &'static str> {
     if !cx.unrun.is_replay() {
         return Ok(());
     }
     let run_all = cx.unrun.run_all();
-    let (found, err) = unrun_findings(cx, pair, items, issue, run_all);
+    let (found, err) = unrun_findings(cx, pair, items, issue, sub, run_all);
     if !run_all {
         return match (found.first(), err) {
             (Some(f), _) => Err(f.kind),
@@ -3616,7 +3616,7 @@ impl DrawLane {
             }
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
-        check_unrun_reads(cx, pair, [&v_items, &p_items], issue)?;
+        check_unrun_reads(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit))?;
         {
             let count = tgt.color_count();
             let g = self.group.as_mut().expect("a group is open");

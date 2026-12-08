@@ -92,6 +92,39 @@ const FORWARD_DEPTH: u8 = 4;
 /// The save hole kind whose pages the save holds versions of (`cpuv-<i>.bin`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
 
+/// The word of the version of its page that submission `sub` sees, for the word `r` (4 bytes) whose first save hole is
+/// named `kind`: Some when the hole is `cpu_rewrote_between_reads` alone (no other hole names the word) and the save holds a
+/// version of the page for `sub`. None: the word stays a named hole. The one test `Guest::word` and the run-all
+/// check of a stage's reads (`unversioned_save_hole`) share.
+pub(super) fn rewrote_version(arena: &dyn Arena, sub: Option<u32>, r: GuestRange, kind: &str) -> Option<u32> {
+    if kind == REWROTE_KIND && arena.save_hole_besides(r, REWROTE_KIND).is_none() {
+        sub.and_then(|s| arena.cpu_word(s, r.base))
+    } else {
+        None
+    }
+}
+
+/// The name of the first save hole of `range` that the save does not settle for submission `sub`: a word whose hole is
+/// `cpu_rewrote_between_reads` alone and for which the save holds the version this submission sees is read as that
+/// version (`Guest::word` reads it so, strict or not) and is no hole. None: the range crosses no hole, or only such words.
+/// Cost: one lookup for the range; word by word only for a range that crosses a hole.
+pub(super) fn unversioned_save_hole<'a>(arena: &'a dyn Arena, sub: Option<u32>, range: GuestRange) -> Option<&'a str> {
+    let first = arena.save_hole(range)?;
+    let end = range.base.saturating_add(range.len);
+    let mut at = range.base;
+    while at < end {
+        let w = GuestRange { base: at, len: 4 };
+        if let Some(kind) = arena.save_hole(w) {
+            if rewrote_version(arena, sub, w, kind).is_none() {
+                return Some(kind);
+            }
+        }
+        at = at.saturating_add(4);
+    }
+    // A range of no length names the hole it sits in as before.
+    if range.len == 0 { Some(first) } else { None }
+}
+
 /// The pages of `r` that carry a save hole, for the replay's per-submission page swap. Some(pages): every hole page of `r`
 /// is named only `cpu_rewrote_between_reads`, lies in the arena, was written by no recorded device work, and the save holds
 /// a version of it for submission `sub`; the pages are (page, version number), none when `r` crosses no hole. None: a hole
@@ -210,9 +243,7 @@ impl Guest<'_> {
             // A page the CPU rewrote between reads: the save holds the version each submission sees. The word is
             // that version's when no other hole names it (the kind is checked besides this one: any other one stays
             // a refusal) and the save holds a version of the page for this submission.
-            if kind == REWROTE_KIND && self.arena.save_hole_besides(r, REWROTE_KIND).is_none() {
-                version = self.sub.and_then(|s| self.arena.cpu_word(s, addr));
-            }
+            version = rewrote_version(self.arena, self.sub, r, kind);
             if version.is_none() {
                 match self.lax {
                     Some(l) => l.borrow_mut().push((addr, super::draw::save_kind_name(kind))),

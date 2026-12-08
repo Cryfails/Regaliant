@@ -438,6 +438,34 @@ impl Written {
         at >= end
     }
 
+    /// The parts of `start..end` written by recorded work with a stamp above `stamp`, sorted and merged, each cut to the range; None
+    /// when a write of unknown extent (stamp 0) touched the range, since any byte of it may then be newer and no part can be told from
+    /// another. Work: one map walk over the entries inside the range.
+    pub fn newer_pieces(&self, start: u64, end: u64, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        if start >= end || !self.any.load(Ordering::Acquire) {
+            return Some(out);
+        }
+        let m = self.stamped.lock();
+        let from = m.range(..=start).next_back().map_or(0, |(&k, _)| k);
+        for (&s, &(e, st)) in m.range(from..end) {
+            if e <= start {
+                continue;
+            }
+            if st == 0 {
+                return None;
+            }
+            if st > stamp {
+                let (a, b) = (s.max(start), e.min(end));
+                match out.last_mut() {
+                    Some(l) if l.1 == a => l.1 = b,
+                    _ => out.push((a, b)),
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Whether no byte of `start..end` was written by recorded work with a stamp above `stamp` (a write of unknown extent counts as newer:
     /// its stamp is 0 and it may have written any byte). Every write that touched the range is then older than `stamp`, or none did.
     /// Work: one map walk over the entries inside the range.
@@ -1328,6 +1356,10 @@ impl Arena for GpuArena {
 
     fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
         self.written.newer_than(r.base, r.base.saturating_add(r.len), stamp)
+    }
+
+    fn gpu_written_newer_pieces(&self, r: GuestRange, stamp: u64) -> Option<Vec<(u64, u64)>> {
+        self.written.newer_pieces(r.base, r.base.saturating_add(r.len), stamp)
     }
 
     fn forward_source(&self, addr: u64) -> Option<u64> {

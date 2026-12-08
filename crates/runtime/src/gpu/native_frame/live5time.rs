@@ -19,16 +19,44 @@ pub enum Part {
     Note,
     Roots,
     Writer,
+    /// The dispatch consumer's own phases (`mark`): each runs to the next mark.
+    DStore,
+    DPlan,
+    DSetup,
+    DResDesc,
+    DResRest,
+    DPost,
+    Idle,
 }
 
-const PARTS: usize = 7;
-const NAMES: [&str; PARTS] = ["prepare", "stage_writes", "target_writes", "code_writes", "book_note", "book_roots", "book_writer"];
+const PARTS: usize = 14;
+const NAMES: [&str; PARTS] = ["prepare", "stage_writes", "target_writes", "code_writes", "book_note", "book_roots", "book_writer", "d_store_lookup", "d_launch_args", "d_plan_setup", "d_res_desc", "d_res_rest", "d_post", "idle"];
 
 thread_local! {
     static ACC: RefCell<[(u64, u64); PARTS]> = const { RefCell::new([(0, 0); PARTS]) };
 }
 
 pub struct Guard(Part, Instant);
+
+thread_local! {
+    static MARK: RefCell<(Part, Instant)> = RefCell::new((Part::Idle, Instant::now()));
+}
+
+/// Ends the phase that runs and starts the next (`Idle` ends the last one).
+pub fn mark(next: Part) {
+    MARK.with(|m| {
+        let mut m = m.borrow_mut();
+        let ns = m.1.elapsed().as_nanos() as u64;
+        if !matches!(m.0, Part::Idle) {
+            ACC.with(|a| {
+                let e = &mut a.borrow_mut()[m.0 as usize];
+                e.0 += ns;
+                e.1 += 1;
+            });
+        }
+        *m = (next, Instant::now());
+    });
+}
 
 pub fn part(p: Part) -> Guard {
     Guard(p, Instant::now())

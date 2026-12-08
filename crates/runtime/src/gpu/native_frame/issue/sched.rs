@@ -651,7 +651,9 @@ impl DispatchSink for DispatchAdapter {
             if super::super::live5time::on() {
                 let log = std::cell::Cell::new(0);
                 return super::super::live5time::timed(true, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
+                    super::super::live5time::mark(super::super::live5time::Part::DStore);
                     let v = dispatch.dispatch(at, d, program, regs, cx);
+                    super::super::live5time::mark(super::super::live5time::Part::Idle);
                     log.set(cx.unrun.book().map_or(0, |u| u.log.len()));
                     v
                 });

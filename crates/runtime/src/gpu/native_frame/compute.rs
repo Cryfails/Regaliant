@@ -1812,6 +1812,8 @@ impl SeamCompute {
                 },
             }
         };
+        #[cfg(feature = "live5-timing")]
+        super::live5time::mark(super::live5time::Part::DPlan);
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });
@@ -1893,6 +1895,8 @@ impl SeamCompute {
 
         // The program's resources, as its own code names them.
         let code_base = program_address(regs);
+        #[cfg(feature = "live5-timing")]
+        super::live5time::mark(super::live5time::Part::DSetup);
         let analysed = self.plan(cx.io.arena, program, code_base, user_sgprs)?;
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE: what order it launches the waves in is unproven (`INITIATOR_ORDER_MODE`).
@@ -1995,6 +1999,8 @@ impl SeamCompute {
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
+            #[cfg(feature = "live5-timing")]
+            super::live5time::mark(super::live5time::Part::DResDesc);
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
             // `--run-all` stand-ins for a binding the lowering made that a dispatch cannot fill: the Vulkan descriptor the shader
             // declares for the slot, with the resource made from the descriptor's decoded fields. `image_alt` stays refused.
@@ -2016,6 +2022,8 @@ impl SeamCompute {
                 any_gpu |= matches!(v, Val::Gpu(_));
                 gpu_words.push(v.src());
             }
+            #[cfg(feature = "live5-timing")]
+            super::live5time::mark(super::live5time::Part::DResRest);
             if any_gpu {
                 // A descriptor a shader of the frame wrote: the device resolves it before the dispatch, and the CPU knows no more
                 // of it than the chain. A store through it runs: the device writes where the descriptor says (a buffer by its
@@ -2299,6 +2307,8 @@ impl SeamCompute {
             }
         }
 
+        #[cfg(feature = "live5-timing")]
+        super::live5time::mark(super::live5time::Part::DPost);
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {

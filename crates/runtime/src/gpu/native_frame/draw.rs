@@ -2319,7 +2319,7 @@ impl DrawLane {
     /// have written goes on the book exactly as a skipped replay draw's does (its stages' stores, its targets), and the hole
     /// `name` is named at the draw. The verdict for the rows.
     pub fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, name: &'static str) -> Verdict {
-        self.note_skipped_writes(c, cx, None, name);
+        self.note_skipped_writes(at, c, cx, None, name, taint::ALL);
         let mut h = Hole::new(name, c.at);
         h.at = Some(*at);
         cx.io.holes.hole(h);

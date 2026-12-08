@@ -2112,7 +2112,18 @@ impl SeamCompute {
                             let mine: Vec<_> = f.texels.iter().filter(|t| t.res == i).collect();
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
-                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| Why::at(n, base))?;
+                            let (format, range, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
+                                // (A texel buffer refusal names its V# and accesses once, where the dispatch is refused: the census gives the name only.)
+                                crate::info!(
+                                    "DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {}",
+                                    v.format,
+                                    v.dst_sel,
+                                    v.stride,
+                                    v.num_records,
+                                    mine.iter().map(|t| format!("{}{}{}{}", if t.store { "store" } else { "load" }, t.comps, t.own_format.map_or(String::new(), |f| format!("@fmt{f}")), if t.idxen { "" } else { "@noidx" })).collect::<Vec<_>>().join(",")
+                                );
+                                Why::at(n, base)
+                            })?;
                             // (The info block's stride and index limit words, as the shader's texel access reads them.)
                             texel_words = Some((info.stride, info.index_scale, info.count));
                             texel_back = info.back;

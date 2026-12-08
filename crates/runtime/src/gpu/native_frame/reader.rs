@@ -541,13 +541,26 @@ impl Reader {
                 self.notify(opcode, h, at, n, p);
             }
             op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => {
+                self.probe_cmd("dispatch", opcode, self.counts.dispatches + 1);
                 self.dispatch(opcode, h, n, p);
                 self.notify(opcode, h, at, n, p);
             }
-            op::WRITE_DATA => self.write_data(n, p),
-            op::COPY_DATA => self.copy_data(p),
-            op::DMA_DATA => self.dma_data(p),
-            op::RELEASE_MEM => self.release_mem(p),
+            op::WRITE_DATA => {
+                self.probe_cmd("cp write_data", opcode, self.counts.write_data + 1);
+                self.write_data(n, p)
+            }
+            op::COPY_DATA => {
+                self.probe_cmd("cp copy_data", opcode, self.counts.copy_data + 1);
+                self.copy_data(p)
+            }
+            op::DMA_DATA => {
+                self.probe_cmd("cp dma_data", opcode, self.counts.dma_data + 1);
+                self.dma_data(p)
+            }
+            op::RELEASE_MEM => {
+                self.probe_cmd("cp release_mem", opcode, self.counts.release_mem + 1);
+                self.release_mem(p)
+            }
             op::WAIT_REG_MEM => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64),
             op::WAIT_REG_MEM64 => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6))),
             op::COND_EXEC => {
@@ -721,7 +734,18 @@ impl Reader {
         }
     }
 
+    /// `DS_HEAP_PROBE`: the command whose GPU writes follow (one relaxed flag read when the probe is off).
+    #[inline]
+    fn probe_cmd(&self, what: &'static str, opcode: u32, number: u64) {
+        if crate::heapprobe::on() {
+            crate::heapprobe::set_cmd(crate::heapprobe::Cmd { what, queue: self.queue, submit: self.counts.submits, seq: self.counts.packets, opcode, packet: self.cur_packet, number, program: 0 });
+        }
+    }
+
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        if space == Space::Sh && crate::heapprobe::on() {
+            crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
+        }
         for i in 1..n {
             self.regs.set(space, first + (i - 1) as u32, p(i));
         }
@@ -738,6 +762,11 @@ impl Reader {
         }
         if !self.before_cpu_read(a, 8 * n as u64) {
             return;
+        }
+        if space == Space::Sh && crate::heapprobe::on() {
+            for i in 0..n as u64 {
+                crate::heapprobe::note_sh(self.host.rd32(a + 8 * i) & 0xFFFF, 1, self.cur_packet);
+            }
         }
         // The whole table in one pass into the register array (the one `mapped` check is above).
         if let Some(t) = self.host.view(a, 2 * n as u64) {

@@ -451,6 +451,79 @@ impl At {
     }
 }
 
+/// `DS_HEAP_PROBE` (research only): where the words of a descriptor pointer came from, in the engine's own terms. A user-data
+/// pointer is the dispatch's register file (`Regs`, which persists across command buffers: it is the value of the last SET_SH_REG
+/// of that register, named by the packet that wrote it); a pointer read from memory is read through the arena (`LiveArena::read`: the
+/// game's memory as it is now, with the CP words not yet published laid over it).
+fn probe_ptr_text(guest: &Guest<'_>, p: &rdna::analysis::Ptr, user: &[u32], code_base: u64, depth: u8) -> String {
+    use rdna::analysis::Ptr;
+    if depth > 4 {
+        return "...".to_string();
+    }
+    match p {
+        Ptr::User(i) => {
+            let v = match (user.get(*i as usize), user.get(*i as usize + 1)) {
+                (Some(&lo), Some(&hi)) => format!("{:#x}", u64::from(lo) | u64::from(hi) << 32),
+                _ => "unset".to_string(),
+            };
+            format!("user data SGPR {i}/{} = {v} (Regs SH register {:#x}, {})", *i + 1, REG_USER_DATA + u32::from(*i), probe_writer(REG_USER_DATA + u32::from(*i)))
+        }
+        Ptr::Mem(inner, off) => match guest.ptr(inner, user, code_base) {
+            Ok(base) => format!("qword at {:#x} [{} + {off:#x}]{}", base + u64::from(*off), probe_ptr_text(guest, inner, user, code_base, depth + 1), probe_word_how(guest, base + u64::from(*off))),
+            Err(_) => format!("qword at [{} + {off:#x}] (the pointer is not readable now)", probe_ptr_text(guest, inner, user, code_base, depth + 1)),
+        },
+        Ptr::Pc(o) => format!("program code + {o:#x} = {:#x}", code_base + *o),
+    }
+}
+
+fn probe_writer(reg: u32) -> String {
+    match crate::heapprobe::sh_writer(reg) {
+        Some((packet, flip)) => format!("last set by the packet at guest {packet:#x} in flip {flip}"),
+        None => "not set since the probe started: older register state".to_string(),
+    }
+}
+
+/// How a dword at `addr` is read by `Guest::word`: through the arena as it stands, a copy's source (`forward_source`), or not read
+/// at all because a pending GPU write covers it (the device resolves it).
+fn probe_word_how(guest: &Guest<'_>, addr: u64) -> String {
+    if guest.gpu_written_raw_probe(addr) {
+        match guest.arena.forward_source(addr) {
+            Some(src) => format!(" [read from the source of a proven copy, guest {src:#x} (arena.forward_source)]"),
+            None => " [a pending GPU write covers it: the device resolves it, not read]".to_string(),
+        }
+    } else {
+        " [read now through the arena: the game's memory in this submission plus unpublished CP words, no cache]".to_string()
+    }
+}
+
+/// The descriptor of written buffer resource `res` of the running dispatch (`words` are the dwords the engine used): where each of its
+/// dwords came from.
+#[allow(clippy::too_many_arguments)]
+fn probe_desc(guest: &Guest<'_>, dwords: &[rdna::analysis::Prov], res: u32, binding: u32, user: &[u32], code_base: u64, range: GuestRange, words: &[u32; 8]) -> crate::heapprobe::Desc {
+    use rdna::analysis::Prov;
+    let mut how: Vec<String> = Vec::new();
+    let mut addr = 0u64;
+    for (k, p) in dwords.iter().take(4).enumerate() {
+        let t = match p {
+            Prov::User(i) => format!("w{k}: user data SGPR {i} ({})", probe_writer(REG_USER_DATA + u32::from(*i))),
+            Prov::Const(c) => format!("w{k}: constant {c:#x} in the shader"),
+            Prov::Mem(ptr, off) => {
+                let at = guest.ptr(ptr, user, code_base).ok().map(|b| b + u64::from(*off));
+                if k == 0 {
+                    addr = at.unwrap_or(0);
+                }
+                format!("w{k}: dword at {} via [{}]{}", at.map_or("(unreadable)".to_string(), |a| format!("{a:#x}")), probe_ptr_text(guest, ptr, user, code_base, 0), at.map_or(String::new(), |a| probe_word_how(guest, a)))
+            }
+            Prov::PtrLo(ptr, b) => format!("w{k}: low half of pointer [{}] + {b:#x}", probe_ptr_text(guest, ptr, user, code_base, 0)),
+            Prov::PtrHi(ptr, b) => format!("w{k}: high half of pointer [{}] + {b:#x}", probe_ptr_text(guest, ptr, user, code_base, 0)),
+            Prov::Unknown | Prov::Table(..) => format!("w{k}: unresolved"),
+        };
+        // Four dwords of one descriptor usually share a pointer: print the pointer once and the rest short.
+        how.push(if k == 0 { t } else { t.split(" via [").next().unwrap_or(&t).to_string() });
+    }
+    crate::heapprobe::Desc { range: (range.base, range.len), res, binding, words: *words, n: 4, addr, how: how.join("; ") }
+}
+
 /// The packet number a command key (`At::cmd`) holds.
 pub fn cmd_seq(key: u64) -> u64 {
     key & ((1 << CMD_SEQ_BITS) - 1)
@@ -1757,6 +1830,8 @@ impl SeamCompute {
     }
 
     fn run(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs, cx: &mut Ctx<'_>, notes: &mut Vec<Hole>) -> Result<(), Why> {
+        // (`DS_HEAP_PROBE`: names the program of the command whose writes follow; one relaxed flag read when off.)
+        crate::heapprobe::set_program(program);
         // The recorder's write epoch before this command declares anything (`resolve::Stamp`).
         let epoch0 = cx.io.rec.write_epoch();
         let run_all = cx.unrun.run_all();
@@ -2114,6 +2189,10 @@ impl SeamCompute {
                         return Err(Why::at(name, base));
                     }
                     let placed = self.place(cx.io.arena, base, size)?;
+                    if res.written && placed.range.len > 0 && crate::heapprobe::on() {
+                        // (`DS_HEAP_PROBE`, research: the descriptor this written range came from, with where its words came from.)
+                        crate::heapprobe::note_desc(probe_desc(&guest, &res.dwords, i as u32, slot.binding, &user, code_base, placed.range, &w));
+                    }
                     let info = ri + tr::RES_INFO_DWORDS as usize * i;
                     // Read by address, the range starts at the address itself: no bias.
                     block[info] = if addressed { 0 } else { placed.bias as u32 };

@@ -36,12 +36,41 @@
 //!    each marked before or after the block's last free), the newest write of the frame-done word, and per queue how many waits
 //!    passed unproven, refused or refused-by-packet since the block's last free.
 //!
+//! Round 8 additions (all behind the same switch):
+//!  - Use after free, named when it happens. The probe keeps the memory freed since its last allocation (by the guest's free function
+//!    of any heap of the class and by the deferred deleter's loop; an alloc or a region add takes memory out again). A GPU write
+//!    record (shader write, CP copy, fill, CP word) that touches such memory logs one line per (command, range) at that moment (first
+//!    64, then counted): flip, queue, batch, the command (PM4 opcode, the packet's guest address in the command buffer, the reader's
+//!    queue, submission and packet number, the dispatch or CP operation number, the program), and for a dispatch's buffer the
+//!    resource slot, the descriptor's guest address and raw dwords as the engine used them, and where each dword came from (a
+//!    user-data SGPR with the packet that last set that SH register, a dword read now through the arena, a proven copy's source, or
+//!    the device's own resolve). The live engine caches no descriptor words: its draw lane's stage memo needs arena change stamps and
+//!    the live arena has none (`Arena::content_stamp` is None), so a dispatch reads each descriptor word again at its own decode;
+//!    the register file `Regs` is the one persistent state, and the line names the packet that wrote each user-data register.
+//!  - Every entry of the heap class that hands out or changes a block or chunk is hooked, not only the allocate epilogue and the
+//!    free: the realloc, the chunk growth, the region add, the destructor and the tree reset (see the constants above), and the
+//!    allocs and frees of every other heap of the class are kept in their own ring with the heap object, so that "no recorded alloc"
+//!    of a block means none happened through any hooked entry.
+//!  - Frame-done word writes: the two words' host addresses are read at each flush. A write of one (booked by the reader from a
+//!    WRITE_DATA, COPY_DATA, DMA_DATA or RELEASE_MEM packet, then carried out by the batch's command stream or by the completion
+//!    thread when the batch finished on the device) is recorded with the packet, the queue, the batch and the finished value of every
+//!    queue at that moment; each flush records the same timeline.
+//!  - The world lock's takes and waits per call site (`#[track_caller]`), a wait charged also to the site that held the lock when the
+//!    waiter looked: the top 8 sites are printed in the `NFRAME LIVE` row.
+//!
 //! Cost. Off: nothing is hooked; the GPU-write sites read one relaxed flag per recorded write (a write the engine records, never
 //! per frame work of its own); the fault path reads it once. On: every call of the guest's free function pays the hook trampoline
 //! (the register file and SSE state saved and restored, as for any `DS_TEXT_HOOK` site) and one compare; a free of heap `H` adds one
 //! atomic add, one `rdtsc`, four stores. Each recorded GPU write adds the same. The rings are 64 MiB of memory in all, taken when
-//! the switch is on. A research switch for a boot that is judged for the crash, not for speed.
+//! the switch is on. A research switch for a boot that is judged for the crash, not for speed. Round 8, on: the free hook of every heap
+//! of the class pays one page query for the block's size (about a microsecond) and one lock of the freed set; the dispatch pays one
+//! descriptor description per written buffer (a few guest word reads), the reader one thread-local store per dispatch and CP
+//! operation and one per SH register write; each GPU write one lock of the freed set; the world lock a few relaxed atomics per take.
+//! Off: one relaxed flag read per dispatch, per CP operation, per SH register packet, per world lock take, per recorded GPU write.
 
+use parking_lot::Mutex;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,6 +86,19 @@ const DELETER_LOOP: u64 = 0x901f50;
 /// The two flush call sites (`lfence; xor r15d,r15d` and `lfence; xor r14d,r14d`, rbx the render backend, after the lock at +0x920).
 const FLUSH_A: u64 = 0x904185;
 const FLUSH_B: u64 = 0x904235;
+/// The other entries of the heap class that hand out, take back or change a block or the chunks the tree is made of (all found
+/// from the guest instructions: the vtable at eboot+0x25ad1e0 holds the destructor at +0x08 (eboot+0x802080), `usable size` at +0x30
+/// (0x802600), `owns` at +0x38 (0x8036a0), a lock round trip at +0x90 (0x8037a0), a statistics dump at +0x88 (0x803820), the
+/// allocate at +0xa8 (0x802610), the free at +0xb0 (0x802f90) and the realloc at +0xb8 (0x801c40, which calls the allocate and the
+/// free through the vtable); the chunk growth (0x8020d0, one direct caller at 0x7fbc30), the region add (0x802420, one direct caller at
+/// 0xaa223a) and the tree reset (0x801f40, called by the constructor and the destructor) are no vtable slots). The functions that put a
+/// node into the tree without the lock (0x802320, 0x802de0, 0x8033f0) have no call, jump or relocation anywhere in the image, so
+/// no path reaches them: they are not hooked.
+const REALLOC_FN: u64 = 0x801c40;
+const GROW_FN: u64 = 0x8020d0;
+const REGION_FN: u64 = 0x802420;
+const DESTROY_FN: u64 = 0x802080;
+const RESET_FN: u64 = 0x801f40;
 /// The two fault sites: the allocator's and the free path's tree walk.
 const SITE_ALLOC: u64 = 0x802aff;
 const SITE_FREE: u64 = 0x80315f;
@@ -65,6 +107,8 @@ const ROOT: u64 = 0x88;
 const RING: usize = 1 << 20;
 /// Capacity of the wait ring.
 const WAIT_RING: usize = 1 << 16;
+/// Capacity of the ring of the other heaps' allocs and frees.
+const OTHER_RING: usize = 1 << 18;
 /// The last GPU writes checked against the block (the diagnosis' 4096).
 const GPU_WINDOW: usize = 4096;
 /// Event kinds of the event ring.
@@ -72,6 +116,11 @@ const EV_ALLOC: u64 = 1;
 const EV_FREE: u64 = 2;
 const EV_DELETER: u64 = 3;
 const EV_FLUSH: u64 = 4;
+const EV_GROW: u64 = 5;
+const EV_REGION: u64 = 6;
+const EV_DESTROY: u64 = 7;
+const EV_RESET: u64 = 8;
+const EV_REALLOC: u64 = 9;
 /// Most nodes the walk visits (a cycle in the tree ends it).
 const WALK_MAX: usize = 256;
 
@@ -151,6 +200,8 @@ struct Probe {
     gpu: Ring,
     /// Waits the CP passed unproven or refused: `[tsc, queue | flip << 8, word address, name pointer, name length]`.
     waits: Ring,
+    /// Allocs and frees of the other heaps of the class: `[tsc, kind | thread << 8 | flip << 32, heap, user pointer, size, caller]`.
+    other: Ring,
     tsc0: u64,
     at0: std::time::Instant,
 }
@@ -179,6 +230,9 @@ fn parse(v: &str) -> Option<u64> {
     u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok().filter(|&a| a >= 0x1_0000)
 }
 
+/// The hooks the probe installed or could not install (name, eboot offset, error), for the fault report.
+static INSTALLED: Mutex<Vec<(String, u64, Option<String>)>> = Mutex::new(Vec::new());
+
 /// Installs the hooks into the main module being patched, when `DS_HEAP_PROBE` is set (loader, beside `install_text_hooks`).
 pub fn install_hooks(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let Ok(v) = std::env::var("DS_HEAP_PROBE") else { return };
@@ -186,28 +240,41 @@ pub fn install_hooks(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         crate::warn!("DS_HEAP_PROBE '{v}': want the heap object address in hex (for example 102097fe00); the probe stays off");
         return;
     };
-    PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, RING), waits: Ring::new(5, WAIT_RING), tsc0: tsc(), at0: std::time::Instant::now() });
+    PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, RING), waits: Ring::new(5, WAIT_RING), other: Ring::new(6, OTHER_RING), tsc0: tsc(), at0: std::time::Instant::now() });
     HEAP.store(heap, Ordering::SeqCst);
-    let sites: [(&str, u64, u64); 5] = [
-        ("free", FREE_FN, free_entry as *const () as usize as u64),
-        ("allocate epilogue", ALLOC_EPILOGUE, alloc_epilogue as *const () as usize as u64),
-        ("deleter free loop", DELETER_LOOP, deleter_free as *const () as usize as u64),
-        ("flush (spinning caller)", FLUSH_A, flush_a as *const () as usize as u64),
-        ("flush (direct caller)", FLUSH_B, flush_b as *const () as usize as u64),
+    // (what, eboot offset, handler, the handler's second argument)
+    let sites: [(&str, u64, u64, u32); 10] = [
+        ("free", FREE_FN, free_entry as *const () as usize as u64, 0),
+        ("allocate epilogue", ALLOC_EPILOGUE, alloc_epilogue as *const () as usize as u64, 0),
+        ("deleter free loop", DELETER_LOOP, deleter_free as *const () as usize as u64, 0),
+        ("flush (spinning caller)", FLUSH_A, flush_a as *const () as usize as u64, 0),
+        ("flush (direct caller)", FLUSH_B, flush_b as *const () as usize as u64, 0),
+        ("realloc (vtable +0xb8)", REALLOC_FN, entry_hook as *const () as usize as u64, EV_REALLOC as u32),
+        ("chunk growth", GROW_FN, entry_hook as *const () as usize as u64, EV_GROW as u32),
+        ("region add", REGION_FN, entry_hook as *const () as usize as u64, EV_REGION as u32),
+        ("destructor (vtable +0x08)", DESTROY_FN, entry_hook as *const () as usize as u64, EV_DESTROY as u32),
+        ("tree reset", RESET_FN, entry_hook as *const () as usize as u64, EV_RESET as u32),
     ];
-    for (what, at, handler) in sites {
+    for (what, at, handler, arg) in sites {
         // The heap census hooks the allocate epilogue too (one hook per site): with it on, the probe has no allocation records.
         if at == ALLOC_EPILOGUE && std::env::var("DS_HEAP_CENSUS").ok().as_deref() == Some("1") {
             crate::warn!("heap probe: {what} hook skipped (DS_HEAP_CENSUS owns eboot+{at:#x}); allocations are not recorded");
+            INSTALLED.lock().push((what.to_string(), at, Some("DS_HEAP_CENSUS owns the site".to_string())));
             continue;
         }
-        match p.hook(at, ranges, handler, 0) {
-            Ok(t) => crate::info!("heap probe: heap {heap:#x}, {what} hook at eboot+{at:#x} (trampoline {t:#x})"),
-            Err(e) => crate::warn!("heap probe: {what} hook at eboot+{at:#x}: {e} (the rest of the probe goes on)"),
+        match p.hook(at, ranges, handler, arg) {
+            Ok(t) => {
+                crate::info!("heap probe: heap {heap:#x}, {what} hook at eboot+{at:#x} (trampoline {t:#x})");
+                INSTALLED.lock().push((what.to_string(), at, None));
+            }
+            Err(e) => {
+                crate::warn!("heap probe: {what} hook at eboot+{at:#x}: {e} (the rest of the probe goes on)");
+                INSTALLED.lock().push((what.to_string(), at, Some(e)));
+            }
         }
     }
     ON.store(true, Ordering::SeqCst);
-    crate::info!("heap probe: on; GPU writes and passed waits recorded");
+    crate::info!("heap probe: on; GPU writes, frees (all heaps of the class), use after free, frame-done word writes and passed waits recorded");
 }
 
 fn flip() -> u64 {
@@ -252,18 +319,51 @@ fn event(kind: u64, ptr: u64, size: u64, w4: u64, w5: u64, w6: u64) {
     p.ev.put(&[tsc(), kind | thread_id() << 8 | flip() << 32, ptr, size, w4, w5, w6, FLUSH_SEQ.load(Ordering::Relaxed)]);
 }
 
+/// An event of a heap other than the probed one (`[tsc, kind | thread << 8 | flip << 32, heap, pointer, size, caller]`).
+#[inline]
+fn other_event(kind: u64, heap: u64, ptr: u64, size: u64, ret0: u64) {
+    let Some(p) = PROBE.get() else { return };
+    p.other.put(&[tsc(), kind | thread_id() << 8 | flip() << 32, heap, ptr, size, ret0]);
+}
+
+/// The return address of the hooked function: the trampoline's saved `rsp` is 0xd8 below the guest's (the stack of the thread
+/// that called the hook, always mapped).
+#[inline]
+fn ret_of(regs: &[u64]) -> u64 {
+    // SAFETY: the address is the hooked function's return slot on the calling thread's stack.
+    unsafe { std::ptr::read_volatile(regs[4].wrapping_add(0xd8) as *const u64) }
+}
+
+thread_local! {
+    /// The deleter job's pointer being freed on this thread right now: (pointer, flush number), so that the free it leads to is
+    /// told from any other free.
+    static DELETING: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
 /// The hook at the free function's entry: `regs` are the 16 general registers in encoding order, as at the function's first
-/// instruction (the trampoline's saved `rsp` is 0xd8 below the guest's).
+/// instruction (the trampoline's saved `rsp` is 0xd8 below the guest's). Every heap of the class is recorded, the probed one with
+/// its three callers.
 extern "sysv64" fn free_entry(regs: *const u64, _index: u32) {
     // SAFETY: the trampoline passes the 16 saved registers.
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
-    if r[7] != HEAP.load(Ordering::Relaxed) {
+    let (heap, ptr) = (r[7], r[6]);
+    if ptr == 0 {
         return;
     }
-    let ptr = r[6];
-    let ret0 = rd(r[4].wrapping_add(0xd8)).unwrap_or(0);
-    let c = callers(ret0, r[5]);
-    event(EV_FREE, ptr, block_size(ptr), c[0], c[1], c[2]);
+    let size = block_size(ptr);
+    let (dptr, dflush) = DELETING.with(|d| d.get());
+    let via = if dptr == ptr { Via::Deleter(dflush) } else { Via::HeapFree };
+    if heap != HEAP.load(Ordering::Relaxed) {
+        other_event(EV_FREE, heap, ptr, size, ret_of(r));
+    } else {
+        let ret0 = rd(r[4].wrapping_add(0xd8)).unwrap_or(0);
+        let c = callers(ret0, r[5]);
+        event(EV_FREE, ptr, size, c[0], c[1], c[2]);
+    }
+    if via != Via::HeapFree {
+        DELETING.with(|d| d.set((0, 0)));
+    }
+    freed_note(ptr.wrapping_sub(0x10), ptr.saturating_add(size), heap, via);
 }
 
 /// The hook at the allocate's epilogue: rbx the user pointer (0: nothing allocated), r12 the heap or the heap + 0x20, `[rbp-0x40]`
@@ -272,12 +372,43 @@ extern "sysv64" fn alloc_epilogue(regs: *const u64, _index: u32) {
     // SAFETY: the trampoline passes the 16 saved registers.
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
     let heap = HEAP.load(Ordering::Relaxed);
-    if r[3] == 0 || (r[12] != heap && r[12].wrapping_sub(0x20) != heap) {
+    let (ptr, h) = (r[3], r[12]);
+    if ptr == 0 {
         return;
     }
     let size = rd(r[5].wrapping_sub(0x40)).unwrap_or(0);
-    let c = callers(rd(r[5].wrapping_add(8)).unwrap_or(0), rd(r[5]).unwrap_or(0));
-    event(EV_ALLOC, r[3], size, c[0], c[1], c[2]);
+    // The block handed out is no longer a freed one: its header's size, or the size asked for if that is larger.
+    freed_clear(ptr.wrapping_sub(0x10), ptr.saturating_add(block_size(ptr).max(size)));
+    if h == heap || h.wrapping_sub(0x20) == heap {
+        let c = callers(rd(r[5].wrapping_add(8)).unwrap_or(0), rd(r[5]).unwrap_or(0));
+        event(EV_ALLOC, ptr, size, c[0], c[1], c[2]);
+    } else {
+        other_event(EV_ALLOC, h, ptr, size, rd(r[5].wrapping_add(8)).unwrap_or(0));
+    }
+}
+
+/// The hooks at the entries of the other functions that change a heap's blocks or chunks (`index` is the event kind): the
+/// realloc (rdi heap, rsi old pointer, rdx new size), the chunk growth (rdi heap), the region add (rdi heap, rsi size, rdx base),
+/// the destructor and the tree reset (rdi heap).
+extern "sysv64" fn entry_hook(regs: *const u64, index: u32) {
+    // SAFETY: the trampoline passes the 16 saved registers.
+    let r = unsafe { std::slice::from_raw_parts(regs, 16) };
+    let kind = index as u64;
+    let (a, b) = match kind {
+        EV_REGION => (r[2], r[6]),
+        EV_REALLOC => (r[6], r[2]),
+        _ => (0, 0),
+    };
+    if kind == EV_REGION {
+        // A region the heap is given: whatever was freed in it before is the heap's own free space now.
+        freed_clear(a, a.saturating_add(b));
+    }
+    if r[7] == HEAP.load(Ordering::Relaxed) {
+        let ret0 = rd(r[4].wrapping_add(0xd8)).unwrap_or(0);
+        event(kind, a, b, ret0, 0, 0);
+    } else {
+        other_event(kind, r[7], a, b, ret_of(r));
+    }
 }
 
 /// The hook at the deleter's free loop: r14 points at the queued pointer. The record holds the flush's frame-done word.
@@ -285,7 +416,13 @@ extern "sysv64" fn deleter_free(regs: *const u64, _index: u32) {
     // SAFETY: the trampoline passes the 16 saved registers.
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
     let Some(ptr) = rd(r[14]) else { return };
-    event(EV_DELETER, ptr, block_size(ptr), FLUSH_SLOT.load(Ordering::Relaxed), FLUSH_VALUE.load(Ordering::Relaxed), FLUSH_EXPECT.load(Ordering::Relaxed));
+    let seq = FLUSH_SEQ.load(Ordering::Relaxed);
+    let size = block_size(ptr);
+    event(EV_DELETER, ptr, size, FLUSH_SLOT.load(Ordering::Relaxed), FLUSH_VALUE.load(Ordering::Relaxed), FLUSH_EXPECT.load(Ordering::Relaxed));
+    DELETING.with(|d| d.set((ptr, seq)));
+    // The deleter's queue is the memory's last owner's free whichever allocator the pointer goes back to: it is recorded as freed here
+    // (a pointer that is no 8-aligned heap block has no size and is not).
+    freed_note(ptr.wrapping_sub(0x10), ptr.saturating_add(size), 0, Via::Deleter(seq));
 }
 
 /// The hooks at the two flush call sites: rbx the render backend, its lock at `+0x920` held.
@@ -301,6 +438,12 @@ fn flush(regs: *const u64, site: u64) {
     let r = unsafe { std::slice::from_raw_parts(regs, 16) };
     let backend = r[3];
     let slot = rd32(backend + 0x918).unwrap_or(u32::MAX) as i32;
+    // Both frame-done words' host addresses (the writes of them are what the probe names, `word_write`).
+    for k in 0..2u64 {
+        if let Some(w) = rd(backend + 0x8e8 + 8 * k).filter(|&w| w >= 0x1_0000) {
+            FDW_ADDR[k as usize].store(w, Ordering::Relaxed);
+        }
+    }
     let (word, value, expect) = if (0..2).contains(&slot) {
         let word = rd(backend + 0x8e8 + 8 * slot as u64).unwrap_or(0);
         (word, rd(word).unwrap_or(u64::MAX), rd(backend + 0x8f8 + 8 * slot as u64).unwrap_or(0))
@@ -314,9 +457,17 @@ fn flush(regs: *const u64, site: u64) {
     let Some(p) = PROBE.get() else { return };
     let deleter = rd(backend + 0x928).unwrap_or(0);
     p.ev.put(&[tsc(), EV_FLUSH | thread_id() << 8 | flip() << 32, word, value, expect, slot as u32 as u64, deleter, seq | site << 32]);
+    // The queues' timeline at this flush: what the engine had finished when the game's deleter freed what it queued.
+    let (done, last) = progress_snapshot();
+    let mut s = FLUSH_SNAPS.lock();
+    if s.len() >= 4096 {
+        s.pop_front();
+    }
+    s.push_back(FlushSnap { seq, flip: flip(), done, last });
 }
 
-/// A GPU write of the live engine: recorded work of queue `slot` (batch `value`) writes guest [start, end).
+/// A GPU write of the live engine: recorded work of queue `slot` (batch `value`) writes guest [start, end). Besides the ring, the
+/// write is checked against the memory the heap or the deferred deleter freed (`uaf_check`).
 #[inline]
 pub fn gpu_write(start: u64, end: u64, slot: usize, kind: u8, value: u64) {
     if !on() {
@@ -325,6 +476,10 @@ pub fn gpu_write(start: u64, end: u64, slot: usize, kind: u8, value: u64) {
     if let Some(p) = PROBE.get() {
         p.gpu.put(&[tsc(), start, end, slot as u64 & 0xff | (kind as u64) << 8 | value << 16, flip()]);
     }
+    if slot < MAXQ {
+        LAST_BATCH[slot].fetch_max(value, Ordering::Relaxed);
+    }
+    uaf_check(start, end, slot, kind, value);
 }
 
 /// A wait of queue `slot` on guest word `addr` that the CP passed without a proof that its word was written (`name`: the
@@ -337,6 +492,466 @@ pub fn wait_passed(slot: Option<usize>, addr: u64, name: &'static str) {
     if let Some(p) = PROBE.get() {
         p.waits.put(&[tsc(), slot.map_or(0xff, |s| s as u64 & 0xff) | flip() << 8, addr, name.as_ptr() as u64, name.len() as u64]);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The command that writes, and the memory the heap freed
+// ---------------------------------------------------------------------------------------------
+
+/// The queues the engine numbers.
+const MAXQ: usize = 8;
+
+/// The command whose GPU writes are being recorded: set by the reader at each dispatch and each CP operation that writes
+/// (`set_cmd`, one relaxed flag read when the probe is off), read by `gpu_write`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cmd {
+    /// What the command is (`dispatch`, `cp write_data`, ...).
+    pub what: &'static str,
+    /// The game's queue id of the reader, the title's submission number and the queue's packet number.
+    pub queue: u32,
+    pub submit: u64,
+    pub seq: u64,
+    /// The PM4 opcode and the packet's guest address in the command buffer.
+    pub opcode: u32,
+    pub packet: u64,
+    /// The reader's count of this kind of command so far (the dispatch number or the CP operation number).
+    pub number: u64,
+    /// A dispatch's program (its registered content hash), 0 for none.
+    pub program: u64,
+}
+
+impl Cmd {
+    pub const NONE: Cmd = Cmd { what: "(no command set: an engine-made write)", queue: 0, submit: 0, seq: 0, opcode: 0, packet: 0, number: 0, program: 0 };
+}
+
+/// The descriptor a dispatch's written buffer resource came from, as the engine used it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Desc {
+    /// The guest range the engine bound (base, bytes) for the resource.
+    pub range: (u64, u64),
+    /// The plan's resource index and the binding it got.
+    pub res: u32,
+    pub binding: u32,
+    /// The descriptor's raw dwords as the engine used them (a V# is the first four).
+    pub words: [u32; 8],
+    /// How many of `words` are the descriptor.
+    pub n: usize,
+    /// The guest address of the descriptor's first dword when its words were read from memory (0: not from one address).
+    pub addr: u64,
+    /// Where each part came from, in the engine's words (`describe_source`).
+    pub how: String,
+}
+
+thread_local! {
+    static CMD: Cell<Cmd> = const { Cell::new(Cmd::NONE) };
+    static DESCS: RefCell<Vec<Desc>> = const { RefCell::new(Vec::new()) };
+    /// Per SH register of the queue this thread reads: the packet (guest address) and the flip of the SET_SH_REG that last wrote it.
+    static SH_WRITER: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The reader sets the command whose writes follow (the descriptors of the last one are dropped).
+#[inline]
+pub fn set_cmd(c: Cmd) {
+    if !on() {
+        return;
+    }
+    CMD.with(|x| x.set(c));
+    DESCS.with(|d| d.borrow_mut().clear());
+}
+
+/// The consumer names the program of the command being run.
+#[inline]
+pub fn set_program(program: u64) {
+    if !on() {
+        return;
+    }
+    CMD.with(|x| {
+        let mut c = x.get();
+        c.program = program;
+        x.set(c)
+    });
+}
+
+/// A written buffer resource of the command being run (dispatch lane), with the descriptor it was bound from.
+pub fn note_desc(d: Desc) {
+    if !on() {
+        return;
+    }
+    DESCS.with(|v| v.borrow_mut().push(d));
+}
+
+/// A SET_SH_REG or LOAD_SH_REG write of `n` registers from `first` by the packet at guest address `packet` (the reader's register
+/// file persists across command buffers, so the writer of a user-data register is the packet that set it, perhaps long before).
+pub fn note_sh(first: u32, n: u32, packet: u64) {
+    if !on() {
+        return;
+    }
+    SH_WRITER.with(|v| {
+        let mut v = v.borrow_mut();
+        let end = (first as usize + n as usize).min(0x400);
+        if v.len() < end {
+            v.resize(end, (0, 0));
+        }
+        let at = (packet, flip());
+        for e in v.iter_mut().take(end).skip(first as usize) {
+            *e = at;
+        }
+    });
+}
+
+/// The packet and flip of the last write of SH register `reg` on this thread's queue (None: never written since the probe started).
+pub fn sh_writer(reg: u32) -> Option<(u64, u64)> {
+    SH_WRITER.with(|v| v.borrow().get(reg as usize).copied().filter(|e| e.0 != 0))
+}
+
+/// The PM4 opcode's name (the opcodes the probe sets a command for).
+fn op_name(opcode: u32) -> &'static str {
+    use crate::hle::libs::agc_cmd::op;
+    match opcode {
+        op::DISPATCH_DIRECT => "DISPATCH_DIRECT",
+        op::DISPATCH_INDIRECT => "DISPATCH_INDIRECT",
+        op::WRITE_DATA => "WRITE_DATA",
+        op::COPY_DATA => "COPY_DATA",
+        op::DMA_DATA => "DMA_DATA",
+        op::RELEASE_MEM => "RELEASE_MEM",
+        _ => "?",
+    }
+}
+
+/// How a block came to be in the freed set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// The guest's free function was called for it (not by the deferred deleter's loop on this thread).
+    HeapFree,
+    /// The render backend's deferred deleter freed it in flush `n`.
+    Deleter(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Freed {
+    end: u64,
+    flip: u64,
+    tid: u64,
+    heap: u64,
+    via: Via,
+    tsc: u64,
+}
+
+/// The memory freed since its last allocation: block start (the header, user pointer - 0x10) to block end, disjoint.
+static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
+/// Blocks not noted for want of room.
+static FREED_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// The most blocks the freed set holds.
+const FREED_MAX: usize = 1 << 21;
+
+/// Removes `[lo, hi)` from the set (entries cut at its edges).
+fn carve(m: &mut BTreeMap<u64, Freed>, lo: u64, hi: u64) {
+    let hit: Vec<(u64, Freed)> = m.range(..hi).rev().take_while(|(_, f)| f.end > lo).map(|(&s, &f)| (s, f)).collect();
+    for (s, f) in hit {
+        m.remove(&s);
+        if s < lo {
+            m.insert(s, Freed { end: lo, ..f });
+        }
+        if f.end > hi {
+            m.insert(hi, f);
+        }
+    }
+}
+
+/// The newest-starting entry that overlaps `[lo, hi)`.
+fn overlap(m: &BTreeMap<u64, Freed>, lo: u64, hi: u64) -> Option<(u64, Freed)> {
+    m.range(..hi).next_back().filter(|(_, f)| f.end > lo).map(|(&s, &f)| (s, f))
+}
+
+fn freed_note(lo: u64, hi: u64, heap: u64, via: Via) {
+    if hi <= lo || lo < 0x1_0000 {
+        return;
+    }
+    let f = Freed { end: hi, flip: flip(), tid: thread_id(), heap, via, tsc: tsc() };
+    let mut m = FREED.lock();
+    carve(&mut m, lo, hi);
+    if m.len() >= FREED_MAX {
+        FREED_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    m.insert(lo, f);
+}
+
+fn freed_clear(lo: u64, hi: u64) {
+    if hi > lo {
+        carve(&mut FREED.lock(), lo, hi);
+    }
+}
+
+/// One use-after-free line is logged per (command, range): the first `UAF_LINES_MAX`, then only counted.
+const UAF_LINES_MAX: u64 = 64;
+static UAF_HITS: AtomicU64 = AtomicU64::new(0);
+static UAF_LOGGED: AtomicU64 = AtomicU64::new(0);
+static UAF_TEXT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static UAF_SEEN: Mutex<Option<HashSet<(u32, u64, u64, u32, u64, u64)>>> = Mutex::new(None);
+
+fn kind_cmd_text(c: &Cmd) -> String {
+    if c.packet == 0 && c.opcode == 0 {
+        return c.what.to_string();
+    }
+    format!("{} (packet opcode {:#x} {} at guest {:#x}, queue {}, submission {}, packet number {}, {} number {}{})", c.what, c.opcode, op_name(c.opcode), c.packet, c.queue, c.submit, c.seq, c.what, c.number, if c.program != 0 { format!(", program {:#x}", c.program) } else { String::new() })
+}
+
+fn desc_text(d: &Desc) -> String {
+    let words: Vec<String> = d.words.iter().take(d.n.max(1)).map(|w| format!("{w:08x}")).collect();
+    format!("resource {} binding {} range {:#x}+{:#x}, descriptor {} words [{}] as used; source: {}", d.res, d.binding, d.range.0, d.range.1, if d.addr != 0 { format!("at guest {:#x}", d.addr) } else { "not at one guest address".to_string() }, words.join(" "), d.how)
+}
+
+fn via_text(f: &Freed, now_tsc: u64, per_ms: f64) -> String {
+    let ago = now_tsc.wrapping_sub(f.tsc) as f64 / per_ms;
+    let who = match f.via {
+        Via::HeapFree => "the guest's free function".to_string(),
+        Via::Deleter(n) => format!("the render backend's deferred deleter (flush {n})"),
+    };
+    format!("freed by {who}, heap object {:#x}, flip {}, thread {}, {ago:.0} ms before", f.heap, f.flip, f.tid)
+}
+
+fn uaf_check(start: u64, end: u64, slot: usize, kind: u8, value: u64) {
+    let Some((fs, f)) = overlap(&FREED.lock(), start, end) else { return };
+    UAF_HITS.fetch_add(1, Ordering::Relaxed);
+    let cmd = CMD.with(|c| c.get());
+    let desc = DESCS.with(|d| d.borrow().iter().find(|d| d.range.0 < end && start < d.range.0 + d.range.1).cloned());
+    let key = (cmd.queue, cmd.submit, cmd.packet, cmd.opcode, start, end);
+    {
+        let mut seen = UAF_SEEN.lock();
+        let set = seen.get_or_insert_with(HashSet::new);
+        if set.len() >= 1 << 16 || !set.insert(key) {
+            return;
+        }
+    }
+    let n = UAF_LOGGED.fetch_add(1, Ordering::Relaxed);
+    if n >= UAF_LINES_MAX {
+        return;
+    }
+    let per_ms = PROBE.get().map_or(1.0e6, |p| ticks_per_ms(p, tsc()));
+    let line = format!(
+        "flip {} queue slot {slot} batch {value}: {} {start:#x}..{end:#x} touches memory freed since its last alloc, block {fs:#x}..{:#x} ({}); command: {}; {}",
+        flip(),
+        kind_name(kind),
+        f.end,
+        via_text(&f, tsc(), per_ms),
+        kind_cmd_text(&cmd),
+        desc.as_ref().map_or_else(|| "no resource descriptor (not a dispatch's buffer binding)".to_string(), desc_text)
+    );
+    crate::warn!("HEAP PROBE use after free #{n}: {line}");
+    UAF_TEXT.lock().push(line);
+}
+
+/// The summary a fault report and the end-of-boot row carry.
+pub fn uaf_summary() -> String {
+    format!("uaf_hits={} uaf_lines_logged={} (cap {UAF_LINES_MAX}) freed_set_dropped={}", UAF_HITS.load(Ordering::Relaxed), UAF_LOGGED.load(Ordering::Relaxed).min(UAF_LINES_MAX), FREED_DROPPED.load(Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The queues' timeline, and the writes of the deferred deleter's frame-done words
+// ---------------------------------------------------------------------------------------------
+
+/// The engine's own finished-batch value per queue (`Progress::done`), registered by the live arena.
+static PROGRESS: OnceLock<Box<dyn Fn(usize) -> u64 + Send + Sync>> = OnceLock::new();
+/// The newest batch value any recorded GPU write of each queue named (the work recorded ahead, as the probe sees it).
+static LAST_BATCH: [AtomicU64; MAXQ] = [const { AtomicU64::new(0) }; MAXQ];
+/// The two frame-done words' host addresses, as read at the deleter's flushes (0: not seen yet).
+static FDW_ADDR: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub fn set_progress(f: Box<dyn Fn(usize) -> u64 + Send + Sync>) {
+    if on() {
+        let _ = PROGRESS.set(f);
+    }
+}
+
+/// (finished value, newest recorded value) of every queue now.
+fn progress_snapshot() -> ([u64; MAXQ], [u64; MAXQ]) {
+    let done = std::array::from_fn(|s| PROGRESS.get().map_or(0, |f| f(s)));
+    let last = std::array::from_fn(|s| LAST_BATCH[s].load(Ordering::Relaxed));
+    (done, last)
+}
+
+#[derive(Clone, Copy)]
+struct FlushSnap {
+    seq: u64,
+    flip: u64,
+    done: [u64; MAXQ],
+    last: [u64; MAXQ],
+}
+
+static FLUSH_SNAPS: Mutex<VecDeque<FlushSnap>> = Mutex::new(VecDeque::new());
+
+/// One stage of a frame-done word's write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WordStage {
+    /// The reader decoded the packet and booked the write (queue, packet, batch).
+    Booked,
+    /// The engine carried the write out: the completion thread (a CPU effect, written after the batch finished on the device)
+    /// or the batch's own command stream (`gpu`: the device wrote the word in the batch, so the batch had finished when this ran).
+    Written { gpu: bool },
+}
+
+#[derive(Clone, Copy)]
+struct FdwRec {
+    stage: WordStage,
+    tsc: u64,
+    flip: u64,
+    tid: u64,
+    addr: u64,
+    value: u64,
+    slot: usize,
+    batch: u64,
+    cmd: Cmd,
+    done: [u64; MAXQ],
+    last: [u64; MAXQ],
+}
+
+static FDW: Mutex<VecDeque<FdwRec>> = Mutex::new(VecDeque::new());
+const FDW_MAX: usize = 4096;
+
+fn is_fdw(addr: u64) -> bool {
+    FDW_ADDR.iter().any(|w| {
+        let w = w.load(Ordering::Relaxed);
+        w != 0 && addr & !7 == w & !7
+    })
+}
+
+/// A write of one dword (`addr`, `value`) by queue `slot` that completes at batch `batch`, at `stage`. Recorded only when it is a
+/// frame-done word of the deferred deleter (`FDW_ADDR`), with the timeline of every queue at that moment.
+pub fn word_write(stage: WordStage, addr: u64, value: u64, slot: usize, batch: u64) {
+    if !on() || !is_fdw(addr) {
+        return;
+    }
+    word_record(stage, addr, value, slot, batch);
+}
+
+fn word_record(stage: WordStage, addr: u64, value: u64, slot: usize, batch: u64) {
+    let (done, last) = progress_snapshot();
+    let cmd = if stage == WordStage::Booked { CMD.with(|c| c.get()) } else { Cmd::NONE };
+    let mut q = FDW.lock();
+    if q.len() >= FDW_MAX {
+        q.pop_front();
+    }
+    q.push_back(FdwRec { stage, tsc: tsc(), flip: flip(), tid: thread_id(), addr, value, slot, batch, cmd, done, last });
+}
+
+/// The words a CP operation of queue `slot` books for batch `batch` (`LiveArena::note_cp_words`): each is a recorded GPU write, and
+/// a frame-done word among them is named.
+pub fn cp_words(words: &[(u64, u32)], slot: usize, batch: u64) {
+    if !on() {
+        return;
+    }
+    for &(addr, v) in words {
+        gpu_write(addr & !3, (addr & !3) + 4, slot, KIND_CP_WORD, batch);
+        word_write(WordStage::Booked, addr, v as u64, slot, batch);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The world lock, by call site (research: attribution of `world_wait_ms`)
+// ---------------------------------------------------------------------------------------------
+
+type Loc = &'static std::panic::Location<'static>;
+
+/// One call site of the world lock: its takes, the takes that found the lock held, the time they waited, and the waits other
+/// sites had while this site held the lock (the holder when the waiter looked).
+struct SiteRow {
+    loc: std::sync::atomic::AtomicUsize,
+    takes: AtomicU64,
+    contended: AtomicU64,
+    wait_us: AtomicU64,
+    caused_us: AtomicU64,
+    caused_n: AtomicU64,
+}
+
+impl SiteRow {
+    const NEW: SiteRow = SiteRow { loc: std::sync::atomic::AtomicUsize::new(0), takes: AtomicU64::new(0), contended: AtomicU64::new(0), wait_us: AtomicU64::new(0), caused_us: AtomicU64::new(0), caused_n: AtomicU64::new(0) };
+}
+
+const SITE_ROWS: usize = 256;
+static SITES: [SiteRow; SITE_ROWS] = [SiteRow::NEW; SITE_ROWS];
+/// The call site that took the world lock last (the holder, or the last holder).
+static HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SITES_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// The row of a call site (found or claimed by a compare-and-swap on the location's address; no lock).
+fn site_row(loc: usize) -> Option<&'static SiteRow> {
+    let mut i = (loc >> 4).wrapping_mul(0x9E37_79B9) % SITE_ROWS;
+    for _ in 0..SITE_ROWS {
+        let row = &SITES[i];
+        match row.loc.compare_exchange(0, loc, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(row),
+            Err(cur) if cur == loc => return Some(row),
+            Err(_) => i = (i + 1) % SITE_ROWS,
+        }
+    }
+    SITES_FULL.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// The world lock was taken at `loc` (`caller`'s `#[track_caller]` location) without waiting.
+#[inline]
+pub fn world_taken(loc: Loc) {
+    let a = loc as *const _ as usize;
+    HOLDER.store(a, Ordering::Relaxed);
+    if let Some(r) = site_row(a) {
+        r.takes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The site that holds (or last held) the world lock, as a waiter looks before it blocks.
+#[inline]
+pub fn world_holder() -> usize {
+    HOLDER.load(Ordering::Relaxed)
+}
+
+/// The world lock was taken at `loc` after waiting `us` microseconds while `holder` (a `world_holder` value) held it.
+pub fn world_waited(loc: Loc, us: u64, holder: usize) {
+    let a = loc as *const _ as usize;
+    HOLDER.store(a, Ordering::Relaxed);
+    if let Some(r) = site_row(a) {
+        r.takes.fetch_add(1, Ordering::Relaxed);
+        r.contended.fetch_add(1, Ordering::Relaxed);
+        r.wait_us.fetch_add(us, Ordering::Relaxed);
+    }
+    if holder != 0 {
+        if let Some(h) = site_row(holder) {
+            h.caused_us.fetch_add(us, Ordering::Relaxed);
+            h.caused_n.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn site_name(loc: usize) -> String {
+    // SAFETY: only addresses of `&'static Location` values are ever stored in a row.
+    let l: &'static std::panic::Location<'static> = unsafe { &*(loc as *const std::panic::Location<'static>) };
+    format!("{}:{}", l.file().rsplit(['/', '\\']).next().unwrap_or(l.file()), l.line())
+}
+
+/// The top 8 call sites of the world lock by their own wait and by the wait they caused as holder, for the `NFRAME LIVE` row
+/// (empty when the probe is off).
+pub fn world_sites_text() -> String {
+    if !on() {
+        return String::new();
+    }
+    sites_text()
+}
+
+fn sites_text() -> String {
+    let rows: Vec<(usize, u64, u64, u64, u64, u64)> = SITES
+        .iter()
+        .filter_map(|r| {
+            let l = r.loc.load(Ordering::Relaxed);
+            (l != 0).then(|| (l, r.takes.load(Ordering::Relaxed), r.contended.load(Ordering::Relaxed), r.wait_us.load(Ordering::Relaxed), r.caused_us.load(Ordering::Relaxed), r.caused_n.load(Ordering::Relaxed)))
+        })
+        .collect();
+    let mut by_wait = rows.clone();
+    by_wait.sort_by_key(|r| std::cmp::Reverse(r.3));
+    let mut by_held = rows;
+    by_held.sort_by_key(|r| std::cmp::Reverse(r.4));
+    let w: Vec<String> = by_wait.iter().take(8).map(|r| format!("{} takes={} contended={} wait_ms={}", site_name(r.0), r.1, r.2, r.3 / 1000)).collect();
+    let h: Vec<String> = by_held.iter().take(8).map(|r| format!("{} takes={} made_others_wait_ms={} waits={}", site_name(r.0), r.1, r.4 / 1000, r.5)).collect();
+    format!("world_sites_by_wait=[{}] world_sites_by_holder=[{}] world_sites_full={}", w.join("; "), h.join("; "), SITES_FULL.load(Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -497,6 +1112,11 @@ fn event_text(r: &[u64; 8], ago: &dyn Fn(u64) -> String) -> String {
             "deleter free of {:#x} size {:#x} thread {tid} flip {fl} in flush {seq} (frame-done word slot {} value {:#x} expected {:#x}) {}",
             r[2], r[3], r[4] as u32 as i32, r[5], r[6], ago(r[0])
         ),
+        EV_GROW => format!("chunk growth (eboot+{:#x}) thread {tid} flip {fl} called from {} {}", GROW_FN, code_at(r[4]), ago(r[0])),
+        EV_REGION => format!("region add (eboot+{:#x}) base {:#x} size {:#x} thread {tid} flip {fl} called from {} {}", REGION_FN, r[2], r[3], code_at(r[4]), ago(r[0])),
+        EV_DESTROY => format!("destructor (eboot+{:#x}) thread {tid} flip {fl} called from {} {}", DESTROY_FN, code_at(r[4]), ago(r[0])),
+        EV_RESET => format!("tree reset (eboot+{:#x}) thread {tid} flip {fl} called from {} {}", RESET_FN, code_at(r[4]), ago(r[0])),
+        EV_REALLOC => format!("realloc (eboot+{:#x}) old pointer {:#x} new size {:#x} thread {tid} flip {fl} called from {} {}", REALLOC_FN, r[2], r[3], code_at(r[4]), ago(r[0])),
         _ => format!(
             "flush {seq} site {} thread {tid} flip {fl}: frame-done word [{:#x}] slot {} value {:#x} expected {:#x} deleter object {:#x} {}",
             r[7] >> 32, r[2], r[5] as u32 as i32, r[3], r[4], r[6], ago(r[0])
@@ -627,6 +1247,87 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
     for (q, name, n) in counts {
         let _ = writeln!(out, "    waits since {}: queue {} {name} x{n}", if freed_at.is_some() { "the block's last free" } else { "the probe started (no free recorded)" }, if q == 0xff { "?".to_string() } else { q.to_string() });
     }
+    let flush_seq = own.iter().find(|r| r[1] & 0xff == EV_DELETER).map(|d| d[7] & 0xffff_ffff);
+    extras(out, p, lo, hi, &ago, flush_seq);
+}
+
+fn timeline_text(done: &[u64; MAXQ], last: &[u64; MAXQ]) -> String {
+    let q: Vec<String> = (0..MAXQ).filter(|&i| done[i] != 0 || last[i] != 0).map(|i| format!("q{i} done {} recorded {}", done[i], last[i])).collect();
+    if q.is_empty() { "no queue has recorded work".to_string() } else { q.join(", ") }
+}
+
+/// The probe's other evidence about the block `[lo, hi)`: the hooks, the other heaps' records over it, the freed set, the
+/// use-after-free lines, the frame-done word's writes and the queues' timeline at the freeing flush.
+fn extras(out: &mut String, p: &Probe, lo: u64, hi: u64, ago: &dyn Fn(u64) -> String, flush_seq: Option<u64>) {
+    let hooks = INSTALLED.lock();
+    for (what, at, err) in hooks.iter() {
+        let _ = writeln!(out, "    hook {what} at eboot+{at:#x}: {}", err.as_ref().map_or("installed".to_string(), |e| format!("NOT installed ({e})")));
+    }
+    drop(hooks);
+    let mut shown = 0;
+    for r in p.other.newest() {
+        let (kind, tid, fl) = (r[1] & 0xff, (r[1] >> 8) & 0xff_ffff, r[1] >> 32);
+        let (heap, ptr, size) = (r[2], r[3], r[4]);
+        let (s, e) = if kind == EV_REGION { (ptr, ptr.saturating_add(size)) } else { (ptr.wrapping_sub(0x10), ptr.saturating_add(size)) };
+        if kind != EV_ALLOC && kind != EV_FREE && kind != EV_REGION || e <= s || !(s < hi && lo < e) {
+            continue;
+        }
+        let name = match kind {
+            EV_ALLOC => "alloc",
+            EV_FREE => "free",
+            _ => "region add",
+        };
+        let _ = writeln!(out, "    other heap {heap:#x} {name}: {s:#x}..{e:#x} thread {tid} flip {fl} from {} {}", code_at(r[5]), ago(r[0]));
+        shown += 1;
+        if shown == 8 {
+            break;
+        }
+    }
+    if shown == 0 {
+        let _ = writeln!(out, "    no other heap of the class recorded an alloc, free or region over the block ({} records held)", p.other.held());
+    }
+    let freed = FREED.lock();
+    match overlap(&freed, lo, hi) {
+        Some((s, f)) => {
+            let per_ms = ticks_per_ms(p, tsc());
+            let _ = writeln!(out, "    freed set: {s:#x}..{:#x} {}", f.end, via_text(&f, tsc(), per_ms));
+        }
+        None => {
+            let _ = writeln!(out, "    freed set: nothing freed since its last alloc overlaps the block");
+        }
+    }
+    let _ = writeln!(out, "    freed set holds {} blocks; {}", freed.len(), uaf_summary());
+    drop(freed);
+    for l in UAF_TEXT.lock().iter().take(8) {
+        let _ = writeln!(out, "    use after free: {l}");
+    }
+    let snaps = FLUSH_SNAPS.lock();
+    if let Some(sn) = flush_seq.and_then(|q| snaps.iter().find(|s| s.seq == q)) {
+        let _ = writeln!(out, "    queues' timeline at the freeing flush {} (flip {}): {}", sn.seq, sn.flip, timeline_text(&sn.done, &sn.last));
+    }
+    drop(snaps);
+    let q = FDW.lock();
+    let mut n = 0;
+    for r in q.iter().rev() {
+        let st = match r.stage {
+            WordStage::Booked => "booked by the reader".to_string(),
+            WordStage::Written { gpu: true } => "written by the batch's command stream (device), seen complete when the engine ran its effect".to_string(),
+            WordStage::Written { gpu: false } => "written by the completion thread after the batch finished on the device".to_string(),
+        };
+        let behind = if r.slot < MAXQ { r.done[r.slot] >= r.batch.saturating_sub(1) } else { false };
+        let _ = writeln!(
+            out,
+            "    frame-done word {:#x} = {:#x} {st}: queue slot {} batch {} (queue's finished value {}, {}) flip {} thread {} {}; command {}; timeline: {}",
+            r.addr, r.value, r.slot, r.batch, if r.slot < MAXQ { r.done[r.slot] } else { 0 }, if behind { "everything ahead of the batch had finished" } else { "work ahead of the batch had NOT finished" }, r.flip, r.tid, ago(r.tsc), kind_cmd_text(&r.cmd), timeline_text(&r.done, &r.last)
+        );
+        n += 1;
+        if n == 12 {
+            break;
+        }
+    }
+    if n == 0 {
+        let _ = writeln!(out, "    no write of a frame-done word recorded (words known: {:#x?})", FDW_ADDR.iter().map(|w| w.load(Ordering::Relaxed)).collect::<Vec<_>>());
+    }
 }
 
 /// TSC ticks per millisecond, from the ticks and the clock since the probe was installed (1 GHz if too little time passed).
@@ -704,7 +1405,7 @@ mod tests {
         put(&mut mem, b, nil);
         let bad = f32::to_bits(1.42) as u64 | (f32::to_bits(74.7) as u64) << 32;
         put(&mut mem, b + 8, bad); // child1 of B: two floats
-        let p = Probe { ev: Ring::new(8, 1 << 10), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() };
+        let p = Probe { ev: Ring::new(8, 1 << 10), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), other: Ring::new(6, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() };
         let word = 0x5000u64;
         p.ev.put(&[tsc(), EV_ALLOC | 5 << 8 | 40 << 32, b, 0x200, 0xa1, 0xa2, 0xa3, 6]);
         p.gpu.put(&[tsc(), word, word + 8, 1 | (KIND_CP_WORD as u64) << 8 | 7 << 16, 41]);
@@ -741,10 +1442,108 @@ mod tests {
         assert!(out.contains("walk ends at the empty marker after 1 nodes"), "{out}");
     }
 
+    /// The freed set: a block freed, a hole carved by an alloc inside it, the overlap queries and the edges.
+    #[test]
+    fn the_freed_set_keeps_disjoint_blocks_and_an_alloc_carves_them() {
+        let f = |end: u64| Freed { end, flip: 7, tid: 1, heap: 0x55, via: Via::HeapFree, tsc: 0 };
+        let mut m: BTreeMap<u64, Freed> = BTreeMap::new();
+        carve(&mut m, 100, 200);
+        m.insert(100, f(200));
+        assert_eq!(overlap(&m, 150, 151).map(|e| e.0), Some(100));
+        assert!(overlap(&m, 200, 300).is_none(), "the end is exclusive");
+        assert!(overlap(&m, 0, 100).is_none());
+        // An alloc of [150, 160): the block is cut in two.
+        carve(&mut m, 150, 160);
+        assert_eq!(m.iter().map(|(s, f)| (*s, f.end)).collect::<Vec<_>>(), vec![(100, 150), (160, 200)]);
+        assert!(overlap(&m, 150, 160).is_none());
+        assert_eq!(overlap(&m, 155, 170).map(|e| e.0), Some(160), "a range over the hole and the right part hits the right part");
+        // A free that covers both and more replaces them.
+        carve(&mut m, 90, 210);
+        m.insert(90, f(210));
+        assert_eq!(m.len(), 1);
+        // An alloc across the left edge trims it.
+        carve(&mut m, 50, 100);
+        assert_eq!(m.iter().map(|(s, f)| (*s, f.end)).collect::<Vec<_>>(), vec![(100, 210)]);
+    }
+
+    /// One line per (command, range), the command and the descriptor named, a second identical hit silent, a new command a new line.
+    #[test]
+    fn a_gpu_write_to_freed_memory_logs_one_line_per_command_and_range() {
+        let (lo, hi) = (0x7a00_0000_0000u64, 0x7a00_0001_0000u64);
+        freed_note(lo, hi, 0x1234, Via::Deleter(9));
+        let cmd = Cmd { what: "dispatch", queue: 3, submit: 11, seq: 99, opcode: 0x15, packet: 0x1_2345_6780, number: 4, program: 0xabc };
+        CMD.with(|c| c.set(cmd));
+        let desc = Desc { range: (lo + 0x100, 0x2d0), res: 2, binding: 5, words: [0x1111, 0x2222, 0x2d0, 0x3333, 0, 0, 0, 0], n: 4, addr: 0x1_0000_0040, how: "w0: dword at 0x100000040 [read now through the arena]".into() };
+        DESCS.with(|d| d.borrow_mut().push(desc));
+        let before = UAF_TEXT.lock().len();
+        uaf_check(lo + 0x100, lo + 0x3d0, 0, KIND_SHADER, 77);
+        uaf_check(lo + 0x100, lo + 0x3d0, 0, KIND_SHADER, 77);
+        let lines: Vec<String> = UAF_TEXT.lock()[before..].to_vec();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let l = &lines[0];
+        assert!(l.contains("shader write 0x7a") && l.contains("batch 77") && l.contains("deferred deleter (flush 9)") && l.contains("heap object 0x1234"), "{l}");
+        assert!(l.contains("opcode 0x15 DISPATCH_DIRECT at guest 0x123456780") && l.contains("program 0xabc") && l.contains("submission 11"), "{l}");
+        assert!(l.contains("resource 2 binding 5") && l.contains("00001111 00002222 000002d0 00003333") && l.contains("at guest 0x100000040") && l.contains("read now through the arena"), "{l}");
+        // The next flip's command (another submission): a new line. An alloc of the block ends the hits.
+        CMD.with(|c| c.set(Cmd { submit: 12, ..cmd }));
+        uaf_check(lo + 0x100, lo + 0x3d0, 0, KIND_SHADER, 78);
+        assert_eq!(UAF_TEXT.lock().len(), before + 2);
+        freed_clear(lo, hi);
+        CMD.with(|c| c.set(Cmd { submit: 13, ..cmd }));
+        uaf_check(lo + 0x100, lo + 0x3d0, 0, KIND_SHADER, 79);
+        assert_eq!(UAF_TEXT.lock().len(), before + 2, "memory handed out again is no use after free");
+        DESCS.with(|d| d.borrow_mut().clear());
+        CMD.with(|c| c.set(Cmd::NONE));
+    }
+
+    /// The frame-done word's writes: the timeline of every queue at the booking and at the write, the word only.
+    #[test]
+    fn a_frame_done_word_write_records_the_timeline_of_every_queue() {
+        let _ = PROGRESS.set(Box::new(|s| 100 + s as u64));
+        FDW_ADDR[0].store(0x6b00_0000_0010, Ordering::Relaxed);
+        LAST_BATCH[2].fetch_max(55, Ordering::Relaxed);
+        assert!(is_fdw(0x6b00_0000_0010) && is_fdw(0x6b00_0000_0014), "either half of the 64-bit word");
+        assert!(!is_fdw(0x6b00_0000_0018));
+        CMD.with(|c| c.set(Cmd { what: "cp release_mem", opcode: 0x49, packet: 0x9000, ..Cmd::NONE }));
+        word_record(WordStage::Booked, 0x6b00_0000_0010, 0x3be, 2, 55);
+        word_record(WordStage::Written { gpu: false }, 0x6b00_0000_0010, 0x3be, 2, 55);
+        let q = FDW.lock();
+        let last = q.back().unwrap();
+        assert_eq!((last.stage, last.addr, last.value, last.slot, last.batch), (WordStage::Written { gpu: false }, 0x6b00_0000_0010, 0x3be, 2, 55));
+        assert_eq!(last.done[2], 102);
+        assert_eq!(last.last[2], 55);
+        let booked = q.iter().rev().nth(1).unwrap();
+        assert_eq!(booked.stage, WordStage::Booked);
+        assert_eq!(booked.cmd.opcode, 0x49, "the booking names the packet that wrote it");
+        assert_eq!(last.cmd.opcode, 0, "the completion thread has no packet");
+        drop(q);
+        CMD.with(|c| c.set(Cmd::NONE));
+    }
+
+    /// The world lock's call sites: takes, waits, and the wait charged to the holder.
+    #[test]
+    fn the_world_lock_sites_are_ranked_by_wait_and_by_holding() {
+        #[track_caller]
+        fn here() -> Loc {
+            std::panic::Location::caller()
+        }
+        let a = here();
+        let b = here();
+        world_taken(a);
+        world_taken(a);
+        let holder = world_holder();
+        assert_eq!(holder, a as *const _ as usize);
+        world_waited(b, 5_000, holder);
+        world_waited(b, 7_000, holder);
+        let t = sites_text();
+        assert!(t.contains("world_sites_by_wait=[") && t.contains("wait_ms=12") && t.contains("contended=2"), "{t}");
+        assert!(t.contains("made_others_wait_ms=12 waits=2"), "{t}");
+    }
+
     /// The hook handlers on made-up registers and a made-up render backend: what each one stores.
     #[test]
     fn the_hooks_store_what_the_diagnosis_names() {
-        let p = PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() });
+        let p = PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), other: Ring::new(6, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() });
         let mut mem = vec![0u64; 0x1000];
         let base = mem.as_mut_ptr() as u64;
         let at = |i: usize| base + 8 * i as u64;

@@ -847,8 +847,14 @@ impl Reader {
                 effects.push(Effect::Eop { ctx });
             }
             if !effects.is_empty() {
-                if let Err(Stop(n)) = s.release(slot, effects) {
-                    self.stop(n, self.cur_packet);
+                match s.release(slot, effects) {
+                    // (`DS_HEAP_PROBE`: a frame-done word among the labels is named; a relaxed flag read when off.)
+                    Ok(batch) => {
+                        if write {
+                            crate::heapprobe::word_write(crate::heapprobe::WordStage::Booked, a, data, slot, batch);
+                        }
+                    }
+                    Err(Stop(n)) => self.stop(n, self.cur_packet),
                 }
             }
             return;

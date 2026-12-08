@@ -172,6 +172,11 @@ impl Guest<'_> {
         self.gpu_written_raw(addr, len) && !self.arena.forwarded(GuestRange { base: addr, len })
     }
 
+    /// `DS_HEAP_PROBE` (research): whether a shader of the frame wrote the dword (`word_via` would not read it from the arena).
+    pub(super) fn gpu_written_raw_probe(&self, addr: u64) -> bool {
+        self.gpu_written_raw(addr, 4)
+    }
+
     fn gpu_written_raw(&self, addr: u64, len: u64) -> bool {
         self.stale.overlaps(addr, addr.saturating_add(len)) || self.arena.gpu_written(GuestRange { base: addr, len })
     }

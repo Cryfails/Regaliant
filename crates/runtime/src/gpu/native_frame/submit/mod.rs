@@ -832,6 +832,8 @@ impl Spine {
                 if !*gpu {
                     self.host.wr32(a, v);
                 }
+                // (`DS_HEAP_PROBE`: a frame-done word among them is named; a relaxed flag read when off.)
+                crate::heapprobe::word_write(crate::heapprobe::WordStage::Written { gpu: *gpu }, a, v.into(), slot, batch);
                 if batch != 0 && label.is_none_or(|(base, _, _)| base != a) {
                     self.hist_note_batch(slot, batch, a, v.into(), false, rseq, acc);
                 }
@@ -1125,6 +1127,7 @@ impl Spine {
                     self.host.wr32(*addr, *value as u32);
                 }
                 let v = if *wide { *value } else { *value as u32 as u64 };
+                crate::heapprobe::word_write(crate::heapprobe::WordStage::Written { gpu: false }, *addr, v, slot, batch);
                 self.hist_note_batch(slot, batch, *addr, v, *wide, rseq, acc);
                 if *wide {
                     self.hist_note_batch(slot, batch, *addr + 4, v >> 32, false, rseq, acc);

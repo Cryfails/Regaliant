@@ -228,6 +228,11 @@ pub struct LiveArena {
 
 impl LiveArena {
     pub fn new(host: Arc<dyn Host>, win: Arc<dyn Windows>, progress: Arc<dyn Progress>) -> LiveArena {
+        // (`DS_HEAP_PROBE`: the probe reads each queue's finished value when it names a frame-done word's write; nothing when off.)
+        if crate::heapprobe::on() {
+            let p = progress.clone();
+            crate::heapprobe::set_progress(Box::new(move |s| p.done(s)));
+        }
         LiveArena { host, win, progress, mem: Mutex::new(Mem::default()), life: ImageLife::new() }
     }
 
@@ -262,11 +267,8 @@ impl LiveArena {
     }
 
     pub fn note_cp_words(&self, words: &[(u64, u32)], slot: usize, batch: u64) {
-        if crate::heapprobe::on() {
-            for &(addr, _) in words {
-                crate::heapprobe::gpu_write(addr & !3, (addr & !3) + 4, slot, crate::heapprobe::KIND_CP_WORD, batch);
-            }
-        }
+        // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
+        crate::heapprobe::cp_words(words, slot, batch);
         self.mem.lock().note_cp(words, slot, batch);
     }
 
@@ -943,17 +945,30 @@ impl LiveShared {
     }
 
     /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
+    ///
+    /// (`DS_HEAP_PROBE`: each take is also counted per call site, `#[track_caller]`, and a wait is charged to the site that held the lock
+    /// when the waiter looked; one relaxed flag read per take when off.)
+    #[track_caller]
     fn world(&self) -> parking_lot::MutexGuard<'_, Guarded> {
         WORLD_TAKES.fetch_add(1, Ordering::Relaxed);
+        let probe = crate::heapprobe::on();
+        let loc = std::panic::Location::caller();
         if let Some(g) = self.inner.try_lock() {
+            if probe {
+                crate::heapprobe::world_taken(loc);
+            }
             return g;
         }
+        let holder = if probe { crate::heapprobe::world_holder() } else { 0 };
         let t = std::time::Instant::now();
         let g = self.inner.lock();
         let us = t.elapsed().as_micros() as u64;
         WORLD_CONTENDED.fetch_add(1, Ordering::Relaxed);
         WORLD_WAIT_US.fetch_add(us, Ordering::Relaxed);
         WORLD_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+        if probe {
+            crate::heapprobe::world_waited(loc, us, holder);
+        }
         g
     }
 
@@ -1668,7 +1683,8 @@ pub fn row() -> Option<String> {
     let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
     let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
-    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row())
+    let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
+    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe)
 }
 
 // ---------------------------------------------------------------------------------------------

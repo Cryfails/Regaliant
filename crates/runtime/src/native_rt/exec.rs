@@ -1694,7 +1694,7 @@ static EVENTS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 
 /// A prefetch of `n` bytes from `p` (at most 8 lines, `Run::prefetch_ahead`); it never faults.
 #[inline]
-fn pf_bytes(p: *const u8, n: usize) {
+pub(super) fn pf_bytes(p: *const u8, n: usize) {
     let mut o = 0;
     while o < n.min(512) {
         // SAFETY: a prefetch reads nothing the program sees and never faults.
@@ -1704,7 +1704,7 @@ fn pf_bytes(p: *const u8, n: usize) {
 }
 
 #[inline]
-fn pf_slice<T>(v: &[T]) {
+pub(super) fn pf_slice<T>(v: &[T]) {
     pf_bytes(v.as_ptr() as *const u8, std::mem::size_of_val(v));
 }
 
@@ -1767,7 +1767,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "slowrec" => &AB_SLOW_REC,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu)")),
+        "recpf" => &AB_REC_PF,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, recpf)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3293,6 +3294,14 @@ pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// pre-walk drops the draws and dispatches of the programs `DS_NATIVE_SKIP_PROGS` names
 /// (`shadow::skip_prog`), so the rate's gain bounds what a pass of them made native could give.
 pub static AB_SKIP_PROGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `native set recpf 0|1` (`DS_NATIVE_REC_PREFETCH=1` at the start, off until measured): the
+/// records' thread's look-ahead (`shadow::rec_prefetch`).
+pub static AB_REC_PF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub(super) fn rec_pf_on() -> bool {
+    ::native::exec::ab(&AB_REC_PF, || std::env::var("DS_NATIVE_REC_PREFETCH").ok().as_deref() == Some("1"))
+}
+
 /// `shadow::SKIPPED` at the last A/B phase's start.
 static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

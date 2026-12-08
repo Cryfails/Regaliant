@@ -711,3 +711,5 @@ mod tests;
 mod compute_tests;
 #[cfg(test)]
 mod source_wall;
+#[cfg(test)]
+mod fmtbuf_device_tests;

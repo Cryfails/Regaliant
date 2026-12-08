@@ -2614,31 +2614,31 @@ fn raw_field(tr: &mut T, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> 
 
 /// A formatted access of a texel buffer resource the card has no texel buffer for (the bind block's `FMT_RAW` bit, `fmtbuf::texel_view`):
 /// the element is read or written as a raw buffer by device address, with the format's own unpack or pack, as a native engine does
-/// for a typed element the card's texel units do not offer. The element's position and range rule are the texel buffer's own
-/// (`texel_position`); the element lies at `at * stride` bytes of the V#'s range. The layout of the format is the bind word's field
+/// for a typed element the card's texel units do not offer. The element's position and range rule are the ISA's own, by byte
+/// (`raw_texel_position`): it lies at `stride * index + offset` bytes of the V#'s range, at any byte. The layout of the format is the bind word's field
 /// (`fmtplan::raw_word`, `raw_word_packed`): components (1 to 4), their size (8, 16 or 32 bits) and number format, or a packed layout
 /// (10_11_11 unsigned floats, 2_10_10_10 of any integer number format: one dword, the components bit fields of it).
 ///
-/// * A load takes the four dwords from the element's first dword on (an element starts at a multiple of its own size, so it lies in
-///   them), takes component `k` from its bit field and converts it (`raw_decode`). A component the format lacks is 0, 0, 0 and 1 (1.0
+/// * A load takes the five dwords from the dword the element starts in (an element of up to 16 bytes at any byte lies in them), takes
+///   component `k` from its bit field, which may cross a dword boundary (a 64-bit shift of the two dwords it lies in), and converts it
+///   (`raw_decode`). A component the format lacks is 0, 0, 0 and 1 (1.0
 ///   for a float-valued format), as a texel buffer gives. An element past the range reads 0 in every component.
 /// * A store packs the components (`raw_encode`) into the element's bits and writes them, nothing for an element past the range.
-///   An element of one dword or more starts at a multiple of its size, so a dword is written by one invocation only (no other
-///   element has a bit of it; `fmtbuf::texel_binding_as` makes the range's start a multiple of 4): plain dword stores. An element
-///   of 8 or 16 bits (R8, R8G8, R16) shares its dword with other elements, which other invocations write: it is written with the
-///   atomic AND and OR of `store_masked`, which change only its own bits, so no neighbour is torn.
+///   The element's bits and their mask are placed at its byte (up to five dwords). A dword the element fills (mask all ones) has no other
+///   element's bit: a plain dword store (`fmtbuf::texel_view` makes the range's start a multiple of 4). A dword it shares (an element of 8 or
+///   16 bits: R8, R8G8, R16, or any element a stride or offset puts off a dword boundary) is written with the atomic AND and OR of
+///   `store_masked`, which change only its own bits, so no neighbour another invocation writes is torn.
 ///
-/// Cost: the branch on the word per access; on the raw side one 16-byte load (or four dword loads) and about 60 arithmetic instructions per
+/// Cost: the branch on the word per access; on the raw side five dword loads and about 70 arithmetic instructions per
 /// component for a load (the float, normalized and integer conversions are all evaluated and selected: no branch), about 80 and one dword
 /// store (or two atomics) per element for a store; nothing on the view side.
 fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.texels.iter().find(|a| a.pc == ins.pc)).copied().ok_or("a texel access without its plan")?;
     let (u, b) = (tr.t.u32, tr.t.bool_);
     let var = tr.buffers[&r];
-    let (at, inr, below, stride) = texel_position(tr, ins, r, &acc, Some(word))?;
+    let (ea, inr, below) = raw_texel_position(tr, ins, r, &acc)?;
     let two = tr.u(2);
     let k3 = tr.u(3);
-    let ea = r_mul(tr, at, stride)?;
     // A V# that does not check the byte offset (the word's `FMT_UNCHECKED`, bit 30; the layout field ends below it): a lane outside what
     // is held names itself, as on the view side.
     name_unchecked_lane(tr, word, inr, below, ea, r)?;
@@ -2692,39 +2692,79 @@ fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
                 d[jj as usize] = r_or(tr, d[jj as usize], part)?;
             }
         }
-        // The element's size in bits (a packed one is one dword) and whether it is a part of a dword.
+        // The element's size in bits (a packed one is one dword).
         let k32 = tr.u(32);
+        let k31 = tr.u(31);
         let plain_total = r_mul(tr, comps, plain_bits)?;
         let elem_bits = r_sel(tr, packed, k32, plain_total)?;
-        let sub = r_lt(tr, elem_bits, k32)?;
-        let not_sub = e(tr.b.logical_not(b, None, sub))?;
-        // Part of a dword: the masked atomic write at the element's place in its dword.
-        let gsub = e(tr.b.logical_and(b, None, go, sub))?;
-        let k31 = tr.u(31);
-        let eb = tr.glsl2(u, GLOp::UMin, elem_bits, k31)?;
-        let eb_mask = r_low_bits(tr, eb)?;
+        // The element lies at byte position `ea`, so it starts `low` bytes into its first dword and its bits, and the mask of them, move up by
+        // `low * 8` and spill into the next dword (the byte-position address of the ISA: `stride * index + offset`, any byte). `placed_d[j]`
+        // is the value and `placed_m[j]` the mask of the bits of the element in dword `dw + j` (up to five dwords: 16 bytes at byte 3).
         let low = r_and(tr, ea, k3)?;
         let sh = r_shl(tr, low, k3)?;
-        let mask = r_shl(tr, eb_mask, sh)?;
-        let vs = r_shl(tr, d[0], sh)?;
-        let vs = r_and(tr, vs, mask)?;
-        tr.guarded(gsub, &mut |tr| store_masked(tr, var, dw, vs, mask))?;
-        // One dword or more: the element owns its dwords (as many as its bits fill).
-        let gwhole = e(tr.b.logical_and(b, None, go, not_sub))?;
-        let k5 = tr.u(5);
-        let ndw = r_shr(tr, elem_bits, k5)?;
+        let all = tr.u(u32::MAX);
+        let u64t = tr.t.u64;
+        let mut placed_d = [zero; 5];
+        let mut placed_m = [zero; 5];
+        let (mut carry_d, mut carry_m) = (zero, zero);
         for j in 0..4u32 {
+            // The bits of the element in its own dword `j`: all 32, the low `elem_bits - 32 * j`, or none.
+            let base = tr.u(32 * j);
+            let some = r_gt(tr, elem_bits, base)?;
+            let rem = r_sub(tr, elem_bits, base)?;
+            let rem = r_sel(tr, some, rem, zero)?;
+            let n = tr.glsl2(u, GLOp::UMin, rem, k32)?;
+            let n31 = tr.glsl2(u, GLOp::UMin, n, k31)?;
+            let low_mask = r_low_bits(tr, n31)?;
+            let whole = r_eq(tr, n, k32)?;
+            let mj = r_sel(tr, whole, all, low_mask)?;
+            for (v, placed, carry) in [(d[j as usize], &mut placed_d, &mut carry_d), (mj, &mut placed_m, &mut carry_m)] {
+                let wide = e(tr.b.u_convert(u64t, None, v))?;
+                let moved = e(tr.b.shift_left_logical(u64t, None, wide, sh))?;
+                let lo = e(tr.b.u_convert(u, None, moved))?;
+                let up = e(tr.b.shift_right_logical(u64t, None, moved, k32))?;
+                let hi = e(tr.b.u_convert(u, None, up))?;
+                placed[j as usize] = r_or(tr, lo, *carry)?;
+                *carry = hi;
+            }
+        }
+        placed_d[4] = carry_d;
+        placed_m[4] = carry_m;
+        // A dword the element fills is written by one store (no other element has a bit of it); a dword it shares with a neighbour (a part of
+        // an element, or an element a stride puts off a dword boundary) is written with the atomic AND and OR of `store_masked`, which change
+        // only the element's own bits, so no neighbour another invocation writes is torn.
+        for j in 0..5u32 {
             let jj = tr.u(j);
-            let live = r_lt(tr, jj, ndw)?;
-            let g = e(tr.b.logical_and(b, None, gwhole, live))?;
+            let m = placed_m[j as usize];
+            let t = placed_d[j as usize];
+            let whole = r_eq(tr, m, all)?;
+            let any = e(tr.b.i_not_equal(b, None, m, zero))?;
+            let not_whole = e(tr.b.logical_not(b, None, whole))?;
+            let part = e(tr.b.logical_and(b, None, any, not_whole))?;
+            let g_whole = e(tr.b.logical_and(b, None, go, whole))?;
+            let g_part = e(tr.b.logical_and(b, None, go, part))?;
             let idx = r_add(tr, dw, jj)?;
-            tr.guarded(g, &mut |tr| store_dword(tr, var, idx, d[j as usize]))?;
+            tr.guarded(g_whole, &mut |tr| store_dword(tr, var, idx, t))?;
+            let vs = r_and(tr, t, m)?;
+            tr.guarded(g_part, &mut |tr| store_masked(tr, var, idx, vs, m))?;
         }
         return Ok(());
     }
-    // The four dwords from the element's first.
-    let first = e(tr.b.shift_left_logical(u, None, dw, two))?;
-    let dws = load_dwords(tr, var, first, 4, false)?;
+    // The four dwords from the element's first, one dword access each (an access of `Aligned 4`: the range's base is a multiple of 4 here
+    // (`fmtbuf::texel_view`), not necessarily of 16, so no 16-byte vector access, whose alignment the range's own address may not have).
+    let mut dws = Vec::with_capacity(4);
+    for j in 0..4u32 {
+        let jj = tr.u(j);
+        let at = r_add(tr, dw, jj)?;
+        dws.push(load_dword(tr, var, at)?);
+    }
+    // (A 16-byte element at a byte that is not a dword boundary ends in a fifth dword; the other sizes lie in the four. It is in the range
+    // when the element is, and reads 0 past it.)
+    let fifth = {
+        let four = tr.u(4);
+        let at = r_add(tr, dw, four)?;
+        load_dword(tr, var, at)?
+    };
     let v4 = e(tr.b.composite_construct(tr.t.v4u, None, dws))?;
     let low = r_and(tr, ea, k3)?;
     let low_bits = r_shl(tr, low, k3)?;
@@ -2747,11 +2787,21 @@ fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
         let pos = r_add(tr, low_bits, off)?;
         let k5 = tr.u(5);
         let j = r_shr(tr, pos, k5)?;
-        let j = tr.glsl2(u, GLOp::UMin, j, k3)?;
-        let dword = e(tr.b.vector_extract_dynamic(u, None, v4, j))?;
+        // The component's bits start at bit `pos` of the five dwords and may cross into the next one (a byte position that is not a multiple
+        // of the component's size): the two dwords it can lie in are taken as one 64-bit word and shifted.
+        let lo_i = tr.glsl2(u, GLOp::UMin, j, k3)?;
+        let lo = e(tr.b.vector_extract_dynamic(u, None, v4, lo_i))?;
+        let j1 = r_add(tr, j, one_u)?;
+        let hi_i = tr.glsl2(u, GLOp::UMin, j1, k3)?;
+        let hi_in = e(tr.b.vector_extract_dynamic(u, None, v4, hi_i))?;
+        let at_fifth = r_eq(tr, j1, k4)?;
+        let hi = r_sel(tr, at_fifth, fifth, hi_in)?;
+        let pair = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
+        let wide = e(tr.b.bitcast(tr.t.u64, None, pair))?;
         let k31 = tr.u(31);
         let sh = r_and(tr, pos, k31)?;
-        let raw = r_shr(tr, dword, sh)?;
+        let moved = e(tr.b.shift_right_logical(tr.t.u64, None, wide, sh))?;
+        let raw = e(tr.b.u_convert(u, None, moved))?;
         let k32 = tr.u(32);
         let un = r_sub(tr, k32, width)?;
         let all = tr.u(u32::MAX);
@@ -2764,6 +2814,41 @@ fn raw_texel_access(tr: &mut T, ins: &Inst, r: usize, word: Word) -> R<()> {
     }
     let swz = if acc.own_format.is_none() { Some(swizzle_of_word(tr, word)?) } else { None };
     set_components(tr, vd, &out, acc.comps as usize, swz, one_bits, Some(inr), None)
+}
+
+/// The element of a raw texel buffer access (`raw_texel_access`) by byte position: the ISA's own linear address, `stride * index + offset`
+/// in bytes (RDNA 2 ISA 8.1, Table 37: the V# "stride" and, with the swizzle off, "else linear (stride * index + offset)"; the offset is the
+/// instruction's constant), whatever the stride and the offset are to the element's size. Returns the byte position of the element's first
+/// byte in the V#'s range (32 bits: only meaningful where the access is in), whether it is in range, and whether its index passes the V#'s
+/// own index check. The element is in range when it is entirely inside the bytes the engine bound ("Load/store-format-* instruction and
+/// atomics are range-checked "all or nothing" - either entirely in or out": Table 35, note 3), so an element that straddles the end of the
+/// range is out as a whole; an element whose start passes the V#'s index check (`index >= NumRecords` is out: Table 35, OOB_SELECT 0 and 1)
+/// is checked against the range alone. The bind block is `fmtbuf::raw_texel_info`: dword 0 the bytes the range holds, 1 the V# stride, 2 the
+/// records the index check allows (`u32::MAX` for a stride of 0, which has no index term), 3 the element's bytes. 64-bit arithmetic: an index
+/// times a stride of 18 bits does not fit in 32.
+/// Cost: about 20 integer instructions per access (two 64-bit multiply-adds and compares); the view side of the access has its own.
+fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &super::fmtplan::TexelAccess) -> R<(Word, Word, Word)> {
+    let (u, u64t, b) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let held = tr.res_info(r, 0)?;
+    let stride = tr.res_info(r, 1)?;
+    let records = tr.res_info(r, 2)?;
+    let element = tr.res_info(r, 3)?;
+    let zero = tr.u(0);
+    let idx = if acc.idxen { tr.vreg(ins.buf_vaddr() as u32)? } else { zero };
+    let no_index = e(tr.b.i_equal(b, None, stride, zero))?;
+    let idx_ok = e(tr.b.u_less_than(b, None, idx, records))?;
+    let below = e(tr.b.logical_or(b, None, no_index, idx_ok))?;
+    let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
+    let start = e(tr.b.i_mul(u64t, None, idx64, stride64))?;
+    let k = tr.u64c(u64::from(acc.offset));
+    let start = e(tr.b.i_add(u64t, None, start, k))?;
+    let element64 = e(tr.b.u_convert(u64t, None, element))?;
+    let end = e(tr.b.i_add(u64t, None, start, element64))?;
+    let held64 = e(tr.b.u_convert(u64t, None, held))?;
+    let fits = e(tr.b.u_less_than_equal(b, None, end, held64))?;
+    let inr = e(tr.b.logical_and(b, None, below, fits))?;
+    let at = e(tr.b.u_convert(u, None, start))?;
+    Ok((at, inr, below))
 }
 
 /// The element a texel buffer access reads or writes (the view route and the raw route alike): its index (`idx * index scale + offset /

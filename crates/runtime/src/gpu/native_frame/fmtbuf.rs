@@ -51,11 +51,15 @@ use rdna::translate::NumClass;
 ///   must be a multiple of element_size"). The address is defined, and a native engine serves it by computing it in the raw access; this
 ///   file's raw route computes `at * element size` only, so a swizzled V# stays named (not yet built: it needs the thread id, the index
 ///   stride and the V# stride in the bind block and one dword access per dword of the element, each at its own swizzled address).
-/// * `texel_stride_not_element` and `texel_offset_not_element`: a stride or constant offset that is not a whole number of elements puts an
-///   element at a byte address that is not a multiple of its size. The raw route reads the four dwords from the element's first dword
-///   (`raw_texel_access`), which holds a 16-byte element only at a dword boundary; the range rule for an element that straddles the end
-///   of the range is "range-checked all or nothing" (Table 35, note 3) for the whole element, which the byte-position form does not yet
-///   have. Not built.
+/// * `texel_stride_not_element` and `texel_offset_not_element` (round 8: SERVED by rule for every format with a raw layout, the raw route by
+///   byte position): a stride or constant offset that is not a whole number of elements puts an element at a byte the view's elements do
+///   not reach. The ISA's address is `stride * index + offset` in bytes (RDNA 2 ISA 8.1, Table 37 "Stride", and "else linear (stride *
+///   index + offset)"), the element is in range when it is entirely inside the bound range ("Load/store-format-* instruction and atomics
+///   are range-checked "all or nothing" - either entirely in or out", Table 35, note 3) and its index passes the V#'s check (`index >=
+///   NumRecords` is out, OOB_SELECT 0 and 1). `mem::raw_texel_position` computes both from the bind block (`raw_texel_info`); the load
+///   reads the five dwords an element at any byte can lie in and the store places its bits and mask at the byte. They stay the names
+///   for a format without a raw layout (sRGB) and for an access whose offset is in a register (`fmtplan`: a VGPR or SGPR offset), and a
+///   range that is not whole dwords with elements off a dword boundary is `texel_raw_range_not_dword`.
 /// * `texel_store_partial`: a store with fewer data components than the format has; the ISA gives the components it does not write no value
 ///   (Table 35, note 3 treats a format store as all or nothing) and a masked store of part of an element is a read-modify-write the ISA
 ///   does not define either.
@@ -415,11 +419,13 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
     // the constant offset, whatever the index. A stride that is a whole number of elements is an index scale (the record `stride`
     // bytes apart is the element `stride / bytes` elements on: the records' own bytes, so each starts on an element boundary of
     // the view); any other stride puts records between the view's elements and is not a texel buffer.
-    if stride != 0 && stride % m.bytes != 0 {
+    // (The raw route addresses by byte position, `stride * index + offset` in bytes, so any stride and offset is served by it: only a view
+    // needs whole elements.)
+    if !raw && stride != 0 && stride % m.bytes != 0 {
         return Err(refusal::TEXEL_STRIDE_NOT_ELEMENT);
     }
     // (A constant offset reaches an element: a whole number of elements from the record's start.)
-    if offsets.iter().any(|o| o % m.bytes != 0) {
+    if !raw && offsets.iter().any(|o| o % m.bytes != 0) {
         return Err(refusal::TEXEL_OFFSET_NOT_ELEMENT);
     }
     let lead = if raw {
@@ -533,6 +539,11 @@ pub fn texel_view(
         view_lead(l, storage, m.bytes, offset).is_some_and(|lead| view_len_elements + lead > u64::from(l.max_texel_elements))
     };
     let unaligned = view_lead(l, storage, m.bytes, offset).is_none();
+    // A view's elements are `m.bytes` apart from the view's start: a stride or a constant offset that is not a whole number of elements puts
+    // the element the ISA's address math names (`stride * index + offset`, bytes: RDNA 2 ISA 8.1, Table 37 "Stride", Table 34, the linear
+    // layout "else linear (stride * index + offset)") between two of the view's.
+    let stride_split = stride != 0 && stride % m.bytes != 0;
+    let offset_split = mine.iter().any(|t| t.offset % m.bytes != 0);
     let view_refusal = if class_mismatch {
         Some(refusal::TEXEL_CLASS_MISMATCH)
     } else if unsupported {
@@ -541,6 +552,10 @@ pub fn texel_view(
         Some(refusal::TEXEL_RANGE_OVER_LIMIT)
     } else if unaligned {
         Some(refusal::TEXEL_OFFSET_ALIGNMENT)
+    } else if stride_split {
+        Some(refusal::TEXEL_STRIDE_NOT_ELEMENT)
+    } else if offset_split {
+        Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)
     } else {
         None
     };
@@ -568,8 +583,10 @@ pub fn texel_view(
     // a lane past what is held names itself (`rdna::translate::FMT_UNCHECKED`); the raw route has no element limit. Any other V# whose
     // range is over the limit is the named refusal `texel_binding` gives.
     let len = if v.unchecked() && raw.is_none() { len.min(u64::from(l.max_texel_elements).saturating_sub(view_alignment(l, storage, m.bytes)) * bytes) } else { len };
-    // (An element smaller than a dword is read as part of its dword by the raw route: the range holds whole dwords, or the last one is cut.)
-    if raw.is_some() && m.bytes < 4 && len % 4 != 0 {
+    // (An element smaller than a dword is read as part of its dword by the raw route: the range holds whole dwords, or the last one is cut. So
+    // is an element that a stride or a constant offset puts at a byte that is not a dword boundary: its last dword is the range's last, cut.)
+    let dword_aligned = m.bytes % 4 == 0 && (stride == 0 || stride % 4 == 0) && mine.iter().all(|t| t.offset % 4 == 0);
+    if raw.is_some() && !dword_aligned && len % 4 != 0 {
         return Err(refusal::TEXEL_RAW_RANGE_NOT_DWORD);
     }
     let range = len / bytes * bytes;
@@ -603,6 +620,14 @@ pub fn texel_view(
     let bound = if v.unchecked() { (range / bytes).min(u64::from(u32::MAX)) as u32 } else { 0 };
     // (A raw route applies the swizzle the unit's own BGRA twin format would have: the data is in the V#'s own component order.)
     let swizzle = if raw.is_some() && m.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { m.swizzle };
+    if raw.is_some() {
+        // The raw route's info block is the byte-position one (`TexelInfo`, `raw_texel_info`): what the shader's `stride * index + offset`
+        // and its all-or-nothing end check need, whatever the stride and offset are to the element.
+        let held = if v.unchecked() || stride == 0 { len } else { (records * u64::from(stride)).min(len) };
+        let info = raw_texel_info(stride, if stride == 0 { u64::from(u32::MAX) } else { records_in(records) }, held, m.bytes, swizzle);
+        let Some((layout, view_refusal)) = raw else { unreachable!() };
+        return Ok((TexelBind::Raw { layout, view_refusal }, m.class, info));
+    }
     let info = TexelInfo { stride: m.bytes, index_scale, count: count.min(u64::from(u32::MAX)) as u32, bound, swizzle, lead: lead as u32, back };
     let bind = match raw {
         Some((layout, view_refusal)) => TexelBind::Raw { layout, view_refusal },
@@ -611,7 +636,18 @@ pub fn texel_view(
     Ok((bind, m.class, info))
 }
 
-/// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them).
+/// The info block of a raw texel buffer (`TexelBind::Raw`): the four words the stage writes are `[bound, stride, count, index_scale]` of
+/// `TexelInfo`, and for a raw buffer they are the byte-position words `mem::raw_texel_position` reads (the view's element words have no
+/// meaning to the raw side): `bound` the bytes the range holds (an element is in when its last byte is below it: the ISA's "all or
+/// nothing", Table 35 note 3), `stride` the V#'s own stride in bytes (0: no index term in the address), `count` the records the V#'s own
+/// index check lets an index reach (`u32::MAX` for stride 0), `index_scale` the element's bytes.
+pub fn raw_texel_info(stride: u32, records: u64, held: u64, element: u32, swizzle: u16) -> TexelInfo {
+    let cap = |n: u64| n.min(u64::from(u32::MAX)) as u32;
+    TexelInfo { stride, index_scale: element, count: cap(records), bound: cap(held), swizzle, lead: 0, back: 0 }
+}
+
+/// The stride and index scale words of a texel buffer resource's info block (`texel_access` reads them). For a raw buffer the words mean
+/// something else: see `raw_texel_info`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TexelInfo {
     /// The element's size in bytes.
@@ -1033,7 +1069,8 @@ mod tests {
         let mine: Vec<_> = a.iter().collect();
         let (bind, class, info) = texel_view(&l, &card, &v, &mine, NumClass::Any, true, 12, 1200, 4096).unwrap();
         assert_eq!(raw_layout(&bind), Some(raw_word(3, 4, RawKind::Float).unwrap()));
-        assert_eq!((class, info.stride, info.index_scale, info.count, info.lead, info.back), (NumClass::Float, 12, 1, 100, 0, 0));
+        // (A raw buffer's info is the byte-position one: the V#'s stride, the element's bytes, the records, `raw_texel_info`.)
+        assert_eq!((class, info.stride, info.index_scale, info.count, info.bound, info.lead, info.back), (NumClass::Float, 12, 12, 100, 1200, 0, 0));
         // Read only (sampled): the card has the uniform texel buffer: the view, as before.
         let a = [access(false, 3)];
         let mine: Vec<_> = a.iter().collect();
@@ -1154,7 +1191,7 @@ mod tests {
         let mut v = vsharp(56);
         v.oob_select = 2;
         let (bind, _, info) = texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap();
-        assert_eq!((raw_layout(&bind), info.bound), (Some(rgba), 2000));
+        assert_eq!((raw_layout(&bind), info.bound, info.count), (Some(rgba), 8000, 2000));
         assert_eq!(texel_view(&l, &all, &vsharp(130), &[&access(false, 4)], NumClass::Any, false, 4, 8000, 64).unwrap_err(), refusal::TEXEL_RANGE_OVER_LIMIT);
         // An offset no whole number of elements before the range aligns inside the buffer (12-byte elements, offset 4 of a 16-byte
         // alignment: 12 * k = 4 mod 16 has k = 3 but 36 bytes do not fit before offset 4): raw, which needs only a dword-aligned start.
@@ -1173,6 +1210,68 @@ mod unchecked_tests {
     /// The bind word's fields never share a bit (RDNA-independent engine layout, `rdna::translate::FMT_*`): class bits 0 to 3, swizzle bits 4 to
     /// 15, lead bits 16 to 29, bit 30 flags a V# that does not check the byte offset (`FMT_UNCHECKED`), bit 31 an sRGB vertex attribute
     /// (`FMT_SRGB_BIT`). A lead past its field is cut, never let into a flag, and each flag moves nothing else.
+    /// A stride or a constant offset that is not a whole number of elements is the raw route by byte position (`texel_view`): the ISA's
+    /// address `stride * index + offset` names the byte, so the view's elements cannot show it. The raw route's info is the byte-position one
+    /// (`raw_texel_info`). A format with no raw layout keeps the names; a view-able access is a view, unchanged.
+    #[test]
+    fn a_stride_or_offset_that_is_not_an_element_is_the_raw_route_by_byte_position() {
+        use rdna::translate::fmtplan::{raw_word, RawKind, TexelAccess};
+        let l = Limits { max_texel_elements: 1000, uniform_align: 16, uniform_single: false, storage_align: 16, storage_single: false, ..Limits::GUARANTEED };
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let rgba = raw_word(4, 1, RawKind::Unorm).unwrap();
+        let why = |b: &TexelBind| if let TexelBind::Raw { view_refusal, .. } = b { Some(*view_refusal) } else { None };
+        let at = |offset: u32| TexelAccess { offset, ..access(false, 4) };
+        // The fitting access (4-byte elements, a stride of 8, offsets 0 and 4): the view.
+        let mut v = vsharp(56);
+        v.stride = 8;
+        v.num_records = 50;
+        let (bind, _, _) = texel_view(&l, &all, &v, &[&at(0), &at(4)], NumClass::Float, false, 8, 400, 64).unwrap();
+        assert!(matches!(bind, TexelBind::View { .. }));
+        // A stride of 6 (a record of 6 bytes holds one 4-byte element and 2 more): raw, every record at its own byte.
+        v.stride = 6;
+        v.num_records = 50;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&at(0)], NumClass::Float, false, 6, 300, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind)), (Some(rgba), Some(refusal::TEXEL_STRIDE_NOT_ELEMENT)));
+        // (stride, element bytes, records, bytes held)
+        assert_eq!((info.stride, info.index_scale, info.count, info.bound), (6, 4, 50, 300));
+        // An offset of 2 (4-byte elements): raw.
+        v.stride = 8;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&at(2)], NumClass::Float, false, 8, 400, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind)), (Some(rgba), Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)));
+        assert_eq!((info.stride, info.index_scale, info.count, info.bound), (8, 4, 50, 400));
+        // A stride of 0 (no index term): the element at the constant offset; the records word is open and the range is the bytes.
+        v.stride = 0;
+        let (bind, _, info) = texel_view(&l, &all, &v, &[&at(1)], NumClass::Float, false, 0, 400, 64).unwrap();
+        assert_eq!((raw_layout(&bind), why(&bind)), (Some(rgba), Some(refusal::TEXEL_OFFSET_NOT_ELEMENT)));
+        assert_eq!((info.stride, info.count, info.bound), (0, u32::MAX, 400));
+        // A V# that does not check the byte offset holds the whole run.
+        v.stride = 6;
+        v.oob_select = 1;
+        let (_, _, info) = texel_view(&l, &all, &v, &[&at(0)], NumClass::Float, false, 6, 304, 64).unwrap();
+        assert_eq!((info.stride, info.count, info.bound), (6, 50, 304));
+        // Stored through, the same (a store at any byte is the masked write of the translated access).
+        v.oob_select = 3;
+        v.stride = 6;
+        let st = TexelAccess { offset: 0, ..access(true, 4) };
+        let (bind, _, _) = texel_view(&l, &all, &v, &[&st], NumClass::Float, true, 6, 300, 64).unwrap();
+        assert_eq!(raw_layout(&bind), Some(rgba));
+        // A range of whole bytes that is not whole dwords, with elements that can be off a dword boundary: the last dword is cut, named.
+        assert_eq!(texel_view(&l, &all, &v, &[&at(0)], NumClass::Float, false, 6, 301, 64).unwrap_err(), refusal::TEXEL_RAW_RANGE_NOT_DWORD);
+        // ... and not for elements that are always on one (a stride of 8 and offset 4 of 4-byte elements fit the view, so the route is not raw).
+        // A format with no raw layout (sRGB) keeps the names.
+        let mut s = vsharp(130);
+        s.stride = 6;
+        assert_eq!(texel_view(&l, &all, &s, &[&at(0)], NumClass::Any, false, 6, 300, 64).unwrap_err(), refusal::TEXEL_STRIDE_NOT_ELEMENT);
+        s.stride = 8;
+        assert_eq!(texel_view(&l, &all, &s, &[&at(2)], NumClass::Any, false, 8, 400, 64).unwrap_err(), refusal::TEXEL_OFFSET_NOT_ELEMENT);
+        // 16-byte elements at a stride of 20 and offset 4: raw, five dwords per element.
+        let mut x = vsharp(77);
+        x.stride = 20;
+        x.num_records = 10;
+        let (bind, _, info) = texel_view(&l, &all, &x, &[&TexelAccess { offset: 4, ..access(false, 4) }], NumClass::Any, false, 20, 200, 64).unwrap();
+        assert_eq!((raw_layout(&bind), info.stride, info.index_scale, info.bound), (Some(raw_word(4, 4, RawKind::Float).unwrap()), 20, 16, 200));
+    }
+
     #[test]
     fn the_bind_words_fields_are_disjoint_and_the_unchecked_flag_is_bit_30() {
         use rdna::translate::{FMT_LEAD_MASK, FMT_LEAD_SHIFT, FMT_SRGB_BIT, FMT_SWIZZLE_MASK, FMT_SWIZZLE_SHIFT, FMT_UNCHECKED};

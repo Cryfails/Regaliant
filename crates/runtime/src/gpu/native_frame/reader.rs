@@ -513,7 +513,8 @@ impl Reader {
                 // pair, or a reserved bit set, is a base this reader does not decode: both indirect bases are then unknown
                 // (`bases_unknown`) until a SET_BASE that sets one, and a command that stands on one refuses.
                 let compute = h & 2 != 0;
-                if p(1) & 7 == 0 && ((p(0) == 1) || (p(0) == 2 && compute)) {
+                let oldbase = std::env::var_os("MEM5T_OLDBASE").is_some();
+                if p(1) & 7 == 0 && ((p(0) == 1) || (!oldbase && p(0) == 2 && compute)) {
                     let base = addr64(p(1), p(2));
                     if compute {
                         self.dispatch_indirect_base = base;

@@ -700,6 +700,16 @@ pub fn existing() -> Option<MutexGuard<'static, Table>> {
     TABLE.get().and_then(|r| r.as_ref().ok()).map(|m| m.lock())
 }
 
+/// Test: the process has one table and one key queue, and the live engine records one command stream at a time (one recorder per frame,
+/// frames in turn): `Table::flush_keys` puts the queued entry writes into whichever stream flushes first. A device test that records a
+/// resolve holds this for the whole test, so that no other test's stream takes its queued keys (without it, `resolve` device tests run
+/// side by side failed 4 of 10 runs: the T# and S# lookups read 0).
+#[cfg(test)]
+pub(super) fn one_stream() -> parking_lot::MutexGuard<'static, ()> {
+    static ONE_STREAM: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    ONE_STREAM.lock()
+}
+
 /// The descriptor set layout of the table, which every program's pipeline layout has as set 0.
 pub fn set_layout() -> Result<vk::DescriptorSetLayout, String> {
     table().map(|t| t.layout)

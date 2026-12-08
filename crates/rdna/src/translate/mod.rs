@@ -5610,6 +5610,25 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
 /// store the compute step made again left ~330 compute pipelines to first sessions). Both take
 /// every field by name: a field added to `Spec` fails to compile here until it is written too.
 impl Spec {
+    /// The spec with no write-back marks: the written-bit map and every variant of it off. A native engine's stage
+    /// translation is of this form by construction (the map is the old core's way of writing GPU results back to guest
+    /// memory; the PS5 has none and a native engine needs none), so every native key spec and capture goes through it.
+    pub fn clear_marks(&mut self) {
+        self.write_marks = false;
+        self.marks_untouched = false;
+        self.touch_test = false;
+        self.mark_twice = false;
+        self.touch_twice = false;
+        self.part_twice = false;
+        self.marks_part = false;
+        self.marks_held = false;
+    }
+
+    /// Whether the spec has any write-back marks field set (`clear_marks` clears them all).
+    pub fn has_marks(&self) -> bool {
+        self.write_marks || self.marks_untouched || self.touch_test || self.mark_twice || self.touch_twice || self.part_twice || self.marks_part || self.marks_held
+    }
+
     pub fn to_words(&self) -> String {
         let Spec {
             stage,

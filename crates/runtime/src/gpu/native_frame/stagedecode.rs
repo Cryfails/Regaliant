@@ -1024,6 +1024,9 @@ pub(crate) fn one_form_recorded_spec(code: &[u32], spec: &mut Spec, vertex: bool
     } else {
         Vec::new()
     };
+    // No write-back marks, by construction: a record made by any capture (the old core's stage preparation among them) is of the
+    // one native form, so the store's translations never refuse a written buffer as `layout_fixed_unsupported:marks`.
+    spec.clear_marks();
     if vertex {
         spec.clip_planes = true;
     }
@@ -1854,6 +1857,26 @@ mod tests {
     }
 
     /// The draw lane's stage decode reads no process memory and calls none of the old core's preparation.
+    /// A recorded spec with write-back marks (an old-core capture's) is made mark-free by the one form: the store's translations
+    /// of a written buffer never refuse it as `layout_fixed_unsupported:marks`.
+    #[test]
+    fn the_one_form_of_a_recorded_spec_has_no_marks() {
+        let mut spec = common_spec_of(&DeviceFacts::default(), StageKind::Vertex);
+        spec.write_marks = true;
+        spec.marks_untouched = true;
+        spec.touch_test = true;
+        spec.mark_twice = true;
+        spec.touch_twice = true;
+        spec.part_twice = true;
+        spec.marks_part = true;
+        spec.marks_held = true;
+        assert!(spec.has_marks());
+        one_form_recorded_spec(&[0xbf81_0000], &mut spec, true).unwrap();
+        assert!(!spec.has_marks());
+        // And the bindless refusal that followed from them is gone: a spec as clear_marks leaves it has none.
+        assert!(!common_spec_of(&DeviceFacts::default(), StageKind::Fragment).has_marks());
+    }
+
     #[test]
     fn the_draw_lane_has_no_old_core_calls() {
         let production = |src: &'static str| src.split("#[cfg(test)]").next().unwrap().to_string();

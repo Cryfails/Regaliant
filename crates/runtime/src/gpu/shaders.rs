@@ -30,6 +30,8 @@ thread_local! {
     /// Vertex stages prepared inside `with_base_instance`: the user-data
     /// word that receives the draw's start instance on the GPU.
     static BASE_INSTANCE: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+    /// Stages prepared inside `native_stages`: a native engine's translation, which has no write-back marks.
+    static NATIVE_STAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Draw stages prepared while a `BatchedDraw` guard is held: translated
     /// batched (`Spec::batched`, buffers by device address).
     static BATCHED_DRAW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -96,6 +98,31 @@ pub fn with_base_instance<T>(slot: u16, f: impl FnOnce() -> T) -> T {
     let r = f();
     BASE_INSTANCE.with(|c| c.set(None));
     r
+}
+
+/// Runs `f` with every stage it prepares made for the native engine: the translation carries no write-back marks (no
+/// `Spec::write_marks` and none of its variants), whatever the old core's switches (`tune write_marks`, front end 2, the
+/// mirror) say; the one rule of every native capture, store and key spec. One thread-local flag read per spec made.
+pub fn native_stages<T>(f: impl FnOnce() -> T) -> T {
+    let before = NATIVE_STAGES.with(|c| c.replace(true));
+    let r = f();
+    NATIVE_STAGES.with(|c| c.set(before));
+    r
+}
+
+/// `prepare_ngg` for the native engine (`native_stages`).
+pub fn prepare_ngg_native<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    native_stages(|| prepare_ngg(cp))
+}
+
+/// `prepare_ps` for the native engine (`native_stages`).
+pub fn prepare_ps_native<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    native_stages(|| prepare_ps(cp))
+}
+
+/// `prepare_compute` for the native engine (`native_stages`).
+pub fn prepare_compute_native<R: RegRead + ?Sized>(cp: &R, wave64: bool) -> Result<Prepared, String> {
+    native_stages(|| prepare_compute(cp, wave64))
 }
 
 /// Whether anything of the stage resolved on the CPU (descriptors, scalar
@@ -2717,7 +2744,7 @@ fn cs_spec(addr: u64, rsrc2: u32, local: [u32; 3], wave64: bool, code_hash: u64)
         addresses: super::tune::batch_cs() && batchable(addr),
         batched: super::tune::batch_cs() && batchable(addr),
         write_marks: marks_wanted(),
-        marks_untouched: !super::tune::mark_touch(),
+        marks_untouched: marks_untouched_wanted(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
         bindless: false,
@@ -3055,7 +3082,12 @@ fn depth_stencil_writes(ctx: &dyn Fn(u32) -> u32) -> (bool, bool) {
 /// write-back (and the mirror's); `tune write_marks 0` (timing only):
 /// unmarked, so GPU writes never reach guest memory.
 fn marks_wanted() -> bool {
-    (super::resident::mirror_wanted() || super::fe2::wanted()) && super::tune::write_marks()
+    !NATIVE_STAGES.with(|c| c.get()) && (super::resident::mirror_wanted() || super::fe2::wanted()) && super::tune::write_marks()
+}
+
+/// `Spec::marks_untouched` (`tune mark_touch 0`, timing only): never in a native stage, which has no marks.
+fn marks_untouched_wanted() -> bool {
+    !NATIVE_STAGES.with(|c| c.get()) && !super::tune::mark_touch()
 }
 // (`tune mark_touch 0`, timing only: `Spec::marks_untouched`.)
 
@@ -3379,7 +3411,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
         addresses: batched,
         batched,
         write_marks: marks_wanted(),
-        marks_untouched: !super::tune::mark_touch(),
+        marks_untouched: marks_untouched_wanted(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
         bindless: false,
@@ -3856,7 +3888,7 @@ fn ngg_spec(addr: u64, rsrc2: u32, stages: u32, insts: &[rdna::Inst]) -> Spec {
         addresses: batched_draw_now(),
         batched: batched_draw_now(),
         write_marks: marks_wanted(),
-        marks_untouched: !super::tune::mark_touch(),
+        marks_untouched: marks_untouched_wanted(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
         bindless: false,
@@ -4941,7 +4973,7 @@ pub(crate) fn vertex_spec(addr: u64, user_sgprs: u16, wave64: bool, base_instanc
         addresses: false,
         batched: false,
         write_marks: marks_wanted(),
-        marks_untouched: !super::tune::mark_touch(),
+        marks_untouched: marks_untouched_wanted(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
         bindless: false,
@@ -5007,7 +5039,7 @@ pub(crate) fn pixel_spec(addr: u64, user_sgprs: u16, wave64: bool, ps_input_addr
         addresses: false,
         batched: false,
         write_marks: marks_wanted(),
-        marks_untouched: !super::tune::mark_touch(),
+        marks_untouched: marks_untouched_wanted(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
         bindless: false,
@@ -5091,7 +5123,7 @@ pub(crate) fn compute_spec(addr: u64, code_hash: u64, rsrc2: u32, local: [u32; 3
         addresses: super::tune::batch_cs() && batched,
         batched: super::tune::batch_cs() && batched,
         write_marks: marks_wanted(),
-        marks_untouched: !super::tune::mark_touch(),
+        marks_untouched: marks_untouched_wanted(),
         touch_test: touch_test_wanted(),
         pkrtz_rtz: super::tune::pkrtz_rtz_on(),
         bindless: false,
@@ -5683,4 +5715,42 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
     prep_lap(9);
     prep_lap_end();
     Ok(prepared)
+}
+
+#[cfg(test)]
+mod native_stage_tests {
+    use super::*;
+
+    /// A native stage's spec carries no write-back marks, whatever the old core's switches say: every spec builder (compute,
+    /// pixel, NGG and the three the precompile and capture paths use) gives a spec with no marks field set inside `native_stages`.
+    #[test]
+    fn a_native_stage_spec_has_no_marks() {
+        native_stages(|| {
+            let specs = [
+                cs_spec(0, 0, [8, 8, 1], true, 1),
+                ps_spec(0, 0, &|_| 0),
+                ngg_spec(0, 0, 0, &[]),
+                compute_spec(0, 1, 0, [8, 8, 1], true, Vec::new(), false),
+                pixel_spec(0, 0, true, 0, Vec::new(), [MrtSpec::default(); 8], false, false, Vec::new(), false),
+                vertex_spec(0, 0, true, None, Vec::new()).expect("vertex spec"),
+            ];
+            for spec in specs {
+                assert!(!spec.has_marks(), "{:?} spec has a marks field set", spec.stage);
+            }
+        });
+        // The scope ends with the call.
+        assert!(!NATIVE_STAGES.with(|c| c.get()));
+    }
+
+    /// The scope nests and restores: an inner native call does not end an outer one.
+    #[test]
+    fn the_native_scope_nests() {
+        native_stages(|| {
+            native_stages(|| assert!(NATIVE_STAGES.with(|c| c.get())));
+            assert!(NATIVE_STAGES.with(|c| c.get()));
+            assert!(!marks_wanted());
+            assert!(!marks_untouched_wanted());
+        });
+        assert!(!NATIVE_STAGES.with(|c| c.get()));
+    }
 }

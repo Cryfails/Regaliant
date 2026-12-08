@@ -12,7 +12,18 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("resident::", "the old resident mirror"),
     ("pcache::", "the old pipeline cache files"),
     ("tune::write_marks", "the old front end's written-bit map switch (a native translation has no marks by construction)"),
+    ("tune::mark_touch", "the old front end's page-touch timing switch (a native translation has no marks by construction)"),
+    ("DS_WRITE_MARKS", "the environment form of the old written-bit map switch"),
+    ("marks_wanted", "the old stage preparation's marks decision (a native translation has none: `shaders::native_stages`)"),
 ];
+
+/// The old core's stage preparation, called bare: it decides the written-bit map by the old switches. Native code prepares a stage
+/// through `shaders::prepare_ngg_native`, `prepare_ps_native` and `prepare_compute_native` (marks off by construction).
+const RAW_PREPARE: &[&str] = &["shaders::prepare_ngg(", "shaders::prepare_ps(", "shaders::prepare_compute("];
+
+/// Files that call the old stage preparation bare because they run in the old core's boot, never in a native process: the save
+/// collector (`save.rs`) walks the old core's own frame and prepares stages as the old core does. The list may only shrink.
+const OLD_CORE_SIDE: &[&str] = &["save.rs"];
 
 /// Files under `direct` that still name a forbidden name, so the wall holds for `native_frame` and for the rest of `direct`
 /// today. The list may only shrink: the test fails when a listed file is clean (take it off) or another file joins.
@@ -130,4 +141,40 @@ fn the_wall_sees_what_it_should() {
     let text = "use a::b;\n// crate::gpu::fe2::wanted()\nlet x = crate::gpu::fe2::wanted();\nlet y = safe2::go();\n#[cfg(test)]\nmod t {\n    fn f() { pcache::x(); }\n}\nlet z = tune::write_marks(); // resident::x\n#[cfg(test)]\nuse crate::gpu::resident::M;\nlet w = 1;\n";
     let found = hits(&code_of(text));
     assert_eq!(found, vec![("fe2::", 2), ("tune::write_marks", 4)]);
+}
+
+/// The files under `dir` that call the old stage preparation bare, by relative path.
+fn raw_prepares(dir: &str) -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gpu").join(dir);
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut bad = Vec::new();
+    for p in files {
+        let code = code_of(&std::fs::read_to_string(&p).unwrap());
+        let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        if RAW_PREPARE.iter().any(|name| code.contains(name)) {
+            bad.push(rel);
+        }
+    }
+    bad
+}
+
+#[test]
+fn native_code_prepares_stages_mark_free() {
+    // The capture, census, store and key-spec code of the native engine prepares stages through the `_native` forms only; the
+    // one file allowed the bare form runs in the old core's boot and must still need it (the list only shrinks).
+    assert_eq!(raw_prepares("native_frame"), OLD_CORE_SIDE, "native_frame calls the old stage preparation bare in these files");
+    assert!(raw_prepares("direct").is_empty(), "direct calls the old stage preparation bare: {:?}", raw_prepares("direct"));
+}
+
+#[test]
+fn the_wall_names_the_marks_switches() {
+    let text = "let a = marks_wanted();
+let b = std::env::var(\"DS_WRITE_MARKS\");
+let c = tune::mark_touch();
+let d = not_marks_wanted;
+let e = shaders::prepare_ps_native(&r);
+";
+    let code = code_of(text);
+    assert_eq!(hits(&code), vec![("marks_wanted", 1), ("DS_WRITE_MARKS", 2), ("tune::mark_touch", 3)]);
 }

@@ -183,7 +183,7 @@ impl State {
             if found.is_some_and(|(_, kind)| kind != 0) {
                 return Err("cs_header_kind".into());
             }
-            let prepared: Prepared = shaders::prepare_compute(&clean, wave64).map_err(|e| format!("prepare_cs: {}", self.unread_named(e)))?;
+            let prepared: Prepared = shaders::prepare_compute_native(&clean, wave64).map_err(|e| format!("prepare_cs: {}", self.unread_named(e)))?;
             row.code_hash = Some(prepared.code_hash);
             let old = &prepared.tr.spec;
             for (on, name) in [(old.per_lane, "per_lane"), (old.lane_votes, "lane_votes"), (old.lockstep_off, "lockstep_off"),
@@ -333,8 +333,8 @@ impl State {
                 slot = eh.and_then(|(h, _)| header_instance_slot(h).ok()).flatten();
             }
             let vs: Prepared = match slot {
-                Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg(&clean)),
-                None => shaders::prepare_ngg(&clean),
+                Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg_native(&clean)),
+                None => shaders::prepare_ngg_native(&clean),
             }.map_err(|e| format!("prepare_es: {}", self.unread_named(e)))?;
             if let Some(slot) = slot {
                 if shaders::uses_user_word(&vs, u16::from(slot)) {
@@ -349,7 +349,7 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
-                (Some(shaders::prepare_ps(&clean).map_err(|e| format!("prepare_ps: {}", self.unread_named(e)))?), ph)
+                (Some(shaders::prepare_ps_native(&clean).map_err(|e| format!("prepare_ps: {}", self.unread_named(e)))?), ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
             // replay draws nothing for it.
@@ -369,8 +369,8 @@ impl State {
                     return Ok(());
                 }
                 let vs2: Prepared = match other_slot {
-                    Some(s) => shaders::with_base_instance(u16::from(s), || shaders::prepare_ngg(&clean)),
-                    None => shaders::prepare_ngg(&clean),
+                    Some(s) => shaders::with_base_instance(u16::from(s), || shaders::prepare_ngg_native(&clean)),
+                    None => shaders::prepare_ngg_native(&clean),
                 }.map_err(|e| format!("prepare_es: {e}"))?;
                 if let Some(s) = other_slot {
                     if shaders::uses_user_word(&vs2, u16::from(s)) {

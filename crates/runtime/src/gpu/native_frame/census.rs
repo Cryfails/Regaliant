@@ -762,7 +762,7 @@ impl Census {
             let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
             if addr != 0 {
                 let header = self.header(addr);
-                let prep = shaders::prepare_compute(&clean, initiator & (1 << 15) == 0);
+                let prep = shaders::prepare_compute_native(&clean, initiator & (1 << 15) == 0);
                 cmd.stages.push(stage_facts("cs", addr, header, prep, &self.gpu_holes));
             }
         } else {
@@ -772,11 +772,11 @@ impl Census {
             let ps = shaders::ps_addr_of(&clean);
             if es != 0 {
                 let header = self.header(es);
-                cmd.stages.push(stage_facts("es", es, header, shaders::prepare_ngg(&clean), &self.gpu_holes));
+                cmd.stages.push(stage_facts("es", es, header, shaders::prepare_ngg_native(&clean), &self.gpu_holes));
             }
             if ps != 0 {
                 let header = self.header(ps);
-                cmd.stages.push(stage_facts("ps", ps, header, shaders::prepare_ps(&clean), &self.gpu_holes));
+                cmd.stages.push(stage_facts("ps", ps, header, shaders::prepare_ps_native(&clean), &self.gpu_holes));
             }
             for (n, lo) in [("vs", 0x48u32), ("gs", 0x88), ("hs", 0x108), ("ls", 0x148)] {
                 let a = ((clean.sh(lo) as u64) | ((clean.sh(lo + 1) as u64 & 0xFF) << 32)) << 8;

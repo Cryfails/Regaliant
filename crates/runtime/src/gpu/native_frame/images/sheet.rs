@@ -214,13 +214,13 @@ impl CommandHook for Hooked {
             if self.registered.insert(es, ()).is_none() {
                 register_header(es);
             }
-            prepared.push(shaders::prepare_ngg(&clean));
+            prepared.push(shaders::prepare_ngg_native(&clean));
         }
         if ps != 0 {
             if self.registered.insert(ps, ()).is_none() {
                 register_header(ps);
             }
-            prepared.push(shaders::prepare_ps(&clean));
+            prepared.push(shaders::prepare_ps_native(&clean));
         }
         for p in prepared.into_iter().flatten() {
             for r in p.resources.iter() {

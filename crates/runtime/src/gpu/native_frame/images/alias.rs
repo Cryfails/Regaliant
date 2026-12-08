@@ -616,4 +616,77 @@ mod tests {
         assert_eq!(s.take_deferred_holes(A, A, 1, 1, (0, 1)), None);
         done(s);
     }
+
+    /// The bytes of (level, layer) of the surface at `b` (its own layout's span).
+    fn cell(s: &NativeImages, b: u64, level: u32, layer: u32) -> (u64, u64) {
+        s.surfaces[&b].cell_span(level, layer).expect("span")
+    }
+
+    #[test]
+    fn a_store_through_levels_ends_the_proof_of_a_fill_over_the_bytes_it_wrote_and_no_more() {
+        let ss = chain().slice_size;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.fills_add(A, A + 3 * ss, 0);
+        let (l0, l1) = (cell(&s, A, 0, 1), cell(&s, A, 1, 1));
+        assert_eq!(s.fill_over(l0.0, l0.1), Some(0));
+        // A store of level 0 of layer 1: no image made there later is a clear of those bytes.
+        s.mark_written_levels(A, 0, 0, (1, 1));
+        assert_eq!(s.fill_over(l0.0, l0.1), None, "the bytes written");
+        // The fill still stands over the rest: the other levels of that layer and the other layers.
+        assert_eq!(s.fill_over(l1.0, l1.1), Some(0));
+        assert_eq!(s.fill_over(A, A + ss), Some(0));
+        assert_eq!(s.fill_over(A + 2 * ss, A + 3 * ss), Some(0));
+        assert_eq!(s.fill_over(A, A + 3 * ss), None, "the whole is no longer one fill");
+        // A store of the levels between 1 and 2 of layer 2 cuts those too.
+        s.mark_written_levels(A, 1, 2, (2, 1));
+        let (a, b) = (cell(&s, A, 1, 2), cell(&s, A, 2, 2));
+        assert_eq!((s.fill_over(a.0, a.1), s.fill_over(b.0, b.1)), (None, None));
+        assert_eq!(s.fill_over(l1.0, l1.1), Some(0));
+        done(s);
+    }
+
+    #[test]
+    fn a_store_that_names_no_level_or_one_past_the_image_cuts_the_fill_over_the_whole_surface() {
+        let ss = chain().slice_size;
+        for write in [None, Some((0u32, 0u32, (2u32, 4u32)))] {
+            let mut s = NativeImages::new();
+            s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+            s.fills_add(A, A + 5 * ss, 0xFF);
+            match write {
+                None => s.mark_written(A),
+                Some((lo, hi, layers)) => s.mark_written_levels(A, lo, hi, layers),
+            }
+            assert_eq!(s.fill_over(A, A + ss), None);
+            assert_eq!(s.fill_over(A + 2 * ss, A + 3 * ss), None);
+            // Past the surface's own memory the fill stands.
+            assert_eq!(s.fill_over(A + 3 * ss, A + 5 * ss), Some(0xFF));
+            done(s);
+        }
+    }
+
+    #[test]
+    fn a_store_of_another_surface_or_with_no_fill_held_changes_nothing() {
+        let ss = chain().slice_size;
+        let far = A + 0x4000_0000;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.surf_insert(far, entry(far, chain(), 4, 1, Made::Texture));
+        s.fills_add(A, A + 3 * ss, 0);
+        let before = s.fills.clone();
+        s.mark_written_levels(far, 0, 3, (0, 1));
+        assert_eq!(s.fills, before, "a store elsewhere leaves the fill");
+        // A surface the store does not hold, and one with no range: nothing is cut.
+        s.mark_written_levels(far + 0x1000_0000, 0, 0, (0, 1));
+        s.surfaces.get_mut(&A).unwrap().range = None;
+        s.mark_written_levels(A, 0, 0, (0, 1));
+        assert_eq!(s.fills, before);
+        // No fill held: the held list stays empty.
+        let mut e = NativeImages::new();
+        e.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        e.mark_written_levels(A, 0, 3, (0, 3));
+        assert!(e.fills.is_empty());
+        done(e);
+        done(s);
+    }
 }

@@ -39,7 +39,7 @@ mod standin;
 
 use super::dccextent;
 
-use alias::{AliasHoles, CreatedHoles, Extent};
+use alias::{AliasHoles, CreatedHoles, Extent, Reach};
 
 use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
@@ -2392,6 +2392,27 @@ impl NativeImages {
         self.fills = out;
     }
 
+    /// A recorded write through the surface at `base` of `extent` (levels and layers; None: not named) leaves a proven fill of
+    /// the bytes it reached standing only around them: the surface's whole memory for an extent not named or one the layout does
+    /// not give (`Entry::reach`), else the spans of the levels and layers written (a superset of the bytes they cover, so
+    /// never less than the write reached). A surface with no range or none held: nothing. Cost: nothing while no fill is held,
+    /// else one span per layer written and one pass over the held fills for each.
+    fn fills_subtract_written(&mut self, base: u64, extent: Extent) {
+        if self.fills.is_empty() {
+            return;
+        }
+        let Some(e) = self.surfaces.get(&base) else { return };
+        let Some((b, l)) = e.range else { return };
+        match e.reach(extent) {
+            Reach::Unknown => self.fills_subtract(b, b + l),
+            Reach::Spans(spans) => {
+                for (lo, hi) in spans {
+                    self.fills_subtract(lo, hi);
+                }
+            }
+        }
+    }
+
     /// Notes `lo..hi` filled with `byte` (over whatever was proven there before).
     fn fills_add(&mut self, lo: u64, hi: u64, byte: u8) {
         self.fills_subtract(lo, hi);
@@ -4642,9 +4663,7 @@ impl ImageStore for NativeImages {
         let layers = self.whole_layers(base);
         self.ledger.record_levels(base, 0, 0, layers);
         // A write through the surface leaves a proven fill of its memory standing only around it.
-        if let Some((b, l)) = self.surfaces.get(&base).and_then(|e| e.range) {
-            self.fills_subtract(b, b + l);
-        }
+        self.fills_subtract_written(base, None);
     }
 
     fn skipped_wrote(&mut self, r: GuestRange, image: bool, over: &[(u64, u64)]) {
@@ -4788,6 +4807,8 @@ impl ImageStore for NativeImages {
         self.stand.epoch += 1;
         self.alias_write_extent(base, Some((lo, hi, layers)));
         self.ledger.record_levels(base, lo, hi, layers);
+        // The same rule as `mark_written`, over the bytes of the levels and layers recorded.
+        self.fills_subtract_written(base, Some((lo, hi, layers)));
     }
 
     fn refused_write_levels(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {

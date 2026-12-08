@@ -883,8 +883,6 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_watch_from();
                         Ok(())
                     }
-                    // (`native clearimage <hex base>+...`: the executor's images there cleared at its
-                    // next flip, diagnosis.)
                     // (`native cmpmirror <hex address> <hex length>`: guest memory there against
                     // the executor's mirror at its next flip, diagnosis.)
                     (Some("cmpmirror"), _) => {
@@ -906,12 +904,33 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         _ => Err("usage: native cmpprog <hex hash>".into()),
                     },
+                    // (`native replay <hex hash>+...`: each program's next dispatch checked whole
+                    // against the interpreter on the GPU's data, diagnosis.)
+                    (Some("replay"), _) => {
+                        let hashes: Vec<u64> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).filter(|&h| h != 0).collect();
+                        if hashes.is_empty() {
+                            Err("usage: native replay <hex hash>+...".into())
+                        } else {
+                            native_rt::exec::request_replay(&hashes);
+                            Ok(())
+                        }
+                    }
+                    // (`native clearimage <hex base>+...`: the executor's images there cleared at its
+                    // next flip, diagnosis.)
                     (Some("clearimage"), _) => {
-                        let bases: Vec<u64> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
-                        if bases.is_empty() {
-                            Err("usage: native clearimage <hex base>+...".into())
+                        // (An item `<w>x<h>x<layers>` names the images of that size instead of a
+                        // base: one whose base moves from boot to boot.)
+                        let items: Vec<&str> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).map(str::trim).filter(|a| !a.is_empty()).collect();
+                        let sizes: Vec<(u32, u32, u32)> = items.iter().filter_map(|a| {
+                            let v: Vec<u32> = a.split('x').filter_map(|d| d.parse().ok()).collect();
+                            (v.len() == 3).then(|| (v[0], v[1], v[2]))
+                        }).collect();
+                        let bases: Vec<u64> = items.iter().filter(|a| !a.contains('x') || a.starts_with("0x")).filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+                        if bases.is_empty() && sizes.is_empty() {
+                            Err("usage: native clearimage <hex base>|<w>x<h>x<layers>+...".into())
                         } else {
                             native_rt::exec::request_clear_images(bases);
+                            native_rt::exec::request_clear_sizes(sizes);
                             Ok(())
                         }
                     }
@@ -923,7 +942,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         None => Err("usage: native tracetarget <hex base>".into()),
                     },
-                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base> | native clearimage <hex base>+...".into()),
+                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base> | native clearimage <hex base>|<w>x<h>x<layers>+... | native cmpprog <hex hash> | native replay <hex hash>+...".into()),
                 }
             }
             "stick" => {

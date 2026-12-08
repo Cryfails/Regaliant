@@ -207,6 +207,11 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
             let idx = e(tr.b.load(tr.t.u32, None, lidx, None, []))?;
             // (The wave as one subgroup: no workgroup exchanges, lanes set above.)
             tr.local_index = if tr.w2 { None } else { Some(idx) };
+            // (`Spec::dump` with the wave as one subgroup: the invocation's slot, its high half's
+            // registers 32 slots on.)
+            if tr.w2 && tr.spec.dump.is_some() {
+                tr.dump_li = Some(idx);
+            }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves && !tr.w2 {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });

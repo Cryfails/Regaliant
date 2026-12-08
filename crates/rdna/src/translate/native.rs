@@ -56,6 +56,135 @@ fn sliced_constant(ins: &Inst) -> Option<(u32, u32, bool)> {
     Some((lo, hi, wide))
 }
 
+fn mask_consts_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("DS_MASK_CONSTS").ok().as_deref() == Some("0"))
+}
+
+/// The bitwise ops of lane masks whose constant operands a per-lane translation slices at each
+/// lane ([`mask_constant_slices`]), by pc: each operand's hardware-layout value (low, high dword)
+/// where it is a constant, an inline integer or literal or an SGPR (pair) that a constant move or
+/// bitfield mask (s_mov, s_movk, s_bfm) set earlier in its block. The ops: the 64-bit and, or,
+/// xor, andn2, orn2, nand, nor and xnor that read or write VCC or EXEC (wave32: the 32-bit ones
+/// that read or write EXEC). Constants of 0 and all lanes are the same in every lane and left
+/// out. `s_and_b64 vcc, 1, vcc` is lane 0 alone after a wave's reduction: the GI tree's marking
+/// passes add their wave's count so, and per lane the constant's bit 0 stood for every lane, each
+/// adding the count; `s_bfm_b64 vcc, 1, 63` then `s_or_b64 exec, 1, vcc` run lanes 0 and 63 of
+/// a particle program (NATIVE-FINDINGS.md 2026-12-08). (`DS_MASK_CONSTS=0`: off, as before.)
+pub fn mask_constants(code: &[Inst], wave64: bool) -> crate::HashMap<u32, [Option<(u32, u32)>; 2]> {
+    let mut out = crate::HashMap::default();
+    if exec_consts_off() || mask_consts_off() {
+        return out;
+    }
+    use crate::{OP_EXEC_LO, OP_LITERAL, OP_VCC_HI, OP_VCC_LO};
+    let starts = super::block_starts(code);
+    let mut known: [Option<u32>; 128] = [None; 128];
+    for ins in code {
+        if starts.contains(&ins.pc) {
+            known = [None; 128];
+        }
+        let name = ins.name().unwrap_or("");
+        // An operand's value: inline integers sign-extended, literals zero-extended (as the
+        // translator widens 64-bit operands), an SGPR (pair) set to a constant.
+        let value = |s: u16, wide: bool, known: &[Option<u32>; 128]| -> Option<(u32, u32)> {
+            match s {
+                129..=192 => Some(((s - 128) as u32, 0)),
+                193..=208 => Some(((-((s - 192) as i32)) as u32, if wide { u32::MAX } else { 0 })),
+                OP_LITERAL => Some((ins.lit?, 0)),
+                0..=105 | OP_VCC_LO | OP_VCC_HI => {
+                    let lo = known[s as usize]?;
+                    let hi = if wide { known.get(s as usize + 1).copied().flatten()? } else { 0 };
+                    Some((lo, hi))
+                }
+                _ => None,
+            }
+        };
+        if ins.enc == crate::Enc::Sop2 {
+            let stem = name.strip_prefix("s_").unwrap_or("");
+            let (stem, wide) = match (stem.strip_suffix("_b64"), stem.strip_suffix("_b32")) {
+                (Some(x), _) => (x, true),
+                (_, Some(x)) => (x, false),
+                _ => ("", false),
+            };
+            let (s0, s1, d) = (ins.ssrc0(), ins.ssrc1(), ins.sdst());
+            let mask = |r: u16| r == OP_EXEC_LO || (wave64 && r == OP_VCC_LO);
+            if wide == wave64 && matches!(stem, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor") && (mask(d) || mask(s0) || mask(s1)) {
+                let trivial = |(lo, hi): (u32, u32)| if wide { (lo == 0 && hi == 0) || (lo == u32::MAX && hi == u32::MAX) } else { lo == 0 || lo == u32::MAX };
+                let c = [s0, s1].map(|x| value(x, wide, &known).filter(|&v| !trivial(v)));
+                if c.iter().any(Option::is_some) {
+                    out.insert(ins.pc, c);
+                }
+            }
+        }
+        // What it leaves in the SGPRs: a constant, or not known.
+        let d = ins.sdst() as usize;
+        let tracked = |d: usize| d < 106 || d == OP_VCC_LO as usize || d == OP_VCC_HI as usize;
+        let set: Option<Vec<(usize, Option<u32>)>> = match (ins.enc, name) {
+            (crate::Enc::Sop1, "s_mov_b32") if tracked(d) => Some(vec![(d, value(ins.ssrc0(), false, &known).map(|v| v.0))]),
+            (crate::Enc::Sop1, "s_mov_b64") if tracked(d) && tracked(d + 1) => {
+                let v = value(ins.ssrc0(), true, &known);
+                Some(vec![(d, v.map(|v| v.0)), (d + 1, v.map(|v| v.1))])
+            }
+            (crate::Enc::Sopk, "s_movk_i32") if tracked(d) => Some(vec![(d, Some(ins.simm16() as i16 as i32 as u32))]),
+            (crate::Enc::Sop2, "s_bfm_b64") if tracked(d) && tracked(d + 1) => {
+                let v = value(ins.ssrc0(), false, &known).zip(value(ins.ssrc1(), false, &known)).map(|((a, _), (b, _))| (1u64 << (a & 63)).wrapping_sub(1) << (b & 63));
+                Some(vec![(d, v.map(|v| v as u32)), (d + 1, v.map(|v| (v >> 32) as u32))])
+            }
+            (crate::Enc::Sop2, "s_bfm_b32") if tracked(d) => {
+                let v = value(ins.ssrc0(), false, &known).zip(value(ins.ssrc1(), false, &known)).map(|((a, _), (b, _))| (1u32 << (a & 31)).wrapping_sub(1) << (b & 31));
+                Some(vec![(d, v)])
+            }
+            _ => None,
+        };
+        if name.starts_with("s_movrel") {
+            known = [None; 128];
+        } else if let Some(set) = set {
+            for (r, v) in set {
+                known[r] = v;
+            }
+        } else {
+            for (r, k) in known.iter_mut().enumerate() {
+                if k.is_some() && super::writes_sgpr(ins, r as u16) {
+                    *k = None;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Per lane (EXEC holding this lane's bit in bit 0, outside wave-mask mode), the constant operands
+/// [`mask_constants`] found for `ins` as this lane's bit of each (bit L of the hardware-layout
+/// constant for lane L) in bit 0: each operand's low and high dword, or None.
+pub(crate) fn mask_constant_slices(tr: &mut T, ins: &Inst) -> R<[Option<(Word, Word)>; 2]> {
+    let mut out = [None, None];
+    if tr.own_bit.is_some() || tr.w2 {
+        return Ok(out);
+    }
+    let Some(&c) = tr.mask_consts.get(&ins.pc) else { return Ok(out) };
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    for (k, v) in c.iter().enumerate() {
+        let Some((lo, hi)) = *v else { continue };
+        let lane = tr.lane()?;
+        let (k32, k31, one) = (tr.u(32), tr.u(31), tr.u(1));
+        let sh = e(tr.b.bitwise_and(u, None, lane, k31))?;
+        let wl = tr.u(lo);
+        let bl = e(tr.b.shift_right_logical(u, None, wl, sh))?;
+        let w = if tr.spec.wave64 {
+            let wh = tr.u(hi);
+            let bh = e(tr.b.shift_right_logical(u, None, wh, sh))?;
+            let in_hi = e(tr.b.u_greater_than_equal(bt, None, lane, k32))?;
+            e(tr.b.select(u, None, in_hi, bh, bl))?
+        } else {
+            bl
+        };
+        let bit = e(tr.b.bitwise_and(u, None, w, one))?;
+        let z = tr.u(0);
+        out[k] = Some((bit, z));
+    }
+    Ok(out)
+}
+
 /// For the per-invocation analyses (`active::known_active`): `ins` moves a
 /// constant into EXEC that [`exec_constant_slice`] slices, so this lane's
 /// bit is not known after it.
@@ -598,4 +727,32 @@ pub(crate) fn load_sampler(tr: &mut T, ph: Word) -> R<Word> {
     let pt = tr.b.type_pointer(None, StorageClass::UniformConstant, st);
     let p = e(tr.b.access_chain(pt, None, arr, [idx]))?;
     e(tr.b.load(st, None, p, None, []))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Constant lane masks in bitwise ops of masks: literals, a mask a bitfield op left in VCC,
+    /// and VCC once a compare has written it.
+    #[test]
+    fn mask_constants_found() {
+        let words = [
+            0x92EA_BF81, // 0x00 s_bfm_b64 vcc, 1, 63       (lane 63)
+            0x88FE_6A81, // 0x04 s_or_b64 exec, 1, vcc      (lanes 0 and 63)
+            0x7D84_0080, // 0x08 v_cmp_eq_u32 vcc, 0, v0    (vcc a mask)
+            0x87EA_6A81, // 0x0c s_and_b64 vcc, 1, vcc      (lane 0 of the mask)
+            0x87EA_6A80, // 0x10 s_and_b64 vcc, 0, vcc      (0: the same in every lane)
+            0xBF81_0000, // 0x14 s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(names, ["s_bfm_b64", "s_or_b64", "v_cmp_eq_u32", "s_and_b64", "s_and_b64", "s_endpgm"]);
+        let m = mask_constants(&code, true);
+        assert_eq!(m.get(&0x04), Some(&[Some((1, 0)), Some((0, 0x8000_0000))]));
+        assert_eq!(m.get(&0x0c), Some(&[Some((1, 0)), None]));
+        assert_eq!(m.len(), 2);
+        // Wave32: 32-bit ops, and only with EXEC.
+        assert!(mask_constants(&code, false).is_empty());
+    }
 }

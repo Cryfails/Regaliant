@@ -3569,7 +3569,8 @@ impl Reg {
         let elem = if block_format(k.format) { bc_block_bytes(k.format) as usize } else { unit as usize };
         let hx = |s: &[u8]| s.iter().rev().map(|b| format!("{b:02x}")).collect::<String>();
         // (The executor's bytes of it, parts in order, written to the run's folder:
-        // cmpimage-<base>-<format>-<w>x<h>x<layers>.bin, uncompressed formats only.)
+        // cmpimage-<base>-<format>-<w>x<h>x<layers>-f<title flip>.bin, uncompressed formats
+        // only.)
         let mut dump: Option<Vec<u8>> = (!block_format(k.format)).then(Vec::new);
         let n = plan.parts();
         let (mut compared, mut unlike, mut unmapped, mut unread) = (0usize, 0usize, 0usize, 0usize);
@@ -3632,7 +3633,7 @@ impl Reg {
         }
         let dumped = match (dump, crate::run_dir()) {
             (Some(d), Some(dir)) if !d.is_empty() => {
-                let f = dir.join(format!("cmpimage-{:x}-{:?}-{}x{}x{}.bin", k.base, k.format, k.width, k.height, k.layers));
+                let f = dir.join(format!("cmpimage-{:x}-{:?}-{}x{}x{}-f{}.bin", k.base, k.format, k.width, k.height, k.layers, self.title_flip));
                 match std::fs::write(&f, &d) {
                     Ok(()) => format!("; its bytes in {}", f.display()),
                     Err(e) => format!("; its bytes not written: {e}"),
@@ -3994,8 +3995,9 @@ impl Reg {
             return;
         }
         let clears = super::exec::take_clear_images_request();
-        if !clears.is_empty() {
-            let keys: Vec<ImageKey> = self.images.keys().filter(|k| clears.contains(&k.base) && !block_format(k.format)).copied().collect();
+        let sizes = super::exec::take_clear_sizes_request();
+        if !clears.is_empty() || !sizes.is_empty() {
+            let keys: Vec<ImageKey> = self.images.keys().filter(|k| (clears.contains(&k.base) || sizes.contains(&(k.width, k.height, k.layers))) && !block_format(k.format)).copied().collect();
             for k in &keys {
                 let img = &self.images[k];
                 let r = if crate::gpu::images::is_depth(k.format) {
@@ -4006,7 +4008,7 @@ impl Reg {
                 crate::info!("native exec: native clearimage: {:#x} {:?} {}x{}x{} ({} levels) cleared at flip {flip}: {}", k.base, k.format, k.width, k.height, k.layers, k.levels, if r.is_ok() { "done".to_string() } else { format!("{r:?}") });
             }
             if keys.is_empty() {
-                crate::info!("native exec: native clearimage: no image of the executor's at {clears:x?}");
+                crate::info!("native exec: native clearimage: no image of the executor's at {clears:x?} or of the sizes {sizes:?}");
             }
         }
         if super::exec::take_frame_dump_request() {

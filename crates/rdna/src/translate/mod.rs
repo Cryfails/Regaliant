@@ -1146,6 +1146,9 @@ pub(crate) struct T<'a> {
     /// Lane-0 elections: compare pc -> source operand (0/1) holding the lane
     /// index, compared as lane 0 (see [`lane0_elections`]).
     pub elections: HashMap<u32, usize>,
+    /// The bitwise ops of lane masks with constant operands sliced at each lane, outside
+    /// wave-mask mode ([`native::mask_constants`]).
+    pub mask_consts: HashMap<u32, [Option<(u32, u32)>; 2]>,
     /// Wave-aggregated appends done per subgroup ([`Appends`]), and the
     /// subgroup index of the invocation adding the count (`subgroup_leader`).
     pub sg: Appends,
@@ -1213,6 +1216,17 @@ pub(crate) struct T<'a> {
     /// gl_HelperInvocation (fragment LOD statistics skip helper lanes).
     pub helper_var: Option<Word>,
     pub wg_id: Option<Word>,
+    /// The wave as one subgroup: the low half's SGPR writes of the instruction being translated
+    /// for each half, held (the register, a variable with the value) until the high half has
+    /// read its operands (`translate_inst`).
+    pub w2_held: Option<Vec<(u32, Word)>>,
+    /// The block the held writes must be made in (the instruction's first, so the flush after
+    /// the high half reads a variable written on every path) and the variables, one per SGPR.
+    pub w2_hold_block: Option<usize>,
+    pub w2_temps: HashMap<u32, Word>,
+    /// `Spec::dump` with the wave as one subgroup: the invocation's index (`local_index` is
+    /// None there).
+    pub dump_li: Option<Word>,
     /// VertexIndex and InstanceIndex (vertex stage; register dumps).
     pub vertex_ids: Option<(Word, Word)>,
     pub sb_struct: Option<Word>,
@@ -1433,11 +1447,38 @@ impl<'a> T<'a> {
         if idx >= 128 || idx == crate::OP_NULL as u32 {
             return Ok(()); // writes to constants / null are ignored
         }
+        if self.w2_held.is_some() {
+            if self.b.selected_block() != self.w2_hold_block {
+                return Err(format!("{:#x}: an SGPR write of the wave's low half held across a branch", self.cur_pc));
+            }
+            let t = match self.w2_temps.get(&idx) {
+                Some(&t) => t,
+                None => {
+                    let t = self.entry_var_u32()?;
+                    self.w2_temps.insert(idx, t);
+                    t
+                }
+            };
+            ok(self.b.store(t, v, None, []))?;
+            if let Some(h) = self.w2_held.as_mut() {
+                h.push((idx, t));
+            }
+            return Ok(());
+        }
         if idx == crate::OP_EXEC_LO as u32 || idx == crate::OP_EXEC_HI as u32 {
             self.active_cache = None;
         }
         let p = self.sreg_ptr(idx)?;
         ok(self.b.store(p, v, None, []))
+    }
+    /// A Function variable (u32) in the function's first block, where SPIR-V keeps every
+    /// OpVariable, made from anywhere in the function.
+    fn entry_var_u32(&mut self) -> R<Word> {
+        let f = self.b.selected_function().ok_or("a variable outside a function")?;
+        let id = self.b.id();
+        let inst = rspirv::dr::Instruction::new(spirv::Op::Variable, Some(self.t.fn_u32), Some(id), vec![rspirv::dr::Operand::StorageClass(StorageClass::Function)]);
+        self.b.module_mut().functions[f].blocks[0].instructions.insert(0, inst);
+        Ok(id)
     }
     pub fn vreg(&mut self, idx: u32) -> R<Word> {
         if self.lane_guard && self.vcache_here() {
@@ -3077,6 +3118,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         // In wave-mask mode lane reads and elections are exact.
         own_lane_reads: if wave_masks { BTreeSet::new() } else { atomic_result_reads(code).into_iter().filter(|pc| !sg.results.contains(pc)).collect() },
         elections: if wave_masks { HashMap::default() } else { lane0_elections(code, spec).into_iter().filter(|(pc, _)| !sg.lane0_compares.contains(pc)).collect() },
+        mask_consts: if wave_masks { HashMap::default() } else { native::mask_constants(code, spec.wave64) },
         sg,
         leader: None,
         known_active: crate::HashSet::default(),
@@ -3111,6 +3153,10 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         lod_stats_native: false,
         helper_var: None,
         wg_id: None,
+        w2_held: None,
+        w2_hold_block: None,
+        w2_temps: HashMap::default(),
+        dump_li: None,
         vertex_ids: None,
         sb_struct: None,
         buffer_binding: HashMap::default(),
@@ -4708,9 +4754,22 @@ pub static DEBUG_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     if tr.w2 && tr.halves == 2 && !tr.half_fixed && per_half(ins) {
-        for h in 0..2 {
-            tr.set_half(h);
-            translate_inst_half(tr, ins)?;
+        // (The hardware reads an instruction's operands before it writes its results: the low
+        // half's SGPR writes, a compare's VCC word or a carry's, are held until the high half has
+        // read its operands. A compare of each lane against vcc_lo that writes VCC read the low
+        // half's mask as the value in the high half: the GI octree's free pass left the high
+        // half's lanes out, NATIVE-FINDINGS.md 2026-12-09.)
+        tr.set_half(0);
+        tr.w2_hold_block = tr.b.selected_block();
+        tr.w2_held = Some(Vec::new());
+        let r = translate_inst_half(tr, ins);
+        let held = tr.w2_held.take().unwrap_or_default();
+        r?;
+        tr.set_half(1);
+        translate_inst_half(tr, ins)?;
+        for (idx, t) in held {
+            let v = e(tr.b.load(tr.t.u32, None, t, None, []))?;
+            tr.set_sreg(idx, v)?;
         }
         tr.set_half(0);
         return Ok(());
@@ -4801,7 +4860,7 @@ fn emit_pos_dump(tr: &mut T, ins: &Inst, g: [u32; 3]) -> R<()> {
 fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
     let u = tr.t.u32;
     let bt = tr.t.bool_;
-    let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index, tr.vertex_ids) {
+    let (buf, li, cond) = match (tr.dump_buf, tr.wg_id, tr.local_index.or(tr.dump_li), tr.vertex_ids) {
         (Some(buf), Some(wg), Some(li), _) => {
             let mut cond = tr.bool_c(true);
             for (k, gk) in g.iter().enumerate() {
@@ -4851,6 +4910,34 @@ fn emit_dump(tr: &mut T, g: [u32; 3]) -> R<()> {
         let s = tr.get_scc()?;
         let s = tr.bool_to_u(s)?;
         put(tr, 384, s)?;
+        // (The wave as one subgroup: the high half's VGPRs in the slot 32 on, its SGPRs and SCC
+        // the same.)
+        if tr.w2 && tr.halves == 2 && tr.dump_li.is_some() {
+            let hi = tr.u(32 * DUMP_STRIDE);
+            let base2 = e(tr.b.i_add(u, None, base, hi))?;
+            let put2 = |tr: &mut T, k: u32, v: Word| -> R<()> {
+                let kk = tr.u(k);
+                let i = e(tr.b.i_add(u, None, base2, kk))?;
+                let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
+                ok(tr.b.store(p, v, None, []))
+            };
+            for k in 0..256 {
+                let v = tr.vreg_of(k, 1)?;
+                put2(tr, k, v)?;
+            }
+            for k in 0..128 {
+                let v = tr.sreg(k)?;
+                put2(tr, 256 + k, v)?;
+            }
+            put2(tr, 384, s)?;
+            let k385 = tr.u(385);
+            let i = e(tr.b.i_add(u, None, base2, k385))?;
+            let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
+            let n = e(tr.b.load(u, None, p, None, []))?;
+            let one = tr.u(1);
+            let n1 = e(tr.b.i_add(u, None, n, one))?;
+            ok(tr.b.store(p, n1, None, []))?;
+        }
         let k385 = tr.u(385);
         let i = e(tr.b.i_add(u, None, base, k385))?;
         let p = e(tr.b.access_chain(tr.t.sb_u32, None, buf, [z, i]))?;
@@ -6036,6 +6123,47 @@ mod tests {
         rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
         let ors = loader.module().functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::GroupNonUniformBitwiseOr).count();
         assert_eq!(ors, 2);
+    }
+
+    /// The wave as one subgroup: a compare of each lane against vcc_lo that writes VCC reads the
+    /// mask VCC held before it in both halves. The low half's result is held until the high half
+    /// has read its operands (`translate_inst`): no store to vcc_lo between its two reads.
+    #[test]
+    fn wave_sg_reads_operands_before_writes() {
+        use crate::tables::*;
+        use rspirv::spirv::Op;
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let vopc = |o: u32, s0: u32, v1: u32| (0x3E << 25) | (o << 17) | (v1 << 9) | s0;
+        let words = [
+            vopc(op(VOPC, "v_cmp_eq_u32"), 106, 1),                               // vcc = vcc_lo == v1
+            (0x17D << 23) | (4 << 16) | (op(SOP1, "s_bcnt1_i32_b64") << 8) | 106, // s4 = popcount(vcc)
+            (0x3F << 25) | (3 << 17) | (op(VOP1, "v_mov_b32") << 9) | 4,          // v3 = s4
+            (0x36 << 26) | (op(DS, "ds_write_b32") << 18),                        // ds_write_b32 v0, v3
+            3 << 8,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.cs_rsrc2 = 1 << 15;
+        spec.wave_sg = true;
+        spec.reg_vars = false;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.wave_sg, "{:?}", out.warnings);
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let id_of = |o: &rspirv::dr::Operand| if let rspirv::dr::Operand::IdRef(x) = o { Some(*x) } else { None };
+        let k106: Vec<u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant && i.operands.first() == Some(&rspirv::dr::Operand::LiteralBit32(106))).filter_map(|i| i.result_id).collect();
+        let insts: Vec<_> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let vcc_lo: std::collections::HashSet<u32> = insts.iter().filter(|i| i.class.opcode == Op::AccessChain && i.operands.len() == 2 && id_of(&i.operands[1]).is_some_and(|x| k106.contains(&x))).filter_map(|i| i.result_id).collect();
+        let at = |o: Op| -> Vec<usize> { insts.iter().enumerate().filter(|(_, i)| i.class.opcode == o && i.operands.first().and_then(id_of).is_some_and(|p| vcc_lo.contains(&p))).map(|(k, _)| k).collect() };
+        let (loads, stores) = (at(Op::Load), at(Op::Store));
+        // (The compare's reads, one in each half; s_bcnt1 reads it after.)
+        assert!(loads.len() >= 3, "vcc_lo read in each half and by s_bcnt1: {loads:?}");
+        let (first, last) = (loads[0], loads[1]);
+        assert!(!stores.iter().any(|&k| k > first && k < last), "a store to vcc_lo between its reads: loads {loads:?}, stores {stores:?}");
+        assert!(stores.iter().any(|&k| k > last), "vcc_lo written after the reads: {stores:?}");
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

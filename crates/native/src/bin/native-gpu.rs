@@ -14,6 +14,9 @@
 //!   executor's GPU side (`native::exec`) on the same synthetic memory: each
 //!   program dispatched through the executor's mirror and record ring,
 //!   directly and indirectly, against the interpreter.
+//! - `replay-check <job file> [<game folder>]` (diagnosis): a dispatch the runtime's `native
+//!   replay` wrote as a job file run again, every workgroup, on the GPU and in the interpreter
+//!   (`native::check::replay_check`; `NATIVE_REPLAY_SPEC` changes its spec's switches).
 //! - `mirror-test`: N1's sparse mirror, written and read back at scattered
 //!   pages.
 //! - `queue-overlap [groups]`: whether two Vulkan queues run compute work beside each other on
@@ -82,6 +85,7 @@ fn main() {
         "pipe-stats" => pipe_stats(args.collect(), &cwd),
         "exec-check" => native::check::exec_check(args.collect(), &cwd),
         "exec-test" => native::check::exec_test(args.collect(), &cwd),
+        "replay-check" => native::check::replay_check(args.collect(), &cwd),
         "image-test" => native::check::image_test(),
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),

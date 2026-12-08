@@ -156,7 +156,7 @@ fn clobber(st: &mut State, ins: &Inst) {
 
 /// One instruction's effect; false where the analysis cannot follow the
 /// program (relative SGPR addressing, calls and computed jumps).
-fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
+fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends, mc: &crate::HashMap<u32, [Option<(u32, u32)>; 2]>) -> bool {
     let name = ins.base_name().unwrap_or("");
     if name.starts_with("s_movrel") || name.starts_with("s_subvector_loop") || matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64" | "s_cbranch_join" | "s_cbranch_g_fork" | "s_cbranch_i_fork") {
         return false;
@@ -230,8 +230,18 @@ fn step(st: &mut State, ins: &Inst, wide_waves: bool, sg: &Appends) -> bool {
                 }
                 return true;
             }
-            let (alo, ahi) = src(st, ins, ins.ssrc0());
-            let (blo, bhi) = src(st, ins, ins.ssrc1());
+            let (mut alo, mut ahi) = src(st, ins, ins.ssrc0());
+            let (mut blo, mut bhi) = src(st, ins, ins.ssrc1());
+            // (A constant lane mask sliced at each lane, `native::mask_constant_slices`: this
+            // lane's bit of it not known.)
+            if let Some(c) = mc.get(&ins.pc) {
+                if c[0].is_some() {
+                    (alo, ahi) = (OWN, ZERO);
+                }
+                if c[1].is_some() {
+                    (blo, bhi) = (OWN, ZERO);
+                }
+            }
             let stem = name.strip_suffix("_b64").or_else(|| name.strip_suffix("_b32")).map(|s| s.trim_start_matches("s_"));
             match stem {
                 Some("cselect") => {
@@ -304,6 +314,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
     if code.is_empty() {
         return out;
     }
+    let mc = super::native::mask_constants(code, wave64);
     let starts = block_starts(code);
     let index: crate::HashMap<u32, usize> = code.iter().enumerate().map(|(i, x)| (x.pc, i)).collect();
     // Block start pc -> its instructions' index range.
@@ -358,7 +369,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
                 st = not;
                 continue;
             }
-            if !step(&mut st, ins, wave64, sg) {
+            if !step(&mut st, ins, wave64, sg, &mc) {
                 return crate::HashSet::default();
             }
         }
@@ -406,7 +417,7 @@ pub(crate) fn known_active(code: &[Inst], wave64: bool, sg: &Appends) -> crate::
                 }
                 continue;
             }
-            if !step(&mut st, ins, wave64, sg) {
+            if !step(&mut st, ins, wave64, sg, &mc) {
                 return crate::HashSet::default();
             }
         }

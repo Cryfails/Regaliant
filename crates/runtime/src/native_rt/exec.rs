@@ -4901,6 +4901,24 @@ fn guest_kind(a: &GuestDone) -> usize {
 static ALONE_BLOCK_LOG: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
 
 /// Alone mode's diagnosis: the first 40 small DMA fills and copies the walk sends for guest memory.
+/// A DMA_DATA the walk leaves out, its fields logged (the first 40): what the title's copies and
+/// fills ask that the executor does not make.
+fn dma_left_out(flip: u64, c1: u32, c6: u32, src: u64, dst: u64, bytes: u64) {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 40 {
+        crate::info!(
+            "native exec: a DMA_DATA left out at walk flip {flip}: source select {}, destination select {}, sas {} das {} saic {} daic {}, {bytes:#x} bytes, source or value {src:#x}, destination {dst:#x} (in the span: {})",
+            (c1 >> 29) & 3,
+            (c1 >> 20) & 3,
+            (c6 >> 26) & 1,
+            (c6 >> 27) & 1,
+            (c6 >> 28) & 1,
+            (c6 >> 29) & 1,
+            in_span(dst, bytes)
+        );
+    }
+}
+
 fn alone_dma_log(what: &str, dst: u64, bytes: u64, src: u64) {
     static N: AtomicU64 = AtomicU64::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -5503,6 +5521,17 @@ pub(super) fn take_clear_images_request() -> Vec<u64> {
     std::mem::take(&mut *CLEAR_IMAGES_REQ.lock())
 }
 
+/// `native clearimage <w>x<h>x<layers>`: the executor's images of that size cleared as above.
+static CLEAR_SIZES_REQ: parking_lot::Mutex<Vec<(u32, u32, u32)>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn request_clear_sizes(sizes: Vec<(u32, u32, u32)>) {
+    CLEAR_SIZES_REQ.lock().extend(sizes);
+}
+
+pub(super) fn take_clear_sizes_request() -> Vec<(u32, u32, u32)> {
+    std::mem::take(&mut *CLEAR_SIZES_REQ.lock())
+}
+
 /// `native cmpmirror <hex address> <hex length>` (control; diagnosis): at the executor's next
 /// flip, guest memory over that range compared with the executor's mirror page by page, once
 /// the work recorded so far is done (`Run::cmp_mirror`): the pages unlike, their runs and the
@@ -5524,6 +5553,285 @@ static CMP_PROG: AtomicU64 = AtomicU64::new(0);
 
 pub fn request_cmp_prog(hash: u64) {
     CMP_PROG.store(hash, Ordering::Relaxed);
+}
+
+/// `native replay <hex hash>+...` (control; diagnosis): each program's next dispatch checked whole
+/// against the interpreter on the GPU's own data. Its buffer ranges (merged where they overlap)
+/// are read from the mirror before it runs and after, and the guest pages its record reads (its
+/// tables) copied (`shadow::record_pages`); a thread of its own then runs every workgroup of it in
+/// the interpreter (`rdna::emu`), one after another, over the ranges as they were before, and
+/// compares what it leaves with what the GPU left. A line for the dispatch and one for each range
+/// (`native replay:`); ranges up to 64 MiB dumped before, after the GPU and after the interpreter
+/// (replay-<hash>-<base>-f<flip>-{before,gpu,emu}.bin). Programs with images are left out. The
+/// workgroups' atomics run in order in the interpreter: what a program places by an atomic counter
+/// may land elsewhere than on the GPU, and the dumps tell such a difference from a wrong result.
+static REPLAY_REQ: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+static REPLAY_ANY: AtomicBool = AtomicBool::new(false);
+/// A replay's ranges at most (each is held three times).
+const REPLAY_BYTES: u64 = 256 << 20;
+/// A workgroup's steps at most, and a replay's time.
+const REPLAY_STEPS: u64 = 4_000_000;
+const REPLAY_TIME: Duration = Duration::from_secs(240);
+
+pub fn request_replay(hashes: &[u64]) {
+    let mut r = REPLAY_REQ.lock();
+    for &h in hashes {
+        if h != 0 && !r.contains(&h) {
+            r.push(h);
+        }
+    }
+    REPLAY_ANY.store(!r.is_empty(), Ordering::Relaxed);
+}
+
+/// Whether program `hash`'s dispatch is replayed (`native replay`): once for each request.
+fn replay_take(hash: u64) -> bool {
+    if !REPLAY_ANY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut r = REPLAY_REQ.lock();
+    let Some(i) = r.iter().position(|&h| h == hash) else { return false };
+    r.swap_remove(i);
+    REPLAY_ANY.store(!r.is_empty(), Ordering::Relaxed);
+    true
+}
+
+/// A replayed dispatch before it runs (`native replay`).
+struct ReplayBefore {
+    /// Its buffer ranges, merged where they overlap: (base, the bytes before it runs).
+    regions: Vec<(u64, Vec<u8>)>,
+    groups: [u32; 3],
+    /// The guest pages its record reads.
+    pages: HashMap<u64, Vec<u8>>,
+    /// Its COND_EXEC word before it runs, if it runs under one.
+    cond: Option<u32>,
+    /// Its user words and program address.
+    user: Vec<u32>,
+    code: u64,
+    /// Its spec as the executor makes it (`Spec::to_words`), its record and its buffer ranges
+    /// unmerged (resource, base, bytes): for the job file (`replay_job_file`).
+    spec: String,
+    record: Vec<u32>,
+    ranges: Vec<(usize, u64, u64)>,
+}
+
+/// A replay's work for its thread (`replay_run`).
+struct ReplayJob {
+    hash: u64,
+    insts: &'static [rdna::Inst],
+    wave64: bool,
+    local: [u32; 3],
+    rsrc2: u32,
+    user: Vec<u32>,
+    code: u64,
+    groups: [u32; 3],
+    cond: Option<u32>,
+    regions: Vec<(u64, Vec<u8>)>,
+    after: Vec<Vec<u8>>,
+    pages: HashMap<u64, Vec<u8>>,
+    flip: u64,
+    spec: String,
+    record: Vec<u32>,
+    ranges: Vec<(usize, u64, u64)>,
+}
+
+/// The interpreter's memory for a replay: the dispatch's ranges, then the guest pages its record
+/// read. What lies in neither reads zero and takes no write, counted.
+struct ReplayEnv {
+    regions: Vec<(u64, Vec<u8>)>,
+    pages: HashMap<u64, Vec<u8>>,
+    misses: u64,
+    first_miss: Vec<u64>,
+}
+
+impl ReplayEnv {
+    fn byte(&mut self, a: u64) -> Option<&mut u8> {
+        for (s, v) in self.regions.iter_mut() {
+            if a >= *s && a < *s + v.len() as u64 {
+                return Some(&mut v[(a - *s) as usize]);
+            }
+        }
+        self.pages.get_mut(&(a >> 12)).map(|p| &mut p[(a & 0xFFF) as usize])
+    }
+
+    fn miss(&mut self, a: u64) {
+        self.misses += 1;
+        if self.first_miss.len() < 8 {
+            self.first_miss.push(a);
+        }
+    }
+}
+
+impl rdna::emu::Env for ReplayEnv {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> bool {
+        let n = out.len() as u64;
+        for (s, v) in &self.regions {
+            if addr >= *s && addr + n <= *s + v.len() as u64 {
+                let o = (addr - *s) as usize;
+                out.copy_from_slice(&v[o..o + out.len()]);
+                return true;
+            }
+        }
+        let mut ok = true;
+        for (k, x) in out.iter_mut().enumerate() {
+            match self.byte(addr + k as u64) {
+                Some(b) => *x = *b,
+                None => {
+                    *x = 0;
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            self.miss(addr);
+        }
+        ok
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) {
+        let n = data.len() as u64;
+        for (s, v) in self.regions.iter_mut() {
+            if addr >= *s && addr + n <= *s + v.len() as u64 {
+                let o = (addr - *s) as usize;
+                v[o..o + data.len()].copy_from_slice(data);
+                return;
+            }
+        }
+        let mut ok = true;
+        for (k, &x) in data.iter().enumerate() {
+            match self.byte(addr + k as u64) {
+                Some(b) => *b = x,
+                None => ok = false,
+            }
+        }
+        if !ok {
+            self.miss(addr);
+        }
+    }
+
+    fn texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32) -> Option<[u32; 4]> {
+        None
+    }
+
+    fn store_texel(&mut self, _t: &[u32; 8], _x: u32, _y: u32, _z: u32, _level: u32, _raw: [u32; 4]) {}
+}
+
+/// A replay's interpreter run and its comparison (`native replay`), on a thread of its own.
+/// `native replay`: the dispatch as a job file for `native-gpu replay-check`, which runs it again
+/// outside the game, the GPU against the interpreter, with its spec as the executor made it or
+/// changed (diagnosis): replay-<hash>-f<flip>-job.bin in the run's folder. Little-endian: "RPJ1",
+/// hash, flip, wave64, group size, RSRC2, group count, a COND_EXEC flag and word, the program's
+/// address, the spec's line, user data, record, ranges (resource, base, bytes), the record's
+/// guest pages (page number, bytes), the merged regions (base, length, the bytes before, the
+/// GPU's bytes after).
+fn replay_job_file(j: &ReplayJob) {
+    let Some(dir) = crate::run_dir() else { return };
+    fn w32(o: &mut Vec<u8>, x: u32) {
+        o.extend_from_slice(&x.to_le_bytes());
+    }
+    fn w64(o: &mut Vec<u8>, x: u64) {
+        o.extend_from_slice(&x.to_le_bytes());
+    }
+    let mut o: Vec<u8> = Vec::new();
+    o.extend_from_slice(b"RPJ1");
+    w64(&mut o, j.hash);
+    w64(&mut o, j.flip);
+    w32(&mut o, j.wave64 as u32);
+    for &l in &j.local {
+        w32(&mut o, l);
+    }
+    w32(&mut o, j.rsrc2);
+    for &g in &j.groups {
+        w32(&mut o, g);
+    }
+    w32(&mut o, j.cond.is_some() as u32);
+    w32(&mut o, j.cond.unwrap_or(0));
+    w64(&mut o, j.code);
+    w32(&mut o, j.spec.len() as u32);
+    o.extend_from_slice(j.spec.as_bytes());
+    for v in [&j.user, &j.record] {
+        w32(&mut o, v.len() as u32);
+        for &x in v.iter() {
+            w32(&mut o, x);
+        }
+    }
+    w32(&mut o, j.ranges.len() as u32);
+    for &(r, b, n) in &j.ranges {
+        w32(&mut o, r as u32);
+        w64(&mut o, b);
+        w64(&mut o, n);
+    }
+    let mut pages: Vec<(&u64, &Vec<u8>)> = j.pages.iter().collect();
+    pages.sort_by_key(|p| *p.0);
+    w32(&mut o, pages.len() as u32);
+    for (p, b) in pages {
+        w64(&mut o, *p);
+        w32(&mut o, b.len() as u32);
+        o.extend_from_slice(b);
+    }
+    w32(&mut o, j.regions.len() as u32);
+    for (k, (a, b)) in j.regions.iter().enumerate() {
+        w64(&mut o, *a);
+        w64(&mut o, b.len() as u64);
+        o.extend_from_slice(b);
+        o.extend_from_slice(&j.after[k]);
+    }
+    let f = dir.join(format!("replay-{:016x}-f{}-job.bin", j.hash, j.flip));
+    if let Err(e) = std::fs::write(&f, &o) {
+        crate::info!("native replay: program {:016x}: its job file not written: {e}", j.hash);
+    }
+}
+
+fn replay_run(j: ReplayJob) {
+    replay_job_file(&j);
+    let t0 = Instant::now();
+    let h = j.hash;
+    let n: u64 = j.groups.iter().map(|&g| g as u64).product();
+    let before: Vec<Vec<u8>> = j.regions.iter().map(|r| r.1.clone()).collect();
+    let mut env = ReplayEnv { regions: j.regions, pages: j.pages, misses: 0, first_miss: Vec::new() };
+    let lds_bytes = ((j.rsrc2 >> 15) & 0x1FF) * 512;
+    let (mut done, mut stop) = (0u64, None);
+    'groups: for z in 0..j.groups[2] {
+        for y in 0..j.groups[1] {
+            for x in 0..j.groups[0] {
+                let launch = rdna::emu::Launch { wave64: j.wave64, local_size: j.local, rsrc2: j.rsrc2, user: j.user.clone(), group: [x, y, z], lds_bytes, code_base: j.code, probe: None };
+                let mut g = rdna::emu::Group::new(j.insts, &mut env, launch);
+                if let Err(e) = g.run(REPLAY_STEPS) {
+                    stop = Some(format!("workgroup [{x}, {y}, {z}]: {e}"));
+                    break 'groups;
+                }
+                done += 1;
+                if t0.elapsed() > REPLAY_TIME {
+                    stop = Some(format!("stopped at {} s", REPLAY_TIME.as_secs()));
+                    break 'groups;
+                }
+            }
+        }
+    }
+    crate::info!("native replay: program {h:016x} at flip {}: {done} of {n} workgroups {:?} in the interpreter in {:.1} s{}{}; {} reads or writes outside its ranges and its record's pages{}", j.flip, j.groups, t0.elapsed().as_secs_f64(), j.cond.map_or(String::new(), |c| format!(", its COND_EXEC word {c:#x}")), stop.map_or(String::new(), |e| format!(", {e}")), env.misses, if env.first_miss.is_empty() { String::new() } else { format!(" (the first at {:x?})", env.first_miss) });
+    let dir = crate::run_dir();
+    let w = |s: &[u8], i: usize| u32::from_le_bytes([s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]]);
+    for (k, (s, emu)) in env.regions.iter().enumerate() {
+        let (b, g) = (&before[k], &j.after[k]);
+        let (mut gpu_ch, mut emu_ch, mut unlike) = (0u64, 0u64, 0u64);
+        let mut first = Vec::new();
+        for i in 0..emu.len() / 4 {
+            let (x, y, z) = (w(b, i), w(g, i), w(emu, i));
+            gpu_ch += (y != x) as u64;
+            emu_ch += (z != x) as u64;
+            if y != z {
+                unlike += 1;
+                if first.len() < 6 {
+                    first.push(format!("+{:#x}: before {x:#x}, GPU {y:#x}, interpreter {z:#x}", 4 * i));
+                }
+            }
+        }
+        crate::info!("native replay: program {h:016x} at flip {}: [{s:#x}, +{:#x}): the GPU changed {gpu_ch} dwords, the interpreter {emu_ch}, {unlike} unlike{}{}", j.flip, emu.len(), if first.is_empty() { "" } else { ": " }, first.join("; "));
+        if let Some(d) = dir.as_ref().filter(|_| emu.len() <= 64 << 20) {
+            for (tag, bytes) in [("before", b), ("gpu", g), ("emu", emu)] {
+                let _ = std::fs::write(d.join(format!("replay-{h:016x}-{s:x}-f{}-{tag}.bin", j.flip)), bytes);
+            }
+        }
+    }
 }
 
 pub fn request_frame_dump() {
@@ -6503,6 +6811,62 @@ fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::tran
 fn target_log_bases() -> &'static [u64] {
     static S: OnceLock<Vec<u64>> = OnceLock::new();
     S.get_or_init(|| std::env::var("DS_NATIVE_TARGET_LOG").unwrap_or_default().split(['+', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// `DS_NATIVE_WRITE_WATCH=<w>x<h>x<layers>x<bytes a texel>+...` (diagnosis): the memory of the
+/// images of those sizes (from the T#s the title binds) watched in the walk: every dispatch's
+/// written range, fill kernel, DMA fill or copy that overlaps it logged the first time its
+/// writer, image, offset and length come (`write_watch_hit`, 300 lines), the writer's program
+/// hash (DMA: 0 a fill, 1 a copy). Writes that do not cover an image whole are not applied to
+/// the executor's image (`Run::image_fill`): this shows whether the title writes into one
+/// through a buffer.
+fn write_watch_spec() -> &'static [(u32, u32, u32, u64)] {
+    static S: OnceLock<Vec<(u32, u32, u32, u64)>> = OnceLock::new();
+    S.get_or_init(|| {
+        std::env::var("DS_NATIVE_WRITE_WATCH")
+            .unwrap_or_default()
+            .split('+')
+            .filter_map(|it| {
+                let v: Vec<u64> = it.split('x').filter_map(|d| d.trim().parse().ok()).collect();
+                (v.len() == 4).then(|| (v[0] as u32, v[1] as u32, v[2] as u32, v[3]))
+            })
+            .collect()
+    })
+}
+
+static WRITE_WATCH: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static WRITE_WATCH_SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
+static WRITE_WATCH_LINES: AtomicU32 = AtomicU32::new(0);
+
+fn write_watch_view(t: &[u32; 8]) {
+    let spec = write_watch_spec();
+    if spec.is_empty() {
+        return;
+    }
+    let d = crate::gpu::desc::Tsharp::decode(t);
+    let Some(&(w, h, l, bpt)) = spec.iter().find(|&&(w, h, l, _)| (d.width, d.height, d.depth) == (w, h, l)) else { return };
+    let r = (d.base, d.base + w as u64 * h as u64 * l as u64 * bpt);
+    let mut g = WRITE_WATCH.lock();
+    if !g.contains(&r) {
+        g.push(r);
+        crate::info!("native exec: write watch: [{:#x}, {:#x}) watched ({w}x{h}x{l}, format {}, type {})", r.0, r.1, d.format, d.ty);
+    }
+}
+
+fn write_watch_hit(b: u64, n: u64, value: Option<u32>, writer: u64, flip: u64) {
+    if write_watch_spec().is_empty() {
+        return;
+    }
+    let e = b.saturating_add(n);
+    let hit = WRITE_WATCH.lock().iter().find(|&&(s, t)| b < t && s < e).copied();
+    if let Some((s, t)) = hit {
+        if !WRITE_WATCH_SEEN.lock().get_or_insert_with(Default::default).insert((writer, s, b.wrapping_sub(s), n)) {
+            return;
+        }
+        if WRITE_WATCH_LINES.fetch_add(1, Ordering::Relaxed) < 300 {
+            crate::info!("native exec: write watch at walk flip {flip}: [{b:#x}, +{n:#x}) by {writer:016x} (value {value:?}) overlaps [{s:#x}, {t:#x}) at +{:#x}{}", b.saturating_sub(s), if b <= s && e >= t { " (whole)" } else if b <= s { " (from its base)" } else { "" });
+        }
+    }
 }
 
 /// `DS_NATIVE_EXEC_SKIP=<hash>+<hash>`: programs prepared but not dispatched
@@ -9332,6 +9696,7 @@ impl Front {
                     if t != 0 && b <= t && t < b.saturating_add(n) && trace_target_on(self.flips) {
                         crate::info!("native exec: trace target at walk flip {}: the fill kernel stores [{b:#x}, +{n:#x}) over its base (an element of {} bytes, stride {}, {}): {}", self.flips, el.size, el.stride, if el.bytes[..el.size as usize].iter().all(|&x| x == 0) { "zeros" } else { "values" }, if queued { "a fill op queued" } else { "no fill op (no image base known in the range)" });
                     }
+                    write_watch_hit(b, n, None, prog.hash, self.flips);
                     if queued {
                         self.ops.push(Op::ImageFill { base: b, len: n, value: None, writer: prog.hash, color: Some(el) });
                     }
@@ -10319,6 +10684,7 @@ impl Front {
             let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
             self.idx_base.insert((v.storage, *i), base);
             self.image_bases.insert(base);
+            write_watch_view(t);
         }
         self.ops.push(Op::Views(views, samplers));
     }
@@ -10438,6 +10804,7 @@ impl Front {
     /// A write or fill of [b, b + n) that reaches an image's base: an op the
     /// executor decides on with its images (`Run::image_fill`).
     fn image_fills(&mut self, b: u64, n: u64, value: Option<u32>, writer: u64) {
+        write_watch_hit(b, n, value, writer, self.flips);
         {
             let t = trace_target().0;
             if t != 0 && b <= t && t < b.saturating_add(n) && trace_target_on(self.flips) {
@@ -10596,6 +10963,7 @@ impl Front {
                     return;
                 }
                 if dst_sel != 0 || das || daic || saic || bytes & 3 != 0 || !in_span(dst, bytes) {
+                    dma_left_out(self.flips, c1, c6, src, dst, bytes);
                     *self.stats.other.entry(opc).or_insert(0) += 1;
                     return;
                 }
@@ -10641,7 +11009,10 @@ impl Front {
                         self.fast_clears(dst, dst + bytes, None, 1);
                         self.image_fills(dst, bytes, None, 1);
                     }
-                    _ => *self.stats.other.entry(opc).or_insert(0) += 1,
+                    _ => {
+                        dma_left_out(self.flips, c1, c6, src, dst, bytes);
+                        *self.stats.other.entry(opc).or_insert(0) += 1
+                    }
                 }
             }
             op::ACQUIRE_MEM | op::EVENT_WRITE => {
@@ -17978,6 +18349,77 @@ impl Run {
         }
     }
 
+    /// `native replay`: dispatch `d` before it runs, as the mirror holds its ranges; None (said) when
+    /// it cannot be replayed.
+    fn replay_before(&mut self, d: &Disp, spec: String) -> Option<ReplayBefore> {
+        let h = d.prog.hash;
+        if !d.prog.layout.handles.is_empty() {
+            crate::info!("native replay: program {h:016x} left out: it binds images");
+            return None;
+        }
+        let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
+        let mut rs: Vec<(u64, u64)> = ranges.iter().filter(|r| r.2 > 0).map(|&(_, b, n)| (b & !3, (b + n + 3) & !3)).collect();
+        rs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (a, e) in rs {
+            match merged.last_mut() {
+                Some(m) if a <= m.1 => m.1 = m.1.max(e),
+                _ => merged.push((a, e)),
+            }
+        }
+        let total: u64 = merged.iter().map(|m| m.1 - m.0).sum();
+        if total > REPLAY_BYTES {
+            crate::info!("native replay: program {h:016x} left out: its ranges hold {} MiB: {merged:x?}", total >> 20);
+            return None;
+        }
+        let mut regions = Vec::new();
+        for (a, e) in merged {
+            let mut b = vec![0u8; (e - a) as usize];
+            if let Err(x) = self.ex.read(a, &mut b) {
+                crate::info!("native replay: program {h:016x} left out: its range at {a:#x} not read: {x}");
+                return None;
+            }
+            regions.push((a, b));
+        }
+        let groups = match d.groups {
+            Groups::Direct(g) => g,
+            Groups::Indirect(a) => {
+                let mut b = [0u8; 12];
+                if let Err(x) = self.ex.read(a, &mut b) {
+                    crate::info!("native replay: program {h:016x} left out: its group count at {a:#x} not read: {x}");
+                    return None;
+                }
+                [0, 1, 2].map(|k| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]))
+            }
+        };
+        let cond = d.cond.and_then(|a| {
+            let mut b = [0u8; 4];
+            self.ex.read(a & !3, &mut b).ok().map(|_| u32::from_le_bytes(b))
+        });
+        let pages = super::shadow::record_pages(d.w, d.rec.user(), d.rec.code());
+        Some(ReplayBefore { regions, groups, pages, cond, user: d.rec.user().to_vec(), code: d.rec.code(), spec, record: d.rec.words().to_vec(), ranges })
+    }
+
+    /// `native replay`: a dispatch's ranges after it ran (program `prog`, its wave size, group
+    /// size and RSRC2), and its replay begun on a thread.
+    fn replay_after(&mut self, prog: &'static Prog, wave64: bool, local: [u32; 3], rsrc2: u32, b: ReplayBefore) {
+        let h = prog.hash;
+        let mut after = Vec::new();
+        for (a, v) in &b.regions {
+            let mut x = vec![0u8; v.len()];
+            if let Err(e) = self.ex.read(*a, &mut x) {
+                crate::info!("native replay: program {h:016x}: its range at {a:#x} not read after: {e}");
+                return;
+            }
+            after.push(x);
+        }
+        let job = ReplayJob { hash: h, insts: &prog.insts, wave64, local, rsrc2, user: b.user, code: b.code, groups: b.groups, cond: b.cond, regions: b.regions, after, pages: b.pages, flip: self.flips, spec: b.spec, record: b.record, ranges: b.ranges };
+        crate::info!("native replay: program {h:016x} at flip {}: {} ranges read before and after its dispatch, {} record pages; the interpreter begun", self.flips, job.regions.len(), job.pages.len());
+        if let Err(e) = std::thread::Builder::new().name("native-replay".into()).spawn(move || replay_run(job)) {
+            crate::info!("native replay: program {h:016x}: no thread: {e}");
+        }
+    }
+
     fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
         // (A run's member right after its run's dispatch: over its first as placed, `dispatch_member`.)
         if d.rec.pre.member.is_some() {
@@ -18012,11 +18454,38 @@ impl Run {
             CMP_PROG.store(0, Ordering::Relaxed);
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             crate::info!("native exec: cmpprog {cp:016x} at flip {}: {} buffer ranges: {}", self.flips, ranges.len(), ranges.iter().map(|(r, b, n)| format!("r{r} {b:#x}+{n:#x}")).collect::<Vec<_>>().join(", "));
-            // (Ranges up to 64 MiB also dumped: cmpbuf-<hash>-r<r>-<page base>.bin.)
+            // (Ranges up to 64 MiB also dumped: cmpbuf-<hash>-r<r>-<page base>-f<flip>.bin.)
             let dir = crate::run_dir();
             for (r, base, size) in ranges {
-                let dump = dir.as_ref().filter(|_| size <= 64 << 20).map(|d| d.join(format!("cmpbuf-{cp:016x}-r{r}-{:x}.bin", base & !(PAGE - 1))));
+                let dump = dir.as_ref().filter(|_| size <= 64 << 20).map(|d| d.join(format!("cmpbuf-{cp:016x}-r{r}-{:x}-f{}.bin", base & !(PAGE - 1), self.flips)));
                 self.cmp_mirror(base, size.min(1 << 30), dump);
+            }
+            // (And the tables its user data points to, two levels down, as guest memory holds
+            // them now: cmptab-<hash>-<address>-f<flip>.bin, 4 KiB each; the constants its scalar
+            // loads read.)
+            if let Some(dir) = dir.as_ref() {
+                let user = d.rec.user();
+                let first: Vec<u64> = user.chunks_exact(2).map(|p| p[0] as u64 | (p[1] as u64) << 32).collect();
+                let mut all = first.clone();
+                for &p in &first {
+                    if p != 0 && p & 7 == 0 && readable(p & !(PAGE - 1), PAGE) && readable((p + 63) & !(PAGE - 1), PAGE) {
+                        for k in 0..8u64 {
+                            all.push(unsafe { std::ptr::read_volatile((p + 8 * k) as *const u64) });
+                        }
+                    }
+                }
+                let mut written = Vec::new();
+                for p in all {
+                    if p == 0 || p & 3 != 0 || written.contains(&p) || !readable(p & !(PAGE - 1), PAGE) || !readable((p + 0xFFF) & !(PAGE - 1), PAGE) {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; 0x1000];
+                    unsafe { std::ptr::copy_nonoverlapping(p as *const u8, buf.as_mut_ptr(), 0x1000) };
+                    if std::fs::write(dir.join(format!("cmptab-{cp:016x}-{p:x}-f{}.bin", self.flips)), &buf).is_ok() {
+                        written.push(p);
+                    }
+                }
+                crate::info!("native exec: cmpprog {cp:016x} at flip {}: user data {:x?}; tables dumped at {}", self.flips, user, written.iter().map(|p| format!("{p:#x}")).collect::<Vec<_>>().join(", "));
             }
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
@@ -18283,6 +18752,18 @@ impl Run {
             self.pipes.insert(key, p);
         }
         self.cls_bufs[2] = classes;
+        // (`native replay <hash>`: this dispatch checked whole against the interpreter, its ranges
+        // read before it runs and after.)
+        let replay = if replay_take(d.prog.hash) {
+            let mut spec = self.pipe_spec(&d, &self.cls_bufs[2], key.5);
+            spec.lockstep_off |= nolock;
+            if form != 0 {
+                apply_form(&mut spec, form);
+            }
+            self.replay_before(&d, spec.to_words())
+        } else {
+            None
+        };
         let Some(pipe) = self.pipes.get(&key).and_then(|p| p.as_ref()) else {
             self.stats.no_pipe += 1;
             return Ok(());
@@ -18408,6 +18889,9 @@ impl Run {
         }
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
+        if let (Some(b), true) = (replay, r.is_ok()) {
+            self.replay_after(d.prog, d.wave64, d.local, d.rsrc2, b);
+        }
         self.rec_bufs[0] = rec;
         if self.grave.len() >= GRAVE_BATCH {
             self.grave_flush();
@@ -19647,7 +20131,7 @@ fn run(rx: Receiver<Msg>) {
     if continuous() && !super::tex::on() {
         crate::gpu::images::content_changes_on();
     }
-    crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
+    crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every command" } else if ex.serial_dispatches { "after every dispatch" } else { "at the title's ordering points" });
     // (Alone mode's exact write-backs: the written-bit map, then the modules mark their stores.)
     // (Opt-in while the gathers are made coarser: one at every effect held the boot to ~1 flip in
     // 1.4 s, run -150849, NATIVE-FINDINGS.md.)

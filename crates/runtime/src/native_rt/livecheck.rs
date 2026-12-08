@@ -26,12 +26,16 @@ pub fn on() -> bool {
 pub const PER_PROGRAM: u32 = 2;
 /// A bound range larger than this leaves the dispatch out.
 pub const RANGE_MAX: u64 = 8 << 20;
+/// For the programs `DS_NATIVE_LIVECHECK_PROGS` chooses.
+pub const RANGE_MAX_CHOSEN: u64 = 64 << 20;
 
 /// One check's job: the program and its inputs.
 pub struct Job {
     pub addr: u64,
     /// The program's hash over its words (`native::shaderlib::hash_words`: the survey's names).
     pub hash: u64,
+    /// The walk's flip count at the dispatch.
+    pub flip: u64,
     pub insts: &'static [rdna::Inst],
     pub plan: &'static rdna::analysis::Plan,
     pub spec: rdna::translate::Spec,
@@ -72,9 +76,9 @@ pub fn copy_pages(pages: &mut HashMap<u64, Vec<u8>>, addr: u64, n: u64) {
 fn run(rx: Receiver<Job>) {
     // The native device only after the translated renderer's: its start picks the driver
     // (a native one before a translation layer), and an instance made before it found none
-    // (ERROR_INCOMPATIBLE_DRIVER, -215509).
+    // (ERROR_INCOMPATIBLE_DRIVER, -215509). On its own (alone mode) there is none.
     let t0 = std::time::Instant::now();
-    while crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < std::time::Duration::from_secs(120) {
+    while !super::own() && crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < std::time::Duration::from_secs(120) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let gpu = match ::native::gpu::Gpu::new() {
@@ -118,7 +122,7 @@ fn run(rx: Receiver<Job>) {
             }
         };
         let bytes: u64 = job.inputs.ranges.iter().map(|r| r.2).sum();
-        crate::info!("native livecheck: cs {:#x} (program {:016x}, {} instructions, group {:?}, {} ranges of {} KiB): {line}", job.addr, job.hash, job.insts.len(), job.inputs.local, job.inputs.ranges.len(), bytes >> 10);
+        crate::info!("native livecheck: cs {:#x} (program {:016x}, {} instructions, group {:?}, {} ranges of {} KiB, flip {}): {line}", job.addr, job.hash, job.insts.len(), job.inputs.local, job.inputs.ranges.len(), bytes >> 10, job.flip);
         if n % 25 == 0 {
             crate::info!("native livecheck: {n} checks: {equal} equal, {close} within float tolerance, {differ} different, {failed} not run");
         }

@@ -606,6 +606,396 @@ pub fn live_check(gpu: &crate::gpu::Gpu, pipe: &LivePipeline, insts: &[rdna::Ins
     Ok((d, detail.join("; ")))
 }
 
+/// A job file of the runtime's `native replay` (its `replay_job_file`): one dispatch, its spec as
+/// the executor made it, its memory before it ran and the game's GPU's bytes after.
+struct ReplayJobFile {
+    hash: u64,
+    flip: u64,
+    wave64: bool,
+    local: [u32; 3],
+    rsrc2: u32,
+    groups: [u32; 3],
+    code: u64,
+    spec: String,
+    user: Vec<u32>,
+    ranges: Vec<(usize, u64, u64)>,
+    /// The record's guest pages (page number, 4 KiB).
+    pages: HashMap<u64, Vec<u8>>,
+    /// The merged regions: base, the bytes before, the game's GPU's bytes after.
+    regions: Vec<(u64, Vec<u8>, Vec<u8>)>,
+}
+
+fn read_replay_job(path: &std::path::Path) -> Result<ReplayJobFile, String> {
+    struct Rd<'a>(&'a [u8], usize);
+    impl Rd<'_> {
+        fn bytes(&mut self, n: usize) -> Result<&[u8], String> {
+            let s = self.0.get(self.1..self.1 + n).ok_or("the job file ends early")?;
+            self.1 += n;
+            Ok(s)
+        }
+        fn u32(&mut self) -> Result<u32, String> {
+            Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        }
+        fn u64(&mut self) -> Result<u64, String> {
+            Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
+        }
+        fn words(&mut self) -> Result<Vec<u32>, String> {
+            let n = self.u32()? as usize;
+            (0..n).map(|_| self.u32()).collect()
+        }
+    }
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut r = Rd(&b, 0);
+    if r.bytes(4)? != b"RPJ1" {
+        return Err("not a replay job file".into());
+    }
+    let (hash, flip) = (r.u64()?, r.u64()?);
+    let wave64 = r.u32()? != 0;
+    let local = [r.u32()?, r.u32()?, r.u32()?];
+    let rsrc2 = r.u32()?;
+    let groups = [r.u32()?, r.u32()?, r.u32()?];
+    let _cond = (r.u32()?, r.u32()?);
+    let code = r.u64()?;
+    let n = r.u32()? as usize;
+    let spec = String::from_utf8_lossy(r.bytes(n)?).into_owned();
+    let user = r.words()?;
+    let _record = r.words()?;
+    let n = r.u32()? as usize;
+    let mut ranges = Vec::new();
+    for _ in 0..n {
+        ranges.push((r.u32()? as usize, r.u64()?, r.u64()?));
+    }
+    let n = r.u32()? as usize;
+    let mut pages = HashMap::new();
+    for _ in 0..n {
+        let p = r.u64()?;
+        let len = r.u32()? as usize;
+        pages.insert(p, r.bytes(len)?.to_vec());
+    }
+    let n = r.u32()? as usize;
+    let mut regions = Vec::new();
+    for _ in 0..n {
+        let a = r.u64()?;
+        let len = r.u64()? as usize;
+        let before = r.bytes(len)?.to_vec();
+        let after = r.bytes(len)?.to_vec();
+        regions.push((a, before, after));
+    }
+    Ok(ReplayJobFile { hash, flip, wave64, local, rsrc2, groups, code, spec, user, ranges, pages, regions })
+}
+
+/// Guest memory as a replay's pages (page number, 4 KiB): the record writer's view.
+struct PagesMemory<'a>(&'a HashMap<u64, Vec<u8>>);
+impl Memory for PagesMemory<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        for (k, o) in out.iter_mut().enumerate() {
+            let a = addr + 4 * k as u64;
+            let Some(p) = self.0.get(&(a >> 12)) else { return false };
+            let i = (a & 0xFFF) as usize;
+            *o = u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+        }
+        true
+    }
+}
+
+/// Every guest address its own (a replay's record: its address entries pointed at the copies of
+/// the ranges afterwards).
+struct AnyAddress;
+impl Registry for AnyAddress {
+    fn image(&mut self, _t: &[u32; 8], _view: View) -> Result<u32, String> {
+        Err("images are not part of a replay check".into())
+    }
+    fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
+        Err("samplers are not part of a replay check".into())
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        Some((addr, size.max(4)))
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+fn page_bytes(pages: &HashMap<u64, Vec<u8>>, addr: u64, n: usize) -> Vec<u8> {
+    (0..n as u64).map(|k| pages.get(&((addr + k) >> 12)).map_or(0, |p| p[((addr + k) & 0xFFF) as usize])).collect()
+}
+
+fn page_write(pages: &mut HashMap<u64, Vec<u8>>, addr: u64, data: &[u8]) {
+    for (k, &b) in data.iter().enumerate() {
+        let a = addr + k as u64;
+        pages.entry(a >> 12).or_insert_with(|| vec![0u8; 4096])[(a & 0xFFF) as usize] = b;
+    }
+}
+
+/// `native-gpu replay-check <job file> [<game folder>]` (diagnosis): a dispatch the runtime's
+/// `native replay` wrote as a job file run again here, every workgroup, from its memory before the
+/// game's dispatch (the record's pages and the ranges' bytes): on the GPU through the program's
+/// native module with the spec the executor made for it, without its store marks and counts
+/// (`NATIVE_REPLAY_SPEC=<field>=0|1,...` changes its switches: wave_sg, lean_loads, smem_groups,
+/// dom_nest, lockstep_off, per_lane, sg_waves, smem_wide, lane_guards, reg_vars, known_active,
+/// hw_bounds, lane_votes, sg_appends), and in the interpreter. Each range compared: here against
+/// the interpreter, here against the game's GPU, the game's GPU against the interpreter; here's
+/// bytes written beside the job file (`-here.bin`).
+pub fn replay_check(args: Vec<String>, cwd: &std::path::Path) {
+    use crate::shaderlib;
+    use ash::vk;
+    let mut it = args.into_iter();
+    let Some(job_path) = it.next().map(std::path::PathBuf::from) else {
+        eprintln!("usage: native-gpu replay-check <job file> [<game folder>]");
+        std::process::exit(2);
+    };
+    let Some(root) = it.next().map(std::path::PathBuf::from).or_else(|| crate::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    fn fail(e: impl std::fmt::Display) -> ! {
+        eprintln!("replay-check: {e}");
+        std::process::exit(1)
+    }
+    let job = read_replay_job(&job_path).unwrap_or_else(|e| fail(e));
+    let (bundles, _) = shaderlib::read_game(&root);
+    let mut found = None;
+    'find: for b in &bundles {
+        for p in &b.programs {
+            let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != shaderlib::Kind::Compute {
+                continue;
+            }
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let code = p.code.get(start..).unwrap_or(&[]);
+            let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+            if shaderlib::hash_words(&code[..end]) == job.hash {
+                found = Some(p);
+                break 'find;
+            }
+        }
+    }
+    let Some(p) = found else { fail(format!("program {:016x} not in the game's library", job.hash)) };
+    let pp = crate::compile::prepare(p).unwrap_or_else(|e| fail(format!("prepare: {e}")));
+    let obj = shaderlib::Object::parse(&p.object).unwrap();
+    let mut spec = rdna::translate::Spec::from_words(&job.spec).unwrap_or_else(|| fail("the job's spec line"));
+    // (The live check's harness binds no store marks or counts.)
+    spec.write_marks = false;
+    spec.marks_held = false;
+    spec.touch_test = false;
+    spec.marks_part = false;
+    spec.mark_twice = false;
+    spec.marks_call = false;
+    spec.exec_counts = false;
+    // (Loads and buffers the shader resolves itself read guest memory through the game's page
+    // table or mirror, which this check does not have: their addresses would be wild ones (a
+    // device loss, the first try). Here the record writer resolves them from the job's pages.)
+    if spec.gpu_loads != 0 || spec.gpu_res != 0 {
+        println!("the game's spec resolves loads {:#x} and buffers {:#x} on the GPU: here on the CPU from the job's pages", spec.gpu_loads, spec.gpu_res);
+        spec.gpu_loads = 0;
+        spec.gpu_res = 0;
+    }
+    let changes = std::env::var("NATIVE_REPLAY_SPEC").unwrap_or_default();
+    for c in changes.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+        let Some((k, v)) = c.split_once('=') else { fail(format!("NATIVE_REPLAY_SPEC: {c}")) };
+        let v = v == "1";
+        let f: &mut bool = match k {
+            "wave_sg" => &mut spec.wave_sg,
+            "lean_loads" => &mut spec.lean_loads,
+            "smem_groups" => &mut spec.smem_groups,
+            "dom_nest" => &mut spec.dom_nest,
+            "lockstep_off" => &mut spec.lockstep_off,
+            "per_lane" => &mut spec.per_lane,
+            "sg_waves" => &mut spec.sg_waves,
+            "smem_wide" => &mut spec.smem_wide,
+            "lane_guards" => &mut spec.lane_guards,
+            "reg_vars" => &mut spec.reg_vars,
+            "known_active" => &mut spec.known_active,
+            "hw_bounds" => &mut spec.hw_bounds,
+            "lane_votes" => &mut spec.lane_votes,
+            "sg_appends" => &mut spec.sg_appends,
+            _ => fail(format!("NATIVE_REPLAY_SPEC: no switch {k}")),
+        };
+        *f = v;
+    }
+    // (`NATIVE_REPLAY_DUMP=<pc>:<workgroup x>`: the registers of that workgroup's invocations after
+    // the instruction at pc, as `Spec::dump` writes them, printed after the run: EXEC, VCC, s4-s5,
+    // s16, SCC, v6 and v7 of each invocation (with the wave as one subgroup, its low half's).)
+    // (A third field names the registers to print: `v5+s8+exec+vcc+scc`.)
+    let dump_regs: Vec<String> = std::env::var("NATIVE_REPLAY_DUMP").ok().and_then(|d| d.splitn(3, ':').nth(2).map(|r| r.split('+').map(str::to_string).collect())).unwrap_or_default();
+    let dump = std::env::var("NATIVE_REPLAY_DUMP").ok().and_then(|d| {
+        let mut f = d.splitn(3, ':');
+        let (pc, g) = (f.next()?, f.next()?);
+        Some((u32::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?, g.parse::<u32>().ok()?))
+    });
+    if let Some((pc, g)) = dump {
+        spec.dump = Some((pc, [g, 0, 0]));
+    }
+    // Memory before the dispatch: the record's pages, the regions' bytes over them.
+    let mut pages = job.pages.clone();
+    for (a, before, _) in &job.regions {
+        page_write(&mut pages, *a, before);
+    }
+    let layout = rdna::translate::native::layout(&pp.insts, &pp.plan, &spec).unwrap_or_else(|e| fail(format!("layout: {e}")));
+    let w = Writer::new(&pp.plan, &spec, &layout);
+    let mut rec = vec![0u32; w.dwords()];
+    let o = w.write(&job.user, job.code, &mut PagesMemory(&pages), &mut AnyAddress, &mut rec).unwrap_or_else(|e| fail(format!("record: {e}")));
+    if o.unresolved > 0 || o.unplaced > 0 {
+        fail(format!("record: {o:?}"));
+    }
+    let ranges = w.buffer_ranges(&job.user, job.code, &mut PagesMemory(&pages));
+    if ranges != job.ranges {
+        println!("the ranges here differ from the game's: here {ranges:x?}, the game's {:x?}", job.ranges);
+    }
+    let gpu = crate::gpu::Gpu::new().unwrap_or_else(|e| fail(e));
+    let pipe = live_pipeline(&gpu, &pp.insts, &pp.plan, &spec).unwrap_or_else(|e| fail(format!("pipeline: {e}")));
+    let t = rdna::translate::native::translate_native(&pp.insts, &pp.plan, &spec).map(|(o, _)| format!("lockstep {}, wave masks {}, subgroup waves {}, the wave as one subgroup {}, subgroup appends {}", o.lockstep, o.wave_masks, o.sg_waves, o.wave_sg, o.sg_appends)).unwrap_or_default();
+    println!("program {:016x} at the game's flip {}: {} instructions, group {:?}, {:?} workgroups; modes: {t}", job.hash, job.flip, pp.insts.len(), job.local, job.groups);
+    // The GPU: the merged regions copied into one buffer (each at its base's offset modulo 256),
+    // each range's address entry pointed into its region.
+    let mut offs = Vec::new();
+    let mut total = 0u64;
+    for (a, before, _) in &job.regions {
+        let off = total.next_multiple_of(256) + (a & 255);
+        offs.push(off);
+        total = off + before.len() as u64;
+    }
+    let scratch = gpu.buffer(total.max(256), true).unwrap_or_else(|e| fail(e));
+    for (k, (_, before, _)) in job.regions.iter().enumerate() {
+        unsafe { std::ptr::copy_nonoverlapping(before.as_ptr(), scratch.ptr.add(offs[k] as usize), before.len()) };
+    }
+    let region_of = |base: u64, n: u64| job.regions.iter().position(|(a, b, _)| base >= *a && base + n <= *a + b.len() as u64);
+    let zero = gpu.buffer(4096, true).unwrap_or_else(|e| fail(e));
+    unsafe { std::ptr::write_bytes(zero.ptr, 0, 4096) };
+    let at = w.address_entry(0) - rdna::translate::ADDR_HEADER_DWORDS as usize;
+    rec[at] = zero.address as u32;
+    rec[at + 1] = (zero.address >> 32) as u32;
+    for &(r, base, n) in &ranges {
+        let Some(k) = region_of(base, n) else { fail(format!("range {base:#x}+{n:#x} in no region")) };
+        let e = w.address_entry(r);
+        let va = scratch.address + offs[k] + (base - job.regions[k].0);
+        rec[e] = va as u32;
+        rec[e + 1] = (va >> 32) as u32;
+        rec[e + 2] = rec[e + 2].min(n as u32);
+    }
+    // (Every buffer the program addresses bound to this check's memory, or no dispatch: a guest
+    // address left in an entry is a wild device address.)
+    for (i, r) in pp.plan.resources.iter().enumerate() {
+        if matches!(r.kind, ResKind::Buffer | ResKind::Global) && !ranges.iter().any(|&(x, _, _)| x == i) {
+            fail(format!("resource {i} ({:?}) has no range bound here", r.kind));
+        }
+    }
+    let recbuf = gpu.buffer(4 * rec.len() as u64, true).unwrap_or_else(|e| fail(e));
+    unsafe { std::ptr::copy_nonoverlapping(rec.as_ptr() as *const u8, recbuf.ptr, 4 * rec.len()) };
+    let gds = gpu.buffer(rdna::translate::GDS_BYTES as u64, true).unwrap_or_else(|e| fail(e));
+    let watch = gpu.buffer(4 * rdna::translate::WATCHDOG_DWORDS as u64, true).unwrap_or_else(|e| fail(e));
+    let dump_bytes = 4 * 64 * rdna::translate::DUMP_STRIDE as u64;
+    let debug = gpu.buffer(dump_bytes, true).unwrap_or_else(|e| fail(e));
+    unsafe { std::ptr::write_bytes(debug.ptr, 0, dump_bytes as usize) };
+    unsafe {
+        std::ptr::write_bytes(gds.ptr, 0, rdna::translate::GDS_BYTES as usize);
+        std::ptr::write_bytes(watch.ptr, 0, 4 * rdna::translate::WATCHDOG_DWORDS as usize);
+    }
+    let mut binds = Vec::new();
+    for b in &pipe.bindings {
+        use rdna::translate::BindingKind as K;
+        match b.kind {
+            K::SgprData => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, recbuf.buffer, recbuf.size)),
+            K::Gds => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, gds.buffer, gds.size)),
+            K::Watchdog => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, watch.buffer, watch.size)),
+            K::Debug => binds.push((b.binding, vk::DescriptorType::STORAGE_BUFFER, debug.buffer, debug.size)),
+            K::Address(_) => {}
+            ref k => fail(format!("binding {k:?} not part of a replay check")),
+        }
+    }
+    let (pool, set0) = gpu.buffer_set(pipe.set_layout, &binds).unwrap_or_else(|e| fail(e));
+    let heap = gpu.heap_set;
+    let g = job.groups;
+    gpu.run(|d, cb| unsafe {
+        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[set0, heap], &[]);
+        d.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::ALL, 0, &[0u8; 16]);
+        d.cmd_dispatch(cb, g[0], g[1], g[2]);
+    })
+    .unwrap_or_else(|e| fail(format!("GPU: {e}")));
+    if unsafe { *(watch.ptr as *const u32) } != 0 {
+        println!("the loop watchdog fired");
+    }
+    if let Some((pc, g)) = dump {
+        let d = unsafe { std::slice::from_raw_parts(debug.ptr as *const u32, dump_bytes as usize / 4) };
+        println!("registers after {pc:#x} in workgroup {g} (invocation: times, EXEC, VCC, s4-s5, s16, SCC, v6, v7):");
+        for li in 0..64usize {
+            let r = &d[li * rdna::translate::DUMP_STRIDE as usize..];
+            if r[385] == 0 {
+                continue;
+            }
+            if dump_regs.is_empty() {
+                println!("  {li:2}: {} exec {:08x}:{:08x} vcc {:08x}:{:08x} s4 {:08x}:{:08x} s16 {:08x} scc {} v6 {:x} v7 {:x}", r[385], r[256 + 127], r[256 + 126], r[256 + 107], r[256 + 106], r[256 + 5], r[256 + 4], r[256 + 16], r[384], r[6], r[7]);
+                continue;
+            }
+            let mut line = format!("  {li:2}: {}", r[385]);
+            for n in &dump_regs {
+                let v = match n.as_str() {
+                    "exec" => format!("{:08x}:{:08x}", r[256 + 127], r[256 + 126]),
+                    "vcc" => format!("{:08x}:{:08x}", r[256 + 107], r[256 + 106]),
+                    "scc" => format!("{}", r[384]),
+                    x if x.starts_with('s') => x[1..].parse::<usize>().map(|k| format!("{:08x}", r[256 + k])).unwrap_or_default(),
+                    x if x.starts_with('v') => x[1..].parse::<usize>().map(|k| format!("{:08x}", r[k])).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                line.push_str(&format!(" {n} {v}"));
+            }
+            println!("{line}");
+        }
+    }
+    // The interpreter, every workgroup.
+    rdna::emu::set_flush_f32_denormals(flushes_f32(&obj));
+    let mut epages = pages.clone();
+    let t0 = std::time::Instant::now();
+    {
+        let mut env = PageEnv(&mut epages);
+        for z in 0..g[2] {
+            for y in 0..g[1] {
+                for x in 0..g[0] {
+                    let launch = rdna::emu::Launch { wave64: job.wave64, local_size: job.local, rsrc2: job.rsrc2, user: job.user.clone(), group: [x, y, z], lds_bytes: ((job.rsrc2 >> 15) & 0x1FF) * 512, code_base: job.code, probe: None };
+                    let mut grp = rdna::emu::Group::new(&pp.insts, &mut env, launch);
+                    if let Err(e) = grp.run(4_000_000) {
+                        fail(format!("interpreter, workgroup [{x}, {y}, {z}]: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    println!("the interpreter: {} workgroups in {:.1} s", g.iter().map(|&x| x as u64).product::<u64>(), t0.elapsed().as_secs_f64());
+    let rd = |b: &[u8], i: usize| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+    let mut all = [0u64; 3];
+    for (k, (a, before, game)) in job.regions.iter().enumerate() {
+        let n = before.len();
+        let here = unsafe { std::slice::from_raw_parts(scratch.ptr.add(offs[k] as usize), n) }.to_vec();
+        let emu = page_bytes(&epages, *a, n);
+        let (mut here_emu, mut here_game, mut game_emu, mut ch) = (0u64, 0u64, 0u64, [0u64; 3]);
+        let mut first = Vec::new();
+        for i in 0..n / 4 {
+            let (b, h, gm, e) = (rd(before, i), rd(&here, i), rd(game, i), rd(&emu, i));
+            ch[0] += (h != b) as u64;
+            ch[1] += (gm != b) as u64;
+            ch[2] += (e != b) as u64;
+            here_emu += (h != e) as u64;
+            here_game += (h != gm) as u64;
+            game_emu += (gm != e) as u64;
+            if h != e && first.len() < 4 {
+                first.push(format!("+{:#x}: before {b:#x}, here {h:#x}, the game's GPU {gm:#x}, interpreter {e:#x}", 4 * i));
+            }
+        }
+        all[0] += here_emu;
+        all[1] += here_game;
+        all[2] += game_emu;
+        println!("[{a:#x}, +{n:#x}): changed here {}, by the game's GPU {}, by the interpreter {}; unlike: here and the interpreter {here_emu}, here and the game's GPU {here_game}, the game's GPU and the interpreter {game_emu}{}{}", ch[0], ch[1], ch[2], if first.is_empty() { "" } else { ": " }, first.join("; "));
+        let f = job_path.with_file_name(format!("replay-{:016x}-{a:x}-f{}-here.bin", job.hash, job.flip));
+        let _ = std::fs::write(f, &here);
+    }
+    println!("in all: here and the interpreter {} dwords unlike, here and the game's GPU {}, the game's GPU and the interpreter {}", all[0], all[1], all[2]);
+    unsafe { gpu.device.destroy_descriptor_pool(pool, None) };
+    for b in [scratch, zero, recbuf, gds, watch, debug] {
+        gpu.free_buffer(b);
+    }
+}
+
 /// `native-gpu emu-check`: the CPU half of [`exec_check`] alone (no GPU):
 /// synthetic memory for each program, the interpreter's run and the record
 /// writer's record, counted. A check of the harness itself.
@@ -762,6 +1152,14 @@ pub fn exec_check(args: Vec<String>, cwd: &std::path::Path) {
         // (`NATIVE_CHECK_DOM_NEST=1`: the translation with each block nested in its dominator's
         // region, `Spec::dom_nest`, as the runtime's programs have it.)
         pp.spec.dom_nest = std::env::var("NATIVE_CHECK_DOM_NEST").ok().as_deref() == Some("1");
+        // (`NATIVE_CHECK_RUNTIME=1`: the forms the runtime gives its compute programs by default,
+        // the wave as one subgroup where lockstep mode takes the program (`Spec::wave_sg`), the
+        // lean loads and the scalar loads in groups.)
+        if std::env::var("NATIVE_CHECK_RUNTIME").ok().as_deref() == Some("1") {
+            pp.spec.wave_sg = true;
+            pp.spec.lean_loads = true;
+            pp.spec.smem_groups = true;
+        }
         if !pp.plan.errors.is_empty() || pp.plan.resources.iter().any(|r| !matches!(r.kind, ResKind::Buffer | ResKind::Global | ResKind::Image | ResKind::Sampler)) {
             skip("image tables or plan errors");
             continue;

@@ -623,6 +623,9 @@ struct State {
     /// Live checks taken per program, and dispatches left out of them.
     live: HashMap<(u64, u16), u32>,
     live_skipped: u64,
+    /// `DS_NATIVE_LIVECHECK_PROGS`: the chosen programs' dispatches seen, the flip of the last
+    /// check taken (or 0) and the checks taken.
+    live_seen: HashMap<u64, (u32, u64, u32)>,
     /// The verify executor's title side (`DS_NATIVE_EXEC=verify`, `exec`).
     exec: Option<super::exec::Front>,
     /// `DS_NATIVE_STREAM_REUSE=1` (diagnosis): the command chunks walked this flip by their
@@ -657,11 +660,16 @@ fn reg() -> parking_lot::MappedMutexGuard<'static, IdRegistry> {
 /// ~15 -> ~16-17 flips a second (run -071958). Its check mode compared ~17.8 million records with
 /// the walk's own over a gate run: none differed outside the load words, which the executor reads
 /// again as each command runs (run -071228). `DS_NATIVE_PRE_RECORDS=0`: the walk writes them as
-/// before; `check`: it writes them and compares the pre-walk's.
+/// before; `check`: it writes them and compares the pre-walk's. Off with the live check, which
+/// takes its inputs where the walk writes a record (`live_capture`).
 fn pre_records() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         if prewalk_mode() == 0 {
+            return 0;
+        }
+        if super::livecheck::on() {
+            crate::info!("native shadow: the pre-walk's records off for the live check (the walk writes them)");
             return 0;
         }
         match std::env::var("DS_NATIVE_PRE_RECORDS").ok().as_deref() {
@@ -2079,21 +2087,70 @@ impl Memory for Logged<'_> {
     }
 }
 
+/// `DS_NATIVE_LIVECHECK_PROGS=<hash>,<hash>,...` (diagnosis): the live check takes only these
+/// programs, a dispatch of each at most every `DS_NATIVE_LIVECHECK_EVERY` flips (default 1) up
+/// to `DS_NATIVE_LIVECHECK_MAX` checks each (default 40), through play instead of at its first
+/// dispatches (the passes that run only when the view moves checked when they run).
+fn live_progs() -> &'static Option<(Vec<u64>, u32, u32)> {
+    static P: OnceLock<Option<(Vec<u64>, u32, u32)>> = OnceLock::new();
+    P.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_LIVECHECK_PROGS").ok()?;
+        let hashes: Vec<u64> = v.split(',').filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect();
+        let num = |k: &str, d: u32| std::env::var(k).ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(d).max(1);
+        (!hashes.is_empty()).then(|| (hashes, num("DS_NATIVE_LIVECHECK_EVERY", 1), num("DS_NATIVE_LIVECHECK_MAX", 40)))
+    })
+}
+
 /// The live check's copy of a dispatch's inputs (its program's first
-/// `livecheck::PER_PROGRAM` dispatches that bind buffers only).
+/// `livecheck::PER_PROGRAM` dispatches that bind buffers only, or the chosen
+/// programs' through play, `live_progs`).
+/// The guest pages a record's writing reads (its tables and the words its scalar loads read), as
+/// guest memory holds them now, for the interpreter (`exec`'s replay, `native replay`): a record
+/// written again through a logging view into a throwaway registry (programs without images).
+pub(super) fn record_pages(w: &Writer<'static>, user: &[u32], addr: u64) -> HashMap<u64, Vec<u8>> {
+    let mut reads = Vec::new();
+    let mut scratch = vec![0u32; w.dwords()];
+    let mut ids = IdRegistry::default();
+    let _ = w.write(user, addr, &mut Logged(&mut reads), &mut ids, &mut scratch);
+    let mut pages = HashMap::new();
+    for &(a, n) in reads.iter() {
+        super::livecheck::copy_pages(&mut pages, a, n);
+    }
+    pages
+}
+
 fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, user: &[u32], record: &[u32]) {
     let key = (addr, user.len() as u16);
     let taken = st.live.get(&key).copied().unwrap_or(0);
-    if taken >= super::livecheck::PER_PROGRAM {
+    if let Some((hashes, every, max)) = live_progs() {
+        if !hashes.contains(&prog.hash) {
+            return;
+        }
+        let flips = st.flips;
+        let e = st.live_seen.entry(prog.hash).or_insert((0, 0, 0));
+        e.0 += 1;
+        if (e.2 > 0 && flips < e.1 + *every as u64) || e.2 >= *max {
+            return;
+        }
+    } else if taken >= super::livecheck::PER_PROGRAM {
         return;
     }
+    let chosen = live_progs().is_some();
     if !prog.layout.handles.is_empty() || !prog.plan.errors.is_empty() {
+        if chosen && st.live.get(&key) != Some(&u32::MAX) {
+            crate::info!("native livecheck: program {:016x} left out: {} handles, {} plan errors", prog.hash, prog.layout.handles.len(), prog.plan.errors.len());
+        }
         st.live.insert(key, u32::MAX);
         st.live_skipped += 1;
         return;
     }
     let ranges = w.buffer_ranges(user, addr, &mut Guest);
-    if ranges.iter().any(|r| r.2 > super::livecheck::RANGE_MAX) {
+    // (The chosen programs' ranges up to `RANGE_MAX_CHOSEN`.)
+    let max = if chosen { super::livecheck::RANGE_MAX_CHOSEN } else { super::livecheck::RANGE_MAX };
+    if ranges.iter().any(|r| r.2 > max) {
+        if chosen && st.live_seen.get(&prog.hash).is_some_and(|e| e.0 == 1) {
+            crate::info!("native livecheck: program {:016x} left out at its first dispatch: ranges past {} MiB: {:x?}", prog.hash, max >> 20, ranges);
+        }
         st.live_skipped += 1;
         return;
     }
@@ -2110,9 +2167,17 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
     }
     let rsrc2 = regs.get(Space::Sh, 0x213);
     let local = [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1));
-    let mut spec = prog.spec.clone();
-    spec.cs_local_size = local;
-    spec.cs_rsrc2 = rsrc2;
+    // (The spec the executor makes for the dispatch's general form, `exec::cs_spec`: the lean
+    // loads, the scalar loads in groups and the wave as one subgroup as it runs them; without the
+    // store marks and counts, which bind what the checker's harness has not.)
+    let mut spec = super::exec::cs_spec(prog, prog.spec.wave64, local, rsrc2, &[], false, false);
+    spec.write_marks = false;
+    spec.marks_held = false;
+    spec.touch_test = false;
+    spec.marks_part = false;
+    spec.mark_twice = false;
+    spec.marks_call = false;
+    spec.exec_counts = false;
     let inputs = ::native::check::LiveInputs {
         user: user.to_vec(),
         record: record.to_vec(),
@@ -2125,9 +2190,13 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
         lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
         wave64: spec.wave64,
     };
-    let job = super::livecheck::Job { addr, hash: prog.hash, insts: &prog.insts, plan: &prog.plan, spec, layout: &prog.layout, inputs };
+    let job = super::livecheck::Job { addr, hash: prog.hash, flip: st.flips, insts: &prog.insts, plan: &prog.plan, spec, layout: &prog.layout, inputs };
     if super::livecheck::submit(job) {
         st.live.insert(key, taken + 1);
+        if let Some(e) = st.live_seen.get_mut(&prog.hash) {
+            e.1 = st.flips;
+            e.2 += 1;
+        }
     }
 }
 
@@ -2141,6 +2210,135 @@ fn clear_context(regs: &mut Regs) {
             *x = v;
         }
     }
+}
+
+/// The Agc branch, the port's private op 8 (`sceAgcCbBranch`): the CP runs one of two buffers,
+/// the first if `(mem[cmp] & mask) func (reference & mask)` holds (64-bit, the compare functions
+/// of WAIT_REG_MEM: 0 always, 1 <, 2 <=, 3 ==, 4 !=, 5 >=, 6 >, 7 never), the second if not.
+/// `DS_NATIVE_BRANCH_LOG=1` (diagnosis): each site noted once, the first 64 (`branch_note`).
+fn branch_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BRANCH_LOG").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_BRANCH=walk` (a test): the buffer a branch's compare picks in guest memory when the
+/// walk meets it walked as a call, by the walk and the pre-walk alike (`branch_pick`). Without it
+/// neither buffer is walked.
+fn branch_walk() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BRANCH").ok().as_deref() == Some("walk"))
+}
+
+fn branch_compare(func: u32, value: u64, reference: u64) -> bool {
+    match func & 7 {
+        0 => true,
+        1 => value < reference,
+        2 => value <= reference,
+        3 => value == reference,
+        4 => value != reference,
+        5 => value >= reference,
+        6 => value > reference,
+        _ => false,
+    }
+}
+
+/// A branch's compare in guest memory now: whether its first buffer runs (none: unreadable).
+fn branch_pass(a: &[u32]) -> Option<bool> {
+    if a.len() < 13 {
+        return None;
+    }
+    let cmp = a[1] as u64 | (a[2] as u64) << 32;
+    let mask = a[3] as u64 | (a[4] as u64) << 32;
+    let reference = a[5] as u64 | (a[6] as u64) << 32;
+    if !crate::gpu::cp::guest_readable(cmp, 8) {
+        return None;
+    }
+    let v = unsafe { std::ptr::read_unaligned(cmp as *const u64) };
+    Some(branch_compare((a[0] >> 8) & 7, v & mask, reference & mask))
+}
+
+/// A branch's buffers: (address, dwords) of the first and the second.
+fn branch_targets(a: &[u32]) -> [(u64, u32); 2] {
+    [(a[7] as u64 | (a[8] as u64) << 32, a[9] & 0xF_FFFF), (a[10] as u64 | (a[11] as u64) << 32, a[12] & 0xF_FFFF)]
+}
+
+/// `DS_NATIVE_BRANCH=walk`: the buffer to walk for the branch with these arguments.
+fn branch_pick(a: &[u32]) -> Option<(u64, u32)> {
+    if !branch_walk() || a.len() < 13 {
+        return None;
+    }
+    let t = branch_targets(a)[if branch_pass(a)? { 0 } else { 1 }];
+    (t.0 != 0 && t.1 != 0).then_some(t)
+}
+
+/// Branches met by the walk, and the first one's line said.
+static BRANCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `branch_log`'s line for a site: its compare, guest memory's word now, the buffer it picks, and
+/// each buffer's commands with the programs its dispatches name.
+fn branch_note(st: &mut State, regs: &Regs, ds: &DrawState, at: u64, a: &[u32]) {
+    static SEEN: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    if a.len() < 13 {
+        return;
+    }
+    {
+        let mut g = SEEN.lock();
+        let s = g.get_or_insert_with(Default::default);
+        if s.len() >= 64 || !s.insert(at) {
+            return;
+        }
+    }
+    let cmp = a[1] as u64 | (a[2] as u64) << 32;
+    let now = crate::gpu::cp::guest_readable(cmp, 8).then(|| unsafe { std::ptr::read_unaligned(cmp as *const u64) });
+    let mut parts = Vec::new();
+    for (i, (b, n)) in branch_targets(a).into_iter().enumerate() {
+        let what = if b == 0 || n == 0 {
+            "none".to_string()
+        } else if !crate::gpu::cp::guest_readable(b, 4 * n as u64) {
+            "unreadable".to_string()
+        } else {
+            let words: &[u32] = unsafe { std::slice::from_raw_parts(b as *const u32, n as usize) };
+            let mut r = Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver };
+            let mut d = *ds;
+            let (mut disp, mut draws, mut calls, mut other) = (0u32, 0u32, 0u32, 0u32);
+            let mut progs: Vec<String> = Vec::new();
+            for p in Walk::new(words) {
+                let Ok(p) = p else { break };
+                match pm4::apply(&p, &mut r, &mut d, &mut |x, out| Guest.read(x, out)).unwrap_or(None) {
+                    Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. }) => {
+                        disp += 1;
+                        let pa = ((r.get(Space::Sh, 0x20C) as u64) | ((r.get(Space::Sh, 0x20D) as u64 & 0xFF) << 32)) << 8;
+                        let nu = user_count(0, r.get(Space::Sh, 0x213));
+                        if progs.len() < 32 {
+                            progs.push(program(st, 0, pa, nu).map_or(format!("?{pa:#x}"), |(p, _)| format!("{:016x}", p.hash)));
+                        }
+                    }
+                    Some(Command::Draw { .. } | Command::DrawIndirect { .. }) => draws += 1,
+                    Some(Command::Call { .. }) => calls += 1,
+                    Some(_) => other += 1,
+                    None => {}
+                }
+            }
+            format!("{disp} dispatches [{}], {draws} draws, {calls} calls, {other} other commands", progs.join(" "))
+        };
+        parts.push(format!("buffer {} {b:#x}+{n} dwords: {what}", i + 1));
+    }
+    let pass = branch_pass(a);
+    crate::info!(
+        "native shadow: Agc branch at {at:#x} (branch {} met): mode {} func {} compare {cmp:#x} mask {:#x} reference {:#x}; guest memory now {}: {}; {}",
+        BRANCHES.load(std::sync::atomic::Ordering::Relaxed),
+        a[0] & 3,
+        (a[0] >> 8) & 7,
+        a[3] as u64 | (a[4] as u64) << 32,
+        a[5] as u64 | (a[6] as u64) << 32,
+        now.map_or("unreadable".to_string(), |v| format!("{v:#x}")),
+        match pass {
+            Some(true) => "buffer 1 runs",
+            Some(false) => "buffer 2 runs",
+            None => "not known",
+        },
+        parts.join("; ")
+    );
 }
 
 fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
@@ -2277,6 +2475,24 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                     cond_end = Some(p.at + 1 + payload.len() + (payload[3] & 0x3FFF) as usize);
                     if let Some(f) = st.exec.as_mut() {
                         f.cond(Some(a));
+                    }
+                }
+                // (The Agc branch, `branch_log`: neither buffer walked, or with
+                // `DS_NATIVE_BRANCH=walk` the one guest memory's compare picks, as a call.)
+                Some(Command::Private { op: 8, args }) => {
+                    if BRANCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                        crate::info!("native shadow: the walk's first Agc branch, at {:#x}: {}", addr + 4 * p.at as u64, if branch_walk() { "the buffer its compare picks in guest memory walked (DS_NATIVE_BRANCH=walk)" } else { "neither buffer walked (DS_NATIVE_BRANCH_LOG=1 notes the sites)" });
+                    }
+                    if branch_log() {
+                        branch_note(st, &regs, &ds, addr + 4 * p.at as u64, &args);
+                    }
+                    if let Some((a, n)) = branch_pick(&args) {
+                        st.frame.calls += 1;
+                        st.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                        walk(st, queue, a, n, depth + 1);
+                        let (r, d) = st.queues.remove(&queue).unwrap_or_default();
+                        regs = r;
+                        ds = d;
                     }
                 }
                 Some(Command::Effect { op, payload }) => {
@@ -3294,6 +3510,16 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                     let (r, d) = ps.queues.remove(&queue).unwrap_or_default();
                     regs = r;
                     ds = d;
+                }
+                // (The Agc branch as the walk takes it, `branch_pick`.)
+                Some(Command::Private { op: 8, args }) => {
+                    if let Some((a, n)) = branch_pick(&args) {
+                        ps.queues.insert(queue, (std::mem::take(&mut regs), ds));
+                        pre_walk(ps, queue, a, n, depth + 1, sub);
+                        let (r, d) = ps.queues.remove(&queue).unwrap_or_default();
+                        regs = r;
+                        ds = d;
+                    }
                 }
                 Some(Command::ClearState) => clear_context(&mut regs),
                 Some(Command::Private { op: 12, args }) => {

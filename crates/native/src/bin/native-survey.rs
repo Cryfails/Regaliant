@@ -155,6 +155,41 @@ fn main() {
         println!("{progs} programs, {with} with R128 image instructions; image instructions {all}, {r128} with R128; by dim (1D 2D 3D cube 1D-array 2D-array MSAA MSAA-array) all {by_dim_all:?}, R128 {by_dim:?}");
         return;
     }
+    // `native-survey <game> --maskconsts`: by kind, the programs with a bitwise op of lane masks
+    // with a constant (`rdna::translate::native::mask_constants`, `s_and_b64 vcc, 1, vcc`: lane 0
+    // alone after a wave's reduction), and the first 40 (hash, kind, such ops).
+    if std::env::args().any(|a| a == "--maskconsts") {
+        let mut seen = std::collections::HashSet::new();
+        let mut n: std::collections::BTreeMap<String, [u64; 2]> = Default::default();
+        let mut first = Vec::new();
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+                let h = native::shaderlib::hash_words(&code[..end]);
+                let Ok(pp) = native::compile::prepare(p) else { continue };
+                if !seen.insert((h, o.kind().name())) {
+                    continue;
+                }
+                let k = rdna::translate::native::mask_constants(&pp.insts, pp.spec.wave64).len();
+                let e = n.entry(o.kind().name()).or_default();
+                e[0] += 1;
+                e[1] += (k > 0) as u64;
+                if k > 0 && first.len() < 40 {
+                    first.push(format!("{h:016x} {} {k}", o.kind().name()));
+                }
+            }
+        }
+        for (k, v) in n {
+            println!("{k}: {} programs, {} with a lane mask's constant", v[0], v[1]);
+        }
+        for l in first {
+            println!("{l}");
+        }
+        return;
+    }
     // `native-survey <game> --unsampled`: by kind, the programs with images no instruction samples
     // (no image_sample, image_gather4 or image_get_lod), which a view's class could reach at run
     // time (NATIVE-DESIGN.md 9).

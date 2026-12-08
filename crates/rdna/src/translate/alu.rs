@@ -680,8 +680,16 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     // 64-bit bitwise ops.
     if let Some(stem) = name.strip_prefix("s_").and_then(|n| n.strip_suffix("_b64")) {
         if matches!(stem, "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor") {
-            let (alo, ahi) = s64(tr, ins, ins.ssrc0())?;
-            let (blo, bhi) = s64(tr, ins, ins.ssrc1())?;
+            let (mut alo, mut ahi) = s64(tr, ins, ins.ssrc0())?;
+            let (mut blo, mut bhi) = s64(tr, ins, ins.ssrc1())?;
+            // (Per lane, a constant lane mask: this lane's bit of it, `native::mask_constant_slices`.)
+            let [ca, cb] = super::native::mask_constant_slices(tr, ins)?;
+            if let Some((l, h)) = ca {
+                (alo, ahi) = (l, h);
+            }
+            if let Some((l, h)) = cb {
+                (blo, bhi) = (l, h);
+            }
             let rl = bitop(tr, stem, alo, blo)?.unwrap();
             let rh = bitop(tr, stem, ahi, bhi)?.unwrap();
             let nz = nonzero64(tr, rl, rh)?;
@@ -750,8 +758,16 @@ fn sop2(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         }
         _ => {}
     }
-    let a = tr.operand(ins, ins.ssrc0())?;
-    let b = tr.operand(ins, ins.ssrc1())?;
+    let mut a = tr.operand(ins, ins.ssrc0())?;
+    let mut b = tr.operand(ins, ins.ssrc1())?;
+    // (Wave32 per lane, a constant lane mask: this lane's bit of it, `native::mask_constant_slices`.)
+    let [ca, cb] = super::native::mask_constant_slices(tr, ins)?;
+    if let Some((l, _)) = ca {
+        a = l;
+    }
+    if let Some((l, _)) = cb {
+        b = l;
+    }
     let k31 = tr.u(31);
     let r: Word = match name {
         "s_add_u32" => {

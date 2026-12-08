@@ -1620,13 +1620,13 @@ pub mod ring {
     /// is read as one by the reader, a name too few would lose a refusal. A lane tries `CLAIM_PROBES` slots from the hash's first one;
     /// a tuple whose slots all hold other tuples is named by every lane that hits it (the ring is then the one that overflows, and says so:
     /// `ring_overflow` with the count of the lanes that asked and the first command that found the ring full).
-    pub const CLAIM_SLOTS: u32 = 8192;
+    pub const CLAIM_SLOTS: u32 = 16384;
     /// Bytes of a claim slot.
     pub const CLAIM_SLOT_BYTES: u32 = 16;
     /// Bytes of the claim table.
     pub const CLAIM_BYTES: u32 = CLAIM_SLOTS * CLAIM_SLOT_BYTES;
     /// Slots a tuple may take, linear from its first one.
-    pub const CLAIM_PROBES: u32 = 16;
+    pub const CLAIM_PROBES: u32 = 32;
     /// Set in a slot's tag once its words 1 to 3 are written.
     pub const CLAIM_READY: u32 = 1 << 31;
     /// The tag's code field: bits 25 to 30.

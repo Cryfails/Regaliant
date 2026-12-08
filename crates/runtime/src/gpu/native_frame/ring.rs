@@ -7,7 +7,7 @@
 //! found the ring full, plus one). After the entries come the claim table's `CLAIM_SLOTS` slots of 16 bytes
 //! (`rdna::translate::ring::claim`): a shader names a refusal only when it is the first to claim the refusal's whole tuple (sequence number,
 //! queue, code, detail: every value of each, 32 bits kept in the slot), so the ring holds one entry for each distinct refusal of a frame,
-//! not one for each lane that hit it. The table is zeroed with the header at frame start (`CLAIM_BYTES`: 128 KiB, one fill).
+//! not one for each lane that hit it. The table is zeroed with the header at frame start (`CLAIM_BYTES`: 256 KiB, one fill).
 //!
 //! * `seq` is the command's sequence number (the walk's `At::seq`) and `detail` is its queue (`At::queue`).
 //! * `kind` is [`KIND_HOLE`] or [`KIND_USE`]. A HOLE entry is a refusal and becomes a named hole. A USE entry records
@@ -281,7 +281,7 @@ impl Ring {
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
         unsafe {
             c.device.cmd_update_buffer(cb, self.buffer, 0, &h);
-            // The claim table, after the entries: one fill of CLAIM_BYTES (128 KiB) a frame.
+            // The claim table, after the entries: one fill of CLAIM_BYTES (256 KiB) a frame.
             c.device.cmd_fill_buffer(cb, self.buffer, READ_BYTES as u64, CLAIM_BYTES as u64, 0);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }

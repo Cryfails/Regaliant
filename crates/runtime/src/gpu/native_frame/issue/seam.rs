@@ -834,6 +834,15 @@ pub struct DumpFacts {
 /// a surface read before anything in the frame wrote it: detiled from the arena through `detile.rs` when the save
 /// proves the bytes ([`Arena::save_hole`] is None), else the hole pattern and the hole
 /// [`hole::READ_BEFORE_WRITE`] (named by the store). Uploads are recorded through `io.rec`.
+/// What a live engine tells the image store about the device: whether every queue has finished the last use of an image, and that an
+/// image is gone (the engine's own tables forget it).
+pub trait RetireGate {
+    /// Every queue's last use of `image` has completed.
+    fn passed(&self, image: vk::Image) -> bool;
+    /// `image` is about to be destroyed.
+    fn forget(&self, image: vk::Image);
+}
+
 pub trait ImageStore {
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
@@ -1032,6 +1041,13 @@ pub trait ImageStore {
     /// under them: `wwprobe`). Empty by default.
     fn held_ranges(&self) -> Vec<(u64, u64)> {
         Vec::new()
+    }
+    /// A live engine's store frees the surfaces it retires (replaced, grown, their plane taken) once the device is finished with
+    /// them, instead of keeping them until the store goes. Called once before the first frame. Nothing by default.
+    fn set_live_retire(&mut self) {}
+    /// A live engine's flip: free the retired surfaces whose last use on every queue has completed (`RetireGate`). Nothing by default.
+    fn reap(&mut self, gate: &dyn RetireGate) {
+        let _ = gate;
     }
     /// The surfaces (guest base) a command of an earlier frame of the session wrote, tried to write (fetched for writing), or
     /// a refused or skipped one would have written: the save's GPU texels (`Arena::gpu_image`) no longer hold their contents.

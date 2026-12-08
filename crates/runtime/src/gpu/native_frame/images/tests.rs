@@ -1743,3 +1743,10 @@ fn the_depth_aspect_a_colour_image_can_take_is_a_packed_float_or_unorm_of_the_t_
     assert_eq!(depth_aspect_texel(vk::Format::X8_D24_UNORM_PACK32), None);
     assert_eq!(depth_aspect_texel(vk::Format::R32_SFLOAT), None);
 }
+
+/// A retired surface is freed two reaps (flips) after it was retired at the earliest, and never sooner.
+#[test]
+fn a_retired_surface_waits_two_flips_before_it_can_be_freed() {
+    assert!(!retired_long_enough(7, 7) && !retired_long_enough(7, 8) && retired_long_enough(7, 9) && retired_long_enough(0, 2));
+    assert!(!retired_long_enough(u64::MAX, 0));
+}

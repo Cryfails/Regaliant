@@ -140,11 +140,15 @@ pub struct Slots {
     last_use: Vec<u64>,
     /// Released slots and the last frame that used them.
     pending: Vec<(u32, u64)>,
+    /// The most slots in use at one time, and the requests that found no free slot (the array was full): the numbers that say
+    /// which array a boot filled and how far (`Table::note`). Two integer updates per allocation.
+    peak: u32,
+    full: u64,
 }
 
 impl Slots {
     pub fn new(size: u32) -> Slots {
-        Slots { size, next: 1, free: Vec::new(), last_use: vec![0], pending: Vec::new() }
+        Slots { size, next: 1, free: Vec::new(), last_use: vec![0], pending: Vec::new(), peak: 0, full: 0 }
     }
 
     /// A slot not in use, first a reused one. `frame`: the frame being recorded, the slot's first use.
@@ -156,10 +160,24 @@ impl Slots {
                 self.last_use.push(0);
                 self.next - 1
             }
-            None => return None,
+            None => {
+                self.full += 1;
+                return None;
+            }
         };
         self.last_use[slot as usize] = frame;
+        self.peak = self.peak.max(self.live());
         Some(slot)
+    }
+
+    /// (size, in use now, the most in use at once, requests refused for want of a slot).
+    pub fn stats(&self) -> (u32, u32, u32, u64) {
+        (self.size, self.live(), self.peak, self.full)
+    }
+
+    /// The last frame slot `slot` was used in (0: never).
+    pub fn last_used(&self, slot: u32) -> u64 {
+        self.last_use.get(slot as usize).copied().unwrap_or(0)
     }
 
     /// Slot `slot` is used by a command of `frame`.
@@ -387,6 +405,16 @@ pub fn note_layout(image: vk::Image, layout: vk::ImageLayout) {
     }
 }
 
+/// A view is destroyed: the recorder's notes of it go.
+pub fn forget_view(view: vk::ImageView) {
+    VIEWS.get_or_init(Default::default).lock().remove(&view);
+}
+
+/// An image is destroyed: the recorder's note of its layout goes (Vulkan may give the handle value to a later image).
+pub fn forget_image(image: vk::Image) {
+    LAYOUTS.get_or_init(Default::default).lock().remove(&image);
+}
+
 /// The images among `images` that have a slot in the table (a descriptor a shader wrote can name them).
 pub fn reachable_among(images: impl Iterator<Item = vk::Image>) -> Vec<vk::Image> {
     match existing() {
@@ -447,6 +475,16 @@ fn sampled_twin(layout: vk::ImageLayout, purpose: Purpose) -> Option<(vk::ImageL
     }
 }
 
+/// A texel view last used in epoch `last` is idle at epoch `now` when two whole epochs passed (the grace of `live::Epochs`).
+pub fn texel_idle(last: u64, now: u64) -> bool {
+    last.saturating_add(2) <= now
+}
+
+/// A texel array with `live` of `size` slots in use is under pressure when more than half are.
+pub fn texel_pressure_of(live: u32, size: u32) -> bool {
+    u64::from(live) * 2 > u64::from(size)
+}
+
 /// A slot of the table: the array's binding and the element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Slot {
@@ -459,6 +497,11 @@ pub struct Table {
     pool: vk::DescriptorPool,
     pub set: vk::DescriptorSet,
     slots: Vec<Slots>,
+    /// The element count of each array (`table_sizes`).
+    sizes: Vec<u32>,
+    /// Texel buffer views taken out of the table (`evict_idle_texels`) and the last frame that used each: destroyed once that
+    /// frame is finished on every queue (Vulkan: a view must not be destroyed while a command that uses it may still execute).
+    doomed_views: Vec<(vk::BufferView, u64)>,
     null_sampler: vk::Sampler,
     views: HashMap<(vk::ImageView, vk::ImageLayout), Slot>,
     /// The texel buffer views made (`texel`): by (buffer, offset, range, format, array binding) to the view and its slot.
@@ -593,6 +636,45 @@ pub struct TableFacts {
     pub max_samplers: u32,
 }
 
+/// The element counts of the table's arrays on a device whose update-after-bind limits allow `sampled_budget` sampled-image
+/// descriptors (texel buffer views included) and `storage_budget` storage ones in the set (one count per binding).
+///
+/// A native engine sizes its bindless tables from the device's own limits (Vulkan, "Descriptor Indexing": a set holds at most
+/// `maxDescriptorSetUpdateAfterBind*` descriptors of a type, and `maxPerStageDescriptorUpdateAfterBind*` per stage), not from a number
+/// picked for one game. The fixed counts of `rdna::translate::bindless_binding_shape` are the least an array has; what the budget
+/// leaves over is shared out: the 2D float sampled array (the common kind) takes half of the sampled extra, the other sampled
+/// arrays the other half equally, the storage arrays share their extra equally. Counts are multiples of 256 above the least.
+/// Nothing is refused below the budget; only the arrays' own sum is bounded by it. The shaders index runtime arrays
+/// (`rdna::translate`), so the count is the layout's alone.
+pub fn table_sizes(sampled_budget: u64, storage_budget: u64) -> Vec<u32> {
+    let shapes: Vec<(u32, u32)> = (0..tr::BINDLESS_BINDINGS).map(|b| tr::bindless_binding_shape(b).unwrap_or_default()).collect();
+    let mut out: Vec<u32> = shapes.iter().map(|s| s.0).collect();
+    let first_float_2d = tr::bindless_sampled_binding(0, tr::NumClass::Float) as usize;
+    for (kind, budget) in [(1u32, sampled_budget), (2u32, storage_budget)] {
+        let idx: Vec<usize> = (0..shapes.len()).filter(|&i| shapes[i].1 == kind).collect();
+        let used: u64 = idx.iter().map(|&i| u64::from(out[i])).sum();
+        if budget <= used || idx.is_empty() {
+            continue;
+        }
+        let extra = budget - used;
+        let round = |n: u64| (n / 256) * 256;
+        if kind == 1 {
+            let others = idx.len() as u64 - 1;
+            let big = round(extra / 2);
+            let each = round((extra - extra / 2) / others.max(1));
+            for &i in &idx {
+                out[i] += u32::try_from(if i == first_float_2d { big } else { each }).unwrap_or(u32::MAX - out[i]);
+            }
+        } else {
+            let each = round(extra / idx.len() as u64);
+            for &i in &idx {
+                out[i] += u32::try_from(each).unwrap_or(u32::MAX - out[i]);
+            }
+        }
+    }
+    out
+}
+
 /// Whether a table of `images` sampled-image entries and `samplers` sampler entries can be had on a device of these facts (Vulkan
 /// 1.2, "Descriptor Indexing": a non-uniform index into an array of sampled images needs `shaderSampledImageArrayNonUniformIndexing`;
 /// binding the array with update after bind needs `descriptorBindingSampledImageUpdateAfterBind`, which covers samplers too; a set
@@ -672,8 +754,16 @@ impl Table {
         // counts uniform texel buffers, ...StorageImages the storage ones) and are pool sizes of their own types.
         let (mut texel_uniform, mut texel_storage) = (0u64, 0u64);
         let mut slots = Vec::new();
+        // The device's own limits size the arrays (`table_sizes`): half of the update-after-bind budget of the set and of a stage
+        // (the program's own push-descriptor set counts against the stage's limits too), never below the fixed counts.
+        let budget = |set: u32, stage: u32| u64::from(set.min(stage)) / 2;
+        let array_sizes = table_sizes(
+            budget(p12.max_descriptor_set_update_after_bind_sampled_images, p12.max_per_stage_descriptor_update_after_bind_sampled_images),
+            budget(p12.max_descriptor_set_update_after_bind_storage_images, p12.max_per_stage_descriptor_update_after_bind_storage_images),
+        );
         for b in 0..tr::BINDLESS_BINDINGS {
-            let (n, kind) = tr::bindless_binding_shape(b).ok_or("bindless binding shape")?;
+            let (_, kind) = tr::bindless_binding_shape(b).ok_or("bindless binding shape")?;
+            let n = array_sizes[b as usize];
             match kind {
                 1 => sampled += u64::from(n),
                 2 => storage += u64::from(n),
@@ -706,7 +796,7 @@ impl Table {
             let flags = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
             let mut bindings = Vec::new();
             for b in 0..tr::BINDLESS_BINDINGS {
-                let (n, _) = tr::bindless_binding_shape(b).unwrap_or_default();
+                let n = array_sizes[b as usize];
                 let ty = match (array_kind(b), is_texel_array(b)) {
                     (Some(ArrayKind::Sampler), _) => vk::DescriptorType::SAMPLER,
                     (Some(ArrayKind::Sampled), true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -762,6 +852,8 @@ impl Table {
                 pool,
                 set,
                 slots,
+                sizes: array_sizes,
+                doomed_views: Vec::new(),
                 null_sampler,
                 views: HashMap::new(),
                 texels: HashMap::new(),
@@ -816,16 +908,66 @@ impl Table {
         self.frame = frame;
     }
 
-    /// A live engine's epochs (`live::Epochs`): the epoch `frame` is recorded from now on. Nothing is completed by it.
+    /// A live engine's epochs (`live::Epochs`): the epoch `frame` is recorded from now on. Nothing is completed by it. Texel buffer
+    /// views no command has used for a whole epoch are given back when an array of them is more than half used (`evict_idle_texels`).
     pub fn set_frame(&mut self, frame: u64) {
         self.frame = frame;
+        self.evict_idle_texels();
     }
 
-    /// Every epoch up to `frame` is finished on every queue: the slots released whose last use was in them are handed out again.
+    /// Every epoch up to `frame` is finished on every queue: the slots released whose last use was in them are handed out again, and
+    /// the texel buffer views taken out whose last use was in them are destroyed.
     pub fn complete_through(&mut self, frame: u64) {
         for s in &mut self.slots {
             s.complete(frame);
         }
+        if !self.doomed_views.is_empty() {
+            let c = ctx();
+            self.doomed_views.retain(|&(view, last)| {
+                if last <= frame {
+                    unsafe { c.device.destroy_buffer_view(view, None) };
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// A texel buffer view is a function of (buffer, offset, range, format) alone: a native engine keeps a cache of them and gives back
+    /// what it has not used lately, it does not keep one per range the game ever named. In a live engine a game's typed-buffer reads
+    /// name a new (offset, range) as often as a ring moves, and nothing frees the arena's buffers, so without this the arrays of
+    /// texel views fill (`bindless_array_full`). Run at each epoch's start; it does nothing until a texel array is more than half used
+    /// (a lookup of a map's size and of each array's counts), and then one pass over the texel map. A view not used for two whole
+    /// epochs (the grace `live::Epochs` gives a command that read the epoch number just before a flip) is taken out of the map, its
+    /// slot released (it returns when every queue has finished the last epoch that used it, `Slots::release`) and its view destroyed
+    /// at the same moment (`complete_through`). A view asked for again is made again: one view creation and one descriptor write.
+    pub fn evict_idle_texels(&mut self) {
+        if self.texels.is_empty() || !self.texel_pressure() {
+            return;
+        }
+        let now = self.frame;
+        let idle: Vec<_> = self
+            .texels
+            .iter()
+            .filter(|(_, (_, s))| texel_idle(self.slots[s.binding as usize].last_used(s.index), now))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in idle {
+            if let Some((view, slot)) = self.texels.remove(&k) {
+                let last = self.slots[slot.binding as usize].last_used(slot.index);
+                self.slots[slot.binding as usize].release(slot.index);
+                self.doomed_views.push((view, last));
+            }
+        }
+    }
+
+    /// Whether any texel array has more than half of its slots in use.
+    fn texel_pressure(&self) -> bool {
+        (0..tr::BINDLESS_BINDINGS).filter(|&b| is_texel_array(b)).any(|b| {
+            let s = &self.slots[b as usize];
+            texel_pressure_of(s.live(), self.sizes[b as usize])
+        })
     }
 
     pub fn frame(&self) -> u64 {
@@ -1021,6 +1163,9 @@ impl Table {
             self.slots[slot.binding as usize].release(slot.index);
             unsafe { c.device.destroy_buffer_view(view, None) };
         }
+        for (view, _) in self.doomed_views.drain(..) {
+            unsafe { c.device.destroy_buffer_view(view, None) };
+        }
     }
 
     /// The slot of a sampler.
@@ -1108,6 +1253,9 @@ impl Table {
         if let Some((info, _)) = self.slot_meta.remove(&slot) {
             if let Some(v) = self.by_image.get_mut(&info.image) {
                 v.retain(|s| *s != slot);
+                if v.is_empty() {
+                    self.by_image.remove(&info.image);
+                }
             }
         }
         self.slots[slot.binding as usize].release(slot.index);
@@ -1143,11 +1291,39 @@ impl Table {
         }
         format!("bindless table: {sampled} sampled image, {storage} storage image and {} sampler slots in use, {} keys", self.live(tr::BINDLESS_SAMPLERS), self.key_live)
     }
+
+    /// The arrays that were ever used, one entry each: `b<binding>:<kind>[<size>] live <n> peak <n> full <n>` (kind: sampler, a sampled or
+    /// storage image array by its (view dimension, numeric class), or `texel` for the arrays of buffer views). The arrays a boot filled
+    /// (`full` above 0) come first. The live status row prints it, so a refused `bindless_array_full` names its array.
+    pub fn arrays_note(&self) -> String {
+        let mut rows: Vec<(u64, u32, String)> = Vec::new();
+        for b in 0..tr::BINDLESS_BINDINGS {
+            let (size, live, peak, full) = self.slots[b as usize].stats();
+            if peak == 0 && full == 0 {
+                continue;
+            }
+            let kind = match (array_kind(b), array_dim_class(b)) {
+                (Some(ArrayKind::Sampler), _) => "sampler".to_string(),
+                (Some(k), Some((dim, class))) if dim == tr::BINDLESS_DIM_TEXEL => format!("texel_{}_c{class}", if k == ArrayKind::Sampled { "sampled" } else { "storage" }),
+                (Some(k), Some((dim, class))) => format!("{}_d{dim}_c{class}", if k == ArrayKind::Sampled { "sampled" } else { "storage" }),
+                _ => "?".to_string(),
+            };
+            rows.push((full, peak, format!("b{b}:{kind}[{size}] live {live} peak {peak} full {full}")));
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let waiting = self.doomed_views.len();
+        format!("bindless arrays: {}; texel views waiting to be destroyed {waiting}", rows.into_iter().map(|r| r.2).collect::<Vec<_>>().join(", "))
+    }
 }
 
 /// The table's line for the replay's note, when a bindless program has made the table.
 pub fn note() -> Option<String> {
     existing().map(|t| t.note())
+}
+
+/// The table's per-array line (`Table::arrays_note`), when a bindless program has made the table.
+pub fn arrays_note() -> Option<String> {
+    existing().map(|t| t.arrays_note())
 }
 
 #[cfg(test)]
@@ -1389,6 +1565,57 @@ mod tests {
             assert_eq!(table_gate_of(&facts(true, false, 500_000, 500_000), entries, 0), Err(NONUNIFORM_MISSING));
             assert_eq!(table_gate_of(&facts(false, false, 500_000, 500_000), entries, 0), Err(NONUNIFORM_MISSING));
         }
+    }
+
+    /// The counters say which array filled: its peak and the requests it refused; a released slot returns after its frame.
+    #[test]
+    fn an_array_counts_its_peak_and_the_requests_it_refused() {
+        let mut s = Slots::new(4);
+        let a: Vec<u32> = (0..3).map(|_| s.alloc(1).unwrap()).collect();
+        assert_eq!(s.alloc(1), None, "slot 0 is the null slot: three slots in an array of four");
+        assert_eq!(s.alloc(1), None);
+        assert_eq!(s.stats(), (4, 3, 3, 2));
+        s.release(a[0]);
+        s.complete(1);
+        assert_eq!(s.stats(), (4, 2, 3, 2), "the peak stays, the live count drops");
+        assert!(s.alloc(2).is_some());
+        assert_eq!(s.stats().2, 3);
+        assert_eq!(s.last_used(a[1]), 1);
+    }
+
+    /// The arrays are sized from the device's budget: never below the fixed counts, never past the budget in total, the common array
+    /// (2D float sampled) the largest, and a device with a small budget gets exactly the fixed counts.
+    #[test]
+    fn the_arrays_are_sized_from_the_devices_limits_and_never_below_the_fixed_counts() {
+        let fixed = table_sizes(0, 0);
+        let kind = |b: u32| tr::bindless_binding_shape(b).unwrap().1;
+        for b in 0..tr::BINDLESS_BINDINGS {
+            assert_eq!(fixed[b as usize], tr::bindless_binding_shape(b).unwrap().0, "binding {b}");
+        }
+        let fixed_sampled: u64 = (0..tr::BINDLESS_BINDINGS).filter(|&b| kind(b) == 1).map(|b| u64::from(fixed[b as usize])).sum();
+        let fixed_storage: u64 = (0..tr::BINDLESS_BINDINGS).filter(|&b| kind(b) == 2).map(|b| u64::from(fixed[b as usize])).sum();
+        assert_eq!(table_sizes(fixed_sampled, fixed_storage), fixed, "a budget equal to the fixed counts changes nothing");
+        assert_eq!(table_sizes(fixed_sampled - 1, 1), fixed, "a smaller budget never shrinks an array (the gate refuses by name)");
+        for (sb, tb) in [(524_288u64, 524_288u64), (1_000_000, 2_000_000), (fixed_sampled + 1000, fixed_storage + 1000)] {
+            let sizes = table_sizes(sb, tb);
+            let sum = |k: u32| (0..tr::BINDLESS_BINDINGS).filter(|&b| kind(b) == k).map(|b| u64::from(sizes[b as usize])).sum::<u64>();
+            assert!(sum(1) <= sb.max(fixed_sampled) && sum(2) <= tb.max(fixed_storage), "within the budget: {} {} for {sb} {tb}", sum(1), sum(2));
+            assert_eq!(sum(0), u64::from(tr::BINDLESS_SAMPLER_SLOTS), "the sampler array is not resized");
+            for b in 0..tr::BINDLESS_BINDINGS {
+                assert!(sizes[b as usize] >= fixed[b as usize]);
+            }
+        }
+        let big = table_sizes(524_288, 524_288);
+        let float_2d = tr::bindless_sampled_binding(0, tr::NumClass::Float) as usize;
+        assert!(big[float_2d] > 65536 && (0..tr::BINDLESS_BINDINGS as usize).filter(|&b| b != float_2d && kind(b as u32) == 1).all(|b| big[b] > 4096 && big[b] < big[float_2d]));
+        assert!((0..tr::BINDLESS_BINDINGS as usize).filter(|&b| kind(b as u32) == 2).all(|b| big[b] > 4096));
+    }
+
+    /// A texel view is given back after two whole epochs unused, and only while an array of them is more than half used.
+    #[test]
+    fn a_texel_view_is_idle_after_two_whole_epochs_and_only_under_pressure() {
+        assert!(!texel_idle(5, 5) && !texel_idle(5, 6) && texel_idle(5, 7) && texel_idle(0, 2) && !texel_idle(u64::MAX, u64::MAX - 1));
+        assert!(!texel_pressure_of(2048, 4096) && texel_pressure_of(2049, 4096) && !texel_pressure_of(0, 0) && texel_pressure_of(1, 1));
     }
 
     #[test]

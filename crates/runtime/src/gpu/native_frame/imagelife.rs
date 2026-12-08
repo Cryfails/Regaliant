@@ -124,6 +124,11 @@ impl ImageLife {
         st.last.remove(&image).unwrap_or([0; MAX_QUEUES])
     }
 
+    /// The batch value of each queue's newest use of `image` without forgetting it (all zero: no queue used it).
+    pub fn last_of(&self, image: vk::Image) -> [u64; MAX_QUEUES] {
+        self.st.lock().last.get(&image).copied().unwrap_or([0; MAX_QUEUES])
+    }
+
     /// Every queue's done value has reached the last use of a retired image.
     pub fn all_passed(last: &[u64; MAX_QUEUES], done: &dyn Fn(usize) -> u64) -> bool {
         last.iter().enumerate().all(|(s, &v)| v == 0 || done(s) >= v)

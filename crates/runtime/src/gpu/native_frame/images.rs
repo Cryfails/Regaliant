@@ -1359,6 +1359,12 @@ pub struct NativeImages {
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
     graveyard: Vec<Entry>,
+    /// A live engine's retired surfaces (`bury`) and the reap count that retired each; freed by `reap_retired`.
+    doomed: Vec<(Entry, u64)>,
+    /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
+    live_retire: bool,
+    /// How many times `reap_retired` has run (a live engine's flips).
+    reaps: u64,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
     stencil_of: HashMap<u64, u64>,
     /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
@@ -1387,6 +1393,36 @@ pub struct NativeImages {
     alias_last: u64,
     /// `--run-all` stand-ins (`images/standin.rs`): off unless `ImageStore::set_run_all` turned them on.
     stand: standin::State,
+}
+
+/// Surfaces a live engine retired, freed, and holds waiting for their queues (the `NFRAME LIVE` row).
+static BURIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (surfaces retired, images freed, retired images still waiting) of a live engine since the process began.
+pub fn retire_counts() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (BURIED.load(Relaxed), FREED.load(Relaxed), WAITING.load(Relaxed))
+}
+
+/// A surface retired at reap `at` may be freed from reap `at + 2` on, once the queues are done with it.
+fn retired_long_enough(at: u64, now: u64) -> bool {
+    at.saturating_add(2) <= now
+}
+
+/// Destroys a surface's views and image and frees its memory. The caller knows no queue uses it any more.
+fn destroy_entry(e: &Entry) {
+    let c = ctx();
+    unsafe {
+        for v in e.views.values() {
+            super::bindless::forget_view(*v);
+            c.device.destroy_image_view(*v, None);
+        }
+        super::bindless::forget_image(e.image);
+        c.device.destroy_image(e.image, None);
+        c.device.free_memory(e.memory, None);
+    }
 }
 
 impl Default for NativeImages {
@@ -1818,7 +1854,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -1944,7 +1980,7 @@ impl NativeImages {
             }
             Reshape::Replace(i) => {
                 if let Some(p) = self.parked.get_mut(&base).map(|v| v.remove(i)) {
-                    self.graveyard.push(p.e);
+                    self.bury(p.e);
                 }
                 self.park_current(base);
                 Ok(Some(true))
@@ -2003,16 +2039,49 @@ impl NativeImages {
     /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
     fn retire(&mut self, base: u64) {
         if let Some(old) = self.surfaces.remove(&base) {
-            // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
-            // fence of the last frame that used it (`bindless::Slots`).
-            if let Some(mut table) = super::bindless::existing() {
-                for v in old.views.values() {
-                    table.release_view(*v);
-                }
-            }
-            self.graveyard.push(old);
+            self.bury(old);
         }
         self.stencil_of.retain(|_, d| *d != base);
+    }
+
+    /// A surface leaves the store for good (replaced, grown, its plane taken): its views take their table slots (and keys) out (a slot
+    /// is handed out again only after the last frame that used it is finished, `bindless::Slots`), and the image itself is
+    /// retired. A replay keeps it in the graveyard until the store goes (the recorder still knows its handles' layouts); a live
+    /// engine (`ImageStore::set_live_retire`) frees it in `reap` once every queue has finished its last use.
+    fn bury(&mut self, e: Entry) {
+        if let Some(mut table) = super::bindless::existing() {
+            for v in e.views.values() {
+                table.release_view(*v);
+            }
+        }
+        if self.live_retire {
+            BURIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.doomed.push((e, self.reaps));
+        } else {
+            self.graveyard.push(e);
+        }
+    }
+
+    /// Frees the retired images the device is finished with. One pass over the retired list, which is short (images retired and
+    /// not yet free); no device call for an image that is not ready.
+    fn reap_retired(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.reaps += 1;
+        let now = self.reaps;
+        let mut i = 0;
+        while i < self.doomed.len() {
+            // Two reaps (flips) of grace on top of the queues' own progress: a command that took the image from the store just
+            // before it was retired may not have entered it in its batch yet (`imagelife`).
+            if retired_long_enough(self.doomed[i].1, now) && gate.passed(self.doomed[i].0.image) {
+                let (e, _) = self.doomed.swap_remove(i);
+                gate.forget(e.image);
+                destroy_entry(&e);
+                FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// A surface made in an earlier frame of a session, asked for the first time in this one: kept, kept named, or
@@ -2763,7 +2832,7 @@ impl NativeImages {
         while let Some((base, plane, old)) = rest.pop() {
             let written = self.wrote(base, &old);
             if !written {
-                self.graveyard.push(old);
+                self.bury(old);
                 continue;
             }
             if let Err(why) = self.import_plane(io, t, plane, &old) {
@@ -2782,7 +2851,7 @@ impl NativeImages {
                 new.stale |= old.stale;
                 new.incomplete |= old.incomplete;
             }
-            self.graveyard.push(old);
+            self.bury(old);
         }
         Ok(())
     }
@@ -2943,7 +3012,7 @@ impl NativeImages {
                 new.touched = self.frame_no;
             }
         }
-        self.graveyard.push(old_entry);
+        self.bury(old_entry);
         self.grown += 1;
         self.fill_line(format!(
             "plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image{}",
@@ -3104,7 +3173,7 @@ impl NativeImages {
         new.stencil = None;
         new.touched = self.frame_no;
         let (from, to, bytes) = (old.layers, layers, old.range.map_or(0, |(_, l)| l));
-        self.graveyard.push(old);
+        self.bury(old);
         self.grown += 1;
         self.fill_line(format!("grow surface {base:#x}: {from} -> {to} layers, {} MiB copied on the GPU", bytes >> 20));
         Ok(())
@@ -3863,6 +3932,14 @@ impl ImageStore for NativeImages {
         self.surfaces.values().filter_map(|e| e.range).collect()
     }
 
+    fn set_live_retire(&mut self) {
+        self.live_retire = true;
+    }
+
+    fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.reap_retired(gate);
+    }
+
     fn written_bases(&self) -> BTreeSet<u64> {
         self.session_written.clone()
     }
@@ -3988,14 +4065,14 @@ pub fn meets_block(changed: &Arc<BTreeSet<u64>>, start: u64, len: u64) -> bool {
 
 impl Drop for NativeImages {
     fn drop(&mut self) {
-        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
+        if self.surfaces.is_empty() && self.parked.is_empty() && self.graveyard.is_empty() && self.doomed.is_empty() && self.samplers.is_empty() && self.sampler_states.is_empty() && self.staging.is_empty() && self.stand.side.is_empty() {
             return;
         }
         let c = ctx();
         unsafe {
             c.device.device_wait_idle().ok();
             let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
-            for e in self.graveyard.drain(..).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
+            for e in self.graveyard.drain(..).chain(self.doomed.drain(..).map(|d| d.0)).chain(self.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     c.device.destroy_image_view(*v, None);
                 }

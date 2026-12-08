@@ -852,6 +852,24 @@ impl Epochs {
     }
 }
 
+/// What the image store asks of the device when it frees retired surfaces: every queue's last use of the image is finished
+/// (`imagelife`: the batch values of each queue's last use against each queue's done value).
+struct RetireGate<'a> {
+    life: &'a ImageLife,
+    /// Each queue's finished batch value.
+    done: &'a dyn Fn(usize) -> u64,
+}
+
+impl super::issue::seam::RetireGate for RetireGate<'_> {
+    fn passed(&self, image: vk::Image) -> bool {
+        ImageLife::all_passed(&self.life.last_of(image), self.done)
+    }
+
+    fn forget(&self, image: vk::Image) {
+        self.life.retire(image);
+    }
+}
+
 /// The world lock's takes (one per command of every queue) and the ones that found it held by another queue, with the time
 /// those waited (hole U16, the plan addendum): the `NFRAME LIVE` row prints them. A take costs one relaxed add besides the lock.
 static WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
@@ -903,6 +921,11 @@ impl LiveShared {
                 table.complete_through(e);
             }
         }
+        // Retired surfaces whose last use every queue has finished are freed (VkImage, views, memory). One take of the world lock
+        // per flip (the flip's own `flip()` takes it too) and one pass over the retired list.
+        let done = |s: usize| spine.done_value(s);
+        let gate = RetireGate { life: self.arena.life(), done: &done };
+        self.inner.lock().0.images.reap(&gate);
     }
 
     /// What the unrun book says of the word at `addr`: `refused_writer=` the command (seq) a skipped or refused command noted a
@@ -1506,7 +1529,11 @@ static STORE: OnceLock<Arc<super::savedstore::SavedStore>> = OnceLock::new();
 /// The `NFRAME LIVE` status row, once the engine is installed.
 pub fn row() -> Option<String> {
     let misses = STORE.get().and_then(|s| s.miss_counts()).map(|(g, c)| format!(" store_refused_graphics={g} store_refused_compute={c}")).unwrap_or_default();
-    HOOKS.get().map(|h| h.row() + &misses + " " + &super::wwprobe::row())
+    // The image store's retirement (surfaces retired, images freed, retired images waiting for their queues) and the bindless table's
+    // arrays by use (size, in use, peak, requests refused for want of a slot): the numbers that say what filled an array.
+    let (buried, freed, waiting) = super::images::retire_counts();
+    let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
+    HOOKS.get().map(|h| h.row() + &misses + &format!(" surfaces_retired={buried} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1542,7 +1569,10 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     let _ = LIVE_WINDOWS.set(windows.clone());
     let arena = Arc::new(LiveArena::new(host, windows, spine.clone()));
     let draw = DrawLane::live_shared().map_err(|e| format!("draw lane: {e}"))?;
-    let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(super::images::NativeImages::new()), Box::new(draw));
+    // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
+    let mut images = super::images::NativeImages::new();
+    ImageStore::set_live_retire(&mut images);
+    let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Box::new(draw));
     // The device side of a batch ends in a host barrier, and WRITE_DATA waits for the GPU work ahead of it.
     super::submit::device::set_host_barrier(true);
     spine.set_live();
@@ -2174,6 +2204,32 @@ mod tests {
         // Everything recorded through epoch 3 is finished: epochs 0, 1 and 2 are complete; epoch 3 waits for the next flip.
         assert_eq!(e.end(snap, &d), (4, Some(2)));
         assert_eq!(e.end(snap, &d), (5, Some(3)), "an idle queue does not hold an epoch back");
+    }
+
+    /// The gate the image store frees a retired surface by: every queue's last use of the image is finished, and an image no queue ever
+    /// used is free at once; freeing forgets the image, so a new image of the same handle is new.
+    #[test]
+    fn a_retired_image_is_freed_only_when_every_queue_finished_its_last_use() {
+        use super::super::issue::seam::{RetireGate as _, Use};
+        let life = ImageLife::new();
+        let image = vk::Image::from_raw(0x51);
+        let done = std::cell::Cell::new([0u64; MAX_QUEUES]);
+        let d = |s: usize| done.get()[s];
+        let gate = RetireGate { life: &life, done: &d };
+        assert!(gate.passed(image), "no queue used it");
+        life.enter(0, image, vk::ImageAspectFlags::COLOR, Use::Write, 3);
+        life.enter(2, image, vk::ImageAspectFlags::COLOR, Use::Read, 8);
+        assert!(!gate.passed(image));
+        done.set([3, 0, 7, 0, 0, 0, 0, 0]);
+        assert!(!gate.passed(image), "queue 2 has not reached 8");
+        assert!(!gate.passed(image), "asking does not forget");
+        done.set([3, 0, 8, 0, 0, 0, 0, 0]);
+        assert!(gate.passed(image));
+        gate.forget(image);
+        assert!(life.others_last(1, image).is_empty(), "the image is forgotten: a later image of the handle waits for nothing");
+        life.close_batch(0, vk::CommandBuffer::from_raw(1));
+        life.close_batch(2, vk::CommandBuffer::from_raw(1));
+        assert_eq!(life.enter(1, image, vk::ImageAspectFlags::COLOR, Use::Write, 1).unwrap().old, vk::ImageLayout::UNDEFINED);
     }
 
     #[test]

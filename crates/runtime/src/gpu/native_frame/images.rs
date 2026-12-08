@@ -4638,31 +4638,6 @@ impl ImageStore for NativeImages {
         out
     }
 
-    /// Replay text for the round 11 trace (DS_DESC11_DIAG): the surfaces that carry holes, with the facts the refusals read.
-    fn diag11_lines(&self) -> Vec<String> {
-        if std::env::var_os("DS_DESC11_DIAG").is_none() {
-            return Vec::new();
-        }
-        let mut bases: Vec<&u64> = self.surfaces.keys().collect();
-        bases.sort();
-        let mut out = Vec::new();
-        for b in bases {
-            let e = &self.surfaces[b];
-            if !(e.created_holes || e.incomplete || !e.pending.is_empty() || e.metadata) {
-                continue;
-            }
-            out.push(format!(
-                "diag11 surface {:#x} {:?} {:?} {}x{} L{} lv{} sw{} created_holes {} prior_shape_wrote {} incomplete {} native_made {} saved_gpu {} stale {} metadata {} pending {:?} range {:x?} layout_ok {} recorded {} overlap {:x?}",
-                b, e.made, e.format, e.width, e.height, e.layers, e.levels, e.sw_mode, e.created_holes, e.prior_shape_wrote, e.incomplete, e.native_made, e.saved_gpu, e.stale, e.metadata, e.pending, e.range, e.layout.is_ok(), self.ledger.is_recorded(*b), self.overlap.get(b)
-            ));
-            if out.len() >= 600 {
-                break;
-            }
-        }
-        out.extend(DIAG11.lock().iter().cloned());
-        out
-    }
-
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
         self.guest_cut_of(arena, base)
     }

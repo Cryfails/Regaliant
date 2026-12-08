@@ -986,11 +986,13 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
             upload_saved(t, 0..=0, staging, regions);
             ((0..p.layers).collect(), Some((0, 0)))
         }
-        // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its one level as a depth
-        // image does: the same bytes, copied through the depth aspect (`saved_depth_fits`).
-        Some(t) if p.made == Made::Texture && old::is_depth(p.format) && p.levels == 1 && p.depth <= 1 && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
-            upload_saved(t, 0..=0, staging, regions);
-            ((0..p.layers).collect(), Some((0, 0)))
+        // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
+        // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
+        // holds them all, else the view's.
+        Some(t) if p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1 && t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
+            let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+            upload_saved(t, range.0..=range.1, staging, regions);
+            ((0..p.layers).collect(), Some(range))
         }
         Some(t) if p.made != Made::Depth && saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
             // The saved image holds every level the plan has: upload them all, so no view of this image reads a level
@@ -3420,16 +3422,18 @@ impl NativeImages {
         // The image's home by use: an image the stage samples with depth comparison lives as the depth format of its bytes (a
         // shadow map is a depth image whether the frame wrote it or an earlier frame did). Vulkan makes a Dref sample valid on
         // the depth aspect of a depth format (`SAMPLED_IMAGE_DEPTH_COMPARISON`), and the compare sampler reads that aspect with the
-        // card's own comparison, so no copy and no shader work. A plain 2D or 2D-array T# of one level without DCC and a colour
-        // format with a depth twin only; any other compared T# stays a colour image and the draw's named refusal.
-        let twin = (uses.compared && !write && !s.dcc && s.levels == 1 && matches!(s.dim, Dim::D2 | Dim::D2Array))
+        // card's own comparison, so no copy and no shader work. A 2D, 2D-array, cube or cube-array T# (every level the T# has) without
+        // DCC and a colour format with a depth twin only; a T# a storage view writes (a depth format has no storage use, so one
+        // image cannot be written as colour and read as depth: Vulkan leaves aliased images of different formats undefined), a
+        // 3D one, one with DCC and any other format stay colour images and the draw's named refusal.
+        let twin = (uses.compared && !write && !s.dcc && matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::Cube | Dim::CubeArray))
             .then(|| depth_twin(s.format))
             .flatten()
             .filter(|f| self.depth_compare_format(*f));
         // A colour image of this shape an earlier read of the frame made from the save, which nothing wrote: its bytes are the
         // save's, so the depth image made from the same save replaces it (the earlier reads used the old image, still alive).
         if twin.is_some()
-            && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, 1, s.layers))
+            && self.facts(t.base).is_some_and(|f| f.made == Made::Texture && f.format == s.format && !f.written && !f.volume && (f.width, f.height, f.sw_mode, f.levels, f.layers) == (t.width, t.height, t.sw_mode, s.levels, s.layers))
             && self.surfaces.get(&t.base).is_some_and(|e| e.aspect == vk::ImageAspectFlags::COLOR && e.stencil.is_none())
         {
             self.retire(t.base);

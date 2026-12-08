@@ -359,10 +359,10 @@ const LOD_MIN_BYTES: u64 = 256 * 4;
 /// GetLodStats readback slots (as main's `lodstats::RING`).
 pub const LOD_SLOTS: u64 = 16;
 const _: () = assert!(ZERO_BYTES == rdna::translate::native::NATIVE_LOD_STATS_AT as u64);
-/// The execution counts past the LOD statistics (`Spec::exec_counts`, diagnosis: two dwords a
+/// The execution counts past the LOD statistics (`Spec::exec_counts`, diagnosis: four dwords a
 /// slot, `rdna::translate::native::COUNT_SLOTS` slots), zero at the start and read back by
 /// `counts_take`.
-pub const COUNTS_BYTES: u64 = rdna::translate::native::COUNT_SLOTS as u64 * 8;
+pub const COUNTS_BYTES: u64 = rdna::translate::native::COUNT_SLOTS as u64 * 16;
 const _: () = assert!(ZERO_BYTES + LOD_STATS_BYTES == rdna::translate::native::NATIVE_COUNTS_AT as u64);
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {

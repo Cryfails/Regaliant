@@ -213,6 +213,7 @@ pub fn native_spec_plain(stage: Stage) -> Spec {
         smem_wide: false,
         lean_loads: false,
         exec_counts: false,
+        smem_groups: false,
         hw_bounds: false,
         base_instance_sgpr: None,
         sgpr_pc: Some(rdna::translate::sgpr_pc_offset(stage)),

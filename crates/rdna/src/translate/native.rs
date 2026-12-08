@@ -277,11 +277,27 @@ pub fn layout(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Layout> {
 /// larger), copies them out at the title's GetLodStats and starts them again.
 pub const NATIVE_LOD_STATS_AT: u32 = 64 << 10;
 
-/// `Spec::exec_counts` (diagnosis): the execution counts past the LOD statistics, two dwords a
-/// slot (the subgroup's executions of the instruction at 4 * slot, and their lanes).
+/// `Spec::exec_counts` (diagnosis): the execution counts past the LOD statistics, four dwords a
+/// slot (the subgroup's executions of a block and their lanes, each a 64-bit sum, low dword
+/// first), in `COUNT_REGIONS` regions of `REGION_SLOTS`: a translation's region by its spec
+/// (`count_region`), its blocks' slots by their place in the entry point's function.
 pub const NATIVE_COUNTS_AT: u32 = NATIVE_LOD_STATS_AT + super::LOD_STATS_DWORDS * 4;
-/// Instructions past these slots' addresses (64 KiB of code) are not counted.
-pub const COUNT_SLOTS: u32 = 16384;
+pub const COUNT_REGIONS: u32 = 8;
+/// Blocks past a region's slots are not counted.
+pub const REGION_SLOTS: u32 = 4096;
+pub const COUNT_SLOTS: u32 = COUNT_REGIONS * REGION_SLOTS;
+
+/// The count region of a translation with `spec` (`Spec::exec_counts`): by its words, so that
+/// the runtime finds each counted spec's region (two specs in one region add to the same slots:
+/// the runtime warns).
+pub fn count_region(spec: &super::Spec) -> u32 {
+    use std::hash::{Hash, Hasher};
+    let mut s = spec.clone();
+    s.exec_counts = true;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.to_words().hash(&mut h);
+    (h.finish() % COUNT_REGIONS as u64) as u32
+}
 
 /// Native translations of programs that sample with `Spec::lod_stats`: [measuring, pixel stages
 /// left without the statistics as their tests run after them] (diagnosis).

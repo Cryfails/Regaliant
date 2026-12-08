@@ -410,6 +410,9 @@ pub struct Reg {
     /// `native dumpframe`: the dumped frame's dispatches and draws in order (`note_frame_op`),
     /// written beside its images as `programs.txt`.
     frame_progs: Vec<String>,
+    /// `native dumpframe`: the pixel program of the draw whose targets are being made
+    /// (`target_view`), the writer a dumped frame's `images.txt` names for them (0: none).
+    pub frame_draw_ps: u64,
     /// `DS_NATIVE_PROBE` (diagnosis): each probed image's box as last read, and the changes'
     /// lines (`probe_after`), written beside a dumped frame's images as `probe.txt`.
     probe_last: HashMap<ImageKey, Vec<u8>>,
@@ -3804,8 +3807,9 @@ impl Reg {
     /// stored to or drawn into are recorded, and at the flip after it each one's first level
     /// (layers up to 64 MiB) is written raw to the run's `frame-<flip>/` folder, named by its
     /// order in the frame, base, format and size, with `images.txt` listing them and the first
-    /// writer (0: a draw's target): the same frame of an alone run and a verify run at one place
-    /// compared pass by pass.
+    /// writer (a draw's target: its pixel program, 0 without one): the same frame of an alone run
+    /// and a verify run at one place compared pass by pass. `programs.txt` lists the frame's
+    /// dispatches and draws in order, each draw with its targets, blend words and write masks.
     pub fn frame_dump_tick(&mut self, ex: &mut Exec, flip: u64) {
         if let Some((order, by)) = self.frame_touched.take() {
             let Some(dir) = crate::run_dir() else { return };
@@ -4342,7 +4346,7 @@ impl Reg {
         self.last_drawn.insert(k, self.now);
         self.note_written(k);
         if let Some((order, by)) = self.frame_touched.as_mut() {
-            if by.insert(k, 0).is_none() {
+            if by.insert(k, self.frame_draw_ps).is_none() {
                 order.push(k);
             }
         }

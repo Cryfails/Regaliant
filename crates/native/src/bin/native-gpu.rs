@@ -50,7 +50,7 @@
 //!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
 //!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
 //!   off; the driver's disk cache is off as for every command here.
-//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,perlane,votes,counts] [<game folder>]`
+//! - `pipe-stats --hash <h,...> [--forms plain,nolock,noguards,wavesg,nest,depth,smemwide,lean,groups,nogroups,perlane,votes,counts] [--spec <file>] [<game folder>]`
 //!   (diagnosis): the compute programs with those hashes translated in each form (`nolock`:
 //!   without lockstep mode, `noguards`: without lane-guard branches, `wavesg`: the wave as one
 //!   subgroup, `nest`: blocks nested by dominators as the runtime has them, `lean`: the lean
@@ -765,12 +765,16 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
     let mut forms: Vec<String> = vec!["plain".to_string()];
     let mut root = None;
     let mut ir = false;
+    let mut spec_file: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--hash" => hashes = it.next().unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect(),
             "--forms" => forms = it.next().unwrap_or_default().split('+').map(|s| s.trim().to_string()).collect(),
             "--ir" => ir = true,
+            // (`--spec <file>`: the forms start from the spec a counting run wrote,
+            // `count-spec-<hash>-<n>.txt`, the runtime's module with its blocks in its order.)
+            "--spec" => spec_file = it.next(),
             // (`--lines`: each instruction's operations after an `OpLine` naming it, so that a
             // pipeline's machine code taken under Nsight Graphics (its `ucode.elf`, read with
             // nvdisasm --print-line-info) names the instruction each machine instruction is of.)
@@ -822,6 +826,15 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                 println!("{want:016x} {}: {} instructions, wave64 {}, local {:?}", b.path, pp.insts.len(), pp.spec.wave64, pp.spec.cs_local_size);
                 for f in &forms {
                     let mut q = native::compile::Prepared { kind: pp.kind, insts: pp.insts.clone(), plan: pp.plan.clone(), spec: pp.spec.clone() };
+                    if let Some(f) = &spec_file {
+                        match std::fs::read_to_string(f).ok().and_then(|t| rdna::translate::Spec::from_words(t.trim())) {
+                            Some(s) => q.spec = s,
+                            None => {
+                                println!("no spec read from {f}");
+                                break 'lib;
+                            }
+                        }
+                    }
                     let has = |t: &str| f.split(',').any(|x| x.trim() == t);
                     if has("nolock") {
                         q.spec.lockstep_off = true;
@@ -844,6 +857,14 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     if has("lean") {
                         q.spec.lean_loads = true;
                     }
+                    // (`groups`: scalar loads in groups, `Spec::smem_groups`, as the runtime sets
+                    // them; `nogroups` off, for a spec read with `--spec`.)
+                    if has("groups") {
+                        q.spec.smem_groups = true;
+                    }
+                    if has("nogroups") {
+                        q.spec.smem_groups = false;
+                    }
                     // (`perlane` / `votes`: translated per lane, `Spec::per_lane` (with
                     // `Spec::lane_votes`), as main's list has the runtime translate some programs.)
                     if has("perlane") || has("votes") {
@@ -854,11 +875,9 @@ fn pipe_stats(args: Vec<String>, cwd: &std::path::Path) {
                     if has("depth") {
                         native::compile::compare_on_depth(&mut q);
                     }
-                    // (`counts`: the instructions' executions counted, `Spec::exec_counts`, the
+                    // (`counts`: the blocks' executions counted, `Spec::exec_counts`, the
                     // runtime's `DS_NATIVE_COUNT_PROGS`.)
-                    if has("counts") {
-                        q.spec.exec_counts = true;
-                    }
+                    q.spec.exec_counts = has("counts");
                     let (out, _) = match native::compile::compile(&q) {
                         Ok(x) => x,
                         Err(e) => {

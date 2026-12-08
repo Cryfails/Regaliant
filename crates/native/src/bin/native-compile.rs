@@ -7,15 +7,19 @@
 //! the programs with images they never sample, the others counted as not compiled.
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
 //! runtime's default where every compute subgroup of the device is 32 wide); `--lean`: the lean
-//! loads (`Spec::lean_loads`, the runtime's default).
+//! loads (`Spec::lean_loads`, the runtime's default); `--groups`: scalar loads in groups
+//! (`Spec::smem_groups`, the runtime's default).
 //! `--inspect <hash> [--dis] [--lines]`: one program's translation (with `--dis` its instructions
 //! too, with `--lines` its module's operations after `OpLine`s naming their instruction, with
 //! `--nest` its blocks nested by dominators as the runtime translates them, `Spec::dom_nest`,
 //! with `--depth` its compared images bound to depth views as the runtime's variant there;
-//! `--noguards`, `--smemwide`, `--lean`, `--perlane` and `--votes` as `native-gpu pipe-stats`'
-//! forms of those names; the runtime's form on a device with 32-wide subgroups: `--wavesg --nest
-//! --depth --lean`, with `--perlane` or `--votes` for a program the run's log names "translated
-//! per lane", as main's list has the tiled lighting passes).
+//! `--noguards`, `--smemwide`, `--lean`, `--groups`, `--nogroups`, `--perlane`, `--votes` and
+//! `--counts` as `native-gpu pipe-stats`' forms of those names; the runtime's form on a device
+//! with 32-wide subgroups: `--wavesg --nest --depth --lean --groups`, with `--perlane` or
+//! `--votes` for a program the run's log names "translated per lane", as main's list has the
+//! tiled lighting passes; `--spec <file>` the spec a counting run wrote,
+//! `count-spec-<hash>-r<region>.txt`, in place of those (`--nogroups` on top of it); the module
+//! validated).
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -62,7 +66,11 @@ fn main() {
             "--wavesg" => wavesg = true,
             // (`--inspect` with `--dis`: the program's instructions too; with `--nest`, read below.)
             "--lean" => lean = true,
-            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" => {}
+            "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" | "--counts" | "--groups" | "--nogroups" => {}
+            // (`--spec <file>`: read below.)
+            "--spec" => {
+                args.next();
+            }
             // (`--inspect` with `--lines`: the module's operations after `OpLine`s naming their
             // instruction, `rdna::translate::DEBUG_LINES`.)
             "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -121,6 +129,27 @@ fn main() {
                     pp.spec.per_lane = true;
                     pp.spec.lane_votes = votes;
                 }
+                // (`--spec <file>`: the spec a counting run wrote, `count-spec-<hash>-<n>.txt`, in
+                // place of the forms above: the runtime's module, its blocks in its order.)
+                if let Some(f) = std::env::args().skip_while(|a| a != "--spec").nth(1) {
+                    match std::fs::read_to_string(&f).ok().and_then(|t| rdna::translate::Spec::from_words(t.trim())) {
+                        Some(s) => pp.spec = s,
+                        None => {
+                            println!("no spec read from {f}");
+                            return;
+                        }
+                    }
+                }
+                // (`--counts`: the blocks' executions counted, `Spec::exec_counts`, as the runtime's
+                // `DS_NATIVE_COUNT_PROGS` has them.)
+                pp.spec.exec_counts = std::env::args().any(|a| a == "--counts");
+                // (`--groups` / `--nogroups`: scalar loads in groups, `Spec::smem_groups`, on / off.)
+                if std::env::args().any(|a| a == "--groups") {
+                    pp.spec.smem_groups = true;
+                }
+                if std::env::args().any(|a| a == "--nogroups") {
+                    pp.spec.smem_groups = false;
+                }
                 // (`--probe <pc>:<register>[:s]`: the translator's probe, as the executor's
                 // `DS_NATIVE_EXEC_PROBE` gives it.)
                 if let Some(pr) = std::env::args().skip_while(|a| a != "--probe").nth(1) {
@@ -143,6 +172,10 @@ fn main() {
                 match native::compile::compile(&pp) {
                     Ok((out, lay)) => {
                         println!("translated: {} words, lockstep {}, wave masks {}, subgroup waves {}, the wave as one subgroup {}, subgroup appends {}, masked skips {}, handles {}", out.spirv.len(), out.lockstep, out.wave_masks, out.sg_waves, out.wave_sg, out.sg_appends, out.masked_skips, lay.handles.len());
+                        match spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&out.spirv, None) {
+                            Ok(()) => println!("validated"),
+                            Err(e) => println!("validation: {e}"),
+                        }
                         for w in &out.warnings {
                             println!("warning: {w}");
                         }
@@ -202,6 +235,12 @@ fn main() {
                     let res = native::compile::prepare(p).and_then(|mut pp| {
                         pp.spec.wave_sg |= wavesg;
                         pp.spec.lean_loads = lean;
+                        pp.spec.smem_groups = std::env::args().any(|a| a == "--groups");
+                        // (`--perlane` in a survey: every compute program translated per lane, to
+                        // validate that form's code on all of them, not only main's list.)
+                        if std::env::args().any(|a| a == "--perlane") && pp.kind == shaderlib::Kind::Compute {
+                            pp.spec.per_lane = true;
+                        }
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
                             if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {

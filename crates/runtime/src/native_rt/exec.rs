@@ -2356,7 +2356,13 @@ fn lean_loads() -> bool {
     *V.get_or_init(|| std::env::var("DS_NATIVE_LEAN_LOADS").ok().as_deref() != Some("0"))
 }
 
-/// Whether program `hash` counts its instructions' executions (`Spec::exec_counts`,
+/// Scalar loads in groups (`Spec::smem_groups`): on unless `DS_NATIVE_SMEM_GROUPS=0`.
+fn smem_groups() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("DS_NATIVE_SMEM_GROUPS").ok().as_deref() != Some("0"))
+}
+
+/// Whether program `hash` counts its blocks' executions (`Spec::exec_counts`,
 /// `DS_NATIVE_COUNT_PROGS=<hash>+...`, diagnosis: read by `native counts`).
 fn counted(hash: u64) -> bool {
     static SET: OnceLock<Vec<u64>> = OnceLock::new();
@@ -2386,12 +2392,43 @@ pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, cl
     // or per lane read whole, on by default since 2026-12-08; `DS_NATIVE_LEAN_LOADS=0` the
     // earlier form, for A/Bs.)
     spec.lean_loads = lean_loads();
-    // (Diagnosis: the programs `DS_NATIVE_COUNT_PROGS` names count their instructions'
-    // executions, `Spec::exec_counts`, read by `native counts`.)
+    // (Scalar loads in groups, `Spec::smem_groups`: where the lean loads read them whole, a run
+    // through one resource and offset register checked once; `DS_NATIVE_SMEM_GROUPS=0` without.)
+    spec.smem_groups = smem_groups();
+    // (Diagnosis: the programs `DS_NATIVE_COUNT_PROGS` names count their blocks' executions,
+    // `Spec::exec_counts`, read by `native counts`.)
     spec.exec_counts = counted(prog.hash);
     // (Alone mode's exact write-backs: its stores set their dwords' bits, NATIVE-DESIGN.md 7k.)
     exact_marks(&mut spec, partitioned);
+    if spec.exec_counts {
+        note_count_spec(prog.hash, &spec);
+    }
     spec
+}
+
+/// A counted program's spec (`Spec::exec_counts`), each one it is made with, written to the run
+/// folder as `count-spec-<hash>-r<region>.txt` (`Spec::to_words`) for the offline tools' `--spec`:
+/// their module then has the runtime's blocks in the runtime's order, which the counts' slots in
+/// that region follow (`native::count_region`; two specs in one region add to the same slots: a
+/// warning, and that region's counts are not of one module).
+fn note_count_spec(hash: u64, spec: &rdna::translate::Spec) {
+    static SEEN: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let w = spec.to_words();
+    let region = rdna::translate::native::count_region(spec);
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.iter().any(|(x, _)| *x == w) {
+            return;
+        }
+        if seen.iter().any(|&(_, r)| r == region) {
+            crate::warn!("native exec: counted program {hash:016x}: a second spec in count region {region}: its counts mix two modules");
+        }
+        seen.push((w.clone(), region));
+    }
+    if let Some(dir) = crate::run_dir() {
+        let _ = std::fs::write(dir.join(format!("count-spec-{hash:016x}-r{region}.txt")), &w);
+    }
+    crate::info!("native exec: counted program {hash:016x}: a spec in count region {region}");
 }
 
 /// A draw's stages' specs for its graphics pipeline (`Run::gfx_specs`; the preparation's,
@@ -3374,7 +3411,9 @@ fn nolock_for(hash: u64) -> bool {
 /// `smemwide`, `Spec::smem_wide`, scalar buffer loads read whole where they lie inside; `nolean`,
 /// `Spec::lean_loads` off, the scalar loads as before 2026-12-08; `noperlane`, `Spec::per_lane`
 /// and `Spec::lane_votes` off, main's per-lane programs translated in the form their code gives,
-/// as one subgroup where lockstep mode takes them). Each form
+/// as one subgroup where lockstep mode takes them; `nogroups`, `Spec::smem_groups` off, each
+/// scalar load checked alone; `now2`, `Spec::wave_sg` off, the programs lockstep mode takes in
+/// lockstep mode's own form). Each form
 /// a pipeline of its own (`FORM_KEY`), made at its first use: a run uses every form once first.
 pub static AB_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The dispatches made through those forms.
@@ -3408,11 +3447,13 @@ fn apply_form(spec: &mut rdna::translate::Spec, n: u8) {
             "nonest" => spec.dom_nest = false,
             "smemwide" => spec.smem_wide = true,
             "nolean" => spec.lean_loads = false,
+            "nogroups" => spec.smem_groups = false,
+            "now2" => spec.wave_sg = false,
             "noperlane" => {
                 spec.per_lane = false;
                 spec.lane_votes = false;
             }
-            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide, nolean, noperlane)"),
+            _ => crate::warn!("native exec: form {n}: no change named {c} (noguards, nolod, nolock, nonest, smemwide, nolean, noperlane, nogroups, now2)"),
         }
     }
 }
@@ -5519,6 +5560,14 @@ fn trace_read() -> bool {
 fn trace_read_light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() == Some("2"))
+}
+
+/// The traced dispatches' buffer inputs taken at most: `DS_NATIVE_EXEC_TRACE_N`, else 400 with
+/// `DS_NATIVE_EXEC_TRACE_READ=2` and 64 with `=1` (a program run once a flip, traced over a
+/// minute, needs ~3,000).
+fn trace_read_cap() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if trace_read_light() { 400 } else { 64 }))
 }
 
 fn stencil_probe_on() -> bool {
@@ -17862,7 +17911,7 @@ impl Run {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < if trace_read_light() { 400 } else { 64 } {
+        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < trace_read_cap() {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             let mut parts: Vec<String> = Vec::new();
@@ -17949,7 +17998,21 @@ impl Run {
                 };
                 own.push(format!("@{at} {a:#x} [{words}]"));
             }
-            crate::info!("native exec: trace {:016x} at flip {}, its load words (snapshot {:?}): {}; from the mirror ({}): {}", d.prog.hash, self.img.title_flip, d.snap, parts.join("; "), d.own_loads.len(), own.join("; "));
+            // (And the loads the program reads on the GPU itself (`Sources::gpu`, `Spec::gpu_loads`):
+            // guest memory's words now beside the mirror's, a stale mirror told at once.)
+            let mut gpu: Vec<String> = Vec::new();
+            for &(a, n) in &d.rec.srcs().gpu {
+                let n = n.min(16);
+                let guest = if readable(a & !3, 4 * n as u64) { unsafe { std::slice::from_raw_parts((a & !3) as *const u32, n as usize) }.iter().map(|&w| show(w)).collect::<Vec<_>>().join(" ") } else { "unreadable".to_string() };
+                let mut b = vec![0u8; 4 * n as usize];
+                let mirror = if self.ex.mirror.contains(a & !3, 4 * n as u64) && self.ex.read(a & !3, &mut b).is_ok() {
+                    b.chunks_exact(4).map(|c| show(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
+                } else {
+                    "not in the mirror".to_string()
+                };
+                gpu.push(if guest == mirror { format!("{a:#x} [{guest}]") } else { format!("{a:#x} guest [{guest}] mirror [{mirror}]") });
+            }
+            crate::info!("native exec: trace {:016x} at flip {}, its load words (snapshot {:?}): {}; from the mirror ({}): {}; read on the GPU ({}): {}", d.prog.hash, self.img.title_flip, d.snap, parts.join("; "), d.own_loads.len(), own.join("; "), gpu.len(), gpu.join("; "));
         }
         // (The classes its images' views have, the T#s' own: the module typed by them, a
         // pipeline per signature.)
@@ -18512,6 +18575,7 @@ impl Run {
             let c = self.last_tgt.as_ref().unwrap();
             (c.2, c.3)
         } else {
+            self.img.frame_draw_ps = prec.as_ref().map_or(0, |x| x.1);
             let mut colors = [None; 8];
             for (n, c) in p.colors.iter().enumerate() {
                 if let Some(s) = c {
@@ -18590,9 +18654,23 @@ impl Run {
             self.cond_seen.entry(a).or_default().1 += 1;
         }
         {
+            // (A dumped frame's draw with its targets, their blend words and write masks, and its
+            // depth target: which draws write an image the frame dump shows.)
             let (vs, q) = (d.vs.0.hash, self.cur_queue);
             let ps = prec.as_ref().map_or(0, |x| x.1);
-            self.img.note_frame_op(|| format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}"));
+            let p = &d.plan;
+            self.img.note_frame_op(|| {
+                let mut t = String::new();
+                for (n, c) in p.colors.iter().enumerate() {
+                    if let Some(s) = c {
+                        t.push_str(&format!(" c{n} {:#x} {:?} {}x{} mip {} slice {} blend {:08x} mask {:x}", s.key.base, s.key.format, s.key.width, s.key.height, s.mip, s.slice, p.desc.blend[n], p.desc.masks[n]));
+                    }
+                }
+                if let Some((s, st)) = &p.depth {
+                    t.push_str(&format!(" depth {:#x} {:?}{}", s.key.base, s.key.format, if *st { " stencil" } else { "" }));
+                }
+                format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}{t}")
+            });
         }
         let own_counts = (d.vs_own_loads.len(), d.ps_own_loads.len());
         self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
@@ -18681,9 +18759,10 @@ impl Run {
         Ok(())
     }
 
-    /// `native counts`: the execution counts since the last take (`Spec::exec_counts`), each slot
-    /// with any to `exec-counts-<flip>.tsv` (the instruction's address, the subgroups' executions,
-    /// their lanes; the counted programs' slots overlap: count one program at a time).
+    /// `native counts`: the execution counts since the last take (`Spec::exec_counts`), each
+    /// count region with any to `exec-counts-<flip>-r<region>.tsv` (each block that ran by its
+    /// place, the subgroups' executions, their lanes), the region's spec in
+    /// `count-spec-<hash>-r<region>.txt` (`note_count_spec`).
     fn counts_report(&mut self) {
         let v = match self.ex.counts_take(true) {
             Ok(v) => v,
@@ -18692,19 +18771,27 @@ impl Run {
                 return;
             }
         };
-        let mut t = String::from("pc\tsubgroups\tlanes\n");
-        let (mut n, mut sum) = (0u64, 0u64);
-        for (k, c) in v.chunks(2).enumerate() {
-            if c[0] != 0 || c[1] != 0 {
-                t.push_str(&format!("{:#x}\t{}\t{}\n", 4 * k, c[0], c[1]));
-                n += 1;
-                sum += c[0] as u64;
+        let (mut n, mut sum, mut regions) = (0u64, 0u64, Vec::new());
+        for (r, reg) in v.chunks(rdna::translate::native::REGION_SLOTS as usize * 4).enumerate() {
+            let mut t = String::from("block\tsubgroups\tlanes\n");
+            let mut any = false;
+            for (k, c) in reg.chunks(4).enumerate() {
+                let (sg, lanes) = (c[0] as u64 | (c[1] as u64) << 32, c[2] as u64 | (c[3] as u64) << 32);
+                if sg != 0 || lanes != 0 {
+                    t.push_str(&format!("{k}\t{sg}\t{lanes}\n"));
+                    n += 1;
+                    sum += sg;
+                    any = true;
+                }
+            }
+            if any {
+                regions.push(r);
+                if let Some(dir) = crate::run_dir() {
+                    let _ = std::fs::write(dir.join(format!("exec-counts-{}-r{r}.tsv", self.flips)), t);
+                }
             }
         }
-        if let Some(dir) = crate::run_dir() {
-            let _ = std::fs::write(dir.join(format!("exec-counts-{}.tsv", self.flips)), t);
-        }
-        crate::info!("native exec: execution counts to flip {}: {n} instructions ran, {sum} subgroup executions (form {})", self.flips, AB_FORM.load(Ordering::Relaxed));
+        crate::info!("native exec: execution counts to flip {}: {n} blocks ran in count regions {regions:?}, {sum} subgroup executions (form {})", self.flips, AB_FORM.load(Ordering::Relaxed));
     }
 
     /// The GPU profile's report (`gpu_profile_flip`): its time by kind of command and the programs

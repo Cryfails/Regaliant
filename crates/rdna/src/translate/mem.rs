@@ -292,6 +292,12 @@ fn addr_base_range(tr: &mut T, r: usize) -> R<(Word, Word)> {
     Ok((u64_of(tr, lo, hi)?, range))
 }
 
+/// The zero page's device address (u64), loaded here unless the entry block loaded it
+/// (`Spec::exec_counts`: the counts' address, loaded in the entry block).
+pub(super) fn zero_page_addr(tr: &mut T) -> R<Word> {
+    zero_page(tr)
+}
+
 /// The zero page's device address (loaded once in the entry block).
 fn zero_page(tr: &mut T) -> R<Word> {
     match tr.zero_addr {
@@ -882,6 +888,163 @@ fn smem_each(tr: &mut T, var: Word, off: Word, addr: Word, size: Option<Word>, n
     Ok(out)
 }
 
+/// The scalar buffer load `ins` and the ones after it in its block that read the same resource
+/// through the same base and offset registers, translated together (`Spec::smem_groups`): their
+/// offset register read once, one check that the group's extent lies inside the records and the
+/// binding's range and that its address is aligned to the widest read, then each load read
+/// unchecked (16-byte reads where a load's immediate allows, else 8 or 4); otherwise each as
+/// `smem_each` reads it alone, so every dword reads what it did. A load that writes the base or
+/// offset registers ends the group. False (nothing emitted) where `ins` has no group of two.
+fn smem_group(tr: &mut T, ins: &Inst) -> R<bool> {
+    let (u, b, u64t) = (tr.t.u32, tr.t.bool_, tr.t.u64);
+    // The group's resource, as `smem` takes it, where it reads through its binding's address.
+    let res_of = |tr: &T, i: &Inst| -> Option<usize> {
+        let name = i.name()?;
+        if !name.starts_with("s_buffer_load_dword") || tr.table_offsets.contains_key(&i.pc) {
+            return None;
+        }
+        let &(r, _) = tr.plan.inst_res.get(&i.pc)?;
+        let imm = i.smem_offset();
+        if imm < 0 || imm % 4 != 0 || gpu_resolved(tr, r) || (tr.spec.hw_bounds && r < 64 && tr.scalar_only & (1u64 << r) != 0) {
+            return None;
+        }
+        let var = *tr.buffers.get(&r)?;
+        (addressed(tr, var) == Some(r) && !tr.rt_vsharp.is_some_and(|v| v.r == r)).then_some(r)
+    };
+    let Some(r) = res_of(tr, ins) else { return Ok(false) };
+    let (sbase, soff) = (ins.smem_sbase() as u32, ins.smem_soffset() as u32);
+    let code: &[Inst] = tr.code;
+    let k0 = code.partition_point(|i| i.pc < ins.pc);
+    if code.get(k0).map(|i| i.pc) != Some(ins.pc) {
+        return Ok(false);
+    }
+    let mut members: Vec<&Inst> = Vec::new();
+    for (j, i) in code[k0..].iter().enumerate() {
+        if j > 0 && (tr.code_starts.contains(&i.pc) || res_of(tr, i) != Some(r) || i.smem_sbase() as u32 != sbase || i.smem_soffset() as u32 != soff) {
+            break;
+        }
+        members.push(i);
+        let (d, n) = (i.sdst() as u32, smem_dwords(i.name().unwrap_or("")));
+        let hits = |x: u32| (d..d + n).contains(&x);
+        if (sbase..sbase + 4).any(hits) || (soff != crate::OP_NULL as u32 && hits(soff)) {
+            break;
+        }
+    }
+    if members.len() < 2 {
+        return Ok(false);
+    }
+    // Each load's reads: (immediate, dwords, dwords a read).
+    let reads: Vec<(u32, u32, u32)> = members
+        .iter()
+        .map(|i| {
+            let (imm, n) = (i.smem_offset() as u32, smem_dwords(i.name().unwrap_or("")));
+            let w = if n >= 4 && imm % 16 == 0 {
+                4
+            } else if n >= 2 && imm % 8 == 0 {
+                2
+            } else {
+                1
+            };
+            (imm, n, w)
+        })
+        .collect();
+    let hi = reads.iter().map(|&(imm, n, _)| imm + 4 * n).max().unwrap_or(0);
+    let align = reads.iter().map(|&(_, _, w)| 4 * w).max().unwrap_or(4);
+    let var = tr.buffers[&r];
+    // The offset register's dword offset (each load's offset is its immediate plus it: the
+    // immediates are multiples of 4), the records' bias and size, the binding's base and range.
+    let s = if soff != crate::OP_NULL as u32 {
+        let so = tr.operand(ins, soff as u16)?;
+        let km = tr.u(!3);
+        e(tr.b.bitwise_and(u, None, so, km))?
+    } else {
+        tr.u(0)
+    };
+    let bias = tr.res_info(r, 0)?;
+    let size = tr.res_info(r, 2)?;
+    let (base, range) = addr_base_range(tr, r)?;
+    let a0 = e(tr.b.i_add(u, None, s, bias))?;
+    let nb = tr.u(hi);
+    let fits = e(tr.b.u_greater_than_equal(b, None, size, nb))?;
+    let lim = e(tr.b.i_sub(u, None, size, nb))?;
+    let le = e(tr.b.u_less_than_equal(b, None, s, lim))?;
+    let mut all = e(tr.b.logical_and(b, None, fits, le))?;
+    let fits = e(tr.b.u_greater_than_equal(b, None, range, nb))?;
+    let lim = e(tr.b.i_sub(u, None, range, nb))?;
+    let le = e(tr.b.u_less_than_equal(b, None, a0, lim))?;
+    let inb = e(tr.b.logical_and(b, None, fits, le))?;
+    all = e(tr.b.logical_and(b, None, all, inb))?;
+    let mask = tr.u(align - 1);
+    let low = e(tr.b.bitwise_and(u, None, a0, mask))?;
+    let z = tr.u(0);
+    let al = e(tr.b.i_equal(b, None, low, z))?;
+    all = e(tr.b.logical_and(b, None, all, al))?;
+    let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+    ok(tr.b.branch_conditional(all, then_b, else_b, []))?;
+    e(tr.b.begin_block(Some(then_b)))?;
+    let a0w = e(tr.b.u_convert(u64t, None, a0))?;
+    let at = e(tr.b.i_add(u64t, None, base, a0w))?;
+    let mut fast: Vec<Vec<Word>> = Vec::new();
+    for &(imm, n, w) in &reads {
+        let (vt, ty) = match w {
+            4 => (Some(tr.t.v4u), tr.t.v4u),
+            2 => (Some(tr.t.v2u), tr.t.v2u),
+            _ => (None, u),
+        };
+        let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, ty);
+        let mut vals = Vec::new();
+        for k in 0..n / w {
+            let o = tr.u64c((imm + 4 * w * k) as u64);
+            let a = e(tr.b.i_add(u64t, None, at, o))?;
+            let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+            let (ma, ops) = aligned(4 * w);
+            let v = e(tr.b.load(ty, None, p, ma, ops))?;
+            match vt {
+                Some(_) => {
+                    for c in 0..w {
+                        vals.push(e(tr.b.composite_extract(u, None, v, [c]))?);
+                    }
+                }
+                None => vals.push(v),
+            }
+        }
+        fast.push(vals);
+    }
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(else_b)))?;
+    // (Each load as it reads alone, its own check and whole reads: the fallback's dwords stay in
+    // small blocks of their own as without groups. In one block the driver interleaved every
+    // load's dword addresses, the lighting program's registers 96 -> 128 a lane.)
+    let mut slow: Vec<Vec<Word>> = Vec::new();
+    for &(imm, n, _) in &reads {
+        let ki = tr.u(imm);
+        let off = e(tr.b.i_add(u, None, s, ki))?;
+        let addr = e(tr.b.i_add(u, None, off, bias))?;
+        slow.push(if n >= 2 { smem_wide(tr, var, off, addr, size, n)? } else { smem_each(tr, var, off, addr, Some(size), n, None)? });
+    }
+    // (The phis name the block the dword-by-dword path ends in, as `smem_wide`'s do.)
+    let else_end = tr.current_label()?;
+    ok(tr.b.branch(merge))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let mut outs: Vec<Vec<Word>> = Vec::new();
+    for (f, sl) in fast.iter().zip(&slow) {
+        let mut o = Vec::new();
+        for (&x, &y) in f.iter().zip(sl) {
+            o.push(e(tr.b.phi(u, None, [(x, then_b), (y, else_end)]))?);
+        }
+        outs.push(o);
+    }
+    for (i, vals) in members.iter().zip(outs) {
+        let d = i.sdst() as u32;
+        for (j, v) in vals.into_iter().enumerate() {
+            tr.set_sreg(d + j as u32, v)?;
+        }
+        tr.smem_grouped.insert(i.pc);
+    }
+    Ok(true)
+}
+
 /// A scalar buffer load of `n` >= 2 dwords read whole (`Spec::smem_wide`): where all of it lies
 /// inside the records (`off + 4n <= size`) and, in address mode, the binding's range, and its
 /// address is aligned to the vector (8 bytes for two dwords, else 16), one 8/16-byte read for
@@ -1002,6 +1165,13 @@ pub fn smem(tr: &mut T, ins: &Inst) -> R<()> {
         return Ok(());
     }
     if name.starts_with("s_buffer_load_dword") || dynamic_load {
+        // (`Spec::smem_groups`: a load a group's first one read, or the first one of a group.)
+        if tr.smem_grouped.contains(&ins.pc) {
+            return Ok(());
+        }
+        if !dynamic_load && tr.spec.smem_groups && tr.smem_whole() && smem_group(tr, ins)? {
+            return Ok(());
+        }
         let n = smem_dwords(name);
         let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Err(format!("{:#x}: s_buffer_load without resource", ins.pc)) };
         let var = tr.buffers[&r];
@@ -3303,35 +3473,103 @@ fn lod_stats_ptr(tr: &mut T, stats: Option<Word>, idx: Word) -> R<Word> {
     e(tr.b.convert_u_to_ptr(pt, None, a))
 }
 
-/// `Spec::exec_counts` (diagnosis): the instruction at `pc` counts this execution of it by the
-/// subgroup and the lanes that run it, by its subgroup's elected invocation (two atomics a
-/// subgroup and instruction), at slot `pc / 4` past the LOD statistics
-/// (`native::NATIVE_COUNTS_AT`). Call at an instruction's top level (it opens a block).
-pub(super) fn count_exec(tr: &mut T, pc: u32) -> R<()> {
-    let slot = pc / 4;
-    if slot >= super::native::COUNT_SLOTS {
-        return Ok(());
-    }
+/// `Spec::exec_counts` (diagnosis): every block of function `f` (the entry point's) counts the
+/// subgroup's executions of it and their lanes, 64-bit sums in four dwords a slot by the block's
+/// place in the function, in the spec's region past the LOD statistics
+/// (`native::NATIVE_COUNTS_AT`, `native::count_region`): after the block's
+/// phis the subgroup's elected invocation adds them in a selection of its own, the block's other
+/// instructions in a block after it (its successors' phis renamed to that one). A loop header
+/// (its merge instruction must stay with its back edge's target) adds them without a selection,
+/// every invocation adding zero but the elected one, and without the high dwords' carry.
+pub(super) fn count_blocks(tr: &mut T, f: usize) -> R<()> {
+    use rspirv::dr::{Block, Instruction};
+    use spirv::Op;
+    let z = tr.zero_addr.ok_or("the block counts without the zero page's address")?;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     tr.b.capability(spirv::Capability::GroupNonUniform);
     tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
     let sg = tr.u(spirv::Scope::Subgroup as u32);
-    let one = tr.u(1);
-    let lanes = e(tr.b.group_non_uniform_i_add(u, None, sg, spirv::GroupOperation::Reduce, one, None))?;
-    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
-    tr.guarded(el, &mut |tr| {
-        let z = zero_page(tr)?;
-        let scope = tr.u(spirv::Scope::Device as u32);
-        let sem = tr.u(0);
-        let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-        for (k, v) in [(0u64, one), (4, lanes)] {
-            let off = tr.u64c(super::native::NATIVE_COUNTS_AT as u64 + 8 * slot as u64 + k);
-            let a = e(tr.b.i_add(u64t, None, z, off))?;
-            let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
-            e(tr.b.atomic_i_add(u, None, p, scope, sem, v))?;
+    let dev = tr.u(spirv::Scope::Device as u32);
+    let (one, zero, sem) = (tr.u(1), tr.u(0), tr.u(0));
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let n = (tr.b.module_ref().functions[f].blocks.len() as u32).min(super::native::REGION_SLOTS) as usize;
+    let at = super::native::NATIVE_COUNTS_AT as u64 + 16 * (super::native::count_region(tr.spec) * super::native::REGION_SLOTS) as u64;
+    let offs: Vec<Vec<Word>> = (0..n).map(|k| (0..4).map(|j| tr.u64c(at + 16 * k as u64 + 4 * j)).collect()).collect();
+    let id = |tr: &mut T| tr.b.id();
+    let ins = |op: Op, ty: Option<Word>, r: Option<Word>, ops: Vec<Operand>| Instruction::new(op, ty, r, ops);
+    let blocks = std::mem::take(&mut tr.b.module_mut().functions[f].blocks);
+    let mut out: Vec<Block> = Vec::with_capacity(blocks.len() * 3);
+    let mut moved: crate::HashMap<Word, Word> = crate::HashMap::default();
+    for (k, mut blk) in blocks.into_iter().enumerate() {
+        if k >= n {
+            out.push(blk);
+            continue;
         }
-        Ok(())
-    })
+        // (The entry block counts after the zero page's address is loaded.)
+        let at = match blk.instructions.iter().position(|i| i.result_id == Some(z)) {
+            Some(p) => p + 1,
+            None => blk.instructions.iter().position(|i| !matches!(i.class.opcode, Op::Phi | Op::Variable)).unwrap_or(blk.instructions.len()),
+        };
+        let (lanes, el) = (id(tr), id(tr));
+        let mut head = vec![
+            ins(Op::GroupNonUniformIAdd, Some(u), Some(lanes), vec![Operand::IdScope(sg), Operand::GroupOperation(spirv::GroupOperation::Reduce), Operand::IdRef(one)]),
+            ins(Op::GroupNonUniformElect, Some(bt), Some(el), vec![Operand::IdScope(sg)]),
+        ];
+        // The adds: (dword, value, the dword its carry goes to).
+        let adds = |tr: &mut T, v: &mut Vec<Instruction>, carry: bool, vals: [Word; 2]| {
+            for (j, val) in vals.into_iter().enumerate() {
+                let (a, p, o) = (id(tr), id(tr), id(tr));
+                v.push(ins(Op::IAdd, Some(u64t), Some(a), vec![Operand::IdRef(z), Operand::IdRef(offs[k][2 * j])]));
+                v.push(ins(Op::ConvertUToPtr, Some(pt), Some(p), vec![Operand::IdRef(a)]));
+                v.push(ins(Op::AtomicIAdd, Some(u), Some(o), vec![Operand::IdRef(p), Operand::IdScope(dev), Operand::IdMemorySemantics(sem), Operand::IdRef(val)]));
+                if carry {
+                    let (s, c, w, a2, p2, o2) = (id(tr), id(tr), id(tr), id(tr), id(tr), id(tr));
+                    v.push(ins(Op::IAdd, Some(u), Some(s), vec![Operand::IdRef(o), Operand::IdRef(val)]));
+                    v.push(ins(Op::ULessThan, Some(bt), Some(c), vec![Operand::IdRef(s), Operand::IdRef(o)]));
+                    v.push(ins(Op::Select, Some(u), Some(w), vec![Operand::IdRef(c), Operand::IdRef(one), Operand::IdRef(zero)]));
+                    v.push(ins(Op::IAdd, Some(u64t), Some(a2), vec![Operand::IdRef(z), Operand::IdRef(offs[k][2 * j + 1])]));
+                    v.push(ins(Op::ConvertUToPtr, Some(pt), Some(p2), vec![Operand::IdRef(a2)]));
+                    v.push(ins(Op::AtomicIAdd, Some(u), Some(o2), vec![Operand::IdRef(p2), Operand::IdScope(dev), Operand::IdMemorySemantics(sem), Operand::IdRef(w)]));
+                }
+            }
+        };
+        let rest: Vec<Instruction> = blk.instructions.split_off(at);
+        if rest.iter().any(|i| i.class.opcode == Op::LoopMerge) {
+            let (a, b) = (id(tr), id(tr));
+            head.push(ins(Op::Select, Some(u), Some(a), vec![Operand::IdRef(el), Operand::IdRef(one), Operand::IdRef(zero)]));
+            head.push(ins(Op::Select, Some(u), Some(b), vec![Operand::IdRef(el), Operand::IdRef(lanes), Operand::IdRef(zero)]));
+            adds(tr, &mut head, false, [a, b]);
+            blk.instructions.extend(head);
+            blk.instructions.extend(rest);
+            out.push(blk);
+            continue;
+        }
+        let (d, c) = (id(tr), id(tr));
+        let label = blk.label.as_ref().and_then(|l| l.result_id).ok_or("a block without its label")?;
+        moved.insert(label, c);
+        head.push(ins(Op::SelectionMerge, None, None, vec![Operand::IdRef(c), Operand::SelectionControl(spirv::SelectionControl::NONE)]));
+        head.push(ins(Op::BranchConditional, None, None, vec![Operand::IdRef(el), Operand::IdRef(d), Operand::IdRef(c)]));
+        blk.instructions.extend(head);
+        let mut body = Vec::new();
+        adds(tr, &mut body, true, [one, lanes]);
+        body.push(ins(Op::Branch, None, None, vec![Operand::IdRef(c)]));
+        out.push(blk);
+        out.push(Block { label: Some(ins(Op::Label, None, Some(d), vec![])), instructions: body });
+        out.push(Block { label: Some(ins(Op::Label, None, Some(c), vec![])), instructions: rest });
+    }
+    for blk in out.iter_mut() {
+        for i in blk.instructions.iter_mut().filter(|i| i.class.opcode == Op::Phi) {
+            for o in i.operands.iter_mut().skip(1).step_by(2) {
+                if let Operand::IdRef(p) = o {
+                    if let Some(&c) = moved.get(p) {
+                        *p = c;
+                    }
+                }
+            }
+        }
+    }
+    tr.b.module_mut().functions[f].blocks = out;
+    Ok(())
 }
 
 /// The LOD-statistics count slot of this invocation (`Spec::lod_lean`):

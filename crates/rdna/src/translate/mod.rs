@@ -387,11 +387,18 @@ pub struct Spec {
     /// heaviest compute programs (NATIVE-FINDINGS.md 2026-12-08). Until 2026-12-08 evening only
     /// the programs run as one subgroup took them, which left the lighting program out.
     pub lean_loads: bool,
-    /// Diagnosis (NATIVE-DESIGN.md 10, step 6): each guest instruction counts the subgroup's
-    /// executions of it and their lanes, two dwords a slot by its address past the LOD
-    /// statistics (`native::NATIVE_COUNTS_AT`; the native binding model only), so a program's
-    /// machine code by guest instruction (sassmap.py) can be weighed by what runs.
+    /// Diagnosis (NATIVE-DESIGN.md 10, step 6): each block of the translation counts the
+    /// subgroup's executions of it and their lanes (`mem::count_blocks`), 64-bit sums by the
+    /// block's place past the LOD statistics (`native::NATIVE_COUNTS_AT`; the native binding
+    /// model only), so a program's machine code by block can be weighed by what runs.
     pub exec_counts: bool,
+    /// Scalar buffer loads in groups (NATIVE-DESIGN.md 10, step 6): where the lean loads read a
+    /// program's scalar loads whole, a run of them in one block through one resource with one
+    /// offset register is checked once for its whole extent (the records', the binding's range,
+    /// the alignment its widest read needs) and read unchecked, else each load as alone
+    /// (`mem::smem_group`). The lighting program's light records: ~12 loads a light, each with
+    /// ~10 integer operations of checks (NATIVE-FINDINGS.md 2026-12-08 evening).
+    pub smem_groups: bool,
     /// Vertex stage of a draw whose arguments the GPU reads (indexed
     /// indirect draws, see the runtime's `DrawArgs::gpu_args`): this SGPR
     /// receives the start instance (`gl_BaseInstance`), as the command
@@ -705,6 +712,9 @@ impl std::hash::Hash for Spec {
         }
         if self.exec_counts {
             0x4558_4543u32.hash(state);
+        }
+        if self.smem_groups {
+            0x534D_4752u32.hash(state);
         }
     }
 }
@@ -1144,6 +1154,12 @@ pub(crate) struct T<'a> {
     /// (`Spec::known_active`), and the instruction being translated.
     pub known_active: crate::HashSet<u32>,
     pub cur_pc: u32,
+    /// The program's instructions and their blocks' starts (`block_starts`), for a scalar load
+    /// that reads ahead for its group (`mem::smem_group`, `Spec::smem_groups`), and the loads a
+    /// group's first one read (nothing then at their own pc).
+    pub code: &'a [Inst],
+    pub code_starts: BTreeSet<u32>,
+    pub smem_grouped: crate::HashSet<u32>,
     /// Buffers only scalar loads read (`Spec::hw_bounds`), and those whose
     /// loads went unchecked (`Output::unchecked_res`).
     pub scalar_only: u64,
@@ -3064,6 +3080,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         sg,
         leader: None,
         known_active: crate::HashSet::default(),
+        code,
+        code_starts: block_starts(code),
+        smem_grouped: crate::HashSet::default(),
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,
@@ -3536,6 +3555,9 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
     if spec.addresses {
         mem::preload_addresses(&mut tr)?;
     }
+    if spec.exec_counts && tr.native.is_some() && tr.zero_addr.is_none() {
+        tr.zero_addr = Some(mem::zero_page_addr(&mut tr)?);
+    }
     mem::stage_inputs(&mut tr)?;
     if tr.w2 {
         // The wave as one subgroup: lane s of the low dword, lane s + 32 of the high.
@@ -3608,6 +3630,11 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         }
     }
     ok(tr.b.end_function())?;
+    // (`Spec::exec_counts`: the entry point's blocks count their executions.)
+    if spec.exec_counts && tr.native.is_some() {
+        let f = tr.b.module_ref().functions.iter().position(|f| f.def.as_ref().and_then(|d| d.result_id) == Some(func)).ok_or("the entry point's function")?;
+        mem::count_blocks(&mut tr, f)?;
+    }
     // (`Spec::marks_call`: the marks' function, after the entry point's.)
     if let Some(f) = tr.mark_fn {
         mem::emit_mark_fn(&mut tr, f)?;
@@ -4704,9 +4731,6 @@ fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
         };
         tr.b.line(f, ins.pc, tr.half);
     }
-    if tr.spec.exec_counts && tr.native.is_some() && tr.half == 0 && tr.b.selected_block().is_some() {
-        mem::count_exec(tr, ins.pc)?;
-    }
     translate_one(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {
@@ -4922,6 +4946,7 @@ impl Spec {
             smem_wide,
             lean_loads,
             exec_counts,
+            smem_groups,
         } = self;
         let flags = [
             *wave64,
@@ -4962,6 +4987,7 @@ impl Spec {
             *smem_wide,
             *lean_loads,
             *exec_counts,
+            *smem_groups,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -5229,6 +5255,7 @@ impl Spec {
             smem_wide: f(35),
             lean_loads: f(36),
             exec_counts: f(37),
+            smem_groups: f(38),
         })
     }
 }
@@ -5309,6 +5336,7 @@ mod tests {
         s.smem_wide = b();
         s.lean_loads = b();
         s.exec_counts = b();
+        s.smem_groups = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5404,6 +5432,7 @@ mod tests {
             smem_wide: false,
             lean_loads: false,
             exec_counts: false,
+            smem_groups: false,
         }
     }
 

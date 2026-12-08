@@ -594,7 +594,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("run")).unwrap();
         std::fs::write(dir.join("run").join("dsport.log"),
-            "[ 1.0][gpu-gfx] I: NFRAME LIVE store_refused store_miss compute id=00000000000000ab wave64=true spec_marks=false\nnoise\n[ 2.0] store_miss compute id=00000000000000cd wave64=false\n").unwrap();
+            "[ 1.0][gpu-gfx] I: NFRAME LIVE store_refused store_miss compute id=00000000000000ab wave64=true spec_marks=false\nnoise\n[ 2.0] store_miss compute id=00000000000000cd wave64=false\n[ 3.0] NFRAME LIVE store_refused store_resource_spec_ambiguous compute id=00000000000000ef wave64=true spec_marks=false\n[ 4.0] not a refusal compute id=00000000000000ff wave64=true\n").unwrap();
         let mut g = Group::default();
         read_log(&mut g, &dir.join("run").join("dsport.log"));
         assert_eq!(g.compute.keys().copied().collect::<Vec<_>>(), vec![(0xab, true), (0xcd, false), (0xef, true)]);

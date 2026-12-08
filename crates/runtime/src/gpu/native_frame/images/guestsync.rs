@@ -117,12 +117,18 @@ impl NativeImages {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;
+        if self.ledger.log_on {
+            self.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
+        }
         self.surfaces.insert(base, e)
     }
 
     /// `HashMap::remove` of a surface, noted for the registry's index.
     pub(super) fn surf_remove(&mut self, base: &u64) -> Option<Entry> {
         self.surf_epoch += 1;
+        if self.ledger.log_on && self.surfaces.contains_key(base) {
+            self.ledger.log_removal(*base, "surf_remove: the image leaves the store (park, retire or take)".to_string());
+        }
         self.surfaces.remove(base)
     }
 

@@ -2617,12 +2617,17 @@ impl NativeImages {
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are
     /// unproven (a read of it is `image_contents_unproven`, a draw's destination read names it).
     fn unprove(&mut self, base: u64) {
+        let mut pushed = false;
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             e.prior_shape_wrote = true;
             if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+                pushed = true;
             }
+        }
+        if pushed {
+            self.ledger.log_removal(base, "unprove (new shape over written memory): pending image_contents_unproven added".to_string());
         }
     }
 
@@ -2764,6 +2769,16 @@ impl NativeImages {
     /// stencil), each with the surface's whole area. Lane B names them when its draw reads the target's old contents.
     pub fn start_holes(&self, base: u64) -> Vec<Hole> {
         let Some(e) = self.surfaces.get(&base) else { return Vec::new() };
+        if self.ledger.log_on && !e.pending.is_empty() {
+            // Replay test tool (`--dump-image`): a draw that reads a target's old contents asked for its start holes.
+            let c = if self.ledger.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.ledger.cmd) };
+            let mut m = self.ledger.checks.borrow_mut();
+            let v = m.entry(base).or_default();
+            let what = format!("start_holes asked (a draw reading the target's old contents): pending {:?}", e.pending);
+            if v.len() < 64 && !v.last().is_some_and(|l| l.ends_with(&what)) {
+                v.push(format!("{c}: {what}"));
+            }
+        }
         e.pending.iter().map(|n| Hole { name: n.clone(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: None }).collect()
     }
 
@@ -3129,11 +3144,16 @@ impl NativeImages {
     /// `image_contents_unproven`) until a write of its own is recorded. It is not a same-base shape change, so its own
     /// base's reshape rule still sees the image as it was.
     fn unprove_shared(&mut self, base: u64) {
+        let mut pushed = false;
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+                pushed = true;
             }
+        }
+        if pushed {
+            self.ledger.log_removal(base, "unprove_shared: pending image_contents_unproven added".to_string());
         }
     }
 

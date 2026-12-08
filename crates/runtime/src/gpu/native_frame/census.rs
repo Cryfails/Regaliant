@@ -147,6 +147,11 @@ impl FrameMap {
         }
     }
 
+    /// The blocks mapped now: block address to the hash it was filled from and its length (for `FileHost::set_mapped_blocks`).
+    pub fn blocks(&self) -> Arc<HashMap<u64, (u64, u64)>> {
+        Arc::new(self.mapped.iter().map(|(&a, &h)| (a, (h, self.lens[&a]))).collect())
+    }
+
     /// Makes the mapping the blocks frame `frame` lists, from the save. `dirty`: guest ranges the walk wrote since the last
     /// update (copied again from the save). Returns (blocks mapped, bytes mapped, problems), as [`map_frame`].
     pub fn update(&mut self, save: &Save, frame: usize, dirty: &super::issue::arena::RangeSet) -> Result<(u64, u64, Vec<String>), String> {

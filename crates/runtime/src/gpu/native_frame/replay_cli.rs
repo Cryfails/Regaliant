@@ -353,6 +353,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         if draws {
             let map_t = Instant::now();
             let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
+            host.set_mapped_blocks(Some(map.blocks()));
             println!("frame {i}: the frame's blocks mapped in {:.0} ms", map_t.elapsed().as_secs_f64() * 1e3);
             if !problems.is_empty() {
                 println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
@@ -361,6 +362,7 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         }
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
+        host.set_mapped_blocks(None);
         let native = native?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;

@@ -448,6 +448,11 @@ pub struct FileHost {
     mirror: std::sync::atomic::AtomicBool,
     /// The guest ranges written into the mapped copy since the last `take_mirrored`.
     mirrored: Mutex<super::issue::arena::RangeSet>,
+    /// The blocks the process holds mapped from the save (block address to the hash it was filled from and its length), while the frame
+    /// is mapped: a block the walk reads for the first time is taken from there (the saved bytes are already in memory, inflated
+    /// once for the mapping) instead of being inflated again. The mapped copy differs from the save only where the walk wrote
+    /// (mirrored writes, which the block's own write bits name and a merge never overwrites).
+    mapped_src: Mutex<Option<Arc<HashMap<u64, (u64, u64)>>>>,
     /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
     /// remember what they read.
     vers: Arc<super::issue::arena::PageVersions>,
@@ -466,6 +471,7 @@ impl FileHost {
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
+            mapped_src: Mutex::new(None),
             vers: Arc::new(Default::default()),
         })
     }
@@ -479,6 +485,23 @@ impl FileHost {
     /// (`run_frame`) must not write into the mapped copy, which the recorder's dirty set would not see.
     pub fn set_mirror(&self, on: bool) {
         self.mirror.store(on, Ordering::Relaxed);
+    }
+
+    /// Tells the host which blocks the process has mapped from the save (`census::FrameMap::blocks`), or None when no copy is mapped.
+    /// A reset forgets it: the next map update tells it again.
+    pub fn set_mapped_blocks(&self, m: Option<Arc<HashMap<u64, (u64, u64)>>>) {
+        *self.mapped_src.lock() = m;
+    }
+
+    /// The saved bytes of the block at `baddr` (hash `hash`) from the process's mapped copy of the frame, when it holds that block
+    /// whole.
+    fn mapped_bytes(&self, baddr: u64, hash: u64) -> Option<Vec<u8>> {
+        let m = self.mapped_src.lock().clone()?;
+        let &(h, len) = m.get(&baddr)?;
+        if h != hash || len == 0 || len > BLOCK_BYTES || !crate::mem::readable(baddr, len) {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(baddr as *const u8, len as usize) }.to_vec())
     }
 
     fn mirror_bytes(&self, a: u64, data: &[u8]) {
@@ -508,6 +531,7 @@ impl FileHost {
         } else {
             self.mem.clear();
         }
+        *self.mapped_src.lock() = None;
         st.frame = frame;
         st.list = list;
         st.holes.clear();
@@ -574,7 +598,10 @@ impl FileHost {
         };
         if !b.resolved() {
             let got = match b.hash {
-                Some(h) => self.save.inflate_block(h),
+                Some(h) => match self.mapped_bytes(baddr, h) {
+                    Some(v) => Ok(v),
+                    None => self.save.inflate_block(h),
+                },
                 None => Err((HOLE_UNSAVED_READ, String::new())),
             };
             b.resolve(got, HOLE_UNSAVED_READ);

@@ -378,6 +378,8 @@ pub struct Shared {
     pub baton: Baton,
     pub book: Arc<LabelBook>,
     pub registry: Arc<SavedRegistry>,
+    /// The pages the CPU rewrote in the frame, as each submission sees them (`Reader::cpu_pages`).
+    pub cpu_pages: Option<Arc<crate::gpu::native_frame::reader::CpuPages>>,
 }
 
 impl Shared {
@@ -385,7 +387,8 @@ impl Shared {
     pub fn new(world: World, host: Arc<FileHost>, queues: usize, registry: Arc<SavedRegistry>) -> Arc<Shared> {
         registry.begin_frame(world.arena.table());
         let written = world.arena.written.clone();
-        Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry })
+        let cpu_pages = world.arena.cpu_pages();
+        Arc::new(Shared { world: Mutex::new(Guarded(world)), host, written, baton: Baton::new(queues), book: Arc::new(LabelBook::default()), registry, cpu_pages })
     }
 
     /// The world back, once the walk is over. An error when a handle to the shared state outlived the walk (the
@@ -1073,6 +1076,7 @@ fn queue_thread(sh: &Arc<Shared>, qi: usize, work: &QueueWork, seed: Option<&Reg
     if let Some(s) = seed {
         rd.seed(s);
     }
+    rd.cpu_pages = sh.cpu_pages.clone();
     let registry: Arc<dyn ProgramRegistry> = sh.registry.clone();
     rd.hook = Some(Box::new(Hook { sh: sh.clone(), host: host.clone(), book: ComputeBook::new(registry.clone()) }));
     rd.enable_compute(registry);

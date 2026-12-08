@@ -233,6 +233,7 @@ impl DrawLane {
         }
 
         // What each item resolves to: its buffer's place, its texture and sampler decode.
+        let bindless = program.as_ref().is_none_or(|p| p.bindless);
         for (io, items) in [(Some(&pair.vertex), &v_items), (pair.pixel.as_ref(), &p_items)] {
             let (Some(io), Ok(items)) = (io, items) else { continue };
             for item in items {
@@ -272,8 +273,30 @@ impl DrawLane {
                     Item::Sampler { res, .. } | Item::CompareSampler { res, .. } => match io.sampler(res) {
                         Err(n) => out.push(Reason::own(n)),
                         Ok(s) => {
-                            if let Some(n) = cx.images.survey_sampler_compare(&s, matches!(*item, Item::CompareSampler { .. }), io.uses_of(res)) {
-                                out.push(Reason::own(n));
+                            let compare = matches!(*item, Item::CompareSampler { .. });
+                            if io.paired(bindless, res) {
+                                // A sampler held per pair: the object of each mapping its pairs need.
+                                for p in io.pairs.iter().filter(|p| p.smp == res) {
+                                    match io.pair_uses(p) {
+                                        Err(n) => out.push(Reason::own(n)),
+                                        Ok(list) => {
+                                            for (_, uses) in list {
+                                                if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                                    out.push(Reason::own(n));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match io.uses_of(res, compare, bindless) {
+                                    Err(n) => out.push(Reason::own(n)),
+                                    Ok(uses) => {
+                                        if let Some(n) = cx.images.survey_sampler_compare(&s, compare, uses) {
+                                            out.push(Reason::own(n));
+                                        }
+                                    }
+                                }
                             }
                         }
                     },

@@ -1030,6 +1030,12 @@ impl GpuArena {
         self.subs = subs;
     }
 
+    /// The pages the CPU rewrote in the current frame, as each submission sees them, for the readers' command-processor reads
+    /// (`reader::CpuPages`); None when the frame has none.
+    pub fn cpu_pages(&self) -> Option<Arc<super::super::reader::CpuPages>> {
+        super::super::reader::CpuPages::new(self.cpu_vers.clone(), &self.save_holes, self.subs.clone()).map(Arc::new)
+    }
+
     /// The runs seen through the current frame's blocks.
     pub fn table(&self) -> Arc<LiveTable> {
         self.table.clone()
@@ -1189,6 +1195,12 @@ impl Arena for GpuArena {
         // Not the `written` check: the CPU view's bytes as they stand (the frame start's, the CP writes walked so far).
         self.host.read_bytes(r.base, out);
         Ok(())
+    }
+
+    fn non_resident(&self, r: GuestRange) -> bool {
+        let end = r.base.saturating_add(r.len);
+        let first = self.nonres.partition_point(|s| s.1 <= r.base);
+        self.nonres.get(first).is_some_and(|s| s.0 < end)
     }
 
     fn gpu_written(&self, r: GuestRange) -> bool {

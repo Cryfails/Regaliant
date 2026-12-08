@@ -32,6 +32,10 @@ pub const F_OTHER: u16 = 0x1000;
 /// The op kind of one image instruction. Sample = a plain `image_sample*` (not a compare), gather = a non-compare
 /// `image_gather4*`, fetch = `image_load` or `image_load_mip`; anything else (or an unnamed opcode) is `other`.
 pub fn kind_of(name: Option<&str>) -> ImageUses {
+    ImageUses { compared: name.is_some_and(is_compare_sample), ..kind_of_op(name) }
+}
+
+fn kind_of_op(name: Option<&str>) -> ImageUses {
     let form = |listed: u16| if listed != 0 { listed } else { F_UNLISTED };
     match name {
         Some(n) if crate::gpu::native_frame::draw::is_plain_sample(n) => {

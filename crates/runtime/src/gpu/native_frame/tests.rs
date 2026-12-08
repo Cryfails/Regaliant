@@ -445,6 +445,37 @@ fn native_frame_register_pairs_and_context_state_packets() {
     assert_eq!(rig.skip(name::CONTEXT_POP_EMPTY), 1);
 }
 
+#[test]
+fn native_frame_a_register_table_on_a_page_the_cpu_rewrote_is_read_as_its_submission_saw_it() {
+    use super::savefmt::CpuVer;
+    let page = BASE + 0xB_0000;
+    let words = |a: u32, b: u32| {
+        let mut bytes = vec![0u8; 4096];
+        bytes[..16].copy_from_slice(&[5u32, a, 6, b].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        bytes
+    };
+    // The frame-start bytes are the first reader's (all zero here); submission 1 sees the CPU's later write; submission 0 the first.
+    let vers = Arc::new(vec![
+        CpuVer { page, first_sub: 0, last_sub: 0, bytes: words(0, 0) },
+        CpuVer { page, first_sub: 1, last_sub: u32::MAX, bytes: words(0x111, 0x222) },
+    ]);
+    let holes = vec![("cpu_rewrote_between_reads".to_string(), page)];
+    let subs: std::collections::HashMap<(u32, u64), u32> = [((crate::gpu::GFX, 1), 0), ((crate::gpu::GFX, 2), 1)].into_iter().collect();
+    let stream = pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(page), hi(page), 2]);
+    for (submit, want) in [(1u64, (0u32, 0u32)), (2, (0x111, 0x222))] {
+        let mut rig = Rig::new();
+        rig.host.put(page, &[5, 9, 6, 9]);
+        rig.reader.cpu_pages = super::reader::CpuPages::new(vers.clone(), &holes, subs.clone()).map(Arc::new);
+        assert!(rig.reader.cpu_pages.is_some());
+        rig.reader.counts.submits = submit;
+        rig.run(&stream);
+        assert_eq!((rig.reader.reg(Space::Ctx, 5), rig.reader.reg(Space::Ctx, 6)), want, "submission {submit}");
+    }
+    // A page the gate does not let through (a second hole kind names it) is read as the host holds it.
+    let holes = vec![("cpu_rewrote_between_reads".to_string(), page), ("texture_unmapped".to_string(), page)];
+    assert!(super::reader::CpuPages::new(vers, &holes, subs).is_none());
+}
+
 /// What the sink was called with: (ordinal, address, width, height, format).
 type FlipCall = (u64, u64, u32, u32, u32);
 

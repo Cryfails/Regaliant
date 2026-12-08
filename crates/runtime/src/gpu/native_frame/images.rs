@@ -3643,6 +3643,9 @@ impl NativeImages {
             if s.dcc && !dcc_saved && dcc_clear.is_none() {
                 let rec = io.arena.gpu_image(t.base).map(|r| (r.vkformat, r.width, r.height, r.layers, r.levels, r.depth));
                 eprintln!("DCCDIAG base {:#x} fmt {:?} {}x{} lv{} ly{} d{} kind {:?} fill_over {:?} rec {:?} layout_ok {}", t.base, s.format, t.width, t.height, s.levels, s.layers, s.depth, io.arena.save_hole_at(t.base), s.layout.as_ref().ok().and_then(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64)), rec, s.layout.is_ok());
+                let m = texture_dcc_meta(&s);
+                let mrange = m.ok().map(|(lo, sz)| (lo, sz, io.arena.save_hole(GuestRange { base: lo, len: sz }).map(|x| x.to_string()), !matches!(self.meta.find(lo, lo + sz), metaclear::Found::None)));
+                eprintln!("DCCDIAG   meta {:?} raw6 {:#x} raw7 {:#x} pending-meta-fills-overlap {:?}", mrange, t.raw[6], t.raw[7], mrange.as_ref().map(|r| r.3));
             }
             let plan = Plan {
                 base: t.base,

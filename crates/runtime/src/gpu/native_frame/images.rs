@@ -113,6 +113,8 @@ pub mod name {
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
     /// format and usage (`vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE` fails or its limits are short).
     pub const IMAGE_CUBE_UNSUPPORTED: &str = "image_cube_compatible_unsupported";
+    /// A custom border colour (S# BORDER_COLOR_TYPE 3) under a view whose DST_SEL is not the identity or whose format is an integer one.
+    pub const SAMPLER_BORDER_CUSTOM_MAPPED: &str = "sampler_border_custom_mapped";
     /// A sampler that needs a border colour component mapping on a device without `borderColorSwizzle`.
     pub const BORDER_SWIZZLE_UNSUPPORTED: &str = "sampler_border_swizzle_unsupported";
     /// An image made over memory the GPU wrote as a buffer (`desc_gpu_written_load` when the CPU reads it) takes its first contents from
@@ -470,20 +472,61 @@ pub fn view_format_is_srgb(t: &[u32; 8]) -> bool {
     )
 }
 
-/// The border colour mapping a sampler needs when the S# `s` is used with the image whose T# is `t`: `Some((DST_SEL, sRGB))` when the
-/// S# border is opaque black (BORDER_COLOR_TYPE 1, RDNA2 ISA, S# word 3 bits 31:30) and the view's DST_SEL is not the identity (XYZW,
-/// 0xfac), None otherwise. Vulkan (VkSamplerBorderColorComponentMappingCreateInfoEXT, `borderColorSwizzle`): only an opaque black (or
-/// custom) border colour is remapped to the view's components, and a view of the identity components needs none; a transparent black
-/// or opaque white border holds one value in every component, so a selector of 0 or 1 gives its own constant whatever the border
-/// holds. `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none. The mapping is
-/// exactly the view's: the sampler key is (S# state, DST_SEL, sRGB), so two views share a sampler object only when their mappings are one.
+/// What a sample use tells the sampler decode (`rres_sampler::SampleUses`), for the compute lane, which names no `native_pass` module.
+pub(in crate::gpu) type SampleUses = rres_sampler::SampleUses;
+
+/// Bit 12 of the DST_SEL field of a border mapping (`border_map`): the view is an integer format, so its sampler object takes the INT
+/// forms of the border colour. (A DST_SEL has 12 bits; the key word of a mapping, `bindless::border_word`, holds 16.)
+pub const BORDER_INT: u16 = 0x1000;
+
+/// Whether the T#'s format makes a Vulkan view of an integer format (UINT or SINT).
+pub fn view_format_is_int(t: &[u32; 8]) -> bool {
+    old::vk_format(Tsharp::decode(t).format).is_some_and(is_int)
+}
+
+/// The border colour mapping a sampler needs when the S# `s` is used with the image whose T# is `t`: None when the sampler object of the S#
+/// alone is the right one, else `Some((DST_SEL | BORDER_INT?, sRGB))`, the key of the sampler object that carries what this use needs:
+/// * the component mapping, when the S# border is opaque black (BORDER_COLOR_TYPE 1, RDNA2 ISA, S# word 3 bits 31:30) and the view's DST_SEL
+///   is not the identity (XYZW, 0xfac). Vulkan (VkSamplerBorderColorComponentMappingCreateInfoEXT, `borderColorSwizzle`): only an opaque black
+///   (or custom) border colour is remapped to the view's components, and a view of the identity components needs none; a transparent black
+///   or opaque white border holds one value in every component, so a selector of 0 or 1 gives its own constant whatever the border holds.
+///   `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none. The mapping is exactly the view's:
+///   the sampler key is (S# state, DST_SEL, sRGB), so two views share a sampler object only when their mappings are one.
+/// * the integer class (`BORDER_INT`), when the S# addresses with its border (`uses_border`), the view is an integer format and the border colour is one of the three predefined ones. Vulkan
+///   (Image Operations, "Instruction/Format/Sampler/Image View Validation"): a sampler whose `borderColor` is an integer type used with an
+///   image view whose format is not an integer one, and one whose `borderColor` is a float type used with a view that is not a float one,
+///   return poison; "Border Replacement" gives the INT and FLOAT forms of each colour (`VK_BORDER_COLOR_INT_OPAQUE_BLACK`: [0, 0, 0, 1]).
+///   A view of an integer format therefore takes the INT form of the border it states (transparent black, opaque black, opaque white).
+/// A custom border (type 3) is never mapped here: `border_check` names it.
 pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
     const IDENTITY_DST_SEL: u16 = 0xfac;
-    if s[3] >> 30 != 1 || crate::gpu::vk::border_color_swizzle_from_image() {
-        return None;
-    }
+    let ty = s[3] >> 30;
     let dst = (t[3] & 0xfff) as u16;
-    (dst != IDENTITY_DST_SEL).then(|| (dst, view_format_is_srgb(t)))
+    let int = ty != 3 && uses_border(s) && view_format_is_int(t);
+    let swizzle = ty == 1 && dst != IDENTITY_DST_SEL && !crate::gpu::vk::border_color_swizzle_from_image();
+    match (swizzle, int) {
+        (false, false) => None,
+        (true, _) => Some((dst | if int { BORDER_INT } else { 0 }, view_format_is_srgb(t))),
+        (false, true) => Some((IDENTITY_DST_SEL | BORDER_INT, false)),
+    }
+}
+
+/// Whether the S# addresses outside the texture with the border colour (CLAMP_BORDER, 6, on any of its three axes; RDNA2 ISA S# word 0, CLAMP_X
+/// bits 2:0, CLAMP_Y 5:3, CLAMP_Z 8:6). Vulkan (`VkSamplerCreateInfo::borderColor`): the border colour is read only for `VK_SAMPLER_ADDRESS_MODE_
+/// CLAMP_TO_BORDER`, so the class of the border matters only then.
+pub fn uses_border(s: &[u32; 4]) -> bool {
+    (0..3).any(|axis| (s[0] >> (3 * axis)) & 7 == 6)
+}
+
+/// [`border_map`], or the named refusal `sampler_border_custom_mapped` for an S# whose border colour is the custom one (BORDER_COLOR_TYPE 3: the
+/// colour comes from the border colour table the reader does not capture, TA_BC_BASE_ADDR) used with a view whose DST_SEL is not the identity
+/// or whose format is an integer one: the view would remap or reclass a colour nothing here knows. (Every S# of type 3 is refused when its
+/// sampler object is made, `rres_sampler_border_table`; this names it at the use, in graphics, compute and image tables alike.)
+pub fn border_check(s: &[u32; 4], t: &[u32; 8]) -> Result<Option<(u16, bool)>, &'static str> {
+    if s[3] >> 30 == 3 && ((t[3] & 0xfff) as u16 != 0xfac || view_format_is_int(t)) {
+        return Err(name::SAMPLER_BORDER_CUSTOM_MAPPED);
+    }
+    Ok(border_map(s, t))
 }
 
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
@@ -2556,21 +2599,33 @@ impl NativeImages {
         if self.sampler_states.len() as u64 >= u64::from(c.limits.max_sampler_allocation_count) {
             return Err(name::SAMPLER_ALLOCATION_LIMIT);
         }
-        let ci = rres_sampler::create_info(&spec);
+        let mut ci = rres_sampler::create_info(&spec);
+        let (dst, srgb, int) = match border {
+            Some((d, srgb)) => (d & 0xfff, srgb, d & BORDER_INT != 0),
+            None => (0xfac, false, false),
+        };
+        // The integer class of the border colour (`border_map`): the INT form of the colour the S# states (Vulkan, `VkBorderColor`:
+        // `VK_BORDER_COLOR_INT_TRANSPARENT_BLACK`, `_INT_OPAQUE_BLACK`, `_INT_OPAQUE_WHITE`).
+        if int {
+            ci = ci.border_color(match spec.border {
+                rres_sampler::Border::TransparentBlack => vk::BorderColor::INT_TRANSPARENT_BLACK,
+                rres_sampler::Border::OpaqueBlack => vk::BorderColor::INT_OPAQUE_BLACK,
+                rres_sampler::Border::OpaqueWhite => vk::BorderColor::INT_OPAQUE_WHITE,
+            });
+        }
         // The border colour's remapping from the T# DST_SEL (`StageIo::uses_of`): the view's own components (Vulkan,
         // VkSamplerBorderColorComponentMappingCreateInfoEXT: "a remapping from components of the border color to components of the vector
         // returned by shader image instructions"; `srgb`: the sampler is combined with an image view of an sRGB encoded format).
         let mut mapping;
-        let ci = match border {
-            Some((dst, srgb)) => {
-                if !crate::gpu::vk::border_color_swizzle() {
-                    return Err(name::BORDER_SWIZZLE_UNSUPPORTED);
-                }
-                let comps = swizzle_of(dst).ok_or(name::TEXTURE_DST_SEL)?;
-                mapping = vk::SamplerBorderColorComponentMappingCreateInfoEXT::default().components(comps).srgb(srgb);
-                ci.push_next(&mut mapping)
+        let ci = if spec.border == rres_sampler::Border::OpaqueBlack && dst != 0xfac {
+            if !crate::gpu::vk::border_color_swizzle() {
+                return Err(name::BORDER_SWIZZLE_UNSUPPORTED);
             }
-            None => ci,
+            let comps = swizzle_of(dst).ok_or(name::TEXTURE_DST_SEL)?;
+            mapping = vk::SamplerBorderColorComponentMappingCreateInfoEXT::default().components(comps).srgb(srgb);
+            ci.push_next(&mut mapping)
+        } else {
+            ci
         };
         let sampler = unsafe { c.device.create_sampler(&ci, None) }.map_err(|e| {
             crate::warn!("native images: vkCreateSampler: {e}");

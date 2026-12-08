@@ -18,6 +18,9 @@ use crate::gpu::vk::ctx;
 use ash::vk;
 use std::sync::OnceLock;
 
+/// Push-constant dwords of the kernel (`rdna::kernels::DETILE_NATIVE_PC_WORDS`, a `static` there).
+const PC_WORDS: usize = 32;
+
 /// One dispatch: the layer's device address (byte 0 of the layer), the output address, and the layout's words for the (mip, layer).
 #[derive(Clone, Copy, Debug)]
 pub struct Job {
@@ -28,8 +31,8 @@ pub struct Job {
 
 impl Job {
     /// The kernel's push constants.
-    pub fn push_constants(&self) -> [u32; rdna::kernels::DETILE_NATIVE_PC_WORDS] {
-        let mut pc = [0u32; rdna::kernels::DETILE_NATIVE_PC_WORDS];
+    pub fn push_constants(&self) -> [u32; PC_WORDS] {
+        let mut pc = [0u32; PC_WORDS];
         pc[0] = self.src as u32;
         pc[1] = (self.src >> 32) as u32;
         pc[2] = self.dst as u32;
@@ -206,6 +209,12 @@ mod tests {
                 assert_eq!(u64::from(emulate(&words, el)), layout.offset_3d(x, y, z), "{e}: {x},{y},{z}");
             }
         }
+    }
+
+    #[test]
+    fn the_kernels_push_constants_are_the_jobs() {
+        assert_eq!(rdna::kernels::DETILE_NATIVE_PC_WORDS, PC_WORDS);
+        assert_eq!(rdna::kernels::DETILE_NATIVE_LOCAL_SIZE, 64);
     }
 
     fn noise(n: usize, seed: u64) -> Vec<u8> {

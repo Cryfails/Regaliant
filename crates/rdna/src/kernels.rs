@@ -2258,14 +2258,15 @@ fn build_detile() -> Result<Vec<u32>, rspirv::dr::Error> {
     Ok(finish(b))
 }
 
-/// Workgroup size of `detile_native`.
-pub const DETILE_NATIVE_LOCAL_SIZE: u32 = 64;
+/// Workgroup size of `detile_native`. (The constants of this kernel are `static`s: a `const` line of this file is part of the translator source hash, see
+/// `RESOLVE_HEADER_DWORDS`.)
+pub static DETILE_NATIVE_LOCAL_SIZE: u32 = 64;
 /// Push-constant dwords of `detile_native` (128 bytes, the guaranteed limit).
-pub const DETILE_NATIVE_PC_WORDS: usize = 32;
+pub static DETILE_NATIVE_PC_WORDS: usize = 32;
 /// Output dwords one row of the dispatch covers (a dispatch of `groups_x` of at most 65535 groups, then `groups_y` rows).
-pub const DETILE_NATIVE_ROW: u32 = 65535 * DETILE_NATIVE_LOCAL_SIZE;
+pub static DETILE_NATIVE_ROW: u32 = 65535 * 64;
 /// Bit of the shifts word that makes the layout a thick 3D volume.
-pub const DETILE_NATIVE_THICK: u32 = 1 << 31;
+pub static DETILE_NATIVE_THICK: u32 = 1 << 31;
 
 /// The engine's own device detiler: one (mip, layer) of a surface laid out in the console's address order (linear, a thin
 /// patterned mode with mip tails and slice XOR, or a thick 3D volume), read from guest memory as the device holds it (a buffer
@@ -3208,6 +3209,12 @@ pub static JOB_FLAG_TABLE_ENTRY: u32 = 2;
 /// Job flag: the entry is of a table of no one class (`translate::TABLE_CLASS_SHIFT`): the view found need only be of the dimension
 /// the job's `out2` names (any array of it), and the written word is its index with its class above the class shift.
 pub static JOB_FLAG_TABLE_CLASSED: u32 = 4;
+/// Job flag (a sampler job): the job's `out2` is the component mapping word of the sampler key (`bindless::Key::ssharp`); an S# whose
+/// border colour type is opaque black is looked up under it. (A `static`: see `RESOLVE_HEADER_DWORDS`.)
+pub static JOB_FLAG_BORDER_MAP: u32 = 8;
+/// Job flag (a sampler job): the view is an integer format, so the S#'s border colour takes its INT form when the S# addresses with its border
+/// (see `JOB_FLAG_BORDER_MAP`). (A `static`: see `RESOLVE_HEADER_DWORDS`.)
+pub static JOB_FLAG_BORDER_INT: u32 = 16;
 /// Chain op codes (the top two bits of an op dword; the low 30 bits are the operand).
 pub const OP_DEREF64: u32 = 0;
 pub const OP_DEREF32: u32 = 1;
@@ -4270,14 +4277,47 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
         let img_or_smp = k.or(is_img, is_smp)?;
         let do_key = k.and(img_or_smp, ok)?;
         k.if_(do_key, |k| {
-            // An S# is 4 words: the key's other words are zero.
+            // An S# is 4 words: the key's other words are zero, except the border colour mapping word (`bindless::border_word`; the CPU's
+            // `images::border_map`): with `JOB_FLAG_BORDER_MAP` an S# whose border colour type (word 3 bits 31:30) is opaque black (1) takes the
+            // job's component mapping word (`out2`); with `JOB_FLAG_BORDER_INT` an S# that addresses with its border (CLAMP_BORDER, 6, on an
+            // axis of word 0) and whose colour type is not the custom one (3) takes the integer class, bit 12 of the word (with the identity
+            // mapping when it has no component mapping).
             k.if_(is_smp, |k| {
                 for j in 4..8u32 {
                     let kj = k.c(j);
                     let z = k.c(0);
                     k.set_w(kj, z)?;
                 }
-                Ok(())
+                let (c0, c3, c4) = (k.c(0), k.c(3), k.c(4));
+                let (w0, w3) = (k.w(c0)?, k.w(c3)?);
+                let (z, one, three, six) = (k.c(0), k.c(1), k.c(3), k.c(6));
+                let ty = k.shr(w3, 30)?;
+                let opaque = k.eq(ty, one)?;
+                let custom = k.eq(ty, three)?;
+                let fmap = k.mask(flags, 8)?;
+                let has_map = k.ne(fmap, z)?;
+                let swz_on = k.and(has_map, opaque)?;
+                let swz = k.b.select(k.u32t, None, swz_on, out2, z)?;
+                let fint = k.mask(flags, 16)?;
+                let has_int = k.ne(fint, z)?;
+                let mut any_border = k.eq(z, one)?;
+                for axis in 0..3u32 {
+                    let f = k.shr(w0, 3 * axis)?;
+                    let f = k.mask(f, 7)?;
+                    let is6 = k.eq(f, six)?;
+                    any_border = k.or(any_border, is6)?;
+                }
+                let uses = any_border;
+                let not_custom = k.b.logical_not(k.bool_, None, custom)?;
+                let int_on = k.and(has_int, uses)?;
+                let int_on = k.and(int_on, not_custom)?;
+                let identity_word = k.c(0x1_0000 | 0xfac);
+                let has_swz = k.ne(swz, z)?;
+                let base = k.b.select(k.u32t, None, has_swz, swz, identity_word)?;
+                let int_bit = k.c(0x1000);
+                let with_int = k.b.bitwise_or(k.u32t, None, base, int_bit)?;
+                let w4 = k.b.select(k.u32t, None, int_on, with_int, swz)?;
+                k.set_w(c4, w4)
             })?;
             let z64 = k.k64(0);
             k.b.store(entry_v, z64, None, [])?;

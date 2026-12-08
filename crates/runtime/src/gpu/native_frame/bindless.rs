@@ -240,6 +240,13 @@ impl Purpose {
     }
 }
 
+/// The key word (word 4 of a sampler key) that names a border colour mapping: bit 16 set, the T# DST_SEL in the low 12 bits, the sRGB flag in
+/// bit 17. A job of the descriptor resolver carries it for a sampler the device reads (`JOB_FLAG_BORDER_MAP`), which looks the S# up under
+/// it when its border colour is opaque black.
+pub fn border_word((dst, srgb): (u16, bool)) -> u32 {
+    0x1_0000 | u32::from(dst) | (u32::from(srgb) << 17)
+}
+
 /// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
@@ -257,8 +264,8 @@ impl Key {
     pub fn ssharp(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
-        if let Some((dst, srgb)) = border {
-            words[4] = 0x1_0000 | u32::from(dst) | (u32::from(srgb) << 17);
+        if let Some(m) = border {
+            words[4] = border_word(m);
         }
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }

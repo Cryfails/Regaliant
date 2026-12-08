@@ -2079,3 +2079,30 @@ fn an_image_over_memory_another_image_stored_to_is_two_homes() {
     assert!(!two_homes_among(others(), &recorded, 0x1000, 0x8000, 0x9000), "that image stored nothing");
     assert!(!two_homes_among(others(), &BTreeSet::new(), 0x1000, 0x1800, 0x2800));
 }
+
+/// The integer class of a border (`border_map`, Vulkan "Instruction/Format/Sampler/Image View Validation": an INT `borderColor` goes with integer
+/// formats, a FLOAT one with the others): an integer view of an S# that addresses with its border takes the INT forms whatever its DST_SEL and
+/// whichever of the three predefined colours the S# states; an S# that does not address with its border, and a float view, are as before. A
+/// custom border (type 3) under a view that remaps or reclasses it is `border_check`'s named refusal.
+#[test]
+fn an_integer_view_takes_the_int_border_class_and_a_custom_border_under_a_remapping_view_is_named() {
+    let s = |border: u32, mode: u32| [mode | mode << 3 | mode << 6, 0, 0, border << 30];
+    let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+    let (r8_uint, r8_unorm) = (5, 1);
+    for border in 0..3 {
+        assert_eq!(border_map(&s(border, 6), &t(0xfac, r8_uint)), Some((0xfac | BORDER_INT, false)), "border {border}");
+        assert_eq!(border_map(&s(border, 2), &t(0xfac, r8_uint)), None, "no border addressing: the class is not read");
+        assert_eq!(border_map(&s(border, 6), &t(0xfac, r8_unorm)), None, "a float view");
+    }
+    // Opaque black under a swizzled integer view: the component mapping and the class together; without border addressing the mapping alone.
+    assert_eq!(border_map(&s(1, 6), &t(0x1a4, r8_uint)), Some((0x1a4 | BORDER_INT, false)));
+    assert_eq!(border_map(&s(1, 2), &t(0x1a4, r8_uint)), Some((0x1a4, false)));
+    assert_eq!(border_map(&s(0, 6), &t(0x1a4, r8_uint)), Some((0xfac | BORDER_INT, false)), "transparent black needs no component mapping");
+    assert_ne!(crate::gpu::native_frame::bindless::Key::ssharp(&s(0, 6), false, border_map(&s(0, 6), &t(0xfac, r8_uint))), crate::gpu::native_frame::bindless::Key::ssharp(&s(0, 6), false, None));
+    // Custom border: refused at the use when the view is not the identity or is an integer format; the identity float view is the plain case.
+    assert_eq!(border_check(&s(3, 6), &t(0x1a4, r8_unorm)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED));
+    assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_uint)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED));
+    assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_unorm)), Ok(None));
+    assert_eq!(border_check(&s(1, 6), &t(0x1a4, r8_unorm)), Ok(Some((0x1a4, false))));
+    assert!(uses_border(&s(0, 6)) && !uses_border(&s(0, 2)) && uses_border(&[2 << 3 | 6 << 6, 0, 0, 0]));
+}

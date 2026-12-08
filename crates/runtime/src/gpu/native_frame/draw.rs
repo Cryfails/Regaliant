@@ -1622,8 +1622,9 @@ impl StageIo {
     fn border_for(&self, smp: usize, t: Option<&[u32; 8]>) -> Result<Option<(u16, bool)>, &'static str> {
         let Some(Resolved::Sampler(s)) = self.resources.get(smp) else { return Ok(None) };
         match t {
-            Some(t) => Ok(super::images::border_map(s, t)),
-            None if s[3] >> 30 == 1 => Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+            Some(t) => super::images::border_check(s, t),
+            // (An S# that addresses with its border and is not the custom one needs the integer class of its view too: its format is as unknown.)
+            None if s[3] >> 30 == 1 || (super::images::uses_border(s) && s[3] >> 30 != 3) => Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
             None => Ok(None),
         }
     }
@@ -3748,24 +3749,46 @@ impl DrawLane {
                     continue;
                 }
                 let out = (bind_at + tr::BIND_INFO_DWORDS as usize * g.res) as u32;
-                // A sampler the device reads that the translation holds per pair: the resolver writes one row dword for each use too. It
-                // makes no border mapping, so every image of a pair must be one the CPU shows needs none (a T# with the identity
-                // DST_SEL); any other, and an image table, is the named refusal.
+                // A sampler the device reads that the translation holds per pair: the resolver writes one row dword for each use too, under
+                // the mapping the use's view needs (`Job::sampler_mapped`): the T# of an image the CPU holds gives it (`border_map` of an opaque
+                // black S#, which the kernel applies only to an S# that is opaque black), for an image table each entry's own, and an entry with
+                // no T# none. An image whose T# the device reads too has no mapping to give: `sampler_border_map_gpu_resolved`.
                 if g.kind == resolve::Kind::Sampler {
                     let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                     for p in io.pairs.iter().filter(|p| p.smp == g.res) {
-                        let identity = matches!(io.resources.get(p.img), Some(Resolved::Image(t)) if super::images::border_map(&[0, 0, 0, 1 << 30], &t.raw).is_none());
-                        if p.table || !identity {
-                            return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED);
-                        }
                         if p.compare {
                             return Err(refusal::BINDING_MISMATCH);
                         }
-                        if p.plain {
-                            stage_jobs.push(Job::sampler(g.words.clone(), p.at as u32, expect));
+                        match io.resources.get(p.img) {
+                            Some(Resolved::Image(t)) if p.plain => stage_jobs.push(Job::sampler_mapped(g.words.clone(), p.at as u32, expect, Some(&t.raw))),
+                            Some(Resolved::ImageTable(entries)) if p.plain => {
+                                for k in 0..tr::IMAGE_TABLE_LEN as usize {
+                                    let t = entries.get(k).and_then(|e| e.as_ref()).map(|t| &t.raw);
+                                    stage_jobs.push(Job::sampler_mapped(g.words.clone(), (p.at + k) as u32, expect, t));
+                                }
+                            }
+                            Some(Resolved::Image(_) | Resolved::ImageTable(_)) => {}
+                            _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
                         }
                     }
                 }
+                // A sampler the device reads that has its own bind row (one image resource): its sampler object carries the mapping that image's
+                // view needs, looked up under the mapped key (`Job::sampler_mapped`); an image whose T# the device reads gives none to look up.
+                let smap = if g.kind == resolve::Kind::Sampler && !io.paired(program.bindless, g.res) {
+                    let mut imgs: Vec<usize> = io.sample_uses.iter().filter(|u| u.1 == g.res).map(|u| u.0).collect();
+                    imgs.sort_unstable();
+                    imgs.dedup();
+                    match imgs.as_slice() {
+                        [] => None,
+                        [img] => match io.resources.get(*img) {
+                            Some(Resolved::Image(t)) => Some(&t.raw),
+                            _ => return Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+                        },
+                        _ => return Err(refusal::SAMPLER_BORDER_FIXED_LAYOUT),
+                    }
+                } else {
+                    None
+                };
                 stage_jobs.push(match g.kind {
                     resolve::Kind::Buffer => {
                         // Only the address form of the program reads a buffer whose V# the CPU cannot read.
@@ -3782,7 +3805,7 @@ impl DrawLane {
                         match (g.kind, g.written) {
                             (resolve::Kind::Image, true) => Job::storage_image(g.words.clone(), out, expect),
                             (resolve::Kind::Image, false) => Job::image(g.words.clone(), out, expect),
-                            _ => Job::sampler(g.words.clone(), out, expect),
+                            _ => Job::sampler_mapped(g.words.clone(), out, expect, smap),
                         }
                     }
                     resolve::Kind::Load | resolve::Kind::Args => return Err(resolve::refusal::NOT_ADDRESSED),

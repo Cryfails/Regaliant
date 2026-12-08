@@ -266,6 +266,24 @@ impl Job {
         Job { out, expect: binding, purposes: SAMPLER_PURPOSES, ..Job::with(Kind::Sampler, words) }
     }
 
+    /// An S# the device reads, used with the image whose T# is `t` (None: no image, or none the CPU knows of): the kernel looks the S# up under the
+    /// mapped key `images::border_map` gives for it (`JOB_FLAG_BORDER_MAP`: the component mapping, for an S# whose border colour type is opaque
+    /// black; `JOB_FLAG_BORDER_INT`: the integer class, for an S# that addresses with its border, whose colour type is not the custom one), and
+    /// under the plain key when the S# needs neither. A miss is `desc_gpu_sampler_unregistered`.
+    pub fn sampler_mapped(words: Vec<Src>, out: u32, binding: u32, t: Option<&[u32; 8]>) -> Job {
+        let mut j = Job::sampler(words, out, binding);
+        let Some(t) = t else { return j };
+        // The component mapping of an opaque black border (the probe has no border addressing, so no integer class in it).
+        if let Some(m) = super::images::border_map(&[0, 0, 0, 1 << 30], t) {
+            j.out2 = super::bindless::border_word(m);
+            j.flags |= rdna::kernels::JOB_FLAG_BORDER_MAP;
+        }
+        if super::images::view_format_is_int(t) {
+            j.flags |= rdna::kernels::JOB_FLAG_BORDER_INT;
+        }
+        j
+    }
+
     /// A scalar load of `dwords` words from `ptr` + `offset`, copied to dword `out` of the block.
     pub fn load(ptr: Src, offset: u32, out: u32, dwords: u32) -> Job {
         Job { out, out2: dwords, load_off: offset, ..Job::with(Kind::Load, vec![ptr]) }
@@ -940,6 +958,28 @@ mod tests {
         vec![DevRun { start: 0x1000, end: 0x2000, dev: 0xA000 }, DevRun { start: 0x2000, end: 0x2800, dev: 0xC000 }, DevRun { start: 0x9000, end: 0xA000, dev: 0xE000 }]
     }
 
+    /// A sampler job of a device-read S# carries what its view needs (`Job::sampler_mapped`): the component mapping word for an opaque black
+    /// border, the integer class flag for an integer view, nothing for an identity float view or no image.
+    #[test]
+    fn a_device_read_sampler_job_carries_its_views_mapping() {
+        use super::super::bindless::{Key, border_word};
+        let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+        let words = || vec![Src::Known(1), Src::Known(2), Src::Known(3), Src::Known(4)];
+        let plain = Job::sampler(words(), 5, 2);
+        assert_eq!(Job::sampler_mapped(words(), 5, 2, None), plain);
+        assert_eq!(Job::sampler_mapped(words(), 5, 2, Some(&t(0xfac, 1))), plain, "an identity float view needs nothing");
+        let swz = Job::sampler_mapped(words(), 5, 2, Some(&t(0x1a4, 1)));
+        assert_eq!((swz.out2, swz.flags), (border_word((0x1a4, false)), rdna::kernels::JOB_FLAG_BORDER_MAP));
+        let int = Job::sampler_mapped(words(), 5, 2, Some(&t(0xfac, 5)));
+        assert_eq!((int.out2, int.flags), (0, rdna::kernels::JOB_FLAG_BORDER_INT));
+        let both = Job::sampler_mapped(words(), 5, 2, Some(&t(0x1a4, 5)));
+        assert_eq!(both.flags, rdna::kernels::JOB_FLAG_BORDER_MAP | rdna::kernels::JOB_FLAG_BORDER_INT);
+        // The record the kernel reads: flags in dword 8, the mapping word in dword 5.
+        let r = encode(&both, 0, 0, 0).unwrap();
+        assert_eq!((r[5], r[8]), (both.out2, both.flags));
+        assert_eq!(Key::ssharp(&[1, 2, 3, 4], false, Some((0x1a4, false))).words[4], both.out2);
+    }
+
     #[test]
     fn a_range_is_found_in_one_run_only() {
         let r = runs();
@@ -1155,6 +1195,84 @@ mod tests {
         assert_eq!(h, ["desc_gpu_image_unregistered", "desc_gpu_layout", "desc_gpu_spec_differs", "desc_gpu_unmapped"]);
         assert!(!rec.ring().after_fence().1.is_empty(), "successes leave USE entries");
         sweep_against_the_cpu_rule();
+    }
+
+    /// Needs a device: `cargo test ... a_device_read_sampler_is_looked_up_under_its_views_mapping -- --ignored`. S#s the device reads, each looked up in the key
+    /// table under what `Job::sampler_mapped` says its view needs: the component mapping for an opaque black border (and only that), the integer
+    /// class for an S# that addresses with its border (and only that), the plain key otherwise.
+    #[test]
+    #[ignore]
+    fn a_device_read_sampler_is_looked_up_under_its_views_mapping() {
+        use super::super::bindless::{Key, Value, border_word};
+        use super::super::images::BORDER_INT;
+        use super::super::issue::seam::Recorder;
+        crate::gpu::vk::init().unwrap();
+        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+        let c = ctx();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        let mem = |bytes: u64| {
+            let (b, _, p) = c.host_buffer(bytes, usage).unwrap();
+            unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+            (b, p.cast::<u32>(), c.buffer_address(b))
+        };
+        let (_ab, ap, aa) = mem(4096);
+        let (_bb, bp, ba) = mem(4096);
+        let (block, kp, _) = mem(4096);
+        let (ga, gb) = (0x1_0000_0000u64, 0x2_0000_0000u64);
+        let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(vec![DevRun { start: ga, end: ga + 4096, dev: aa }, DevRun { start: gb, end: gb + 4096, dev: ba }]) };
+        let put = |p: *mut u32, at: usize, w: &[u32]| unsafe { w.iter().enumerate().for_each(|(i, v)| p.add(at + i).write(*v)) };
+        put(ap, 0x40, &[0x40, 2]);
+        // The S#s (B + 0x40 + 0x10 * j): opaque black without border addressing, opaque black with it, transparent black with it, transparent
+        // black without it, a custom border with it.
+        let clamp = 6 | 6 << 3 | 6 << 6;
+        let ss: [[u32; 4]; 5] = [[0x11, 0, 0, 1 << 30], [clamp | 0x22, 0, 0, 1 << 30], [clamp | 0x33, 0, 0, 0], [0x44, 0, 0, 0], [clamp | 0x55, 0, 0, 3 << 30]];
+        for (j, s) in ss.iter().enumerate() {
+            put(bp, 0x10 + 4 * j, s);
+        }
+        let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+        let (swz_f, swz_i, id_f, id_i) = (t(0x1a4, 1), t(0x1a4, 5), t(0xfac, 1), t(0xfac, 5));
+        let reg = |s: &[u32; 4], m: Option<(u16, bool)>, index: u32| Key::ssharp(s, false, m);
+        {
+            let mut tb = super::super::bindless::table().unwrap();
+            let v = |index| Value { index, dim: 0, class: 0, binding: 0, layout_ok: 1 };
+            tb.test_key(reg(&ss[0], None, 0), v(20));
+            tb.test_key(reg(&ss[0], Some((0x1a4, false)), 0), v(21));
+            tb.test_key(reg(&ss[1], Some((0x1a4, false)), 0), v(22));
+            tb.test_key(reg(&ss[1], Some((0x1a4 | BORDER_INT, false)), 0), v(23));
+            tb.test_key(reg(&ss[2], Some((0xfac | BORDER_INT, false)), 0), v(24));
+            tb.test_key(reg(&ss[2], None, 0), v(25));
+            tb.test_key(reg(&ss[3], None, 0), v(26));
+            tb.test_key(reg(&ss[4], None, 0), v(27));
+        }
+        assert_eq!(Key::ssharp(&ss[1], false, Some((0x1a4 | BORDER_INT, false))).words[4], border_word((0x1a4 | BORDER_INT, false)));
+        let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
+        let word = |j: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(0x10 * j + 4 * k)] });
+        let job = |j: u32, out: u32, t: Option<&[u32; 8]>| Job { block: (block, 0), ..Job::sampler_mapped((0..4).map(|k| word(j, k)).collect(), out, 0, t) };
+        // (S#, view, the slot the lookup must take).
+        let cases: [(u32, Option<&[u32; 8]>, u32); 12] = [
+            (0, None, 20),
+            (0, Some(&id_f), 20),
+            (0, Some(&swz_f), 21),
+            (1, Some(&swz_f), 22),
+            (1, Some(&swz_i), 23),
+            (2, Some(&id_i), 24),
+            (2, Some(&id_f), 25),
+            (2, Some(&swz_f), 25),
+            (3, Some(&id_i), 26),
+            (3, Some(&swz_i), 26),
+            (4, Some(&id_i), 27),
+            (0, Some(&swz_i), 21),
+        ];
+        let jobs: Vec<Job> = cases.iter().enumerate().map(|(i, (j, t, _))| job(*j, i as u32, *t)).collect();
+        let cb = rec.cmd();
+        let mut resolver = Resolver::new();
+        let stamp = Stamp { recording: 0, start: 0, now: 0 };
+        resolver.record(cb, &jobs, stamp, 41, 3, rec.ring().address(), &table, true).unwrap();
+        rec.submit_wait().unwrap();
+        let d: Vec<u32> = (0..cases.len()).map(|i| unsafe { kp.add(i).read() }).collect();
+        let want: Vec<u32> = cases.iter().map(|c| c.2).collect();
+        assert_eq!(d, want, "the slot each (S#, view) takes");
     }
 
     /// Needs a device: `cargo test ... the_args_job_on_the_device -- --ignored`. The args job (`rdna::kernels::JOB_ARGS`): indexed

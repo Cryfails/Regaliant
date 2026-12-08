@@ -1765,8 +1765,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
         "slowrec" => &AB_SLOW_REC,
-        "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, recpar)")),
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3287,10 +3286,6 @@ pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 /// stage's added busy time tells how much of the stage's time is on the flip's path.
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// `native set recpar 0|1`: the records written by two workers (`shadow::rec_par_on`, 2 as
-/// `DS_NATIVE_REC_PAR` says).
-pub static AB_REC_PAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// `AB_SLOW_EXEC`, `AB_SLOW_REC`: spun `ns` while `s` is on.
 #[inline]

@@ -1765,7 +1765,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
         "slowrec" => &AB_SLOW_REC,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec)")),
+        "skipprogs" => &AB_SKIP_PROGS,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3286,6 +3287,13 @@ pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 /// stage's added busy time tells how much of the stage's time is on the flip's path.
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `native set skipprogs 0|1` (a bound, off by default, the picture wrong while on): the
+/// pre-walk drops the draws and dispatches of the programs `DS_NATIVE_SKIP_PROGS` names
+/// (`shadow::skip_prog`), so the rate's gain bounds what a pass of them made native could give.
+pub static AB_SKIP_PROGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// `shadow::SKIPPED` at the last A/B phase's start.
+static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `AB_SLOW_EXEC`, `AB_SLOW_REC`: spun `ns` while `s` is on.
 #[inline]
@@ -15667,8 +15675,10 @@ impl Run {
                     let (_, f0, gpu0, busy0, rec0) = self.ab_phase;
                     let n = self.flips.saturating_sub(f0).max(1);
                     let rec = super::shadow::REC_THREAD_NS.load(Ordering::Relaxed);
+                    let skipped = super::shadow::SKIPPED.load(Ordering::Relaxed);
+                    let dropped = skipped.saturating_sub(SKIP_AT_PHASE.swap(skipped, Ordering::Relaxed));
                     if f0 > 0 {
-                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
+                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64, if dropped > 0 { format!(", {:.0} commands a flip dropped by skipprogs", dropped as f64 / n as f64) } else { String::new() });
                     }
                     self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy, rec);
                 }

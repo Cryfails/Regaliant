@@ -3131,6 +3131,32 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
     }
 }
 
+/// `exec::AB_SKIP_PROGS`'s programs: `DS_NATIVE_SKIP_PROGS=<hash>+<hash>` (a draw by its vertex
+/// stage's: every draw of that vertex program), by default the shadow pass's item draws and
+/// their culls (NATIVE-DESIGN.md 10).
+fn skip_prog(st: &PreStage) -> bool {
+    if super::exec::AB_SKIP_PROGS.load(std::sync::atomic::Ordering::Relaxed) != 1 {
+        return false;
+    }
+    static SET: OnceLock<Vec<u64>> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_SKIP_PROGS").unwrap_or_else(|_| "9c5f1fe2d67ef309+70a0b2657f6ae89e+6543924b2d9b7f72".into());
+        v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()
+    });
+    let hash = match st {
+        PreStage::Done { prog, .. } | PreStage::Todo { prog, .. } => prog.hash,
+        _ => return false,
+    };
+    let hit = set.contains(&hash);
+    if hit {
+        SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    hit
+}
+
+/// The commands `skip_prog` dropped.
+pub(super) static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// `walk`'s register state and command buffers without its records and ops: each command's written
 /// ranges into `sub`.
 fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, sub: &mut PreSub) {
@@ -3158,6 +3184,10 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                     ps.cmd_idx += 1;
                     if ps.list_on {
                         let stage = pre_stage_list(ps, &regs, 0);
+                        if skip_prog(&stage) {
+                            pre_done(ps, idx);
+                            continue;
+                        }
                         let (groups, initiator) = match c {
                             Command::Dispatch { groups, initiator } => (::native::exec::Groups::Direct(groups), initiator),
                             Command::DispatchIndirect { addr, initiator } => (::native::exec::Groups::Indirect(addr), initiator),
@@ -3177,6 +3207,10 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                     ps.cmd_idx += 1;
                     if ps.list_on {
                         let stages = vec![pre_stage_list(ps, &regs, 2), pre_stage_list(ps, &regs, 1)];
+                        if skip_prog(&stages[0]) {
+                            pre_done(ps, idx);
+                            continue;
+                        }
                         if stages.iter().any(|s| matches!(s, PreStage::Raw { .. })) {
                             let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver });
                             ps.list.push(PreCmd::DrawRaw { stages, regs: copy, ds, cmd: c });

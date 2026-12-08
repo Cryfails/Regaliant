@@ -1100,7 +1100,9 @@ pub fn upload_saved_layers(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>,
         for mip in mips.clone() {
             let Some((off, w, h)) = t.region(mip, layer) else { continue };
             let depth = super::savefmt::level_extent3(t.width, t.height, mip, t.depth).2;
-            let bytes = w as usize * h as usize * depth as usize * t.texel_bytes().unwrap_or(0) as usize;
+            // (A block-compressed record's level is `ceil(w/4) x ceil(h/4)` blocks of the format's own size: `level_len`; its region
+            // extent is the level's size in texels, which at the edge of the subresource need not be a whole number of blocks.)
+            let Some(bytes) = t.level_len(mip).map(|n| n as usize) else { continue };
             let at = staging.len().next_multiple_of(STAGE_ALIGN);
             staging.resize(at, 0);
             staging.extend_from_slice(&t.data[off as usize..off as usize + bytes]);
@@ -1244,6 +1246,7 @@ fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut 
 /// texels.
 fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
+    let uint_route = arena.uint_block_route();
     let kind_ok = match p.made {
         Made::Texture => saved_kind_ok(kind, &["target_contents"]),
         Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
@@ -1254,7 +1257,7 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
         Made::Depth => saved_depth_fits(t, p.format, p.width, p.height, p.layers),
         _ => {
             let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
-            saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) || saved_block_fits(t, p.format, p.width, p.height, p.layers, last)
+            saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) || (uint_route && saved_block_fits(t, p.format, p.width, p.height, p.layers, last))
         }
     };
     let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
@@ -1263,7 +1266,7 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
     // below name it).
     let rewritten = layout.slice_size > 0 && arena.gpu_written(GuestRange { base: p.base + p.skip_layers as u64 * layout.slice_size, len: layout.slice_size * (p.layers - p.skip_layers.min(p.layers)) as u64 });
     let saved = if kind_ok && !rewritten { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
-    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, staging, regions)) {
+    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, staging, regions)) {
         return r;
     }
     // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
@@ -1281,7 +1284,7 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
         if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
             staging.truncate(staged);
             regions.truncate(planned);
-            upload_record(p, t, first, last, staging, regions)
+            upload_record(p, t, first, last, uint_route, staging, regions)
         }) {
             return r;
         }
@@ -1298,7 +1301,7 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
 /// image the old core holds as its blocks (`saved_block_fits`) takes every level it has, as does any saved image: when the saved
 /// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
 /// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
-fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
     // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
     if p.made == Made::Depth {
         if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
@@ -1316,7 +1319,7 @@ fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, staging: &mut
         return Some(((0..p.layers).collect(), Some(range)));
     }
     // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
-    if p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
+    if uint_route && p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
         let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
         let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
         upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);

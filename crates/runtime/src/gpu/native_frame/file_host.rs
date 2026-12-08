@@ -32,7 +32,10 @@ use std::time::Duration;
 
 /// The save format's version tag (`format=` in meta.txt): NFSAVE2 adds `regs-<i>.bin`. NFSAVE1 is still read: its
 /// frames replay with empty registers and the named hole `regs_not_saved`.
-pub const FORMAT: &str = "NFSAVE2";
+pub const FORMAT: &str = "NFSAVE3";
+/// NFSAVE2: the format before the image record rule (see `savefmt`). Its loader rules stay as they were: the uint-view route of
+/// block-compressed textures and the `gpu_image_contents` name a record's base gets.
+pub const FORMAT_V2: &str = "NFSAVE2";
 pub const FORMAT_V1: &str = "NFSAVE1";
 /// A block is guest memory at an address aligned to this, this long (shorter only at the end of a mapping).
 pub const BLOCK_BYTES: u64 = super::saved_mem::BLOCK as u64;
@@ -85,6 +88,13 @@ pub struct Meta {
     /// Per frame: the spans of texture memory that were not mapped and lie in a PRT aperture (`nonres.<i>.<k>=<start hex> <end hex>`):
     /// non-resident pages, which a GPU read returns zero for.
     pub nonres: Vec<Vec<(u64, u64)>>,
+    /// Per frame: the metadata surfaces of its targets (`metab.<i>.<k>=<meta hex> <surface hex> dcc|htile`), NFSAVE3.
+    pub metab: Vec<Vec<(u64, u64, String)>>,
+    /// Per frame: why named holes are named (`note.<i>.<k>=<name> <address hex> <text>`), NFSAVE3.
+    pub notes: Vec<Vec<(String, u64, String)>>,
+    /// Per frame: the wait-release versions `cpur-<i>.bin` holds (`frame.<i>.cpur=cpur-<i>.bin releases=<n> versions=<m>`),
+    /// NFSAVE3; `None`: no such file for the frame.
+    pub cpur: Vec<Option<(u64, u64)>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -113,8 +123,8 @@ impl Meta {
         }
         let get = |k: &str| kv.get(k).copied().ok_or_else(|| format!("meta.txt: missing {k}"));
         let format = get("format")?;
-        if format != FORMAT && format != FORMAT_V1 {
-            return Err(format!("meta.txt: format={format}, this tool reads {FORMAT_V1} and {FORMAT}"));
+        if format != FORMAT && format != FORMAT_V2 && format != FORMAT_V1 {
+            return Err(format!("meta.txt: format={format}, this tool reads {FORMAT_V1}, {FORMAT_V2} and {FORMAT}"));
         }
         let frames: usize = get("frames")?.parse().map_err(|_| "meta.txt: frames is not a number".to_string())?;
         let mut flip = Vec::new();
@@ -123,6 +133,7 @@ impl Meta {
         let mut cpuv = Vec::new();
         let mut gimg = Vec::new();
         let mut nonres = Vec::new();
+        let (mut metab, mut notes, mut cpur) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
@@ -151,6 +162,14 @@ impl Meta {
                     Some(n.ok_or_else(|| format!("meta.txt: frame.{i}.cpuv={v:?} is not cpuv-<i>.bin versions=<count>"))?)
                 }
             });
+            cpur.push(match kv.get(format!("frame.{i}.cpur").as_str()).copied() {
+                None => None,
+                Some(v) => {
+                    let bad = || format!("meta.txt: frame.{i}.cpur={v:?} is not cpur-<i>.bin releases=<count> versions=<count>");
+                    let field = |p: &str| v.split_whitespace().find_map(|t| t.strip_prefix(p)).and_then(|n| n.parse::<u64>().ok());
+                    Some((field("releases=").ok_or_else(bad)?, field("versions=").ok_or_else(bad)?))
+                }
+            });
             let g = super::savefmt::parse_gimg(i, &|k| kv.get(k).copied())?;
             let mut hs = Vec::new();
             for k in 0.. {
@@ -168,7 +187,8 @@ impl Meta {
             // The device's image at a base the frame's file holds the texels of is GPU contents there: where no line names it, the
             // frame names it `gpu_image_contents` (the guest bytes at the base are not its contents, the texels in `gimg-<i>.bin`
             // are). A save written before the `gpu.<i>.<k>` lines, or one that lost them, reads the same.
-            if let Some(g) = &g {
+            // (NFSAVE3 names every image it covers itself, in its `gpu.<i>.<k>` lines: nothing is added for a record.)
+            if let Some(g) = g.as_ref().filter(|_| format != FORMAT) {
                 for r in &g.recs {
                     if r.base != 0 && !hs.iter().any(|(n, a)| *a == r.base && matches!(n.as_str(), "gpu_image_contents" | "target_contents" | "target_depth" | "target_stencil")) {
                         hs.push(("gpu_image_contents".to_string(), r.base));
@@ -189,8 +209,29 @@ impl Meta {
                 spans.push((lo, hi));
             }
             nonres.push(spans);
+            let mut mb = Vec::new();
+            for k in 0.. {
+                let Some(v) = kv.get(format!("metab.{i}.{k}").as_str()) else { break };
+                let bad = || format!("meta.txt: metab.{i}.{k}={v:?} is not <meta hex> <surface hex> dcc|htile");
+                let mut p = v.split_whitespace();
+                let (m, sfc, kind) = (p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?);
+                if p.next().is_some() || !matches!(kind, "dcc" | "htile") {
+                    return Err(bad());
+                }
+                mb.push((parse_hex(m).ok_or_else(bad)?, parse_hex(sfc).ok_or_else(bad)?, kind.to_string()));
+            }
+            metab.push(mb);
+            let mut ns = Vec::new();
+            for k in 0.. {
+                let Some(v) = kv.get(format!("note.{i}.{k}").as_str()) else { break };
+                let bad = || format!("meta.txt: note.{i}.{k}={v:?} is not <name> <address hex> <text>");
+                let mut p = v.splitn(3, ' ');
+                let (name, addr, text) = (p.next().ok_or_else(bad)?, p.next().ok_or_else(bad)?, p.next().unwrap_or(""));
+                ns.push((name.to_string(), parse_hex(addr).ok_or_else(bad)?, text.to_string()));
+            }
+            notes.push(ns);
         }
-        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes, cpuv, gimg, nonres, metab, notes, cpur })
     }
 }
 
@@ -411,6 +452,23 @@ impl Save {
             return Ok(None);
         }
         super::savefmt::read_regs(&self.dir, i).map(Some)
+    }
+
+    /// The wait-release page versions of frame `i` (`cpur-<i>.bin`, NFSAVE3): None for a save with no such file for the frame. A file
+    /// the meta names that is missing, does not decode or holds other counts is an error, never an empty list. The replay counts
+    /// them and does not serve a read from them: a read after a CPU wait stays refused (`read_after_cpu_wait`) until a serve rule
+    /// is planned.
+    pub fn cpur(&self, i: usize) -> Result<Option<super::savefmt::CpurFile>, String> {
+        match self.meta.cpur.get(i) {
+            Some(Some((rels, vers))) => {
+                let f = super::savefmt::read_cpur(&self.dir, i)?;
+                if f.rels.len() as u64 != *rels || f.vers.len() as u64 != *vers {
+                    return Err(format!("cpur-{i}.bin holds {} releases and {} versions, meta.txt says {rels} and {vers}", f.rels.len(), f.vers.len()));
+                }
+                Ok(Some(f))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The page versions of frame `i` (`cpuv-<i>.bin`): None for a save with no such file for the frame. A file the meta
@@ -1467,7 +1525,8 @@ mod tests {
         assert_eq!((m.screen.as_str(), m.frames, m.flip[0]), ("4-2v6", 1, 7));
         assert_eq!(m.display[0], Some(Display { width: 3840, height: 2160, format: 2, address: 0x4_0000_0000 }));
         assert_eq!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE2")).unwrap().format, "NFSAVE2");
-        assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE3")).unwrap_err().contains("NFSAVE2"));
+        assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE4")).unwrap_err().contains("NFSAVE3"));
+
         // The live save writes the whole 64-bit pixel format word (seen: 9295429631463129088 for a 3840x2160 display).
         let wide = Meta::parse(&ok.replace(":2:", ":9295429631463129088:")).unwrap();
         assert_eq!(wide.display[0].unwrap().format, 9_295_429_631_463_129_088);
@@ -1490,8 +1549,19 @@ gpu.0.1=target_dcc 7000
         // A frame whose file holds the texels of an image names its base GPU contents where no line does (`gpu_image_contents`).
         let synth = Meta::parse(&with).unwrap();
         assert_eq!(synth.holes[0], vec![("gpu_image_contents".to_string(), 0x4_0010_0000)]);
+        // NFSAVE3: the new lines parse; the base of a record gets no `gpu_image_contents` name of its own (NFSAVE2 keeps that rule).
+        let v3 = format!("{}{with}metab.0.0=9000 1000 dcc
+metab.0.1=a000 2000 htile
+note.0.0=gpu_image_levels_not_saved 400100000 levels 9..=11 of the T#
+frame.0.cpur=cpur-0.bin releases=2 versions=5
+", "").replace("NFSAVE1", "NFSAVE3");
+        let m3 = Meta::parse(&v3).unwrap();
+        assert_eq!((m3.metab[0].clone(), m3.cpur[0], m3.notes[0][0].2.as_str()), (vec![(0x9000, 0x1000, "dcc".to_string()), (0xa000, 0x2000, "htile".to_string())], Some((2, 5)), "levels 9..=11 of the T#"));
+        assert!(m3.holes[0].is_empty(), "{:?}", m3.holes);
+        assert!(Meta::parse(&v3.replace("NFSAVE3", "NFSAVE2")).unwrap().holes[0].iter().any(|(n, _)| n == "gpu_image_contents"));
+        assert!(Meta::parse(&v3.replace("htile", "stencil")).is_err() && Meta::parse(&v3.replace("releases=2", "releases=x")).is_err());
         // The lines the save tool writes read back: `render` of a frame with covered names, `parse` of it.
-        let f = crate::gpu::native_frame::savefmt::FrameMeta { flip: 7, display: None, holes: vec![("cpu_rewrote_between_reads".into(), 0x2000)], gpu: vec![("target_depth".into(), 0x3000), ("target_dcc".into(), 0x4000)], cpuw: None, cpuv: None, nonres: vec![], gimg: None };
+        let f = crate::gpu::native_frame::savefmt::FrameMeta { flip: 7, display: None, holes: vec![("cpu_rewrote_between_reads".into(), 0x2000)], gpu: vec![("target_depth".into(), 0x3000), ("target_dcc".into(), 0x4000)], cpuw: None, cpuv: None, nonres: vec![], gimg: None, ..Default::default() };
         let text = crate::gpu::native_frame::savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![f] }.render();
         let back = Meta::parse(&text).unwrap();
         assert_eq!(back.holes[0], vec![("cpu_rewrote_between_reads".to_string(), 0x2000), ("target_depth".to_string(), 0x3000), ("target_dcc".to_string(), 0x4000)]);

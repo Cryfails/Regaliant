@@ -915,6 +915,10 @@ pub struct GpuArena {
     /// The version (`cpu_vers` index) each page holds on the device after a replay swap (`cpu_page`); a page absent holds the
     /// bytes the frame loaded. The blocks of these pages are sent again when the next frame loads.
     cpu_dev: std::sync::Mutex<HashMap<u64, u32>>,
+    /// The wait-release page versions (`cpur-<i>.bin`) the current frame's file holds, counted; no read is served from them.
+    cpur_versions: u64,
+    /// `Arena::uint_block_route`: false for an NFSAVE3 save.
+    uint_block_route: bool,
     /// The GPU image texels the save holds for the session's first frame (`gimg-<i>.bin`), by base, several images at a base in
     /// the file's order; empty after that frame and for a save with none.
     gpu_images: HashMap<u64, Vec<SavedTexels>>,
@@ -1006,6 +1010,8 @@ impl GpuArena {
             nonres: Vec::new(),
             cpu_vers: Arc::new(Vec::new()),
             cpu_dev: Default::default(),
+            cpur_versions: 0,
+            uint_block_route: true,
             gpu_images: HashMap::new(),
             carry: GpuCarry::default(),
             subs: HashMap::new(),
@@ -1101,6 +1107,12 @@ impl GpuArena {
         self.nonres = save.meta.nonres.get(frame).cloned().unwrap_or_default();
         self.nonres.sort_unstable();
         self.cpu_vers = Arc::new(save.cpu_versions(frame)?.unwrap_or_default());
+        // (NFSAVE3: the wait-release versions are read and counted; no read is served from them, `read_after_cpu_wait` still refuses.)
+        self.cpur_versions = save.cpur(frame)?.map_or(0, |f| f.vers.len() as u64);
+        if self.cpur_versions > 0 {
+            crate::info!("native-frame: frame {frame}: {} wait-release page versions in cpur-{frame}.bin (counted; reads after a CPU wait stay refused)", self.cpur_versions);
+        }
+        self.uint_block_route = save.meta.format != super::super::file_host::FORMAT;
         // What wrote guest memory since the session started, besides the commands the image store records (`GpuCarry::memory`):
         // the frame before's device writes (`dirty`, which holds a write of unknown extent as the whole arena), the blocks whose
         // bytes changed, and the CPU's writes in this frame (every kind the save records).
@@ -1422,6 +1434,10 @@ impl Arena for GpuArena {
             return None;
         }
         self.gpu_images.get(&base).and_then(|v| v.first())
+    }
+
+    fn uint_block_route(&self) -> bool {
+        self.uint_block_route
     }
 
     fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {

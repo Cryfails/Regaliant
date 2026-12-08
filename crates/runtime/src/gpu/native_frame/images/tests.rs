@@ -2377,3 +2377,29 @@ fn the_zero_texel_is_exact_only_for_an_uncompressed_four_component_format_and_a_
     assert!(prt_view_ok(&m(C::A, C::ZERO, C::B, C::R)), "a selector of zero or of an image component keeps the zero");
     assert!(!prt_view_ok(&m(C::R, C::G, C::B, C::ONE)), "a constant one is 1 whatever the memory holds");
 }
+
+/// An NFSAVE3 record of a block-compressed image is the image itself: saved in its own `VkFormat`, a level `ceil(w/4) x ceil(h/4)`
+/// blocks, uploaded as those blocks with the level's size in texels as the extent (an edge level need not be a whole number of
+/// blocks). The old uint-view route (`saved_block_fits`) still takes an NFSAVE2 record of uint blocks.
+#[test]
+fn a_block_compressed_record_is_uploaded_in_blocks_with_the_levels_texel_extent() {
+    let f = vk::Format::BC1_RGBA_UNORM_BLOCK;
+    // 10x6 texels: level 0 is 3x2 blocks (6 x 8 bytes), level 1 is 5x3 texels, 2x1 blocks (2 x 8 bytes).
+    let rec = SavedTexels { base: 0x10_0000_0000, vkformat: f.as_raw(), width: 10, height: 6, layers: 1, depth: 1, levels: 2, data: (0..64).collect() };
+    assert!(saved_texels_fit(&rec, f, 10, 6, 1, 1, 1));
+    assert!(!saved_texels_fit(&rec, f, 10, 6, 1, 1, 2), "a level the record lacks");
+    assert!(!saved_texels_fit(&rec, f, 12, 6, 1, 1, 0), "another size");
+    assert!(!saved_texels_fit(&rec, vk::Format::BC1_RGBA_SRGB_BLOCK, 10, 6, 1, 1, 0), "another format");
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved_layers(&rec, 0..=1, 0..1, &mut staging, &mut regions);
+    assert_eq!(regions.iter().map(|r| (r.mip, r.layer, r.width, r.height, r.depth)).collect::<Vec<_>>(), vec![(0, 0, 10, 6, 1), (1, 0, 5, 3, 1)]);
+    assert_eq!(regions[0].buffer_offset, 0);
+    assert_eq!(&staging[..48], &rec.data[..48], "level 0: its 6 blocks");
+    let at = regions[1].buffer_offset as usize;
+    assert_eq!((at % 16, &staging[at..at + 16]), (0, &rec.data[48..64]), "level 1: its 2 blocks");
+    assert_eq!(staging.len(), at + 16);
+    // The uint view of the same blocks (an NFSAVE2 record) is the old route's; a block record is not that route's record.
+    let uint = SavedTexels { vkformat: vk::Format::R16G16B16A16_UINT.as_raw(), width: 3, height: 2, levels: 1, data: (0..48).collect(), ..rec.clone() };
+    assert!(saved_block_fits(&uint, f, 10, 6, 1, 0));
+    assert!(!saved_block_fits(&rec, f, 10, 6, 1, 0));
+}

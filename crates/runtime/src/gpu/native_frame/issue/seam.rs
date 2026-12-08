@@ -311,6 +311,12 @@ pub trait Arena {
     fn gpu_image_where(&self, base: u64, fits: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
         self.gpu_image(base).filter(|t| fits(t))
     }
+    /// Whether a block-compressed texture may be made from saved uint texels of the same block size (`saved_block_fits`: the old
+    /// core's transcoder views). True for an NFSAVE2 save, which holds no block-compressed record; an NFSAVE3 save records the
+    /// image itself in its own format (`savefmt::block_of`), so that route is off.
+    fn uint_block_route(&self) -> bool {
+        true
+    }
     /// Whether the texels [`Arena::gpu_image`] gives for a surface over `r` may be older than the device's contents: an
     /// earlier frame of the session had a command that did not run and may have written it (an unknown writer, a range that
     /// meets `r`, or a surface named by base). The texels are the session's start; a frame later than the first

@@ -826,6 +826,8 @@ pub struct Touch {
     gpu_tex_seen: HashSet<crate::gpu::desc::Tsharp>,
     /// The image a target's metadata address (DCC, HTILE) belongs to: (metadata address, the image's base).
     pub meta_base: Vec<(u64, u64)>,
+    /// The same pairs with the metadata's kind (`metab.<i>.<k>` lines of the save): (metadata address, the image's base, "dcc" or "htile").
+    pub meta_pairs: Vec<(u64, u64, &'static str)>,
     /// Spans of texture memory not mapped that lie inside a PRT aperture (`Collector::texture`): non-resident, read as zero.
     pub nonresident: Vec<(u64, u64)>,
 }
@@ -1056,6 +1058,14 @@ impl Collector {
         }
         // (A surface no GPU work wrote before the frame is guest memory at the frame's start, whatever the frame does to it.)
         if (self.gpu_image)(tex.base) && self.backed_len(tex.base).is_none() && self.device_wrote(tex.base) {
+            // A multisampled T# (type 14 or 15 of the T# word 3 TYPE field, "2D MSAA" and "2D MSAA array") is named, not saved: the
+            // old core's image key holds no sample count, and `vkCmdCopyImageToBuffer` takes only a 1-sample source (Vulkan spec,
+            // vkCmdCopyImageToBuffer, "srcImage must have a sample count equal to VK_SAMPLE_COUNT_1_BIT", VUID-vkCmdCopyImageToBuffer-
+            // srcImage-07973).
+            if matches!(tex.ty, 14 | 15) {
+                t.hole("gpu_image_msaa_not_saved", tex.base);
+                return;
+            }
             t.hole("gpu_image_contents", tex.base);
             if t.gpu_tex_seen.insert(*tex) {
                 t.gpu_tex.push(*tex);
@@ -1142,7 +1152,9 @@ impl Collector {
                 continue;
             }
             let color = base(0x28C60 + 0x3C * i, 0x28E40 + 4 * i);
-            let color_backed = self.surface(t, "target_contents", color);
+            // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES, bits 14:12 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`).
+            let msaa = (ctx(0x28C74 + 0x3C * i) >> 12) & 7 != 0;
+            let color_backed = self.msaa_surface(t, "target_contents", color, msaa);
             if info & (1 << 28) != 0 {
                 let dcc = base(0x28C94 + 0x3C * i, 0x28EA0 + 4 * i);
                 // (The image the device holds is plain: a surface that is guest memory has no metadata state of its own either.)
@@ -1150,6 +1162,7 @@ impl Collector {
                     t.hole("target_dcc", dcc);
                 }
                 t.meta_base.push((dcc, color));
+                t.meta_pairs.push((dcc, color, "dcc"));
             }
             let cmask = base(0x28C7C + 0x3C * i, 0x28E60 + 4 * i);
             if cmask != 0 {
@@ -1159,10 +1172,12 @@ impl Collector {
         let zinfo = ctx(0x28040);
         if zinfo & 3 != 0 {
             let depth = base(0x28048, 0x28068);
-            let depth_backed = self.surface(t, "target_depth", depth);
+            // DB_Z_INFO (0x28040) NUM_SAMPLES, bits 3:2 (the same register database, `DB_Z_INFO`).
+            let msaa = (zinfo >> 2) & 3 != 0;
+            let depth_backed = self.msaa_surface(t, "target_depth", depth, msaa);
             // (DB_STENCIL_INFO.FORMAT, bit 0, says whether the target has a stencil plane: none is no plane, and no hole.)
             if ctx(0x28044) & 1 != 0 {
-                self.surface(t, "target_stencil", base(0x2804C, 0x2806C));
+                self.msaa_surface(t, "target_stencil", base(0x2804C, 0x2806C), msaa);
             }
             if zinfo & (1 << 29) != 0 {
                 let htile = base(0x28014, 0x28078);
@@ -1170,8 +1185,19 @@ impl Collector {
                     t.hole("target_htile", htile);
                 }
                 t.meta_base.push((htile, depth));
+                t.meta_pairs.push((htile, depth, "htile"));
             }
         }
+    }
+
+    /// [`Collector::surface`] where a multisampled target the device holds as an image is named `gpu_image_msaa_not_saved` (no
+    /// record is made of it: see `texture`), and nothing else is claimed of it.
+    fn msaa_surface(&self, t: &mut Touch, name: &str, base: u64, msaa: bool) -> bool {
+        if msaa && !matches!(self.backed_len(base), Some(_) if base != 0) {
+            t.hole("gpu_image_msaa_not_saved", base);
+            return false;
+        }
+        self.surface(t, name, base)
     }
 
     /// A target surface's contents at the frame's start: guest memory when the device held it as such (`backed_len`: the
@@ -1342,8 +1368,12 @@ pub struct Analysis {
     pub gpu_textures: Vec<crate::gpu::desc::Tsharp>,
     /// The image base each target metadata address belongs to (`Touch::meta_base`).
     pub meta_bases: Vec<(u64, u64)>,
+    /// The metadata pairs with their kind (`Touch::meta_pairs`): written as `metab.<i>.<k>` lines.
+    pub meta_pairs: Vec<(u64, u64, &'static str)>,
     /// Texture memory that was not mapped and lies in a PRT aperture (`Touch::nonresident`): written as `nonres.<i>.<k>` lines.
     pub nonresident: Vec<(u64, u64)>,
+    /// The page versions reads after a wait release see (`cpur-<i>.bin`); empty when no read is by release.
+    pub cpur: savefmt::CpurFile,
     start: Arc<StartView>,
 }
 
@@ -1447,13 +1477,15 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     holes.extend(std::mem::take(&mut t.holes));
     // What each page the CPU wrote is saved as, and what stays unknown about it.
     let mut cpuv = Vec::new();
+    let mut cpur = savefmt::CpurFile::default();
     if let Some(ci) = &start.cpu {
         let reads: Vec<(u64, u64, u64)> = rec_reads.iter().copied().chain(t.ranges.iter().zip(&t.range_subs).map(|(r, &sub)| (r.0, r.1, sub))).collect();
-        let (sel, named) = resolve_cpu(ci, &start, &*mem, &reads);
+        let (sel, named, rel_reads) = resolve_cpu(ci, &start, &*mem, &reads);
         let _ = start.sel.set(sel);
         holes.extend(named);
         holes.extend(ci.takes.failed.iter().map(|&i| ("cpu_take_failed".to_string(), i as u64)));
         cpuv = cpu_versions(ci, &start, &holes);
+        cpur = cpu_rel_versions(ci, &start, &rel_reads);
     }
     let read_ranges = merged(rec_reads.iter().map(|r| (r.0, r.1)).chain(t.ranges.iter().map(|r| (r.0, r.1))).collect());
     // Every touched block, with the reasons.
@@ -1512,7 +1544,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         }
     }
     let bytes = std::mem::take(&mut *sink.0.lock());
-    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), meta_bases: std::mem::take(&mut t.meta_base), nonresident: std::mem::take(&mut t.nonresident), start }
+    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, read_ranges, cpuv, gpu_textures: std::mem::take(&mut t.gpu_tex), meta_bases: std::mem::take(&mut t.meta_base), meta_pairs: std::mem::take(&mut t.meta_pairs), nonresident: std::mem::take(&mut t.nonresident), cpur, start }
 }
 
 /// The parts of [s, e) outside the merged sorted `ranges`.
@@ -1541,7 +1573,10 @@ fn outside_ranges(s: u64, e: u64, ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// What each page the CPU wrote is saved as: the content its first read saw (`CpuIndex`), and the holes that remain.
 /// `reads`: the guest ranges read and the submission that read each (`POST_WAIT` set: read after a wait of its queue that
 /// could not pass).
-fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u64, u64, u64)]) -> (Vec<Sel>, Vec<(String, u64)>) {
+/// The third value: the reads of pages named `read_after_cpu_wait` because of a wait release: (page index in `ci`, the read's
+/// submission, the release, a 1-based index into `CpuTakes::rel`), for `cpur-<i>.bin` (`cpu_rel_versions`).
+#[allow(clippy::type_complexity)]
+fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u64, u64, u64)]) -> (Vec<Sel>, Vec<(String, u64)>, Vec<(usize, u32, u32)>) {
     // The reads of each page: (submission, the wait release the read follows or 0, whether it follows a wait that could not
     // pass). A read after a wait the walk could not pass sees what the CPU had written when the wait released.
     let mut by_page: Vec<Vec<(u32, u32, bool)>> = vec![Vec::new(); ci.pages.len()];
@@ -1577,6 +1612,7 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
     };
     let mut sel = vec![Sel::Live; ci.pages.len()];
     let mut holes = Vec::new();
+    let mut rel_reads: Vec<(usize, u32, u32)> = Vec::new();
     for (i, points) in by_page.iter_mut().enumerate() {
         if points.is_empty() {
             continue;
@@ -1610,6 +1646,10 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
             by_release |= other && points[0].1 != 0 && first != ci.at(i, points[0].0);
             if other {
                 holes.push((if by_release { "read_after_cpu_wait" } else { "cpu_rewrote_between_reads" }.to_string(), page));
+                if by_release {
+                    // The versions the reads by release see (kept for `cpur-<i>.bin`, not served: the hole stays).
+                    rel_reads.extend(points.iter().filter(|p| p.1 != 0 && seen(p) != ci.at(i, p.0)).map(|p| (i, p.0, p.1)));
+                }
             }
         }
         // A read after a wait whose release the takes do not know may see what the CPU wrote up to the release, later than the
@@ -1635,7 +1675,37 @@ fn resolve_cpu(ci: &CpuIndex, start: &StartView, mem: &dyn GuestMem, reads: &[(u
             holes.push(("read_after_cpu_wait".to_string(), page));
         }
     }
-    (sel, holes)
+    (sel, holes, rel_reads)
+}
+
+/// The versions of pages that reads after a wait release see (`cpur-<i>.bin`), with the frame's releases: for each (page, submission,
+/// release) of `reads` the version `CpuIndex::at_rel` selects, as the walk sees it (`apply_mode`: the frame's own effects undone),
+/// when the version is kept and whole. A page the command words as fetched cover is left out, as in `cpu_versions`. The holes are
+/// not touched: a read after a wait stays `read_after_cpu_wait` until a serve rule is planned.
+fn cpu_rel_versions(ci: &CpuIndex, start: &StartView, reads: &[(usize, u32, u32)]) -> savefmt::CpurFile {
+    let mut vers: Vec<savefmt::CpurVer> = Vec::new();
+    for &(i, sub, rel) in reads {
+        let page = ci.pages[i].0;
+        let at = page.checked_add(PAGE).unwrap_or(page);
+        if start.fetched_ranges.iter().any(|x| x.0 < at && page < x.1) {
+            continue;
+        }
+        let sel = sel_of(ci.at_rel(i, sub, rel));
+        let usable = match sel {
+            Sel::Live => false,
+            Sel::Ver(..) => true,
+            Sel::Snap => start.snap_has(page),
+        };
+        if usable && start.sel_bytes(ci, sel, page).is_some_and(|b| b.len() == PAGE as usize) {
+            let mut bytes = vec![0u8; PAGE as usize];
+            start.apply_mode(page, &mut bytes, CpuMode::One(sel));
+            vers.push(savefmt::CpurVer { page, sub, rel, bytes });
+        }
+    }
+    vers.sort_by_key(|v| (v.page, v.sub, v.rel));
+    vers.dedup_by_key(|v| (v.page, v.sub, v.rel));
+    let rels = ci.takes.rel.iter().map(|w| savefmt::CpurRel { queue: w.queue, nth: w.nth, interval: w.interval, seq: w.seq, at: w.at, label: w.label, reference: w.reference }).collect();
+    savefmt::CpurFile { rels, vers }
 }
 
 /// The versions of the pages named `cpu_rewrote_between_reads` that the replay can prove, for `cpuv-<i>.bin`.
@@ -1810,6 +1880,9 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
     if !a.cpuv.is_empty() {
         savefmt::write_cpuv(dir, i, &a.cpuv)?;
     }
+    if !a.cpur.vers.is_empty() {
+        savefmt::write_cpur(dir, i, &a.cpur)?;
+    }
     store.flush()
 }
 
@@ -1817,7 +1890,24 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
 pub fn frame_meta(a: &Analysis, flip: u64, extra_holes: &[(String, u64)]) -> FrameMeta {
     let mut holes = a.holes.clone();
     holes.extend_from_slice(extra_holes);
-    FrameMeta { flip, display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)), holes, gpu: Vec::new(), cpuw: None, cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64), nonres: a.nonresident.clone(), gimg: None }
+    // (NFSAVE3: the non-resident spans are the union of the frame's, sorted and disjoint: one line for each run of pages, the same
+    // addresses; the metadata pairs are listed once each.)
+    let mut metab = a.meta_pairs.clone();
+    metab.sort_unstable();
+    metab.dedup();
+    FrameMeta {
+        flip,
+        display: a.display.map(|d| (d.width, d.height, d.pixel_format, d.address)),
+        holes,
+        gpu: Vec::new(),
+        cpuw: None,
+        cpuv: (!a.cpuv.is_empty()).then_some(a.cpuv.len() as u64),
+        nonres: savefmt::merge_spans(a.nonresident.clone()),
+        gimg: None,
+        metab,
+        notes: Vec::new(),
+        cpur: (!a.cpur.vers.is_empty()).then_some((a.cpur.rels.len() as u64, a.cpur.vers.len() as u64)),
+    }
 }
 
 /// The pages the CPU wrote during a frame (armed saves only), sorted and distinct: every page of every submission
@@ -2813,6 +2903,50 @@ mod tests {
         w3[2] ^= 1 << 14;
         g.resolved(&mut t, &Resolved::Image(Tsharp::decode(&w3)));
         assert_eq!(t.gpu_tex.len(), 2, "another view of the same base is another T#");
+    }
+
+    /// A multisampled image is named, not saved (`gpu_image_msaa_not_saved`): a T# of type 14 or 15, CB_COLORn_ATTRIB.NUM_SAMPLES
+    /// above 0 and DB_Z_INFO.NUM_SAMPLES above 0, each a hole of its own at the surface's base with no `gpu_image_contents`,
+    /// `target_contents` or `target_depth` beside it (those would claim a record). A one-sample surface is named as before.
+    #[test]
+    fn a_multisampled_gpu_image_is_named_and_never_claimed() {
+        let m = mem();
+        let touch = Arc::new(Mutex::new(Touch::default()));
+        let wrote: Arc<dyn Fn(u64) -> bool + Send + Sync> = Arc::new(|_| true);
+        let g = Collector::new(touch.clone(), m.clone(), wrote.clone());
+        let mut w = [0u32; 8];
+        w[0] = ((BASE + 0x5000) >> 8) as u32;
+        w[1] = (56 << 20) | (((BASE + 0x5000) >> 40) as u32 & 0xFF) | (3 << 30);
+        w[2] = 15 | (15 << 14);
+        w[3] = (9 << 20) | (14 << 28);
+        for ty in [14u32, 15] {
+            w[3] = (w[3] & 0x0FFF_FFFF) | (ty << 28);
+            g.resolved(&mut touch.lock(), &Resolved::Image(Tsharp::decode(&w)));
+        }
+        {
+            let t = touch.lock();
+            assert_eq!(t.holes, vec![("gpu_image_msaa_not_saved".to_string(), BASE + 0x5000)], "{:?}", t.holes);
+            assert!(t.gpu_tex.is_empty(), "no T# is kept for a read back");
+        }
+        // Targets: colour slot 0 with 2 samples (ATTRIB bits 14:12 = 1), slot 1 with one; depth with 4 samples (Z_INFO bits 3:2 = 2).
+        let mut ctx = vec![0u32; 0x4000];
+        let at = |a: u32| ((a - 0x28000) / 4) as usize;
+        ctx[at(0x28238)] = 0xFF;
+        for (slot, base, samples) in [(0u32, BASE + 0x10_0000, 1u32), (1, BASE + 0x20_0000, 0)] {
+            ctx[at(0x28C70 + 0x3C * slot)] = 1 << 2;
+            ctx[at(0x28C60 + 0x3C * slot)] = (base >> 8) as u32;
+            ctx[at(0x28C74 + 0x3C * slot)] = samples << 12;
+        }
+        ctx[at(0x28040)] = 3 | (2 << 2);
+        ctx[at(0x28048)] = ((BASE + 0x30_0000) >> 8) as u32;
+        let regs = Regs { ctx, sh: Vec::new(), uc: Vec::new() };
+        let touch2 = Arc::new(Mutex::new(Touch::default()));
+        Collector::new(touch2.clone(), m, wrote).targets(&mut touch2.lock(), &regs);
+        let holes = touch2.lock().holes.clone();
+        assert!(holes.contains(&("gpu_image_msaa_not_saved".to_string(), BASE + 0x10_0000)), "{holes:?}");
+        assert!(holes.contains(&("gpu_image_msaa_not_saved".to_string(), BASE + 0x30_0000)), "{holes:?}");
+        assert!(holes.contains(&("target_contents".to_string(), BASE + 0x20_0000)), "the one-sample slot is named as before: {holes:?}");
+        assert!(!holes.iter().any(|h| (h.0 == "target_contents" && h.1 == BASE + 0x10_0000) || (h.0 == "target_depth" && h.1 == BASE + 0x30_0000)), "{holes:?}");
     }
 
     /// A T# for a block-compressed (BC1) texture of `size` texels, sw 9, `levels` levels, view levels `base_level..=last`.

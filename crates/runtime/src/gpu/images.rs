@@ -1329,7 +1329,7 @@ mod rres_try_tests {
         let mem = unsafe { std::mem::zeroed() };
         let mut img = Image {
             image: vk::Image::from_raw(image), key, views: HashMap::default(), gpu_written: true, source: None,
-            source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(),
+            source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, upload_gen: 0, gpu_parts: Vec::new(),
             mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 0,
             incarnation: 0, revoked: 0, used: UseStamp::new(0),
         };
@@ -2532,6 +2532,10 @@ pub struct Image {
     /// Block-compressed textures: generation of the block view last copied
     /// in (see `take_block_copies`).
     block_gen: u64,
+    /// Recording only (the save tool's image record, `read_back_cached`): `Images::write_seq` when the image's contents were last
+    /// uploaded from guest memory. A GPU write of a mip-tail view with a newer generation than this is newer than the upload.
+    /// Nothing in the frame path reads it.
+    upload_gen: u64,
     /// The (mip, layer)s whose blocks GPU work wrote through block views
     /// (block copies), with the hash of their own guest bytes then
     /// (`own_part_hash`): guest memory never holds those blocks, so a
@@ -6380,6 +6384,12 @@ impl Images {
             let cause = REUPLOAD_CAUSE.with(|c| c.get()) as usize;
             ZERO_CENSUS[cause.min(6)][4].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        if r.is_ok() {
+            let seq = self.write_seq;
+            if let Some(i) = self.map.get_mut(&key) {
+                i.upload_gen = seq;
+            }
+        }
         if let Ok((_, n)) = &r {
             self.upload_bytes += n;
             super::hitch::note_since(super::hitch::Kind::Upload, t0, || format!("{}x{}x{}{} {:?} {} KiB", key.width, key.height, key.layers, if key.ty3d { " 3D" } else { "" }, key.format, n >> 10));
@@ -7030,7 +7040,7 @@ impl Images {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, upload_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -8009,7 +8019,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: [0; SLICES], checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: [0; SLICES], checked_frame: frame, write_gen: 0, block_gen: 0, upload_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -8061,7 +8071,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes, checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes, checked_frame: frame, write_gen: 0, block_gen: 0, upload_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -8693,6 +8703,10 @@ impl Images {
             }
             out[0].fetch_add(1, Relaxed);
             self.uploads += 1;
+            let seq = self.write_seq;
+            if let Some(i) = self.map.get_mut(&job.key) {
+                i.upload_gen = seq;
+            }
             super::native_pass::report::note_uploads(1);
         } else if !live {
             out[1].fetch_add(1, Relaxed);
@@ -9146,7 +9160,7 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             self.to_general(image, key.format);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, upload_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
@@ -9714,33 +9728,15 @@ impl Images {
         Ok((SavedTexels { base: k.base, vkformat: k.format.as_raw(), width: k.width, height: k.height, layers: if k.ty3d { 1 } else { k.layers }, depth: if k.ty3d { k.layers } else { 1 }, levels: k.levels, data }, gpu_written))
     }
 
-    /// Every level of every layer of one aspect of an image, as the bytes `vkCmdCopyImageToBuffer` writes (tightly packed,
-    /// level-major then layer; a 3D image is one region of `depth` slices per level). `tb`: bytes a texel of that aspect.
-    #[allow(clippy::too_many_arguments)]
-    fn read_aspect_all(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32, depth: u32, tb: u64) -> Result<Vec<u8>, String> {
-        use super::native_frame::savefmt::level_extent3 as level_extent;
-        // (A 3D image's slice count halves with each level, as its width and height do: Vulkan spec, "Image Miplevel Sizing".)
-        let size: u64 = (0..levels).map(|l| level_extent(width, height, l, depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64 * tb * layers as u64).sum();
-        let mut regions = Vec::with_capacity(levels as usize * layers as usize);
-        let mut at = 0u64;
-        for level in 0..levels {
-            let (w, h, d) = level_extent(width, height, level, depth);
-            for layer in 0..layers {
-                regions.push(
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(at)
-                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
-                        .image_extent(vk::Extent3D { width: w, height: h, depth: d }),
-                );
-                at += w as u64 * h as u64 * d as u64 * tb;
-            }
-        }
+    /// The bytes `vkCmdCopyImageToBuffer` writes for `regions` of `image` (all of the given regions into one host buffer of
+    /// `size` bytes; the caller laid the buffer offsets out).
+    fn read_regions(&mut self, image: vk::Image, regions: &[vk::BufferImageCopy], size: u64) -> Result<Vec<u8>, String> {
         let c = ctx();
         let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| format!("staging {size} bytes: {e}"))?;
         self.one_shot(|cmd| unsafe {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
-            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &regions);
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, regions);
             let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
         });
@@ -9753,26 +9749,164 @@ impl Images {
         Ok(data)
     }
 
-    /// The save tool's read of every GPU-written image the cache holds (`native_frame::save`; the title is held and the queues
-    /// idle): the device memory a native engine would hold at this point, in the old core's own images. Colour images with
-    /// their own `VkFormat`; a depth image's depth plane (`R32_SFLOAT` for D32 and D32 with stencil, `R16_UNORM` for D16 and
-    /// D16 with stencil: the values `vkCmdCopyImageToBuffer` of the depth aspect writes, HTILE never decoded: the old core's
-    /// image is plain); the stencil plane of a depth and stencil image as `R8_UINT` at the stencil plane's own base (the
-    /// address of `stencil_of`). Several images at one base are each read (the key tells them apart). Images are read in
-    /// base order until `room` bytes are used; what cannot be read is a named refusal `(hole name, base, why)`, never a guess:
-    /// a block-compressed image or a depth format with no plain value layout (`gpu_image_format_not_read_back`), a 3D image of
-    /// several levels (`texture_3d_mips_unmodeled`), more than `room` bytes (`gpu_image_over_cap`).
-    pub fn read_back_cached(&mut self, room: u64) -> (Vec<super::native_frame::savefmt::SavedTexels>, Vec<(&'static str, u64, String)>) {
+    /// Every level of every layer of one aspect of an image, as the bytes `vkCmdCopyImageToBuffer` writes (tightly packed,
+    /// level-major then layer; a 3D image is one region of `depth` slices per level). `tb`: bytes an addressable unit of that aspect
+    /// takes: a texel, or a whole block (`block` = (4, 4)) for a block-compressed format, whose level is `ceil(w/4) x ceil(h/4)`
+    /// blocks and whose region extent is the level's size in texels (Vulkan spec, "Buffer and Image Addressing" and
+    /// `VkBufferImageCopy`: the extent of an edge level need not be a multiple of the block).
+    #[allow(clippy::too_many_arguments)]
+    fn read_aspect_all(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32, depth: u32, tb: u64, block: (u32, u32)) -> Result<Vec<u8>, String> {
+        use super::native_frame::savefmt::{level_extent3, level_units};
+        // (A 3D image's slice count halves with each level, as its width and height do: Vulkan spec, "Image Miplevel Sizing".)
+        let units = |l: u32| {
+            let (w, h, d) = level_units(width, height, l, depth, block.0, block.1);
+            w as u64 * h as u64 * d as u64
+        };
+        let size: u64 = (0..levels).map(units).sum::<u64>() * tb * layers as u64;
+        let mut regions = Vec::with_capacity(levels as usize * layers as usize);
+        let mut at = 0u64;
+        for level in 0..levels {
+            let (w, h, d) = level_extent3(width, height, level, depth);
+            for layer in 0..layers {
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: d }),
+                );
+                at += units(level) * tb;
+            }
+        }
+        self.read_regions(image, &regions, size)
+    }
+
+    /// The tail-block view of a block-compressed image (`tail_blocks` without its "newer than the last copy" filter): the newest
+    /// GPU-written single-level image of the tail block's size over the surface's base, its write generation, and every tail-resident
+    /// level of the T#'s own layout as (mip, x, y, width, height, partial): the position inside the tail block in blocks, the level's
+    /// size in blocks, and whether the level's texel size is not a whole number of blocks (the levels `tail_blocks` leaves out).
+    #[allow(clippy::type_complexity)]
+    fn tail_view_all(&self, k: &ImageKey, dst: &Image, bytes: u32) -> Option<(vk::Image, u64, u32, u32, Vec<(u32, u32, u32, u32, u32, bool)>)> {
+        let t = dst.layout.as_ref()?;
+        let el = elem_log2(t.format)?;
+        let lay = tiling::layout(t.sw_mode, el, k.width, k.height, k.levels, true)?;
+        let regions: Vec<(u32, u32, u32, u32, u32, bool)> = lay
+            .mips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.tail.map(|(x, y)| (i as u32, x, y, m.width, m.height, m.texel_w % 4 != 0 || m.texel_h % 4 != 0)))
+            .collect();
+        if regions.is_empty() {
+            return None;
+        }
+        let src = self
+            .by_base
+            .get(&k.base)
+            .into_iter()
+            .flatten()
+            .filter_map(|kk| self.map.get(kk))
+            .filter(|i| i.gpu_written && !is_compressed(i.key.format) && !i.key.ty3d && i.key.levels == 1)
+            .filter(|i| texel_bytes(i.key.format) == bytes && i.key.width == lay.block_w && i.key.height == lay.block_h)
+            .max_by_key(|i| i.write_gen)?;
+        Some((src.image, src.write_gen, lay.block_w, lay.block_h, regions))
+    }
+
+    /// The record of a block-compressed image as the old core's own write generations say it holds it (`read_back_cached`): `rec`
+    /// holds the image's bytes as the device has them; this puts into it
+    /// - the block copies pending at the hold (`block_copies`, which marks nothing): the mips of the GPU-written view of the whole
+    ///   chain (`LevelSrc::Chain`) and the tail levels of whole blocks from the tail block's view (`LevelSrc::Tail`), and
+    /// - the tail levels of partial blocks (the old core leaves them out: `tail_blocks`, `block_copies`'s `whole`) from the tail
+    ///   block's view, at the position the T#'s own layout gives them, when that view's write generation is newer than the image's
+    ///   last upload (`Image::upload_gen`): a pure write-generation rule, no hardware math (`LevelSrc::Tail`).
+    /// Returns the `src` bits of the levels. The pending copies are applied to the record, not to the image: the old core's state does
+    /// not change.
+    fn splice_block_sources(&mut self, k: &ImageKey, rec: &mut super::native_frame::savefmt::SavedTexels) -> Result<u64, String> {
+        use super::native_frame::savefmt::{apply_block_edit, BlockEdit, LevelSrc};
+        let bb = texel_bytes(k.format);
+        let mut srcs = 0u64;
+        let mut tail_data: Option<(vk::Image, Vec<u8>)> = None;
+        for c in self.block_copies(std::slice::from_ref(k)) {
+            if c.src != vk::Image::null() && !c.mips.is_empty() {
+                let layers = c.layers.min(rec.layers).max(1);
+                let mut regions = Vec::new();
+                let mut at = 0u64;
+                let mut spans = Vec::new();
+                for &m in &c.mips {
+                    let (cols, rows) = ((c.width >> m).max(1), (c.height >> m).max(1));
+                    for l in 0..layers {
+                        regions.push(
+                            vk::BufferImageCopy::default()
+                                .buffer_offset(at)
+                                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: m, base_array_layer: l, layer_count: 1 })
+                                .image_extent(vk::Extent3D { width: cols, height: rows, depth: 1 }),
+                        );
+                        spans.push((m, l, cols, rows, at));
+                        at += cols as u64 * rows as u64 * bb as u64;
+                    }
+                }
+                let data = self.read_regions(c.src, &regions, at)?;
+                for (m, l, cols, rows, off) in spans {
+                    let src = &data[off as usize..(off + cols as u64 * rows as u64 * bb as u64) as usize];
+                    apply_block_edit(rec, &mut srcs, &BlockEdit { level: m, layer: l, src, src_cols: cols, sx: 0, sy: 0, cols, rows, from: LevelSrc::Chain })?;
+                }
+            }
+            if let Some((timg, regs)) = &c.tail {
+                let (cols, rows) = self.map.get(k).and_then(|d| self.tail_view_all(k, d, bb)).map(|t| (t.2, t.3)).ok_or("the tail block's view is gone")?;
+                let data = self.read_aspect_all(*timg, vk::ImageAspectFlags::COLOR, cols, rows, 1, 1, 1, bb as u64, (1, 1))?;
+                for &(mip, x, y, w, h) in regs {
+                    apply_block_edit(rec, &mut srcs, &BlockEdit { level: mip, layer: 0, src: &data, src_cols: cols, sx: x, sy: y, cols: w, rows: h, from: LevelSrc::Tail })?;
+                }
+                tail_data = Some((*timg, data));
+            }
+        }
+        // The partial-block tail levels.
+        if super::tune::block_tails() && !k.ty3d {
+            let found = self.map.get(k).and_then(|dst| self.tail_view_all(k, dst, bb).map(|t| (t, dst.upload_gen)));
+            if let Some(((timg, tail_gen, cols, rows, regs), upload_gen)) = found {
+                let take = super::native_frame::savefmt::partial_tail_levels(&regs, tail_gen, upload_gen);
+                if !take.is_empty() {
+                    let data = match tail_data.take() {
+                        Some((i, d)) if i == timg => d,
+                        _ => self.read_aspect_all(timg, vk::ImageAspectFlags::COLOR, cols, rows, 1, 1, 1, bb as u64, (1, 1))?,
+                    };
+                    for &(mip, x, y, w, h, _) in &take {
+                        apply_block_edit(rec, &mut srcs, &BlockEdit { level: mip, layer: 0, src: &data, src_cols: cols, sx: x, sy: y, cols: w, rows: h, from: LevelSrc::Tail })?;
+                    }
+                }
+            }
+        }
+        Ok(srcs)
+    }
+
+    /// The save tool's read of every image the game can write (`native_frame::save`; the title is held and the queues idle): the
+    /// device memory a native engine would hold at this point, in the old core's own images. It covers the images GPU work wrote
+    /// (`gpu_written`), the images with blocks GPU work stored through block views (`gpu_parts`) and every colour image at a base
+    /// GPU work ever wrote (`gpu_bases`). Colour images with their own `VkFormat`, every level and layer; a block-compressed image
+    /// (BC1 to BC7) in its own format with each level `ceil(w/4) x ceil(h/4)` blocks, built by `splice_block_sources`, with the
+    /// `src` bits of its levels (the second list, one entry a record); a depth image's depth plane (`R32_SFLOAT` for D32 and D32
+    /// with stencil, `R16_UNORM` for D16 and D16 with stencil: the values `vkCmdCopyImageToBuffer` of the depth aspect writes, HTILE
+    /// never decoded: the old core's image is plain); the stencil plane of a depth and stencil image as `R8_UINT` at the stencil
+    /// plane's own base (the address of `stencil_of`). Several images at one base are each read (the key tells them apart). Images
+    /// are read in base order until `room` bytes are used; what cannot be read is a named refusal `(hole name, base, why)`, never a
+    /// guess: a depth format with no plain value layout (`gpu_image_format_not_read_back`), more than `room` bytes
+    /// (`gpu_image_over_cap`). Cost: one read of each image, plus one read of each pending block copy's view and of the tail block's
+    /// view, while the title is held; nothing in the frame path.
+    #[allow(clippy::type_complexity)]
+    pub fn read_back_cached(&mut self, room: u64) -> (Vec<super::native_frame::savefmt::SavedTexels>, Vec<(&'static str, u64, String)>, Vec<Option<u64>>) {
         use super::native_frame::savefmt::SavedTexels;
-        let mut keys: Vec<ImageKey> = self.map.iter().filter(|(_, i)| i.gpu_written).map(|(k, _)| *k).collect();
+        let mut keys: Vec<ImageKey> = self
+            .map
+            .iter()
+            .filter(|(k, i)| i.gpu_written || !i.gpu_parts.is_empty() || (!is_depth(k.format) && self.gpu_bases.contains(&k.base)))
+            .map(|(k, _)| *k)
+            .collect();
         keys.sort_by_key(|k| (k.base, k.format.as_raw(), k.width, k.height, k.layers, k.levels, k.ty3d, k.cube));
-        let (mut out, mut refused) = (Vec::new(), Vec::new());
+        let (mut out, mut refused, mut out_srcs) = (Vec::new(), Vec::new(), Vec::new());
         let mut room = room;
         for k in keys {
             let Some(image) = self.map.get(&k).map(|i| i.image) else { continue };
             let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
             let tex = |base: u64, vkformat: i32, data: Vec<u8>| SavedTexels { base, vkformat, width: k.width, height: k.height, layers, depth, levels: k.levels, data };
-            let texels = |tb: u64| (0..k.levels).map(|l| super::native_frame::savefmt::level_extent3(k.width, k.height, l, depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64).sum::<u64>() * layers as u64 * tb;
+            let texels = |tb: u64, b: (u32, u32)| (0..k.levels).map(|l| super::native_frame::savefmt::level_units(k.width, k.height, l, depth, b.0, b.1)).map(|(w, h, d)| w as u64 * h as u64 * d as u64).sum::<u64>() * layers as u64 * tb;
             if is_depth(k.format) {
                 let (plane_fmt, tb) = match k.format {
                     vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (vk::Format::R32_SFLOAT, 4u64),
@@ -9783,24 +9917,28 @@ impl Images {
                     }
                 };
                 let stencil_base = if has_stencil(k.format) { self.stencil_of.iter().find(|(_, v)| **v == k).map(|(b, _)| *b) } else { None };
-                let need = texels(tb) + stencil_base.map_or(0, |_| texels(1));
+                let need = texels(tb, (1, 1)) + stencil_base.map_or(0, |_| texels(1, (1, 1)));
                 if need > room {
                     refused.push(("gpu_image_over_cap", k.base, format!("{need} bytes, {room} left")));
                     continue;
                 }
-                match self.read_aspect_all(image, vk::ImageAspectFlags::DEPTH, k.width, k.height, k.levels, layers, depth, tb) {
-                    Ok(d) => out.push(tex(k.base, plane_fmt.as_raw(), d)),
+                match self.read_aspect_all(image, vk::ImageAspectFlags::DEPTH, k.width, k.height, k.levels, layers, depth, tb, (1, 1)) {
+                    Ok(d) => {
+                        out.push(tex(k.base, plane_fmt.as_raw(), d));
+                        out_srcs.push(None);
+                    }
                     Err(e) => {
                         refused.push(("gpu_image_read_failed", k.base, e));
                         continue;
                     }
                 }
-                room -= texels(tb);
+                room -= texels(tb, (1, 1));
                 if let Some(sb) = stencil_base {
-                    match self.read_aspect_all(image, vk::ImageAspectFlags::STENCIL, k.width, k.height, k.levels, layers, depth, 1) {
+                    match self.read_aspect_all(image, vk::ImageAspectFlags::STENCIL, k.width, k.height, k.levels, layers, depth, 1, (1, 1)) {
                         Ok(d) => {
                             out.push(tex(sb, vk::Format::R8_UINT.as_raw(), d));
-                            room -= texels(1);
+                            out_srcs.push(None);
+                            room -= texels(1, (1, 1));
                         }
                         Err(e) => refused.push(("gpu_image_read_failed", sb, e)),
                     }
@@ -9808,25 +9946,41 @@ impl Images {
                 continue;
             }
             let tb = texel_bytes(k.format) as u64;
-            if tb == 0 || is_compressed(k.format) {
+            if tb == 0 {
                 refused.push(("gpu_image_format_not_read_back", k.base, format!("{:?} is not read back", k.format)));
                 continue;
             }
+            let block = if is_compressed(k.format) { (4, 4) } else { (1, 1) };
             // (A 3D image of several levels is read level by level, each level's slices halved; no cap: a save records the whole image.)
-            let need = texels(tb);
+            let need = texels(tb, block);
             if need == 0 || need > room {
                 refused.push(("gpu_image_over_cap", k.base, format!("{need} bytes, {room} left")));
                 continue;
             }
-            match self.read_aspect_all(image, vk::ImageAspectFlags::COLOR, k.width, k.height, k.levels, layers, depth, tb) {
+            match self.read_aspect_all(image, vk::ImageAspectFlags::COLOR, k.width, k.height, k.levels, layers, depth, tb, block) {
                 Ok(d) => {
+                    let mut rec = tex(k.base, k.format.as_raw(), d);
+                    let srcs = if is_compressed(k.format) && !k.ty3d {
+                        match self.splice_block_sources(&k, &mut rec) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                refused.push(("gpu_image_read_failed", k.base, e));
+                                continue;
+                            }
+                        }
+                    } else if is_compressed(k.format) {
+                        Some(0)
+                    } else {
+                        None
+                    };
                     room -= need;
-                    out.push(tex(k.base, k.format.as_raw(), d));
+                    out.push(rec);
+                    out_srcs.push(srcs);
                 }
                 Err(e) => refused.push(("gpu_image_read_failed", k.base, e)),
             }
         }
-        (out, refused)
+        (out, refused, out_srcs)
     }
 
     /// The bases where the device holds GPU-written contents: an image GPU work wrote or wrote parts of, or a base GPU work ever

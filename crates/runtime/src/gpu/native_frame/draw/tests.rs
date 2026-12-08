@@ -3330,6 +3330,23 @@ fn an_unchecked_v_sharp_is_bound_by_its_arena_run_in_every_access_form_that_name
     assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
 }
 
+/// A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE: another address formula than the linear one the translated accesses
+/// compute, RDNA 2 ISA 8.1, "Swizzled Buffer Addressing") is refused by name in every access form, never bound as a linear one; the same V#
+/// with neither bit is bound as it was.
+#[test]
+fn a_swizzled_v_sharp_is_refused_by_name_never_read_as_a_linear_one() {
+    let v = |add_tid: bool, swizzle_en: bool| {
+        let mut raw = [0u32; 4];
+        raw[1] = u32::from(swizzle_en) << 31;
+        Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: 3, raw })
+    };
+    let bound = |r: Resolved| io(1, Vec::new(), vec![r]).buffer(0).map(|(g, s, _)| (g.base, g.len, s));
+    assert_eq!(bound(v(false, false)), Ok((0x1000, 8, 16)));
+    for (add_tid, swizzle_en) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(bound(v(add_tid, swizzle_en)), Err(super::super::fmtbuf::refusal::SWIZZLED_ADDRESSING), "add_tid {add_tid} swizzle_en {swizzle_en}");
+    }
+}
+
 /// A V# that does not check the byte offset whose stage accesses the analysis bounds (`reach`, from the code's own address math: RDNA2 ISA
 /// 8.1.5) is bound as those bytes (`proven_reach`), not as the arena run; a V# that checks the offset, one in AMD's swizzled layout (another
 /// address formula) and a resource with no proof get none.

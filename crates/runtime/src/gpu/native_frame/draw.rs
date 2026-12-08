@@ -193,6 +193,9 @@ pub mod refusal {
     /// A stage's shader object is of a kind with no program register (`agc::shader::program_register`): the game's
     /// `sceAgcCreateShader` makes no program registration for it, so the program's size is not the game's to give.
     pub const SHADER_STAGE_WITHOUT_PROGRAM_REGISTER: &str = "shader_stage_without_program_register";
+    /// A dispatch's program address is a shader object of a stage kind other than compute (the game's registry holds the program of
+    /// every kind that has a program register, but a dispatch runs a compute program).
+    pub const SHADER_STAGE_NOT_COMPUTE: &str = "shader_stage_not_compute";
     /// A skipped command may have written the argument records.
     pub const INDIRECT_ARGS_UNRUN_WRITER: &str = "indirect_args_unrun_writer";
     /// A skipped command may have written the index buffer an indirect draw reads.
@@ -1609,6 +1612,13 @@ impl StageIo {
 
     /// The buffer a resource names: guest range, stride and the structured-range limit of its info block.
     pub(super) fn buffer(&self, res: usize) -> Result<(GuestRange, u32, u32), &'static str> {
+        // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
+        // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
+        // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
+        // names it, so a swizzled V# is refused here by name, whatever the form, never read as a linear one.
+        if matches!(self.resources.get(res), Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v)) {
+            return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+        }
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
             Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
@@ -1923,7 +1933,7 @@ fn texel_index(
             Ok((TexelWord::View { index, class_word }, info))
         }
         // No texel buffer of the format for the use: the shader reads the range by its address (`Item::Address`), by the layout word.
-        super::fmtbuf::TexelBind::Raw { layout } => Ok((TexelWord::Raw { layout, class_word }, info)),
+        super::fmtbuf::TexelBind::Raw { layout, view_refusal } => Ok((TexelWord::Raw { layout, class_word, view_refusal }, info)),
     }
 }
 
@@ -1933,7 +1943,7 @@ enum TexelWord {
     /// The index of the view in the table and the class word of a class the code did not say.
     View { index: u32, class_word: Option<u32> },
     /// A raw texel buffer: the layout field (`fmtplan::raw_word`) and the class word.
-    Raw { layout: u32, class_word: Option<u32> },
+    Raw { layout: u32, class_word: Option<u32>, view_refusal: &'static str },
 }
 
 /// The push set binding of a buffer resource in a bindless program's stored translation.
@@ -3563,8 +3573,10 @@ impl DrawLane {
                             let limits = self.dev.fmt_limits();
                             let (word, info) = texel_index(program, stage, io, res, r.len, stride, *placed, &limits, &|f, features| self.dev.buffer_format_supports(f, features))?;
                             // (A raw texel buffer is read by the resource's device address: the stage has the address block.)
-                            if matches!(word, TexelWord::Raw { .. }) && !io.addressing.on {
-                                return Err(super::fmtbuf::refusal::FORMAT_UNSUPPORTED);
+                            if let TexelWord::Raw { view_refusal, .. } = word {
+                                if !io.addressing.on {
+                                    return Err(view_refusal);
+                                }
                             }
                             let (class_word, index) = match word {
                                 TexelWord::View { index, class_word } => (class_word, Some(index)),

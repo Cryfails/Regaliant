@@ -902,7 +902,7 @@ static MARKS: Mutex<Option<HashMap<(u32, u64), Mark>>> = Mutex::new(None);
 /// unrun log's length.
 pub fn note_proofs(cx: &mut Ctx<'_>, at: &At, jobs: &[Job]) {
     let Some(book) = cx.unrun.book() else { return };
-    let (log_len, unknown) = (book.log.len(), book.unknown);
+    let (log_len, unknown) = (book.log_len(), book.unknown());
     let mut images = HashMap::new();
     if jobs.iter().any(|j| j.kind == Kind::Image) {
         if let Some(t) = super::bindless::existing() {

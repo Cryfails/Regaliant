@@ -94,6 +94,10 @@ pub mod name {
     /// A command fetched surfaces one after another and a later fetch made an earlier one's image larger in layers
     /// (`NativeImages::grow`): the earlier handle is the image that was replaced. The next command finds the larger one.
     pub const SURFACE_GROWN_IN_FETCH: &str = "surface_grown_in_fetch";
+    /// A live fetch of one queue would make larger or replace a surface another queue's call is using right now (it took the image and
+    /// has not finished recording with it): the second queue's command is refused, the first one's writes stay with the image it took.
+    /// Counted per flip (`NFRAME LIVE LOCKS surface_reshape_in_use`).
+    pub const SURFACE_RESHAPE_IN_USE: &str = "surface_reshape_in_use";
     /// A T# views mip levels of a surface that were not filled: the surface was made by an earlier T# of the same
     /// base whose view interval (BASE_LEVEL..=LAST_LEVEL) did not hold them, and only that interval was read from the save.
     pub const TEXTURE_VIEW_UNFILLED: &str = "texture_view_unfilled";
@@ -1797,8 +1801,17 @@ pub struct NativeImages {
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
     graveyard: Vec<Entry>,
-    /// A live engine's retired surfaces (`bury`) and the reap count that retired each; freed by `reap_retired`.
-    doomed: Vec<(Entry, u64)>,
+    /// A live engine's retired surfaces (`bury`), each with when it was retired (a `Flight` tick, else the reap count) and whether a wait
+    /// for an in-flight call was counted for it; freed by `reap_retired`.
+    doomed: Vec<(Entry, u64, bool)>,
+    /// A live engine's in-flight calls (`ImageStore::set_live_flight`): a retired image waits for every call that began before it.
+    flight: Option<Arc<super::lockstat::Flight>>,
+    /// The surfaces the live calls hold (`live_pin`): guest base to the queues (bit per slot) whose call took it, and per queue the bases.
+    pins: HashMap<u64, u32>,
+    pinned_by: Vec<Vec<u64>>,
+    /// The queue whose fetch is running (`live_caller`; `usize::MAX`: none, a replay's), and whether the fetch took a held surface away.
+    caller: usize,
+    reshape_hit: bool,
     /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
     live_retire: bool,
     /// How many times `reap_retired` has run (a live engine's flips).
@@ -2371,7 +2384,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, pins: HashMap::new(), pinned_by: Vec::new(), caller: usize::MAX, reshape_hit: false, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), syncs: [0; 3] }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2489,7 +2502,12 @@ impl NativeImages {
             return Err(name::SURFACE_ALIAS);
         }
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
-        match reshape_of(&held, ask, &parked) {
+        let verdict = reshape_of(&held, ask, &parked);
+        if verdict != Reshape::Keep {
+            // Another live queue's call holds the image (see `grow`).
+            self.refuse_if_pinned(base)?;
+        }
+        match verdict {
             Reshape::Keep => Ok(None),
             Reshape::Refuse => {
                 Err(name::SURFACE_ALIAS)
@@ -2590,7 +2608,9 @@ impl NativeImages {
             }
             BURIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             WAITING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.doomed.push((e, self.reaps));
+            // Retired at the tick of the newest call to begin (`Flight`): freed once no call that began at or before it is still running.
+            let at = self.flight.as_ref().map_or(self.reaps, |f| f.now());
+            self.doomed.push((e, at, false));
         } else {
             self.graveyard.push(e);
         }
@@ -2628,10 +2648,22 @@ impl NativeImages {
         let now = self.reaps;
         let mut i = 0;
         while i < self.doomed.len() {
-            // Two reaps (flips) of grace on top of the queues' own progress: a command that took the image from the store just
-            // before it was retired may not have entered it in its batch yet (`imagelife`).
-            if retired_long_enough(self.doomed[i].1, now) && gate.passed(self.doomed[i].0.image) {
-                let (e, _) = self.doomed.swap_remove(i);
+            // With the engine's in-flight record (`Flight`) the grace is exact: no call that began before the image was retired is still
+            // running (it may have taken the image from the store and not yet entered it in its batch, `imagelife`). Without one (a
+            // test store) two reaps of grace.
+            let past = match &self.flight {
+                Some(f) => {
+                    let clear = f.clear(self.doomed[i].1);
+                    if !clear && !self.doomed[i].2 && gate.passed(self.doomed[i].0.image) {
+                        self.doomed[i].2 = true;
+                        super::lockstat::EBR_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    clear
+                }
+                None => retired_long_enough(self.doomed[i].1, now),
+            };
+            if past && gate.passed(self.doomed[i].0.image) {
+                let (e, _, _) = self.doomed.swap_remove(i);
                 gate.forget(e.image);
                 destroy_entry(&e);
                 FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3909,6 +3941,8 @@ impl NativeImages {
         if self.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
+        // Another live queue's call holds the image: making it larger now would send its later writes to an image no one reads.
+        self.refuse_if_pinned(base)?;
         let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
@@ -4943,6 +4977,43 @@ impl ImageStore for NativeImages {
 
     fn set_live_retire(&mut self) {
         self.live_retire = true;
+    }
+
+    fn set_live_flight(&mut self, flight: Arc<super::lockstat::Flight>) {
+        self.flight = Some(flight);
+    }
+
+    fn live_caller(&mut self, slot: usize) {
+        self.caller = slot;
+    }
+
+    fn live_pin(&mut self, slot: usize, base: u64) {
+        let bit = 1u32 << slot;
+        let m = self.pins.entry(base).or_insert(0);
+        if *m & bit == 0 {
+            *m |= bit;
+            if self.pinned_by.len() <= slot {
+                self.pinned_by.resize_with(slot + 1, Vec::new);
+            }
+            self.pinned_by[slot].push(base);
+        }
+    }
+
+    fn live_unpin(&mut self, slot: usize) {
+        let bit = 1u32 << slot;
+        let Some(list) = self.pinned_by.get_mut(slot) else { return };
+        for base in list.drain(..) {
+            if let Some(m) = self.pins.get_mut(&base) {
+                *m &= !bit;
+                if *m == 0 {
+                    self.pins.remove(&base);
+                }
+            }
+        }
+    }
+
+    fn live_reshape_hit(&mut self) -> bool {
+        std::mem::take(&mut self.reshape_hit)
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {

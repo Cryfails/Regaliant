@@ -1464,7 +1464,7 @@ impl NativeStages {
         self.lax_scratch.borrow_mut().clear();
         let stood_extent: RefCell<Vec<StandIn>> = RefCell::new(Vec::new());
         let out = (|| -> Result<Arc<Facts>, Refuse> {
-            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(&self.none), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
+            let guest = Guest { arena: &tried, stale: &Default::default(), unrun: Some(super::issue::seam::BookRef::Plain(&self.none)), blanket: false, log: Some(&self.log), sub: mem.sub, lax: self.run_all.then_some(&self.lax_scratch) };
             let (spec_resources, resources, gpu) = self.resolve(&guest, planned, user, addr, &stood_extent)?;
             let sgpr = Self::sgpr_block(&guest, &planned.plan, user, addr);
             let reads = std::mem::take(&mut *self.log.borrow_mut());

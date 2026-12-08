@@ -37,6 +37,7 @@ pub mod copyproof;
 pub mod fillproof;
 mod guest;
 pub mod imagelife;
+pub mod lockstat;
 pub mod images;
 pub mod gpudetile;
 pub mod issue;
@@ -656,6 +657,9 @@ pub fn status_rows() -> Vec<String> {
         render_rows(&end)
     };
     if let Some(r) = live::row() {
+        rows.push(r);
+    }
+    if let Some(r) = live::locks_row() {
         rows.push(r);
     }
     let seen = FLIPS_SEEN.load(Ordering::Relaxed);

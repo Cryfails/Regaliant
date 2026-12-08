@@ -3046,3 +3046,30 @@ fn a_draw_with_two_face_states_is_recorded_once_for_each_face_or_once_with_a_nam
     let (log, holes) = run(&same);
     assert_eq!((count(&log, "draw"), holes.len()), (1, 0), "{log:#?}");
 }
+
+/// VUID-vkCmdDraw-None-08687: a draw binds the geometry stage too (null: the programs have none) when the device enables
+/// geometryShader, and binds two stages when it does not.
+#[test]
+fn a_draw_binds_the_geometry_stage_empty_when_the_device_has_it() {
+    let (vs, ps) = (vk::ShaderEXT::from_raw(1), vk::ShaderEXT::from_raw(2));
+    let (stages, shaders, len) = graphics_binds(vs, Some(ps), true);
+    assert_eq!(len, 3);
+    assert_eq!(&stages[..len], &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY]);
+    assert_eq!(&shaders[..len], &[vs, ps, vk::ShaderEXT::null()]);
+    let (_, shaders, len) = graphics_binds(vs, None, false);
+    assert_eq!((len, shaders[1]), (2, vk::ShaderEXT::null()));
+}
+
+/// VUID-vkCmdBeginRendering-pRenderingInfo-09592 (and 09588, 09590): the rendering info's layouts are the recorder's own for the
+/// uses the instance declares, never another value.
+#[test]
+fn the_rendering_layouts_are_the_recorders_layouts() {
+    use crate::gpu::native_frame::issue::barrier::layout_of;
+    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+    assert_eq!(rendering_layouts(false), (vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+    assert_eq!(rendering_layouts(true), (vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+    for read_only in [false, true] {
+        assert_eq!(rendering_layouts(read_only).0, layout_of(Use::Color, vk::ImageAspectFlags::COLOR));
+        assert_eq!(rendering_layouts(read_only).1, layout_of(depth_use(read_only), both));
+    }
+}

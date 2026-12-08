@@ -987,14 +987,10 @@ impl DrawDevice for VkDraw {
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
-        let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v)).collect();
-        let depth = views.depth.map(|(v, d, s)| {
-            let mut info = targets::attachment(Some(v));
-            if views.depth_read_only {
-                info = info.image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
-            }
-            (info, d, s)
-        });
+        // The layouts are the recorder's own for these uses (`rendering_layouts`): one source for the barriers and this info.
+        let (color_layout, depth_layout) = rendering_layouts(views.depth_read_only);
+        let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v, color_layout)).collect();
+        let depth = views.depth.map(|(v, d, s)| (targets::attachment(Some(v), depth_layout), d, s));
         let mut ri = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: views.area.0, height: views.area.1 } })
             .layer_count(1)
@@ -1072,9 +1068,8 @@ impl DrawDevice for VkDraw {
 
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
         let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
-        let stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
-        let shaders = [vertex, pixel.unwrap_or_default()];
-        unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages, &shaders) };
+        let (stages, shaders, len) = graphics_binds(vertex, pixel, direct.capabilities.geometry_shader);
+        unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
     }
 
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
@@ -3807,7 +3802,10 @@ impl DrawLane {
             cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
         }
         if let Some(d) = &g.depth {
-            cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
+            // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
+            // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
+            // one layout (`rendering_layouts`).
+            cx.io.rec.image_use(d.image, d.image_aspect, depth_use(!g.depth_read.is_empty()));
         }
         self.group = Some(g);
         if open {
@@ -3832,6 +3830,39 @@ impl DrawLane {
         g.rendering = true;
         Ok(())
     }
+}
+
+/// The stages one draw binds and their shader objects, and how many of the three are used.
+///
+/// VUID-vkCmdDraw-None-08687: "If the geometryShader feature is enabled, and a shader object is bound to the
+/// VK_SHADER_STAGE_GEOMETRY_BIT stage or VK_NULL_HANDLE ..." (every draw needs the stage bound, VK_NULL_HANDLE allowed; the same
+/// rule holds for vkCmdDrawIndexed, vkCmdDrawIndirect and the other draw commands). The device enables geometryShader whenever the
+/// card has it (`Capabilities::geometry_shader`), so the stage is bound, empty (these programs have no geometry stage), in the
+/// same call as the other two: one more list word per bind, no extra command.
+fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool) -> ([vk::ShaderStageFlags; 3], [vk::ShaderEXT; 3], usize) {
+    (
+        [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY],
+        [vertex, pixel.unwrap_or_default(), vk::ShaderEXT::null()],
+        2 + usize::from(geometry_shader),
+    )
+}
+
+/// How a rendering instance uses its depth target: a read-only attachment when a draw of the instance samples the depth plane
+/// (such an instance writes neither depth nor stencil), else a writable one, since the draws that join the instance decide
+/// per draw (by the pipeline's own state) whether they write. The recorder's layout for it is the layout of the attachment.
+fn depth_use(read_only: bool) -> Use {
+    Use::Depth { write: !read_only }
+}
+
+/// The layouts of a rendering instance's colour and depth attachments, read from the recorder's `layout_of` for the uses the
+/// instance declares (colour: `Use::Color`; depth: `depth_use`), so a barrier's new layout and the rendering info's
+/// `imageLayout` are one value (VUID-vkCmdBeginRendering-pRenderingInfo-09592).
+fn rendering_layouts(depth_read_only: bool) -> (vk::ImageLayout, vk::ImageLayout) {
+    use super::issue::barrier::layout_of;
+    (
+        layout_of(Use::Color, vk::ImageAspectFlags::COLOR),
+        layout_of(depth_use(depth_read_only), vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+    )
 }
 
 /// The most a stand-in extent covers: what a storage buffer binding may hold at least (Vulkan `maxStorageBufferRange` is

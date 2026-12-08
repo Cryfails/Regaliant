@@ -261,12 +261,16 @@ pub struct PassViews {
 }
 
 /// The `VkRenderingAttachmentInfo` of an attachment: contents are loaded and stored (the surface holds the frame's
-/// work so far), layout GENERAL (the layout every use of a surface leaves it in, see `draw.rs`).
-pub fn attachment(view: Option<vk::ImageView>) -> vk::RenderingAttachmentInfo<'static> {
+/// work so far). `layout` is the layout the recorder has the image in for this use (`issue::barrier::layout_of`: the one
+/// source of an image's layout), so the rendering info and the barriers never disagree.
+/// VUID-vkCmdBeginRendering-pRenderingInfo-09592: "For each element of pRenderingInfo->pColorAttachments, if imageView is not
+/// VK_NULL_HANDLE, when that image view is accessed it must be in the layout specified by the imageLayout member of that same
+/// element of pRenderingInfo->pColorAttachments" (the same rule holds for the depth and stencil attachments).
+pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
     match view {
         Some(v) => vk::RenderingAttachmentInfo::default()
             .image_view(v)
-            .image_layout(vk::ImageLayout::GENERAL)
+            .image_layout(layout)
             .load_op(vk::AttachmentLoadOp::LOAD)
             .store_op(vk::AttachmentStoreOp::STORE),
         None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
@@ -484,10 +488,10 @@ mod tests {
     }
 
     #[test]
-    fn attachments_load_and_store_in_general() {
+    fn attachments_load_and_store_in_the_layout_given() {
         let v = vk::ImageView::null();
-        let a = attachment(Some(v));
-        assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::GENERAL));
-        assert_eq!(attachment(None).image_view, vk::ImageView::null());
+        let a = attachment(Some(v), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
+        assert_eq!(attachment(None, vk::ImageLayout::GENERAL).image_view, vk::ImageView::null());
     }
 }

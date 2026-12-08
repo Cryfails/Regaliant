@@ -128,6 +128,10 @@ pub struct Ctx {
     /// VK_KHR_pipeline_binary where the device has it (`pipeline_binaries`):
     /// the pipeline store keeps the driver's binaries (`gpu::pcache`).
     pub pbin: Option<pbin::Fns>,
+    /// VK_KHR_maintenance5 is enabled on the device (every card that offers it): a buffer view then names its own usage
+    /// (`VkBufferUsageFlags2CreateInfo`, `bindless::Table::texel`), as the spec asks of a view whose format serves only some of
+    /// the buffer's texel usages.
+    pub maintenance5: bool,
 }
 
 /// The pipeline store keeps the driver's pipeline binaries (VK_KHR_pipeline_binary,
@@ -1142,8 +1146,12 @@ fn init_inner() -> Result<(), String> {
         if want_pbins && store_off.is_none() && !pbins {
             crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");
         }
-        if pbins {
+        // maintenance5 is on whenever the card offers it: `VkBufferUsageFlags2CreateInfo` gives a texel buffer view its own usage
+        // (VUID-VkBufferViewCreateInfo-format-08779), pipeline binaries need it besides.
+        if has_m5 {
             dexts.push(ash::khr::maintenance5::NAME.as_ptr());
+        }
+        if pbins {
             dexts.push(pbin::NAME.as_ptr());
         }
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
@@ -1193,8 +1201,10 @@ fn init_inner() -> Result<(), String> {
         if has_stats {
             dci = dci.push_next(&mut stats_f);
         }
-        if pbins {
+        if has_m5 {
             dci = dci.push_next(&mut m5);
+        }
+        if pbins {
             pb_feat.p_next = dci.p_next as *mut std::ffi::c_void;
             dci.p_next = &pb_feat as *const pbin::Features as *const std::ffi::c_void;
             // (The driver's own cache on beside the binaries since 2026-11-21 night: a binary the
@@ -1297,6 +1307,7 @@ fn init_inner() -> Result<(), String> {
         let mut ctx = Ctx {
             direct,
             pbin,
+            maintenance5: has_m5,
             batches,
             cpu_done,
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),

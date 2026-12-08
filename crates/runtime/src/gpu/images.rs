@@ -9392,8 +9392,8 @@ impl Images {
         format!("{:#x} {}x{}x{} {:?}: {} ({empty} layers empty)", k.base, k.width, k.height, k.layers, k.format, items.join(", "))
     }
 
-    /// Diagnosis (`DS_ATPROBE_MEM`): `len` bytes of `buf` from `off` as the GPU reads them, copied
-    /// after the work submitted before.
+    /// `len` bytes of `buf` from `off` as the GPU reads them, copied after the work submitted before (diagnosis `DS_ATPROBE_MEM`, and
+    /// a save's read of a video-memory home's GPU-written bytes at the hold, where the queues are idle).
     pub fn read_buffer(&mut self, buf: vk::Buffer, off: u64, len: u64) -> Option<Vec<u8>> {
         let c = ctx();
         let (hb, mem, ptr) = c.host_buffer(len, vk::BufferUsageFlags::TRANSFER_DST).ok()?;
@@ -9554,6 +9554,28 @@ impl Images {
 
     /// Whether GPU work wrote an image cached at exactly `base`: its guest bytes are not its contents (the saved-frame
     /// tool names such a base a hole instead of saving the stale bytes).
+    /// The guest memory the cache's CPU-sourced images stand for, as (image base, bytes from there to the end of the guest
+    /// region the image was uploaded from): an image no GPU work wrote (not `gpu_written`, no `gpu_parts`, no GPU-written image
+    /// at its base, and none ever written there: `gpu_bases`) is its guest bytes (the cache's own rule: "guest memory is no longer its source" only once the GPU wrote
+    /// it), so what the device holds at its base is what guest memory holds. A save names such a surface's contents from
+    /// guest memory (the blocks), not from the device.
+    pub fn guest_backed(&self) -> Vec<(u64, u64)> {
+        let gpu: std::collections::HashSet<u64> = self.map.values().filter(|i| i.gpu_written || !i.gpu_parts.is_empty()).map(|i| i.key.base).collect();
+        let mut v: Vec<(u64, u64)> = self
+            .map
+            .values()
+            .filter(|i| !i.gpu_written && i.gpu_parts.is_empty() && !gpu.contains(&i.key.base) && !self.gpu_bases.contains(&i.key.base))
+            .filter_map(|i| {
+                let (b, n) = i.source.and_then(super::track::range)?;
+                let end = b.checked_add(n)?;
+                (b <= i.key.base && i.key.base < end).then(|| (i.key.base, end - i.key.base))
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     pub fn gpu_written_at(&self, base: u64) -> bool {
         self.map.values().any(|i| i.key.base == base && i.gpu_written)
     }
@@ -9690,6 +9712,130 @@ impl Images {
             c.device.free_memory(mem, None);
         }
         Ok((SavedTexels { base: k.base, vkformat: k.format.as_raw(), width: k.width, height: k.height, layers: if k.ty3d { 1 } else { k.layers }, depth: if k.ty3d { k.layers } else { 1 }, levels: k.levels, data }, gpu_written))
+    }
+
+    /// Every level of every layer of one aspect of an image, as the bytes `vkCmdCopyImageToBuffer` writes (tightly packed,
+    /// level-major then layer; a 3D image is one region of `depth` slices per level). `tb`: bytes a texel of that aspect.
+    #[allow(clippy::too_many_arguments)]
+    fn read_aspect_all(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32, depth: u32, tb: u64) -> Result<Vec<u8>, String> {
+        use super::native_frame::savefmt::level_extent3 as level_extent;
+        // (A 3D image's slice count halves with each level, as its width and height do: Vulkan spec, "Image Miplevel Sizing".)
+        let size: u64 = (0..levels).map(|l| level_extent(width, height, l, depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64 * tb * layers as u64).sum();
+        let mut regions = Vec::with_capacity(levels as usize * layers as usize);
+        let mut at = 0u64;
+        for level in 0..levels {
+            let (w, h, d) = level_extent(width, height, level, depth);
+            for layer in 0..layers {
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(at)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: level, base_array_layer: layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: w, height: h, depth: d }),
+                );
+                at += w as u64 * h as u64 * d as u64 * tb;
+            }
+        }
+        let c = ctx();
+        let (buf, mem, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| format!("staging {size} bytes: {e}"))?;
+        self.one_shot(|cmd| unsafe {
+            let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+            c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &regions);
+            let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
+            c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
+        });
+        let data = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+        unsafe {
+            c.device.destroy_buffer(buf, None);
+            c.device.unmap_memory(mem);
+            c.device.free_memory(mem, None);
+        }
+        Ok(data)
+    }
+
+    /// The save tool's read of every GPU-written image the cache holds (`native_frame::save`; the title is held and the queues
+    /// idle): the device memory a native engine would hold at this point, in the old core's own images. Colour images with
+    /// their own `VkFormat`; a depth image's depth plane (`R32_SFLOAT` for D32 and D32 with stencil, `R16_UNORM` for D16 and
+    /// D16 with stencil: the values `vkCmdCopyImageToBuffer` of the depth aspect writes, HTILE never decoded: the old core's
+    /// image is plain); the stencil plane of a depth and stencil image as `R8_UINT` at the stencil plane's own base (the
+    /// address of `stencil_of`). Several images at one base are each read (the key tells them apart). Images are read in
+    /// base order until `room` bytes are used; what cannot be read is a named refusal `(hole name, base, why)`, never a guess:
+    /// a block-compressed image or a depth format with no plain value layout (`gpu_image_format_not_read_back`), a 3D image of
+    /// several levels (`texture_3d_mips_unmodeled`), more than `room` bytes (`gpu_image_over_cap`).
+    pub fn read_back_cached(&mut self, room: u64) -> (Vec<super::native_frame::savefmt::SavedTexels>, Vec<(&'static str, u64, String)>) {
+        use super::native_frame::savefmt::SavedTexels;
+        let mut keys: Vec<ImageKey> = self.map.iter().filter(|(_, i)| i.gpu_written).map(|(k, _)| *k).collect();
+        keys.sort_by_key(|k| (k.base, k.format.as_raw(), k.width, k.height, k.layers, k.levels, k.ty3d, k.cube));
+        let (mut out, mut refused) = (Vec::new(), Vec::new());
+        let mut room = room;
+        for k in keys {
+            let Some(image) = self.map.get(&k).map(|i| i.image) else { continue };
+            let (layers, depth) = if k.ty3d { (1, k.layers) } else { (k.layers, 1) };
+            let tex = |base: u64, vkformat: i32, data: Vec<u8>| SavedTexels { base, vkformat, width: k.width, height: k.height, layers, depth, levels: k.levels, data };
+            let texels = |tb: u64| (0..k.levels).map(|l| super::native_frame::savefmt::level_extent3(k.width, k.height, l, depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64).sum::<u64>() * layers as u64 * tb;
+            if is_depth(k.format) {
+                let (plane_fmt, tb) = match k.format {
+                    vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => (vk::Format::R32_SFLOAT, 4u64),
+                    vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => (vk::Format::R16_UNORM, 2u64),
+                    f => {
+                        refused.push(("gpu_image_format_not_read_back", k.base, format!("{f:?} has no plain depth value layout")));
+                        continue;
+                    }
+                };
+                let stencil_base = if has_stencil(k.format) { self.stencil_of.iter().find(|(_, v)| **v == k).map(|(b, _)| *b) } else { None };
+                let need = texels(tb) + stencil_base.map_or(0, |_| texels(1));
+                if need > room {
+                    refused.push(("gpu_image_over_cap", k.base, format!("{need} bytes, {room} left")));
+                    continue;
+                }
+                match self.read_aspect_all(image, vk::ImageAspectFlags::DEPTH, k.width, k.height, k.levels, layers, depth, tb) {
+                    Ok(d) => out.push(tex(k.base, plane_fmt.as_raw(), d)),
+                    Err(e) => {
+                        refused.push(("gpu_image_read_failed", k.base, e));
+                        continue;
+                    }
+                }
+                room -= texels(tb);
+                if let Some(sb) = stencil_base {
+                    match self.read_aspect_all(image, vk::ImageAspectFlags::STENCIL, k.width, k.height, k.levels, layers, depth, 1) {
+                        Ok(d) => {
+                            out.push(tex(sb, vk::Format::R8_UINT.as_raw(), d));
+                            room -= texels(1);
+                        }
+                        Err(e) => refused.push(("gpu_image_read_failed", sb, e)),
+                    }
+                }
+                continue;
+            }
+            let tb = texel_bytes(k.format) as u64;
+            if tb == 0 || is_compressed(k.format) {
+                refused.push(("gpu_image_format_not_read_back", k.base, format!("{:?} is not read back", k.format)));
+                continue;
+            }
+            // (A 3D image of several levels is read level by level, each level's slices halved; no cap: a save records the whole image.)
+            let need = texels(tb);
+            if need == 0 || need > room {
+                refused.push(("gpu_image_over_cap", k.base, format!("{need} bytes, {room} left")));
+                continue;
+            }
+            match self.read_aspect_all(image, vk::ImageAspectFlags::COLOR, k.width, k.height, k.levels, layers, depth, tb) {
+                Ok(d) => {
+                    room -= need;
+                    out.push(tex(k.base, k.format.as_raw(), d));
+                }
+                Err(e) => refused.push(("gpu_image_read_failed", k.base, e)),
+            }
+        }
+        (out, refused)
+    }
+
+    /// The bases where the device holds GPU-written contents: an image GPU work wrote or wrote parts of, or a base GPU work ever
+    /// wrote (`gpu_bases`). Sorted. A base not in it holds guest memory's bytes (`guest_backed`), also where no image is cached.
+    pub fn device_wrote_bases(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.map.values().filter(|i| i.gpu_written || !i.gpu_parts.is_empty()).map(|i| i.key.base).chain(self.gpu_bases.iter().copied()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     /// `read_back_aspect` of one mip level (`width`, `height`: that level's size).

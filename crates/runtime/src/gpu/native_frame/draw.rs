@@ -53,7 +53,7 @@ use super::issue::seam::{Area, BufRef, Ctx, DrawConsumer, GfxStage, GraphicsKey,
 use super::reader::CommandCtx;
 use super::regs::{Regs, Space};
 use super::resolve::{self, GpuRes, Job};
-use super::targets::{self, ColorSelect, PassViews, Targets};
+use super::targets::{self, ColorSelect, DepthForm, PassViews, Targets};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use crate::gpu::native_pass::direct::device::Capabilities;
@@ -1066,8 +1066,8 @@ impl DrawDevice for VkDraw {
         let colors: Vec<vk::RenderingAttachmentInfo> = views.colors.iter().map(|v| targets::attachment(*v)).collect();
         let depth = views.depth.map(|(v, d, s)| {
             let mut info = targets::attachment(Some(v));
-            if views.depth_read_only {
-                info = info.image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            if let Some(layout) = views.depth_form.layout() {
+                info = info.image_layout(layout);
             }
             (info, d, s)
         });
@@ -1347,7 +1347,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::shader_control(ctx(regs, 0x2880C))?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
-    let stencil = ds::stencil(dctl, ctx(regs, 0x2842C), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
+    let stencil = ds::stencil(dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test)?;
     let (bias_on, bias, _) = ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
@@ -1906,7 +1906,7 @@ fn bind_texture(
         }
     }
     // `--run-all` stand-in `target_read_copy`: a read of a surface the draw renders into samples a copy of it.
-    let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && (facts.z_write || facts.s_write || facts.clear_z || facts.clear_s));
+    let into_target = g.colors.iter().flatten().any(|a| a.image == s.image) || (g.depth.iter().any(|a| a.image == s.image) && sampled_plane_written(s.aspect, facts));
     if into_target && cx.unrun.run_all() {
         let c = cx.images.texture_copy(&mut cx.io, &t, uses)?;
         g.textures.push(((t, array), c));
@@ -1916,21 +1916,52 @@ fn bind_texture(
         return Err(refusal::TEXTURE_IS_TARGET);
     }
     if g.depth.iter().any(|a| a.image == s.image) {
-        // The draw's own depth target as a texture: read-only depth form, only when the draw writes neither depth nor
-        // stencil (no clear either) and the view is the depth plane.
-        if facts.z_write || facts.s_write || facts.clear_z || facts.clear_s {
-            return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
-        }
-        // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
-        if s.aspect != vk::ImageAspectFlags::DEPTH && s.aspect != vk::ImageAspectFlags::STENCIL {
-            return Err(refusal::TEXTURE_IS_TARGET);
-        }
-        g.depth_read.push(t);
+        sample_own_depth(g, facts, t, s.aspect)?;
     }
     if g.storage.iter().any(|(_, w)| w.image == s.image) {
         return Err(refusal::STORAGE_IMAGE_ALIASED);
     }
     g.textures.push(((t, array), s));
+    Ok(())
+}
+
+/// The planes (depth, stencil) a draw writes, a clear of a plane included.
+fn ds_writes(f: &DsFacts) -> (bool, bool) {
+    (f.z_write || f.clear_z, f.s_write || f.clear_s)
+}
+
+/// Whether the plane `aspect` of the draw's own depth target is written by the draw (a view that is neither plane stands for
+/// the whole image: any write). A plane that is sampled and written in one draw is a feedback loop: the sampled values are
+/// undefined (Vulkan, Synchronization, "Feedback Loops"), so the draw does not take it.
+fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool {
+    let (z, s) = ds_writes(facts);
+    if aspect == vk::ImageAspectFlags::DEPTH {
+        z
+    } else if aspect == vk::ImageAspectFlags::STENCIL {
+        s
+    } else {
+        z || s
+    }
+}
+
+/// A texture that is a plane of the draw's own depth target. The plane the draw samples is read-only for it; the other
+/// plane keeps the draw's own writes (`DepthForm`: the layouts Vulkan names for a depth/stencil attachment whose one aspect is
+/// read through a descriptor while the other is written). A plane the draw samples and writes is
+/// `texture_is_target:depth_written`; a texture of the image that is neither plane is `texture_is_target`. The case that stays: the
+/// 1-1 frame's colourless pass samples the stencil plane while its back faces (CULL_FRONT only, BACKFACE_ENABLE) apply ZERO with write
+/// mask 0x80 (`a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write`): the registers write the plane the shader reads, which
+/// Vulkan leaves undefined without a read-only layout, so it is refused, not given a copy that would show the pre-draw values.
+/// Cost: a few comparisons per texture bound, nothing per draw otherwise.
+fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+    if sampled_plane_written(aspect, facts) {
+        return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
+    }
+    // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.
+    if aspect != vk::ImageAspectFlags::DEPTH && aspect != vk::ImageAspectFlags::STENCIL {
+        return Err(refusal::TEXTURE_IS_TARGET);
+    }
+    g.depth_read.push(t);
+    g.depth_sampled |= aspect;
     Ok(())
 }
 
@@ -1944,8 +1975,12 @@ struct Group {
     /// By the T# and whether it is read as the one-layer 2D array of a 2D T# (`ImageUses::array_form`): a draw that reads one T# in both forms
     /// has a view of each of the one image (the two views are told apart in the bindless table by `bindless::Purpose::array_of`).
     textures: Vec<(([u32; 8], bool), Surface)>,
-    /// The `textures` that are the depth target's own image, read while the depth attachment is read-only.
+    /// The `textures` that are the depth target's own image, read while the plane they sample is read-only.
     depth_read: Vec<[u32; 8]>,
+    /// The planes of the depth target those textures sample.
+    depth_sampled: vk::ImageAspectFlags,
+    /// How the depth and stencil attachment is held, from the planes sampled and the planes the group's first draw writes.
+    form: DepthForm,
     /// The T#s the pixel stage stores to, resolved for writing.
     storage: Vec<(([u32; 8], bool), Surface)>,
     /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
@@ -2361,6 +2396,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
@@ -2382,12 +2418,17 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
     let sel = ColorSelect::of(regs, 0xFF);
     if cb_mode > 1 {
+        // A decompress or fast-clear eliminate pass rewrites the colour metadata of any bound target: every slot's DCC is void.
+        for i in 0..8u32 {
+            cx.images.unrun_target_write(regs, Some(i));
+        }
         unknown.get_or_insert("target_cb_mode");
     } else if cb_mode == 1 {
         for i in 0..8usize {
             if sel.mask(i) == 0 {
                 continue;
             }
+            cx.images.unrun_target_write(regs, Some(i as u32));
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
@@ -2409,6 +2450,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     if depth_bound || stencil_bound {
         let f = targets::ds_regs(regs, depth_bound, stencil_bound).facts();
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
+            cx.images.unrun_target_write(regs, None);
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
@@ -2614,6 +2656,7 @@ impl DrawLane {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     cx.images.refused_write(Tsharp::decode(&w).base);
+                    cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => { unknown.get_or_insert(why); }
@@ -3233,9 +3276,9 @@ impl DrawLane {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
-                // A group that samples its own depth target keeps the depth attachment read-only: a draw that writes
-                // depth or stencil opens its own.
-                && !(!g.depth_read.is_empty() && (facts.z_write || facts.s_write))
+                // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
+                // that plane opens its own.
+                && g.form.admits(ds_writes(facts))
                 && needs.iter().all(|n| g.declared.contains(n))
                 && uses.iter().all(|(k, b, u)| g.declared.contains(k) || !cx.io.rec.would_barrier(*b, *u))
         });
@@ -3897,7 +3940,7 @@ impl DrawLane {
             None => None,
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
+        let mut g = Group { cb, rendering: false, targets: *tgt, colors, depth, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (io, items) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -3958,8 +4001,14 @@ impl DrawLane {
                                 continue;
                             }
                             let resolved = cx.images.texture_used(&mut cx.io, &t, false, io.image_uses_of(res)).and_then(|s| {
-                                let aliased = g.colors.iter().flatten().chain(g.depth.iter()).chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image);
-                                if aliased { Err(refusal::TEXTURE_IS_TARGET) } else { Ok(s) }
+                                if g.colors.iter().flatten().chain(g.storage.iter().map(|(_, w)| w)).any(|a| a.image == s.image) {
+                                    return Err(refusal::TEXTURE_IS_TARGET);
+                                }
+                                // A plane of the draw's own depth target: sampled while read-only, as a plain binding of it is.
+                                if g.depth.iter().any(|a| a.image == s.image) {
+                                    sample_own_depth(&mut g, facts, t, s.aspect)?;
+                                }
+                                Ok(s)
                             });
                             match resolved {
                                 Ok(s) => g.textures.push(((t, array), s)),
@@ -4042,8 +4091,15 @@ impl DrawLane {
         for s in g.colors.iter().flatten() {
             cx.io.rec.image_use(s.image, s.image_aspect, Use::Color);
         }
+        g.form = DepthForm::of(g.depth_sampled, ds_writes(facts));
         if let Some(d) = &g.depth {
-            cx.io.rec.image_use(d.image, d.image_aspect, Use::Depth { write: facts.z_write || facts.s_write });
+            let u = match g.form {
+                DepthForm::Attachment => Use::Depth { write: facts.z_write || facts.s_write },
+                DepthForm::ReadOnly => Use::Depth { write: false },
+                DepthForm::StencilWritable => Use::DepthSplit { depth_writes: false },
+                DepthForm::DepthWritable => Use::DepthSplit { depth_writes: true },
+            };
+            cx.io.rec.image_use(d.image, d.image_aspect, u);
         }
         self.group = Some(g);
         if open {
@@ -4062,7 +4118,7 @@ impl DrawLane {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
                 _ => None,
             },
-            depth_read_only: !g.depth_read.is_empty(),
+            depth_form: g.form,
         };
         self.dev.begin_rendering(g.cb, &views);
         g.rendering = true;

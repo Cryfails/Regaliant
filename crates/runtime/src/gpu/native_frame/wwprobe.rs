@@ -46,6 +46,45 @@ static MAX_FLIP_TAKES: AtomicU64 = AtomicU64::new(0);
 static UNDER_PAGES: AtomicU64 = AtomicU64::new(0);
 static UNDER_SURFACES: AtomicU64 = AtomicU64::new(0);
 static BYTES_WATCHED: AtomicU64 = AtomicU64::new(0);
+static UNDER_PORT_PAGES: AtomicU64 = AtomicU64::new(0);
+static PORT_NOTES: AtomicU64 = AtomicU64::new(0);
+static PORT_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
+/// The guest ranges the port's own read code filled since the last take (`note_port_write`), and the ones noted in the flip
+/// before (a write that a take caught may be noted just after it).
+static PORT: std::sync::Mutex<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+/// The most ranges held between two takes; more are counted (`ww_port_overflow`) and the count says so.
+const PORT_MAX: usize = 1 << 16;
+
+/// The port's own code wrote guest `[base, base + len)` (the kernel read path: `mem::kernel_io` into the guest, and the
+/// archive read of `hle/libs/ampr.rs`). A no-op unless the probe is on. This is what tells, of the pages written under an
+/// unchanged texture, which the port wrote (event driven: the code that filled the range knows it).
+pub fn note_port_write(base: u64, len: u64) {
+    if !on() || len == 0 {
+        return;
+    }
+    PORT_NOTES.fetch_add(1, Relaxed);
+    let mut g = PORT.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0.len() >= PORT_MAX {
+        PORT_OVERFLOW.fetch_add(1, Relaxed);
+        return;
+    }
+    g.0.push((base, base.saturating_add(len)));
+}
+
+/// How many of the ascending 4 KiB `pages` meet one of the `ranges` (`[start, end)`, any order).
+pub fn pages_in_ranges(pages: &[u64], ranges: &[(u64, u64)]) -> u64 {
+    let mut r: Vec<(u64, u64)> = ranges.to_vec();
+    r.sort_unstable();
+    let r = merge_runs(&r);
+    pages
+        .iter()
+        .filter(|&&p| {
+            let i = r.partition_point(|&(_, e)| e <= p);
+            r.get(i).is_some_and(|&(s, _)| s < p + 4096)
+        })
+        .count() as u64
+}
 
 /// The caller index of `mem::WW_WHO_NAMES` the probe's takes are counted under ("other").
 const WHO: usize = 7;
@@ -82,6 +121,15 @@ pub fn under_surfaces(pages: &[u64], surfaces: &[(u64, u64)]) -> (u64, u64) {
     (under, hit)
 }
 
+/// The pages of `pages` (ascending) under some surface, each once.
+pub fn under_pages(pages: &[u64], surfaces: &[(u64, u64)]) -> Vec<u64> {
+    pages
+        .iter()
+        .copied()
+        .filter(|&p| surfaces.iter().any(|&(a, l)| l > 0 && a < p + 4096 && p < a.saturating_add(l)))
+        .collect()
+}
+
 /// One flip's probe: takes the written pages of every run of `windows` (sorted `(start, end)` of the imported memory) and
 /// counts them against `surfaces`. Call it once per flip from the gfx queue's reader; a no-op unless [`on`].
 pub fn flip(windows: &[(u64, u64)], surfaces: &dyn Fn() -> Vec<(u64, u64)>) {
@@ -110,7 +158,22 @@ pub fn flip(windows: &[(u64, u64)], surfaces: &dyn Fn() -> Vec<(u64, u64)>) {
     }
     pages.sort_unstable();
     pages.dedup();
-    let (under, hit) = if pages.is_empty() { (0, 0) } else { under_surfaces(&pages, &surfaces()) };
+    // The ranges the port's own read code filled since the last take, with the ones noted just after the take before.
+    let port: Vec<(u64, u64)> = {
+        let mut g = PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::mem::take(&mut g.0);
+        let mut all = std::mem::replace(&mut g.1, now.clone());
+        all.extend(now);
+        all
+    };
+    let (under, hit, under_port) = if pages.is_empty() {
+        (0, 0, 0)
+    } else {
+        let surf = surfaces();
+        let (under, hit) = under_surfaces(&pages, &surf);
+        (under, hit, pages_in_ranges(&under_pages(&pages, &surf), &port))
+    };
+    UNDER_PORT_PAGES.fetch_add(under_port, Relaxed);
     TAKES.fetch_add(takes, Relaxed);
     FAILED.fetch_add(failed, Relaxed);
     PAGES.fetch_add(pages.len() as u64, Relaxed);
@@ -120,9 +183,10 @@ pub fn flip(windows: &[(u64, u64)], surfaces: &dyn Fn() -> Vec<(u64, u64)>) {
     MAX_FLIP_TAKES.fetch_max(takes, Relaxed);
     if flip_no < LINES_MAX {
         crate::info!(
-            "NFRAME LIVE ww_probe flip={flip_no} takes={takes} ww_take_failed={failed} dirty_pages={} take_ms={:.3} dirty_pages_under_unchanged_texture={under} textures_hit={hit} watched_runs={}",
+            "NFRAME LIVE ww_probe flip={flip_no} takes={takes} ww_take_failed={failed} dirty_pages={} take_ms={:.3} dirty_pages_under_unchanged_texture={under} textures_hit={hit} of_those_port_read_pages={under_port} port_ranges={} watched_runs={}",
             pages.len(),
             ns_flip as f64 / 1e6,
+            port.len(),
             runs.len()
         );
     }
@@ -135,7 +199,7 @@ pub fn row() -> String {
     }
     let (flips, takes) = (FLIPS.load(Relaxed).max(1) as f64, TAKES.load(Relaxed));
     format!(
-        "ww_probe=on ww_flips={} ww_takes={takes} ww_takes_per_flip={:.2} ww_take_failed={} ww_dirty_pages={} ww_dirty_pages_per_take={:.1} ww_take_us_avg={:.1} ww_take_us_max={:.1} ww_dirty_pages_flip_max={} ww_takes_flip_max={} ww_dirty_pages_under_unchanged_texture={} ww_textures_hit={} ww_watched_mib_per_flip={:.1}",
+        "ww_probe=on ww_flips={} ww_takes={takes} ww_takes_per_flip={:.2} ww_take_failed={} ww_dirty_pages={} ww_dirty_pages_per_take={:.1} ww_take_us_avg={:.1} ww_take_us_max={:.1} ww_dirty_pages_flip_max={} ww_takes_flip_max={} ww_dirty_pages_under_unchanged_texture={} ww_textures_hit={} ww_under_pages_port_read={} ww_port_notes={} ww_port_overflow={} ww_watched_mib_per_flip={:.1}",
         FLIPS.load(Relaxed),
         takes as f64 / flips,
         FAILED.load(Relaxed),
@@ -147,6 +211,9 @@ pub fn row() -> String {
         MAX_FLIP_TAKES.load(Relaxed),
         UNDER_PAGES.load(Relaxed),
         UNDER_SURFACES.load(Relaxed),
+        UNDER_PORT_PAGES.load(Relaxed),
+        PORT_NOTES.load(Relaxed),
+        PORT_OVERFLOW.load(Relaxed),
         BYTES_WATCHED.load(Relaxed) as f64 / flips / (1u64 << 20) as f64,
     )
 }
@@ -169,6 +236,17 @@ mod tests {
             assert_eq!(row(), "ww_probe=off");
             flip(&[(0x1000, 0x2000)], &|| panic!("a probe that is off asks nothing"));
         }
+    }
+
+    #[test]
+    fn port_written_ranges_are_found_among_pages() {
+        let pages = [0x1000, 0x2000, 0x5000, 0x9000];
+        // A range starting inside page 0x2000 and ending inside 0x5000 takes both; 0x9000 is outside; two ranges merge.
+        assert_eq!(pages_in_ranges(&pages, &[(0x2ff0, 0x3010), (0x5000, 0x5010)]), 2);
+        assert_eq!(pages_in_ranges(&pages, &[]), 0);
+        assert_eq!(pages_in_ranges(&[], &[(0, 0x10000)]), 0);
+        assert_eq!(under_pages(&pages, &[(0x1800, 0x1000), (0x2000, 0x10)]), vec![0x1000, 0x2000]);
+        assert!(under_pages(&pages, &[(0x1000, 0)]).is_empty());
     }
 
     #[test]

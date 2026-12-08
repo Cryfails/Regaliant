@@ -106,6 +106,9 @@ pub trait Host: Send + Sync {
     fn pause(&self, spins: u32);
     /// How long a wait polls before it is refused by name.
     fn wait_budget(&self) -> Duration;
+    /// A WAIT_REG_MEM packet at `at` on the label `label` for `reference` was reached (`met`: its comparison holds). The
+    /// saved-frame tool counts the packets' executions and finds the release the CPU's takes know for the wait that does not pass.
+    fn wait_packet(&self, _at: u64, _label: u64, _reference: u64, _met: bool) {}
 }
 
 /// Addresses some reader queue has written (labels): tells a timed-out wait on a word another
@@ -750,7 +753,9 @@ impl Reader {
                 .then(|| if wide { host.rd64(a) } else { host.rd32(a) as u64 })
         };
         let Some(mut value) = read() else { return Flow::Next };
-        if compare(func, value & mask, reference & mask) {
+        let met = compare(func, value & mask, reference & mask);
+        host.wait_packet(self.cur_packet, a, reference, met);
+        if met {
             return Flow::Next;
         }
         let budget = host.wait_budget();

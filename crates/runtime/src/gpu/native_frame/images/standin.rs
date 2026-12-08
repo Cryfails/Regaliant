@@ -240,6 +240,7 @@ impl NativeImages {
                 slice_extent: slice_extent(&s.layout, &s.desc),
                 start_hole: None,
                 stencil_hole: false,
+                stencil_base: 0,
                 view: None,
                 dcc_saved: false,
                 dcc_clear: None,

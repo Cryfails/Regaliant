@@ -7,7 +7,8 @@
 //! the programs with images they never sample, the others counted as not compiled.
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
 //! runtime's default where every compute subgroup of the device is 32 wide).
-//! `--inspect <hash> [--dis]`: one program's translation (with `--dis` its instructions too).
+//! `--inspect <hash> [--dis] [--lines]`: one program's translation (with `--dis` its instructions
+//! too, with `--lines` its module's operations after `OpLine`s naming their instruction).
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -52,6 +53,9 @@ fn main() {
             "--wavesg" => wavesg = true,
             // (`--inspect` with `--dis`: the program's instructions too.)
             "--dis" => {}
+            // (`--inspect` with `--lines`: the module's operations after `OpLine`s naming their
+            // instruction, `rdna::translate::DEBUG_LINES`.)
+            "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
             // (Read below, with its hash.)
             "--inspect" | "--probe" => {
                 args.next();

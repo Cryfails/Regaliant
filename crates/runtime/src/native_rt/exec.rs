@@ -1770,7 +1770,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "skiploads" => &AB_SKIP_LOADS,
         "skiptakes" => &AB_SKIP_TAKES,
         "nolock" => &AB_NOLOCK,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock)")),
+        "depthcmp" => &AB_DEPTHCMP,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2476,9 +2477,10 @@ pub(super) const DYN_FORM: usize = 0xFFFE;
 /// `class_key`'s part for `DYN_FORM`.
 const DYN_FORM_KEY: u64 = 0xD1B5_4A32_D192_ED03;
 
-/// A command's classes without its variant's entries (`LOD_OFF`, `FMT_TAG`): its general form's.
+/// A command's classes without its variant's entries (`LOD_OFF`, `FMT_TAG`, `DEPTH_TAG`): its
+/// general form's.
 pub(super) fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
-    classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect()
+    classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & (FMT_TAG | DEPTH_TAG) == 0).collect()
 }
 
 fn miss_ahead_on() -> bool {
@@ -3310,7 +3312,7 @@ pub static AB_SKIP_TAKES: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomi
 /// counts at the last A/B phase's start.
 static LOADS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static TAKES_SKIPPED: AtomicU64 = AtomicU64::new(0);
-static BOUNDS_AT_PHASE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static BOUNDS_AT_PHASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// `native set nolock 0|1` (a bound, off by default, the picture perhaps wrong while on): the
 /// programs `DS_NATIVE_NOLOCK_PROGS` names (`<hash>+<hash>`; by default the six heaviest of the
@@ -6173,7 +6175,7 @@ pub(super) fn class_key(classes: &[(usize, rdna::translate::NumClass)]) -> u64 {
         if r == DYN_FORM {
             return a ^ DYN_FORM_KEY;
         }
-        if r & FMT_TAG != 0 {
+        if r & (FMT_TAG | DEPTH_TAG) != 0 {
             return a ^ mix64(r as u64);
         }
         let b = match c {
@@ -6216,6 +6218,29 @@ const FMT_TAG: usize = 1 << 40;
 fn fmt_variants_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_FMT_VARIANTS").ok().as_deref() != Some("0"))
+}
+
+/// The image classes' entries of a command's images its program compares depth on and its record
+/// binds to depth views (`Run::depth_entries`): `DEPTH_TAG` with the resource below. Its pipeline
+/// is made with those images read as depth (`apply_classes`: `ResSpec::Image::depth`), their
+/// comparisons the GPU sampler's instead of four texels gathered and compared in the shader
+/// (`rdna::translate::mem::compare_texels`, ~113 SPIR-V operations a comparison in the heaviest
+/// programs at the main walk's heaviest spot, NATIVE-FINDINGS.md 2026-12-08).
+const DEPTH_TAG: usize = 1 << 41;
+
+/// `native set depthcmp 0|1` (A/B tests while the game runs) over `DS_NATIVE_DEPTHCMP=0` (off;
+/// on by default): `DEPTH_TAG` entries taken (2: as the variable says).
+pub static AB_DEPTHCMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+/// The dispatches and draws made through such variants (or their general forms meanwhile).
+static DEPTHCMP_COMMANDS: AtomicU64 = AtomicU64::new(0);
+
+fn depthcmp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    match AB_DEPTHCMP.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => *ON.get_or_init(|| std::env::var("DS_NATIVE_DEPTHCMP").ok().as_deref() != Some("0")),
+    }
 }
 
 /// A 64-bit mix (splitmix64's finalizer): `class_key`'s part for an entry that is not a
@@ -6279,7 +6304,8 @@ fn variant_entries(prog: &Prog, w: &Writer, rec: &[u32], fmts: &[(u32, u32)], lo
 }
 
 /// A spec's image resources given the classes their views have (and without the LOD statistics
-/// where `LOD_OFF` is among them, its typed buffers' formats where `FMT_TAG` entries give them).
+/// where `LOD_OFF` is among them, its typed buffers' formats where `FMT_TAG` entries give them,
+/// its images read as depth where `DEPTH_TAG` entries name them).
 fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::translate::NumClass)]) {
     for &(r, c) in classes {
         if r == LOD_OFF {
@@ -6288,6 +6314,12 @@ fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::tran
         }
         if r == DYN_FORM {
             spec.dyn_classes = true;
+            continue;
+        }
+        if r & DEPTH_TAG != 0 {
+            if let Some(rdna::translate::ResSpec::Image { depth, .. }) = spec.resources.get_mut(r & !DEPTH_TAG) {
+                *depth = true;
+            }
             continue;
         }
         if r & FMT_TAG != 0 {
@@ -11716,6 +11748,7 @@ impl Run {
                     }
                     let mut classes = self.image_classes(&d.prog.layout, d.rec.words());
                     variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
+                    self.depth_entries(d.prog, d.rec.words(), &mut classes);
                     let pkey = (pid, d.wave64, d.local, d.rsrc2, class_key(&classes));
                     {
                         let e = self.code_progs.entry(d.rec.code()).or_insert_with(|| (d.prog, Vec::new()));
@@ -15732,7 +15765,7 @@ impl Run {
                         let now = v.load(Ordering::Relaxed);
                         now.saturating_sub(BOUNDS_AT_PHASE[k].swap(now, Ordering::Relaxed))
                     };
-                    let (lo, ta, nk) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED), bound(2, &NOLOCK_DISPATCHES));
+                    let (lo, ta, nk, dc) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED), bound(2, &NOLOCK_DISPATCHES), bound(3, &DEPTHCMP_COMMANDS));
                     if f0 > 0 {
                         let mut more = String::new();
                         if dropped > 0 {
@@ -15746,6 +15779,9 @@ impl Run {
                         }
                         if nk > 0 {
                             more += &format!(", {:.1} dispatches a flip without lockstep by nolock", nk as f64 / n as f64);
+                        }
+                        if dc > 0 {
+                            more += &format!(", {:.1} commands a flip comparing depth on the sampler (depthcmp)", dc as f64 / n as f64);
                         }
                         crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
@@ -16757,6 +16793,7 @@ impl Run {
                         Op::Dispatch(d) => {
                             let mut classes = self.image_classes(&d.prog.layout, d.rec.words());
                             variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
+                            self.depth_entries(d.prog, d.rec.words(), &mut classes);
                             let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes));
                             let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
                             let batched = small && runs_on() && self.batchable.contains(&pkey);
@@ -17076,10 +17113,15 @@ impl Run {
         let (mut vclasses, mut pclasses) = (std::mem::take(&mut self.cls_bufs[0]), std::mem::take(&mut self.cls_bufs[1]));
         self.image_classes_into(&d.vs.0.layout, d.vs.2.words(), &mut vclasses);
         variant_entries(d.vs.0, d.vs.1, d.vs.2.words(), &d.vs.2.srcs().formats, d.vs.2.srcs().lod_counted, &mut vclasses);
+        let mut dc = self.depth_entries(d.vs.0, d.vs.2.words(), &mut vclasses);
         pclasses.clear();
         if let Some(x) = d.ps.as_ref() {
             self.image_classes_into(&x.0.layout, x.2.words(), &mut pclasses);
             variant_entries(x.0, x.1, x.2.words(), &x.2.srcs().formats, x.2.srcs().lod_counted, &mut pclasses);
+            dc |= self.depth_entries(x.0, x.2.words(), &mut pclasses);
+        }
+        if dc {
+            DEPTHCMP_COMMANDS.fetch_add(1, Ordering::Relaxed);
         }
         (vclasses, pclasses)
     }
@@ -17090,9 +17132,11 @@ impl Run {
     fn stage_classes(&self, d: &DrawOp) -> (Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
         let mut vclasses = self.image_classes(&d.vs.0.layout, d.vs.2.words());
         variant_entries(d.vs.0, d.vs.1, d.vs.2.words(), &d.vs.2.srcs().formats, d.vs.2.srcs().lod_counted, &mut vclasses);
+        self.depth_entries(d.vs.0, d.vs.2.words(), &mut vclasses);
         let pclasses = d.ps.as_ref().map(|x| {
             let mut c = self.image_classes(&x.0.layout, x.2.words());
             variant_entries(x.0, x.1, x.2.words(), &x.2.srcs().formats, x.2.srcs().lod_counted, &mut c);
+            self.depth_entries(x.0, x.2.words(), &mut c);
             c
         });
         (vclasses, pclasses.unwrap_or_default())
@@ -17144,6 +17188,25 @@ impl Run {
                 }?;
                 Some((h.resource, c))
             }));
+    }
+
+    /// `classes` with a `DEPTH_TAG` entry for each 1D or 2D image program `prog` compares depth on
+    /// (`Prog::cmp_images`) that record `rec` binds to a depth view (`Images::view_is_depth`): its
+    /// variant compares on the GPU's sampler (`depthcmp_on`). Whether it took any.
+    fn depth_entries(&self, prog: &Prog, rec: &[u32], classes: &mut Vec<(usize, rdna::translate::NumClass)>) -> bool {
+        use rdna::translate::native::HandleKind as H;
+        use rdna::translate::ImageDim as D;
+        if prog.cmp_images == 0 || !depthcmp_on() {
+            return false;
+        }
+        let mut any = false;
+        for h in &prog.layout.handles {
+            if matches!(h.kind, H::Sampled { dim: D::D1 | D::D1Array | D::D2 | D::D2Array, depth: false, .. }) && h.resource < 64 && prog.cmp_images >> h.resource & 1 != 0 && rec.get(h.at as usize).is_some_and(|&i| self.img.view_is_depth(i)) {
+                classes.push((DEPTH_TAG | h.resource, rdna::translate::NumClass::Float));
+                any = true;
+            }
+        }
+        any
     }
 
     /// The watched address's three dwords in the executor's memory after an
@@ -17799,6 +17862,9 @@ impl Run {
         let mut classes = std::mem::take(&mut self.cls_bufs[2]);
         self.image_classes_into(&d.prog.layout, d.rec.words(), &mut classes);
         variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
+        if self.depth_entries(d.prog, d.rec.words(), &mut classes) {
+            DEPTHCMP_COMMANDS.fetch_add(1, Ordering::Relaxed);
+        }
         // (`native set nolock`: the listed programs through their forms without lockstep mode.)
         let nolock = AB_NOLOCK.load(Ordering::Relaxed) == 1 && nolock_for(d.prog.hash);
         if nolock {

@@ -1151,6 +1151,8 @@ pub(crate) struct T<'a> {
     pub pc_var: Word,
     /// Probe value (see `Spec::probe`).
     pub probe_var: Option<Word>,
+    /// `DEBUG_LINES`' file name.
+    pub line_file: Option<Word>,
     /// Loop watchdog binding and this invocation's block counter (programs
     /// with backward branches; see [`LOOP_LIMIT`]).
     pub watchdog: Option<Word>,
@@ -3047,6 +3049,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         mrt_mask: 0,
         pc_var: 0,
         probe_var: None,
+        line_file: None,
         watchdog: None,
         loop_ctr: None,
         dump_buf: None,
@@ -4636,6 +4639,11 @@ fn per_half(ins: &Inst) -> bool {
     }
 }
 
+/// (Diagnosis: each instruction's operations after an `OpLine` with its address as the line and
+/// the half as the column, so a module's operations can be counted by the instruction they come
+/// from: `native-compile --inspect <hash> --lines`.)
+pub static DEBUG_LINES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
     if tr.w2 && tr.halves == 2 && !tr.half_fixed && per_half(ins) {
         for h in 0..2 {
@@ -4650,6 +4658,17 @@ fn translate_inst(tr: &mut T, ins: &Inst) -> R<()> {
 
 fn translate_inst_half(tr: &mut T, ins: &Inst) -> R<()> {
     tr.cur_pc = ins.pc;
+    if DEBUG_LINES.load(std::sync::atomic::Ordering::Relaxed) && tr.b.selected_block().is_some() {
+        let f = match tr.line_file {
+            Some(f) => f,
+            None => {
+                let f = tr.b.string("rdna");
+                tr.line_file = Some(f);
+                f
+            }
+        };
+        tr.b.line(f, ins.pc, tr.half);
+    }
     translate_one(tr, ins)?;
     if let (Some((pc, reg)), Some(var)) = (tr.spec.probe, tr.probe_var) {
         if ins.pc == pc {

@@ -2952,6 +2952,13 @@ impl Reg {
         Some(i)
     }
 
+    /// Whether sampled heap index `i` holds a depth view made and current (`make_view`'s depth
+    /// surfaces; a made view is not made again by `prepare`): a depth-compare program's command
+    /// binding it takes its variant that compares on the GPU's sampler (`exec::Run::depth_entries`).
+    pub fn view_is_depth(&self, i: u32) -> bool {
+        i != 0 && self.made.is_ok(i, 0) && self.idx_owner[0].get(i as usize).copied().flatten().is_some_and(|k| crate::gpu::images::is_depth(k.format))
+    }
+
     /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).
     pub fn view_class(&self, i: u32, storage: bool) -> Option<NumClass> {
         if i == 0 {

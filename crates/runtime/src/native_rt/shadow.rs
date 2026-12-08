@@ -510,6 +510,29 @@ pub(super) struct Prog {
     /// The parameters its exports write (bit p: parameter p), found once: a vertex program's draws
     /// join with user words of their own (`exec::Front::join_items`) only with `BATCH_VARYING` free.
     pub(super) params: u32,
+    /// Its images its depth-compare instructions read (resources below 64, `cmp_images_of`),
+    /// found once: a command binding one to a depth view takes the variant that compares on the
+    /// GPU's sampler (`exec::Run::depth_entries`).
+    pub(super) cmp_images: u64,
+}
+
+/// The images (resources below 64) program `insts` reads with depth comparisons
+/// (`Prog::cmp_images`): `image_sample*` and `image_gather4*` with `c` among their modifiers, read
+/// as the translator reads them (`rdna::translate::mem::sample`).
+fn cmp_images_of(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> u64 {
+    insts.iter().fold(0u64, |m, i| {
+        let Some(n) = i.name() else { return m };
+        if !n.starts_with("image_sample") && !n.starts_with("image_gather4") {
+            return m;
+        }
+        if !n.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|s| s == "c") {
+            return m;
+        }
+        match plan.inst_res.get(&i.pc) {
+            Some(&(r, _)) if r < 64 => m | 1 << r,
+            _ => m,
+        }
+    })
 }
 
 #[derive(Default)]
@@ -1351,7 +1374,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         MAKE_STATS[i].fetch_add(v, Relaxed);
     }
     let params = insts.iter().filter(|i| i.enc == rdna::Enc::Exp && (32..64).contains(&i.exp_target())).fold(0u32, |m, i| m | 1 << (i.exp_target() - 32));
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images, params }, end))
+    let cmp_images = cmp_images_of(&insts, &plan);
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images, params, cmp_images }, end))
 }
 
 /// `DS_NATIVE_GPU_CHAINS=<hash>+<hash>` or `all` (core system 3's batches, NATIVE-DESIGN.md 10

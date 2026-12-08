@@ -3631,9 +3631,9 @@ mod tests {
         assert_eq!(b.texture(&mut io, &reshape, false), Err(super::super::images::name::SURFACE_RESHAPE_IN_USE), "queue 1 may not make it larger while queue 0's call holds it");
         assert!(lockstat::RESHAPE_IN_USE.load(Ordering::Relaxed) > before, "the refusal is counted");
         assert!(b.texture(&mut io, &plain, false).is_ok(), "a fetch that changes nothing is served");
+        b.release();
         assert!(a.texture(&mut io, &reshape, false).is_ok(), "a call may reshape what only it holds");
         a.release();
-        b.release();
         assert!(b.texture(&mut io, &reshape, false).is_ok(), "nothing holds it once both calls ended");
     }
 

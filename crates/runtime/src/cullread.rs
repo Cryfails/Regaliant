@@ -838,9 +838,13 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
 
 /// The original hold followed by the displaced comparison on an unarmed boot.
 pub fn hold_code(counter: u64) -> Vec<u8> {
+    hold_code_with(counter, holds())
+}
+
+fn hold_code_with(counter: u64, holding: bool) -> Vec<u8> {
     let assemble = || -> Result<Vec<u8>, IcedError> {
         let mut a = CodeAssembler::new(64)?;
-        hold_body(&mut a, counter, false, None)?;
+        hold_body(&mut a, counter, false, None, holding)?;
         a.assemble(0)
     };
     assemble().expect("culling read hold: assembly")
@@ -932,6 +936,10 @@ pub(crate) fn restore_vector(a: &mut CodeAssembler, state: Option<VectorState>) 
 /// Replacement for the fingerprinted compare. At zero it replays the
 /// original insert and the displaced bytes.
 pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>, u64), IcedError> {
+    hold_observe_code_with(counter, compare, holds())
+}
+
+fn hold_observe_code_with(counter: u64, compare: &[u8], holding: bool) -> Result<(Vec<u8>, u64), IcedError> {
     use iced_x86::code_asm::*;
 
     let mut a = CodeAssembler::new(64)?;
@@ -961,7 +969,7 @@ pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>
     a.mov(qword_ptr(rsp + PORT_DWORDS), 0)?;
     a.mov(qword_ptr(rsp + HELD), 0)?;
 
-    hold_body(&mut a, counter, true, state)?;
+    hold_body(&mut a, counter, true, state, holding)?;
     let mut compare_ip = a.create_label();
     a.set_label(&mut compare_ip)?;
     a.db(compare)?;
@@ -990,7 +998,7 @@ pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>
     a.set_label(&mut original)?;
     a.pop(rax)?;
     a.lea(rsp, ptr(rsp + 0x80))?;
-    hold_body(&mut a, counter, false, None)?;
+    hold_body(&mut a, counter, false, None, holding)?;
     a.db(compare)?;
     a.set_label(&mut exit)?;
     a.nop()?;
@@ -1029,7 +1037,7 @@ fn holds() -> bool {
 }
 
 /// With an observation frame, the caller already stepped over the red zone.
-fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>) -> Result<(), IcedError> {
+fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>, holding: bool) -> Result<(), IcedError> {
     use iced_x86::code_asm::*;
 
     let (tab, flip, one) = hold_addrs();
@@ -1042,7 +1050,8 @@ fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option
     let mut zero = a.create_label();
     let mut done_l = a.create_label();
     let mut slow = a.create_label();
-    let mut hold = a.create_label();
+    // Without the hold nothing sits at its label: its jump goes straight to `done_l`.
+    let mut hold = holding.then(|| a.create_label());
     if !observed {
         a.lea(rsp, ptr(rsp - 0x80))?;
     }
@@ -1064,7 +1073,7 @@ fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option
     } else {
         a.cmp(rax, qword_ptr(rcx))?;
     }
-    a.jbe(hold)?;
+    a.jbe(hold.unwrap_or(done_l))?;
     a.set_label(&mut slow)?;
     if observed {
         a.mov(qword_ptr(rsp + 24 + DEPTH_RESULT), -1)?;
@@ -1087,10 +1096,10 @@ fn hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option
     for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
         a.pop(r)?;
     }
-    a.set_label(&mut hold)?;
     // The hold hands the title a static 1 for a read of 0: a default for output the GPU has not written. A native engine hands the game
     // what the GPU wrote or nothing (`live::Hooks`): no hold in a native boot.
-    if holds() {
+    if let Some(mut hold) = hold {
+        a.set_label(&mut hold)?;
         a.cmp(rbx, HOLD_LEN as i32)?;
         a.jae(done_l)?;
         // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
@@ -1372,4 +1381,176 @@ pub extern "sysv64" fn read_hook(regs: *const u64, _arg: u32) {
     s[i].1 += 1;
     s[i].2 += (v == 0) as u64;
     s[i].3 += held as u64;
+}
+
+#[cfg(test)]
+mod hold_assembly_tests {
+    use super::*;
+
+    const COUNTER: u64 = 0x1122_3344_5566_7788;
+
+    fn assemble(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+        let mut a = CodeAssembler::new(64).unwrap();
+        f(&mut a).unwrap();
+        a.assemble(0).unwrap()
+    }
+
+    #[test]
+    fn native_form_assembles_through_every_caller() {
+        assert!(!hold_code_with(COUNTER, false).is_empty());
+        for state in [None, vector_state()] {
+            for observed in [false, true] {
+                assemble(|a| hold_body(a, COUNTER, observed, state, false));
+            }
+        }
+        let compare = [0x41u8, 0x39, 0x04, 0x9a];
+        let (native, _) = hold_observe_code_with(COUNTER, &compare, false).unwrap();
+        let (holding, _) = hold_observe_code_with(COUNTER, &compare, true).unwrap();
+        assert!(native.len() < holding.len());
+    }
+
+    /// The fault at 8ddf5746: the old body without the hold put two labels on one instruction.
+    #[test]
+    fn old_body_without_the_hold_reproduces_the_label_error() {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let built = legacy_hold_body(&mut a, COUNTER, false, None, false).and_then(|_| a.assemble(0).map(|_| ()));
+        assert!(format!("{:?}", built.unwrap_err()).contains("Only one label per instruction"));
+    }
+
+    #[test]
+    fn hold_form_is_byte_for_byte_the_old_body() {
+        for state in [None, vector_state()] {
+            for observed in [false, true] {
+                let new = assemble(|a| hold_body(a, COUNTER, observed, state, true));
+                let old = assemble(|a| legacy_hold_body(a, COUNTER, observed, state, true));
+                assert_eq!(new, old, "observed {observed}");
+            }
+        }
+    }
+
+fn legacy_hold_body(a: &mut CodeAssembler, counter: u64, observed: bool, xstate: Option<VectorState>, holding: bool) -> Result<(), IcedError> {
+        use iced_x86::code_asm::*;
+    
+        let (tab, flip, one) = hold_addrs();
+        let (array, array_seq, done) = (&ARRAY as *const AtomicU64 as u64, &ARRAY_SEQ as *const AtomicU64 as u64, crate::gpu::exec::done_atomic_addr());
+        let wait = if observed {
+            read_wait_observed as *const () as u64
+        } else {
+            read_wait as *const () as u64
+        };
+        let mut zero = a.create_label();
+        let mut done_l = a.create_label();
+        let mut slow = a.create_label();
+        let mut hold = a.create_label();
+        if !observed {
+            a.lea(rsp, ptr(rsp - 0x80))?;
+        }
+        a.push(rax)?;
+        a.push(rcx)?;
+        a.push(rdx)?;
+        // The wait: nothing to do while r10 is the known array and its latest writer completed.
+        a.mov(rax, array)?;
+        a.cmp(r10, qword_ptr(rax))?;
+        a.jne(slow)?;
+        a.mov(rax, array_seq)?;
+        a.mov(rax, qword_ptr(rax))?;
+        a.mov(rcx, done)?;
+        if observed {
+            a.mov(rcx, qword_ptr(rcx))?;
+            a.mov(qword_ptr(rsp + 24 + GATE_SEQ), rax)?;
+            a.mov(qword_ptr(rsp + 24 + COMPLETED), rcx)?;
+            a.cmp(rax, rcx)?;
+        } else {
+            a.cmp(rax, qword_ptr(rcx))?;
+        }
+        a.jbe(hold)?;
+        a.set_label(&mut slow)?;
+        if observed {
+            a.mov(qword_ptr(rsp + 24 + DEPTH_RESULT), -1)?;
+        }
+        // `read_wait(r10)`: the other caller-saved registers, rbx and rbp (the stack's
+        // alignment), the SSE state.
+        for r in [rsi, rdi, r8, r9, r10, r11, rbx, rbp] {
+            a.push(r)?;
+        }
+        a.mov(rbp, rsp)?;
+        save_vector(a, xstate)?;
+        a.mov(rdi, r10)?;
+        if observed {
+            a.lea(rsi, ptr(rbp + 88))?;
+        }
+        a.mov(rax, wait)?;
+        a.call(rax)?;
+        restore_vector(a, xstate)?;
+        a.mov(rsp, rbp)?;
+        for r in [rbp, rbx, r11, r10, r9, r8, rdi, rsi] {
+            a.pop(r)?;
+        }
+        a.set_label(&mut hold)?;
+        // The hold hands the title a static 1 for a read of 0: a default for output the GPU has not written. A native engine hands the game
+        // what the GPU wrote or nothing (`live::Hooks`): no hold in a native boot.
+        if holding {
+            a.cmp(rbx, HOLD_LEN as i32)?;
+            a.jae(done_l)?;
+            // The entry: slot (r10 * HASH) >> (64 - SLOT_BITS), then the record.
+            a.mov(rax, HASH)?;
+            a.imul_2(rax, r10)?;
+            a.shr(rax, 64 - SLOT_BITS)?;
+            a.shl(rax, HOLD_BITS)?;
+            a.add(rax, rbx)?;
+            a.mov(rdx, tab)?;
+            a.lea(rdx, ptr(rdx + rax * 8))?;
+            a.mov(rcx, flip)?;
+            a.mov(ecx, dword_ptr(rcx))?;
+            a.mov(eax, dword_ptr(r10 + rbx * 4))?;
+            if observed {
+                a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 1)?;
+            }
+            a.test(eax, eax)?;
+            a.jz(zero)?;
+            // Seen: (flip << 32) | r10's low half.
+            a.shl(rcx, 32)?;
+            a.mov(eax, r10d)?;
+            a.or(rax, rcx)?;
+            a.mov(qword_ptr(rdx), rax)?;
+            a.jmp(done_l)?;
+            a.set_label(&mut zero)?;
+            // Only a blank record (the clear's state; a culled object's record keeps its other
+            // words) ...
+            a.mov(eax, dword_ptr(r10 + rbx * 4 + 4))?;
+            a.or(eax, dword_ptr(r10 + rbx * 4 + 8))?;
+            a.or(eax, dword_ptr(r10 + rbx * 4 + 12))?;
+            a.or(eax, dword_ptr(r10 + rbx * 4 + 16))?;
+            if observed {
+                a.mov(qword_ptr(rsp + 24 + PORT_DWORDS), 5)?;
+            }
+            a.jnz(done_l)?;
+            // ... read non-zero lately in the same array.
+            a.mov(rax, qword_ptr(rdx))?;
+            a.test(rax, rax)?;
+            a.jz(done_l)?;
+            a.cmp(eax, r10d)?;
+            a.jne(done_l)?;
+            a.shr(rax, 32)?;
+            a.sub(ecx, eax)?;
+            a.cmp(ecx, HOLD_FLIPS as i32)?;
+            a.ja(done_l)?;
+            a.mov(rax, counter)?;
+            a.lock().inc(qword_ptr(rax))?;
+            if observed {
+                a.mov(qword_ptr(rsp + 24 + HELD), 1)?;
+            }
+            a.mov(r10, one)?;
+            a.lea(rax, ptr(rbx * 4))?;
+            a.sub(r10, rax)?;
+        }
+        a.set_label(&mut done_l)?;
+        a.pop(rdx)?;
+        a.pop(rcx)?;
+        a.pop(rax)?;
+        if !observed {
+            a.lea(rsp, ptr(rsp + 0x80))?;
+        }
+        Ok(())
+    }
 }

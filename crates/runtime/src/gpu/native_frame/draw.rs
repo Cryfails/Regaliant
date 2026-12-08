@@ -1735,16 +1735,7 @@ fn bind_texture(
             }
         }
     }
-    let s = match cx.images.texture_used(&mut cx.io, &t, false, uses) {
-        Ok(s) => s,
-        Err(e) => {
-            if e == super::images::name::SURFACE_ALIAS && std::env::var_os("PSURF_DBG").is_some() {
-                let base = GuestRange { base: ((t[1] as u64 & 0xFF) << 40) | ((t[0] as u64) << 8), len: 0x500000 };
-                eprintln!("PSURFDBG alias unrun {:#x}: {:?}", base.base, cx.unrun.dbg_log(base));
-            }
-            return Err(e);
-        }
-    };
+    let s = cx.images.texture_used(&mut cx.io, &t, false, uses)?;
     // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
     // this draw holds on that base is the image that was replaced.
     if cx.images.grown() != *grown {
@@ -1799,9 +1790,6 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// Cost: a few comparisons per texture bound, nothing per draw otherwise.
 fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
     if sampled_plane_written(aspect, facts) {
-        if std::env::var_os("PSURF_DBG").is_some() {
-            eprintln!("PSURFDBG depth_written aspect {aspect:?} writes {:?} z_write {} s_write {} clear_z {} clear_s {}", ds_writes(facts), facts.z_write, facts.s_write, facts.clear_z, facts.clear_s);
-        }
         return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
     }
     // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.

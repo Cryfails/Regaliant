@@ -1417,6 +1417,15 @@ pub const ADDR_INFO_DWORDS: u32 = 5;
 /// hardware (it reads memory there): it names itself to the refusal ring (`ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`) and
 /// reads 0 or drops its write, as the engine has nothing to give it.
 pub const ADDR_RANGE_UNCHECKED: u32 = 1;
+/// The kind word's swizzle bits (round 9, lane vtx). Bit 0 is [`ADDR_RANGE_UNCHECKED`]. Bit 1, SWIZZLED: the V# has SWIZZLE_ENABLE (word 1 bit
+/// 31, RDNA 2 ISA 8.1, Table 37 "Swizzle enable": "swizzle AOS according to stride, index_stride, and element_size, else linear (stride * index +
+/// offset)"). Bits 2 and 3, INDEX_STRIDE: the V#'s two index stride bits (word 3 bits 22:21, Table 37 "Index stride": "0:8, 1:16, 2:32, or 3:64").
+/// Bit 4, ADD_TID: word 3 bit 23 ("Add thread ID to the index for to calculate the address"). Bit 5, OFFSET_CHECKED: OOB_SELECT is 0, whose
+/// check is "(index >= NumRecords) | (offset >= stride)" (Table 35), which Mesa's `ac_set_buf_desc_word3` (GFX10) states in the same words.
+pub const ADDR_SWIZZLED: u32 = 1 << 1;
+pub const ADDR_INDEX_STRIDE_SHIFT: u32 = 2;
+pub const ADDR_ADD_TID: u32 = 1 << 4;
+pub const ADDR_OFFSET_CHECKED: u32 = 1 << 5;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
 /// table's.
@@ -1881,6 +1890,14 @@ pub(crate) struct T<'a> {
     /// past it is out of range by the V#'s own check (RDNA 2 ISA, Table 35: it reads 0 and writes nothing), not past what the engine bound,
     /// so its lane is no hole.
     pub buf_index_ok: Option<Word>,
+    /// The swizzled layout of the buffer instruction being translated (`mem::buffer_addr_swz`, `mem::raw_swizzle`): where dword `j` of the
+    /// instruction's offset space lies in the resource's bound range. None: the linear layout (the access is as it was).
+    pub swz: Option<Swz>,
+    /// The instruction is being translated for the lanes whose V# is swizzled or adds the thread id (`mem::swz_branch`): `buffer_addr` makes
+    /// the virtual offset and sets `swz`, and no access is made as a vector (its dwords are not adjacent).
+    pub swz_side: bool,
+    /// Each address-mode resource's address entry kind word, loaded once in the entry block.
+    pub addr_kinds: HashMap<usize, Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
     pub complete: crate::HashSet<u32>,
     /// Wave-mask mode: whether this lane's bit lies in the high dword of a
@@ -1933,6 +1950,17 @@ pub(crate) struct T<'a> {
     pub pt_addr: Option<Word>,
     pub rt_vsharp: Option<RtVsharp>,
     pub consts64: HashMap<u64, Word>,
+}
+
+/// Where the dwords of one buffer instruction's offset space lie in resource `r`'s bound range: the byte at virtual dword `j` is `p0 + j * mult`
+/// (u64 and u32 words). The linear layout is `p0` 0 (the sum folded into the virtual offset) and `mult` 4; the swizzled one is RDNA 2 ISA 8.1.5,
+/// "Swizzled Buffer Addressing" (`mem::buffer_addr_swz`). `ok`: the lane's index is inside the V#'s checks and its start is dword aligned.
+#[derive(Clone, Copy)]
+pub struct Swz {
+    pub r: usize,
+    pub p0: Word,
+    pub mult: Word,
+    pub ok: Word,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.
@@ -3724,6 +3752,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         texel_alts: HashMap::default(),
         rt_word3: None,
         buf_index_ok: None,
+        swz: None,
+        swz_side: false,
+        addr_kinds: HashMap::default(),
         vote: None,
         vote_ctr: None,
         sync_starts: Vec::new(),
@@ -6406,7 +6437,7 @@ mod tests {
         assert_ne!(plain.bindings.iter().find(|b| b.kind == BindingKind::SgprData).unwrap().binding, u32::MAX);
         // A buffer with no device address form (`Spec::addresses` off) is a descriptor of the program's own set.
         let mut with_buffer = plan.clone();
-        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0 });
+        with_buffer.resources.push(crate::analysis::Resource { kind: ResKind::Buffer, dwords: Vec::new(), written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false });
         let refused = translate(&code, &with_buffer, &fixed).err().expect("refused");
         assert_eq!(refused, "layout_fixed_unsupported:buffer_descriptor");
     }

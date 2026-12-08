@@ -324,6 +324,10 @@ pub struct StageIo {
     /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
+    /// Per resource: what the stage's accesses prove for a swizzled V# (`fmtbuf::SwzUse`: the reach apart in its VGPR offset and SGPR offset, and
+    /// whether a scalar memory read touches it), and whether the stage runs 64-lane waves (ADD_TID's thread id: `fmtbuf::refusal::ADD_TID_WAVE64`).
+    pub swz_use: Vec<super::fmtbuf::SwzUse>,
+    pub wave64: bool,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -400,6 +404,8 @@ impl StageIo {
             ring_buffer: false,
             unchecked_runs: Vec::new(),
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
+            swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
+            wave64: false,
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -477,6 +483,8 @@ impl StageIo {
             ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
             unchecked_runs: Vec::new(),
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
+            swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
+            wave64: tr.spec.wave64,
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
@@ -1599,10 +1607,19 @@ impl StageIo {
     /// device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout (`fmtbuf::swizzled`) has another address
     /// formula and gets none.
     pub(super) fn proven_reach(&self, res: usize, v: &crate::gpu::desc::Vsharp) -> Option<u64> {
-        if !v.unchecked() || super::fmtbuf::swizzled(v) {
+        if !v.unchecked() {
             return None;
         }
+        // (A swizzled V#'s reach is its swizzled address of the stage's own offsets and index: `fmtbuf::swizzled_bytes`.)
+        if super::fmtbuf::swizzled(v) {
+            return super::fmtbuf::swizzled_bytes(v, self.swz_use.get(res).and_then(|u| u.reach), self.lanes()).ok().flatten();
+        }
         self.reach.get(res).copied().flatten().map(|(bytes, index)| u64::from(bytes) + u64::from(index) * u64::from(v.stride))
+    }
+
+    /// The lanes of one of the stage's waves.
+    pub(super) fn lanes(&self) -> u32 {
+        if self.wave64 { 64 } else { 32 }
     }
 
     pub(super) fn names_unchecked(&self, res: usize) -> bool {
@@ -1616,11 +1633,37 @@ impl StageIo {
         // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
         // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
         // names it, so a swizzled V# is refused here by name, whatever the form, never read as a linear one.
-        if matches!(self.resources.get(res), Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v)) {
-            return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
-        }
+        // (Round 9: a swizzled V# is served where the stage reads its buffers by address, whose translation has the swizzled side of every buffer
+        // access, `rdna::translate::mem::swz_branch`: its bound is `fmtbuf::swizzled_bytes`. Where the stage reads through bindings there is no such
+        // side, and a scalar read does not support the layout.)
+        let swz_size = match self.resources.get(res) {
+            Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v) => {
+                if !self.addressing.on {
+                    return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
+                }
+                let u = self.swz_use.get(res).copied().unwrap_or_default();
+                if u.scalar {
+                    return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
+                }
+                if v.add_tid && self.wave64 {
+                    return Err(super::fmtbuf::refusal::ADD_TID_WAVE64);
+                }
+                Some(super::fmtbuf::swizzled_bytes(v, u.reach, self.lanes())?)
+            }
+            _ => None,
+        };
         let (base, size, stride, limit, unbounded) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) => (v.base, v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)), v.stride, v.index_limit(), refusal::BUFFER_UNBOUNDED),
+            Some(Resolved::Buffer(v)) => (
+                v.base,
+                match swz_size {
+                    Some(Some(n)) => Some(n),
+                    Some(None) => self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1),
+                    None => v.isa_bytes().or_else(|| self.unchecked_runs.iter().find(|r| r.0 == res).map(|r| r.1)),
+                },
+                v.stride,
+                v.index_limit(),
+                refusal::BUFFER_UNBOUNDED,
+            ),
             Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, refusal::BUFFER_UNBOUNDED_GLOBAL),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
@@ -3573,7 +3616,7 @@ impl DrawLane {
                         let ai = io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * res as u32) as usize;
                         data.get_mut(ri..ri + 4).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[0, stride, len, limit]);
                         let kind = match io.resources.get(res) {
-                            Some(Resolved::Buffer(v)) if v.unchecked() => tr::ADDR_RANGE_UNCHECKED,
+                            Some(Resolved::Buffer(v)) => (if v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v),
                             _ => 0,
                         };
                         data.get_mut(ai..ai + tr::ADDR_INFO_DWORDS as usize).ok_or(refusal::BINDING_MISMATCH)?.copy_from_slice(&[va as u32, (va >> 32) as u32, len, u32::MAX, kind]);

@@ -17,7 +17,9 @@
 //!   the `B8G8R8A8` format. A value of 2 or 3 selects nothing the ISA table defines and a store applies no swizzle the ISA
 //!   defines: those stay `buffer_swizzle_unsupported`. An instruction that names its own format (MTBUF) has the identity DST_SEL
 //!   (RDNA 2 ISA, Table 31: "TBUFFER_LOAD_FORMAT_*  instruction  identity"), whatever the V# says;
-//! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is `buffer_swizzled_addressing`.
+//! * a V# with `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (AMD's swizzled buffer layout) is served (round 9) by the translated accesses' swizzled side
+//!   where the stage reads its buffers by address (`swizzled_bytes` for its bound); `buffer_swizzled_addressing` stays for a stage with no
+//!   address block.
 //!
 //! The device's own limits (`maxTexelBufferElements`, the texel buffer offset alignment, `maxVertexInputAttributeOffset`,
 //! `maxVertexInputBindingStride`) and the format's feature flags are checked against the same function's output by the callers.
@@ -45,12 +47,17 @@ use rdna::translate::NumClass;
 ///   (VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER is not a feature the specification requires of a block format).
 /// * `buffer_swizzle_unsupported`, a DST_SEL of 2 or 3, which "0=0, 1=1, 4=R, 5=G, 6=B, 7=A" (Table 37, Dst_sel) does not define, and a swizzle
 ///   on a store (the ISA gives the store-format instructions no text on what DST_SEL does to the data written).
-/// * `buffer_swizzled_addressing`, `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (Table 33, Table 37; "Swizzled Buffer Addressing": `buffer_offset =
-///   (index_msb * stride + offset_msb * element_size) * index_stride + index_lsb * element_size + offset_lsb`, `index = vgpr_index +
-///   thread_id[5:0]` with ADD_TID, "element_size ... fixed at 4 bytes", index stride 8, 16, 32 or 64, "requires Dword-aligned accesses", "STRIDE
-///   must be a multiple of element_size"). The address is defined, and a native engine serves it by computing it in the raw access; this
-///   file's raw route computes `at * element size` only, so a swizzled V# stays named (not yet built: it needs the thread id, the index
-///   stride and the V# stride in the bind block and one dword access per dword of the element, each at its own swizzled address).
+/// * `buffer_swizzled_addressing` (round 9: SERVED where the stage reads its buffers by address; the name stays for a stage with no address
+///   block): `ADD_TID_ENABLE` or `SWIZZLE_ENABLE` (Table 33, Table 37; "Swizzled Buffer Addressing": `buffer_offset = (index_msb * stride +
+///   offset_msb * element_size) * index_stride + index_lsb * element_size + offset_lsb`, `index = vgpr_index + thread_id[5:0]` with ADD_TID,
+///   "element_size ... fixed at 4 bytes", index stride 8, 16, 32 or 64, "requires Dword-aligned accesses", "STRIDE must be a multiple of
+///   element_size"). The address entry's kind word carries the V#'s layout (`swizzle_kind`), every buffer access of the translation takes the
+///   swizzled address on the lanes whose word says so (`rdna::translate::mem::swz_branch`: one uniform branch, no variant of the program), and
+///   the bound is `swizzled_bytes`. Still named: `buffer_swizzled_scalar` (a scalar memory read: "Scalar memory read does not support swizzled
+///   buffers", 8.1.5), `buffer_swizzled_stride` (a stride that is not a multiple of 4), `buffer_swizzled_bounds_undecided` (OOB_SELECT 3 where
+///   the ISA and Mesa differ and the program's reach does not put every access in range under both: see `swizzled_bytes`), `buffer_add_tid_raw_units`
+///   (ADD_TID without SWIZZLE_ENABLE under OOB_SELECT 3: the ISA's two tables give NumRecords two units) and `buffer_add_tid_wave64` (ADD_TID
+///   in a 64-lane wave, whose thread id this engine's 32-lane subgroup does not give).
 /// * `texel_stride_not_element` and `texel_offset_not_element` (round 8: SERVED by rule for every format with a raw layout, the raw route by
 ///   byte position): a stride or constant offset that is not a whole number of elements puts an element at a byte the view's elements do
 ///   not reach. The ISA's address is `stride * index + offset` in bytes (RDNA 2 ISA 8.1, Table 37 "Stride", and "else linear (stride *
@@ -88,6 +95,21 @@ pub mod refusal {
     pub const FORMAT_UNSUPPORTED: &str = "buffer_format_unsupported";
     pub const SWIZZLE_UNSUPPORTED: &str = "buffer_swizzle_unsupported";
     pub const SWIZZLED_ADDRESSING: &str = "buffer_swizzled_addressing";
+    /// A scalar memory read of a swizzled V#: RDNA 2 ISA 8.1.5 (Buffer Addressing): "Scalar memory read does not support "swizzled" buffers."
+    pub const SWIZZLED_SCALAR: &str = "buffer_swizzled_scalar";
+    /// A swizzled V# whose stride is not a multiple of 4: "The buffer's STRIDE must be a multiple of element_size" (8.1.5, Swizzled Buffer
+    /// Addressing), with the element size "fixed at 4 bytes" (8.1.5).
+    pub const SWIZZLED_STRIDE: &str = "buffer_swizzled_stride";
+    /// OOB_SELECT 3 on a swizzled V# whose accesses the stage's own address math does not prove inside what the V# checks under BOTH sources'
+    /// rules, which differ (see `swizzled_bytes`).
+    pub const SWIZZLED_BOUNDS_UNDECIDED: &str = "buffer_swizzled_bounds_undecided";
+    /// ADD_TID_ENABLE without SWIZZLE_ENABLE under OOB_SELECT 3: NumRecords is in bytes by Table 33 ("Bytes if: const_stride == 0 || or
+    /// const_swizzle_enable == false") and in stride units by Table 37 ("In units of stride if (stride >= 1), else in bytes"): the ISA's two
+    /// tables disagree and no other source says which the raw check uses.
+    pub const ADD_TID_RAW_UNITS: &str = "buffer_add_tid_raw_units";
+    /// ADD_TID_ENABLE in a stage of 64-lane waves that is not a compute group with its lanes known: the thread id is `thread_id[5:0]` (8.1.5)
+    /// and a Vulkan subgroup of the stage holds 32 lanes, so the lane 32 to 63 would be read as 0 to 31.
+    pub const ADD_TID_WAVE64: &str = "buffer_add_tid_wave64";
     pub const TEXEL_STRIDE_NOT_ELEMENT: &str = "texel_stride_not_element";
     pub const TEXEL_OFFSET_NOT_ELEMENT: &str = "texel_offset_not_element";
     pub const TEXEL_OFFSET_ALIGNMENT: &str = "texel_offset_alignment";
@@ -300,9 +322,129 @@ impl Mapped {
 }
 
 /// A V# in AMD's swizzled layout (`ADD_TID_ENABLE`, word 3 bit 23; `SWIZZLE_ENABLE`, word 1 bit 31; RDNA 2 ISA, Table 37, "Swizzle
-/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear"): refused by name, not emulated.
+/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear"). Served (round 9) where the stage reads its buffers by
+/// address, by the translated accesses' own swizzled side (`rdna::translate::mem::swz_branch`, the V#'s `swizzle_kind` in the address entry);
+/// `buffer_swizzled_addressing` is what a stage with no address block still says (and a scalar read `buffer_swizzled_scalar`).
 pub fn swizzled(v: &crate::gpu::desc::Vsharp) -> bool {
     v.add_tid || v.swizzle_en()
+}
+
+/// What the stage's code proves of the accesses to one buffer V#, apart from the V#: the highest VGPR index, the highest VGPR offset plus the
+/// instruction's offset plus the bytes an access moves, and the highest SGPR offset (`rdna::analysis::Resource::proven_index`,
+/// `proven_voffset`, `proven_soffset`), over every access of the stage; and whether a scalar memory read reaches the V#.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwzUse {
+    pub reach: Option<SwzReach>,
+    pub scalar: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwzReach {
+    pub index: u32,
+    pub voffset: u32,
+    pub soffset: u32,
+}
+
+impl SwzUse {
+    /// From an analysed resource (the reach only where every access of it is proven: `proven_extent` is Some).
+    pub fn of(r: &rdna::analysis::Resource) -> SwzUse {
+        if r.kind != rdna::analysis::ResKind::Buffer {
+            return SwzUse::default();
+        }
+        SwzUse { reach: r.proven_extent.map(|_| SwzReach { index: r.proven_index, voffset: r.proven_voffset, soffset: r.proven_soffset }), scalar: r.scalar }
+    }
+}
+
+/// The address entry's kind word bits of a V# (`rdna::translate::ADDR_SWIZZLED` and the rest): 0 for a V# in the linear layout, so the word is
+/// what it was for every V# the engine served before.
+pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
+    use rdna::translate as tr;
+    if !swizzled(v) {
+        return 0;
+    }
+    let mut k = ((v.raw[3] >> 21) & 3) << tr::ADDR_INDEX_STRIDE_SHIFT;
+    if v.swizzle_en() {
+        k |= tr::ADDR_SWIZZLED;
+    }
+    if v.add_tid {
+        k |= tr::ADDR_ADD_TID;
+    }
+    if v.oob_select == 0 {
+        k |= tr::ADDR_OFFSET_CHECKED;
+    }
+    k
+}
+
+/// The bytes of the bound range of a swizzled V# (`swizzled(v)`): the highest byte any access that passes the V#'s own checks can reach, from
+/// the V#'s base (RDNA 2 ISA 8.1.5, "Swizzled Buffer Addressing", `rdna::translate::mem::buffer_addr_swz`: `sgpr_offset + (index_msb * stride +
+/// offset_msb * 4) * IS + 4 * index_lsb + offset_lsb`, IS the index stride 8, 16, 32 or 64; with ADD_TID and no SWIZZLE_ENABLE the linear
+/// `stride * index + offset`). `wave` is the stage's lane count (the thread id adds up to `wave - 1` to the index).
+///
+/// * OOB_SELECT 0, "(index >= NumRecords) | (offset >= stride)" (RDNA 2 ISA Table 35; Mesa `ac_set_buf_desc_word3`, GFX10: "0: (index >=
+///   NUM_RECORDS) || (offset >= STRIDE)", the same rule): the V#'s own extent, the highest index `NumRecords - 1`, the highest offset
+///   `stride - 1` and 16 bytes of data past it, as the program's reach shortens them. `Some(0)` for a V# with no records or no offset in range.
+/// * OOB_SELECT 1 ("index >= NumRecords" in both sources) and 2 ("NumRecords == 0" in both): the byte offset is not checked, so the bytes are what
+///   the program's own address math reaches (`reach`; the index limited by NumRecords under select 1); with no proof `Ok(None)` and the caller
+///   binds the arena run behind the base, as for a linear unchecked V# (`ADDR_RANGE_UNCHECKED` names a lane past it).
+/// * OOB_SELECT 3, where the two sources DISAGREE: the RDNA 2 ISA, Table 35, says "if (swizzle_en & const_stride != 0x0) OOB = (index >=
+///   NumRecords() || (offset+payload > stride)) else OOB = (offset+payload > NumRecords)" ("payload" being "the number of dwords the
+///   instruction transfers"), and Mesa `ac_set_buf_desc_word3` for GFX10 says "3: if SWIZZLE_ENABLE: swizzle_address >= NUM_RECORDS else:
+///   offset >= NUM_RECORDS". (Mesa's GFX11+ branch of the same comment states the ISA's rule.) The engine does not choose: the access is served
+///   only when the program's own address math (`reach`) proves every access in range under BOTH rules, where they give one answer; the bytes are
+///   then the reach. The stricter reading of each is used (payload in bytes; NumRecords as the byte limit of the swizzled address). Any other
+///   binding is `buffer_swizzled_bounds_undecided`, never a guess.
+/// Refused by name: a stride that is not a multiple of 4 (`buffer_swizzled_stride`) and ADD_TID with no SWIZZLE_ENABLE under select 3
+/// (`buffer_add_tid_raw_units`).
+pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32) -> Result<Option<u64>, &'static str> {
+    let sw = v.swizzle_en();
+    if sw && v.stride % 4 != 0 {
+        return Err(refusal::SWIZZLED_STRIDE);
+    }
+    if !sw && v.add_tid && v.oob_select == 3 {
+        return Err(refusal::ADD_TID_RAW_UNITS);
+    }
+    let is = 8u64 << ((v.raw[3] >> 21) & 3);
+    let (stride, nr) = (u64::from(v.stride), u64::from(v.num_records));
+    let tid = if v.add_tid { u64::from(wave.max(1)) - 1 } else { 0 };
+    // The end of the highest byte: the SGPR offset, the swizzled position of index `imax` and offset `vmax` bytes (its last dword).
+    let end = |imax: u64, vmax: u64, soff: u64| -> u64 {
+        if sw {
+            soff + (imax / is) * stride * is + (imax % is) * 4 + (vmax.max(1) - 1) / 4 * 4 * is + 4
+        } else {
+            soff + imax * stride + vmax
+        }
+    };
+    if nr == 0 {
+        return Ok(Some(0));
+    }
+    match v.oob_select {
+        0 => {
+            if stride == 0 {
+                return Ok(Some(0));
+            }
+            let imax = reach.map_or(nr - 1, |r| (u64::from(r.index) + tid).min(nr - 1));
+            let vmax = reach.map_or(stride + 15, |r| u64::from(r.voffset).min(stride + 15));
+            Ok(Some(end(imax, vmax, reach.map_or(0, |r| u64::from(r.soffset)))))
+        }
+        1 | 2 => Ok(reach.map(|r| {
+            let imax = u64::from(r.index) + tid;
+            let imax = if v.oob_select == 1 { imax.min(nr - 1) } else { imax };
+            end(imax, u64::from(r.voffset), u64::from(r.soffset))
+        })),
+        _ => {
+            let Some(r) = reach else { return Err(refusal::SWIZZLED_BOUNDS_UNDECIDED) };
+            let (imax, vmax, soff) = (u64::from(r.index) + tid, u64::from(r.voffset), u64::from(r.soffset));
+            let phys = end(imax, vmax, soff);
+            // The ISA's rule, and Mesa's: both must call every access in range.
+            let isa = if sw && stride != 0 { imax < nr && vmax <= stride } else { vmax + soff <= nr };
+            let mesa = if sw { phys <= nr } else { vmax <= nr };
+            if isa && mesa {
+                Ok(Some(phys))
+            } else {
+                Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)
+            }
+        }
+    }
 }
 
 /// The device limits the vertex and texel unit checks read.
@@ -461,10 +603,8 @@ pub fn texel_binding_as(l: &Limits, storage: bool, m: &Mapped, stride: u32, offs
 /// The checks of a V# whose MTBUF loads take raw dwords and a standard unpack (`fmtplan::Form::Unpacked`): its layout is the linear one.
 /// Its DST_SEL is not read: an MTBUF load's DST_SEL is the identity (RDNA 2 ISA, Table 31, "TBUFFER_LOAD_FORMAT_*  instruction
 /// identity"), and a component its format lacks keeps the default a buffer format load gives. Cost: a few comparisons per draw and resource.
-pub fn unpacked_ok(v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
-    if swizzled(v) {
-        return Err(refusal::SWIZZLED_ADDRESSING);
-    }
+pub fn unpacked_ok(_v: &crate::gpu::desc::Vsharp, _mine: &[&rdna::translate::fmtplan::UnpackFetch]) -> Result<(), &'static str> {
+    // (A swizzled V# is served by the swizzled side of the load: `mem::swz_branch`; its bound is the caller's, `swizzled_bytes`.)
     Ok(())
 }
 
@@ -500,9 +640,9 @@ pub fn texel_view(
     l: &Limits, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, v: &crate::gpu::desc::Vsharp, mine: &[&rdna::translate::fmtplan::TexelAccess],
     class: NumClass, storage: bool, stride: u32, len: u64, offset: u64,
 ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
-    if swizzled(v) {
-        return Err(refusal::SWIZZLED_ADDRESSING);
-    }
+    // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
+    // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
+    let sw = swizzled(v);
     let own = mine.iter().find_map(|t| t.own_format);
     let used = mine.iter().map(|t| t.comps).max().unwrap_or(4);
     // An MTBUF access has the identity DST_SEL (Table 31) and an access that takes the V#'s has the V#'s. One view serves both only when
@@ -555,7 +695,9 @@ pub fn texel_view(
     let stride_split = stride != 0 && stride % m.bytes != 0;
     let dynamic = mine.iter().any(|t| t.dynamic);
     let offset_split = dynamic || mine.iter().any(|t| t.offset % m.bytes != 0);
-    let view_refusal = if class_mismatch {
+    let view_refusal = if sw {
+        Some(refusal::SWIZZLED_ADDRESSING)
+    } else if class_mismatch {
         Some(refusal::TEXEL_CLASS_MISMATCH)
     } else if unsupported {
         Some(refusal::FORMAT_UNSUPPORTED)
@@ -581,6 +723,7 @@ pub fn texel_view(
                 Some((layout, why))
             }
             // (No layout the translator unpacks: the view's own refusal stands, the class first as it always was.)
+            None if sw => return Err(refusal::SWIZZLED_ADDRESSING),
             None if class_mismatch => return Err(refusal::TEXEL_CLASS_MISMATCH),
             None if unsupported => return Err(refusal::FORMAT_UNSUPPORTED),
             // A view over a limit of a format the raw route lacks keeps `texel_binding_as`'s own refusal below.
@@ -639,7 +782,9 @@ pub fn texel_view(
         // The raw route's info block is the byte-position one (`TexelInfo`, `raw_texel_info`): what the shader's `stride * index + offset`
         // and its all-or-nothing end check need, whatever the stride and offset are to the element.
         let held = if v.unchecked() || stride == 0 { len } else { (records * u64::from(stride)).min(len) };
-        let info = raw_texel_info(stride, if stride == 0 { u64::from(u32::MAX) } else { records_in(records) }, held, m.bytes, swizzle);
+        // (A swizzled V#'s range is the swizzled bytes, not records of the stride: its index check is the V#'s own.)
+        let count = if sw { u64::from(v.index_limit()) } else if stride == 0 { u64::from(u32::MAX) } else { records_in(records) };
+        let info = raw_texel_info(stride, count, held, m.bytes, swizzle);
         let Some((layout, view_refusal)) = raw else { unreachable!() };
         return Ok((TexelBind::Raw { layout, view_refusal }, m.class, info));
     }
@@ -1023,10 +1168,58 @@ mod tests {
             v.dst_sel = dst;
             assert_eq!(unpacked_ok(&v, &[&rgba, &rg]), Ok(()));
         }
-        // AMD's swizzled layout.
+        // AMD's swizzled layout is served by the swizzled side of the load (its bound is `swizzled_bytes`).
         v.dst_sel = IDENTITY;
         v.add_tid = true;
-        assert_eq!(unpacked_ok(&v, &[&rg]), Err(refusal::SWIZZLED_ADDRESSING));
+        assert_eq!(unpacked_ok(&v, &[&rg]), Ok(()));
+    }
+
+    /// The kind word of a V# in the linear layout is 0 (as it was); a swizzled one carries SWIZZLED, the index stride code, ADD_TID and, for
+    /// OOB_SELECT 0, OFFSET_CHECKED (RDNA 2 ISA, Table 37: swizzle enable is word 1 bit 31, index stride word 3 bits 22:21, add tid word 3 bit 23).
+    #[test]
+    fn the_swizzle_kind_word_of_a_v_sharp() {
+        use rdna::translate as tr;
+        let v = |w1: u32, w3: u32| crate::gpu::desc::Vsharp::decode(&[0, w1, 64, w3]);
+        assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28)), 0);
+        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 3 << 28 | 2 << 21)), tr::ADDR_SWIZZLED | 2 << tr::ADDR_INDEX_STRIDE_SHIFT);
+        assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28 | 1 << 23)), tr::ADDR_ADD_TID);
+        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 1 << 23 | 3 << 21)), tr::ADDR_SWIZZLED | tr::ADDR_ADD_TID | 3 << tr::ADDR_INDEX_STRIDE_SHIFT | tr::ADDR_OFFSET_CHECKED);
+    }
+
+    /// `swizzled_bytes`: the bound of each OOB_SELECT, and the refusals of the two sources' disagreement (OOB_SELECT 3) and of the ISA's own
+    /// requirements (a stride that is a multiple of 4; ADD_TID with no swizzle under select 3).
+    #[test]
+    fn the_bound_of_a_swizzled_v_sharp() {
+        let v = |stride: u32, records: u32, w1_sw: bool, add_tid: bool, code: u32, oob: u32| {
+            crate::gpu::desc::Vsharp::decode(&[0, stride << 16 | u32::from(w1_sw) << 31, records, oob << 28 | u32::from(add_tid) << 23 | code << 21])
+        };
+        // OOB 0, IS 8, stride 16, 20 records: the last index 19, offset below 16 and 16 bytes of data: (19/8*16 + (30/4)*4) * 8 + (19%8)*4 + 4.
+        let a = v(16, 20, true, false, 0, 0);
+        assert_eq!(swizzled_bytes(&a, None, 32), Ok(Some((2 * 16 + 28) * 8 + 3 * 4 + 4)));
+        // The reach shortens it: index 3, 8 bytes at offset 0 and an SGPR offset of 64: (0 + 4) * 8 + 3 * 4 + 4 + 64.
+        let r = SwzReach { index: 3, voffset: 8, soffset: 64 };
+        assert_eq!(swizzled_bytes(&a, Some(r), 32), Ok(Some(4 * 8 + 3 * 4 + 4 + 64)));
+        // No records: nothing is in range. A stride that is not a multiple of 4.
+        assert_eq!(swizzled_bytes(&v(16, 0, true, false, 0, 0), None, 32), Ok(Some(0)));
+        assert_eq!(swizzled_bytes(&v(6, 4, true, false, 0, 0), None, 32), Err(refusal::SWIZZLED_STRIDE));
+        // OOB 1 and 2 check no offset: no bound without the reach.
+        assert_eq!(swizzled_bytes(&v(16, 20, true, false, 1, 1), None, 32), Ok(None));
+        assert_eq!(swizzled_bytes(&v(16, 20, true, true, 1, 2), None, 32), Ok(None));
+        // ADD_TID adds up to the wave's lanes less one to the index: index 3 + 31 = 34 under select 2.
+        let some = swizzled_bytes(&v(16, 20, true, true, 1, 2), Some(r), 32).unwrap().unwrap();
+        assert_eq!(some, (34 / 16 * 16 * 16 + 34 % 16 * 4) + (8 - 1) / 4 * 4 * 16 + 4 + 64);
+        // OOB 3 (the sources differ): provable only with the reach, inside both rules.
+        let raw = |stride: u32, records: u32| v(stride, records, true, false, 0, 3);
+        assert_eq!(swizzled_bytes(&raw(0, 1 << 20), None, 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+        let r0 = SwzReach { index: 0, voffset: 4, soffset: 0 };
+        // stride 0: the ISA's `offset + payload > NumRecords`, Mesa's `swizzle_address >= NUM_RECORDS`: the swizzled address of dword 0 at lane 0 is 4.
+        assert_eq!(swizzled_bytes(&raw(0, 4096), Some(r0), 32), Ok(Some(4)));
+        // Past what the swizzled address needs of NumRecords: the sources differ, undecided.
+        assert_eq!(swizzled_bytes(&raw(0, 4), Some(SwzReach { index: 0, voffset: 8, soffset: 0 }), 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+        // ADD_TID with no swizzle under select 3: the ISA's tables disagree on the unit of NumRecords.
+        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 3), Some(r0), 32), Err(refusal::ADD_TID_RAW_UNITS));
+        // ADD_TID with no swizzle under select 0: the linear address with the thread id in the index.
+        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 0), None, 32), Ok(Some(7 * 16 + 31)));
     }
 
     #[test]

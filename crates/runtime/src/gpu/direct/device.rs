@@ -164,6 +164,7 @@ impl Enable {
             // (Only with the vertex input state dynamic: the extension's rules are about it.)
             if has(LEGACY_VERTEX_ATTRIBUTES) && has(ext::vertex_input_dynamic_state::NAME) {
                 features = features.push_next(&mut legacy_vertex);
+            }
             if has(c"VK_EXT_depth_clip_control") {
                 features = features.push_next(&mut clip_control);
             }

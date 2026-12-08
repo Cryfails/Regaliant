@@ -1763,8 +1763,10 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "recworker" => &::native::exec::AB_REC_WORKER,
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
-        "keptitems" => &AB_KEPT_ITEMS,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, keptitems)")),
+        "slowexec" => &AB_SLOW_EXEC,
+        "slowrec" => &AB_SLOW_REC,
+        "recpar" => &AB_REC_PAR,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3278,9 +3280,35 @@ const LANDED_SHIFT: u64 = 4;
 /// the landings stamped a 64 KiB block at a time (`stamp_landed`) the picture is right and the
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-/// `native set keptitems 0|1`: the records' thread's kept item records (`shadow::KeptItem`, 2 as
-/// `DS_NATIVE_KEPT_ITEMS` says).
-pub static AB_KEPT_ITEMS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `native set slowexec|slowrec 0|1` (a diagnosis, off by default: which stage sets the pace at a
+/// spot): each executor op spun `DS_NATIVE_SLOW_EXEC_NS` (250) ns longer, each record the
+/// records' thread writes `DS_NATIVE_SLOW_REC_NS` (300) ns longer. The rate's loss against the
+/// stage's added busy time tells how much of the stage's time is on the flip's path.
+pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `native set recpar 0|1`: the records written by two workers (`shadow::rec_par_on`, 2 as
+/// `DS_NATIVE_REC_PAR` says).
+pub static AB_REC_PAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `AB_SLOW_EXEC`, `AB_SLOW_REC`: spun `ns` while `s` is on.
+#[inline]
+pub(super) fn slow_spin(s: &std::sync::atomic::AtomicU8, exec: bool) {
+    if s.load(Ordering::Relaxed) != 1 {
+        return;
+    }
+    static NS: OnceLock<(u64, u64)> = OnceLock::new();
+    let (e, r) = *NS.get_or_init(|| {
+        let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        (v("DS_NATIVE_SLOW_EXEC_NS", 250), v("DS_NATIVE_SLOW_REC_NS", 300))
+    });
+    let ns = if exec { e } else { r };
+    let t = Instant::now();
+    while (t.elapsed().as_nanos() as u64) < ns {
+        std::hint::spin_loop();
+    }
+}
 
 fn load_filter() -> bool {
     ::native::exec::ab(&AB_LOAD_FILTER, || std::env::var("DS_NATIVE_EXEC_LOAD_FILTER").ok().as_deref() == Some("1"))
@@ -6639,13 +6667,11 @@ fn thread_groups(hash: u64, groups: Groups, local: [u32; 3], initiator: u32) -> 
 /// What the item runs' members cost against whole dispatches, by stage (nanoseconds and counts):
 /// the records' thread's member and whole dispatch records, the walk's members and whole
 /// dispatches, the executor's (an op from its start, its snapshot's part with it).
-static MEMBER_COST: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static MEMBER_COST_PREV: parking_lot::Mutex<[u64; 16]> = parking_lot::Mutex::new([0; 16]);
-static KEPT_PREV: parking_lot::Mutex<[u64; 9]> = parking_lot::Mutex::new([0; 9]);
+static MEMBER_COST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static MEMBER_COST_PREV: parking_lot::Mutex<[u64; 12]> = parking_lot::Mutex::new([0; 12]);
 
-/// One of `MEMBER_COST`'s eight: 0 the records' members, 1 their whole dispatches, 2 the walk's
-/// members, 3 its whole dispatches, 4 the executor's members, 5 its whole dispatches, 6 the
-/// records' kept item records given out again, 7 the item records they wrote (`shadow::KeptItem`).
+/// One of `MEMBER_COST`'s six: 0 the records' members, 1 their whole dispatches, 2 the walk's
+/// members, 3 its whole dispatches, 4 the executor's members, 5 its whole dispatches.
 pub(super) fn member_cost(k: usize, t: Tick) {
     MEMBER_COST[2 * k].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     MEMBER_COST[2 * k + 1].fetch_add(1, Ordering::Relaxed);
@@ -6688,22 +6714,14 @@ fn item_runs_report(fl: f64) {
         crate::info!("native exec: item runs: the walk's members with a written buffer of their own {k:.1} a flip");
     }
     {
-        let now: [u64; 16] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
+        let now: [u64; 12] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
         let mut pv = MEMBER_COST_PREV.lock();
-        let d: [u64; 16] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]));
+        let d: [u64; 12] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]));
         *pv = now;
         let us = |k: usize| d[2 * k] as f64 / 1e3 / (d[2 * k + 1].max(1)) as f64;
         let ms = |k: usize| d[2 * k] as f64 / 1e6 / fl.max(1.0);
         let n = |k: usize| d[2 * k + 1] as f64 / fl.max(1.0);
         crate::info!("native exec: item runs' cost, a flip in the last {fl:.0} flips: the records' thread {:.2} us a member ({:.0}, {:.2} ms) and {:.2} us a whole dispatch ({:.0}, {:.2} ms); the walk {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms); the executor {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms), each from its op's start (its snapshot's part with it)", us(0), n(0), ms(0), us(1), n(1), ms(1), us(2), n(2), ms(2), us(3), n(3), ms(3), us(4), n(4), ms(4), us(5), n(5), ms(5));
-        // (The kept item records, `shadow::KeptItem`.)
-        let k: [u64; 9] = std::array::from_fn(|i| super::shadow::KEPT_STATS[i].load(Ordering::Relaxed));
-        let mut kp = KEPT_PREV.lock();
-        let kd: [f64; 9] = std::array::from_fn(|i| k[i].saturating_sub(kp[i]) as f64 / fl.max(1.0));
-        *kp = k;
-        if kd.iter().any(|&x| x > 0.0) || n(6) + n(7) > 0.0 {
-            crate::info!("native exec: kept item records, a flip in the last {fl:.0} flips: {:.0} given out again, {:.0} written and kept, {:.0} with none kept under their words, {:.1} whose words changed, {:.1} with a read no longer readable, {:.1} written and not kept; {:.0} dropped unused; checked {:.0}, {:.2} unlike the writer's; the records' thread {:.2} us a record given out ({:.2} ms) and {:.2} us one written ({:.2} ms)", kd[0], kd[1], kd[2], kd[3], kd[4], kd[5], kd[6], kd[7], kd[8], us(6), ms(6), us(7), ms(7));
-        }
     }
     let mb = MEMBERS_BATCHED.load(Ordering::Relaxed);
     let mb = mb.saturating_sub(MEMBERS_BATCHED_PREV.swap(mb, Ordering::Relaxed)) as f64 / fl.max(1.0);
@@ -12959,6 +12977,7 @@ impl Run {
         // (ab4 -031104: the executor 8.4% less a flip at the main walk's heaviest spot.)
         self.prefetch_ahead(q);
         let t = Tick::now();
+        slow_spin(&AB_SLOW_EXEC, true);
         self.run_op(q, o);
         // (`chunk_us`: the command buffer handed to the GPU once recorded that long, so the GPU
         // works on a large submission's first part while the rest is recorded.)

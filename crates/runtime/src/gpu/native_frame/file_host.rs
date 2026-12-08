@@ -332,12 +332,9 @@ impl Save {
 
     /// Inflates each of the blocks `hashes` names (no hash twice: the caller groups the addresses that list the same block) once,
     /// by up to `inflate_threads()` threads, and hands the bytes of `hashes[k]` to `sink(k, bytes)` where the caller wants them
-    /// (the arena's staging, the process's mapped copy). Nothing is kept here. Returns the blocks that did not inflate: (k, the
-    /// hole's name, why), in order of k; the sink is not called for them.
-    ///
-    /// `have(k)` is asked first: true says the caller already took block `k` from memory that holds it (the process's mapped
-    /// copy), and it is not inflated.
-    pub(super) fn inflate_each<H: Fn(usize) -> bool + Sync, F: Fn(usize, &[u8]) + Sync>(&self, hashes: &[u64], have: H, sink: F) -> Vec<(usize, &'static str, String)> {
+    /// (the arena's staging). Nothing is kept here. Returns the blocks that did not inflate: (k, the hole's name, why), in order
+    /// of k; the sink is not called for them.
+    pub(super) fn inflate_each<F: Fn(usize, &[u8]) + Sync>(&self, hashes: &[u64], sink: F) -> Vec<(usize, &'static str, String)> {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let bad: Mutex<Vec<(usize, &'static str, String)>> = Mutex::new(Vec::new());
         let work = || {
@@ -345,9 +342,6 @@ impl Save {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 if k >= hashes.len() {
                     break;
-                }
-                if have(k) {
-                    continue;
                 }
                 match self.inflate_block(hashes[k]) {
                     Ok(d) => sink(k, &d),
@@ -440,6 +434,9 @@ struct State {
     clock: u64,
 }
 
+/// A block's hash and its inflated bytes, handed to a tap (`FileHost::set_inflate_tap`).
+pub type InflateTap = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
+
 pub struct FileHost {
     save: Arc<Save>,
     st: Mutex<State>,
@@ -454,11 +451,8 @@ pub struct FileHost {
     mirror: std::sync::atomic::AtomicBool,
     /// The guest ranges written into the mapped copy since the last `take_mirrored`.
     mirrored: Mutex<super::issue::arena::RangeSet>,
-    /// The blocks the process holds mapped from the save (block address to the hash it was filled from and its length), while the frame
-    /// is mapped: a block the walk reads for the first time is taken from there (the saved bytes are already in memory, inflated
-    /// once for the mapping) instead of being inflated again. The mapped copy differs from the save only where the walk wrote
-    /// (mirrored writes, which the block's own write bits name and a merge never overwrites).
-    mapped_src: Mutex<Option<Arc<HashMap<u64, (u64, u64)>>>>,
+    /// Where the arena's upload also hands each block it inflates (`set_inflate_tap`), while one is set.
+    tap: Mutex<Option<InflateTap>>,
     /// Every change of the CPU view's bytes (a write of the walk, another frame) is noted here, for the readers that
     /// remember what they read.
     vers: Arc<super::issue::arena::PageVersions>,
@@ -477,7 +471,7 @@ impl FileHost {
             flip_log: Mutex::new(Vec::new()),
             mirror: std::sync::atomic::AtomicBool::new(false),
             mirrored: Mutex::new(Default::default()),
-            mapped_src: Mutex::new(None),
+            tap: Mutex::new(None),
             vers: Arc::new(Default::default()),
         })
     }
@@ -493,28 +487,17 @@ impl FileHost {
         self.mirror.store(on, Ordering::Relaxed);
     }
 
-    /// Tells the host which blocks the process has mapped from the save (`census::FrameMap::blocks`), or None when no copy is mapped.
-    /// The replay sets it after the frame is mapped (no walk write has reached the mapped copy yet) and clears it when the frame is
-    /// done; a reset keeps it (the session resets the host once, after the map, before the walk).
-    pub fn set_mapped_blocks(&self, m: Option<Arc<HashMap<u64, (u64, u64)>>>) {
-        *self.mapped_src.lock() = m;
+    /// Sets (or clears) the tap the arena's upload hands each block to as it inflates it: `tap(hash, bytes)`, once per distinct
+    /// block, from the thread that inflated it. The upload takes its bytes from its own inflate only and never reads the tap's
+    /// destination back; the replay uses it to fill the process's mapped copy of the frame from that same inflate (the old
+    /// core's registry reads the shader headers there, `census::FrameMap`) without a second inflate.
+    pub fn set_inflate_tap(&self, tap: Option<InflateTap>) {
+        *self.tap.lock() = tap;
     }
 
-    /// The saved bytes of the block at `baddr` (hash `hash`) from the process's mapped copy of the frame, when it holds that block
-    /// whole.
-    fn mapped_bytes(&self, baddr: u64, hash: u64) -> Option<Vec<u8>> {
-        self.mapped_slice(baddr, hash).map(|s| s.to_vec())
-    }
-
-    /// The saved bytes of the block at `baddr` (hash `hash`) as the process's mapped copy holds them, in place (the arena's upload
-    /// copies them to its staging; the map is not changed while a frame loads).
-    pub(super) fn mapped_slice(&self, baddr: u64, hash: u64) -> Option<&[u8]> {
-        let m = self.mapped_src.lock().clone()?;
-        let &(h, len) = m.get(&baddr)?;
-        if h != hash || len == 0 || len > BLOCK_BYTES || !crate::mem::readable(baddr, len) {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(baddr as *const u8, len as usize) })
+    /// The tap set now.
+    pub(super) fn inflate_tap(&self) -> Option<InflateTap> {
+        self.tap.lock().clone()
     }
 
     fn mirror_bytes(&self, a: u64, data: &[u8]) {
@@ -610,10 +593,7 @@ impl FileHost {
         };
         if !b.resolved() {
             let got = match b.hash {
-                Some(h) => match self.mapped_bytes(baddr, h) {
-                    Some(v) => Ok(v),
-                    None => self.save.inflate_block(h),
-                },
+                Some(h) => self.save.inflate_block(h),
                 None => Err((HOLE_UNSAVED_READ, String::new())),
             };
             b.resolve(got, HOLE_UNSAVED_READ);
@@ -1231,6 +1211,67 @@ mod tests {
         assert!(open(&dir).frame_blocks(0).unwrap_err().contains("aligned"));
         std::fs::write(dir.join("frame-0.blocks"), &list[..list.len() - 3]).unwrap();
         assert!(open(&dir).frame_blocks(0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where it matters: a block that inflated for the first read and no longer inflates at a reset (the file went bad since) is
+    /// a named hole (`block_unreadable`) from then on, never zeros made up for it, while a block that still inflates is put back.
+    #[test]
+    fn a_block_that_does_not_inflate_again_at_a_reset_is_a_named_hole() {
+        let dir = temp_dir("reinflate");
+        let (a, b) = (vec![0x31u8; 65536], vec![0x32u8; 65536]);
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: vec![(B, a), (B + 0x1_0000, b)] }], Deflate::Zlib);
+        let host = FileHost::new(open(&dir), 0).unwrap();
+        // Both blocks inflate for their first read, and the walk writes into each.
+        assert_eq!(host.rd32(B), 0x3131_3131);
+        assert_eq!(host.rd32(B + 0x1_0000), 0x3232_3232);
+        host.wr32(B + 0x20, 0xDEAD_BEEF);
+        host.wr32(B + 0x1_0020, 0xDEAD_BEEF);
+        // The second block's bytes go bad in blocks.bin (the first record's compressed length is where the second starts).
+        let idx = std::fs::read(dir.join("blocks.idx")).unwrap();
+        let second_off = u64::from_le_bytes(idx[IDX_RECORD + 16..IDX_RECORD + 24].try_into().unwrap()) as usize;
+        let mut bin = std::fs::read(dir.join("blocks.bin")).unwrap();
+        for x in &mut bin[second_off + 4..second_off + 12] {
+            *x ^= 0xFF;
+        }
+        std::fs::write(dir.join("blocks.bin"), &bin).unwrap();
+        host.reset(0).unwrap();
+        assert!(host.holes().is_empty());
+        assert_eq!(host.rd32(B + 0x20), 0x3131_3131, "the block that still inflates is put back");
+        assert!(host.holes().is_empty());
+        assert_eq!(host.rd32(B + 0x1_0020), 0, "the block that does not is unknown, not made up");
+        let h = host.holes();
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].kind, h[0].start), (HOLE_BLOCK_UNREADABLE, B + 0x1_0000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The blocks are inflated once each and handed to the sink by their place in the list; one that does not inflate is returned
+    /// by name and the sink never sees it.
+    #[test]
+    fn inflate_each_gives_every_block_once_and_names_the_one_that_fails() {
+        let dir = temp_dir("each");
+        let blocks: Vec<(u64, Vec<u8>)> = (0..6u64).map(|i| (B + i * 0x1_0000, vec![0x40 + i as u8; 65536])).collect();
+        write(&dir, "title", &[TestFrame { flip: 1, display: display(), trace: trace_of(B, &[]), blocks: blocks.clone() }], Deflate::Zlib);
+        let idx = std::fs::read(dir.join("blocks.idx")).unwrap();
+        let off = u64::from_le_bytes(idx[IDX_RECORD + 16..IDX_RECORD + 24].try_into().unwrap()) as usize;
+        let mut bin = std::fs::read(dir.join("blocks.bin")).unwrap();
+        for x in &mut bin[off + 4..off + 12] {
+            *x ^= 0xFF;
+        }
+        std::fs::write(dir.join("blocks.bin"), &bin).unwrap();
+        let save = open(&dir);
+        let list = save.frame_blocks(0).unwrap();
+        let hashes: Vec<u64> = blocks.iter().map(|(a, _)| list[a]).collect();
+        let seen: Mutex<Vec<(usize, u8, usize)>> = Mutex::new(Vec::new());
+        let lost = save.inflate_each(&hashes, |k, d| seen.lock().push((k, d[0], d.len())));
+        let mut seen = seen.into_inner();
+        seen.sort_unstable();
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].0, lost[0].1), (1, HOLE_BLOCK_UNREADABLE));
+        let want: Vec<(usize, u8, usize)> = (0..6).filter(|&k| k != 1).map(|k| (k, 0x40 + k as u8, 65536)).collect();
+        assert_eq!(seen, want);
+        assert_eq!(save.inflated.load(Ordering::Relaxed), 6, "each block was inflated once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

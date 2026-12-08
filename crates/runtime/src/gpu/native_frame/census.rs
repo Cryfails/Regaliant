@@ -113,6 +113,57 @@ pub fn map_plan(mapped: &BTreeMap<u64, u64>, list: &HashMap<u64, u64>, dirty: &s
     plan
 }
 
+/// What [`FrameMap::begin`] leaves to fill: the guest ranges are mapped, the bytes are not yet.
+pub struct MapStep {
+    list: Arc<HashMap<u64, u64>>,
+    problems: Vec<String>,
+    fill: Arc<Fill>,
+}
+
+impl MapStep {
+    /// The tap that puts each block the arena's upload inflates into every mapped address that lists it
+    /// (`FileHost::set_inflate_tap`): the mapped copy is filled from the upload's own inflate.
+    pub fn tap(&self) -> super::file_host::InflateTap {
+        let fill = self.fill.clone();
+        Arc::new(move |hash, data| {
+            if let Some(&g) = fill.by_hash.get(&hash) {
+                fill.put(g, data);
+            }
+        })
+    }
+}
+
+/// The blocks a mapping step fills: each distinct block (by hash) and the mapped addresses that list it.
+struct Fill {
+    /// (address, length, newly mapped) of every block to fill, in the order they are filled.
+    targets: Vec<(u64, u64, bool)>,
+    distinct: Vec<u64>,
+    by_hash: HashMap<u64, usize>,
+    /// For each distinct block, the indices into `targets` that list it.
+    users: Vec<Vec<usize>>,
+    /// Set when the block's bytes were copied to every address that lists it.
+    filled: Vec<std::sync::atomic::AtomicBool>,
+}
+
+impl Fill {
+    /// Copies block `g`'s bytes to every mapped address that lists it (a block of another length is not copied).
+    fn put(&self, g: usize, data: &[u8]) {
+        let mut all = true;
+        for &k in &self.users[g] {
+            let (a, len, _) = self.targets[k];
+            if data.len() as u64 == len {
+                // (The ranges were mapped by `begin`; distinct blocks go to distinct addresses, so threads never share one.)
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
+            } else {
+                all = false;
+            }
+        }
+        if all {
+            self.filled[g].store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 /// The save's blocks as a session of several frames has them mapped in this process (the old core's stage preparation
 /// reads descriptors and code through the mapping): frame after frame only what differs is unmapped, mapped or copied.
 #[derive(Default)]
@@ -147,14 +198,18 @@ impl FrameMap {
         }
     }
 
-    /// The blocks mapped now: block address to the hash it was filled from and its length (for `FileHost::set_mapped_blocks`).
-    pub fn blocks(&self) -> Arc<HashMap<u64, (u64, u64)>> {
-        Arc::new(self.mapped.iter().map(|(&a, &h)| (a, (h, self.lens[&a]))).collect())
-    }
-
     /// Makes the mapping the blocks frame `frame` lists, from the save. `dirty`: guest ranges the walk wrote since the last
     /// update (copied again from the save). Returns (blocks mapped, bytes mapped, problems), as [`map_frame`].
     pub fn update(&mut self, save: &Save, frame: usize, dirty: &super::issue::arena::RangeSet) -> Result<(u64, u64, Vec<String>), String> {
+        let step = self.begin(save, frame, dirty)?;
+        self.finish(save, step)
+    }
+
+    /// The first half of [`FrameMap::update`]: unmaps what the frame no longer lists and maps the guest ranges it newly lists, and
+    /// returns what is still to be filled. The blocks may be filled by the arena's upload (`MapStep::tap`, set on the host with
+    /// `FileHost::set_inflate_tap` while the frame loads: each block is inflated once, for the device and for here), or by
+    /// [`FrameMap::finish`] for any the upload did not hand over.
+    pub fn begin(&mut self, save: &Save, frame: usize, dirty: &super::issue::arena::RangeSet) -> Result<MapStep, String> {
         crate::mem::reserve_guest_range().map_err(|e| format!("guest range: {e}"))?;
         crate::hle::kernel::time::init();
         let list = save.frame_blocks(frame)?;
@@ -227,17 +282,22 @@ impl FrameMap {
                 users[g].push(k);
             }
         }
-        let lost = save.inflate_each(&distinct, |_| false, |g, data| {
-            for &k in &users[g] {
-                let (a, len, _) = targets[k];
-                if data.len() as u64 == len {
-                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), a as *mut u8, data.len()) };
-                }
-            }
-        });
+        let by_hash: HashMap<u64, usize> = distinct.iter().enumerate().map(|(g, &h)| (h, g)).collect();
+        let filled = (0..distinct.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        Ok(MapStep { list, problems, fill: Arc::new(Fill { targets, distinct, by_hash, users, filled }) })
+    }
+
+    /// The second half of [`FrameMap::update`]: inflates the blocks the upload did not hand over (each distinct block once, in
+    /// parallel, nothing kept), takes the blocks that do not inflate out of the mapping, and records what is mapped.
+    pub fn finish(&mut self, save: &Save, step: MapStep) -> Result<(u64, u64, Vec<String>), String> {
+        let MapStep { list, mut problems, fill } = step;
+        let (targets, users) = (&fill.targets, &fill.users);
+        let todo: Vec<usize> = (0..fill.distinct.len()).filter(|&g| !fill.filled[g].load(std::sync::atomic::Ordering::Acquire)).collect();
+        let hashes: Vec<u64> = todo.iter().map(|&g| fill.distinct[g]).collect();
+        let lost = save.inflate_each(&hashes, |t, data| fill.put(todo[t], data));
         let mut bad: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for (g, kind, why) in lost {
-            for &k in &users[g] {
+        for (t, kind, why) in lost {
+            for &k in &users[todo[t]] {
                 bad.insert(k);
                 problems.push(format!("{kind} {:#x} ({why})", targets[k].0));
             }

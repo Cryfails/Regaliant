@@ -333,16 +333,23 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             consumers.dispatch = Box::new(super::compute::SeamCompute::on_device(s.clone()));
         }
     }
-    // The process's mapped copy of the first frame's blocks is made before the arena loads them: the blocks are inflated once, into
-    // the mapping, and the arena's upload and the host's first reads take them from there.
+    // The process's mapped copy of the frame (the guest ranges the old core's registry reads shader headers from, `census::FrameMap`):
+    // its ranges are mapped before the arena loads the first frame, and the arena's upload hands it each block it inflates, so each
+    // distinct block is inflated once, for the device and for here. The upload and the host never read from the mapped copy.
     let mut map = super::census::FrameMap::new();
-    if let (true, Some(&first)) = (draws, frames.first()) {
-        let map_t = Instant::now();
-        let (_, _, problems) = map.update(&save, first, &super::issue::arena::RangeSet::default())?;
-        host.set_mapped_blocks(Some(map.blocks()));
-        println!("frame {first}: the frame's blocks mapped before the arena loads them, in {:.0} ms ({} problems)", map_t.elapsed().as_secs_f64() * 1e3, problems.len());
+    let map_t = Instant::now();
+    let step = match (draws, frames.first()) {
+        (true, Some(&first)) => Some((first, map.begin(&save, first, &super::issue::arena::RangeSet::default())?)),
+        _ => None,
+    };
+    host.set_inflate_tap(step.as_ref().map(|(_, s)| s.tap()));
+    let session = issue::Session::new(&host, &frames, consumers);
+    host.set_inflate_tap(None);
+    let mut session = session.map_err(|e| format!("native issue: {e}"))?;
+    if let Some((first, step)) = step {
+        let (_, _, problems) = map.finish(&save, step)?;
+        println!("frame {first}: the frame's blocks mapped from the arena's upload in {:.0} ms ({} problems)", map_t.elapsed().as_secs_f64() * 1e3, problems.len());
     }
-    let mut session = issue::Session::new(&host, &frames, consumers).map_err(|e| format!("native issue: {e}"))?;
     session.set_run_all(a.run_all);
     if !a.dump.is_empty() {
         session.set_dump(super::dump::DumpPlan { out: a.out.clone(), what: a.dump.clone() });
@@ -361,7 +368,6 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         if draws {
             let map_t = Instant::now();
             let (blocks, _, problems) = map.update(&save, i, session.dirty())?;
-            host.set_mapped_blocks(Some(map.blocks()));
             println!("frame {i}: the frame's blocks mapped in {:.0} ms", map_t.elapsed().as_secs_f64() * 1e3);
             if !problems.is_empty() {
                 println!("frame {i}: {} of {blocks} blocks mapped, problems: {}", blocks, problems.len());
@@ -370,7 +376,6 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         }
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
-        host.set_mapped_blocks(None);
         let native = native?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;

@@ -815,6 +815,15 @@ struct Inner {
     images: Box<dyn ImageStore>,
     unrun: Unrun,
     draw: Box<dyn DrawSkip>,
+    /// How much of the unrun book the word book has been given (`LiveShared::feed`).
+    fed: Fed,
+}
+
+/// The part of the unrun book already copied to the word book: the log's length and the unknown count.
+#[derive(Default, Clone, Copy)]
+struct Fed {
+    log: usize,
+    unknown: u64,
 }
 
 /// `Inner` holds trait objects of lanes that are not `Send`. Every touch of it is under the shared mutex, so it is never
@@ -830,6 +839,8 @@ pub struct LiveShared {
     inner: Mutex<Guarded>,
     /// The epochs the bindless table's slots are recycled by (`Epochs`).
     epochs: Mutex<Epochs>,
+    /// What the unrun book says of a word, for the waits (leaf lock; never read under the world lock).
+    words: super::wordbook::WordBook,
 }
 
 /// Epochs of a live engine, the live form of the replay's frames for the bindless table (`bindless::Slots`): a slot a released surface
@@ -919,7 +930,7 @@ static WORLD_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
-        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw })), epochs: Mutex::new(Epochs::default()) })
+        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words: Default::default() })
     }
 
     /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
@@ -947,7 +958,27 @@ impl LiveShared {
         u.why.clear();
         u.first = None;
         u.clear_log();
+        g.0.fed = Fed::default();
+        self.words.flip();
         had
+    }
+
+    /// After a consumer call of queue `slot`, the world lock held: copies what the call added to the unrun book (ranges a refused or
+    /// skipped command would have written, a command that may have written anywhere) to the word book, stamped with the next record
+    /// sequence. A call that added nothing costs two compares; a note costs a stamp and one insert under the word book's leaf lock.
+    fn feed(&self, g: &mut Guarded, slot: usize, spine: &Spine) {
+        let Inner { unrun, fed, .. } = &mut g.0;
+        if unrun.log.len() == fed.log && unrun.unknown == fed.unknown {
+            return;
+        }
+        let stamp = spine.next_rseq();
+        for &(start, end, _, _) in &unrun.log[fed.log.min(unrun.log.len())..] {
+            self.words.note(start, end, stamp, slot);
+        }
+        if unrun.unknown > fed.unknown {
+            self.words.raise(slot, stamp);
+        }
+        *fed = Fed { log: unrun.log.len(), unknown: unrun.unknown };
     }
 
     /// The gfx queue's flip ends an epoch: the bindless table records into the next one, and the slots released in epochs every queue has
@@ -970,7 +1001,9 @@ impl LiveShared {
         if !gone.is_empty() {
             // Surfaces over memory the game gave back are retired (their views leave the table, the image is freed once the queues are
             // done with it).
-            g.0.images.retire_ranges(&merged(gone));
+            let gone = merged(gone);
+            self.words.forget(&gone);
+            g.0.images.retire_ranges(&gone);
         }
         g.0.images.reap(&gate);
     }
@@ -994,10 +1027,25 @@ impl LiveShared {
     }
 
     /// Notes a range the stream does not hold on the book (a CP operation that was not recorded).
-    fn note_unrecorded(&self, r: GuestRange) {
+    fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine) {
         let mut g = self.inner.lock();
         g.0.unrun.cmd = Unrun::NO_CMD;
         g.0.unrun.note(r);
+        self.feed(&mut g, slot, spine);
+    }
+
+    /// A CP copy of `src` to `dst` was recorded. A source that a refused or skipped command is known to have written holds
+    /// what that command would have made, not what the device will copy: the destination is noted as written by an unrun
+    /// command (a CP operation, `Unrun::NO_CMD`), so every later reader of it, a wait included, sees it. (Unknown writers are
+    /// not carried through copies: they would put every copy of the frame on the book.)
+    fn note_copy(&self, src: GuestRange, dst: GuestRange, slot: usize, spine: &Spine) {
+        let mut g = self.inner.lock();
+        if !g.0.unrun.covers_known(src) {
+            return;
+        }
+        g.0.unrun.cmd = Unrun::NO_CMD;
+        g.0.unrun.note(dst);
+        self.feed(&mut g, slot, spine);
     }
 }
 
@@ -1029,7 +1077,7 @@ impl LiveQueue {
     }
 
     fn unrecorded(&self, r: GuestRange, why: &'static str) -> &'static str {
-        self.shared.note_unrecorded(r);
+        self.shared.note_unrecorded(r, self.slot, &self.spine);
         self.holes.lock().note(why, 1);
         why
     }
@@ -1089,6 +1137,9 @@ impl LiveCp for LiveQueue {
             let (sb, db) = (self.locate(s)?, self.locate(d)?);
             self.rec.lock().cp_copy(sb, db)
         })();
+        if done.is_ok() {
+            self.shared.note_copy(s, d, self.slot, &self.spine);
+        }
         done.map_err(|n| self.unrecorded(d, n))
     }
 
@@ -1127,6 +1178,8 @@ impl LiveCp for LiveQueue {
 /// context (the sched.rs adapter, with no baton and no read back).
 pub struct LiveDispatch {
     shared: Arc<LiveShared>,
+    spine: Arc<Spine>,
+    slot: usize,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
     consumer: SeamCompute,
@@ -1147,7 +1200,9 @@ impl DispatchSink for LiveDispatch {
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
-        self.consumer.dispatch(at, d, program, regs, &mut cx)
+        let verdict = self.consumer.dispatch(at, d, program, regs, &mut cx);
+        sh.feed(&mut g, self.slot, &self.spine);
+        verdict
     }
 
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
@@ -1159,6 +1214,7 @@ impl DispatchSink for LiveDispatch {
         let mut holes = LiveHoles(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         self.consumer.skipped_before(at, addr, regs, why, &mut cx);
+        sh.feed(&mut g, self.slot, &self.spine);
     }
 }
 
@@ -1166,6 +1222,8 @@ impl DispatchSink for LiveDispatch {
 /// `live_draw_not_run`). A dispatch is the compute book's.
 pub struct LiveDraws {
     shared: Arc<LiveShared>,
+    spine: Arc<Spine>,
+    slot: usize,
     rec: Arc<Mutex<SpineRecorder>>,
     holes: Arc<Mutex<HoleLog>>,
 }
@@ -1179,12 +1237,13 @@ impl CommandHook for LiveDraws {
         let at = At { queue: c.queue, submit: c.submit, packet: c.at, seq: c.seq };
         let sh = self.shared.clone();
         let mut g = sh.world();
-        let Inner { images, unrun, draw } = &mut g.0;
+        let Inner { images, unrun, draw, .. } = &mut g.0;
         unrun.cmd = at.seq;
         let mut rec = self.rec.lock();
         let mut holes = LiveHoles(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         draw.skip(&at, c, &mut cx, name::LIVE_DRAW_NOT_RUN);
+        sh.feed(&mut g, self.slot, &self.spine);
     }
 }
 
@@ -1194,9 +1253,9 @@ pub fn queue_parts(
 ) -> (Arc<LiveQueue>, LiveDispatch, LiveDraws) {
     let rec = Arc::new(Mutex::new(SpineRecorder::new(spine.clone(), slot, shared.arena.clone(), ops)));
     let holes = Arc::new(Mutex::new(HoleLog::default()));
-    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine, slot, gfx, rec: rec.clone(), holes: holes.clone() });
-    let dispatch = LiveDispatch { shared: shared.clone(), rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu) };
-    let draws = LiveDraws { shared, rec, holes };
+    let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone() });
+    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu) };
+    let draws = LiveDraws { shared, spine, slot, rec, holes };
     (queue, dispatch, draws)
 }
 
@@ -1581,7 +1640,8 @@ pub fn row() -> Option<String> {
     let (buried, freed, waiting) = super::images::retire_counts();
     let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
-    HOOKS.get().map(|h| h.row() + &misses + &format!(" surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row())
+    let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
+    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1629,6 +1689,10 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // ranges), or one that may have written anywhere is on the book: the evidence for a wait no native write can end.
     let noted = shared.clone();
     spine.set_wait_note(Box::new(move |addr| noted.wait_note(addr)));
+    // A wait no native write can end reads what the book says of its word (a note after the word's last native write, an unknown
+    // writer raised since the last flip) from the word book, never under the world lock.
+    let book = shared.clone();
+    spine.set_word_book(Box::new(move |addr, len| book.words.look(addr, len)));
     // L2: a wait on a word a recorded shader writes has a known writer (the arena's pending GPU writes).
     let writers = arena.clone();
     spine.set_shader_writes(Box::new(move |addr, len| writers.writers(GuestRange { base: addr, len })));
@@ -1744,11 +1808,11 @@ mod tests {
     fn quick() -> Cfg {
         Cfg {
             gpu_stall: Duration::from_millis(80),
-            never: Duration::from_millis(150),
             report: Duration::from_millis(90),
             ring_full: Duration::from_millis(60),
             progress_stall: Duration::from_millis(50),
             scan: Duration::from_millis(1),
+            cycle_poll: Duration::from_millis(5),
         }
     }
 

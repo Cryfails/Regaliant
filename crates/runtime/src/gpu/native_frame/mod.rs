@@ -60,6 +60,7 @@ pub mod setpool;
 pub mod savefmt;
 pub mod storecap;
 pub mod submit;
+pub mod wordbook;
 pub mod targets;
 pub mod trace;
 pub(crate) mod worker;
@@ -350,6 +351,12 @@ pub mod name {
     pub const RELEASE_MEM_GDS_DATA: &str = "release_mem_gds_data";
     pub const RELEASE_MEM_OUTSIDE_MEMORY: &str = "release_mem_outside_memory";
     pub const WAIT_REG_UNMATCHED: &str = "wait_reg_unmatched";
+    /// A WAIT_REG_MEM whose memory-space field (control bits 5:4) is neither register (0) nor memory (1): the packet is not
+    /// carried out and the walk goes on. The values 2 and 3 are not defined by a source the port holds.
+    pub const WAIT_SPACE_UNKNOWN: &str = "wait_space_unknown";
+    /// A WAIT_REG_MEM whose operation field (control bits 7:6) is not 0 (wait only): the register write the operation adds
+    /// before or after the wait is not carried out. The wait itself is.
+    pub const WAIT_OP_UNKNOWN: &str = "wait_op_unknown";
     pub const WAIT_LABEL_UNREADABLE: &str = "wait_label_unreadable";
     /// A wait that timed out on a word some reader queue wrote earlier (another queue is late, or the value never comes).
     pub const WAIT_TIMEOUT: &str = "wait_timeout";

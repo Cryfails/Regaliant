@@ -888,7 +888,19 @@ impl Reader {
     pub(super) fn wait_reg_mem(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64) -> Flow {
         self.counts.waits += 1;
         let func = control & 7;
-        let mem = (control >> 4) & 3 == 1;
+        // Control bits 5:4 are the memory space (0 register, 1 memory; 2 and 3 are not defined here) and bits 7:6 the operation
+        // (0 wait only; 1 and 2 add a register write that the CP does around the wait, `clip_stamp_wait_write`): a space this
+        // reader does not know is refused by name instead of being read as a register, an operation is named and its register
+        // write is not carried out.
+        let space = (control >> 4) & 3;
+        if space > 1 {
+            self.skips.note(name::WAIT_SPACE_UNKNOWN);
+            return Flow::Next;
+        }
+        if (control >> 6) & 3 != 0 {
+            self.skips.note(name::WAIT_OP_UNKNOWN);
+        }
+        let mem = space == 1;
         if !mem {
             let v = self.regs.by_addr(a as u32) as u64;
             if !compare(func, v & mask, reference & mask) {

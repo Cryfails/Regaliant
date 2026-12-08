@@ -1981,6 +1981,42 @@ mod seam_consumer {
         }
     }
 
+    /// A scalar load through a buffer V# that checks no offset (`s_buffer_load_dword`: it uses only the V#'s base, stride and record count,
+    /// RDNA2 ISA 7.2.1) is read by address like the vector access: the dispatch binds the arena run behind the base and the ring is pushed;
+    /// the translation names a lane past the run (`buffer_unchecked_out_of_extent`). Without the ring the V# keeps its refusal.
+    #[test]
+    fn a_scalar_load_through_an_unchecked_v_sharp_runs_by_address_with_the_ring_and_is_refused_without_it() {
+        // s_buffer_load_dword s0, s[4:7], s2 ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
+        let words = vec![0xF420_0002, 0x0400_0000, 0xBF8C_C07F, 0xBF81_0000];
+        let p = hash_of(&words);
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert!(plan.errors.is_empty() && plan.resources.len() == 1 && rdna::translate::maybe_unchecked_buffer(&plan.resources[0]), "{:?} {:?}", plan.errors, plan.resources);
+        let kind_at = (rdna::translate::addr_info_offset(&plan) + rdna::translate::ADDR_HEADER_DWORDS + 4) as usize;
+        let run = |oob: u32, ring: u64| {
+            let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, raw_buffer())], 1);
+            let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+            r.set(Space::Sh, REG_RSRC2, rsrc2);
+            let mut v = vsharp(BUFFER, 16);
+            v[3] = oob << 28;
+            for (i, w) in v.iter().enumerate() {
+                r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+            }
+            t.ring = ring;
+            let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), p, &r);
+            let g = t.gpu.lock();
+            let entry = g.blocks.first().map(|b| (b[kind_at], b[kind_at - 2]));
+            (verdict, entry)
+        };
+        for oob in [1, 2] {
+            // The run behind the base (8192 bytes: the memory's end), not the 16 the V# states or 128 it counts.
+            assert_eq!(run(oob, 0xA000_0000), (Verdict::Done, Some((rdna::translate::ADDR_RANGE_UNCHECKED, 0x2000))), "oob {oob}");
+            assert_eq!(run(oob, 0).0, Verdict::Skip(crate::gpu::native_frame::draw::refusal::BUFFER_UNBOUNDED), "oob {oob}");
+        }
+        assert_eq!(run(3, 0xA000_0000), (Verdict::Done, Some((0, 16))));
+    }
+
     #[test]
     fn a_plain_program_never_touches_the_table() {
         // The case that must change nothing: the plain form pushes its views, binds no table and pushes no ring.

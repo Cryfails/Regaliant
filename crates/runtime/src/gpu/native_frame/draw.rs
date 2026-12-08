@@ -2516,7 +2516,11 @@ impl DrawLane {
         let pair = match prepared {
             Some(p) => Some(p),
             None if refusal_name == refusal::STAGE_PREPARE_FAILED => None,
-            None => match self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
+            None => match {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::Prepare);
+                self.stages.prepare(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) })
+            } {
                 Ok(p) => {
                     fresh = p;
                     Some(&fresh)
@@ -2527,14 +2531,24 @@ impl DrawLane {
         let mut unknown = None;
         match pair {
             Some(p) => {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::StageWrites);
                 note_stage_writes(&p.vertex, cx, &mut unknown);
                 if let Some(px) = &p.pixel {
                     note_stage_writes(px, cx, &mut unknown);
                 }
             }
-            None => self.note_code_writes(at, c, cx, &mut unknown),
+            None => {
+                #[cfg(feature = "live5-timing")]
+                let _t = super::live5time::part(super::live5time::Part::CodeWrites);
+                self.note_code_writes(at, c, cx, &mut unknown)
+            }
         }
-        note_target_writes(c.regs, cx, &mut unknown, rect);
+        {
+            #[cfg(feature = "live5-timing")]
+            let _t = super::live5time::part(super::live5time::Part::TargetWrites);
+            note_target_writes(c.regs, cx, &mut unknown, rect);
+        }
         // One command, one unknown: the first thing about it that cannot be bounded.
         if let Some(why) = unknown {
             cx.unrun.raise(why);
@@ -4170,6 +4184,11 @@ fn place_buffer(
 }
 
 impl DrawConsumer for DrawLane {
+    #[cfg(feature = "live5-timing")]
+    fn not_run(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        DrawLane::not_run(self, at, c, cx, name_live_not_run())
+    }
+
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
         self.stood.clear();
         let mut prepared = None;
@@ -4293,3 +4312,8 @@ pub mod reads;
 mod survey;
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "live5-timing")]
+fn name_live_not_run() -> &'static str {
+    super::live::name::LIVE_DRAW_NOT_RUN
+}

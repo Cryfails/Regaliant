@@ -552,6 +552,8 @@ impl Unrun {
     /// Every command that noted a range meeting `r` (buffer or image), lowest first, once each. The commands that raised
     /// an unknown writer (`unknown_cmds`) are not in it: they may have written anywhere.
     pub fn roots(&self, r: GuestRange) -> Vec<u64> {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Roots);
         let end = r.base.saturating_add(r.len);
         let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).collect();
         v.sort_unstable();
@@ -573,6 +575,8 @@ impl Unrun {
 
     /// A skipped command wrote (would have written) this buffer range.
     pub fn note(&mut self, r: GuestRange) {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Note);
         let end = r.base.saturating_add(r.len);
         self.ranges.add(r.base, end);
         self.log.push((r.base, end, self.cmd, false));
@@ -580,6 +584,8 @@ impl Unrun {
 
     /// A skipped command would have written this image's memory.
     pub fn note_image(&mut self, r: GuestRange) {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Note);
         let end = r.base.saturating_add(r.len);
         self.images.add(r.base, end);
         self.log.push((r.base, end, self.cmd, true));
@@ -588,6 +594,8 @@ impl Unrun {
     /// The first command (the lowest number) that noted a range meeting `r`, buffer or image, if any. `Unrun::NO_CMD` when
     /// only a CP operation did.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
+        #[cfg(feature = "live5-timing")]
+        let _t = super::super::live5time::part(super::super::live5time::Part::Writer);
         let end = r.base.saturating_add(r.len);
         self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).min()
     }
@@ -1325,6 +1333,11 @@ impl<'a> Ctx<'a> {
 /// A skipped draw names its hole (address and screen area) and returns the verdict for the rows.
 pub trait DrawConsumer {
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict;
+    /// Research build (`live5-timing`): the draw as the live engine treats it (not run, its writes noted).
+    #[cfg(feature = "live5-timing")]
+    fn not_run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+        Verdict::Skip("live_draw_not_run")
+    }
     /// Ends an open rendering instance. The walk calls it before anything it records itself (a CP op, a read
     /// back, a dispatch, the final copy); the next draw begins rendering again.
     fn close(&mut self, cx: &mut Ctx<'_>);

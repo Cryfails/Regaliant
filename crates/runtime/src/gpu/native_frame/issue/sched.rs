@@ -600,7 +600,20 @@ impl CommandHook for Hook {
         if let Some(n) = w.unrun.notes.as_mut() {
             n.insert(at.cmd(), CmdNote { order: n.len() as u64, kind: "draw", packet: at.packet, ..CmdNote::default() });
         }
+        #[cfg(not(feature = "live5-timing"))]
         let v = w.with_ctx(|cx, draw, _| draw.draw(&at, c, cx));
+        #[cfg(feature = "live5-timing")]
+        let v = w.with_ctx(|cx, draw, _| {
+            if !super::super::live5time::on() {
+                return draw.draw(&at, c, cx);
+            }
+            let log = std::cell::Cell::new(0);
+            super::super::live5time::timed(false, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
+                let v = draw.not_run(&at, c, cx);
+                log.set(cx.unrun.book().map_or(0, |u| u.log.len()));
+                v
+            })
+        });
         let tainted = w.unrun.taint.is_tainted(at.cmd());
         note_verdict(&mut w.unrun, at.cmd(), &v, tainted);
         if tainted && v == Verdict::Done {
@@ -634,6 +647,15 @@ impl DispatchSink for DispatchAdapter {
         let v = w.with_ctx(|cx, draw, dispatch| {
             draw.close(cx);
             // A skipped dispatch notes the ranges it would have written (the consumer's duty, see `Unrun`).
+            #[cfg(feature = "live5-timing")]
+            if super::super::live5time::on() {
+                let log = std::cell::Cell::new(0);
+                return super::super::live5time::timed(true, || log.get(), |v: &Verdict| match v { Verdict::Skip(n) | Verdict::SkipDetail(n, _) => *n, Verdict::Done => "done" }, || {
+                    let v = dispatch.dispatch(at, d, program, regs, cx);
+                    log.set(cx.unrun.book().map_or(0, |u| u.log.len()));
+                    v
+                });
+            }
             dispatch.dispatch(at, d, program, regs, cx)
         });
         let tainted = w.unrun.taint.is_tainted(at.cmd());

@@ -64,6 +64,8 @@ pub mod targets;
 pub mod trace;
 pub(crate) mod worker;
 pub mod wwprobe;
+#[cfg(feature = "live5-timing")]
+pub mod live5time;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};

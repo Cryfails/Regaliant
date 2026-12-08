@@ -362,6 +362,11 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
         let native = native?;
+        #[cfg(feature = "live5-timing")]
+        if super::live5time::on() {
+            let f = a.out.join(format!("live5-timing-{i}.txt"));
+            std::fs::write(&f, super::live5time::report()).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));

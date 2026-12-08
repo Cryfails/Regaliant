@@ -939,6 +939,8 @@ pub struct DumpFacts {
     pub removals: Vec<String>,
     /// The reads of the image this frame that named its contents unproven, with the ledger rows each met.
     pub checks: Vec<String>,
+    /// Every image whose contents a read named unproven this frame: (base, first name, reads, the first commands).
+    pub named_by_image: Vec<(u64, String, u32, Vec<u64>)>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }

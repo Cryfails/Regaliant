@@ -1554,6 +1554,8 @@ struct WriteLedger {
     removals: BTreeMap<u64, Vec<String>>,
     /// With `log_on`: the reads (`unproven_contents`) of a base that named its contents unproven, by base, with the rows they met.
     checks: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
+    /// With `log_on`: every image (by base) whose contents a read named unproven this frame: (name) -> (reads, first command, the commands, first 40).
+    named_by_image: std::cell::RefCell<BTreeMap<u64, (&'static str, u32, Vec<u64>)>>,
     /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
     reads: BTreeMap<u64, BTreeSet<u64>>,
 }
@@ -1638,6 +1640,14 @@ impl WriteLedger {
         let Some((name, level, refused)) = res else { return };
         if !self.log_on {
             return;
+        }
+        {
+            let mut n = self.named_by_image.borrow_mut();
+            let e = n.entry(image).or_insert((name, 0, Vec::new()));
+            e.1 += 1;
+            if e.2.len() < 40 && e.2.last() != Some(&self.cmd) {
+                e.2.push(self.cmd);
+            }
         }
         let rows = |it: Vec<(u64, u32, u32)>| it.iter().take(8).map(|k| format!("L{}A{}", k.1, k.2)).collect::<Vec<_>>().join(",");
         let rec: Vec<(u64, u32, u32)> = self.recorded.range((image, 0, 0)..=(image, u32::MAX, u32::MAX)).copied().collect();
@@ -4909,6 +4919,7 @@ impl ImageStore for NativeImages {
             first_refused_any: self.ledger.first_refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).next().map(|(k, c)| (*k, *c)),
             removals: self.ledger.removals.get(&base).cloned().unwrap_or_default(),
             checks: self.ledger.checks.borrow().get(&base).cloned().unwrap_or_default(),
+            named_by_image: self.ledger.named_by_image.borrow().iter().map(|(b, (n, c, v))| (*b, n.to_string(), *c, v.clone())).collect(),
             start_holes: e.pending.clone(),
         })
     }

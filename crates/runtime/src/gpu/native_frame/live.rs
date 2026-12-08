@@ -71,6 +71,19 @@ pub mod name {
     pub const UNKNOWN_WRITER: &str = "unknown_writer";
     /// A hook's catch-up did not finish: a queue's reader had not taken every submission the game made before the read, within `gpu_stall`.
     pub const READBACK_READER_BEHIND: &str = "readback_reader_behind";
+    /// A STOP's chain ended at a reader of a surface or range whose writer the live host never booked (no refused or skipped command
+    /// is known to have fetched the surface for writing, or the book dropped it): a named gap, with the surface base.
+    pub const WRITER_UNBOOKED: &str = "writer_unbooked";
+    /// A STOP's chain ended at a writer that left the refused-command ring (the ring keeps the newest `RING_CAP`).
+    pub const WRITER_EVICTED: &str = "writer_evicted";
+    /// A STOP's chain ended at a surface whose booked writer was replaced by a later command's (the book keeps the newest per surface).
+    pub const WRITER_OVERWRITTEN: &str = "writer_overwritten";
+    /// A STOP's chain ended at a refused reader that names no writer (nothing the books hold covers what it read).
+    pub const WRITER_UNLINKED: &str = "writer_unlinked";
+    /// A STOP's chain came back to a command it had already named.
+    pub const WRITER_CYCLE: &str = "writer_cycle";
+    /// A STOP's chain was cut at `MAX_CHAIN` steps.
+    pub const WRITER_CHAIN_LIMIT: &str = "writer_chain_limit";
 }
 
 /// The shader store root (`DS_NATIVE_STORE`): live consumers are installed only when it is set to a non-empty value.
@@ -864,6 +877,36 @@ static HOLE_LINES: AtomicU64 = AtomicU64::new(0);
 /// The most hole lines written to the log in a process (the counts by name are kept without a limit).
 const HOLE_LINES_MAX: u64 = 80;
 
+/// The holes raised past the line cap, by name, since the last gfx flip (a leaf lock, touched only past the cap): each flip prints one
+/// totals line for them (`HoleTotals::take_line`), so a boot's holes are not lost behind the first lines.
+struct HoleTotals(Mutex<BTreeMap<&'static str, u64>>);
+
+static TOTALS: HoleTotals = HoleTotals(Mutex::new(BTreeMap::new()));
+
+impl HoleTotals {
+    fn note(&self, name: &'static str) {
+        *self.0.lock().entry(name).or_insert(0) += 1;
+    }
+
+    /// The totals line of the holes noted since the last call (None: none were), and forgets them.
+    fn take_line(&self, flip: u64) -> Option<String> {
+        let m = std::mem::take(&mut *self.0.lock());
+        if m.is_empty() {
+            return None;
+        }
+        Some(format!("NFRAME LIVE holes flip {flip} {}", m.iter().map(|(n, c)| format!("{n}={c}")).collect::<Vec<_>>().join(" ")))
+    }
+}
+
+/// Whether a hole gets its own log line (one of the first `max`); a later one is counted in `totals` by name instead.
+fn hole_line_wanted(lines: &AtomicU64, max: u64, totals: &HoleTotals, name: &'static str) -> bool {
+    if lines.fetch_add(1, Ordering::Relaxed) < max {
+        return true;
+    }
+    totals.note(name);
+    false
+}
+
 impl HoleLog {
     pub fn note(&mut self, name: &'static str, n: u64) {
         *self.counts.entry(name).or_insert(0) += n;
@@ -874,9 +917,18 @@ impl HoleLog {
     }
 }
 
-/// The seam's hole sink of a queue's consumers (one per consumer call): the queue's hole log, and the first hole the call raised
-/// (its name and detail: what the refused-command ring keeps of the command).
-pub struct LiveHoles(Arc<Mutex<HoleLog>>, Option<(String, Option<u32>)>);
+/// The first hole a consumer call raised: what the refused-command ring keeps of the command (its name and detail), and the address
+/// the hole is about (a surface base for an image reader, a range base or the packet for a memory reader) with the surface its area names.
+#[derive(Clone, Copy, Debug)]
+pub struct First {
+    pub name: &'static str,
+    pub detail: Option<u32>,
+    pub addr: u64,
+    pub surface: u64,
+}
+
+/// The seam's hole sink of a queue's consumers (one per consumer call): the queue's hole log, and the first hole the call raised.
+pub struct LiveHoles(Arc<Mutex<HoleLog>>, Option<First>);
 
 impl LiveHoles {
     fn new(log: Arc<Mutex<HoleLog>>) -> LiveHoles {
@@ -886,13 +938,14 @@ impl LiveHoles {
 
 impl HoleSink for LiveHoles {
     fn hole(&mut self, h: Hole) {
-        if HOLE_LINES.fetch_add(1, Ordering::Relaxed) < HOLE_LINES_MAX {
+        let name = intern(&h.name);
+        if hole_line_wanted(&HOLE_LINES, HOLE_LINES_MAX, &TOTALS, name) {
             crate::info!("NFRAME LIVE {h}");
         }
         if self.1.is_none() {
-            self.1 = Some((h.name.clone(), h.detail));
+            self.1 = Some(First { name, detail: h.detail, addr: h.addr, surface: h.area.as_ref().map_or(h.addr, |a| a.surface) });
         }
-        self.0.lock().note(intern(&h.name), 1);
+        self.0.lock().note(name, 1);
     }
 
     /// The live engine keeps no report of a refused command's other reasons (`also` is dropped), so its commands are not surveyed.
@@ -922,6 +975,8 @@ struct Inner {
     draw: Box<dyn DrawSkip>,
     /// How much of the unrun book the word book has been given (`LiveShared::feed`).
     fed: Fed,
+    /// The surface bases the last call fetched for writing or would have written (`ImageStore::take_attempted`; one buffer, reused).
+    attempts: Vec<u64>,
 }
 
 /// The part of the unrun book already copied to the word book: the log's length and the unknown count.
@@ -957,10 +1012,24 @@ pub struct LiveShared {
 struct Fed2 {
     stamp: u64,
     cause: Option<&'static str>,
+    /// The first range the call's commands would have written (start, end) and how many ranges the call added to the unrun book.
+    would: Option<(u64, u64)>,
+    ranges: u32,
+}
+
+/// Where a refused reader's input came from: the command the live host's books name as the one that would have written it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// A note on the word book (a refused or skipped command's would-write range): the record sequence of the note, a ring entry.
+    Rseq(u64),
+    /// The newest command that fetched the surface at `base` for writing without it being recorded (the book of surfaces), by its booking `id`.
+    Image { base: u64, id: u64 },
+    /// An input no refused or skipped command is known to have written (`name::WRITER_UNBOOKED`): the address the reader named.
+    Unbooked { addr: u64 },
 }
 
 /// One command the engine refused or skipped, with what a STOP line says of it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Refused {
     /// The queue's spine slot, and the game queue id and packet counter of the command (`At`); a CP operation has no command
     /// (`Unrun::NO_CMD`), its queue id is `CP_QUEUE`.
@@ -971,8 +1040,76 @@ pub struct Refused {
     /// The registered content hash of the dispatch's program (0: none, a draw or a CP operation).
     pub program: u64,
     /// The refusal's name (the first hole the command raised), and its detail (the first command that noted a write of what it read).
-    pub name: String,
+    pub name: &'static str,
     pub detail: Option<u32>,
+    /// A booking number, unique per booked command (0: not booked).
+    pub id: u64,
+    /// The address of the first hole (a surface base, a range base, or the packet), and the gfx flip count when the command was booked.
+    pub addr: u64,
+    pub flip: u64,
+    /// The command that wrote what this one read, when the name is a reader's (`is_reader`): resolved when the command was refused.
+    pub writer: Option<Link>,
+    /// The first range the command would have written (start, end), and how many ranges it added to the unrun book.
+    pub would: Option<(u64, u64)>,
+    pub ranges: u32,
+}
+
+/// Reader refusals whose writer was looked for (`LiveShared::book`) and the nanoseconds the look and the booking of those took.
+static LINKS: AtomicU64 = AtomicU64::new(0);
+static LINK_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Most steps a STOP's chain takes.
+const MAX_CHAIN: usize = 32;
+/// Most surfaces the book of writers keeps (the oldest address goes first past it).
+const IMG_CAP: usize = 1 << 15;
+
+/// Names of a refusal that read something a refused or skipped command was to write: its writer is looked for (memory ranges on the word
+/// book, surfaces on the book of writers). Anything else is a root: the command is refused for its own reason.
+fn is_reader(n: &str) -> bool {
+    is_image_reader(n) || is_memory_reader(n)
+}
+
+fn is_image_reader(n: &str) -> bool {
+    n == hole::READ_BEFORE_WRITE || n == hole::IMAGE_CONTENTS_UNPROVEN || n == super::images::name::CARRY_INCOMPLETE || n == super::images::name::TEXTURE_VIEW_UNFILLED
+}
+
+fn is_memory_reader(n: &str) -> bool {
+    // ("index_unrun_writer" is the draw lane's own name for an index range; the draw lane's constant is private to it.)
+    n == refusal::UNRUN_WRITER_READ || n == refusal::INDIRECT_ARGS_UNRUN_WRITER || n == "index_unrun_writer"
+}
+
+/// How a STOP's chain ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The last command is refused for a reason of its own (not a reader's name): the root.
+    Root,
+    Unbooked(u64),
+    Evicted,
+    Overwritten,
+    Unlinked,
+    Cycle,
+    Limit,
+}
+
+impl End {
+    fn text(&self) -> String {
+        match self {
+            End::Root => "root_refusal".to_string(),
+            End::Unbooked(a) => format!("{} {a:#x}", name::WRITER_UNBOOKED),
+            End::Evicted => name::WRITER_EVICTED.to_string(),
+            End::Overwritten => name::WRITER_OVERWRITTEN.to_string(),
+            End::Unlinked => name::WRITER_UNLINKED.to_string(),
+            End::Cycle => name::WRITER_CYCLE.to_string(),
+            End::Limit => name::WRITER_CHAIN_LIMIT.to_string(),
+        }
+    }
+}
+
+/// The commands a STOP's chain names, the one it started at first, and how it ended.
+#[derive(Clone, Debug)]
+pub struct Walk {
+    pub steps: Vec<Refused>,
+    pub end: End,
 }
 
 /// The queue id a CP operation's ring entry carries (not a game queue).
@@ -985,6 +1122,11 @@ const RING_CAP: usize = 1 << 16;
 pub struct RefusedRing {
     by_rseq: BTreeMap<u64, Refused>,
     by_cmd: HashMap<(usize, u64), u64>,
+    /// The newest command that fetched each surface (by base) for writing, or would have written it, with no write recorded by the
+    /// call: what a reader of the surface names as its writer. Bounded by `IMG_CAP`.
+    img: BTreeMap<u64, Refused>,
+    next_id: u64,
+    img_dropped: u64,
 }
 
 impl RefusedRing {
@@ -1004,29 +1146,76 @@ impl RefusedRing {
         self.by_rseq.get(&rseq)
     }
 
-    /// The command a refusal leads back to: a refusal that read what an earlier refused command wrote (`unrun_writer_read`, its
-    /// detail the first command that noted a write of the range) is followed to that command, until one has a refusal of its own.
-    /// (Number of steps taken, the root.) A detail that names no command in the ring ends the chain at the command that carries it.
-    pub fn root<'a>(&'a self, r: &'a Refused) -> (usize, &'a Refused) {
-        let mut cur = r;
-        let mut steps = 0;
-        while steps < 32 && cur.name == super::compute::refusal::UNRUN_WRITER_READ {
-            // (The live engine numbers a command by its queue's packet number alone: the same queue's command first, else any queue's. A
-            // search of the map is for a STOP, once.)
-            let Some(next) = cur.detail.and_then(|d| {
-                let d = u64::from(d);
-                let rs = self.by_cmd.get(&(cur.slot, d)).or_else(|| self.by_cmd.iter().find(|e| e.0.1 == d).map(|e| e.1));
-                rs.and_then(|rs| self.by_rseq.get(rs))
-            }) else {
-                break;
-            };
-            if std::ptr::eq(next, cur) {
-                break;
+    /// (Ring entries, surfaces in the book of writers, surfaces dropped from it for want of room.)
+    fn sizes(&self) -> (usize, usize, u64) {
+        (self.by_rseq.len(), self.img.len(), self.img_dropped)
+    }
+
+    /// Books a refused or skipped command: a ring entry under `rseq` when it made notes on the word book, and the book of surfaces for
+    /// each of `bases` (the surfaces it fetched for writing or would have written). Gives the command its booking number.
+    fn book(&mut self, rseq: Option<u64>, mut r: Refused, bases: &[u64]) {
+        self.next_id += 1;
+        r.id = self.next_id;
+        for &b in bases {
+            if self.img.len() >= IMG_CAP && !self.img.contains_key(&b) {
+                self.img.pop_first();
+                self.img_dropped += 1;
             }
-            cur = next;
-            steps += 1;
+            self.img.insert(b, r);
         }
-        (steps, cur)
+        if let Some(rs) = rseq {
+            self.put(rs, r);
+        }
+    }
+
+    /// The booked writer of the surface at `base` (or of the surface its hole's area names): the link a reader of it carries.
+    fn image_link(&self, base: u64, surface: u64) -> Option<Link> {
+        [base, surface].into_iter().find_map(|b| self.img.get(&b).map(|e| Link::Image { base: b, id: e.id }))
+    }
+
+    /// The command a reader's link leads to (a copy), or how the chain ends.
+    fn follow(&self, cur: &Refused) -> Result<Refused, End> {
+        match cur.writer {
+            Some(Link::Unbooked { addr }) => Err(End::Unbooked(addr)),
+            Some(Link::Rseq(rs)) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
+            Some(Link::Image { base, id }) => match self.img.get(&base) {
+                Some(e) if e.id == id => Ok(*e),
+                _ => Err(End::Overwritten),
+            },
+            // (No link: a reader that named no writer by address. The detail, when it names a command, is the first command that noted a
+            // write of the range; the live engine numbers a command by its queue's packet counter alone, so the same queue's command first,
+            // else any queue's.)
+            None => {
+                if cur.name != refusal::UNRUN_WRITER_READ {
+                    return Err(End::Unlinked);
+                }
+                let d = cur.detail.map(u64::from).ok_or(End::Unlinked)?;
+                let rs = self.by_cmd.get(&(cur.slot, d)).or_else(|| self.by_cmd.iter().find(|e| e.0.1 == d).map(|e| e.1)).ok_or(End::Unlinked)?;
+                self.by_rseq.get(rs).copied().ok_or(End::Evicted)
+            }
+        }
+    }
+
+    /// The chain a refusal leads back through: every reader name is followed to the command that wrote its input, with a visited list
+    /// and at most `MAX_CHAIN` steps, until a command refused for its own reason (the root) or a named end.
+    pub fn walk(&self, r: &Refused) -> Walk {
+        let mut steps = vec![*r];
+        let same = |a: &Refused, b: &Refused| a.id == b.id && a.slot == b.slot && a.queue == b.queue && a.seq == b.seq && a.packet == b.packet && a.name == b.name;
+        let end = loop {
+            let cur = steps[steps.len() - 1];
+            if !is_reader(cur.name) {
+                break End::Root;
+            }
+            if steps.len() > MAX_CHAIN {
+                break End::Limit;
+            }
+            match self.follow(&cur) {
+                Ok(next) if steps.iter().any(|s| same(s, &next)) => break End::Cycle,
+                Ok(next) => steps.push(next),
+                Err(e) => break e,
+            }
+        };
+        Walk { steps, end }
     }
 }
 
@@ -1120,7 +1309,7 @@ static COPY_WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
         let words = arena.words.clone();
-        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words, ring: Mutex::new(RefusedRing::default()) })
+        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default(), attempts: Vec::new() })), epochs: Mutex::new(Epochs::default()), words, ring: Mutex::new(RefusedRing::default()) })
     }
 
     /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
@@ -1198,9 +1387,11 @@ impl LiveShared {
             cause = unrun.why.iter().find(|&(k, v)| fed.why.get(k) != Some(v)).map(|(k, _)| *k);
             fed.why = unrun.why.clone();
         }
+        let new = &unrun.log[fed.log.min(unrun.log.len())..];
+        let (would, ranges) = (new.first().map(|&(s, e, _, _)| (s, e)), new.len().min(u32::MAX as usize) as u32);
         fed.log = unrun.log.len();
         fed.unknown = unrun.unknown;
-        Some(Fed2 { stamp, cause })
+        Some(Fed2 { stamp, cause, would, ranges })
     }
 
     /// Native writes made outside a consumer call (CP words, copies and fills the queue recorded) cut the notes they cover at once. A
@@ -1213,17 +1404,60 @@ impl LiveShared {
         }
     }
 
-    /// The command that made the notes stamped `stamp`, for a STOP to name. `first`: the first hole it raised (name, detail), if any;
-    /// `fallback` names it when it raised none.
-    fn ring_put(&self, fed: Fed2, slot: usize, at: Option<&At>, program: u64, first: Option<&(String, Option<u32>)>, fallback: &str) {
-        let stamp = fed.stamp;
+    /// Books the command a consumer call was (the world lock held, after the call): the ring entry for the notes it made on the word book
+    /// (keyed by the stamp of `feed`), the book of surfaces for each surface it fetched for writing or would have written (`skipped`: the
+    /// command did not run, or raised a hole), and the writer link of a reader refusal (`link_for`). `first`: the first hole it raised
+    /// (name, detail, address), if any; `fallback` names it when it raised none. A call that ran and made no note books nothing: the
+    /// cost is `feed`'s two compares and one drain of the store's (empty) list. A refused call costs one lookup of the word book and one of
+    /// the book of surfaces for a reader, and one insert per surface.
+    #[allow(clippy::too_many_arguments)]
+    fn book(&self, g: &mut Guarded, slot: usize, spine: &Spine, at: Option<&At>, program: u64, first: Option<First>, fallback: &'static str, skipped: bool) {
+        let refused = skipped || first.is_some();
+        // A reader's input is looked up on the word book before this call's own notes go on it (`feed`): the call may write what it read,
+        // and its own note must not be named as the writer of its input. (Leaf lock, one read.)
+        let reader = refused && first.is_some_and(|f| is_reader(f.name));
+        let t = reader.then(std::time::Instant::now);
+        let mem = if reader { first.and_then(|f| self.words.look(f.addr, 4).refused) } else { None };
+        let fed = self.feed(g, slot, spine);
+        let Inner { images, attempts, .. } = &mut g.0;
+        images.take_attempted(attempts);
+        if fed.is_none() && !(refused && !attempts.is_empty()) {
+            return;
+        }
         // (The name: the first hole the command raised; else the cause of the unknown writer it raised; else what the caller calls it.)
-        let (name, detail) = first.map_or((fed.cause.unwrap_or(fallback).to_string(), None), |(n, d)| (n.clone(), *d));
-        let r = match at {
-            Some(at) => Refused { slot, queue: at.queue, seq: at.seq, packet: at.packet, program, name, detail },
-            None => Refused { slot, queue: CP_QUEUE, seq: Unrun::NO_CMD, packet: 0, program: 0, name, detail },
+        let (name, detail, addr) = first.map_or((fed.and_then(|f| f.cause).unwrap_or(fallback), None, 0), |f| (f.name, f.detail, f.addr));
+        let (queue, seq, packet) = at.map_or((CP_QUEUE, Unrun::NO_CMD, 0), |a| (a.queue, a.seq, a.packet));
+        let mut r = Refused {
+            slot,
+            queue,
+            seq,
+            packet,
+            program,
+            name,
+            detail,
+            id: 0,
+            addr,
+            flip: crate::gpu::FRAMES.load(Ordering::Relaxed),
+            writer: None,
+            would: fed.and_then(|f| f.would),
+            ranges: fed.map_or(0, |f| f.ranges),
         };
-        self.ring.lock().put(stamp, r);
+        let bases: &[u64] = if refused { attempts.as_slice() } else { &[] };
+        let mut ring = self.ring.lock();
+        if let (true, Some(f)) = (reader, first) {
+            r.writer = if is_image_reader(name) {
+                ring.image_link(f.addr, f.surface).or(mem.map(|(rs, _)| Link::Rseq(rs))).or(Some(Link::Unbooked { addr: f.addr }))
+            } else if is_memory_reader(name) {
+                mem.map(|(rs, _)| Link::Rseq(rs))
+            } else {
+                None
+            };
+        }
+        ring.book(fed.map(|f| f.stamp), r, bases);
+        if let Some(t) = t {
+            LINKS.fetch_add(1, Ordering::Relaxed);
+            LINK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
 
     /// The gfx queue's flip ends an epoch: the bindless table records into the next one, and the slots released in epochs every queue has
@@ -1272,13 +1506,11 @@ impl LiveShared {
     }
 
     /// Notes a range the stream does not hold on the book (a CP operation that was not recorded).
-    fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine, why: &str) {
+    fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine, why: &'static str) {
         let mut g = self.inner.lock();
         g.0.unrun.cmd = Unrun::NO_CMD;
         g.0.unrun.note(r);
-        if let Some(fed) = self.feed(&mut g, slot, spine) {
-            self.ring_put(fed, slot, None, 0, None, why);
-        }
+        self.book(&mut g, slot, spine, None, 0, None, why, true);
     }
 
     /// A CP copy of `src` to `dst` was recorded. A source that a refused or skipped command is known to have written holds
@@ -1301,9 +1533,7 @@ impl LiveShared {
         }
         g.0.unrun.cmd = Unrun::NO_CMD;
         g.0.unrun.note(dst);
-        if let Some(fed) = self.feed(&mut g, slot, spine) {
-            self.ring_put(fed, slot, None, 0, None, "cp_copy_of_unrun_source");
-        }
+        self.book(&mut g, slot, spine, None, 0, None, "cp_copy_of_unrun_source", true);
     }
 }
 
@@ -1422,6 +1652,10 @@ impl LiveCp for LiveQueue {
         }
         if self.gfx {
             self.shared.end_epoch(&self.spine);
+            // Holes past the line cap: one totals line per flip (a lock of the leaf map and nothing else when there were none).
+            if let Some(line) = TOTALS.take_line(crate::gpu::FRAMES.load(Ordering::Relaxed)) {
+                crate::info!("{line}");
+            }
         }
         // The counted write-watch probe (off unless DS_LIVE_WW_PROBE=1): one cached bool read per flip when off.
         if self.gfx && super::wwprobe::on() {
@@ -1465,9 +1699,11 @@ impl DispatchSink for LiveDispatch {
         // named hole; nothing is read back.)
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         let verdict = self.consumer.dispatch(at, d, program, regs, &mut cx);
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
-            sh.ring_put(fed, self.slot, Some(at), program, holes.1.as_ref(), "dispatch_not_run");
-        }
+        let (skipped, why) = match &verdict {
+            Verdict::Done => (false, "dispatch_not_run"),
+            Verdict::Skip(n) | Verdict::SkipDetail(n, _) => (true, *n),
+        };
+        sh.book(&mut g, self.slot, &self.spine, Some(at), program, holes.1, why, skipped);
         verdict
     }
 
@@ -1480,9 +1716,7 @@ impl DispatchSink for LiveDispatch {
         let mut holes = LiveHoles::new(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         self.consumer.skipped_before(at, addr, regs, why, &mut cx);
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
-            sh.ring_put(fed, self.slot, Some(at), 0, holes.1.as_ref(), why);
-        }
+        sh.book(&mut g, self.slot, &self.spine, Some(at), 0, holes.1, why, true);
     }
 }
 
@@ -1511,9 +1745,7 @@ impl CommandHook for LiveDraws {
         let mut holes = LiveHoles::new(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         draw.skip(&at, c, &mut cx, name::LIVE_DRAW_NOT_RUN);
-        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
-            sh.ring_put(fed, self.slot, Some(&at), 0, holes.1.as_ref(), name::LIVE_DRAW_NOT_RUN);
-        }
+        sh.book(&mut g, self.slot, &self.spine, Some(&at), 0, holes.1, name::LIVE_DRAW_NOT_RUN, true);
     }
 }
 
@@ -2119,27 +2351,35 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
         let d = r.detail.map_or(String::new(), |d| format!(" detail {d}"));
         (q, program, format!("{}{d}", r.name))
     };
-    let (detail, writer, program, refusal, root) = match *wait {
+    // One step of the chain: the command, the address of its hole, the flip it was booked at, the first range it would have written.
+    let step = |r: &Refused| {
+        let (q, program, refusal) = describe(r);
+        let would = r.would.map_or(String::new(), |(s, e)| format!(" would {s:#x}+{:#x} x{}", e.saturating_sub(s), r.ranges));
+        format!("{q} program {program} {refusal} addr {:#x} flip {}{would}", r.addr, r.flip)
+    };
+    let chain = |w: &Walk| format!("{} end {}", w.steps.iter().map(&step).collect::<Vec<_>>().join(" > "), w.end.text());
+    let (detail, writer, program, refusal, root, chain) = match *wait {
         Wait::UnrunWriter { rseq, slot } => match ring.get(rseq) {
             Some(r) => {
                 let (q, program, refusal) = describe(r);
-                let (steps, root) = ring.root(r);
+                let w = ring.walk(r);
+                let root = w.steps.last().unwrap_or(r);
                 let (rq, rprogram, rrefusal) = describe(root);
-                ("none".to_string(), q, program, refusal, format!("{rq} program {rprogram} {rrefusal} (after {steps} steps)"))
+                ("none".to_string(), q, program, refusal, format!("{rq} program {rprogram} {rrefusal} (after {} steps)", w.steps.len() - 1), chain(&w))
             }
-            None => ("none".to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into()),
+            None => ("none".to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into(), "none".into()),
         },
         Wait::UnknownWriter { rseq, slot } => match ring.get(rseq) {
             Some(r) => {
                 let (q, program, refusal) = describe(r);
-                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, "unknown".into())
+                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, "unknown".into(), chain(&ring.walk(r)))
             }
-            None => (name::UNKNOWN_WRITER.to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into()),
+            None => (name::UNKNOWN_WRITER.to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into(), "none".into()),
         },
-        _ => ("none".into(), "none".into(), "none".into(), "none".into(), "none".into()),
+        _ => ("none".into(), "none".into(), "none".into(), "none".into(), "none".into(), "none".into()),
     };
     format!(
-        "NFRAME LIVE STOP {nm} site eboot+{site:#x} range {start:#x}+{len:#x} detail {detail} writer {writer} program {program} refusal {refusal} root {root} flip {flip}"
+        "NFRAME LIVE STOP {nm} site eboot+{site:#x} range {start:#x}+{len:#x} detail {detail} writer {writer} program {program} refusal {refusal} root {root} chain {chain} flip {flip}"
     )
 }
 
@@ -2184,8 +2424,10 @@ pub fn row() -> Option<String> {
     let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
     let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
+    let (ring_n, img_n, img_dropped) = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or((0, 0, 0), |g| g.shared.ring.lock().sizes());
+    let writers = format!(" writer_links={} writer_link_ms={} refused_ring={ring_n} writer_book={img_n} writer_book_dropped={img_dropped}", LINKS.load(Ordering::Relaxed), LINK_NS.load(Ordering::Relaxed) / 1_000_000);
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe)
+    HOOKS.get().map(|h| h.row() + &misses + &writers + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2234,6 +2476,8 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
+    // The live host books the command behind each refused or skipped write of a surface (`LiveShared::book`).
+    ImageStore::track_writers(&mut images);
     GONE_ON.store(true, Ordering::Release);
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Box::new(draw));
     // The device side of a batch ends in a host barrier, and WRITE_DATA waits for the GPU work ahead of it.
@@ -2410,9 +2654,15 @@ mod tests {
         }
     }
 
-    struct NoImages;
+    /// An image store that holds nothing and lists, for the host's book, the surface bases a test says the next call fetched for writing.
+    struct NoImages(Arc<Mutex<Vec<u64>>>);
 
     impl ImageStore for NoImages {
+        fn track_writers(&mut self) {}
+        fn take_attempted(&mut self, out: &mut Vec<u64>) {
+            out.clear();
+            out.append(&mut self.0.lock());
+        }
         fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _w: bool) -> Result<Surface, &'static str> {
             Err("image_unresolved")
         }
@@ -2535,6 +2785,8 @@ mod tests {
         dispatch: Mutex<LiveDispatch>,
         log: Log,
         slot: usize,
+        /// The bases the next booked call fetched for writing (`NoImages`).
+        attempts: Arc<Mutex<Vec<u64>>>,
     }
 
     impl Rig {
@@ -2548,11 +2800,12 @@ mod tests {
             }
             let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
             let arena = Arc::new(LiveArena::new(host.clone(), Arc::new(OneWindow), spine.clone()));
-            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages), Box::new(NoDraw));
+            let attempts: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+            let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages(attempts.clone())), Box::new(NoDraw));
             let log: Log = Arc::new(Mutex::new(Vec::new()));
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
             let (queue, dispatch, _draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
-            Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot }
+            Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot, attempts }
         }
 
         fn buf(&self, addr: u64, len: u64) -> BufRef {
@@ -2827,7 +3080,7 @@ mod tests {
     // ---- the rule for a CPU read of GPU output (live round 12): catch up, wait, then refuse what no native write answers ----
 
     /// A queue's slot with a note over `[a, a + 0x80)` made by a refused CP operation named `why`; the note's record sequence.
-    fn note_over(r: &Rig, a: u64, why: &str) -> u64 {
+    fn note_over(r: &Rig, a: u64, why: &'static str) -> u64 {
         r.queue.shared.note_unrecorded(GuestRange { base: a, len: 0x80 }, r.slot, &r.spine, why);
         r.arena.words.look(a, 4).refused.expect("noted").0
     }
@@ -2906,6 +3159,146 @@ mod tests {
         assert!(r2.arena.words.quiet());
         assert_eq!(h2.wait_for_writers(a, 0x40), Wait::NoWriter);
         assert_eq!(h2.slow.load(Ordering::Relaxed), 0, "an empty book and no writer take no slow path");
+    }
+
+    // ---- the chain a STOP names: a reader of a surface or range is followed to the command that would have written its input ----
+
+    fn first(name: &'static str, addr: u64) -> Option<First> {
+        Some(First { name, detail: None, addr, surface: addr })
+    }
+
+    /// One consumer call booked: `bases` are what it fetched for writing, `would` the ranges it noted as written by an unrun command.
+    #[allow(clippy::too_many_arguments)]
+    fn call(r: &Rig, slot: usize, at: Option<&At>, first: Option<First>, fallback: &'static str, skipped: bool, bases: &[u64], would: &[GuestRange]) {
+        *r.attempts.lock() = bases.to_vec();
+        let mut g = r.queue.shared.inner.lock();
+        g.0.unrun.cmd = at.map_or(Unrun::NO_CMD, |a| a.seq);
+        for w in would {
+            g.0.unrun.note(*w);
+        }
+        r.queue.shared.book(&mut g, slot, &r.spine, at, 0, first, fallback, skipped);
+    }
+
+    fn stop_of(r: &Rig, hooks: &Hooks, w: u64) -> String {
+        let wait = hooks.wait_for_writers(w, 0x40);
+        assert!(matches!(wait, Wait::UnrunWriter { .. }), "{wait:?}");
+        stop_line(0xa1f560, w, 0x40, &wait, &r.queue.shared.ring.lock(), 5)
+    }
+
+    fn at(queue: u32, packet: u64, seq: u64) -> At {
+        At { queue, submit: 1, packet, seq }
+    }
+
+    #[test]
+    fn live_chain_a_reader_of_a_surface_a_skipped_draw_would_have_written_is_followed_to_the_draw() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (b, w) = (BASE + 0x8000, BASE + 0x1000);
+        // A skipped draw whose target is the surface B; then a dispatch that reads B (read_before_write) and would write W.
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x100, 4)), first(name::LIVE_DRAW_NOT_RUN, 0x100), name::LIVE_DRAW_NOT_RUN, true, &[b], &[]);
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x200, 9)), first(hole::READ_BEFORE_WRITE, b), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        // The game's CPU reads W: the STOP names the dispatch, then the draw that wrote B, a command refused for its own reason.
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains(&format!("writer q{} #9 program none refusal read_before_write", crate::gpu::GFX)), "{line}");
+        assert!(line.contains(&format!("root q{} #4 program none live_draw_not_run (after 1 steps)", crate::gpu::GFX)), "{line}");
+        assert!(line.contains(&format!("addr {b:#x}")) && line.contains(" > ") && line.contains(" would 0x") && line.contains("end root_refusal"), "{line}");
+        assert!(line.ends_with("flip 5"), "{line}");
+    }
+
+    #[test]
+    fn live_chain_a_surface_a_store_miss_dispatch_fetched_for_writing_names_that_dispatch_as_the_root() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (b, w) = (BASE + 0x8000, BASE + 0x1000);
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x300, 5)), first(hole::STORE_MISS, 0x300), "dispatch_not_run", true, &[b], &[]);
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x400, 11)), first(hole::IMAGE_CONTENTS_UNPROVEN, b), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains(&format!("root q{} #5 program none store_miss (after 1 steps)", crate::gpu::GFX)), "{line}");
+        assert!(line.contains("end root_refusal"), "{line}");
+    }
+
+    #[test]
+    fn live_chain_a_reader_of_a_surface_no_command_is_booked_for_ends_at_the_named_gap() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (b, w) = (BASE + 0x8000, BASE + 0x1000);
+        // Nothing booked a writer of B (a later write cleared it, or the book never held it): not a guess, a named end with the base.
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x400, 11)), first(hole::READ_BEFORE_WRITE, b), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains("(after 0 steps) chain ") && line.contains(&format!("end writer_unbooked {b:#x}")), "{line}");
+    }
+
+    #[test]
+    fn live_chain_a_memory_reader_follows_the_exact_queue_slot_when_two_queues_share_a_command_number() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (a, c, w) = (BASE + 0x2000, BASE + 0x3000, BASE + 0x1000);
+        // Two commands of two queues, both numbered 9, each noted a range; the reader's detail is the number alone.
+        call(&r, 0, Some(&at(1000, 0x10, 9)), first(hole::STORE_MISS, 0x10), "dispatch_not_run", true, &[], &[GuestRange { base: a, len: 0x80 }]);
+        call(&r, 1, Some(&at(1001, 0x20, 9)), first(name::LIVE_DRAW_NOT_RUN, 0x20), name::LIVE_DRAW_NOT_RUN, true, &[], &[GuestRange { base: c, len: 0x80 }]);
+        // The reader (slot 0, number 12) read C: its detail is 9, which the old search by number would give slot 0's command.
+        let f = Some(First { name: refusal::UNRUN_WRITER_READ, detail: Some(9), addr: c, surface: c });
+        call(&r, 0, Some(&at(1000, 0x30, 12)), f, "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains("root q1001 #9 program none live_draw_not_run (after 1 steps)"), "{line}");
+    }
+
+    #[test]
+    fn live_chain_ends_are_named_for_an_evicted_writer_an_overwritten_one_a_cycle_a_long_chain_and_an_empty_ring() {
+        let rf = |n: &'static str, id: u64, writer: Option<Link>| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: n, detail: None, id, addr: 0x1000, flip: 1, writer, would: None, ranges: 0 };
+        let mut ring = RefusedRing::default();
+        // A writer that left the ring.
+        assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 1, Some(Link::Rseq(999)))).end, End::Evicted);
+        // A surface whose booked writer was replaced since: the book holds another booking number.
+        ring.book(None, rf(name::LIVE_DRAW_NOT_RUN, 0, None), &[0x5000]);
+        let w = ring.walk(&rf(hole::READ_BEFORE_WRITE, 2, Some(Link::Image { base: 0x5000, id: 1 })));
+        assert_eq!((w.end, w.steps.len()), (End::Root, 2), "the booking number matches: the draw is the root");
+        assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 2, Some(Link::Image { base: 0x5000, id: 77 }))).end, End::Overwritten);
+        assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 2, Some(Link::Image { base: 0x6000, id: 1 }))).end, End::Overwritten);
+        // A reader that names no writer, and one whose writer is itself.
+        assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 3, None)).end, End::Unlinked);
+        ring.put(40, rf(hole::READ_BEFORE_WRITE, 40, Some(Link::Rseq(40))));
+        assert_eq!(ring.walk(ring.get(40).unwrap()).end, End::Cycle);
+        // A chain of readers longer than the limit is cut, not followed for ever.
+        for k in 100..140u64 {
+            ring.put(k, rf(hole::READ_BEFORE_WRITE, k, Some(Link::Rseq(k + 1))));
+        }
+        let w = ring.walk(ring.get(100).unwrap());
+        assert_eq!(w.end, End::Limit);
+        assert!(w.steps.len() <= MAX_CHAIN + 1, "{}", w.steps.len());
+        // An empty ring: the STOP names the missing entry, it does not panic.
+        let line = stop_line(0xa1f560, BASE, 0x40, &Wait::UnrunWriter { rseq: 1, slot: 0 }, &RefusedRing::default(), 2);
+        assert!(line.contains("refusal unknown (not in the ring)") && line.contains("chain none") && line.ends_with("flip 2"), "{line}");
+        // The ring forgets the oldest entry past its cap, with its index entry.
+        let mut small = RefusedRing::default();
+        for k in 0..(RING_CAP as u64 + 3) {
+            small.put(k, rf(name::LIVE_DRAW_NOT_RUN, k + 1, None));
+        }
+        assert_eq!((small.get(0).is_none(), small.get(RING_CAP as u64 + 2).is_some(), small.sizes().0), (true, true, RING_CAP));
+    }
+
+    #[test]
+    fn live_chain_totals_lines_appear_only_past_the_line_cap() {
+        let totals = HoleTotals(Mutex::new(BTreeMap::new()));
+        let lines = AtomicU64::new(0);
+        assert!(totals.take_line(1).is_none(), "no hole, no line");
+        let wanted: Vec<bool> = ["a", "b", "a", "a", "b", "c"].into_iter().map(|n| hole_line_wanted(&lines, 3, &totals, n)).collect();
+        assert_eq!(wanted, [true, true, true, false, false, false], "the first three holes have their own lines");
+        assert_eq!(totals.take_line(9).as_deref(), Some("NFRAME LIVE holes flip 9 a=1 b=1 c=1"));
+        assert!(totals.take_line(10).is_none(), "taken: the next flip prints nothing until more holes come");
+    }
+
+    #[test]
+    fn live_chain_a_call_that_refused_nothing_books_nothing() {
+        let r = Rig::new(true);
+        // A dispatch that ran and fetched a surface for writing, noting nothing: no ring entry, no book entry.
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x100, 4)), None, "dispatch_not_run", false, &[BASE + 0x8000], &[]);
+        // A call that did nothing at all.
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x101, 5)), None, "dispatch_not_run", false, &[], &[]);
+        assert_eq!(r.queue.shared.ring.lock().sizes(), (0, 0, 0));
+        // A skipped one books its surface, and only that.
+        call(&r, r.slot, Some(&at(crate::gpu::GFX, 0x102, 6)), first(name::LIVE_DRAW_NOT_RUN, 0x102), name::LIVE_DRAW_NOT_RUN, true, &[BASE + 0x8000], &[]);
+        assert_eq!(r.queue.shared.ring.lock().sizes(), (0, 1, 0));
     }
 
     #[test]

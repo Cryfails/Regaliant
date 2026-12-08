@@ -775,9 +775,10 @@ pub struct GpuArena {
     /// The version (`cpu_vers` index) each page holds on the device after a replay swap (`cpu_page`); a page absent holds the
     /// bytes the frame loaded. The blocks of these pages are sent again when the next frame loads.
     cpu_dev: std::sync::Mutex<HashMap<u64, u32>>,
-    /// The GPU image texels the save holds for the frame (`gimg-<i>.bin`), by base: only for saved frame 0 as the first
-    /// frame of the arena (the session's start), else empty.
-    gpu_images: HashMap<u64, SavedTexels>,
+    /// The GPU image texels the save holds for the first frame the arena loads (`gimg-<i>.bin`, the hold that starts the
+    /// session), by base: the old core held one image per shape, and several shapes can lie at one base (a shadow map and a
+    /// colour target over the same memory), so a base has a list. Empty for every frame after the first.
+    gpu_images: HashMap<u64, Vec<SavedTexels>>,
     /// What the frames of the session after the first carry of the texels in `gpu_images` (they are the session's start; the device
     /// holds them from then on, nothing loads them again): a skipped command of an earlier frame that may have written anywhere,
     /// the guest memory refused or skipped commands wrote, the surfaces they named, and the surfaces a command of an earlier
@@ -970,11 +971,15 @@ impl GpuArena {
             Ok(None) => self.carry.cpu_unknown = true,
             Err(e) => return Err(e),
         }
-        // The images were read at the hold that starts saved frame 0: they are the contents of a session that starts there. The
-        // device holds them from then on and they are loaded once (a frame after the first keeps the texels in memory, and
-        // `gpu_image` hands one out only for a surface nothing wrote since: `carry_frame`).
-        if let (0, true) = (frame, first_load) {
-            self.gpu_images = save.gpu_images(0)?.unwrap_or_default().into_iter().map(|t| (t.base, t)).collect();
+        // The images were read at the hold that starts the saved frame the session starts at (frame 0 of a whole replay, the
+        // frame asked for with `--frame`): they are the contents of a session that starts there. The device holds them from
+        // then on and they are loaded once (a frame after the first keeps the texels in memory, and `gpu_image` hands one out
+        // only for a surface nothing wrote since: `carry_frame`).
+        if first_load {
+            self.gpu_images.clear();
+            for t in save.gpu_images(frame)?.unwrap_or_default() {
+                self.gpu_images.entry(t.base).or_default().push(t);
+            }
         }
         self.subs.clear();
         self.written = Arc::new(Written::tracked(self.vers.clone()));
@@ -1185,7 +1190,14 @@ impl Arena for GpuArena {
         if self.carry.written.contains(&base) {
             return None;
         }
-        self.gpu_images.get(&base)
+        self.gpu_images.get(&base).and_then(|v| v.first())
+    }
+
+    fn gpu_image_where(&self, base: u64, fit: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        if self.carry.written.contains(&base) {
+            return None;
+        }
+        self.gpu_images.get(&base).and_then(|v| v.iter().find(|t| fit(t)))
     }
 
     fn gpu_image_dirty(&self, r: GuestRange) -> bool {

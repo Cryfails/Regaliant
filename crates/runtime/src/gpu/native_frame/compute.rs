@@ -2556,6 +2556,9 @@ impl SeamCompute {
         for b in &bound {
             if let Bound::Buffer { placed, written: true, .. } = b {
                 if placed.range.len > 0 {
+                    if std::env::var_os("PSURF_DBG").is_some() && placed.range.base < 0x10c9860000 + 0x870000 && placed.range.base + placed.range.len > 0x10c7880000 {
+                        eprintln!("PSURFDBG bufwrite {:#x}+{:#x} cs {code_base:#x} cmd {} groups {:?}", placed.range.base, placed.range.len, at.seq, groups);
+                    }
                     self.written.push(placed.range);
                     self.stale.add(placed.range.base, placed.range.base + placed.range.len);
                     // A fill proven earlier no longer holds where this dispatch wrote.
@@ -2601,7 +2604,11 @@ impl SeamCompute {
                 Err(why) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: {why}")),
             },
             Ok(_) => cx.images.note_fill(format!("fill proof refused for cs {code_base:#x}: fill_launch_not_one_dimensional_whole_groups")),
-            Err(_) => {}
+            Err(e) => {
+                if std::env::var_os("PSURF_DBG").is_some() && groups[0] > 20000 {
+                    eprintln!("PSURFDBG fillproof cs {code_base:#x} groups {groups:?} local {local:?} err {e}");
+                }
+            }
         }
         Ok(())
     }

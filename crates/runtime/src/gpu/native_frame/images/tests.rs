@@ -1172,7 +1172,7 @@ fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
 }
 
 fn plan_of(s: &TextureSpec) -> Plan {
-    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false, dcc_clear: None }
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0 }
 }
 
 #[test]
@@ -1557,6 +1557,7 @@ fn a_square_array_of_six_layers_or_more_is_cube_compatible() {
         view: None,
         dcc_saved: false,
         dcc_clear: None,
+        skip_layers: 0,
     };
     // Vulkan: CUBE_COMPATIBLE needs a 2D image, equal width and height, six layers or more.
     assert!(cube_compatible(&plan(1024, 1024, 6, false, 1, false)));
@@ -1673,7 +1674,7 @@ fn fam(format: vk::Format, w: u32, h: u32) -> Family {
 fn another_shape_of_one_memory_block_is_its_own_image_and_a_read_of_overwritten_memory_stays_refused() {
     let r32 = fam(vk::Format::R32_SFLOAT, 1024, 1024);
     let rgba = fam(vk::Format::R16G16B16A16_SFLOAT, 1920, 1080);
-    let held = |family, wrote| HeldShape { family, stencil: false, wrote };
+    let held = |family, wrote| HeldShape { family, stencil: false, wrote, recorded: wrote };
     let ask = |family, write| AskedShape { family, stencil: false, plane_of_held: false, write };
     // Identical addressing: no reshape. Different swizzle modes or mip chains may interpret different bytes.
     assert_eq!(reshape_of(&held(r32, true), &ask(r32, false), &[]), Reshape::Keep);
@@ -1687,6 +1688,8 @@ fn another_shape_of_one_memory_block_is_its_own_image_and_a_read_of_overwritten_
     // The held image was written: a write makes a new image with unproven contents, a read of the memory is refused.
     assert_eq!(reshape_of(&held(r32, true), &ask(rgba, true), &[]), Reshape::New { unproven: true });
     assert_eq!(reshape_of(&held(r32, true), &ask(rgba, false), &[]), Reshape::Refuse);
+    // Every writer of the held shape was refused or skipped: a read of the memory through another shape is unproven, not refused.
+    assert_eq!(reshape_of(&HeldShape { recorded: false, ..held(r32, true) }, &ask(rgba, false), &[]), Reshape::New { unproven: true });
     // The R32 image comes back when nothing wrote the memory since; it is refused for a read, and made new for a write, when something did.
     assert_eq!(reshape_of(&held(rgba, false), &ask(r32, false), &[(r32, false)]), Reshape::Restore(0));
     assert_eq!(reshape_of(&held(rgba, true), &ask(r32, false), &[(r32, false)]), Reshape::Refuse);
@@ -1742,4 +1745,137 @@ fn the_depth_aspect_a_colour_image_can_take_is_a_packed_float_or_unorm_of_the_t_
     assert_eq!(depth_aspect_texel(vk::Format::D24_UNORM_S8_UINT), None);
     assert_eq!(depth_aspect_texel(vk::Format::X8_D24_UNORM_PACK32), None);
     assert_eq!(depth_aspect_texel(vk::Format::R32_SFLOAT), None);
+}
+
+#[test]
+fn a_plan_of_fewer_layers_takes_the_first_layers_of_a_saved_array_and_a_grown_one_only_its_new_layers() {
+    use vk::Format as F;
+    // The old core made one 4-layer array; a bind names the first 2 layers (every layer of an array has the same size, so layer l
+    // is the same memory whatever the layer count).
+    let arr = SavedTexels { base: 0x10_ab90_0000, vkformat: F::R32_SFLOAT.as_raw(), width: 8, height: 4, layers: 4, depth: 1, levels: 1, data: (0..8 * 4 * 4 * 4).map(|i| (i / (8 * 4 * 4)) as u8).collect() };
+    assert!(saved_depth_fits(&arr, F::D32_SFLOAT, 8, 4, 4));
+    assert!(saved_depth_fits(&arr, F::D32_SFLOAT, 8, 4, 2), "a prefix of the saved layers");
+    assert!(!saved_depth_fits(&arr, F::D32_SFLOAT, 8, 4, 5), "more layers than the save holds");
+    let colour = SavedTexels { vkformat: F::R32_UINT.as_raw(), ..arr.clone() };
+    assert!(saved_texels_fit(&colour, F::R32_UINT, 8, 4, 2, 1, 0));
+    assert!(!saved_texels_fit(&colour, F::R32_UINT, 8, 4, 5, 1, 0));
+    // A volume of the same depth still needs one layer: a prefix is for arrays only.
+    let vol = SavedTexels { layers: 1, depth: 6, ..colour.clone() };
+    assert!(!saved_texels_fit(&vol, F::R32_UINT, 8, 4, 1, 1, 0));
+    // The first layers' texels go up for layers 0..2, and a grown image (first 2 layers copied from the old image) takes layers 2..4.
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved_layers(&arr, 0..=0, 0..2, &mut staging, &mut regions);
+    assert_eq!(regions.iter().map(|r| r.layer).collect::<Vec<_>>(), vec![0, 1]);
+    let (mut staging, mut regions) = (Vec::new(), Vec::new());
+    upload_saved_layers(&arr, 0..=0, 2..4, &mut staging, &mut regions);
+    assert_eq!(regions.iter().map(|r| r.layer).collect::<Vec<_>>(), vec![2, 3]);
+    assert!(staging.iter().all(|b| *b >= 2), "only the texels of layers 2 and 3");
+}
+
+#[test]
+fn saved_texels_are_the_contents_over_no_hole_or_a_gpu_contents_hole_only() {
+    // No hole: the save names nothing missing at the base (the texels are the old core's image). The GPU-contents kinds the
+    // surface's own kind adds are taken; any other kind is a real hole in the bytes.
+    assert!(saved_kind_ok(None, &[]));
+    assert!(saved_kind_ok(Some("gpu_image_contents"), &[]));
+    assert!(saved_kind_ok(Some("target_contents"), &["target_contents"]));
+    assert!(!saved_kind_ok(Some("target_contents"), &[]));
+    assert!(!saved_kind_ok(Some("texture_unmapped"), &["target_contents"]));
+    assert!(!saved_kind_ok(Some("cpu_rewrote_between_reads"), &[]));
+}
+
+#[test]
+fn a_grown_image_reads_nothing_for_the_layers_a_copy_overwrites() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 0, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    // The arena holds no bytes of layers 0 and 1 (the old image holds them); layer 2 is proven.
+    let base = s.t.base;
+    let bytes = vec![0u8; 3 * layout.slice_size as usize];
+    let arena = OneRun { base: base + 2 * layout.slice_size, bytes: bytes[..layout.slice_size as usize].to_vec(), save_holes: Vec::new() };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers_from(2, base, 3, layout, None, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![0, 1, 2], "the copied layers count as done");
+    assert!(regions.iter().all(|r| r.layer == 2), "nothing is detiled for layers 0 and 1");
+}
+
+#[test]
+fn the_metadata_of_some_slices_is_their_share_of_the_run() {
+    // Three slices of 0x10000 bytes: a target bound to slice 2 alone owns the third run.
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 2, 1), Some((0x1000 + 0x20000, 0x1000 + 0x30000)));
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 1, 2), Some((0x1000 + 0x10000, 0x1000 + 0x30000)));
+    // The whole array, one slice, no slice, or a bytes count the slices do not divide: no part of it.
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 0, 3), None);
+    assert_eq!(slice_run(0x1000, 0x10000, 1, 0, 1), None);
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 1, 0), None);
+    assert_eq!(slice_run(0x1000, 0x30001, 3, 2, 1), None);
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 3, 1), None);
+    let r = layers_range(full_range(vk::ImageAspectFlags::DEPTH, 1, 3), Some((2, 1)));
+    assert_eq!((r.base_array_layer, r.layer_count), (2, 1));
+    let r = layers_range(full_range(vk::ImageAspectFlags::DEPTH, 1, 3), None);
+    assert_eq!((r.base_array_layer, r.layer_count), (0, 3));
+}
+
+#[test]
+fn bytes_a_skipped_command_wrote_after_a_recorded_write_are_not_the_arenas() {
+    let mut s = NativeImages::new();
+    let r = GuestRange { base: 0x1000, len: 0x100 };
+    ImageStore::skipped_wrote(&mut s, r, true, &[(0x1000, 0x1100)]);
+    assert!(s.voided.covers(0x1000, 0x1100), "the recorded bytes the skipped command overwrote");
+    // A recorded write after it makes its own bytes.
+    ImageStore::memory_written(&mut s, GuestRange { base: 0x1040, len: 0x10 });
+    assert!(!s.voided.covers(0x1000, 0x1100));
+    assert!(s.voided.covers(0x1000, 0x1040) && s.voided.covers(0x1050, 0x1100));
+    // A skipped write over memory no recorded command wrote voids nothing.
+    let mut t = NativeImages::new();
+    ImageStore::skipped_wrote(&mut t, r, false, &[]);
+    assert!(!t.voided.overlaps(0x1000, 0x1100));
+}
+
+/// A run whose bytes the GPU wrote: the arena refuses to read them, and holds them at a device place.
+struct GpuWritten(crate::gpu::native_frame::issue::seam::fakes::OneRun);
+
+impl Arena for GpuWritten {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.0.locate(r)
+    }
+    fn read(&self, _r: GuestRange, _out: &mut [u8]) -> Result<(), &'static str> {
+        Err("desc_gpu_written_load")
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.0.save_hole(r)
+    }
+    fn gpu_written(&self, _r: GuestRange) -> bool {
+        true
+    }
+}
+
+#[test]
+fn gpu_written_rows_of_a_linear_surface_are_copied_from_the_device() {
+    use crate::gpu::native_frame::detile::Pipes;
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let desc = SurfaceDesc { sw_mode: 0, format: 56, width: 100, height: 10, levels: 1, slices: 1, linear_pitch: Some(128) };
+    let layout = NativeLayout::new(&desc, Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
+    assert_eq!(layout.slice_size, 128 * 10 * 4);
+    let base = 0x10_0000u64;
+    let arena = GpuWritten(OneRun { base, bytes: vec![0; 2 * layout.slice_size as usize], save_holes: Vec::new() });
+    let none = BTreeSet::new();
+    // Two layers: one copy each, rows of the pitch, from the layer's own place.
+    let got = linear_copies(&arena, base, 2, vk::Format::R8G8B8A8_UNORM, false, &layout, &none).unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!((got[1].0, got[1].1.offset, got[1].2.buffer_row_length, got[1].2.image_extent.width, got[1].2.image_extent.height), (1, layout.slice_size, 128, 100, 10));
+    // A layer already made is not copied again.
+    let done: BTreeSet<u32> = [0].into();
+    assert_eq!(linear_copies(&arena, base, 2, vk::Format::R8G8B8A8_UNORM, false, &layout, &done).unwrap().len(), 1);
+    // A save hole in a layer, a compressed format, a volume or depth image, or an unwritten layer: not copied.
+    let holed = GpuWritten(OneRun { base, bytes: vec![0; 2 * layout.slice_size as usize], save_holes: vec![(GuestRange { base: base + layout.slice_size, len: 16 }, "texture_unmapped".to_string())] });
+    assert!(linear_copies(&holed, base, 2, vk::Format::R8G8B8A8_UNORM, false, &layout, &none).is_none());
+    assert!(linear_copies(&arena, base, 2, vk::Format::BC7_UNORM_BLOCK, false, &layout, &none).is_none());
+    assert!(linear_copies(&arena, base, 2, vk::Format::R8G8B8A8_UNORM, true, &layout, &none).is_none());
+    let unwritten = crate::gpu::native_frame::issue::seam::fakes::OneRun { base, bytes: vec![0; 2 * layout.slice_size as usize], save_holes: Vec::new() };
+    assert!(linear_copies(&unwritten, base, 2, vk::Format::R8G8B8A8_UNORM, false, &layout, &none).is_none());
+    // A tiled layout is not a copy: the bytes would need an address swizzle.
+    let tiled = NativeLayout::new(&SurfaceDesc { sw_mode: 27, format: 56, width: 256, height: 256, levels: 1, slices: 1, linear_pitch: None }, Pipes::NonRbPlus { pipes_log2: 4 }).unwrap();
+    assert!(linear_copies(&arena, base, 1, vk::Format::R8G8B8A8_UNORM, false, &tiled, &none).is_none());
 }

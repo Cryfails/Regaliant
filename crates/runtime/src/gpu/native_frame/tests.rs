@@ -234,6 +234,30 @@ fn native_frame_wait_on_a_label_written_earlier_in_the_stream_passes() {
 }
 
 #[test]
+fn native_frame_wait_does_not_pass_on_a_word_the_cpu_rewrote_until_the_walk_writes_it() {
+    let mut rig = Rig::new();
+    let (stale, plain) = (BASE + 0x8_0200, BASE + 0x8_0300);
+    rig.host.set_wait_budget(std::time::Duration::from_millis(50));
+    // Both labels hold 1 from the frame's start; the first lies on a page the CPU rewrote (its reset is not in the save).
+    rig.host.put(stale, &[1]);
+    rig.host.put(plain, &[1]);
+    rig.host.mark_stale(stale);
+    // A word nothing in the frame writes is skipped by its own name (the CPU's value is not known); the other word is as saved.
+    rig.run(&cat(&[wait_eq(stale, 1), wait_eq(plain, 1), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(rig.skip(name::WAIT_WORD_CPU_REWRITTEN), 1);
+    assert_eq!(rig.skip(name::WAIT_TIMEOUT) + rig.skip(name::WAIT_WORD_NO_WRITER), 0);
+    assert_eq!(rig.counts().draws, 1, "the walk went on past the wait");
+    // The walk's own write of the word is what the wait passes on.
+    let mut rig = Rig::new();
+    rig.host.set_wait_budget(std::time::Duration::from_millis(50));
+    rig.host.put(stale, &[1]);
+    rig.host.mark_stale(stale);
+    rig.run(&cat(&[write_label(stale, 1), wait_eq(stale, 1), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(rig.skip(name::WAIT_WORD_CPU_REWRITTEN), 0);
+    assert_eq!(rig.counts().draws, 1);
+}
+
+#[test]
 fn native_frame_wait_that_does_not_pass_is_refused_by_name() {
     let mut rig = Rig::new();
     let known = BASE + 0x8_0000;

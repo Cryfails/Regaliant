@@ -281,6 +281,11 @@ pub trait Arena {
     fn gpu_image(&self, _base: u64) -> Option<&SavedTexels> {
         None
     }
+    /// The saved texels at `base` that `fit` accepts: the old core held one image per shape and several shapes can lie at one
+    /// base, so the image of the shape asked for is the one that fits it (None: the save holds no image of that shape there).
+    fn gpu_image_where(&self, base: u64, fit: &dyn Fn(&SavedTexels) -> bool) -> Option<&SavedTexels> {
+        self.gpu_image(base).filter(|t| fit(t))
+    }
     /// Whether the texels [`Arena::gpu_image`] gives for a surface over `r` may be older than the device's contents: an
     /// earlier frame of the session had a command that did not run and may have written it (an unknown writer, a range that
     /// meets `r`, or a surface named by base). The texels are the session's start; a frame later than the first
@@ -453,8 +458,8 @@ pub struct Unrun {
     /// The number (`At::seq`) of the command the walk is at: the command a `note` or `note_image` is made for. [`Unrun::NO_CMD`]
     /// for a CP write, fill or copy (no command of the consumers).
     pub cmd: u64,
-    /// Each noted range with the command that noted it: (start, end, command). `writer` answers from it.
-    pub log: Vec<(u64, u64, u64)>,
+    /// Each noted range with the command that noted it: (start, end, command, whether it is an image's memory). `writer` answers from it.
+    pub log: Vec<(u64, u64, u64, bool)>,
     /// The replay runs every command it can (`--run-all`): input data nothing proved taints a command instead of refusing it.
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
@@ -504,7 +509,7 @@ impl Unrun {
     /// an unknown writer (`unknown_cmds`) are not in it: they may have written anywhere.
     pub fn roots(&self, r: GuestRange) -> Vec<u64> {
         let end = r.base.saturating_add(r.len);
-        let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _)| s < end && r.base < e).map(|&(_, _, c)| c).collect();
+        let mut v: Vec<u64> = self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -526,21 +531,21 @@ impl Unrun {
     pub fn note(&mut self, r: GuestRange) {
         let end = r.base.saturating_add(r.len);
         self.ranges.add(r.base, end);
-        self.log.push((r.base, end, self.cmd));
+        self.log.push((r.base, end, self.cmd, false));
     }
 
     /// A skipped command would have written this image's memory.
     pub fn note_image(&mut self, r: GuestRange) {
         let end = r.base.saturating_add(r.len);
         self.images.add(r.base, end);
-        self.log.push((r.base, end, self.cmd));
+        self.log.push((r.base, end, self.cmd, true));
     }
 
     /// The first command (the lowest number) that noted a range meeting `r`, buffer or image, if any. `Unrun::NO_CMD` when
     /// only a CP operation did.
     pub fn writer(&self, r: GuestRange) -> Option<u64> {
         let end = r.base.saturating_add(r.len);
-        self.log.iter().filter(|&&(s, e, _)| s < end && r.base < e).map(|&(_, _, c)| c).min()
+        self.log.iter().filter(|&&(s, e, _, _)| s < end && r.base < e).map(|&(_, _, c, _)| c).min()
     }
 
     /// Whether the range may hold something a skipped command wrote (a buffer-like read: vertex, index, indirect
@@ -913,6 +918,15 @@ pub trait ImageStore {
     /// where `r` lies. Nothing by default.
     fn memory_written(&mut self, r: GuestRange) {
         let _ = r;
+    }
+    /// A skipped command (one that did not run) would have written the guest memory `r`: through an image's own target or
+    /// storage binding (`image`: a write of that image, which a stencil plane's earlier buffer write stays under) or a buffer
+    /// store. A fill proven earlier no longer holds where `r` lies. `over`: the pieces of `r` a recorded command had already
+    /// written as a buffer: their bytes are now the skipped command's, which the walk does not hold. As `memory_written` by
+    /// default.
+    fn skipped_wrote(&mut self, r: GuestRange, image: bool, over: &[(u64, u64)]) {
+        let _ = (image, over);
+        self.memory_written(r);
     }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}

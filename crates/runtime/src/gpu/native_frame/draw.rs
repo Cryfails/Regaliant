@@ -1790,6 +1790,9 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// Cost: a few comparisons per texture bound, nothing per draw otherwise.
 fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
     if sampled_plane_written(aspect, facts) {
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG depth_written aspect {aspect:?} writes {:?} z_write {} s_write {} clear_z {} clear_s {}", ds_writes(facts), facts.z_write, facts.s_write, facts.clear_z, facts.clear_s);
+        }
         return Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN);
     }
     // One plane of the target: the depth plane, or the stencil plane of a depth and stencil image.

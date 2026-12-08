@@ -262,8 +262,9 @@ impl World {
         if unrun.unknown != unknown || unrun.ranged != ranged {
             images.memory_write_unknown();
         } else {
-            for &(base, end, _) in &unrun.log[noted..] {
-                images.memory_written(GuestRange { base, len: end - base });
+            for &(base, end, _, image) in &unrun.log[noted..] {
+                let r = GuestRange { base, len: end - base };
+                images.skipped_wrote(r, image, &arena.gpu_written_pieces(r));
             }
         }
         result
@@ -475,6 +476,10 @@ impl Host for QueueHost {
         if self.sh.written.overlaps(src, src + bytes) {
             self.sh.written.add(dst, dst + bytes);
         }
+    }
+
+    fn frame_start_stale(&self, a: u64, len: u64) -> bool {
+        self.sh.host.frame_start_stale(a, len)
     }
 
     fn clock(&self) -> u64 {

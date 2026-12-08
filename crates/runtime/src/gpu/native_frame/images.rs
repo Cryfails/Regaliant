@@ -41,7 +41,7 @@ use super::compute::GuestRange;
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Surface, Unrun, Use, hole};
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
@@ -886,18 +886,26 @@ const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
 /// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
 /// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
 /// `depth` is the slice count of a 3D plan (1 for 2D, arrays and cubes): a 3D image fits only a 3D save of that depth, one
-/// layer and one level, and a 2D plan never takes a 3D save.
+/// layer and one level, and a 2D plan never takes a 3D save. A plan of fewer array layers than the save holds takes the first
+/// layers of it (every layer of an array has the same size, so layer `l` is the same memory whatever the layer count: the old
+/// core made one array image and a bind names a prefix of it).
 pub fn saved_texels_fit(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, last_level: u32) -> bool {
     let bytes = old::texel_bytes(format);
     let shape = depth == t.depth.max(1) && (depth <= 1 || (layers == 1 && t.levels == 1));
-    bytes != 0 && !old::is_depth(format) && shape && t.vkformat == format.as_raw() && (t.width, t.height, t.layers) == (width, height, layers) && t.levels > last_level && t.texel_bytes() == Some(bytes)
+    bytes != 0 && !old::is_depth(format) && shape && t.vkformat == format.as_raw() && (t.width, t.height) == (width, height) && (t.layers == layers || (depth <= 1 && t.layers > layers)) && t.levels > last_level && t.texel_bytes() == Some(bytes)
 }
 
 /// Copies the levels `mips` of every layer of saved texels into the staging buffer and the copy list (level `mip` of layer
 /// `layer` is one region; each region starts aligned). The caller checked `saved_texels_fit`.
 pub fn upload_saved(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    upload_saved_layers(t, mips, 0..t.layers, staging, regions)
+}
+
+/// [`upload_saved`] for the layers `layers` of the saved image only (a plan of fewer layers than the save holds, or one whose
+/// first layers are copied from an older image).
+pub fn upload_saved_layers(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, layers: std::ops::Range<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
     let depth = t.depth.max(1);
-    for layer in 0..t.layers {
+    for layer in layers.start..layers.end.min(t.layers) {
         for mip in mips.clone() {
             let Some((off, w, h)) = t.region(mip, layer) else { continue };
             let bytes = w as usize * h as usize * depth as usize * t.texel_bytes().unwrap_or(0) as usize;
@@ -917,14 +925,23 @@ pub fn upload_saved(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, stagin
 #[allow(clippy::too_many_arguments)]
 fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, levels: u32) -> Option<&'a SavedTexels> {
     let kind_ok = match (made, arena.save_hole_at(base)) {
-        (Made::Texture, Some(k)) => k == GPU_IMAGE_HOLE,
-        (Made::Color, Some(k)) => color_dcc && (k == GPU_IMAGE_HOLE || k == "target_contents"),
+        (Made::Texture, k) => saved_kind_ok(k, &[]),
+        (Made::Color, k) => color_dcc && saved_kind_ok(k, &["target_contents"]),
         _ => false,
     };
     if !kind_ok {
         return None;
     }
-    arena.gpu_image(base).filter(|t| saved_texels_fit(t, format, width, height, layers, depth, levels.saturating_sub(1)))
+    arena.gpu_image_where(base, &|t| saved_texels_fit(t, format, width, height, layers, depth, levels.saturating_sub(1)))
+}
+
+/// Whether the save hole kind at a surface's base (None: no hole) leaves the saved GPU texels at that base as the surface's
+/// frame-start contents: no hole at all (the save tool read the old core's image back and names nothing missing there, as a
+/// save with one `gimg` list per frame does), the save's own `gpu_image_contents`, or one of the `also` kinds that name the
+/// same GPU-written contents for this kind of surface (`target_contents`, `target_depth`). Any other kind is a real hole in
+/// the bytes (`texture_unmapped`, `cpu_rewrote_between_reads`, ...) and the texels are not taken over it.
+fn saved_kind_ok(kind: Option<&str>, also: &[&str]) -> bool {
+    kind.is_none_or(|k| k == GPU_IMAGE_HOLE || also.contains(&k))
 }
 
 /// Whether the save names the memory at a texture's base as the contents of a GPU image (`gpu_image_contents`, or
@@ -955,16 +972,16 @@ pub fn saved_depth_fits(t: &SavedTexels, format: vk::Format, width: u32, height:
         v if v == vk::Format::R16_UNORM.as_raw() => (vk::Format::R16_UNORM, 2),
         _ => return false,
     };
-    old::Images::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height, t.layers) == (width, height, layers) && t.texel_bytes() == Some(bytes)
+    old::Images::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height) == (width, height) && t.layers >= layers && t.texel_bytes() == Some(bytes)
 }
 
 /// The saved texels a new depth image is made from (see [`saved_depth_fits`]): the save names the depth contents GPU
 /// contents at the target's base and the save tool read the old core's image back at that base.
 fn saved_depth<'a>(arena: &'a dyn Arena, base: u64, format: vk::Format, width: u32, height: u32, layers: u32) -> Option<&'a SavedTexels> {
-    if !depth_hole_kind(arena.save_hole_at(base)) {
+    if !saved_kind_ok(arena.save_hole_at(base), &["target_depth"]) {
         return None;
     }
-    arena.gpu_image(base).filter(|t| saved_depth_fits(t, format, width, height, layers))
+    arena.gpu_image_where(base, &|t| saved_depth_fits(t, format, width, height, layers))
 }
 
 /// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its
@@ -982,17 +999,23 @@ fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut 
 fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
     let kind = arena.save_hole_at(p.base);
     let kind_ok = match p.made {
-        Made::Texture => kind == Some(GPU_IMAGE_HOLE),
-        Made::Color => p.dcc_saved && (kind == Some(GPU_IMAGE_HOLE) || kind == Some("target_contents")),
-        Made::Depth => p.dcc_saved && depth_hole_kind(kind),
+        Made::Texture => saved_kind_ok(kind, &[]),
+        Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
+        Made::Depth => p.dcc_saved && saved_kind_ok(kind, &["target_depth"]),
     };
-    let saved = if kind_ok { arena.gpu_image(p.base) } else { None };
     let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
     let first = p.view.as_ref().map_or(0, |v| v.base_level);
+    // The saved image of this plan's own shape when the save holds one at the base (several shapes can lie at one base), else
+    // whichever image it holds there: its spec differs, and that is named.
+    let fits = |t: &SavedTexels| if p.made == Made::Depth { saved_depth_fits(t, p.format, p.width, p.height, p.layers) } else { saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) };
+    // The texels are the frame's start: a buffer write recorded over the memory since is not in them (the layers read from memory
+    // below name it).
+    let rewritten = layout.slice_size > 0 && arena.gpu_written(GuestRange { base: p.base + p.skip_layers as u64 * layout.slice_size, len: layout.slice_size * (p.layers - p.skip_layers.min(p.layers)) as u64 });
+    let saved = if kind_ok && !rewritten { arena.gpu_image_where(p.base, &fits).or_else(|| arena.gpu_image(p.base)) } else { None };
     match saved {
         // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
         Some(t) if p.made == Made::Depth && saved_depth_fits(t, p.format, p.width, p.height, p.layers) => {
-            upload_saved(t, 0..=0, staging, regions);
+            upload_saved_layers(t, 0..=0, p.skip_layers..p.layers, staging, regions);
             ((0..p.layers).collect(), Some((0, 0)))
         }
         Some(t) if p.made != Made::Depth && saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) => {
@@ -1000,12 +1023,16 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
             // nothing filled.
             let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
             let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
-            upload_saved(t, range.0..=range.1, staging, regions);
+            upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
             ((0..p.layers).collect(), Some(range))
         }
         _ => {
-            let done = upload_layers(p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
+            let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), arena, names, staging, regions);
             if saved.is_some() {
+                if std::env::var_os("PSURF_DBG").is_some() {
+                    let t = saved.unwrap();
+                    eprintln!("PSURFDBG specdiff {:#x} plan fmt {:?} {}x{} ly {} lv {} depth {} last {last} | saved vkfmt {} {}x{} ly {} lv {} depth {} tb {:?} kind {:?}", p.base, p.format, p.width, p.height, p.layers, p.levels, p.depth, t.vkformat, t.width, t.height, t.layers, t.levels, t.depth, t.texel_bytes(), kind);
+                }
                 names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
             }
             (done, None)
@@ -1017,12 +1044,57 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
 /// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
 /// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
 pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
-    let mut done = BTreeSet::new();
+    upload_layers_from(0, base, layers, layout, view, arena, names, staging, regions)
+}
+
+/// The copies that make the layers of a LINEAR image that `done` lacks from the device's copy of their memory, when the GPU wrote
+/// bytes there (the arena refused to read them): one `vkCmdCopyBufferToImage` per layer. Vulkan, `VkBufferImageCopy`:
+/// "bufferRowLength and bufferImageHeight specify in texels a subregion of a larger two- or three-dimensional image in buffer
+/// memory"; a linear surface is rows of `pitch` elements, `slice_size` bytes a layer, so the copy of a layer reads its rows
+/// as they lie (no address swizzle in between). `bufferOffset` must be a multiple of the texel size and of 4. None unless every
+/// missing layer can be copied (an uncompressed 2D surface of one level, mapped, with no save hole in it).
+fn linear_device_copies(arena: &dyn Arena, p: &Plan, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+    linear_copies(arena, p.base, p.layers, p.format, p.depth > 1 || p.made == Made::Depth, layout, done)
+}
+
+/// [`linear_device_copies`] on the plan's facts: `not_2d_colour` for a volume or a depth image.
+fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, not_2d_colour: bool, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+    if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || is_compressed(format) || not_2d_colour {
+        return None;
+    }
+    let m = &layout.mips[0];
+    let texel = 1u64 << layout.elem_log2;
+    let mut out = Vec::new();
+    for layer in (0..layers).filter(|l| !done.contains(l)) {
+        let range = GuestRange { base: base + layer as u64 * layout.slice_size, len: layout.slice_size };
+        if arena.save_hole(range).is_some() || !arena.gpu_written(range) {
+            return None;
+        }
+        let b = arena.locate(range).ok()?;
+        if b.offset % texel != 0 || b.offset % 4 != 0 {
+            return None;
+        }
+        let copy = vk::BufferImageCopy::default()
+            .buffer_offset(b.offset)
+            .buffer_row_length(m.pitch)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: layer, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: m.texel_w, height: m.texel_h, depth: 1 });
+        out.push((layer, b, copy));
+    }
+    Some(out)
+}
+
+/// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
+/// copy of an older image overwrites them, `NativeImages::grow`).
+#[allow(clippy::too_many_arguments)]
+pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
     let (lo, hi, mips) = match view {
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
         None => (0, layout.slice_size, 0..layout.mips.len()),
     };
-    for layer in 0..layers {
+    for layer in first..layers {
         let start = base + layer as u64 * layout.slice_size;
         // A hole the save names at the T#'s base (`gpu_image_contents`) lies below a view that starts above it.
         if layer == 0 && lo > 0 {
@@ -1312,6 +1384,11 @@ struct Entry {
     /// The byte a whole-plane one-byte fill of the stencil plane's memory was recorded into the image's stencil aspect
     /// as (a `vkCmdClearDepthStencilImage` of the STENCIL aspect). None: no such clear was made.
     stencil_fill: Option<u8>,
+    /// Every recorded buffer write over the stencil plane's memory is in the stencil aspect: a whole-plane fill was recorded
+    /// into it as a clear (`clear_stencil_plane`) and no buffer write that is not a fill came since (`memory_written`). Later
+    /// writes by draws are writes of the image itself and keep it. Else a read of the plane as a texture is
+    /// `image_plane_buffer_write` when a buffer write covered the plane (Vulkan does not mirror a buffer write into an image).
+    stencil_absorbed: bool,
     /// The bind's HTILE carries stencil ([`TargetSpec::stencil_tiled`]).
     stencil_tiled: bool,
     /// The swizzle mode of the stencil plane's memory (DB_STENCIL_INFO, [`TargetSpec::stencil_sw_mode`]): what an image that
@@ -1380,6 +1457,10 @@ pub struct NativeImages {
     session_written: BTreeSet<u64>,
     /// The guest memory of those surfaces: another surface that shares it holds what they wrote.
     session_written_ranges: RangeSet,
+    /// Guest memory a recorded buffer write wrote and a skipped command wrote after it (`ImageStore::skipped_wrote`): its bytes
+    /// are the skipped command's, so an image made over it is named by that writer (`read_before_write`) and not read from the
+    /// arena. Reset with the frame.
+    voided: RangeSet,
     /// Guest ranges (start, end, byte) a recorded dispatch proved filled with one byte this frame, with no later write
     /// recorded over them: a surface made from such memory is cleared, not uploaded.
     fills: Vec<(u64, u64, u8)>,
@@ -1458,6 +1539,26 @@ fn is_compressed(format: vk::Format) -> bool {
     (vk::Format::BC1_RGB_UNORM_BLOCK.as_raw()..=vk::Format::BC7_SRGB_BLOCK.as_raw()).contains(&format.as_raw())
 }
 
+/// The metadata bytes (start, end) of the slices `slice..slice + count` of an array target whose metadata is `size` bytes from
+/// `lo` for `layers` slices (`dcc_size_chain` and `htile_size` size a surface as one slice's bytes times the slices): None when
+/// the slices are not a proper part of the array or the bytes do not divide evenly by the slices.
+fn slice_run(lo: u64, size: u64, layers: u32, slice: u32, count: u32) -> Option<(u64, u64)> {
+    if layers <= 1 || count == 0 || count >= layers || slice.checked_add(count)? > layers || size % u64::from(layers) != 0 {
+        return None;
+    }
+    let per = size / u64::from(layers);
+    Some((lo + u64::from(slice) * per, lo + u64::from(slice + count) * per))
+}
+
+/// `range` restricted to the layers `first..first + count` when `slices` names them.
+fn layers_range(mut range: vk::ImageSubresourceRange, slices: Option<(u32, u32)>) -> vk::ImageSubresourceRange {
+    if let Some((first, count)) = slices {
+        range.base_array_layer = first;
+        range.layer_count = count;
+    }
+    range
+}
+
 fn full_range(aspect: vk::ImageAspectFlags, levels: u32, layers: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: levels, base_array_layer: 0, layer_count: layers }
 }
@@ -1501,6 +1602,9 @@ struct Plan {
     dcc_saved: bool,
     /// A DCC texture whose metadata a recorded fill cleared whole: the image is made by this clear (`texture_dcc_clear`).
     dcc_clear: Option<vk::ClearColorValue>,
+    /// The first layers of the image that a copy of an older image overwrites after the image is made (`grow`): their first
+    /// contents are never read, so neither the save, nor memory, nor a fill is asked for them.
+    skip_layers: u32,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1747,6 +1851,9 @@ struct HeldShape {
     /// A command fetched it for writing, or a writer of it was refused or skipped, in this frame, or recorded work of an
     /// earlier frame wrote it: the memory is no longer what the save holds.
     wrote: bool,
+    /// A recorded command (this frame's or an earlier frame's) wrote it: its bytes are what that work left, held by the image.
+    /// Not set when every writer of it was refused or skipped: then the memory holds what those writers left, which nothing holds.
+    recorded: bool,
 }
 
 /// What a bind or a T# asks of a base.
@@ -1786,8 +1893,9 @@ enum Reshape {
 /// * a shape the base had before comes back as its own image, when no other shape's writer ran since;
 /// * a shape the base never had is a new image, made as a first touch is (from the save: nothing wrote the held one),
 ///   or with its contents named unproven (a command wrote the held one, the save does not say what is there now);
-/// * a read of a shape that a writer of another shape overwrote is `surface_alias_mismatch`; a write of such a shape
-///   makes it a new image whose contents are unproven.
+/// * a read of a shape that a recorded writer of another shape overwrote is `surface_alias_mismatch`; a write of such a
+///   shape makes it a new image whose contents are unproven, and so does a read after writers of another shape that were all
+///   refused or skipped (their refusal names the bytes).
 ///
 /// Single-plane depth images, colour images, textures and volumes can each have their own `VkImage`. A matching depth
 /// read uses the held image's depth aspect. Changes involving a separate stencil plane stay with the plane checks.
@@ -1812,7 +1920,10 @@ fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, bool)]) -> 
             }
         }
         None if ask.write => Reshape::New { unproven: held.wrote },
-        None if held.wrote => Reshape::Refuse,
+        // Only refused or skipped writers wrote the held shape: the memory holds what they would have written, which is the
+        // writer's refusal to name; a read through the other shape is a new image with unproven contents.
+        None if held.wrote && held.recorded => Reshape::Refuse,
+        None if held.wrote => Reshape::New { unproven: true },
         None => Reshape::New { unproven: false },
     }
 }
@@ -1828,7 +1939,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -1906,7 +2017,7 @@ impl NativeImages {
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
         let e = self.surfaces.get(&base)?;
-        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e) };
+        let held = HeldShape { family: family_of(e), stencil: e.aspect.contains(vk::ImageAspectFlags::STENCIL), wrote: self.wrote(base, e), recorded: any_layer(&self.ledger.recorded, base) || e.native_made };
         let parked = self.parked.get(&base).map(|v| v.iter().map(|p| (family_of(&p.e), p.shadowed)).collect()).unwrap_or_default();
         Some((held, parked))
     }
@@ -1944,7 +2055,12 @@ impl NativeImages {
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
         match reshape_of(&held, ask, &parked) {
             Reshape::Keep => Ok(None),
-            Reshape::Refuse => Err(name::SURFACE_ALIAS),
+            Reshape::Refuse => {
+                if std::env::var_os("PSURF_DBG").is_some() {
+                    eprintln!("PSURFDBG alias refuse {:#x} held {:?} ask {:?} parked {:?}", base, held, ask, parked);
+                }
+                Err(name::SURFACE_ALIAS)
+            }
             Reshape::Restore(i) => {
                 let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
                 self.park_current(base);
@@ -1992,6 +2108,9 @@ impl NativeImages {
     /// The image just made at `base` holds memory another shape's writer wrote: until a recorded write, its contents are
     /// unproven (a read of it is `image_contents_unproven`, a draw's destination read names it).
     fn unprove(&mut self, base: u64) {
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG unprove {base:#x} cmd {}", self.ledger.cmd);
+        }
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             e.prior_shape_wrote = true;
@@ -2240,10 +2359,20 @@ impl NativeImages {
         let free = p.slice_extent.map(|sz| ((p.base, sz * p.layers as u64), sz));
         // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
         // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG create {:#x} {:?} {}x{} ly {} start_hole {:?} dcc_clear {} range {:?} free {:?} fill {:?}", p.base, p.format, p.width, p.height, p.layers, p.start_hole, p.dcc_clear.is_some(), range, free.map(|f| f.0), range.map(|(b, l)| self.fill_over(b, b + l)));
+        }
         let fill_byte = match range.or(free.map(|f| f.0)) {
-            Some((base, len)) if p.start_hole.is_none() && p.dcc_clear.is_none() => self.fill_over(base, base + len),
+            Some((base, len)) if p.start_hole.is_none() && p.dcc_clear.is_none() => match (p.skip_layers, slice) {
+                (0, _) => self.fill_over(base, base + len),
+                (n, Some(sl)) if (n as u64) * sl < len => self.fill_over(base + n as u64 * sl, base + len),
+                _ => None,
+            },
             _ => None,
         };
+        if std::env::var_os("PSURF_DBG").is_some() && p.skip_layers > 0 {
+            eprintln!("PSURFDBG grow-create {:#x} layers {} skip {} fill_byte {:?} fills {:?}", p.base, p.layers, p.skip_layers, fill_byte, self.fills.iter().filter(|f| range.is_some_and(|(b, l)| f.0 < b + l && b < f.1)).collect::<Vec<_>>());
+        }
         let filled_with = if p.dcc_clear.is_some() { p.dcc_clear } else { match fill_byte.map(|b| (b, fill_clear_value(p.format, b))) {
             Some((b, Ok(v))) => {
                 self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made by a clear", p.base, p.format));
@@ -2259,7 +2388,13 @@ impl NativeImages {
             Some(value) => {
                 io.rec.image_use(image, aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
-                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, p.levels, p.layers)]) };
+                let mut range = full_range(aspect, p.levels, p.layers);
+                if p.dcc_clear.is_none() && p.skip_layers > 0 {
+                    // The layers a copy overwrites after this are not cleared.
+                    range.base_array_layer = p.skip_layers;
+                    range.layer_count = p.layers - p.skip_layers;
+                }
+                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                 Ok((Vec::new(), None))
             }
             None => self.fill(io, image, p, aspect, depth),
@@ -2349,6 +2484,7 @@ impl NativeImages {
                 layout: p.layout.clone(),
                 stencil_hole: p.stencil_hole,
                 stencil_fill: None,
+                stencil_absorbed: false,
                 stencil_tiled: false,
                 stencil_sw_mode: 0,
             },
@@ -2407,6 +2543,9 @@ impl NativeImages {
     /// `image_contents_unproven`) until a write of its own is recorded. It is not a same-base shape change, so its own
     /// base's reshape rule still sees the image as it was.
     fn unprove_shared(&mut self, base: u64) {
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG unprove_shared {base:#x} cmd {}", self.ledger.cmd);
+        }
         if let Some(e) = self.surfaces.get_mut(&base) {
             e.created_holes = true;
             if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
@@ -2415,13 +2554,22 @@ impl NativeImages {
         }
     }
 
+    /// Whether the guest range holds bytes a recorded command wrote and every one of those bytes was written again by a skipped
+    /// command (`voided`).
+    fn voided_over(&self, arena: &dyn Arena, base: u64, len: u64) -> bool {
+        let pieces = arena.gpu_written_pieces(GuestRange { base, len });
+        !pieces.is_empty() && pieces.iter().all(|&(a, b)| self.voided.covers(a, b))
+    }
+
     /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
     /// that is not proven, the holes named.
+
     fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
         let mut names: BTreeSet<String> = BTreeSet::new();
         let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut uploaded: Option<(u32, u32)> = None;
+        let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
         match (&p.start_hole, &p.layout) {
             (Some(n), _) => {
                 names.insert(n.to_string());
@@ -2429,8 +2577,23 @@ impl NativeImages {
             (None, Err(r)) => {
                 names.insert(r.name().to_string());
             }
+            (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
+                // Every byte a recorded command wrote here a skipped command wrote after it: nothing the arena holds is the contents.
+                names.insert(hole::READ_BEFORE_WRITE.to_string());
+            }
             (None, Ok(layout)) => {
                 (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
+                // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
+                // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU.
+                if names.contains(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) {
+                    if let Some(copies) = linear_device_copies(io.arena, p, layout, &done) {
+                        names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
+                        for (layer, b, copy) in copies {
+                            done.insert(layer);
+                            device_copies.push((b, copy));
+                        }
+                    }
+                }
             }
         }
         // Levels outside the view interval were not read: they stay the hole pattern (no view reaches them). The saved
@@ -2470,9 +2633,13 @@ impl NativeImages {
                 }
             }
         }
-        if cleared && !regions.is_empty() {
+        if cleared && (!regions.is_empty() || !device_copies.is_empty()) {
             // The clear and the copies both write the image.
             io.rec.image_use(image, aspect, Use::TransferDst);
+        }
+        for (b, copy) in &device_copies {
+            io.rec.buffer_use(*b, Use::TransferSrc);
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), b.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(copy)) };
         }
         if !regions.is_empty() {
             let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
@@ -2631,6 +2798,7 @@ impl NativeImages {
                     e.stencil_tiled = t.stencil_tiled;
                     e.stencil_sw_mode = t.stencil_sw_mode;
                     e.stencil_fill = None;
+                    e.stencil_absorbed = false;
                     e.stencil_hole = true;
                     e.created_holes = true;
                     if !e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
@@ -2678,6 +2846,7 @@ impl NativeImages {
                 view: None,
                 dcc_saved,
                 dcc_clear: None,
+                skip_layers: 0,
             };
             // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
             // own creation records, as `grow` keeps them.
@@ -2785,6 +2954,7 @@ impl NativeImages {
                 if plane == PlaneOf::Stencil {
                     // The aspect now holds the plane image's bytes, not the byte a whole-plane fill cleared it to.
                     new.stencil_fill = None;
+                    new.stencil_absorbed = false;
                 }
                 new.created_holes |= old.created_holes;
                 new.native_made |= old.native_made;
@@ -2882,6 +3052,7 @@ impl NativeImages {
                 view: None,
                 dcc_saved: false,
                 dcc_clear: Some(zero),
+                skip_layers: 0,
             };
             let kept = self.keep_rows(sbase, 1);
             if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -2909,6 +3080,7 @@ impl NativeImages {
             view: view_fill(s),
             dcc_saved: false,
             dcc_clear: Some(zero),
+            skip_layers: 0,
         };
         let kept = self.keep_rows(base, layers);
         if let Err(why) = self.create_reshaped(io, plan, None) {
@@ -3073,8 +3245,15 @@ impl NativeImages {
             // A new layer's stencil was not cleared by the fill: it stays a named hole.
             stencil_hole: old.stencil_hole || old.stencil_fill.is_some(),
             view: None,
-            dcc_saved: false,
+            // The first contents of the new layers come from the save's texels where it holds them (a depth or colour image takes
+            // them only when the first image of the base did: `saved_depth`, `saved_whole`).
+            dcc_saved: match old.made {
+                Made::Depth => saved_depth(io.arena, base, old.format, old.width, old.height, layers).is_some(),
+                Made::Color => saved_whole(io.arena, Made::Color, true, base, old.format, old.width, old.height, layers, 1, old.levels).is_some(),
+                Made::Texture => false,
+            },
             dcc_clear: None,
+            skip_layers: old_layers.min(layers),
         };
         if let Err(e) = self.create(io, plan) {
             self.surfaces.insert(base, old);
@@ -3151,6 +3330,24 @@ impl NativeImages {
         };
         let (lo, hi) = (m.base, m.base + size);
         let found = self.meta.find(lo, hi);
+        // A target bound to some slices of an array (a shadow map's faces are cleared and drawn one slice at a time) has the
+        // metadata of those slices cleared: addrlib sizes DCC and HTILE as the bytes of one slice times the slices
+        // (`dcc_size_chain`, `htile_size`), each slice in its own run. A fill that holds the whole run of the bound slices
+        // clears those layers of the image.
+        let mut slices: Option<(u32, u32)> = None;
+        let found = match found {
+            metaclear::Found::Partial(_) => match slice_run(lo, size, t.layers, t.slice, t.slice_count) {
+                Some((slo, shi)) => match self.meta.find(slo, shi) {
+                    metaclear::Found::Whole(f) => {
+                        slices = Some((t.slice, t.slice_count));
+                        metaclear::Found::Whole(f)
+                    }
+                    _ => found,
+                },
+                None => found,
+            },
+            other => other,
+        };
         if found != metaclear::Found::None {
             // A bind of writable metadata may overwrite any byte in this extent, including a pending fill after a gap.
             self.meta.take(lo, hi);
@@ -3158,6 +3355,9 @@ impl NativeImages {
         let f = match found {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {
+                if std::env::var_os("PSURF_DBG").is_some() {
+                    eprintln!("PSURFDBG metapartial {what} target {:#x} {}x{} ly {} slice {}..{} lo {lo:#x} size {size:#x} fill {:?} held layers {:?}", t.base, t.width, t.height, t.layers, t.slice, t.slice_count, f, self.surfaces.get(&t.base).map(|e| e.layers));
+                }
                 self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
                 self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
                 return;
@@ -3176,6 +3376,7 @@ impl NativeImages {
         }
         match m.kind {
             MetaKind::Dcc { comp_swap, words, shared } => {
+                let range = layers_range(full_range(e.aspect, e.levels, e.layers), slices);
                 let value = if shared { Err(metaclear::name::DCC_SHARED_UNRESOLVED) } else { metaclear::dcc_code(f.word).and_then(|code| metaclear::dcc_clear(code, t.format, comp_swap, Some(words))) };
                 let value = match value {
                     Ok(v) => v,
@@ -3188,12 +3389,12 @@ impl NativeImages {
                 };
                 io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
-                unsafe { c.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
-                // The colour plane is the image's only aspect: the clear covers the whole image.
-                e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], true);
+                unsafe { c.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                // The colour plane is the image's only aspect: the clear covers the whole image, or the bound slices of it.
+                e.pending = pending_after_meta_clear(&e.pending, &[name::TARGET_DCC], slices.is_none());
                 let bits = unsafe { value.uint32 };
-                let line = format!("{head} cleared to {bits:08x?}");
-                self.after_meta_clear(t.base, true);
+                let line = format!("{head} cleared to {bits:08x?}{}", slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
+                self.after_meta_clear(t.base, Some(slices.unwrap_or((0, 0))));
                 self.fill_line(line);
             }
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
@@ -3211,18 +3412,19 @@ impl NativeImages {
                 io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
                 let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
-                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
+                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[layers_range(full_range(aspect, e.levels, e.layers), slices)]) };
                 // The clear covers the whole image when every aspect it has is cleared: the depth plane always, the stencil
                 // plane when HTILE proves it or an independent whole-plane fill still proves it.
-                let stencil_proven = c2.stencil.is_some() || e.stencil.is_some_and(|plane| stencil_plane_in_image(&self.fills, plane, e.stencil_tiled, e.stencil_fill));
+                let stencil_proven = c2.stencil.is_some() || (e.stencil.is_some() && !e.stencil_tiled && e.stencil_absorbed);
                 let whole = stencil_proven || !e.aspect.contains(vk::ImageAspectFlags::STENCIL);
                 let dropped: &[&str] = if stencil_proven { &[name::TARGET_HTILE, "target_depth", name::TARGET_STENCIL] } else { &[name::TARGET_HTILE, "target_depth"] };
                 if c2.stencil.is_some() {
                     e.stencil_fill = None;
+                    e.stencil_absorbed = false;
                 }
-                e.pending = pending_after_meta_clear(&e.pending, dropped, whole);
-                let line = format!("{head} cleared to depth {} stencil {:?}", c2.depth, c2.stencil);
-                self.after_meta_clear(t.base, whole);
+                e.pending = pending_after_meta_clear(&e.pending, dropped, whole && slices.is_none());
+                let line = format!("{head} cleared to depth {} stencil {:?}{}", c2.depth, c2.stencil, slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
+                self.after_meta_clear(t.base, if whole { slices.or(Some((0, 0))) } else { None });
                 self.fill_line(line);
             }
         }
@@ -3241,6 +3443,10 @@ impl NativeImages {
         let cmd = io.rec.cmd();
         unsafe { ctx().device.cmd_clear_depth_stencil_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(aspect, e.levels, e.layers)]) };
         e.stencil_fill = Some(byte);
+        e.stencil_absorbed = true;
+        if std::env::var_os("PSURF_DBG").is_some() {
+            eprintln!("PSURFDBG clear_stencil_plane {base:#x} byte {byte} cmd {}", self.ledger.cmd);
+        }
         if e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
             e.pending.retain(|n| n != name::TARGET_STENCIL);
             e.created_holes = !e.pending.is_empty();
@@ -3254,20 +3460,29 @@ impl NativeImages {
         let cmd = io.rec.cmd();
         unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[full_range(e.aspect, e.levels, e.layers)]) };
         e.pending = pending_after_meta_clear(&e.pending, &[name::TEXTURE_DCC, name::TARGET_DCC], true);
-        self.after_meta_clear(base, true);
+        self.after_meta_clear(base, Some((0, 0)));
     }
 
     /// A metadata clear establishes whole-image provenance only when it proves every aspect. The level ledger has no planes.
-    fn after_meta_clear(&mut self, base: u64, whole: bool) {
+    /// `cleared`: None, the clear did not cover every aspect; Some((0, 0)), it wrote every byte of the image; Some((first,
+    /// count)), it wrote every byte of those layers (the other layers keep what they held and their names).
+    fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
         let Some(e) = self.surfaces.get_mut(&base) else { return };
         let range = e.range;
-        if whole {
-            e.filled = (0, e.levels.saturating_sub(1));
-            // The clear wrote every byte of the image: what another shape's writer left under it is gone.
-            e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
-            e.created_holes = !e.pending.is_empty();
-            e.incomplete = false;
-            self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), (0, e.layers));
+        match cleared {
+            Some((0, 0)) => {
+                e.filled = (0, e.levels.saturating_sub(1));
+                // The clear wrote every byte of the image: what another shape's writer left under it is gone.
+                e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
+                e.created_holes = !e.pending.is_empty();
+                e.incomplete = false;
+                self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), (0, e.layers));
+            }
+            Some(layers) => {
+                e.created_holes = !e.pending.is_empty();
+                self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), layers);
+            }
+            None => {}
         }
         if let Some((b, l)) = range {
             self.fills_subtract(b, b + l);
@@ -3420,6 +3635,9 @@ impl NativeImages {
                 }
                 // A recorded buffer write over the plane's memory is not in the image.
                 if e.made == Made::Depth && e.range.is_some_and(|(base, len)| io.arena.gpu_written(GuestRange { base, len })) {
+                    if std::env::var_os("PSURF_DBG").is_some() {
+                        eprintln!("PSURFDBG depthplane {:#x} range {:?} fills {:?} pieces {:?}", t.base, e.range, self.fills.iter().filter(|f| e.range.is_some_and(|(b, l)| f.0 < b + l && b < f.1)).collect::<Vec<_>>(), e.range.map(|(base, len)| io.arena.gpu_written_pieces(GuestRange { base, len })));
+                    }
                     return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                 }
                 let (image, format, image_aspect) = (e.image, e.format, e.aspect);
@@ -3460,6 +3678,9 @@ impl NativeImages {
             // A DCC texture whose old-core image the save holds whole: the native image is plain and takes the saved values.
             // A recorded one-byte fill over its memory keeps the DCC hole (the fill wrote the data bytes, not the DCC keys).
             let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, s.levels).is_some();
+            if s.dcc && !dcc_saved && std::env::var_os("PSURF_DBG").is_some() {
+                eprintln!("PSURFDBG dcc {:#x} fmt {:?} {}x{} lv {} ly {} sw {} layout_ok {} kind {:?} saved {:?}", t.base, s.format, t.width, t.height, s.levels, s.layers, t.sw_mode, s.layout.is_ok(), io.arena.save_hole_at(t.base), io.arena.gpu_image(t.base).map(|x| (x.vkformat, x.width, x.height, x.layers, x.levels)));
+            }
             // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
             let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
             let plan = Plan {
@@ -3481,6 +3702,7 @@ impl NativeImages {
                 view: view_fill(&s),
                 dcc_saved,
                 dcc_clear,
+                skip_layers: 0,
             };
             self.create_reshaped(io, plan, unproven)?;
         }
@@ -3525,7 +3747,10 @@ impl NativeImages {
         // A recorded buffer write over the plane's memory is not in the image, unless it is a whole-plane one-byte fill the
         // image's stencil aspect was cleared to (the title memsets the plane with a compute program).
         if let Some((base, len)) = e.stencil.filter(|(base, _)| *base == s.t.base) {
-            let in_image = stencil_plane_in_image(&self.fills, (base, len), e.stencil_tiled, e.stencil_fill);
+            let in_image = !e.stencil_tiled && e.stencil_absorbed;
+            if std::env::var_os("PSURF_DBG").is_some() {
+                eprintln!("PSURFDBG stencil {:#x}+{:#x} tiled {} absorbed {} fill {:?} gpu_written {} fills {:?}", base, len, e.stencil_tiled, e.stencil_absorbed, e.stencil_fill, io.arena.gpu_written(GuestRange { base, len }), self.fills.iter().filter(|f| f.0 < base + len && base < f.1).collect::<Vec<_>>());
+            }
             if let Some(n) = stencil_plane_refusal(io.arena.gpu_written(GuestRange { base, len }), in_image) {
                 return Err(n);
             }
@@ -3547,6 +3772,29 @@ impl NativeImages {
         let view = self.view(dbase, key)?;
         let extent = vk::Extent3D { width: s.t.width, height: s.t.height, depth: 1 };
         Ok(Surface { base: s.t.base, image, view, format, extent, aspect: vk::ImageAspectFlags::STENCIL, image_aspect })
+    }
+}
+
+impl NativeImages {
+    /// A recorded or skipped command wrote the guest memory `r`: a fill proven earlier no longer holds where `r` lies. A buffer
+    /// write (`buffer`) over a stencil plane that is not a fill (a fill is taken by `memory_filled` right after) is not in the
+    /// stencil aspect; a write of the image itself (a skipped draw's target) is. Cost: a pass over the depth images with a
+    /// stencil plane, a few, per buffer write.
+    fn void_memory(&mut self, r: GuestRange, buffer: bool) {
+        self.stand.epoch += 1;
+        let end = r.base.saturating_add(r.len);
+        if buffer {
+            for db in self.stencil_of.values() {
+                if let Some(e) = self.surfaces.get_mut(db) {
+                    if e.stencil.is_some_and(|(b, l)| b < end && r.base < b.saturating_add(l)) {
+                        e.stencil_absorbed = false;
+                    }
+                }
+            }
+        }
+        self.shadow_parked(r.base, end);
+        self.fills_subtract(r.base, end);
+        self.meta.subtract(r.base, end);
     }
 }
 
@@ -3677,18 +3925,27 @@ impl ImageStore for NativeImages {
         }
     }
 
+    fn skipped_wrote(&mut self, r: GuestRange, image: bool, over: &[(u64, u64)]) {
+        for &(a, b) in over {
+            self.voided.add(a, b);
+        }
+        // A skipped draw's target write is the image's own write, not a buffer write over its memory.
+        self.void_memory(r, !image);
+    }
+
     fn memory_written(&mut self, r: GuestRange) {
-        self.stand.epoch += 1;
-        self.shadow_parked(r.base, r.base.saturating_add(r.len));
-        self.fills_subtract(r.base, r.base.saturating_add(r.len));
-        self.meta.subtract(r.base, r.base.saturating_add(r.len));
+        // A recorded write after a skipped one makes the bytes its own.
+        self.voided.remove(r.base, r.base.saturating_add(r.len));
+        self.void_memory(r, true);
     }
 
     fn memory_write_unknown(&mut self) {
+        for e in self.surfaces.values_mut() {
+            e.stencil_absorbed = false;
+        }
         self.fills.clear();
         self.meta = metaclear::Pending::default();
     }
-
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.meta.add(r.base, r.base.saturating_add(r.len), word);
     }
@@ -3891,6 +4148,7 @@ impl ImageStore for NativeImages {
         for (base, e) in self.surfaces.iter_mut() {
             // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
             e.stencil_fill = None;
+            e.stencil_absorbed = false;
             if self.ledger.is_recorded(*base) {
                 e.native_made = true;
             }
@@ -3955,6 +4213,7 @@ impl ImageStore for NativeImages {
         // `written()` and the final copy mean the frame's own writes: the record starts empty.
         self.ledger = WriteLedger { log_on: self.ledger.log_on, cmd: Unrun::NO_CMD, ..WriteLedger::default() };
         self.fills.clear();
+        self.voided = RangeSet::default();
         self.meta = metaclear::Pending::default();
         self.fill_lines.clear();
         self.frame_no += 1;

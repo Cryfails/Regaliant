@@ -451,6 +451,9 @@ pub trait CmdOps: Send + Sync {
     /// Before a CP operation executes: every earlier command has completed and its writes are available to the transfer
     /// and to the host, so a CP write that is a label cannot be seen by the game ahead of the work it follows.
     fn barrier_cp(&self, cb: vk::CommandBuffer);
+    /// A batch of queue `slot` begins (`end` false: its first command) or ends (`end` true: its last, after the images went home) in `cb`:
+    /// the GPU time probe of a measuring boot writes a timestamp (`gputime`). Nothing by default.
+    fn gpu_stamp(&self, _slot: usize, _cb: vk::CommandBuffer, _end: bool) {}
     fn image_barrier(&self, cb: vk::CommandBuffer, image: vk::Image, aspect: vk::ImageAspectFlags, step: ImgStep);
     /// The images a closing batch returns to their home layout (`imagelife`), in one call.
     fn images_home(&self, cb: vk::CommandBuffer, images: &[(vk::Image, vk::ImageAspectFlags, ImgStep)]) {
@@ -472,6 +475,10 @@ pub trait CmdOps: Send + Sync {
 pub struct VkOps;
 
 impl CmdOps for VkOps {
+    fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool) {
+        super::gputime::stamp(slot, cb, end);
+    }
+
     fn barrier_all(&self, cb: vk::CommandBuffer) {
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -568,6 +575,9 @@ pub struct SpineRecorder {
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
     /// A command wrote through a descriptor a shader wrote since the last global barrier: the next image use starts with one.
     unbounded_owed: bool,
+    /// The command declared more uses than `PENDING_CAP` since its last `cmd()`: the ones past it are not kept, so a carry is refused by
+    /// name (`imagelife::CARRY_OVERFLOW`), never a silent loss of the carry.
+    pending_over: bool,
 }
 
 /// Most uses a command may declare before its `cmd()` (a command that never fetches its command buffer does not grow the lists).
@@ -582,12 +592,15 @@ impl SpineRecorder {
         arena.life().attach(slot, ops.clone());
         let a = arena.clone();
         let l = leaf.clone();
+        let o = ops.clone();
         spine.set_batch_end(Box::new(move |slot, cmd| {
             let cb = vk::CommandBuffer::from_raw(cmd);
             // (L4: an open rendering instance ends first. The barriers that return the images come after it, and so does vkEndCommandBuffer:
             // VUID-vkEndCommandBuffer-commandBuffer-00060, "there must not be an active render pass instance".)
             l.close_if(cb);
             a.life().close_batch(slot, cb);
+            // (The GPU time probe's end stamp is the batch's last command; a no-op unless a measuring boot asked for it.)
+            o.gpu_stamp(slot, cb, true);
         }));
         SpineRecorder {
             spine,
@@ -603,6 +616,7 @@ impl SpineRecorder {
             pending_images: Vec::new(),
             pending_bufs: Vec::new(),
             unbounded_owed: false,
+            pending_over: false,
         }
     }
 
@@ -620,6 +634,7 @@ impl SpineRecorder {
                 self.cb = vk::CommandBuffer::from_raw(raw);
                 if fresh {
                     self.ops.barrier_all(self.cb);
+                    self.ops.gpu_stamp(self.slot, self.cb, false);
                     self.hazards.reset();
                     self.unbounded_owed = false;
                     self.recording += 1;
@@ -668,6 +683,7 @@ impl SpineRecorder {
         self.hazards.reset();
         self.pending_images.clear();
         self.pending_bufs.clear();
+        self.pending_over = false;
         Ok(cb)
     }
 
@@ -725,6 +741,11 @@ impl SpineRecorder {
     /// its own the batch closes again and the carry starts over. Cost: nothing without a split; with one, one claim per use the
     /// command had declared.
     fn carry(&mut self) -> bool {
+        if self.pending_over {
+            self.arena.life().stats().carry_overflow.fetch_add(1, Ordering::Relaxed);
+            self.failed.set(Some(super::imagelife::CARRY_OVERFLOW));
+            return false;
+        }
         if self.pending_images.is_empty() && self.pending_bufs.is_empty() {
             return true;
         }
@@ -831,6 +852,7 @@ impl Recorder for SpineRecorder {
         // The command has declared its uses; what it declares from here is the next command's.
         self.pending_images.clear();
         self.pending_bufs.clear();
+        self.pending_over = false;
         self.begin().unwrap_or_else(vk::CommandBuffer::null)
     }
 
@@ -846,9 +868,10 @@ impl Recorder for SpineRecorder {
         let kind = if u == Use::Write { crate::heapprobe::KIND_SHADER } else { crate::heapprobe::KIND_TRANSFER };
         if self.use_buffer(b, u, true, kind).is_some() {
             if self.pending_bufs.len() >= PENDING_CAP {
-                self.pending_bufs.clear();
+                self.pending_over = true;
+            } else {
+                self.pending_bufs.push((b, u, true, kind));
             }
-            self.pending_bufs.push((b, u, true, kind));
         }
     }
 
@@ -865,9 +888,10 @@ impl Recorder for SpineRecorder {
             return;
         }
         if self.pending_images.len() >= PENDING_CAP {
-            self.pending_images.clear();
+            self.pending_over = true;
+        } else {
+            self.pending_images.push((image, aspect, u));
         }
-        self.pending_images.push((image, aspect, u));
     }
 
     /// A command through a descriptor a shader wrote may read or write any image: it waits for every other queue's newest batch that
@@ -1884,7 +1908,7 @@ impl LiveShared {
 
     /// The `NFRAME LIVE LOCKS` row: the short locks that replaced the world lock, what each queue's calls cost, and what the engine refused
     /// or deferred for being a shared engine. `world_takes` is 0 by construction (there is no world lock). The hold times are sampled one
-    /// take in 64, on unless `DS_LIVE_LOCKS=0` (`lockstat`); the rest is counted always.
+    /// take in 64, only with `DS_LIVE_COSTS=1` (`lockstat`); the rest is counted always.
     fn locks_row(&self) -> String {
         let flips = self.counts.flips.load(Ordering::Relaxed);
         let flip_us = self.counts.flip_us.load(Ordering::Relaxed);
@@ -1909,7 +1933,7 @@ impl LiveShared {
         )
     }
 
-    /// One consumer call's time on its queue (two clock reads a call, unless `DS_LIVE_LOCKS=0`).
+    /// One consumer call's time on its queue (two clock reads a call, only with `DS_LIVE_COSTS=1`).
     fn call_time(&self, slot: usize, t: Option<std::time::Instant>) {
         self.counts.calls[slot].fetch_add(1, Ordering::Relaxed);
         if let Some(t) = t {
@@ -3230,18 +3254,31 @@ fn end_session(report: &str) -> ! {
 /// The live store (its miss log counts go on the status row).
 static STORE: OnceLock<Arc<super::savedstore::SavedStore>> = OnceLock::new();
 
-/// What one gfx flip cost (G307 item 4): the reader's time in its draws and in its dispatches (the waits for the short locks included),
-/// the time every queue waited for the image store's and the book's locks, and the time since the flip before.
+/// What one gfx flip cost (G307 item 4, G315): the reader's time in its draws and in its dispatches (the waits for the short locks
+/// included), the time every queue waited for the image store's and the book's locks, the time since the flip before, the GPU time the
+/// batches of the graphics queue and of the other queues took (`gputime`), and the CPU time of the whole process.
 #[derive(Clone, Copy)]
 struct FlipCost {
     draw_ns: u64,
     dispatch_ns: u64,
     lock_wait_us: u64,
     interval_us: u64,
+    gpu_gfx_ns: u64,
+    gpu_other_ns: u64,
+    cpu_us: u64,
 }
 
-/// The flips' costs (the most `COST_CAP`), the time of the last flip, and the lock wait counted at it.
-static FLIP_COSTS: Mutex<(Vec<FlipCost>, Option<std::time::Instant>, u64)> = Mutex::new((Vec::new(), None, 0));
+/// What the last flip saw (the counters below are running totals; a flip's cost is the difference).
+#[derive(Default)]
+struct FlipLast {
+    at: Option<std::time::Instant>,
+    lock_wait_us: u64,
+    gpu: (u64, u64),
+    cpu_us: u64,
+}
+
+/// The flips' costs (the most `COST_CAP`) and what the last flip saw. Only filled with `DS_LIVE_COSTS=1` (`lockstat::timing`).
+static FLIP_COSTS: Mutex<(Vec<FlipCost>, FlipLast)> = Mutex::new((Vec::new(), FlipLast { at: None, lock_wait_us: 0, gpu: (0, 0), cpu_us: 0 }));
 const COST_CAP: usize = 1 << 15;
 
 /// The gfx reader's time in the draw hook and in its dispatches since the last flip (ns), taken at the flip into `FLIP_COSTS`.
@@ -3264,21 +3301,48 @@ fn flip_cost_dispatch(t: Option<std::time::Instant>) {
     }
 }
 
-/// At the gfx queue's flip, with the time every queue has waited for the short locks so far: four relaxed loads and swaps, one clock read,
-/// one push under a leaf lock (nothing when the timing is off).
+/// The CPU time (kernel plus user) every thread of the process has used so far, in microseconds: the whole process, the game's threads and
+/// the engine's alike (Win32 GetProcessTimes; its counts are in 100 ns units and advance in clock ticks, so a single flip's difference is
+/// coarse, the mean over many flips is exact). 0 when the call fails.
+fn process_cpu_us() -> u64 {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the four out-pointers name live locals; the pseudo-handle of the current process needs no close.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+    let count = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    if ok { (count(kernel) + count(user)) / 10 } else { 0 }
+}
+
+/// At the gfx queue's flip, with the time every queue has waited for the short locks so far: the batches the device finished are read
+/// (`gputime::drain`), a few relaxed loads and swaps, two clock reads, one system call and one push under a leaf lock. Nothing when the
+/// timing is off.
 fn note_flip_cost(wait: u64) {
     if !lockstat::timing() {
         return;
     }
+    super::gputime::drain();
     let now = std::time::Instant::now();
     let (draw_ns, dispatch_ns) = (FLIP_DRAW_NS.swap(0, Ordering::Relaxed), FLIP_DISPATCH_NS.swap(0, Ordering::Relaxed));
+    let gpu = super::gputime::totals();
+    let cpu = process_cpu_us();
     let mut g = FLIP_COSTS.lock();
-    let interval_us = g.1.map_or(0, |t| now.duration_since(t).as_micros() as u64);
-    let lock_wait_us = wait.saturating_sub(g.2);
-    g.1 = Some(now);
-    g.2 = wait;
+    let last = &mut g.1;
+    let c = FlipCost {
+        draw_ns,
+        dispatch_ns,
+        lock_wait_us: wait.saturating_sub(last.lock_wait_us),
+        interval_us: last.at.map_or(0, |t| now.duration_since(t).as_micros() as u64),
+        gpu_gfx_ns: gpu.0.saturating_sub(last.gpu.0),
+        gpu_other_ns: gpu.1.saturating_sub(last.gpu.1),
+        cpu_us: if last.at.is_some() { cpu.saturating_sub(last.cpu_us) } else { 0 },
+    };
+    *last = FlipLast { at: Some(now), lock_wait_us: wait, gpu, cpu_us: cpu };
     if g.0.len() < COST_CAP {
-        g.0.push(FlipCost { draw_ns, dispatch_ns, lock_wait_us, interval_us });
+        g.0.push(c);
     }
 }
 
@@ -3292,8 +3356,20 @@ fn stats3(mut v: Vec<u64>) -> (f64, u64, u64) {
     (mean, v[v.len() / 2], v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)])
 }
 
-/// The cost per flip row part: CPU ms per flip of the draws and of the dispatches (mean, p99), the short-lock wait per flip, the flip interval.
+/// The cost per flip row part (RPERF-G307 item 4, G315): CPU ms per flip of the draws and of the dispatches (mean, p99), the whole process's
+/// CPU ms per flip (mean), the GPU ms per flip of the graphics queue's batches and of the other queues' (mean, p99; a queue's batches are
+/// timed on their own, queues overlap), the short-lock wait per flip, the flip interval, and every place a thread blocks for the device or
+/// another queue (`Spine::wait_sites`: blocking calls and ms blocked per flip). The per-flip fields exist only with `DS_LIVE_COSTS=1`
+/// (`costs=off` says so); the blocking counts are always kept.
 fn cost_row() -> String {
+    let flips = crate::gpu::FRAMES.load(Ordering::Relaxed).max(1) as f64;
+    let waits: String = HOOKS
+        .get()
+        .map(|h| h.spine.wait_sites().iter().map(|&(n, c, ns)| format!(" wait_{n}_calls_per_flip={:.3} wait_{n}_ms_per_flip={:.3}", c as f64 / flips, ns as f64 / 1e6 / flips)).collect())
+        .unwrap_or_default();
+    if !lockstat::timing() {
+        return format!("costs=off {}{waits}", super::gputime::row());
+    }
     let g = FLIP_COSTS.lock();
     let n = g.0.len();
     let ms = |v: Vec<u64>, per: f64| {
@@ -3303,9 +3379,13 @@ fn cost_row() -> String {
     let (dm, dp) = ms(g.0.iter().map(|c| c.draw_ns).collect(), 1e6);
     let (sm, sp) = ms(g.0.iter().map(|c| c.dispatch_ns).collect(), 1e6);
     let (wm, wp) = ms(g.0.iter().map(|c| c.lock_wait_us).collect(), 1e3);
+    let (gm, gp) = ms(g.0.iter().map(|c| c.gpu_gfx_ns).collect(), 1e6);
+    let (om, op) = ms(g.0.iter().map(|c| c.gpu_other_ns).collect(), 1e6);
+    let (cm, _) = ms(g.0.iter().map(|c| c.cpu_us).collect(), 1e3);
     let (_, imed, ip99) = stats3(g.0.iter().skip(1).map(|c| c.interval_us).collect());
     format!(
-        "flips_costed={n} draw_ms_per_flip_mean={dm:.3} draw_ms_per_flip_p99={dp:.3} dispatch_ms_per_flip_mean={sm:.3} dispatch_ms_per_flip_p99={sp:.3} lock_wait_ms_per_flip_mean={wm:.3} lock_wait_ms_per_flip_p99={wp:.3} flip_interval_ms_median={:.3} flip_interval_ms_p99={:.3}",
+        "costs=on flips_costed={n} draw_ms_per_flip_mean={dm:.3} draw_ms_per_flip_p99={dp:.3} dispatch_ms_per_flip_mean={sm:.3} dispatch_ms_per_flip_p99={sp:.3} process_cpu_ms_per_flip_mean={cm:.3} gpu_gfx_ms_per_flip_mean={gm:.3} gpu_gfx_ms_per_flip_p99={gp:.3} gpu_other_ms_per_flip_mean={om:.3} gpu_other_ms_per_flip_p99={op:.3} {} lock_wait_ms_per_flip_mean={wm:.3} lock_wait_ms_per_flip_p99={wp:.3} flip_interval_ms_median={:.3} flip_interval_ms_p99={:.3}{waits}",
+        super::gputime::row(),
         imed as f64 / 1e3,
         ip99 as f64 / 1e3
     )
@@ -4519,6 +4599,26 @@ mod tests {
         let st = r.arena.life().stats();
         assert_eq!((st.cross_waits.load(Ordering::Relaxed), st.batch_splits.load(Ordering::Relaxed), st.carried.load(Ordering::Relaxed)), (1, 1, 1));
         assert_eq!(st.cross_waits_read_after_read.load(Ordering::Relaxed), 0, "the gfx batch wrote b");
+    }
+
+    /// A command that declared more uses than the recorder keeps loses nothing silently: a split after that point is refused by name, counted.
+    #[test]
+    fn live_a_split_past_the_pending_cap_is_a_named_counted_refusal_not_a_lost_carry() {
+        let r = Rig::new(true);
+        let (slot2, mut rec2) = second_queue(&r);
+        let b = vk::Image::from_raw(0x4f00);
+        let color = vk::ImageAspectFlags::COLOR;
+        r.queue.rec.lock().image_use(b, color, Use::Write);
+        for i in 0..=PENDING_CAP as u64 {
+            rec2.image_use(vk::Image::from_raw(0x5000 + i), color, Use::Color);
+        }
+        let v1 = r.spine.open_value(slot2);
+        rec2.image_use(b, color, Use::Read); // waits for the gfx batch: closes the batch
+        assert_eq!(r.spine.open_value(slot2), v1 + 1, "the wait closed the batch");
+        assert_eq!(rec2.failed(), Some(super::super::imagelife::CARRY_OVERFLOW));
+        assert_eq!(r.arena.life().stats().carry_overflow.load(Ordering::Relaxed), 1);
+        // (A command that stays under the cap carries as before: the test above.)
+        let _ = slot2;
     }
 
     /// The buffers a command declared before the wait that split its batch are declared again too: the next command's read of one still

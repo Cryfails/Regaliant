@@ -40,6 +40,15 @@ use std::time::{Duration, Instant};
 
 /// The game's queues: the graphics queue (slot 0) and seven compute queues (the old table is 8 wide).
 pub const MAX_QUEUES: usize = 8;
+
+/// The places a thread of the engine blocks for the device or another queue (`Spine::wait_wake`): at the flip for the batch to be submitted,
+/// for a batch to be done (`wait_done`), for a command pool of the ring, for a CPU read's writers to publish, and at a wait on a label.
+pub const WAIT_SITES: [&str; 5] = ["at_flip", "batch_done", "ring_full", "cpu_read", "label"];
+const SITE_AT_FLIP: usize = 0;
+const SITE_DONE: usize = 1;
+const SITE_RING_FULL: usize = 2;
+const SITE_CPU_READ: usize = 3;
+const SITE_LABEL: usize = 4;
 /// Command pools per queue (each its own VkCommandPool).
 pub const RING: usize = 3;
 /// The write history holds at most this many addresses.
@@ -379,6 +388,9 @@ pub struct Spine {
     live: AtomicBool,
     /// What a live engine can say of a word a wait is stuck on (`set_wait_note`); read only when a wait reports.
     wait_note: OnceLock<Box<dyn Fn(u64) -> String + Send + Sync>>,
+    /// Blocking calls and nanoseconds blocked, by site (`WAIT_SITES`, `wait_wake`).
+    wait_n: [AtomicU64; WAIT_SITES.len()],
+    wait_ns: [AtomicU64; WAIT_SITES.len()],
     /// The recorded GPU (shader) writes a live engine knows of that cover [addr, addr+len): (queue slot, batch value) of each
     /// that has not completed (`set_shader_writes`). The pending table of L2 of the live plan: a wait on a word a shader writes
     /// has a known writer.
@@ -418,6 +430,8 @@ impl Spine {
             fatal: OnceLock::new(),
             live: AtomicBool::new(false),
             wait_note: OnceLock::new(),
+            wait_n: std::array::from_fn(|_| AtomicU64::new(0)),
+            wait_ns: std::array::from_fn(|_| AtomicU64::new(0)),
             shader_writes: OnceLock::new(),
             batch_end: OnceLock::new(),
             word_book: OnceLock::new(),
@@ -572,10 +586,22 @@ impl Spine {
         self.wake.1.notify_all();
     }
 
-    fn wait_wake(&self, d: Duration) {
-        let mut g = self.wake.0.lock();
-        let seen = *g;
-        let _ = self.wake.1.wait_while_for(&mut g, |n| *n == seen, d);
+    fn wait_wake(&self, site: usize, d: Duration) {
+        let t = Instant::now();
+        {
+            let mut g = self.wake.0.lock();
+            let seen = *g;
+            let _ = self.wake.1.wait_while_for(&mut g, |n| *n == seen, d);
+        }
+        // The time a calling thread spends blocked, by site (two relaxed adds; the clock is read here because the thread blocks anyway).
+        self.wait_ns[site].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.wait_n[site].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The blocking the spine did so far, by site: (name, blocking calls, nanoseconds blocked). A site is one place a thread of the engine
+    /// holds still for the device or another queue (`WAIT_SITES`); not a lock wait (`lockstat`).
+    pub fn wait_sites(&self) -> [(&'static str, u64, u64); WAIT_SITES.len()] {
+        std::array::from_fn(|i| (WAIT_SITES[i], self.wait_n[i].load(Ordering::Relaxed), self.wait_ns[i].load(Ordering::Relaxed)))
     }
 
     // -------------------------------------------------------------------------------------------
@@ -716,7 +742,7 @@ impl Spine {
             if self.host.shutting_down() || start.elapsed() >= self.cfg.gpu_stall {
                 return Err(Stop(name::WAIT_NATIVE_LABEL));
             }
-            self.wait_wake(Duration::from_millis(1));
+            self.wait_wake(SITE_AT_FLIP, Duration::from_millis(1));
         }
         Ok(last)
     }
@@ -993,7 +1019,7 @@ impl Spine {
             if self.fatal.get().is_some() || self.host.shutting_down() || start.elapsed() >= timeout {
                 return false;
             }
-            self.wait_wake(Duration::from_micros(500));
+            self.wait_wake(SITE_DONE, Duration::from_micros(500));
         }
         true
     }
@@ -1044,7 +1070,7 @@ impl Spine {
                 return Err(Stop(name::RING_FULL_TIMEOUT));
             }
             drop(q);
-            self.wait_wake(Duration::from_millis(1));
+            self.wait_wake(SITE_RING_FULL, Duration::from_millis(1));
         }
     }
 
@@ -1402,7 +1428,7 @@ impl Spine {
             if self.host.shutting_down() || started.elapsed() >= self.cfg.gpu_stall {
                 return Err(Stop(name::WAIT_NATIVE_LABEL));
             }
-            self.wait_wake(Duration::from_micros(500));
+            self.wait_wake(SITE_CPU_READ, Duration::from_micros(500));
         }
         Ok(())
     }
@@ -1600,7 +1626,7 @@ impl Spine {
             if spins < 200 {
                 self.host.pause(spins);
             } else {
-                self.wait_wake(Duration::from_micros(500));
+                self.wait_wake(SITE_LABEL, Duration::from_micros(500));
             }
             spins = spins.wrapping_add(1);
         };

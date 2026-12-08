@@ -69,6 +69,11 @@ pub fn sharing_families(live: bool, families: &[u32]) -> Option<Vec<u32>> {
 /// each other inside one command; never expected: counted in the row as `image_carry_unsettled`).
 pub const CARRY_UNSETTLED: &str = "image_carry_unsettled";
 
+/// The stop name of a carry whose command declared more uses than the recorder keeps for it (`live::PENDING_CAP`): the uses past the cap
+/// cannot be declared again after a split, so the command is refused by name, counted per flip in the row (never expected: a command
+/// declares a few hundred uses at most).
+pub const CARRY_OVERFLOW: &str = "image_carry_overflow";
+
 static MADE_CONCURRENT: AtomicU64 = AtomicU64::new(0);
 static MADE_EXCLUSIVE: AtomicU64 = AtomicU64::new(0);
 static FAMILIES_NOTE: Mutex<String> = Mutex::new(String::new());
@@ -207,6 +212,8 @@ pub struct Stats {
     pub unbounded_moves: AtomicU64,
     /// A carry that could not settle (see `live::CARRY_MAX`); a stop by name, never expected.
     pub carry_unsettled: AtomicU64,
+    /// A carry refused because the command declared more uses than the recorder keeps (`CARRY_OVERFLOW`).
+    pub carry_overflow: AtomicU64,
 }
 
 pub struct ImageLife {
@@ -435,7 +442,7 @@ impl ImageLife {
         let (conc, excl) = (MADE_CONCURRENT.load(Ordering::Relaxed), MADE_EXCLUSIVE.load(Ordering::Relaxed));
         let fam = FAMILIES_NOTE.lock().clone();
         format!(
-            "image_sharing={} image_families={} images_made_concurrent={conc} images_made_exclusive={excl} image_uses={uses} image_uses_per_flip={} image_cross_waits={} image_cross_waits_per_flip={} image_cross_waits_read_after_read={} image_batch_splits={} image_batch_splits_per_flip={} images_carried={} images_carried_per_flip={} home_return_images={} home_return_calls={} home_return_calls_per_flip={} unbounded_image_syncs={} unbounded_image_syncs_per_flip={} unbounded_image_waits={} unbounded_image_moves={} image_carry_unsettled={}",
+            "image_sharing={} image_families={} images_made_concurrent={conc} images_made_exclusive={excl} image_uses={uses} image_uses_per_flip={} image_cross_waits={} image_cross_waits_per_flip={} image_cross_waits_read_after_read={} image_batch_splits={} image_batch_splits_per_flip={} images_carried={} images_carried_per_flip={} home_return_images={} home_return_calls={} home_return_calls_per_flip={} unbounded_image_syncs={} unbounded_image_syncs_per_flip={} unbounded_image_waits={} unbounded_image_moves={} image_carry_unsettled={} image_carry_overflow={} image_carry_overflow_per_flip={}",
             if conc > 0 { "concurrent" } else { "exclusive" },
             if fam.is_empty() { "none".into() } else { fam },
             per(uses),
@@ -454,6 +461,8 @@ impl ImageLife {
             g(&s.unbounded_waits),
             g(&s.unbounded_moves),
             g(&s.carry_unsettled),
+            g(&s.carry_overflow),
+            per(g(&s.carry_overflow)),
         )
     }
 }

@@ -4,9 +4,9 @@
 //!
 //! Cost. A take is one relaxed add, plus a `try_lock` first: only a take that finds the lock held reads the clock (the wait). The
 //! HOLD time is sampled, one take in 64 (two clock reads, about 1 ns a take on average), and a consumer call's time costs two clock reads
-//! a call; both are ON for the measuring boots and are switched off with `DS_LIVE_LOCKS=0` (one cached relaxed load per take when off). The
-//! row prints the sampled hold scaled by the take count (an estimate, said so by the field name `hold_ms_est`). This is a measuring
-//! instrument of the world-lock fix: it is to be removed, or put behind a build feature, once the boot has said where the time goes.
+//! a call; both are OFF unless the measuring boot sets `DS_LIVE_COSTS=1` (one cached bool read per take when off). The
+//! row prints the sampled hold scaled by the take count (an estimate, said so by the field name `hold_ms_est`). The same switch turns on the
+//! per-flip cost vector, the per-call clock reads and the GPU timestamps (`gputime`): the instruments of a measuring boot, not of play.
 
 use super::submit::MAX_QUEUES;
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -37,10 +37,11 @@ fn nest_leave() {
     HELD.with(|h| h.set(h.get().saturating_sub(1)));
 }
 
-/// Whether the timing is on (`DS_LIVE_LOCKS=0` turns it off; read once).
+/// Whether the cost instruments are on: `DS_LIVE_COSTS=1` (read once). OFF by default: the engine's shipping path then reads no clock
+/// for them and records no timestamp (what is counted always is one relaxed add per take or per wait, and the flips).
 pub fn timing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("DS_LIVE_LOCKS").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| std::env::var("DS_LIVE_COSTS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The counters of one lock.
@@ -124,7 +125,7 @@ impl Stat {
         Timed { g, stat: self, t }
     }
 
-    /// `takes=.. contended=.. wait_ms=.. hold_ms_est=.. hold_max_us=..` (the hold fields are 0 with `DS_LIVE_LOCKS=0`).
+    /// `takes=.. contended=.. wait_ms=.. hold_ms_est=.. hold_max_us=..` (the hold fields are 0 without `DS_LIVE_COSTS=1`).
     pub fn text(&self, prefix: &str) -> String {
         let (n, s) = (self.takes.load(Ordering::Relaxed), self.samples.load(Ordering::Relaxed));
         let est = if s == 0 { 0 } else { (self.hold_us.load(Ordering::Relaxed) as u128 * u128::from(n) / u128::from(s) / 1000) as u64 };
@@ -199,7 +200,7 @@ impl Locks {
 pub struct Counts {
     pub flips: AtomicU64,
     pub flip_us: AtomicU64,
-    /// Per queue slot: consumer calls and their summed time (the time is read unless `DS_LIVE_LOCKS=0`).
+    /// Per queue slot: consumer calls and their summed time (the time is read only with `DS_LIVE_COSTS=1`).
     pub calls: [AtomicU64; MAX_QUEUES],
     pub call_us: [AtomicU64; MAX_QUEUES],
     /// Draw lanes made (one per queue that drew).

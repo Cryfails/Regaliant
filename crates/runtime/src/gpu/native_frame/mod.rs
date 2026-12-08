@@ -37,6 +37,7 @@ pub mod copyproof;
 pub mod fillproof;
 mod guest;
 pub mod imagelife;
+pub mod gputime;
 pub mod lockstat;
 pub mod images;
 pub mod gpudetile;

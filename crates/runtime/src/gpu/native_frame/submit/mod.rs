@@ -880,6 +880,13 @@ impl Spine {
         self.q(slot).last_value + 1
     }
 
+    /// The newest batch value that holds anything recorded on `slot` so far (the open batch's, when it holds work): the queue has
+    /// finished all it has recorded once `done_value` reaches it.
+    pub fn recorded_through(&self, slot: usize) -> u64 {
+        let q = self.q(slot);
+        if q.open.has_work() { q.last_value + 1 } else { q.last_value }
+    }
+
     /// The queue's newest batch whose work is done and whose effects have been published.
     #[inline]
     pub fn done_value(&self, slot: usize) -> u64 {

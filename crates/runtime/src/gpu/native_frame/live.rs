@@ -30,7 +30,7 @@ use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, Ctx, DispatchConsumer, Hole, HoleSink, ImageStore, Io, Recorder, ShaderStore, Unrun, Use, hole};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
-use super::submit::{Spine, Stop};
+use super::submit::{MAX_QUEUES, Spine, Stop};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use std::cell::Cell;
@@ -823,6 +823,33 @@ pub struct LiveShared {
     arena: Arc<LiveArena>,
     shaders: Arc<dyn ShaderStore>,
     inner: Mutex<Guarded>,
+    /// The epochs the bindless table's slots are recycled by (`Epochs`).
+    epochs: Mutex<Epochs>,
+}
+
+/// Epochs of a live engine, the live form of the replay's frames for the bindless table (`bindless::Slots`): a slot a released surface
+/// held is handed out again only when every queue has finished the work that could use it. A gfx flip ends an epoch; an epoch is
+/// complete when every queue has finished all it had recorded at the end of the NEXT epoch (one whole epoch of grace: a command that
+/// read the epoch number just before the flip may still be recording into a batch the snapshot did not count). Without it a live
+/// table never recycled a slot: the first level load filled an array (`bindless_array_full`, 12,370 dispatches refused).
+#[derive(Default)]
+pub(crate) struct Epochs {
+    cur: u64,
+    waiting: std::collections::VecDeque<(u64, [u64; MAX_QUEUES])>,
+}
+
+impl Epochs {
+    /// A flip ends epoch `cur`; `snap` is what every queue has recorded so far, `done` what it has finished. Returns the epoch recorded
+    /// from now on, and the newest epoch every queue has finished (None: no new one).
+    pub(crate) fn end(&mut self, snap: [u64; MAX_QUEUES], done: &dyn Fn(usize) -> u64) -> (u64, Option<u64>) {
+        self.waiting.push_back((self.cur, snap));
+        self.cur += 1;
+        let mut complete = None;
+        while self.waiting.len() >= 2 && self.waiting[1].1.iter().enumerate().all(|(s, &v)| done(s) >= v) {
+            complete = self.waiting.pop_front().map(|(e, _)| e);
+        }
+        (self.cur, complete)
+    }
 }
 
 /// The world lock's takes (one per command of every queue) and the ones that found it held by another queue, with the time
@@ -834,7 +861,7 @@ static WORLD_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
-        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw })) })
+        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw })), epochs: Mutex::new(Epochs::default()) })
     }
 
     /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
@@ -863,6 +890,19 @@ impl LiveShared {
         u.first = None;
         u.log.clear();
         had
+    }
+
+    /// The gfx queue's flip ends an epoch: the bindless table records into the next one, and the slots released in epochs every queue has
+    /// finished are handed out again. Per flip: one lock of each queue's batch state, the epoch list and the table.
+    fn end_epoch(&self, spine: &Spine) {
+        let snap: [u64; MAX_QUEUES] = std::array::from_fn(|s| spine.recorded_through(s));
+        let (cur, complete) = self.epochs.lock().end(snap, &|s| spine.done_value(s));
+        if let Some(mut table) = super::bindless::existing() {
+            table.set_frame(cur);
+            if let Some(e) = complete {
+                table.complete_through(e);
+            }
+        }
     }
 
     /// What the unrun book says of the word at `addr`: `refused_writer=` the command (seq) a skipped or refused command noted a
@@ -994,6 +1034,9 @@ impl LiveCp for LiveQueue {
     fn flip(&self) {
         if self.gfx && self.shared.flip() {
             self.holes.lock().note(name::UNRUN_UNKNOWN_EARLIER_FLIP, 1);
+        }
+        if self.gfx {
+            self.shared.end_epoch(&self.spine);
         }
         // The counted write-watch probe (off unless DS_LIVE_WW_PROBE=1): one cached bool read per flip when off.
         if self.gfx && super::wwprobe::on() {
@@ -2111,6 +2154,26 @@ mod tests {
         r.queue.rec.lock().image_use(img, color, Use::Read);
         r.spine.flush(r.slot).unwrap();
         assert!(r.fake.submits.lock().iter().all(|s| s.0 == r.slot), "only the gfx queue submitted");
+    }
+
+    #[test]
+    fn live_epochs_complete_an_epoch_only_when_every_queue_finished_the_next_one_too() {
+        let mut e = Epochs::default();
+        let done = std::cell::Cell::new([0u64; MAX_QUEUES]);
+        let d = |s: usize| done.get()[s];
+        let mut snap = [0u64; MAX_QUEUES];
+        snap[0] = 3;
+        snap[2] = 1;
+        assert_eq!(e.end(snap, &d), (1, None), "the first flip: nothing before epoch 0");
+        snap[0] = 5;
+        assert_eq!(e.end(snap, &d), (2, None), "epoch 0 needs all of epoch 1 finished too");
+        done.set([4, 0, 1, 0, 0, 0, 0, 0]);
+        snap[0] = 6;
+        assert_eq!(e.end(snap, &d), (3, None), "queue 0 has not finished what epoch 1 recorded (5)");
+        done.set([6, 0, 1, 0, 0, 0, 0, 0]);
+        // Everything recorded through epoch 3 is finished: epochs 0, 1 and 2 are complete; epoch 3 waits for the next flip.
+        assert_eq!(e.end(snap, &d), (4, Some(2)));
+        assert_eq!(e.end(snap, &d), (5, Some(3)), "an idle queue does not hold an epoch back");
     }
 
     #[test]

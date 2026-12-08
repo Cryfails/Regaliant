@@ -816,6 +816,18 @@ impl Table {
         self.frame = frame;
     }
 
+    /// A live engine's epochs (`live::Epochs`): the epoch `frame` is recorded from now on. Nothing is completed by it.
+    pub fn set_frame(&mut self, frame: u64) {
+        self.frame = frame;
+    }
+
+    /// Every epoch up to `frame` is finished on every queue: the slots released whose last use was in them are handed out again.
+    pub fn complete_through(&mut self, frame: u64) {
+        for s in &mut self.slots {
+            s.complete(frame);
+        }
+    }
+
     pub fn frame(&self) -> u64 {
         self.frame
     }

@@ -1070,9 +1070,6 @@ fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names:
             return r;
         }
     }
-    if read_names.contains(hole::ARENA_GAP) {
-        crate::warn!("save5-diag gap {:?} base {:#x} {}x{} l{} a{} {:?} kind {:?} kind_ok {} saved {} rec_any {} rec_fit {} start_hole {:?} done {}", p.made, p.base, p.width, p.height, p.levels, p.layers, p.format, kind, kind_ok, saved.is_some(), arena.gpu_image(p.base).is_some(), arena.gpu_image_where(p.base, &spec_fits).is_some(), p.start_hole, done.len());
-    }
     names.extend(read_names);
     if saved.is_some() {
         names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());

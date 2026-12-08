@@ -3,14 +3,15 @@
 //!
 //! The frame's blocks are mapped into this process as the census does, and the native reader walks every queue
 //! seeded from `regs-<i>.bin` (the exact registers at the frame's start). At each draw the stages the registers
-//! bind are prepared by the old core's stage preparation, each stage's shader object is found next to its code
+//! bind are decoded by the native stage decode (`stagedecode::NativeStages`, the one the replay and the store's key specs
+//! use, over the frame's mapped blocks), each stage's shader object is found next to its code
 //! (as the game lays it out), and `store::fromsave` writes the pair's record. The folder is a capture input for
 //! `dsport --native-objects prepare <folder> <store>`. A draw whose pair cannot be recorded is named, with the
 //! reason, in `store-input-<i>.txt` (one row per draw, then one per pair); nothing else is written.
 //!
 //! An indirect draw (DRAW_INDIRECT, DRAW_INDEX_INDIRECT and their multi forms) has the command processor write its
 //! start instance into the user SGPR its vertex shader object's header names (`census::header_instance_slot`). Its
-//! vertex stage is prepared in the base-instance form (`shaders::with_base_instance`: that SGPR is `gl_BaseInstance`),
+//! vertex stage is prepared in the base-instance form (`NativeStages::vertex_stage` with the slot: that SGPR is `gl_BaseInstance`),
 //! and the pair is a record of its own with that slot (`slot N` on its draw and pair rows). A direct draw is always
 //! the plain form. An indirect draw whose header cannot be read, or whose two readings of the slot differ, is refused
 //! by name (`instance_slot_*`); one whose vertex stage resolves anything on the CPU from the start-instance word is
@@ -22,8 +23,9 @@ use super::compute::GuestRange;
 
 /// The save hole kind whose pages the save holds versions of (`guest.rs`).
 const REWROTE_KIND: &str = "cpu_rewrote_between_reads";
-use super::census::{CleanRegs, MirrorHost, clean_copy, header_instance_slot, locate_header, map_frame};
+use super::census::{CleanRegs, MirrorHost, STAGE_MEM, clean_copy, header_instance_slot, locate_header, map_frame};
 use super::draw::{StageIo, inert};
+use super::stagedecode::{self, NativeStage, NativeStages, Refuse};
 use super::effects::{Host, LabelBook};
 use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -31,9 +33,7 @@ use super::trace;
 use crate::gpu::native_pass::direct::capture as a7_capture;
 use crate::gpu::native_pass::direct::store::compute::{ComputeCapture, ComputeRegs, ComputeShape, resource_specs};
 use crate::gpu::native_pass::direct::store::lax::{self, forms as lax_forms};
-use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage, StageView};
-use rdna::analysis::ResKind;
-use crate::gpu::shaders::{self, Prepared, RegRead};
+use crate::gpu::native_pass::direct::store::fromsave::{Made, SavedCompute, SavedInput, Stage};
 use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
@@ -71,10 +71,6 @@ struct DispatchRow {
     regs: &'static str,
     /// No header next to the code: (rsrc2, thread counts) the dispatch ran with.
     from_regs: Option<(u32, [u32; 3])>,
-    /// The lane modes the old core's preparation used for the program (its per-program lists), by name. A hint in the input's
-    /// rows only: it decides nothing (the store's cross-lane proof does).
-    /// The native spec has none of them (`compute::native_spec`).
-    modes: Vec<&'static str>,
     /// `--lax-input`: the forms of this dispatch's program the strict capture refuses and the lax one takes one stated way
     /// (`lax_forms`); none for a program the strict capture takes.
     lax: Vec<&'static str>,
@@ -98,64 +94,26 @@ struct State {
     headers: Headers,
     compute: SavedCompute,
     dispatches: Vec<DispatchRow>,
-    /// The dyn_buffers form of each draw's pair (its stages' buffers read by device address): the draw (queue, index, packet
-    /// address) and the record id the form made, or why it made none. A draw whose stages have no buffer has no row.
-    variants: Vec<(String, u64, u64, Result<u64, String>)>,
-}
-
-/// A stage translated again with its buffers and global bases read by device address (`Spec::addresses`): the form a draw takes
-/// when a descriptor a shader of the frame wrote is a buffer's V# (the CPU cannot read it, so the program cannot be given a
-/// descriptor of it; `resolve.rs`). Only the spec's `addresses` differs from the stage's own, so the record is the stage's
-/// with the translation of that form.
-struct AddressForm<'a> {
-    base: &'a Prepared,
-    tr: crate::gpu::shaders::Translated,
-}
-
-impl StageView for AddressForm<'_> {
-    fn insts(&self) -> &[rdna::Inst] {
-        &self.base.insts
-    }
-    fn code_hash(&self) -> u64 {
-        self.base.code_hash
-    }
-    fn spec(&self) -> &rdna::translate::Spec {
-        &self.tr.spec
-    }
-    fn output(&self) -> &rdna::translate::Output {
-        &self.tr.out
-    }
-    fn plan(&self) -> &rdna::analysis::Plan {
-        &self.tr.plan
-    }
-    fn translation_key(&self) -> u64 {
-        self.tr.key
-    }
-}
-
-/// The stage in the address form, or None when it has no buffer or global base (its translation does not depend on the form).
-fn address_form(p: &Prepared) -> Result<Option<AddressForm<'_>>, String> {
-    if !p.tr.plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
-        return Ok(None);
-    }
-    let words = a7_capture::code_words(&p.insts, p.code_hash).ok_or("code_words_unread")?;
-    let mut spec = p.tr.spec.clone();
-    spec.addresses = true;
-    let tr = shaders::translate_code_unkept(&words, p.code_hash, spec)?;
-    Ok(Some(AddressForm { base: p, tr }))
+    /// A draw's pair in the other vertex form that the capture could not make: (queue, index, packet address, why).
+    variants: Vec<(String, u64, u64, String)>,
+    /// The native stage decode (no device), over the frame's mapped blocks (`STAGE_MEM`).
+    stages: NativeStages,
 }
 
 impl State {
-    /// A preparation's error with the range its descriptor chain could not read (`[unread <addr>]`, from
-    /// `shaders::prepare`) replaced by what the save says of it: the kind of save hole there (the memory holds no bytes the
-    /// save proves: a GPU-written table, a surface), or `unmapped` (no hole is named and no block maps it: a pointer the
-    /// frame-start memory holds as null or stale, a table a command of the frame fills). A descriptor word the chain does
-    /// read but that a hole covers is not this: the replay names it by its own rules.
-    fn unread_named(&self, e: String) -> String {
-        let Some(at) = e.find(" [unread ") else { return e };
-        let Some(addr) = e[at + 9..].split(']').next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) else { return e };
-        let cause = save_hole_of(&self.holes, GuestRange { base: addr, len: 4 }).map_or("unmapped".to_string(), |kind| format!("save_hole_{kind}"));
-        format!("{} @{cause}", &e[..at])
+    /// A refusal of the stage decode, named: the draw's refusal name and the branch, and, where it is about a descriptor word
+    /// (`Refuse::addr`), what the save says of it: the kind of save hole there (the memory holds no bytes the save proves: a
+    /// GPU-written table, a surface), or `unmapped` (no hole is named and no block maps it: a pointer the frame-start memory holds
+    /// as null or stale, a table a command of the frame fills).
+    fn named(&self, r: Refuse) -> String {
+        let text = format!("{}:{}", r.name, r.detail);
+        match r.addr {
+            Some(addr) => {
+                let cause = save_hole_of(&self.holes, GuestRange { base: addr, len: 4 }).map_or("unmapped".to_string(), |kind| format!("save_hole_{kind}"));
+                format!("{text} @{cause}")
+            }
+            None => text,
+        }
     }
 
     /// The shader object next to `code`, registered as the game's own registration did (its size is known).
@@ -164,7 +122,7 @@ impl State {
     }
 
     /// One dispatch: the program's registration read next to its code, its code and the resource facts of the
-    /// dispatch's descriptors (the old core's stage preparation), as a shape for `store::compute` to lower.
+    /// dispatch's descriptors (the native stage decode), as a shape for `store::compute` to lower.
     fn on_dispatch(&mut self, queue: &str, index: u64, c: &CommandCtx) {
         let p = |i: usize| c.payload.get(i).copied().unwrap_or(0);
         let initiator = if c.opcode == op::DISPATCH_DIRECT { p(3) } else if c.payload.len() >= 3 { p(2) } else { p(1) };
@@ -172,7 +130,7 @@ impl State {
         let clean: CleanRegs = clean_copy(c.regs);
         let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
         let (rsrc2, threads) = (clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
-        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(String::new()), variant: None };
+        let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, lax: Vec::new(), outcome: Err(String::new()), variant: None };
         let lax_run = self.lax;
         row.outcome = (|| -> Result<u64, String> {
             if addr == 0 {
@@ -183,23 +141,17 @@ impl State {
             if found.is_some_and(|(_, kind)| kind != 0) {
                 return Err("cs_header_kind".into());
             }
-            let prepared: Prepared = shaders::prepare_compute_native(&clean, wave64).map_err(|e| format!("prepare_cs: {}", self.unread_named(e)))?;
-            row.code_hash = Some(prepared.code_hash);
-            let old = &prepared.tr.spec;
-            for (on, name) in [(old.per_lane, "per_lane"), (old.lane_votes, "lane_votes"), (old.lockstep_off, "lockstep_off"),
-                (old.sg_waves, "sg_waves"), (old.sg_appends, "sg_appends"), (old.batched, "batched"), (old.addresses, "addresses"),
-                (old.gpu_loads != 0, "gpu_loads"), (old.gpu_res != 0, "gpu_res")] {
-                if on {
-                    row.modes.push(name);
-                }
-            }
-            let words = a7_capture::code_words(&prepared.insts, prepared.code_hash).ok_or("code_words_unread")?;
+            // The program and the descriptors of the dispatch's plan, decoded natively (`NativeStages::dispatch_stage`): the program
+            // through the registration and the mapped blocks, the descriptors through `Guest`. The spec of the shape is the store's own.
+            let stage = self.stages.dispatch_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("prepare_cs: {}", self.named(e)))?;
+            row.code_hash = Some(stage.code.hash);
+            let words = stage.code.words.clone();
             let capture = match found {
                 Some((h, _)) => {
                     let size = crate::hle::libs::agc::shader_code_size(addr).ok_or("registered_size_unknown")?;
                     let capture = a7_capture::saved_compute(addr, h, size).map_err(|e| e.to_string())?;
-                    // The registered words and the words the old core prepared are one program.
-                    if capture.code != words || capture.code_hash != prepared.code_hash {
+                    // The registered words and the words the dispatch's program reads are one program.
+                    if capture.code != words || capture.code_hash != stage.code.hash {
                         return Err("compute_code_differs".into());
                     }
                     let header = ComputeRegs::read(&capture.header).map_err(|e| e.to_string())?;
@@ -217,17 +169,17 @@ impl State {
                     ComputeCapture::from_dispatch_registers(&words, rsrc2, threads).map_err(|e| e.to_string())?
                 }
             };
-            if capture.code_hash != prepared.code_hash {
+            if capture.code_hash != stage.code.hash {
                 return Err("compute_hash_differs".into());
             }
             // The resource facts are the store's own rule over the descriptors the dispatch resolved (the same
             // functions the dispatch consumer checks them by), not the old core's prepared spec.
-            let resources = resource_specs(&capture, &prepared.found.resources).map_err(|e| e.to_string())?;
+            let resources = resource_specs(&capture, &stage.resources).map_err(|e| e.to_string())?;
             if lax_run {
                 // A cross-lane form the store's check refuses (`lanes::scan`) is taken as the translator emits it, and named.
                 let threads = u64::from(threads[0] & 0xFFFF) * u64::from(threads[1] & 0xFFFF) * u64::from(threads[2] & 0xFFFF);
                 let lds = u64::from(ComputeRegs::read(&capture.header).map_err(|e| e.to_string())?.lds_dwords()) * 4;
-                if lax::unproven_cross_lane(&prepared.insts, wave64, threads, lds).is_some() {
+                if lax::unproven_cross_lane(&stage.code.insts, wave64, threads, lds).is_some() {
                     row.lax.push(lax_forms::CROSS_LANE);
                 }
                 if row.lax.is_empty() {
@@ -276,33 +228,15 @@ impl State {
         }
     }
 
-    /// The pair (`vs`, `ps`) in the vertex form `slot`, and the same pair with every stage's buffers read by device address: the
-    /// form a draw whose V# a shader of the frame wrote can use (`stagedecode::stages`). The second is made for every pair with a
-    /// buffer, as the compute shapes' dyn_buffers form is; a stage with none keeps its own translation.
+    /// The pair (`vs`, `ps`) in the vertex form `slot`. The stages are the native decode's one form (`NativeStages`): buffers and
+    /// globals are read by device address (`Spec::addresses`) in every stage that has one, so the dyn_buffers form of a pair a
+    /// shader of the frame wrote a V# of is the pair itself.
     #[allow(clippy::too_many_arguments)]
-    fn add_pair(&mut self, queue: &str, index: u64, c: &CommandCtx, prim: u32, vs: &Prepared, ps_prepared: Option<&Prepared>, eh: Option<u64>, ph: Option<u64>, slot: Option<u8>) -> Result<Made, String> {
+    fn add_pair(&mut self, c: &CommandCtx, prim: u32, vs: &NativeStage, ps: Option<&NativeStage>, eh: Option<u64>, ph: Option<u64>, slot: Option<u8>) -> Result<Made, String> {
         let vs_stage = Stage { prepared: vs, header: eh };
-        let ps_stage = ps_prepared.map(|prepared| Stage { prepared, header: ph });
+        let ps_stage = ps.map(|prepared| Stage { prepared, header: ph });
         let ctx = |index: u32| c.regs.ctx.get(index as usize).copied().unwrap_or(0);
-        let made = self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)?;
-        let variant = (|| -> Result<Option<u64>, String> {
-            let vf = address_form(vs)?;
-            let pf = ps_prepared.map(address_form).transpose()?.flatten();
-            if vf.is_none() && pf.is_none() {
-                return Ok(None);
-            }
-            let vv: &dyn StageView = match &vf { Some(f) => f, None => vs };
-            let pv: Option<&dyn StageView> = match (&pf, ps_prepared) { (Some(f), _) => Some(f), (None, Some(p)) => Some(p), (None, None) => None };
-            let vst = Stage { prepared: vv, header: eh };
-            let pst = pv.map(|prepared| Stage { prepared, header: ph });
-            self.input.add_address_form(c.at, prim, vst, pst, &ctx, slot).map(|m| Some(m.id)).map_err(str::to_string)
-        })();
-        match variant {
-            Ok(Some(id)) => self.variants.push((queue.to_string(), index, c.at, Ok(id))),
-            Ok(None) => {}
-            Err(why) => self.variants.push((queue.to_string(), index, c.at, Err(why))),
-        }
-        Ok(made)
+        self.input.add(c.at, prim, vs_stage, ps_stage, &ctx, slot).map_err(str::to_string)
     }
 
     fn on_draw(&mut self, queue: &str, index: u64, c: &CommandCtx) {
@@ -311,7 +245,7 @@ impl State {
         }
         let clean: CleanRegs = clean_copy(c.regs);
         let prim = c.regs.uc.get(0x242).copied().unwrap_or(0);
-        let (es, ps) = (shaders::ngg_addr_of(&clean), shaders::ps_addr_of(&clean));
+        let (es, ps) = (stagedecode::vertex_addr(&clean.0), stagedecode::pixel_addr(&clean.0));
         let (mut es_header, mut ps_header) = (None, None);
         let mut slot = None;
         let indirect = matches!(c.opcode, op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI);
@@ -332,12 +266,9 @@ impl State {
                 // draw asks for the same: `draw::instance_slot_for`).
                 slot = eh.and_then(|(h, _)| header_instance_slot(h).ok()).flatten();
             }
-            let vs: Prepared = match slot {
-                Some(slot) => shaders::with_base_instance(u16::from(slot), || shaders::prepare_ngg_native(&clean)),
-                None => shaders::prepare_ngg_native(&clean),
-            }.map_err(|e| format!("prepare_es: {}", self.unread_named(e)))?;
+            let vs: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, slot).map_err(|e| format!("prepare_es: {}", self.named(e)))?;
             if let Some(slot) = slot {
-                if shaders::uses_user_word(&vs, u16::from(slot)) {
+                if vs.uses_user_word(u16::from(slot)) {
                     return Err("instance_word_on_cpu".into());
                 }
             }
@@ -349,15 +280,15 @@ impl State {
                 if ph.is_some_and(|(_, kind)| kind != 1) {
                     return Err("ps_header_kind".into());
                 }
-                (Some(shaders::prepare_ps_native(&clean).map_err(|e| format!("prepare_ps: {}", self.unread_named(e)))?), ph)
+                (self.stages.pixel_stage(&clean.0, &STAGE_MEM).map_err(|e| format!("prepare_ps: {}", self.named(e)))?, ph)
             };
             // A draw that writes nothing the native frame holds (HTILE decompress, resummarize) gets no record, as the
             // replay draws nothing for it.
-            let stages: Vec<StageIo> = [&vs].into_iter().chain(ps_prepared.as_ref()).map(StageIo::of).collect();
+            let stages: Vec<StageIo> = [&vs].into_iter().chain(ps_prepared.as_ref()).map(NativeStage::io).collect();
             if inert(c.regs, &stages.iter().collect::<Vec<_>>()) {
                 return Err("inert_draw".into());
             }
-            let made = self.add_pair(queue, index, c, prim, &vs, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), slot)?;
+            let made = self.add_pair(c, prim, &vs, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), slot)?;
             // The pair in the other vertex form too: a draw whose descriptors a shader of the frame wrote is looked up in its own
             // form (an indirect draw in the base-instance form of the slot its vertex stage's header names, a direct one in the
             // plain form), and the frames of a save may draw this pair only the other way. A direct draw has the base-instance
@@ -368,19 +299,16 @@ impl State {
                 if slot.is_none() && other_slot.is_none() {
                     return Ok(());
                 }
-                let vs2: Prepared = match other_slot {
-                    Some(s) => shaders::with_base_instance(u16::from(s), || shaders::prepare_ngg_native(&clean)),
-                    None => shaders::prepare_ngg_native(&clean),
-                }.map_err(|e| format!("prepare_es: {e}"))?;
+                let vs2: NativeStage = self.stages.vertex_stage(&clean.0, &STAGE_MEM, other_slot).map_err(|e| format!("prepare_es: {}", self.named(e)))?;
                 if let Some(s) = other_slot {
-                    if shaders::uses_user_word(&vs2, u16::from(s)) {
+                    if vs2.uses_user_word(u16::from(s)) {
                         return Err("instance_word_on_cpu".into());
                     }
                 }
-                self.add_pair(queue, index, c, prim, &vs2, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), other_slot).map(|_| ())
+                self.add_pair(c, prim, &vs2, ps_prepared.as_ref(), eh.map(|(h, _)| h), ph.map(|(h, _)| h), other_slot).map(|_| ())
             })();
             if let Err(why) = other {
-                self.variants.push((queue.to_string(), index, c.at, Err(format!("other_form:{why}"))));
+                self.variants.push((queue.to_string(), index, c.at, format!("other_form:{why}")));
             }
             Ok(made)
         })();
@@ -399,13 +327,6 @@ fn indirect_slot(es: u64, header: Option<u64>) -> Result<Option<u8>, String> {
         return Err("instance_slot_decode_differs".into());
     }
     Ok(slot)
-}
-
-impl StageIo {
-    /// The old core's preparation of a stage, as the draw lane takes it (the store tool's capture).
-    pub fn of(p: &Prepared) -> StageIo {
-        StageIo::build(&p.insts, &p.tr, p.code_hash, p.resources.clone(), p.reads.clone(), p.sgpr_data.clone())
-    }
 }
 
 struct Hook {
@@ -525,7 +446,6 @@ fn dispatch_text(state: &State, text: &mut String) {
     let hdr = |h: Option<u64>| h.map_or("none".to_string(), |h| format!("{h:#x}"));
     for r in &state.dispatches {
         let code = r.code_hash.map_or("-".to_string(), |h| format!("{h:016x}"));
-        let code = format!("{code} old_modes {}", if r.modes.is_empty() { "-".to_string() } else { r.modes.join(",") });
         match &r.outcome {
             Ok(id) => { let _ = writeln!(text, "dispatch {}#{} at {:#x} cs {:#x} code {code} header {} wave64 {} regs {} shape {id:016x}", r.queue, r.index, r.at, r.addr, hdr(r.header), u8::from(r.wave64), r.regs); }
             Err(why) => { let _ = writeln!(text, "dispatch {}#{} at {:#x} cs {:#x} code {code} header {} wave64 {} regs {} refused {why}", r.queue, r.index, r.at, r.addr, hdr(r.header), u8::from(r.wave64), r.regs); }
@@ -602,11 +522,8 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax
     }
     let refused = state.rows.iter().filter(|r| r.outcome.is_err()).count();
     let _ = writeln!(text, "draws {} recorded {} refused {refused} pairs {}", state.rows.len(), state.rows.len() - refused, pairs.len());
-    for (queue, index, at, outcome) in &state.variants {
-        match outcome {
-            Ok(id) => { let _ = writeln!(text, "address_form {queue}#{index} at {at:#x} pair {id:016x}"); }
-            Err(why) => { let _ = writeln!(text, "address_form {queue}#{index} at {at:#x} refused {why}"); }
-        }
+    for (queue, index, at, why) in &state.variants {
+        let _ = writeln!(text, "other_form {queue}#{index} at {at:#x} refused {why}");
     }
     for (id, (m, draws, es, ps)) in &pairs {
         let _ = writeln!(text, "pair {id:016x} draws {} es {es:#x} (code {:016x}, header {}) ps {} (code {}, header {}) push {} slot {} mode vs={} ps={} canonical {} controls_from_registers {} spec_differs {} built_id {}",
@@ -662,7 +579,7 @@ mod tests {
         let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new(), addresses: false });
         state.dispatches.push(DispatchRow {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
-            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), modes: Vec::new(), lax: Vec::new(), outcome: Ok(id), variant: None,
+            regs: "no_header", from_regs: Some((rsrc2, [64, 1, 1])), lax: Vec::new(), outcome: Ok(id), variant: None,
         });
     }
 
@@ -673,7 +590,7 @@ mod tests {
         for (at, why) in [(0x11e0_0007_9cu64, "cross_lane_unproven:readfirstlane@exec_not_full"), (0x11e0_0010_78, "compute_image_table"), (0x11e0_0010_78, "prepare_cs: a b")] {
             state.dispatches.push(DispatchRow {
                 queue: "gfx".into(), index: 1, at, addr: 0x9000, code_hash: None, header: None, wave64: true, regs: "-",
-                from_regs: None, modes: Vec::new(), lax: Vec::new(), outcome: Err(why.to_string()), variant: None,
+                from_regs: None, lax: Vec::new(), outcome: Err(why.to_string()), variant: None,
             });
         }
         let text = refusal_rows(&state);
@@ -739,5 +656,18 @@ mod tests {
         assert_eq!(step(2), (0x22, 0xbb));
         // No version covers submission 3: the frame-start bytes of P come back.
         assert_eq!(step(3), (0xaa, 0xbb));
+    }
+
+    /// A dispatch shape's spec is the store's own (`compute::native_spec`) over the registers' header words: built from recorded
+    /// words and registers with no device, it has no write-back marks field (it has none to set).
+    #[test]
+    fn a_compute_shape_spec_made_from_recorded_words_has_no_marks() {
+        use crate::gpu::native_pass::direct::store::compute::native_spec;
+        let capture = ComputeCapture::from_dispatch_registers(&[END], 0x90, [64, 1, 1]).unwrap();
+        let regs = ComputeRegs::read(&capture.header).unwrap();
+        for wave64 in [false, true] {
+            let spec = native_spec(&regs, wave64, Vec::new());
+            assert!(!spec.has_marks());
+        }
     }
 }

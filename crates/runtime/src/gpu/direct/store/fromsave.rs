@@ -286,12 +286,6 @@ impl SavedInput {
         self.add_family(push_fits, Family(at, 0), prim, vs, ps, ctx, instance_slot)
     }
 
-    /// `add` for the dyn_buffers form of the same draw's pair (the stages' buffers read by device address, `Spec::addresses`): a
-    /// family of its own, so the plain form's row and counts stay. The stages must have been translated in that form.
-    pub(crate) fn add_address_form(&mut self, at: u64, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
-        self.add_family(crate::gpu::exec::push_fits_out, Family(at, 1), prim, vs, ps, ctx, instance_slot)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn add_family(&mut self, push_fits: PushFits, family: Family, prim: u32, vs: Stage, ps: Option<Stage>, ctx: &dyn Fn(u32) -> u32, instance_slot: Option<u8>) -> Result<Made, &'static str> {
         let (program, vs_header, ps_header, controls, push) = record_of(push_fits, prim, &vs, ps.as_ref(), ctx, instance_slot)?;

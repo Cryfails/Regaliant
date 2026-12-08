@@ -22,7 +22,9 @@ use crate::gpu::native_frame::issue::seam::{Arena, BufRef, Hole, HoleSink, Image
 use crate::gpu::native_frame::reader::{CommandCtx, CommandHook, Reader};
 use crate::gpu::native_frame::regs::Regs;
 use crate::gpu::native_frame::{savefmt, trace};
-use crate::gpu::shaders::{self, RegRead, Resolved};
+use crate::gpu::desc::Resolved;
+use crate::gpu::native_frame::census::{STAGE_MEM, clean_copy, refusal_text};
+use crate::gpu::native_frame::stagedecode::{self, DeviceFacts, NativeStages};
 use crate::gpu::vk::ctx;
 use crate::hle::libs::agc_cmd::op;
 use ash::vk;
@@ -144,27 +146,6 @@ impl Host for MirrorHost {
     }
 }
 
-struct CleanRegs(Regs);
-
-impl RegRead for CleanRegs {
-    fn sh(&self, i: u32) -> u32 {
-        self.0.sh.get(i as usize).copied().unwrap_or(0)
-    }
-    fn ctx(&self, a: u32) -> u32 {
-        a.checked_sub(0x28000).and_then(|o| self.0.ctx.get((o / 4) as usize)).copied().unwrap_or(0)
-    }
-}
-
-fn clean_copy(r: &Regs) -> CleanRegs {
-    let mut c = r.clone();
-    for v in c.ctx.iter_mut().chain(c.sh.iter_mut()).chain(c.uc.iter_mut()) {
-        if *v == UNSET {
-            *v = 0;
-        }
-    }
-    CleanRegs(c)
-}
-
 /// The header laid out after the code at `code`, registered as the game's own registration did.
 fn register_header(code: u64) {
     let rd = |a: u64| -> Option<u32> { crate::mem::readable(a, 4).then(|| unsafe { std::ptr::read_unaligned(a as *const u32) }) };
@@ -197,6 +178,8 @@ struct Found {
 struct Hooked {
     shared: Arc<Mutex<Found>>,
     registered: HashMap<u64, ()>,
+    /// The native stage decode (no device), over the mapped blocks (`STAGE_MEM`).
+    stages: NativeStages,
 }
 
 impl CommandHook for Hooked {
@@ -207,22 +190,22 @@ impl CommandHook for Hooked {
         let clean = clean_copy(c.regs);
         let mut f = self.shared.lock();
         f.draws += 1;
-        let es = shaders::ngg_addr_of(&clean);
-        let ps = shaders::ps_addr_of(&clean);
+        let es = stagedecode::vertex_addr(&clean.0);
+        let ps = stagedecode::pixel_addr(&clean.0);
         let mut prepared = Vec::new();
         if es != 0 {
             if self.registered.insert(es, ()).is_none() {
                 register_header(es);
             }
-            prepared.push(shaders::prepare_ngg_native(&clean));
+            prepared.push(self.stages.vertex_stage(&clean.0, &STAGE_MEM, None).map(Some));
         }
         if ps != 0 {
             if self.registered.insert(ps, ()).is_none() {
                 register_header(ps);
             }
-            prepared.push(shaders::prepare_ps_native(&clean));
+            prepared.push(self.stages.pixel_stage(&clean.0, &STAGE_MEM));
         }
-        for p in prepared.into_iter().flatten() {
+        for p in prepared.into_iter().filter_map(|r| r.ok().flatten()) {
             for r in p.resources.iter() {
                 let tex: Vec<[u32; 8]> = match r {
                     Resolved::Image(t) => vec![t.raw],
@@ -268,7 +251,7 @@ fn walk(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]
                 if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
                     rd.seed(seed);
                 }
-                rd.hook = Some(Box::new(Hooked { shared: shared.clone(), registered: HashMap::new() }));
+                rd.hook = Some(Box::new(Hooked { shared: shared.clone(), registered: HashMap::new(), stages: NativeStages::with_device(false, DeviceFacts::default()) }));
                 readers.push(rd);
                 readers.len() - 1
             }

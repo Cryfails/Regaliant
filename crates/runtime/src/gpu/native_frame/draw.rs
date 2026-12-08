@@ -1585,7 +1585,7 @@ impl StageIo {
     /// instructions" being the view's own. Only an opaque black border needs it (transparent black and opaque white hold one value in
     /// every component: a selector of 0 or 1 gives the constant the T# names whatever the border holds).
     /// One sampler object holds one mapping, and one S# resource is one binding of the stage, so the images that use it must agree on one
-    /// DST_SEL. A COMPARE sampler that does not (or whose device lacks the feature) is refused by name, as before. A plain sampler that
+    /// DST_SEL, or at least on the border they give: Vulkan's mapping is a remapping "from components of the border color to components of the vector returned by shader image instructions", so images whose borders come out the same share the one mapping. A COMPARE sampler whose images' borders differ (or whose device lacks the feature) is refused by name, as before. A plain sampler that
     /// does not agree, or on a device without the feature, is bound as it was before this rule (no mapping, no refusal: a border Vulkan
     /// leaves undefined for the images whose view is not the identity); one binding per image of the pair is the shader translation's (it
     /// has one sampler binding per S#).
@@ -1600,23 +1600,33 @@ impl StageIo {
         let mut border_dst_sel = None;
         let opaque_black = matches!(self.resources.get(smp), Some(Resolved::Sampler(s)) if s[3] >> 30 == 1);
         if opaque_black {
-            let mut seen: Option<u16> = None;
+            // What an opaque black border (0, 0, 0, 1) becomes under a DST_SEL: selector 0 and R, G, B give 0, selector 1 and A give 1
+            // (an unnamed selector is a value of its own). Two views whose borders come out equal share one mapping.
+            let border_of = |dst: u16| -> [u8; 4] {
+                let one = |sel: u16| match sel { 0 | 4 | 5 | 6 => 0, 1 | 7 => 1, _ => 9 };
+                [one(dst & 7), one(dst >> 3 & 7), one(dst >> 6 & 7), one(dst >> 9 & 7)]
+            };
+            let mut seen: Option<[u8; 4]> = None;
+            let mut mapped: Option<u16> = None;
             let mut mixed = false;
             let mut srgb = false;
             for &(img, _, _, _) in self.sample_uses.iter().filter(|u| u.1 == smp) {
                 if let Some(Resolved::Image(t)) = self.resources.get(img) {
                     let dst = (t.raw[3] & 0xfff) as u16;
-                    mixed |= seen.is_some_and(|d| d != dst);
-                    seen = Some(dst);
+                    let b = border_of(dst);
+                    mixed |= seen.is_some_and(|s| s != b);
+                    seen = Some(b);
+                    if dst != IDENTITY_DST_SEL && mapped.is_none() {
+                        mapped = Some(dst);
+                    }
                     srgb |= super::images::view_format_is_srgb(&t.raw);
                 }
             }
-            let need = seen.filter(|d| *d != IDENTITY_DST_SEL || mixed);
-            if need.is_some() && (mixed || !crate::gpu::vk::border_color_swizzle()) {
+            if mapped.is_some() && (mixed || !crate::gpu::vk::border_color_swizzle()) {
                 if compare {
                     return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
                 }
-            } else if let Some(dst) = need {
+            } else if let Some(dst) = mapped {
                 // `borderColorSwizzleFromImage` makes the implementation read the view's mapping: the sampler needs none.
                 if !crate::gpu::vk::border_color_swizzle_from_image() {
                     border_dst_sel = Some((dst, srgb));

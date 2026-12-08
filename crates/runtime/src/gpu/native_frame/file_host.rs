@@ -271,10 +271,41 @@ pub(super) fn inflate_threads() -> usize {
 /// walks them. Returns the packets converted. Cost: one pass over a frame's trace dwords when the save's frame loads; nothing
 /// per frame in the replay loops.
 pub fn convert_old_writer_waits(records: &mut [super::trace::Record]) -> u32 {
+    scan_old_writer_waits(records).converted
+}
+
+/// A graphics wait in the old writer's shape (`scan_old_writer_waits`) whose argument is 2 or 3, with bits 9:8 clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousWait {
+    /// The guest address of the buffer the packet is in and the packet's dword offset in it.
+    pub base: u64,
+    pub dword: usize,
+    /// Control bits 7:6: 2 or 3.
+    pub argument: u32,
+}
+
+/// What the loader's pass over one frame's graphics waits found: the packets it converted, and the ambiguous ones it left.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OldWriterWaits {
+    pub converted: u32,
+    pub ambiguous: Vec<AmbiguousWait>,
+}
+
+/// `convert_old_writer_waits` and the named count `old_writer_wait_ambiguous`. The old writer put its argument in bits 7:6, and
+/// the PM4 headers put the operation there: a packet whose argument is 1 can only be the old writer's (operation 1 has no
+/// memory-space form), so it converts. A packet in the old writer's shape (same checks as the conversion's, `writer_form`) whose
+/// bits 7:6 are 2 or 3 and bits 9:8 are 0 reads as PM4 operation 2 or 3 as well, and a trace does not record who wrote a packet:
+/// the loader cannot tell the old writer's argument from a PM4 operation, so it converts neither way and names the packet
+/// (`old_writer_wait_ambiguous`: buffer base, dword offset, bits 7:6). The packet stays as the trace holds it and the decoder reads it as it
+/// reads any packet of that operation (operation 2 is the named refusal `wait_op_cond`; operation 3 runs as the plain memory
+/// wait the headers define); nothing is converted from a guess. A trace in PM4 form (operations 0 and 3 as the headers define
+/// them, engine select in bits 9:8) has no such packet but a deliberate operation 2 or 3. Cost: the same one pass over a frame's
+/// trace dwords when the save's frame loads; one compare per wait packet more; nothing per frame in the replay loops.
+pub fn scan_old_writer_waits(records: &mut [super::trace::Record]) -> OldWriterWaits {
     use super::trace::{KIND_INDIRECT_BUFFER, KIND_SUBMISSION_BUFFER};
     const HDR32: u32 = 0xC005_3C00;
     const HDR64: u32 = 0xC007_9300;
-    let mut converted = 0;
+    let mut found = OldWriterWaits::default();
     for r in records.iter_mut() {
         if r.queue != crate::gpu::GFX || !(r.kind == KIND_SUBMISSION_BUFFER || r.kind == KIND_INDIRECT_BUFFER) {
             continue;
@@ -303,16 +334,26 @@ pub fn convert_old_writer_waits(records: &mut [super::trace::Record]) -> u32 {
                 let wide = h == HDR64;
                 let p = &w[at..at + total];
                 let (control, addr, poll) = (p[1], p[2], p[total - 1]);
-                let writer_form = control & !(7 | 3 << 25) == 0x50 && addr & if wide { 7 } else { 3 } == 0 && addr > 0x3FFFF && (1..=0xFFFF).contains(&poll);
-                if writer_form {
+                let shape = addr & if wide { 7 } else { 3 } == 0 && addr > 0x3FFFF && (1..=0xFFFF).contains(&poll);
+                let body = control & !(7 | 3 << 25);
+                if body == 0x50 && shape {
                     w[at + 1] = (control & !0xC0) | 1 << 8;
-                    converted += 1;
+                    found.converted += 1;
+                } else if (body == 0x90 || body == 0xD0) && shape {
+                    found.ambiguous.push(AmbiguousWait { base: r.base, dword: at, argument: (control >> 6) & 3 });
                 }
             }
             at += total;
         }
     }
-    converted
+    found
+}
+
+/// The printed form of one frame's ambiguous waits: the count, then up to four packets (buffer base, dword offset, bits 7:6).
+fn ambiguous_text(name: &str, frame: usize, v: &[AmbiguousWait]) -> String {
+    let at = v.iter().take(4).map(|w| format!(" {:#x}+{} arg {}", w.base, w.dword, w.argument)).collect::<String>();
+    let more = if v.len() > 4 { " ..." } else { "" };
+    format!("save waits old_writer_wait_ambiguous: {name} frame {frame}: {}{}{more}", v.len(), if v.is_empty() { String::new() } else { format!(" at{at}") })
 }
 
 /// A save opened for reading. Cheap to open (meta and the block index); blocks are read and inflated when first touched.
@@ -336,6 +377,8 @@ pub struct Save {
     pub reinflate_ns: AtomicU64,
     /// Per frame whose command trace `records` loaded: the graphics waits it converted (`convert_old_writer_waits`).
     converted: Mutex<BTreeMap<usize, u32>>,
+    /// Per frame whose command trace `records` loaded: the old-writer-shaped waits with argument 2 or 3 it left (`old_writer_wait_ambiguous`).
+    ambiguous: Mutex<BTreeMap<usize, Vec<AmbiguousWait>>>,
 }
 
 impl Save {
@@ -358,7 +401,7 @@ impl Save {
         let bin_path = dir.join("blocks.bin");
         let bin = std::fs::File::open(&bin_path).map_err(|e| format!("{}: {e}", bin_path.display()))?;
         let bin_len = bin.metadata().map_err(|e| format!("{}: {e}", bin_path.display()))?.len();
-        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0), inflate_ns: AtomicU64::new(0), reinflated: AtomicU64::new(0), reinflate_ns: AtomicU64::new(0), converted: Mutex::new(BTreeMap::new()) })
+        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0), inflate_ns: AtomicU64::new(0), reinflated: AtomicU64::new(0), reinflate_ns: AtomicU64::new(0), converted: Mutex::new(BTreeMap::new()), ambiguous: Mutex::new(BTreeMap::new()) })
     }
 
     /// Each queue's registers at the start of frame `i` (`regs-<i>.bin`): None for an NFSAVE1 save (the replay then
@@ -406,8 +449,9 @@ impl Save {
         let path = self.trace_path(i);
         let bytes = load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut records = super::trace::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        let n = convert_old_writer_waits(&mut records);
-        self.converted.lock().insert(i, n);
+        let found = scan_old_writer_waits(&mut records);
+        self.converted.lock().insert(i, found.converted);
+        self.ambiguous.lock().insert(i, found.ambiguous);
         Ok(records)
     }
 
@@ -417,9 +461,11 @@ impl Save {
         let name = name.rsplit(['/', '\\']).next().unwrap_or("").to_string();
         let g = self.converted.lock();
         if g.is_empty() {
-            return format!("save waits converted (old writer op1 to engine 1): {name}: no frame loaded");
+            return format!("save waits converted (old writer op1 to engine 1): {name}: no frame loaded; save waits old_writer_wait_ambiguous: {name}: no frame loaded");
         }
-        g.iter().map(|(i, n)| format!("save waits converted (old writer op1 to engine 1): {name} frame {i}: {n}")).collect::<Vec<_>>().join("; ")
+        let conv = g.iter().map(|(i, n)| format!("save waits converted (old writer op1 to engine 1): {name} frame {i}: {n}")).collect::<Vec<_>>().join("; ");
+        let amb = self.ambiguous.lock().iter().map(|(i, v)| ambiguous_text(&name, *i, v)).collect::<Vec<_>>().join("; ");
+        format!("{conv}; {amb}")
     }
 
     /// The old core's picture of frame `i` (a hint, never a pass or fail).
@@ -1291,6 +1337,70 @@ mod tests {
         let mut records = vec![rec(crate::gpu::GFX, cut.clone())];
         assert_eq!(convert_old_writer_waits(&mut records), 0);
         assert_eq!(records[0].words, cut);
+    }
+
+    #[test]
+    fn old_writer_shaped_waits_with_argument_two_or_three_are_counted_and_left_as_they_are() {
+        let a2 = old_wait(0x93, 0x4175_7E00, 0x10, 980, 0x190);
+        let a3 = old_wait(0xD5, 0x34FF_E5B8, 0x14, 1, 0x190);
+        let a1 = old_wait(0x53, 0x4175_7E00, 0x10, 980, 0x190);
+        let wide3 = vec![0xC007_9300, 0xD5 | 1 << 25, 0x4175_7E08, 0x10, 1, 0, 0xFFFF_FFFF, 0, 0x190];
+        let words = [a2.clone(), a1.clone(), a3.clone(), wide3.clone()].concat();
+        let mut records = vec![rec(crate::gpu::GFX, words.clone())];
+        let found = scan_old_writer_waits(&mut records);
+        assert_eq!(found.converted, 1, "argument 1 still converts");
+        assert_eq!(
+            found.ambiguous,
+            vec![
+                AmbiguousWait { base: 0x2_0000_0000, dword: 0, argument: 2 },
+                AmbiguousWait { base: 0x2_0000_0000, dword: 14, argument: 3 },
+                AmbiguousWait { base: 0x2_0000_0000, dword: 21, argument: 3 },
+            ]
+        );
+        let mut expect = words.clone();
+        expect[7 + 1] = 0x113;
+        assert_eq!(records[0].words, expect, "only the argument 1 packet changed; arguments 2 and 3 are left as the trace holds them");
+        // The wrapper the tests and tools already use still returns the converted count.
+        let mut again = vec![rec(crate::gpu::GFX, words)];
+        assert_eq!(convert_old_writer_waits(&mut again), 1);
+    }
+
+    #[test]
+    fn a_pm4_form_trace_and_non_writer_shapes_give_no_ambiguous_wait() {
+        // The port's own writer: operation 0, engine 0 or 1. Operation 3 with the engine select set is a PM4 packet, not this shape.
+        let pm4 = [old_wait(0x13, 0x4175_7E00, 0x10, 980, 0x190), old_wait(0x113, 0x4175_7E00, 0x10, 980, 0x190), old_wait(0x1D3, 0x4175_7E00, 0x10, 980, 0x190)].concat();
+        let mut records = vec![rec(crate::gpu::GFX, pm4.clone())];
+        assert!(scan_old_writer_waits(&mut records).ambiguous.is_empty());
+        assert_eq!(records[0].words, pm4);
+        let cases: Vec<(&str, trace::Record)> = vec![
+            ("a compute queue", rec(0x50, old_wait(0x93, 0x4175_7E00, 0x10, 980, 0x190))),
+            ("a register-space wait", rec(crate::gpu::GFX, old_wait(0x83, 0x4175_7E00, 0x10, 980, 0x190))),
+            ("a register-sized dword 2", rec(crate::gpu::GFX, old_wait(0x93, 0x1000, 0, 980, 0x190))),
+            ("an unaligned address", rec(crate::gpu::GFX, old_wait(0xD3, 0x4175_7E02, 0x10, 980, 0x190))),
+            ("poll 0", rec(crate::gpu::GFX, old_wait(0x93, 0x4175_7E00, 0x10, 980, 0))),
+            ("a reserved control bit", rec(crate::gpu::GFX, old_wait(0x93 | 1 << 12, 0x4175_7E00, 0x10, 980, 0x190))),
+            ("a compute packet header", rec(crate::gpu::GFX, { let mut v = old_wait(0x93, 0x4175_7E00, 0x10, 980, 0x190); v[0] = 0xC005_3C02; v })),
+        ];
+        for (what, r) in cases {
+            let mut records = vec![r.clone()];
+            assert!(scan_old_writer_waits(&mut records).ambiguous.is_empty(), "{what}");
+            assert_eq!(records[0], r, "{what}");
+        }
+        // A header-looking dword inside another packet's payload is data.
+        let inside = pkt(op::WRITE_DATA, &[5 << 8, 0x1000, 0, 0xC005_3C00, 0x93, 0x4175_7E00, 0x10, 980, 0xFFFF_FFFF, 0x190]);
+        let mut records = vec![rec(crate::gpu::GFX, inside)];
+        assert!(scan_old_writer_waits(&mut records).ambiguous.is_empty());
+    }
+
+    #[test]
+    fn the_ambiguous_wait_text_names_the_count_and_the_packets() {
+        let w = |dword, argument| AmbiguousWait { base: 0x2_0000_0000, dword, argument };
+        assert_eq!(ambiguous_text("title", 3, &[]), "save waits old_writer_wait_ambiguous: title frame 3: 0");
+        assert_eq!(ambiguous_text("title", 3, &[w(5, 2)]), "save waits old_writer_wait_ambiguous: title frame 3: 1 at 0x200000000+5 arg 2");
+        let many: Vec<_> = (0..6).map(|i| w(i, 3)).collect();
+        let t = ambiguous_text("4-2", 3, &many);
+        assert!(t.starts_with("save waits old_writer_wait_ambiguous: 4-2 frame 3: 6 at "), "{t}");
+        assert!(t.ends_with(" ..."), "{t}");
     }
 
     #[test]

@@ -980,6 +980,15 @@ pub const UNBOUNDED_MAX: u64 = 256 << 20;
 pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
 }
+
+/// The bytes a buffer V# is bound as: what its own range check bounds (`Vsharp::isa_bytes`), else, for a V# that checks no byte offset
+/// (OOB_SELECT 1 or 2 with records, RDNA2 ISA 8.1, Table 35) and is in the linear layout, the bytes from its base that the program's own
+/// address math reaches (`Resource::proven_extent` of a buffer: SOFFSET, the instruction offset and the VGPR offset the analysis bounds,
+/// ISA 8.1.5, Buffer Addressing): the device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout has another
+/// address formula and gets no such bound; without a proof the result is None, as before.
+pub(super) fn buffer_bytes(v: &Vsharp, res: &rdna::analysis::Resource) -> Option<u64> {
+    v.isa_bytes().or_else(|| if v.unchecked() && !super::fmtbuf::swizzled(v) { res.proven_extent.map(u64::from) } else { None })
+}
 /// The most ranges a consumer asks the walk to read back for one dispatch.
 pub const MAX_ASKS: usize = 16;
 /// The largest range one ask names: the 1 MiB window of the refused word.
@@ -2067,7 +2076,7 @@ impl SeamCompute {
                         if buffer_spec(res.formatted, &v) != slot.spec {
                             return Err(Why::at(refusal::SPEC_DIFFERS, v.base));
                         }
-                        (v.base, v.isa_bytes(), v.stride, v.index_limit())
+                        (v.base, buffer_bytes(&v, res), v.stride, v.index_limit())
                     } else {
                         (w[0] as u64 | (w[1] as u64) << 32, global_extent(res), 0, u32::MAX)
                     };
@@ -2111,6 +2120,11 @@ impl SeamCompute {
                                 match super::guest::rewrote_pages(cx.io.arena, &self.written, cx.io.arena.submission(at.queue, at.submit), placed.range) {
                                     Some(pages) => swaps.extend(pages),
                                     None => {
+                                        // (Once per refused dispatch: the program and what bound the range, for the census.)
+                                        crate::warn!(
+                                            "native_frame: dispatch save hole {kind} at {base:#x} q{} #{} program {program:016x} resource {i} {:?} bound {} bytes ({})",
+                                            at.queue, at.seq, res.kind, placed.range.len, if size.is_some() { "the program's own address math or the V#'s range" } else { "the arena run behind the base" }
+                                        );
                                         notes.push(Hole { name: kind.to_string(), addr: base, at: Some(*at), area: None, detail: None });
                                         // (Run, with the hole named; under `--run-all` it is also a taint, as any read of what the save does not prove.)
                                         if run_all {

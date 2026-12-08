@@ -296,8 +296,12 @@ pub struct StageIo {
     /// and a lane past what was bound names itself (`buffer_unchecked_out_of_extent`: `ADDR_RANGE_UNCHECKED` in the address entry,
     /// `FMT_UNCHECKED` in the bind word).
     pub ring_buffer: bool,
-    /// Per resource of an unchecked V#: the bytes of the arena run the draw bound (`global_extent_stand_in`).
+    /// Per resource of an unchecked V#: the bytes the draw bound (`global_extent_stand_in`): what the stage's own address math reaches from the
+    /// V#'s base where the analysis proves it (`proven_reach`), else the arena run behind the base.
     pub unchecked_runs: Vec<(usize, u64)>,
+    /// Per resource: the bytes from the V#'s base the stage's accesses can reach (`rdna::analysis::Resource::proven_extent` of a buffer; None
+    /// where the analysis proves none).
+    pub reach: Vec<Option<u32>>,
     /// The image resources whose class the shader of a class-agnostic form reads from their info block's dword
     /// `tr::IMAGE_CLASS_INFO` (`rdna::translate::class_agnostic_images`), ascending. Written for every draw that binds the
     /// image, whatever form the program is in (a form with a concrete class never reads it).
@@ -372,6 +376,7 @@ impl StageIo {
             ring_global: false,
             ring_buffer: false,
             unchecked_runs: Vec::new(),
+            reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent } else { None }).collect(),
             class_agnostic: std::sync::Arc::from([]),
             clip_info: None,
             fixed_end: tr::sgpr_data_dwords_bindless(plan) as usize,
@@ -435,6 +440,7 @@ impl StageIo {
             ring_global: tr.spec.bindless && tr.spec.addresses && tr.plan.resources.iter().any(rdna::translate::unproven_global),
             ring_buffer: tr::buffer_ring(&tr.plan, &tr.spec),
             unchecked_runs: Vec::new(),
+            reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent } else { None }).collect(),
             class_agnostic: tr.class_agnostic(insts),
             clip_info: tr.spec.clip_planes.then(|| tr::clip_info_offset(&tr.plan, tr.spec.bindless) as usize),
             fixed_end: tr::sgpr_data_dwords_bindless(&tr.plan) as usize,
@@ -1534,6 +1540,18 @@ impl StageIo {
     /// reads buffers by address with the ring (`ring_buffer`, `addressing`) names the lane of every access form (a vector or scalar access by
     /// address, a texel view's element, a vertex attribute's element). One V# with both a texel view and vertex attributes is the exception:
     /// the two forms read the info block's dwords for different things, so that V# keeps its refusal.
+    /// The bytes from the base of resource `res`'s V# `v` that the stage's accesses can reach, where the V# does not check the byte offset
+    /// and the analysis proves a bound from the code's own address math (RDNA2 ISA 8.1.5, Buffer Addressing: with OOB_SELECT 1 or 2 the
+    /// address is the base plus the SGPR and VGPR offsets and the instruction's offset, nothing else, and Table 35 checks no offset): the
+    /// device can reach no other byte, so no arena run is guessed. A V# in AMD's swizzled layout (`fmtbuf::swizzled`) has another address
+    /// formula and gets none.
+    pub(super) fn proven_reach(&self, res: usize, v: &crate::gpu::desc::Vsharp) -> Option<u64> {
+        if !v.unchecked() || super::fmtbuf::swizzled(v) {
+            return None;
+        }
+        self.reach.get(res).copied().flatten().map(u64::from)
+    }
+
     pub(super) fn names_unchecked(&self, res: usize) -> bool {
         self.ring_buffer && self.addressing.on && !(self.fmt.has_form(res, Form::Texel) && self.fmt.has_form(res, Form::Attribute))
     }
@@ -4133,12 +4151,19 @@ fn global_extent_stand_in(pair: &mut StagePair, cx: &mut Ctx<'_>, run_all: bool)
         // base as its extent, whatever its access form, as a global pointer with none does: a lane past the run names
         // `buffer_unchecked_out_of_extent`. With no memory behind the base the run is empty (every lane named, as for a pointer). A stage
         // without the ring keeps `buffer_unbounded:v_sharp_no_range_check`.
-        if io.ring_buffer && cx.ring != 0 {
+        // (One whose accesses the stage's own address math bounds takes that bound instead (`StageIo::proven_reach`), with no ring: the device
+        // cannot reach a byte outside it.)
+        {
+            let ring = io.ring_buffer && cx.ring != 0;
             let mut runs = Vec::new();
             for (i, r) in io.resources.iter().enumerate() {
                 if let Resolved::Buffer(v) = r {
-                    if v.isa_bytes().is_none() && io.names_unchecked(i) {
-                        runs.push((i, run_at(cx, v.base) * 4));
+                    if v.isa_bytes().is_none() {
+                        if let Some(n) = io.proven_reach(i, v) {
+                            runs.push((i, n));
+                        } else if ring && io.names_unchecked(i) {
+                            runs.push((i, run_at(cx, v.base) * 4));
+                        }
                     }
                 }
             }

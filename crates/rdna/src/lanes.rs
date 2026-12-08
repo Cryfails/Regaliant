@@ -1133,7 +1133,7 @@ impl Lanes {
     }
 
     /// Joins the state of another path into this one (`join_pc`: the block both reach); returns whether it changed.
-    pub(crate) fn merge(&mut self, o: &Lanes, join_pc: u32) -> bool {
+    pub(crate) fn merge(&mut self, o: &Lanes, join_pc: u32, bounds: Option<&[u32]>) -> bool {
         if !self.on {
             return false;
         }
@@ -1144,7 +1144,25 @@ impl Lanes {
         let jid = atom_id(join_pc, K_JOIN);
         b.free_atom(jid);
         // The pieces first (they read both care sets as they were).
-        let pieces = self.join_pieces(&b);
+        let mut pieces = self.join_pieces(&b);
+        // At a loop head (`bounds` given) an end that moves out of what the register held before jumps to the next constant the
+        // program compares against (sorted) or the end of the range, so a counter does not creep one step a visit until the facts are
+        // given up (`widen`); the entry facts stay a fixpoint of the transfer, so a jump only costs precision. Same rule as the scalar
+        // side's (`State::merge`).
+        if let Some(bounds) = bounds {
+            for p in &mut pieces {
+                let (old_lo, old_hi) = self.pieces.iter().filter(|q| q.reg == p.reg).fold((u32::MAX, 0), |(l, h), q| (l.min(q.lo), h.max(q.hi)));
+                if self.pieces.iter().any(|q| q.reg == p.reg) {
+                    if p.hi > old_hi {
+                        p.hi = bounds.iter().copied().find(|t| *t >= p.hi).unwrap_or(u32::MAX);
+                    }
+                    if p.lo < old_lo {
+                        p.lo = 0;
+                    }
+                }
+            }
+            pieces = canon_pieces(pieces);
+        }
         for r in 0..self.masks.len() {
             let same = match (&self.masks[r], &b.masks[r]) {
                 (Some(x), Some(y)) => x == y || self.equivalent(x, y),
@@ -1253,6 +1271,13 @@ pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
     for ins in code {
         if ins.enc == Enc::Global && ins.flat_saddr() != crate::OP_NULL && ins.flat_saddr() != crate::OP_EXEC_HI {
             if let Some(l) = live.get_mut(ins.flat_addr() as usize) {
+                *l = true;
+                any = true;
+            }
+        }
+        // The VGPR offset of a buffer access that takes one and no index (`analysis::buffer_access_extent`).
+        if ins.enc == Enc::Mubuf && ins.buf_offen() && !ins.buf_idxen() {
+            if let Some(l) = live.get_mut(ins.buf_vaddr() as usize) {
                 *l = true;
                 any = true;
             }

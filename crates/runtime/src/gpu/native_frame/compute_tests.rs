@@ -1986,6 +1986,38 @@ mod seam_consumer {
         }
     }
 
+    /// A buffer V# that checks no offset (OOB_SELECT 1 and 2) whose accesses the program's own address math bounds (here a constant
+    /// `offset:8` and four bytes) is bound as the bytes they reach (`buffer_bytes`: RDNA 2 ISA 8.1.5, the address is the base plus the
+    /// SGPR offset, the instruction offset and the VGPR offset), so it needs neither the arena run nor the ring: the strict dispatch runs
+    /// with no ring where an unproven one (`..._and_is_refused_without_it`) is refused; a checked V# is bound by its own bytes as before.
+    #[test]
+    fn an_unchecked_buffer_whose_accesses_the_program_bounds_is_bound_by_what_they_reach() {
+        // buffer_load_dword v0, v1, s[4:7], 0 offset:8 (no OFFEN) ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
+        let words = vec![(0x38 << 26) | (12 << 18) | 8, 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let p = hash_of(&words);
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert_eq!(plan.resources[0].proven_extent, Some(12), "{:?}", plan.resources);
+        let run = |oob: u32, ring: u64| {
+            let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, raw_buffer())], 1);
+            let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+            r.set(Space::Sh, REG_RSRC2, rsrc2);
+            let mut v = vsharp(BUFFER, 16);
+            v[3] = oob << 28;
+            for (i, w) in v.iter().enumerate() {
+                r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+            }
+            t.ring = ring;
+            t.dispatch(&direct_packet([1, 1, 1], 0), p, &r)
+        };
+        for oob in [1, 2, 3] {
+            for ring in [0xA000_0000, 0] {
+                assert_eq!(run(oob, ring), Verdict::Done, "oob {oob} ring {ring:#x}");
+            }
+        }
+    }
+
     /// A scalar load through a buffer V# that checks no offset (`s_buffer_load_dword`: it uses only the V#'s base, stride and record count,
     /// RDNA2 ISA 7.2.1) is read by address like the vector access: the dispatch binds the arena run behind the base and the ring is pushed;
     /// the translation names a lane past the run (`buffer_unchecked_out_of_extent`). Without the ring the V# keeps its refusal.

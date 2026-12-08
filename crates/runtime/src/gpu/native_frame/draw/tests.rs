@@ -587,6 +587,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         ring_global: false,
         ring_buffer: false,
         unchecked_runs: Vec::new(),
+        reach: Vec::new(),
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         fixed_end: 0,
@@ -3242,6 +3243,26 @@ fn an_unchecked_v_sharp_is_bound_by_its_arena_run_in_every_access_form_that_name
     }
     // A checked V# is bound as it was, whatever the stage names.
     assert_eq!(bound(&stage(3, vec![(0, Form::Texel)], false, false)), Ok((0x1000, 8, 16)));
+}
+
+/// A V# that does not check the byte offset whose stage accesses the analysis bounds (`reach`, from the code's own address math: RDNA2 ISA
+/// 8.1.5) is bound as those bytes (`proven_reach`), not as the arena run; a V# that checks the offset, one in AMD's swizzled layout (another
+/// address formula) and a resource with no proof get none.
+#[test]
+fn an_unchecked_v_sharp_whose_accesses_are_bounded_takes_that_reach() {
+    let v = |oob: u8, add_tid: bool| Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: oob, raw: [0; 4] };
+    let stage = |reach: Option<u32>| {
+        let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v(1, false))]);
+        s.reach = vec![reach];
+        s
+    };
+    assert_eq!(stage(Some(16)).proven_reach(0, &v(1, false)), Some(16));
+    assert_eq!(stage(Some(16)).proven_reach(0, &v(2, false)), Some(16));
+    assert_eq!(stage(None).proven_reach(0, &v(1, false)), None);
+    assert_eq!(stage(Some(16)).proven_reach(0, &v(3, false)), None);
+    assert_eq!(stage(Some(16)).proven_reach(0, &v(0, false)), None);
+    assert_eq!(stage(Some(16)).proven_reach(0, &v(1, true)), None);
+    assert_eq!(stage(Some(16)).proven_reach(1, &v(1, false)), None);
 }
 
 /// The vertex binding of an attribute V# that does not check the byte offset (RDNA2 ISA 8.1, Table 35, OOB_SELECT 1 and 2) is the arena run

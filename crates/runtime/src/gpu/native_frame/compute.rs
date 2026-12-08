@@ -2910,18 +2910,30 @@ impl SeamCompute {
                 cx.images.mark_written_cover(surface.base, level, level, layers, super::images::Must::Nothing);
                 if direct {
                     if let Some(Ok(shapes)) = analysed.stores.get(*res) {
-                        for (layer, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers) {
+                        // A plain storage view is the T#'s base level: a store at a mip level of it is not through this view.
+                        for (layer, _, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers).into_iter().filter(|r| r.1 == 0) {
                             cx.images.mark_written_cover(surface.base, level, level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
                         }
                     }
                 }
             }
-            if let Bound::Mips { words, surfaces, levels, .. } = b {
+            if let Bound::Mips { res, words, surfaces, levels, .. } = b {
                 // The levels the stores are proven to name that the T# has (a level past its last is not written: the
-                // translation guards each mip store by it). Which texels of them the stores overwrite is not proven here.
+                // translation guards each mip store by it). The texels of them the stores overwrite are the rectangles
+                // `storeproof.rs` proves for a direct launch of whole groups, at the level each store names.
                 let t = Tsharp::decode(words);
+                let layers = super::images::texture_layers(words);
                 for &level in levels.iter().filter(|&&l| t.base_level + l <= t.last_level) {
-                    cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, super::images::texture_layers(words), super::images::Must::Nothing);
+                    cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, layers, super::images::Must::Nothing);
+                }
+                if direct {
+                    if let Some(Ok(shapes)) = analysed.stores.get(*res) {
+                        for (layer, level, rect) in super::storeproof::dispatch_rects(shapes, &user, groups, local, whole_groups, layers) {
+                            if t.base_level + level <= t.last_level && levels.contains(&level) {
+                                cx.images.mark_written_cover(surfaces[0].base, t.base_level + level, t.base_level + level, (layer, 1), super::images::Must::Rect { rect, extent: (0, 0) });
+                            }
+                        }
+                    }
                 }
             }
         }

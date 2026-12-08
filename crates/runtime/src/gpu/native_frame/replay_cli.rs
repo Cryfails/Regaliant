@@ -366,7 +366,9 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         let frame_start = Instant::now();
         // (The reader-only pass of the replay's text writes nowhere but the host's overlay.)
         host.set_mirror(false);
+        let run_t = Instant::now();
         let run = run_frame(&host, i, a.loops)?;
+        let run_ms = run_t.elapsed().as_secs_f64() * 1e3;
         // Nothing is drawn without a store (census and store input): every command stays `not_drawn_yet`.
         if draws {
             let map_t = Instant::now();
@@ -377,15 +379,17 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             }
             host.set_mirror(true);
         }
+        let issue_t = Instant::now();
         let native = session.frame(&host, i).map_err(|e| format!("frame {i}: native issue: {e}"));
         host.set_mirror(false);
+        println!("frame {i}: the reader-only walk took {run_ms:.0} ms, the native issue {:.0} ms", issue_t.elapsed().as_secs_f64() * 1e3);
         let native = native?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, format!("{}{}\n", run.text, native.summary)).map_err(|e| format!("{}: {e}", txt.display()))?;
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
         println!("frame {i}: memory at the frame's end: {}; {}", super::memstat::process_line(), super::memstat::report());
-        println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        println!("frame {i}: blocks inflated {} (inflate and check {:.0} ms, added up over every thread); blocks inflated again at a reset {} ({:.0} ms)", save.inflated.load(std::sync::atomic::Ordering::Relaxed), save.inflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, save.reinflated.load(std::sync::atomic::Ordering::Relaxed), save.reinflate_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         let cost = super::resolve::take_stats();
         println!("frame {i}: resolver cost per frame: {} commands with GPU-written words, {} jobs, {} dispatches, {} barriers, {} bytes sent", cost.commands, cost.jobs, cost.dispatches, cost.barriers, cost.bytes);
         if a.census {

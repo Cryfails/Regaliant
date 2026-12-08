@@ -198,6 +198,9 @@ pub struct Save {
     pub inflated: AtomicU64,
     /// Time spent inflating and checking blocks, added up over every thread (nanoseconds): what the replay's load costs on the CPU.
     pub inflate_ns: AtomicU64,
+    /// Blocks a reset inflated again from the file (`reinflate_block`), and the time that took (nanoseconds, over every thread).
+    pub reinflated: AtomicU64,
+    pub reinflate_ns: AtomicU64,
 }
 
 impl Save {
@@ -220,7 +223,7 @@ impl Save {
         let bin_path = dir.join("blocks.bin");
         let bin = std::fs::File::open(&bin_path).map_err(|e| format!("{}: {e}", bin_path.display()))?;
         let bin_len = bin.metadata().map_err(|e| format!("{}: {e}", bin_path.display()))?.len();
-        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0), inflate_ns: AtomicU64::new(0) })
+        Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0), inflate_ns: AtomicU64::new(0), reinflated: AtomicU64::new(0), reinflate_ns: AtomicU64::new(0) })
     }
 
     /// Each queue's registers at the start of frame `i` (`regs-<i>.bin`): None for an NFSAVE1 save (the replay then
@@ -370,7 +373,11 @@ impl Save {
         let Some(e) = self.idx.get(&hash).copied() else {
             return Err(format!("hash {hash:016x} is not in blocks.idx"));
         };
-        self.inflate(hash, e)
+        let t = std::time::Instant::now();
+        let r = self.inflate(hash, e);
+        self.reinflate_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.reinflated.fetch_add(1, Ordering::Relaxed);
+        r
     }
 
     fn inflate(&self, hash: u64, e: IdxEntry) -> Result<Vec<u8>, String> {

@@ -769,6 +769,8 @@ mod seam_consumer {
     struct Imgs {
         textures: Vec<([u32; 8], bool)>,
         samplers: Vec<[u32; 4]>,
+        /// The T#s a command that was not recorded would have stored through.
+        unrun_stores: Vec<[u32; 8]>,
     }
 
     impl ImageStore for Imgs {
@@ -796,6 +798,9 @@ mod seam_consumer {
         }
         fn written(&self, _base: u64) -> Option<Surface> {
             None
+        }
+        fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+            self.unrun_stores.push(*tsharp);
         }
     }
 
@@ -2386,6 +2391,34 @@ mod seam_consumer {
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }
 
+    /// A skipped dispatch's store through a T# is told to the image store (which voids the metadata fills pending over a DCC
+    /// T#'s metadata, as a recorded store does); a skipped dispatch with only a buffer store tells it nothing.
+    #[test]
+    fn a_skipped_dispatch_that_stores_through_a_t_sharp_tells_the_image_store() {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let words = vec![(0x3C << 26) | (op(MIMG, "image_store") << 18) | (0xF << 8) | (1 << 3), 4 << 8, 0xBF81_0000];
+        let p = hash_of(&words);
+        let mut t = rig(vec![]);
+        put_program(&mut t.arena, 0x800, &words);
+        let tsharp = [0x1000u32, 0, 0, 9 << 28, 0, 0, 1 << 21, 0];
+        let mut r = regs_for(MEM + 0x800, 0);
+        r.set(Space::Sh, REG_RSRC2, 12 << 1);
+        for (i, w) in tsharp.iter().enumerate() {
+            r.set(Space::Sh, REG_USER_DATA + i as u32, *w);
+        }
+        // The program is not in the store: the dispatch is skipped and its writes are noted from its plan.
+        assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(refusal::STORE_MISS));
+        assert_eq!(t.images.unrun_stores, vec![tsharp]);
+        // Where it must change nothing: a skipped buffer writer tells the image store no T#.
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER, 0x40);
+        t.store.0.remove(&hash_of(&WRITER));
+        t.dispatch(&direct_packet([4, 1, 1], 0), hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800));
+        assert!(t.images.unrun_stores.is_empty());
+        let _ = MUBUF;
+    }
+
     #[test]
     fn a_graphics_queue_dispatch_without_a_returning_atomic_changes_nothing() {
         let gfx = At { queue: crate::gpu::GFX, ..at() };
@@ -2464,6 +2497,24 @@ mod seam_consumer {
             t.c.skipped_before(&at(), MEM + 0x10000, &regs_for(MEM + 0x10000, TABLE), refusal::PGM_UNREGISTERED, &mut cx);
         }
         assert_eq!(t.unrun.unknown, 1);
+    }
+
+    #[test]
+    fn a_dispatch_whose_packet_did_not_decode_is_noted_by_its_registered_program() {
+        let mut t = rig(vec![]);
+        writer_over(&mut t, BUFFER, 0x40);
+        {
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            t.c.packet_refused_before(&at(), WRITER_AT, hash_of(&WRITER), &regs_for(WRITER_AT, TABLE + 0x800), refusal::PACKET_SHORT, &mut cx);
+        }
+        assert_eq!(t.unrun.unknown, 0, "{:?}", t.unrun.why);
+        assert!(t.unrun.ranges.overlaps(BUFFER, BUFFER + 0x40));
+        // Code that is not the registered program's: the writes are unknown, as for a dispatch the consumer refused.
+        {
+            let mut cx = Ctx::replay(Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes }, &mut t.images, &t.store, &mut t.unrun);
+            t.c.packet_refused_before(&at(), WRITER_AT, hash_of(&WRITER) ^ 1, &regs_for(WRITER_AT, TABLE + 0x800), refusal::PACKET_SHORT, &mut cx);
+        }
+        assert_eq!((t.unrun.unknown, t.unrun.why.get(refusal::PGM_HASH_DIFFERS)), (1, Some(&1)));
     }
 
     #[test]

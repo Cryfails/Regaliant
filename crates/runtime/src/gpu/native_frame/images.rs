@@ -277,6 +277,21 @@ pub fn texture_dcc_meta(s: &TextureSpec) -> Result<(u64, u64), &'static str> {
     Ok((base, size))
 }
 
+/// The metadata range a shader write through this T# voids in the pending metadata fills (`metaclear::Pending`), or None when
+/// the T# has no `Compression Enable` (a write then leaves no DCC state to differ from a fill's): a store through a DCC T# can
+/// change the DCC state, so a fill from before it no longer describes the image. From the T#'s `Meta Data Address` to the end
+/// of its metadata (`texture_dcc_meta`); a T# whose metadata size is not proven (`spec` None or refused) voids from its address
+/// on, as far as any fill goes. One rule for a write that runs (`texture_surface_of`) and for one only noted from its plan
+/// (`ImageStore::unrun_texture_write`). Cost: one decode of the T#'s own words, only when a fill is pending.
+pub fn texture_dcc_write_void(words: &[u32; 8], spec: Option<&TextureSpec>) -> Option<(u64, u64)> {
+    if words[6] & DCC_ENABLE == 0 {
+        return None;
+    }
+    let first = ((u64::from(words[6] >> 24)) | (u64::from(words[7]) << 8)) << 8;
+    let end = spec.and_then(|s| texture_dcc_meta(s).ok()).map_or(u64::MAX, |(lo, size)| lo + size);
+    Some((first, end))
+}
+
 /// The resource's view type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dim {
@@ -360,6 +375,19 @@ pub fn filled_interval(view: Option<(u32, u32)>, layout_ok: bool, start_hole: bo
     match view {
         Some(v) if layout_ok && !start_hole && !holes_named => v,
         _ => (0, levels.saturating_sub(1)),
+    }
+}
+
+/// The holes a new texture names for the command that makes it. The `texture_dcc` start hole of an image made by a store-only view
+/// (`defer`) is left out: the store reads none of the old bytes (the T#'s compression state decides how a read of them is
+/// decoded, and a store-only view reads nothing), so it is not the storing command's hole. The image still has its holes
+/// (`created_holes`): a later read of a level no recorded write covers is `read_before_write` (the one write ledger). Every
+/// other hole name stays. Pure; no cost beyond the creation.
+pub fn defer_dcc_hole(names: Vec<String>, defer: bool) -> Vec<String> {
+    if defer {
+        names.into_iter().filter(|n| n != name::TEXTURE_DCC).collect()
+    } else {
+        names
     }
 }
 
@@ -679,6 +707,15 @@ struct MetaBind {
     kind: MetaKind,
 }
 
+impl MetaBind {
+    /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
+    /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
+    /// its registers (`ImageStore::unrun_target_write`).
+    fn void_range(&self) -> (u64, u64) {
+        (self.base, self.size.map_or(u64::MAX, |size| self.base.saturating_add(size)))
+    }
+}
+
 enum MetaKind {
     Dcc {
         comp_swap: u32,
@@ -696,10 +733,49 @@ enum MetaKind {
     },
 }
 
+/// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
+fn color_dcc_base(regs: &Regs, slot: u32) -> u64 {
+    ((ctx_reg(regs, 0x28C94 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * slot) as u64 & 0xFF) << 40)
+}
+
+/// The HTILE base (DB_HTILE_DATA_BASE and its high bits, Mesa gfx103.json).
+fn htile_base(regs: &Regs) -> u64 {
+    ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40)
+}
+
+/// The DCC metadata range a draw's write through colour slot `slot` can change, None when the slot binds no target or its
+/// target has no DCC (CB_COLORn_INFO FORMAT 0 is no target; COMPRESSION, bit 28, is the DCC). The same range a target
+/// that binds voids (`MetaBind::void_range`); a target whose spec the registers do not prove (`color_target_spec` refuses)
+/// cannot give its metadata size, so the range runs from its DCC base on as far as any fill goes. Cost: a few register
+/// reads, only when a fill is pending.
+pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
+    let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
+    if (info >> 2) & 0x1F == 0 || info & (1 << 28) == 0 {
+        return None;
+    }
+    Some(match color_target_spec(regs, slot) {
+        Ok(t) => dcc_bind(regs, slot, &t).void_range(),
+        Err(_) => (color_dcc_base(regs, slot), u64::MAX),
+    })
+}
+
+/// The HTILE range a draw's write through the depth and stencil target can change, None when the target has no HTILE
+/// (DB_Z_INFO TILE_SURFACE_ENABLE, bit 29). As `color_meta_write_void`, a target whose spec the registers do not prove voids
+/// from its HTILE base on.
+pub fn depth_meta_write_void(regs: &Regs) -> Option<(u64, u64)> {
+    if ctx_reg(regs, 0x28040) & (1 << 29) == 0 {
+        return None;
+    }
+    Some(match depth_target_spec(regs) {
+        Ok(t) => htile_bind(regs, &t).void_range(),
+        Err(_) => (htile_base(regs), u64::MAX),
+    })
+}
+
 /// Colour slot `slot`'s DCC (CB_COLORn_DCC_BASE and its high bits, CB_COLORn_ATTRIB3's DCC_PIPE_ALIGNED, META_LINEAR and
 /// RESOURCE_TYPE; Mesa gfx103.json).
 fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
-    let dcc_base = |s: u32| ((ctx_reg(regs, 0x28C94 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * s) as u64 & 0xFF) << 40);
+    let dcc_base = |s: u32| color_dcc_base(regs, s);
     let base = dcc_base(slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
@@ -718,7 +794,7 @@ fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
 /// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,
 /// DB_STENCIL_CLEAR, DB_STENCIL_INFO.TILE_STENCIL_DISABLE; Mesa gfx103.json).
 fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
-    let base = ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40);
+    let base = htile_base(regs);
     // DB_HTILE_SURFACE (0x28ABC) bit 18, PIPE_ALIGNED.
     let pipe_aligned = ctx_reg(regs, 0x28ABC) & (1 << 18) != 0;
     let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned);
@@ -1492,6 +1568,9 @@ struct Staging {
 pub struct NativeImages {
     /// Test tool only (`--textures`): textures with unread T# bits are made instead of refused. Off in the store.
     pub lax_unread: bool,
+    /// The image being made is made by a store-only view (a view that reads nothing): its `texture_dcc` start hole is not a hole of
+    /// the storing command, only of a later read of what the store did not write (`defer_dcc_hole`).
+    defer_dcc: bool,
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub last_sampler_field: &'static str,
     surfaces: HashMap<u64, Entry>,
@@ -1535,6 +1614,9 @@ pub struct NativeImages {
     fills: Vec<(u64, u64, u8)>,
     /// What the frame's fills did (for the frame's text), without repeats.
     fill_lines: Vec<String>,
+    /// Replay text of `--run-all` only: why a target with DCC or HTILE metadata kept its start hole (`target_meta_why`) and what a DCC
+    /// storage view's program uses, one line each.
+    target_lines: Vec<String>,
     /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
     /// pending at a frame's end carries over to the next frame.
     meta: metaclear::Pending,
@@ -2016,7 +2098,7 @@ fn family_of_spec(s: &TextureSpec) -> Family {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
+        NativeImages { lax_unread: false, defer_dcc: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: 0, stand: standin::State::default(), cube_limits: HashMap::new() }
     }
 
     /// Removes `lo..hi` from the proven fills (a write was recorded there).
@@ -2413,6 +2495,10 @@ impl NativeImages {
     /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
     fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
         let (entry, cleared, _) = self.build(io, &p, true)?;
+        // `--compare-gimg` only (the recorder's default does nothing): the frame-start contents, before any command writes the image.
+        if !entry.volume {
+            io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
+        }
         self.surfaces.insert(p.base, entry);
         if cleared {
             // A clear of the whole surface wrote every level: the one per-level ledger records them all.
@@ -2427,6 +2513,7 @@ impl NativeImages {
     /// caller notes as reasons of its command instead of naming them as holes of the frame.
     fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
         let c = ctx();
+        let defer_dcc = std::mem::take(&mut self.defer_dcc);
         let depth = old::is_depth(p.format);
         let aspect = old::aspects(p.format);
         let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
@@ -2550,6 +2637,7 @@ impl NativeImages {
         let pending = if p.made == Made::Texture {
             // A texture is made by its first read: its holes are named now.
             named_any = !names.is_empty();
+            let names = defer_dcc_hole(names, defer_dcc);
             if name_holes {
                 if names.iter().any(|n| n == hole::READ_BEFORE_WRITE) {
                     self.ledger.named.insert(p.base);
@@ -2950,6 +3038,11 @@ impl NativeImages {
             // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
             let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
             let dcc_saved = no_fill && if depth { saved_depth(io.arena, t.base, t.format, t.width, t.height, layers).is_some() } else { saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some() };
+            // Replay text only (`--run-all`): the live game builds no line.
+            if self.stand.on && t.compressed && !dcc_saved && self.target_lines.len() < 96 {
+                let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);
+                self.target_lines.push(why);
+            }
             let plan = Plan {
                 base: t.base,
                 format: t.format,
@@ -3008,6 +3101,29 @@ impl NativeImages {
         )?;
         let image = self.surfaces[&t.base].image;
         Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
+    }
+
+    /// The frame's line for a target whose DCC or HTILE start hole stays: which condition of the whole-record rule failed (a
+    /// fill over its memory, the save's hole kind at its base, the saved image records at the base and their specs). Once per
+    /// target image made; text only.
+    fn target_meta_why(&self, arena: &dyn Arena, t: &TargetSpec, depth: bool, layers: u32, no_fill: bool) -> String {
+        let records = arena.gpu_image_where(t.base, &|_| true).map_or_else(|| "none".to_string(), |s| format!("{} {}x{} x{} lv{} texel {:?}", s.vkformat, s.width, s.height, s.layers, s.levels, s.texel_bytes()));
+        let fits = if depth { arena.gpu_image_where(t.base, &|s| saved_depth_fits(s, t.format, t.width, t.height, layers)).is_some() } else { arena.gpu_image_where(t.base, &|s| saved_texels_fit(s, t.format, t.width, t.height, layers, 1, 0)).is_some() };
+        format!(
+            "target {:#x} {} {:?} {}x{} x{} sw {}: {} start hole stays: fill over its memory {}, save hole kind {:?}, saved record [{}], record fits {}",
+            t.base,
+            if depth { "depth" } else { "colour" },
+            t.format,
+            t.width,
+            t.height,
+            layers,
+            t.sw_mode,
+            if depth { "htile" } else { "dcc" },
+            !no_fill,
+            arena.save_hole_at(t.base),
+            records,
+            fits
+        )
     }
 
     /// Takes the image at `base` out of the store for good (its handles stay known to the recorder; the caller owns the
@@ -3451,7 +3567,8 @@ impl NativeImages {
             // An unbounded metadata write can spoil later pending fills. Its base still bounds it from below.
             let found = self.meta.find(m.base, u64::MAX);
             if let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f), Err(why)) = (found, m.size) {
-                self.meta.take(m.base, u64::MAX);
+                let (lo, hi) = m.void_range();
+                self.meta.take(lo, hi);
                 self.fill_line(format!("meta fill #{} {what} {:#x}: target {:#x} {:?} {}x{} sw_mode {} pipe_aligned {} not cleared ({why})", f.index, m.base, t.base, t.format, t.width, t.height, t.sw_mode, m.pipe_aligned as u8));
                 self.meta_unresolved(t.base, why);
             }
@@ -3731,9 +3848,9 @@ impl NativeImages {
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.
         if s.dcc && !self.meta.is_empty() {
             if write {
-                let first = ((u64::from(t.raw[6] >> 24)) | (u64::from(t.raw[7]) << 8)) << 8;
-                let end = texture_dcc_meta(&s).map_or(u64::MAX, |(lo, size)| lo + size);
-                self.meta.take(first, end);
+                if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                    self.meta.take(first, end);
+                }
             } else if self.surfaces.get(&t.base).is_some_and(|e| {
                 e.aspect == vk::ImageAspectFlags::COLOR && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth) && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
             }) {
@@ -3826,7 +3943,15 @@ impl NativeImages {
                 dcc_clear,
                 skip_layers: 0,
             };
-            self.create_reshaped(io, plan, unproven)?;
+            // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
+            self.defer_dcc = write && !reads;
+            let made = self.create_reshaped(io, plan, unproven);
+            self.defer_dcc = false;
+            made?;
+            if self.stand.on && write && s.dcc && self.target_lines.len() < 96 {
+                // The frame's text names the decode of the program's own uses of every DCC image a storage view makes (what the store-only rule rests on).
+                self.target_lines.push(format!("storage view made {:#x} {:?} {}x{} lv{}: uses sample {} gather {} fetch {} other {} store {}, store-only {}", t.base, s.format, t.width, t.height, s.levels, uses.sample, uses.gather, uses.fetch, uses.other, uses.store, !reads));
+            }
         }
         // A storage view is single level and keeps the identity mapping; a sampled view carries the T#'s swizzle.
         let ty = match s.dim {
@@ -4081,6 +4206,31 @@ impl ImageStore for NativeImages {
         self.fills.clear();
         self.meta = metaclear::Pending::default();
     }
+
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        if self.meta.is_empty() {
+            return;
+        }
+        // The decode is the lax one (the geometry the metadata size needs), as for the extent of the write itself.
+        let spec = texture_spec_view(tsharp, true, ImageUses::default(), true).ok();
+        if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
+            self.meta.take(first, end);
+        }
+    }
+
+    fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
+        if self.meta.is_empty() {
+            return;
+        }
+        let range = match color_slot {
+            Some(slot) => color_meta_write_void(regs, slot),
+            None => depth_meta_write_void(regs),
+        };
+        if let Some((first, end)) = range {
+            self.meta.take(first, end);
+        }
+    }
+
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.meta.add(r.base, r.base.saturating_add(r.len), word);
     }
@@ -4136,7 +4286,7 @@ impl ImageStore for NativeImages {
     }
 
     fn fill_notes(&self) -> Vec<String> {
-        self.fill_lines.clone()
+        self.fill_lines.iter().chain(self.target_lines.iter()).cloned().collect()
     }
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
@@ -4373,6 +4523,7 @@ impl ImageStore for NativeImages {
         self.voided = RangeSet::default();
         self.meta = metaclear::Pending::default();
         self.fill_lines.clear();
+        self.target_lines.clear();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

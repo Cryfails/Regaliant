@@ -1902,7 +1902,10 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
 /// A texture that is a plane of the draw's own depth target. The plane the draw samples is read-only for it; the other
 /// plane keeps the draw's own writes (`DepthForm`: the layouts Vulkan names for a depth/stencil attachment whose one aspect is
 /// read through a descriptor while the other is written). A plane the draw samples and writes is
-/// `texture_is_target:depth_written`; a texture of the image that is neither plane is `texture_is_target`.
+/// `texture_is_target:depth_written`; a texture of the image that is neither plane is `texture_is_target`. The case that stays: the
+/// 1-1 frame's colourless pass samples the stencil plane while its back faces (CULL_FRONT only, BACKFACE_ENABLE) apply ZERO with write
+/// mask 0x80 (`a_back_face_stencil_zero_with_a_write_mask_is_a_stencil_write`): the registers write the plane the shader reads, which
+/// Vulkan leaves undefined without a read-only layout, so it is refused, not given a copy that would show the pre-draw values.
 /// Cost: a few comparisons per texture bound, nothing per draw otherwise.
 fn sample_own_depth(g: &mut Group, facts: &DsFacts, t: [u32; 8], aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
     if sampled_plane_written(aspect, facts) {
@@ -2348,6 +2351,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
                 cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
@@ -2369,12 +2373,17 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
     let sel = ColorSelect::of(regs, 0xFF);
     if cb_mode > 1 {
+        // A decompress or fast-clear eliminate pass rewrites the colour metadata of any bound target: every slot's DCC is void.
+        for i in 0..8u32 {
+            cx.images.unrun_target_write(regs, Some(i));
+        }
         unknown.get_or_insert("target_cb_mode");
     } else if cb_mode == 1 {
         for i in 0..8usize {
             if sel.mask(i) == 0 {
                 continue;
             }
+            cx.images.unrun_target_write(regs, Some(i as u32));
             match super::images::color_target_spec(regs, i as u32) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
@@ -2396,6 +2405,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
     if depth_bound || stencil_bound {
         let f = targets::ds_regs(regs, depth_bound, stencil_bound).facts();
         if f.z_write || f.s_write || f.clear_z || f.clear_s {
+            cx.images.unrun_target_write(regs, None);
             match super::images::depth_target_spec(regs) {
                 Ok(spec) => {
                     cx.images.refused_write_layers(spec.base, (spec.slice, spec.slice_count));
@@ -2601,6 +2611,7 @@ impl DrawLane {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     cx.images.refused_write(Tsharp::decode(&w).base);
+                    cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => { unknown.get_or_insert(why); }

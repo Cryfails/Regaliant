@@ -424,6 +424,13 @@ pub trait Recorder {
     fn settle(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
+    /// Replay test tool (`--compare-gimg`): the image just made at guest `base` holds its first contents (the recorded clear or
+    /// upload); records a copy of all its levels and layers into a snapshot of the frame-start state (`VkRecorder::read_snapshot`).
+    /// Nothing by default and without the tool.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_start_snapshot(&mut self, base: u64, image: vk::Image, format: vk::Format, aspect: vk::ImageAspectFlags, width: u32, height: u32, levels: u32, layers: u32) {
+        let _ = (base, image, format, aspect, width, height, levels, layers);
+    }
     /// The command just recorded reads memory that no range names (a buffer a resolver kernel found by an address): the next
     /// write the recorder is asked for waits for it. Nothing by default.
     fn read_unbounded(&mut self) {}
@@ -993,6 +1000,19 @@ pub trait ImageStore {
     }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}
+    /// A command that was not recorded (a skipped or refused dispatch or draw) would have stored through this T#: when it
+    /// has DCC, the metadata fills pending over its metadata no longer describe the image, as for a recorded store
+    /// (`images::texture_dcc_write_void`). Nothing by default.
+    fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
+        let _ = tsharp;
+    }
+    /// A draw that was not recorded (skipped, refused, or run-all tainted) would have written the colour target of slot
+    /// `color_slot` (or, `None`, the depth and stencil target): the metadata fills pending over that target's DCC (or HTILE)
+    /// no longer describe the image, as for a target a recorded draw binds (`images::color_meta_write_void`,
+    /// `images::depth_meta_write_void`). Nothing by default.
+    fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
+        let _ = (regs, color_slot);
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
@@ -1292,6 +1312,11 @@ pub trait DispatchConsumer {
     /// by default that is unknown.
     fn skipped_before(&mut self, _at: &At, _addr: u64, _regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
         cx.unrun.raise("dispatch_not_identified");
+    }
+    /// `skipped_before` for a dispatch whose program identified (`program`: the registered content hash) and whose packet did
+    /// not decode. By default the same as a dispatch not identified.
+    fn packet_refused_before(&mut self, at: &At, addr: u64, _program: u64, regs: &Regs, why: &'static str, cx: &mut Ctx<'_>) {
+        self.skipped_before(at, addr, regs, why, cx);
     }
     /// Called once after the last command and the final copy, before the final submit: what the dispatches left on the
     /// device that only the CPU can name (a hole per finding). Nothing by default.

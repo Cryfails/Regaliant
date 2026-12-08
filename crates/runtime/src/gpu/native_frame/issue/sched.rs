@@ -649,9 +649,30 @@ impl DispatchSink for DispatchAdapter {
         v
     }
 
+    /// A dispatch refused before it reached the consumer because its packet did not decode (too short, or an indirect base it stands
+    /// on unknown) is a refusal like any other: named with a hole and counted. (One whose program did not identify was named by the hook.)
+    fn packet_refused(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, why: &'static str) {
+        {
+            let mut w = self.sh.world();
+            let mut h = Hole::new(why, at.packet);
+            h.at = Some(*at);
+            w.holes.hole(h);
+            w.dispatches.note(Verdict::Skip(why));
+            if w.unrun.run_all {
+                w.refused_at.push((*at, true, why, why.to_string()));
+            }
+        }
+        // What the program writes is noted by the registered program, as the consumer's own refusals do.
+        let mut w = self.sh.world();
+        w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
+        w.with_ctx(|cx, _, dispatch| dispatch.packet_refused_before(at, addr, program, regs, why, cx));
+    }
+
     fn skipped(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str) {
         let mut w = self.sh.world();
         w.unrun.cmd = at.cmd();
+        w.images.set_command(at.cmd());
         w.with_ctx(|cx, _, dispatch| dispatch.skipped_before(at, addr, regs, why, cx));
     }
 }

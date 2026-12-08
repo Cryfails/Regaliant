@@ -432,6 +432,7 @@ impl NativeStage {
         let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
+        io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code), Arc::clone(&self.tr));
         if self.tr.spec.stage == StageKind::Fragment {
             io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
         }

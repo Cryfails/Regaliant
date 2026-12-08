@@ -25,6 +25,42 @@ use crate::{Enc, Ext, Inst, OP_EXEC_LO, OP_VCC_LO, OP_VGPR0};
 use std::cell::Cell;
 use std::rc::Rc;
 
+mod taint;
+pub(crate) use taint::{FetchForm, TaintOut, TaintReq};
+use taint::TPiece;
+
+/// What a dispatch's launch gives the entry state of a compute program (RDNA2 ISA 3.12.2, "Compute shaders have up to 3 VGPRs
+/// initialized as well: VGPR0 = thread ID in group, X dimension; VGPR1 = ... Y; VGPR2 = ... Z"). `tid_max[k]` is the largest thread
+/// id the launch gives axis `k` (its group size minus one), None where the axis is not initialised or not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Seeds {
+    pub tid_max: [Option<u32>; 3],
+}
+
+impl Seeds {
+    /// What a compute dispatch's own registers give: `num_thread` the COMPUTE_NUM_THREAD_X/Y/Z words, `rsrc2` COMPUTE_PGM_RSRC2.
+    /// A word above 16 bits is a partial group (no ids are claimed). Axis `k` is initialised when `k <= TIDIG_COMP_CNT` (RSRC2 bits
+    /// 12:11; AMD, LLVM AMDGPUUsage, compute_pgm_rsrc2 `ENABLE_VGPR_WORKITEM_ID`, bits 12:11, "set up COMPUTE_PGM_RSRC2.TIDIG_CMP_CNT":
+    /// 0 `SYSTEM_VGPR_WORKITEM_ID_X`, 1 `SYSTEM_VGPR_WORKITEM_ID_X_Y`, 2 `SYSTEM_VGPR_WORKITEM_ID_X_Y_Z`); a value above 2 is not
+    /// defined by that table, so only X (always initialised, RDNA2 ISA 3.12.2) is claimed. The ids of an axis of `n` threads are
+    /// `0..n`.
+    pub fn of_launch(num_thread: [u32; 3], rsrc2: u32) -> Seeds {
+        if num_thread.iter().any(|&w| w >> 16 != 0) {
+            return Seeds::default();
+        }
+        let comps = (rsrc2 >> 11) & 3;
+        let axes = if comps <= 2 { comps as usize + 1 } else { 1 };
+        let mut tid_max = [None; 3];
+        for k in 0..axes {
+            let n = num_thread[k] & 0xFFFF;
+            if n >= 1 {
+                tid_max[k] = Some(n - 1);
+            }
+        }
+        Seeds { tid_max }
+    }
+}
+
 /// Atoms one truth table may name.
 const MAX_ATOMS: usize = 14;
 /// Pieces one register keeps, and all registers together.
@@ -53,7 +89,7 @@ const MAX_LITS: usize = 400;
 
 /// A set of lanes: a union of cubes, kept reduced (no cube inside another, two cubes that differ in one literal merged), so
 /// the sets this analysis builds from a few nested conditions stay small and an empty set is the one with no cube.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Set(Rc<Vec<Cube>>);
 
 fn cube_and(a: &Cube, b: &Cube) -> Option<Cube> {
@@ -303,6 +339,12 @@ pub(crate) struct Lanes {
     budget: Rc<Cell<u64>>,
     /// VGPRs whose values can reach a global access address (`relevant_vgprs`): the only ones given pieces.
     live: Rc<Vec<bool>>,
+    /// The fetched-bit run (`taint.rs`): what it seeds, the taint pieces and where the sinks add their bits.
+    taint: Option<Rc<TaintReq>>,
+    tp: Vec<TPiece>,
+    out: Rc<std::cell::RefCell<TaintOut>>,
+    /// Whether the sinks record now (the final pass of the analysis only).
+    collect: bool,
 }
 
 /// The unsigned interval hull of the values of `r` (an unsigned interval) that satisfy `value REL other` (`holds`) or its
@@ -432,10 +474,39 @@ fn combine(op: &str, a: &Set, b: &Set) -> Option<Set> {
 
 impl Lanes {
     /// `live`: the VGPRs worth tracking (None: the program has no global access, so nothing is tracked).
-    pub(crate) fn new(live: Option<Vec<bool>>, wave32: bool) -> Lanes {
+    pub(crate) fn new(live: Option<Vec<bool>>, wave32: bool, seeds: &Seeds, taint: Option<Rc<TaintReq>>) -> Lanes {
         let mut masks = vec![None; 128];
         masks[OP_EXEC_LO as usize] = Some(Set::atom(ENTRY_ATOM));
-        Lanes { on: live.is_some(), wave32, masks, imp: Set::empty(), pieces: Vec::new(), budget: Rc::new(Cell::new(BUDGET)), live: Rc::new(live.unwrap_or_default()) }
+        let mut l = Lanes {
+            on: live.is_some() || taint.is_some(),
+            wave32,
+            masks,
+            imp: Set::empty(),
+            pieces: Vec::new(),
+            budget: Rc::new(Cell::new(BUDGET)),
+            live: Rc::new(live.unwrap_or_default()),
+            taint,
+            tp: Vec::new(),
+            out: Rc::new(std::cell::RefCell::new(TaintOut::default())),
+            collect: false,
+        };
+        // The thread ids of the launch: in the lanes the hardware launched, VGPR `k` holds a value of `0..=tid_max[k]`.
+        for (k, max) in seeds.tid_max.iter().enumerate() {
+            if let (Some(max), true) = (max, l.live(k as u16)) {
+                l.pieces.push(Piece { reg: k as u16, mask: Set::atom(ENTRY_ATOM), lo: 0, hi: *max });
+            }
+        }
+        l
+    }
+
+    /// The sinks record from now on (the final pass).
+    pub(crate) fn set_collect(&mut self, on: bool) {
+        self.collect = on;
+    }
+
+    /// What the sinks recorded (shared by every clone of this state).
+    pub(crate) fn taint_out(&self) -> TaintOut {
+        self.out.borrow().clone()
     }
 
     pub(crate) fn is_on(&self) -> bool {
@@ -489,6 +560,7 @@ impl Lanes {
             }
         }
         self.pieces.retain(|p| !p.mask.mentions(id));
+        self.taint_free_atom(id);
         self.exists_care(id);
     }
 
@@ -602,6 +674,7 @@ impl Lanes {
     pub(crate) fn widen(&mut self) {
         self.pieces.clear();
         self.imp = Set::empty();
+        self.taint_widen();
     }
 
     fn live(&self, reg: u16) -> bool {
@@ -985,6 +1058,9 @@ impl Lanes {
     }
 
     fn step_inner(&mut self, ins: &Inst, sr: &[Option<(u32, u32)>; 3]) {
+        if self.taint.is_some() {
+            self.taint_step(ins, sr);
+        }
         let Some(name) = ins.base_name() else {
             self.masks.fill(None);
             self.pieces.clear();
@@ -1155,6 +1231,11 @@ impl Lanes {
         let mut b = o.clone();
         let jid = atom_id(join_pc, K_JOIN);
         b.free_atom(jid);
+        // The taint pieces: both paths' (`taint.rs`).
+        let taint_changed = self.taint_merge(&b, jid);
+        if taint_changed {
+            changed = true;
+        }
         // The pieces first (they read both care sets as they were).
         let mut pieces = self.join_pieces(&b);
         // At a loop head (`bounds` given) an end that moves out of what the register held before jumps to the next constant the

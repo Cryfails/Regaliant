@@ -1342,15 +1342,62 @@ fn submit_reader_wait_a_refused_writer_stands_for_is_skipped_by_name_and_the_wal
 
 #[test]
 fn submit_reader_wait_with_a_memory_space_or_operation_it_does_not_know_is_named() {
+    use crate::gpu::native_frame::name;
     let rig = Rig::new();
     let mut r = RRig::on(&rig, "gpu-gfx", GFX);
-    // Space 2 and 3 are refused at once (not read as a register); operation 1 is named and the wait is still carried out
-    // (here the word already holds the value, so it passes).
+    // Space 2 and 3 are refused at once (not read as a register).
     rig.host.wr32(A, 5);
     let ctl = |c: u32| pkt(op::WAIT_REG_MEM, &[c, lo(A), hi(A), 5, 0xFFFF_FFFF, 10]);
-    r.submit(&cat(&[ctl((2 << 4) | 3), ctl((3 << 4) | 3), ctl((1 << 4) | (1 << 6) | 3)]));
-    assert_eq!(r.reader.skips.count(crate::gpu::native_frame::name::WAIT_SPACE_UNKNOWN), 2);
-    assert_eq!(r.reader.skips.count(crate::gpu::native_frame::name::WAIT_OP_UNKNOWN), 1);
+    r.submit(&cat(&[ctl((2 << 4) | 3), ctl((3 << 4) | 3)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_SPACE_UNKNOWN), 2);
+    assert!(r.reader.stops.is_empty());
+}
+
+/// WAIT_REG_MEM control word, one value of each field (PM4: operation bits 7:6, engine bits 9:8). Operation 0 and 3 and engine
+/// 0 (and 1 in the graphics ring) are plain memory waits and carry no note; operation 1 and 2 and the engine values no
+/// engine defines are refused by name and the wait is not run (the word below never meets, so a wait that ran would
+/// stop on the budget and note a timeout).
+#[test]
+fn submit_reader_wait_operation_and_engine_fields_are_decoded_per_pm4() {
+    use crate::gpu::native_frame::name;
+    let rig = Rig::new();
+    let mut r = RRig::on(&rig, "gpu-gfx", GFX);
+    rig.host.wr32(A, 5);
+    let mem = |c: u32, reference: u32| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3 | c, lo(A), hi(A), reference, 0xFFFF_FFFF, 10]);
+    let wide = |c: u32| pkt(op::WAIT_REG_MEM64, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0, 0xFFFF_FFFF, 0, 10]);
+    // Plain: operation 0, operation 3 (wait_mem_preemptable), the prefetch parser engine in the graphics ring, both widths.
+    r.submit(&cat(&[mem(0, 5), mem(3 << 6, 5), mem(1 << 8, 5), mem(3 << 6 | 1 << 8, 5), wide(0), wide(3 << 6), wide(1 << 8)]));
+    let none = [name::WAIT_SPACE_UNKNOWN, name::WAIT_OP_WRITE_REG, name::WAIT_OP_COND, name::WAIT_ENGINE_UNKNOWN, name::WAIT_REG_UNMATCHED];
+    for n in none {
+        assert_eq!(r.reader.skips.count(n), 0, "{n}");
+    }
+    assert_eq!(r.reader.counts.waits, 7);
+    // Refused by name: operation 1 (memory space and register space forms, both widths), operation 2, engine 2 and 3.
+    // The reference 6 does not meet the word, so a refused wait that ran would be a timeout or a no-writer note instead.
+    r.submit(&cat(&[mem(1 << 6, 6), pkt(op::WAIT_REG_MEM, &[3 | (1 << 6), 0x204, 0, 6, 0xFFFF_FFFF, 10]), wide(1 << 6)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG), 3);
+    r.submit(&cat(&[mem(2 << 6, 6), wide(2 << 6)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_COND), 2);
+    r.submit(&cat(&[mem(2 << 8, 6), mem(3 << 8, 6), wide(2 << 8)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 3);
+    assert_eq!(r.reader.skips.count(name::WAIT_TIMEOUT), 0);
+    assert_eq!(r.reader.skips.count(name::WAIT_WORD_NO_WRITER), 0);
+    assert!(r.reader.stops.is_empty());
+}
+
+/// The compute engine's WAIT_REG_MEM has bits 9:8 reserved: the prefetch parser engine value is defined for the graphics ring
+/// only, so it is named on a compute queue; operation 0 and 3 are plain there.
+#[test]
+fn submit_reader_wait_engine_prefetch_parser_is_named_on_a_compute_queue() {
+    use crate::gpu::native_frame::name;
+    let rig = Rig::new();
+    let mut r = RRig::on(&rig, "gpu-acb0x99", 0x99);
+    assert!(r.reader.compute);
+    rig.host.wr32(A, 5);
+    let mem = |c: u32| pkt(op::WAIT_REG_MEM, &[(1 << 4) | 3 | c, lo(A), hi(A), 5, 0xFFFF_FFFF, 10]);
+    r.submit(&cat(&[mem(0), mem(3 << 6), mem(1 << 8)]));
+    assert_eq!(r.reader.skips.count(name::WAIT_ENGINE_UNKNOWN), 1);
+    assert_eq!(r.reader.skips.count(name::WAIT_OP_WRITE_REG) + r.reader.skips.count(name::WAIT_OP_COND), 0);
     assert!(r.reader.stops.is_empty());
 }
 

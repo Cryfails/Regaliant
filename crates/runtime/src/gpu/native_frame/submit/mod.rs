@@ -1353,7 +1353,7 @@ impl Spine {
                     next_report += self.cfg.report;
                     facts.cycle = self.in_cycle(slot);
                     warn_rows(&format!(
-                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} history={} cycle={}{}",
+                        "NFRAME WAIT slot={slot} waiting {} ms on [{:#x}] func {} ref {:#x} mask {:#x}: pending_writers={:#04x} history={} cycle={} queues_waiting=[{}]{}",
                         (now - start).as_millis(),
                         req.addr,
                         req.func,
@@ -1362,6 +1362,7 @@ impl Spine {
                         p.mask,
                         history_any,
                         facts.cycle,
+                        (0..MAX_QUEUES).filter_map(|i| self.q(i).waiting.as_ref().map(|w| format!("{i}:{:#x}", w.addr))).collect::<Vec<_>>().join(" "),
                         self.wait_note.get().map_or(String::new(), |f| format!(" {}", f(req.addr)))
                     ));
                 }

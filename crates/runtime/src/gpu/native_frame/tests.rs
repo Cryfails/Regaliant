@@ -632,9 +632,10 @@ fn a_predicated_packet_that_is_not_a_draw_or_dispatch_is_named_with_its_opcode_a
     assert_eq!(
         named_skips(&on),
         vec![
-            (format!("predicated_packet_unmodelled:{:#04x}", op::SET_CONTEXT_REG), 1),
-            (format!("predicated_packet_unmodelled:{:#04x}", op::EVENT_WRITE), 1),
+            // (sorted by name: 0x37 WRITE_DATA, 0x46 EVENT_WRITE, 0x69 SET_CONTEXT_REG)
             (format!("predicated_packet_unmodelled:{:#04x}", op::WRITE_DATA), 1),
+            (format!("predicated_packet_unmodelled:{:#04x}", op::EVENT_WRITE), 1),
+            (format!("predicated_packet_unmodelled:{:#04x}", op::SET_CONTEXT_REG), 1),
             ("predication_not_applied".to_string(), 1),
         ]
     );

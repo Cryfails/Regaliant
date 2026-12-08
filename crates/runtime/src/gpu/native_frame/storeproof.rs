@@ -72,6 +72,8 @@ pub enum Slice {
     /// An array store at this slice of the view.
     Const(u32),
     User(u16),
+    /// The workgroup id of this axis (an array store whose slice is the group's own): layer `g` for every group `g` of the launch.
+    Group(u8),
 }
 
 /// The mip level a store writes, counted from the T#'s base level.
@@ -222,7 +224,7 @@ impl State {
         let mut at = user as usize;
         for k in 0..3u8 {
             if rsrc2 & (1 << (7 + k)) != 0 {
-                if k < 2 && at < 106 {
+                if at < 106 {
                     sgpr[at] = Sym::Aff(Aff::tgid(k));
                 }
                 at += 1;
@@ -671,6 +673,13 @@ fn scalar_or_vector_rule(i: &Inst, name: &str, st: &mut State) -> bool {
             st.set_exec(exec);
             true
         }
+        // EXEC saved in a scalar pair (a plain copy): the restore of it later is `s_mov_b64 exec, <that pair>`.
+        (Enc::Sop1, "s_mov_b64") if i.ssrc0() == rdna::OP_EXEC_LO && i.sdst() < 126 && i.sdst() % 2 == 0 => {
+            let d = i.sdst() as usize;
+            st.forget_sgprs(d, 2);
+            st.pairs[d] = Some(Pair::Saved(st.exec.clone()));
+            true
+        }
         (Enc::Sop2, "s_or_b64") if i.sdst() == rdna::OP_EXEC_LO => {
             // The restore after a saveexec: EXEC | the EXEC it saved holds at least the threads the saved EXEC knew.
             let (a, b) = (i.ssrc0(), i.ssrc1());
@@ -725,6 +734,7 @@ fn store_shape(i: &Inst, name: &str, st: &State) -> Option<StoreShape> {
     };
     let grid = |(axis, shift): (u8, u32)| Grid { axis, shift, bound: None };
     let slice_of = |k: u32| match sym(k) {
+        Some(Sym::Aff(a)) if a.tg.is_some() && a.tid.is_none() && a.tg_mul == 1 && a.add == 0 => a.tg.map(Slice::Group),
         Some(Sym::Aff(a)) => a.as_const().map(Slice::Const),
         Some(Sym::User(n)) => Some(Slice::User(n)),
         _ => None,
@@ -752,7 +762,9 @@ fn store_shape(i: &Inst, name: &str, st: &State) -> Option<StoreShape> {
         // 2D array
         5 => {
             let (x, y, slice) = (lin(0)?, lin(1)?, slice_of(2)?);
-            (x.0 != y.0).then(|| level_of(3)).flatten().map(|level| StoreShape { x: grid(x), y: Some(grid(y)), slice, level })
+            // A slice that is a group id of an axis the coordinates use is not independent of them.
+            let apart = !matches!(slice, Slice::Group(a) if a == x.0 || a == y.0);
+            (x.0 != y.0 && apart).then(|| level_of(3)).flatten().map(|level| StoreShape { x: grid(x), y: Some(grid(y)), slice, level })
         }
         _ => None,
     }
@@ -818,9 +830,26 @@ pub fn dispatch_rects(shapes: &[StoreShape], user: &[u32], groups: [u32; 3], loc
             },
             None => u32::MAX,
         };
+        // The groups of a slice axis each write their own layer, the same rectangle in each.
+        if let Slice::Group(a) = s.slice {
+            let n = groups[a as usize].min(layers.1.max(1));
+            for g in 0..n {
+                let level = match s.level {
+                    Level::Base => 0,
+                    Level::Const(c) => c,
+                    Level::User(k) => match user.get(k as usize) {
+                        Some(&c) => c,
+                        None => break,
+                    },
+                };
+                out.push((layers.0 + g, level, (0, 0, nx, ny)));
+            }
+            continue;
+        }
         let layer = match s.slice {
             Slice::Plane if layers.1 <= 1 => layers.0,
             Slice::Plane => continue,
+            Slice::Group(_) => continue,
             Slice::Const(c) if c < layers.1.max(1) => layers.0 + c,
             Slice::User(k) => match user.get(k as usize) {
                 Some(&c) if c < layers.1.max(1) => layers.0 + c,
@@ -1301,5 +1330,63 @@ mod tests {
         w.extend(store(1, 4));
         w.push(ENDPGM);
         assert_eq!(prove_words(&w), Ok(Vec::new()));
+    }
+
+    /// `s_mov_b64 sdst, ssrc0` (SOP1).
+    fn mov64(sdst: u32, ssrc0: u32) -> Vec<u32> {
+        vec![0xBE80_0000 | (sdst << 16) | (op(SOP1, "s_mov_b64") << 8) | ssrc0]
+    }
+
+    #[test]
+    fn exec_copied_to_a_pair_is_what_a_move_back_restores() {
+        let mut w = coords();
+        w.extend(mov64(12, rdna::OP_EXEC_LO as u32));
+        w.extend(vopc("v_cmpx_gt_u32", 128 + 40, 4));
+        w.extend(store(1, 4));
+        w.extend(exec_from(12));
+        w.extend(store(1, 4));
+        w.push(ENDPGM);
+        let got = prove_words(&w).unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!((got[0].x.bound, got[1].x.bound), (Some(Bound::Const(40)), None));
+        // The pair overwritten before the move back: nothing known after it.
+        let mut w = coords();
+        w.extend(mov64(12, rdna::OP_EXEC_LO as u32));
+        w.extend(vopc("v_cmpx_gt_u32", 128 + 40, 4));
+        w.extend(vec![0xBE80_0000 | (12 << 16) | (op(SOP1, "s_mov_b32") << 8) | 128]);
+        w.extend(exec_from(12));
+        w.extend(store(1, 4));
+        w.push(ENDPGM);
+        assert_eq!(prove_words(&w), Ok(Vec::new()));
+    }
+
+    /// COMPUTE_PGM_RSRC2 of `RSRC2` with the workgroup id z enabled too (s10).
+    const RSRC2_Z: u32 = RSRC2 | (1 << 9);
+
+    #[test]
+    fn an_array_store_at_the_workgroup_id_z_covers_one_layer_per_group() {
+        let insts_of = |w: &[u32]| {
+            let insts = rdna::decode_program(w).unwrap();
+            let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+            let res = plan.resources.iter().position(|r| r.written).unwrap_or(0);
+            prove(&insts, &plan, res, RSRC2_Z)
+        };
+        // x, y at the grid, the slice (v6) the group id z (s10); a 2D array store (dim 5).
+        let mut w = coords();
+        w.extend(vmov(6, 10));
+        w.extend(store(5, 4));
+        w.push(ENDPGM);
+        let got = insts_of(&w).unwrap();
+        assert_eq!(got, vec![StoreShape { x: grid(0, None), y: Some(grid(1, None)), slice: Slice::Group(2), level: Level::Base }]);
+        // 2 x 2 groups of 8 x 8 and 3 groups in z: layers 0, 1, 2 of a view of 4 layers; a view of 2 layers has two.
+        assert_eq!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 1], true, (0, 4)), vec![(0, 0, (0, 0, 16, 16)), (1, 0, (0, 0, 16, 16)), (2, 0, (0, 0, 16, 16))]);
+        assert_eq!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 1], true, (5, 2)).len(), 2);
+        assert_eq!(dispatch_rects(&got, &[], [2, 2, 3], [8, 8, 1], true, (5, 2))[1].0, 6);
+        // The slice is the group id of an axis the x coordinate uses: not a layer of its own.
+        let mut w = coords();
+        w.extend(vmov(6, TGX));
+        w.extend(store(5, 4));
+        w.push(ENDPGM);
+        assert_eq!(insts_of(&w), Ok(Vec::new()));
     }
 }

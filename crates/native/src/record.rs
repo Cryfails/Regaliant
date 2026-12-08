@@ -443,57 +443,6 @@ impl<'a> Writer<'a> {
         self.layout.dwords as usize
     }
 
-    /// Asks the CPU's caches now for the guest lines the record reads first: the pointers its
-    /// chains read straight from user data, and its descriptors' blocks and CPU loads behind such a
-    /// chain (the records' thread's look-ahead, `native set recpf`). A prefetch never faults and
-    /// reads nothing the record sees, so an address the title has not mapped costs nothing.
-    pub fn prefetch_first(&self, user: &[u32]) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let base = |id: u32| -> Option<u64> {
-                let Link::User(i) = *self.links.get(id as usize)? else { return None };
-                let lo = *user.get(i as usize)? as u64;
-                let hi = *user.get(i as usize + 1)? as u64;
-                Some((lo | hi << 32) & ADDR_MASK).filter(|&a| a >= 0x1000)
-            };
-            let mut last = u64::MAX;
-            let mut pf = |a: u64, n: u64| {
-                let mut l = a & !63;
-                let end = a.saturating_add(n.clamp(1, 512));
-                while l < end {
-                    if l != last {
-                        // SAFETY: a prefetch reads nothing the program sees and never faults.
-                        unsafe { core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(l as *const i8) };
-                        last = l;
-                    }
-                    l += 64;
-                }
-            };
-            for l in &self.links {
-                if let Link::Mem(inner, off) = *l {
-                    if let Some(b) = base(inner) {
-                        pf(b.wrapping_add(off as u64), 8);
-                    }
-                }
-            }
-            for d in &self.descs {
-                if let Some((ch, off, n)) = d.block {
-                    if let Some(b) = base(ch) {
-                        pf(b.wrapping_add(off as u64), 4 * n as u64);
-                    }
-                }
-            }
-            for (k, l) in self.plan.loads.iter().enumerate() {
-                if self.gpu_load(k) {
-                    continue;
-                }
-                if let Some(b) = self.load_link.get(k).and_then(|&id| base(id)) {
-                    pf(b.wrapping_add(l.offset as u64), 4 * l.dwords as u64);
-                }
-            }
-        }
-    }
-
     /// Chain `id`'s pointer (`links`): each read once a record.
     fn chain(&self, id: u32, c: &mut Ctx) -> Option<u64> {
         match self.links[id as usize] {

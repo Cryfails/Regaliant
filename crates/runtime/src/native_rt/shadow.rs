@@ -831,12 +831,7 @@ fn rec_thread() {
                 }
             }
         }
-        let pf = super::exec::rec_pf_on();
-        for i in 0..chunk.len() {
-            if pf {
-                rec_prefetch(&chunk, i);
-            }
-            let c = &mut chunk[i];
+        for c in chunk.iter_mut() {
             if census && matches!(c, PreCmd::Dispatch { .. } | PreCmd::Draw { .. } | PreCmd::DrawRaw { .. }) {
                 REC_WAITS[7].fetch_add(1, Ordering::Relaxed);
                 if past_unmet {
@@ -1074,40 +1069,6 @@ fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) 
         2
     } else {
         3
-    }
-}
-
-/// The records' thread's look-ahead (`exec::rec_pf_on`, `native set recpf`): the guest lines the
-/// records `DS_NATIVE_REC_PF_AHEAD` (2) commands on read first asked of the caches now
-/// (`Writer::prefetch_first`), and the user words and stages of the commands two and four further
-/// on, so its reads of what the title's and the pre-walk's threads wrote overlap its work (cp24:
-/// the front is held by memory latency, NATIVE-FINDINGS.md).
-fn rec_prefetch(chunk: &[PreCmd], i: usize) {
-    static AHEAD: OnceLock<usize> = OnceLock::new();
-    let d = *AHEAD.get_or_init(|| std::env::var("DS_NATIVE_REC_PF_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2));
-    fn stages(c: &PreCmd) -> &[PreStage] {
-        match c {
-            PreCmd::Dispatch { stage, .. } => std::slice::from_ref(stage),
-            PreCmd::Draw { stages, .. } | PreCmd::DrawRaw { stages, .. } => stages,
-            _ => &[],
-        }
-    }
-    if let Some(PreCmd::Draw { stages, .. } | PreCmd::DrawRaw { stages, .. }) = chunk.get(i + d + 4) {
-        super::exec::pf_slice(stages);
-    }
-    if let Some(c) = chunk.get(i + d + 2) {
-        for s in stages(c) {
-            if let PreStage::Todo { user, .. } = s {
-                super::exec::pf_slice(user);
-            }
-        }
-    }
-    if let Some(c) = chunk.get(i + d) {
-        for s in stages(c) {
-            if let PreStage::Todo { w, user, .. } = s {
-                w.prefetch_first(user);
-            }
-        }
     }
 }
 

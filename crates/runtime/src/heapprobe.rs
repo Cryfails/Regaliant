@@ -77,6 +77,19 @@
 //!    is not measured and a racing walk would flag a node the guest is changing). The first-bad-node report and the free lines name the
 //!    block and the free instead.
 //!
+//! Round 10 (boot 10 faulted at a third site, eboot+0x802cb0, in the best-fit search the allocate calls, where neither walk was wired):
+//!  - The fault report's walk no longer keys on two pcs. `heapcode` names every function of the class's tree code by address range and
+//!    the register that holds the heap in each stretch of it; a fatal access violation at any pc of them runs the first-bad-node walk on
+//!    that heap, with the probe on or off (it only reads, and only at the fault). The sites that read a node's size word while
+//!    descending (0x802aff, 0x80315f, 0x802cb0, 0x802ce0) name the size searched and the node read; at any other pc the whole tree is
+//!    walked in pre-order (bounded by the node count at `heap+0xb0`, 20000 nodes and 3 s) and the first node that fails its checks, a
+//!    node reached twice or an unreadable child is reported.
+//!  - `DS_HEAP_PROBE=<heap>,ring` (see "Ring-only mode" below): boot 7's five hooks storing one 64-byte record each in one lock-free
+//!    ring, with no freed set, no use-after-free matching, no page query per event and no log line; the fault report prints the ring's
+//!    records over the first bad node's block and over the bad link's block, oldest first, and says whether an alloc followed the last
+//!    free (a block handed out while still in the tree), a free had no alloc after it (the owner wrote after the free), or two frees
+//!    came with no alloc between (a double free).
+//!
 //! Cost. Off: nothing is hooked; the GPU-write sites read one relaxed flag per recorded write (a write the engine records, never
 //! per frame work of its own); the fault path reads it once. On: every call of the guest's free function pays the hook trampoline
 //! (the register file and SSE state saved and restored, as for any `DS_TEXT_HOOK` site) and one compare; a free of heap `H` adds one
@@ -118,9 +131,6 @@ const GROW_FN: u64 = 0x8020d0;
 const REGION_FN: u64 = 0x802420;
 const DESTROY_FN: u64 = 0x802080;
 const RESET_FN: u64 = 0x801f40;
-/// The two fault sites: the allocator's and the free path's tree walk.
-const SITE_ALLOC: u64 = 0x802aff;
-const SITE_FREE: u64 = 0x80315f;
 /// The free tree: root pointer offset in the heap object.
 const ROOT: u64 = 0x88;
 const RING: usize = 1 << 20;
@@ -249,16 +259,29 @@ fn parse(v: &str) -> Option<u64> {
     u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok().filter(|&a| a >= 0x1_0000)
 }
 
+/// `DS_HEAP_PROBE`'s value: the heap object address, and whether the ring-only mode was asked for (`<address>,ring`). None: off.
+fn parse_switch(v: &str) -> Option<(u64, bool)> {
+    match v.split_once(',') {
+        None => parse(v).map(|a| (a, false)),
+        Some((a, mode)) if mode.trim() == "ring" => parse(a).map(|a| (a, true)),
+        Some(_) => None,
+    }
+}
+
 /// The hooks the probe installed or could not install (name, eboot offset, error), for the fault report.
 static INSTALLED: Mutex<Vec<(String, u64, Option<String>)>> = Mutex::new(Vec::new());
 
 /// Installs the hooks into the main module being patched, when `DS_HEAP_PROBE` is set (loader, beside `install_text_hooks`).
 pub fn install_hooks(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let Ok(v) = std::env::var("DS_HEAP_PROBE") else { return };
-    let Some(heap) = parse(&v) else {
-        crate::warn!("DS_HEAP_PROBE '{v}': want the heap object address in hex (for example 102097fe00); the probe stays off");
+    let Some((heap, ring_only)) = parse_switch(&v) else {
+        crate::warn!("DS_HEAP_PROBE '{v}': want the heap object address in hex, optionally followed by ,ring (for example 102097fe00 or 102097fe00,ring); the probe stays off");
         return;
     };
+    if ring_only {
+        install_ring_hooks(p, ranges, heap);
+        return;
+    }
     PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, RING), waits: Ring::new(5, WAIT_RING), other: Ring::new(6, OTHER_RING), tsc0: tsc(), at0: std::time::Instant::now() });
     HEAP.store(heap, Ordering::SeqCst);
     // (what, eboot offset, handler, the handler's second argument)
@@ -1155,6 +1178,312 @@ fn sites_text() -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Ring-only mode: DS_HEAP_PROBE=<heap>,ring
+// ---------------------------------------------------------------------------------------------
+//
+// Boot 7 (five ring hooks) reached 1-1 and crashed; boot 8 (ten hooks, each free reading its block's header through a page query, a
+// freed set and use-after-free matching) never reached 1-1, so only the light set counts as evidence that keeps the crash's timing.
+// This mode installs exactly boot 7's five hooks and nothing else:
+//  - the free function's entry (eboot+0x802f90), the allocate epilogue (0x802c2a), the deferred deleter's free loop (0x901f50) and the
+//    two flush call sites (0x904185, 0x904235);
+//  - each stores ONE record of 8 words (64 bytes) into one lock-free ring: `[tsc, kind | thread << 8 | flip << 32, user pointer, header
+//    word (size word of the block, NOT_READ when it could not be read), three callers, flush number | size asked << 32]` (a flush
+//    record: `[tsc, kind .., frame-done word address, its value, expected value, slot, deleter object, flush number | site << 32]`; a
+//    deleter free: slot, value and expected value in the words of the callers);
+//  - NO freed set, NO use-after-free matching, NO page query (VirtualQuery) per event, NO lock per event, NO log line. Reads of guest
+//    memory the hook is not certain of (a block's header word, the frame-pointer chain above the hooked function) are checked against the
+//    engine's own mapping table with a `try_lock` (`mem::mapped_try`: never waits; a busy map leaves the word NOT_READ or the caller 0);
+//    the hooked function's own return slot, frame and queued-pointer slot are read directly, as the game's next instructions read them.
+//    Only the frame-done word's value, read once per flush (at most twice per frame), falls back to one page query when the mapping
+//    table does not hold it.
+//  - `heapprobe::on()` stays false: the GPU-write, wait and word-write sites see no probe and run as without it.
+//
+// Cost per event: another heap's free or alloc returns after one compare; the probed heap's adds one relaxed atomic add, one rdtsc, one
+// thread id, one frame number, up to 4 mapping lookups (a try-lock and a map search each) and 8 relaxed stores, about a few hundred
+// nanoseconds on top of the hook trampoline (the register file and SSE state saved and restored, as for any `DS_TEXT_HOOK` site). Boot 7's
+// rate was about 175 events a second. The ring holds the last 2^18 records (16 MiB), about 25 minutes at that rate. Off: nothing.
+
+static RING_ON: AtomicBool = AtomicBool::new(false);
+/// Records of the ring-only mode (a power of two): 262144 of 64 bytes.
+const RING_ONLY_CAP: usize = 1 << 18;
+/// The header word could not be read (not in a mapping, not aligned, or the map's lock was busy).
+const NOT_READ: u64 = u64::MAX;
+
+struct RingProbe {
+    ev: Ring,
+    tsc0: u64,
+    at0: std::time::Instant,
+}
+
+static RING_PROBE: OnceLock<RingProbe> = OnceLock::new();
+
+/// Whether the ring-only mode is on.
+#[inline]
+pub fn ring_on() -> bool {
+    RING_ON.load(Ordering::Relaxed)
+}
+
+/// Whether the engine's mapping table holds [lo, hi) (never waits); tests: the one made-up range.
+fn map_ok(lo: u64, hi: u64) -> bool {
+    #[cfg(test)]
+    if let Some((a, b)) = *TEST_MAPPED.lock() {
+        return a <= lo && hi <= b;
+    }
+    crate::mem::mapped_try(lo, hi - lo)
+}
+
+/// A guest qword read that is checked against the mapping table and never waits and never queries pages.
+fn map_rd(a: u64) -> Option<u64> {
+    if a < 0x1_0000 || a & 7 != 0 || a.checked_add(8).is_none() || !map_ok(a, a + 8) {
+        return None;
+    }
+    // SAFETY: the mapping table holds the page as accessible guest memory.
+    Some(unsafe { std::ptr::read_volatile(a as *const u64) })
+}
+
+/// The three callers up a frame-pointer chain, every link checked by `map_rd` (as `callers`, without the page query).
+fn ring_callers(ret0: u64, fp: u64) -> [u64; 3] {
+    let mut out = [ret0, 0, 0];
+    let mut f = fp;
+    for slot in out.iter_mut().skip(1) {
+        let Some(r) = map_rd(f.wrapping_add(8)) else { break };
+        *slot = r;
+        match map_rd(f) {
+            Some(n) if n > f => f = n,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// A block's header word `[user pointer - 8]`, NOT_READ when it cannot be read (or is a plausible block size no more: only the word is kept).
+fn ring_header(ptr: u64) -> u64 {
+    if ptr & 7 == 0 { map_rd(ptr.wrapping_sub(8)).unwrap_or(NOT_READ) } else { NOT_READ }
+}
+
+fn install_ring_hooks(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], heap: u64) {
+    RING_PROBE.get_or_init(|| RingProbe { ev: Ring::new(8, RING_ONLY_CAP), tsc0: tsc(), at0: std::time::Instant::now() });
+    HEAP.store(heap, Ordering::SeqCst);
+    let sites: [(&str, u64, u64); 5] = [
+        ("free", FREE_FN, ring_free as *const () as usize as u64),
+        ("allocate epilogue", ALLOC_EPILOGUE, ring_alloc as *const () as usize as u64),
+        ("deleter free loop", DELETER_LOOP, ring_deleter as *const () as usize as u64),
+        ("flush (spinning caller)", FLUSH_A, ring_flush_a as *const () as usize as u64),
+        ("flush (direct caller)", FLUSH_B, ring_flush_b as *const () as usize as u64),
+    ];
+    for (what, at, handler) in sites {
+        if at == ALLOC_EPILOGUE && std::env::var("DS_HEAP_CENSUS").ok().as_deref() == Some("1") {
+            crate::warn!("heap probe (ring): {what} hook skipped (DS_HEAP_CENSUS owns eboot+{at:#x}); allocations are not recorded");
+            INSTALLED.lock().push((what.to_string(), at, Some("DS_HEAP_CENSUS owns the site".to_string())));
+            continue;
+        }
+        match p.hook(at, ranges, handler, 0) {
+            Ok(t) => {
+                crate::info!("heap probe (ring): heap {heap:#x}, {what} hook at eboot+{at:#x} (trampoline {t:#x})");
+                INSTALLED.lock().push((what.to_string(), at, None));
+            }
+            Err(e) => {
+                crate::warn!("heap probe (ring): {what} hook at eboot+{at:#x}: {e} (the rest of the probe goes on)");
+                INSTALLED.lock().push((what.to_string(), at, Some(e)));
+            }
+        }
+    }
+    RING_ON.store(true, Ordering::SeqCst);
+    crate::info!("heap probe (ring): on; five hooks, one 64-byte record per event of heap {heap:#x} in a ring of {RING_ONLY_CAP}, no freed set, no page query, no log line per event");
+}
+
+/// The free function's entry: `rdi` heap, `rsi` the user pointer. Only the probed heap is recorded.
+extern "sysv64" fn ring_free(regs: *const u64, _index: u32) {
+    // SAFETY: the trampoline passes the 16 saved registers.
+    let r = unsafe { std::slice::from_raw_parts(regs, 16) };
+    let (heap, ptr) = (r[7], r[6]);
+    if heap != HEAP.load(Ordering::Relaxed) || ptr == 0 {
+        return;
+    }
+    let Some(rp) = RING_PROBE.get() else { return };
+    let c = ring_callers(ret_of(r), r[5]);
+    rp.ev.put(&[tsc(), EV_FREE | thread_id() << 8 | flip() << 32, ptr, ring_header(ptr), c[0], c[1], c[2], FLUSH_SEQ.load(Ordering::Relaxed)]);
+}
+
+/// The allocate epilogue: `rbx` the user pointer (0: nothing allocated), `r12` the heap or the heap + 0x20, `rbp` the allocate's frame
+/// (its return address at `[rbp+8]`, the size asked for at `[rbp-0x40]`).
+extern "sysv64" fn ring_alloc(regs: *const u64, _index: u32) {
+    // SAFETY: the trampoline passes the 16 saved registers.
+    let r = unsafe { std::slice::from_raw_parts(regs, 16) };
+    let (ptr, h, heap) = (r[3], r[12], HEAP.load(Ordering::Relaxed));
+    if ptr == 0 || !(h == heap || h.wrapping_sub(0x20) == heap) {
+        return;
+    }
+    let Some(rp) = RING_PROBE.get() else { return };
+    let rbp = r[5];
+    // SAFETY: `rbp` is the allocate's own frame (live: the epilogue is still in it), `ptr` the block it just wrote the header of.
+    let (ret0, caller_fp, ask, hdr) = unsafe { (std::ptr::read_volatile((rbp + 8) as *const u64), std::ptr::read_volatile(rbp as *const u64), std::ptr::read_volatile(rbp.wrapping_sub(0x40) as *const u64), std::ptr::read_volatile((ptr - 8) as *const u64)) };
+    let c = ring_callers(ret0, caller_fp);
+    rp.ev.put(&[tsc(), EV_ALLOC | thread_id() << 8 | flip() << 32, ptr, hdr, c[0], c[1], c[2], FLUSH_SEQ.load(Ordering::Relaxed) & 0xffff_ffff | (ask & 0xffff_ffff) << 32]);
+}
+
+/// The deleter's free loop: `r14` points at the queued pointer. The record carries that flush's frame-done word's slot, value and
+/// expected value (the flush hook's last).
+extern "sysv64" fn ring_deleter(regs: *const u64, _index: u32) {
+    // SAFETY: the trampoline passes the 16 saved registers.
+    let r = unsafe { std::slice::from_raw_parts(regs, 16) };
+    let Some(rp) = RING_PROBE.get() else { return };
+    // SAFETY: the instruction at the hook loads this very slot.
+    let ptr = unsafe { std::ptr::read_volatile(r[14] as *const u64) };
+    rp.ev.put(&[tsc(), EV_DELETER | thread_id() << 8 | flip() << 32, ptr, ring_header(ptr), FLUSH_SLOT.load(Ordering::Relaxed), FLUSH_VALUE.load(Ordering::Relaxed), FLUSH_EXPECT.load(Ordering::Relaxed), FLUSH_SEQ.load(Ordering::Relaxed)]);
+}
+
+extern "sysv64" fn ring_flush_a(regs: *const u64, _index: u32) {
+    ring_flush(regs, 0)
+}
+extern "sysv64" fn ring_flush_b(regs: *const u64, _index: u32) {
+    ring_flush(regs, 1)
+}
+
+/// The two flush call sites: `rbx` the render backend, its lock at `+0x920` held.
+fn ring_flush(regs: *const u64, site: u64) {
+    // SAFETY: the trampoline passes the 16 saved registers.
+    let r = unsafe { std::slice::from_raw_parts(regs, 16) };
+    let Some(rp) = RING_PROBE.get() else { return };
+    let backend = r[3];
+    let slot = map_rd(backend + 0x918).map_or(u32::MAX, |v| v as u32) as i32;
+    let (word, value, expect) = if (0..2).contains(&slot) {
+        let word = map_rd(backend + 0x8e8 + 8 * slot as u64).unwrap_or(0);
+        // The word is a host address the mapping table may not hold: one page-checked read per flush.
+        let value = map_rd(word).or_else(|| rd(word)).unwrap_or(NOT_READ);
+        (word, value, map_rd(backend + 0x8f8 + 8 * slot as u64).unwrap_or(0))
+    } else {
+        (0, 0, 0)
+    };
+    let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    FLUSH_SLOT.store(slot as u32 as u64, Ordering::Relaxed);
+    FLUSH_VALUE.store(value, Ordering::Relaxed);
+    FLUSH_EXPECT.store(expect, Ordering::Relaxed);
+    let deleter = map_rd(backend + 0x928).unwrap_or(0);
+    rp.ev.put(&[tsc(), EV_FLUSH | thread_id() << 8 | flip() << 32, word, value, expect, slot as u32 as u64, deleter, seq | site << 32]);
+}
+
+/// The memory a ring record names (a block: header 0x10 before the user pointer, then its size word's size; a size word that is not
+/// readable or larger than 4 GiB is only the header and the first word), as [lo, hi). None for a flush record.
+fn ring_span(r: &[u64; 8]) -> Option<(u64, u64)> {
+    match r[1] & 0xff {
+        EV_ALLOC | EV_FREE | EV_DELETER => {
+            let size = if r[3] == NOT_READ || (r[3] & !7) >= 1 << 32 { 0 } else { r[3] & !7 };
+            Some((r[2].wrapping_sub(0x10), r[2].saturating_add(size.max(0x10))))
+        }
+        _ => None,
+    }
+}
+
+fn ring_callers_text(r: &[u64; 8]) -> String {
+    format!("{} <- {} <- {}", code_at(r[4]), code_at(r[5]), code_at(r[6]))
+}
+
+fn ring_event_text(r: &[u64; 8], ago: &dyn Fn(u64) -> String) -> String {
+    let (kind, tid, fl) = (r[1] & 0xff, (r[1] >> 8) & 0xff_ffff, r[1] >> 32);
+    let hdr = if r[3] == NOT_READ { "header not read".to_string() } else { format!("header word {:#x} (size {:#x}, in-use bit {})", r[3], r[3] & !7, r[3] & IN_USE) };
+    match kind {
+        EV_ALLOC => format!("alloc  user pointer {:#x} {hdr}, asked {:#x}, thread {tid} flip {fl}, callers {} (flush {} was the last) {}", r[2], r[7] >> 32, ring_callers_text(r), r[7] & 0xffff_ffff, ago(r[0])),
+        EV_FREE => format!("free   user pointer {:#x} {hdr}, thread {tid} flip {fl}, callers {} (flush {} was the last) {}", r[2], ring_callers_text(r), r[7], ago(r[0])),
+        EV_DELETER => format!("deleter free of {:#x} {hdr}, thread {tid} flip {fl} in flush {} (frame-done word slot {} value {:#x} expected {:#x}) {}", r[2], r[7], r[4] as u32 as i32, r[5], r[6], ago(r[0])),
+        _ => format!("flush {} site {} thread {tid} flip {fl}: frame-done word [{:#x}] slot {} value {:#x} expected {:#x} deleter object {:#x} {}", r[7] & 0xffff_ffff, r[7] >> 32, r[2], r[5] as u32 as i32, r[3], r[4], r[6], ago(r[0])),
+    }
+}
+
+/// What the records of one block say, oldest first (`recs`: the alloc and free records of the block's user pointer, or, when it has
+/// none, the ones that overlap it): the last alloc against the last free, and any free that follows a free with no alloc between.
+fn ring_verdict(recs: &[[u64; 8]], exact: bool) -> Vec<String> {
+    let of = |k: u64| recs.iter().rposition(|r| r[1] & 0xff == k);
+    let (last_alloc, last_free) = (of(EV_ALLOC), of(EV_FREE));
+    let what = |i: usize| {
+        let r = &recs[i];
+        format!("flip {}, thread {}, callers {}", r[1] >> 32, (r[1] >> 8) & 0xff_ffff, ring_callers_text(r))
+    };
+    let scope = if exact { "of exactly this user pointer" } else { "overlapping this range (no record has exactly its user pointer)" };
+    let mut v = Vec::new();
+    match (last_alloc, last_free) {
+        (None, None) => v.push(format!("verdict: no alloc or free {scope} is held in the ring")),
+        (Some(a), Some(f)) if a > f => v.push(format!("verdict: an ALLOC {scope} came AFTER its last free ({}; the free: {}): the block was handed out while its node was still in the free tree (a double free, or a node the allocate did not remove)", what(a), what(f))),
+        (Some(a), None) => v.push(format!("verdict: an ALLOC {scope} and no free of it is held ({}): the block is in the free tree while handed out", what(a))),
+        (a, Some(f)) => v.push(format!(
+            "verdict: the last event {scope} is a FREE ({}) with no alloc after it{}: the block is rightly in the free tree, so whoever owned it kept writing after the free (or another owner's data landed on it)",
+            what(f),
+            a.map_or(String::new(), |a| format!(" (the alloc before it: {})", what(a)))
+        )),
+    }
+    // A free after a free with no alloc between: a double free.
+    let mut state_free = false;
+    let mut last_free_at = 0usize;
+    for (i, r) in recs.iter().enumerate() {
+        match r[1] & 0xff {
+            EV_FREE => {
+                if state_free {
+                    v.push(format!("DOUBLE FREE: a free ({}) follows a free ({}) with no alloc between", what(i), what(last_free_at)));
+                }
+                state_free = true;
+                last_free_at = i;
+            }
+            EV_ALLOC => state_free = false,
+            _ => {}
+        }
+    }
+    v
+}
+
+fn ticks_per_ms_at(tsc0: u64, at0: std::time::Instant, now: u64) -> f64 {
+    let ns = at0.elapsed().as_nanos() as f64;
+    if ns < 5.0e7 { 1.0e6 } else { now.wrapping_sub(tsc0) as f64 / (ns / 1.0e6) }
+}
+
+/// Records shown for one block at most.
+const RING_SHOW: usize = 40;
+
+/// The ring's records over the block `[lo, hi)` (`lo` its header), oldest first: every alloc, free and deleter free whose span meets
+/// it, each with thread, flip, callers and, for the deleter's, the flush that did it (its frame-done word, value and expected value);
+/// then the verdict (see `ring_verdict`). Reads only the ring.
+fn ring_evidence(out: &mut String, rp: &RingProbe, lo: u64, hi: u64, what: &str) {
+    let now = tsc();
+    let per_ms = ticks_per_ms_at(rp.tsc0, rp.at0, now);
+    let ago = |t: u64| format!("{:.1} ms before the fault", now.wrapping_sub(t) as f64 / per_ms);
+    let exact_ptr = lo.wrapping_add(0x10);
+    let mut over: Vec<[u64; 8]> = Vec::new();
+    for r in rp.ev.newest() {
+        if ring_span(&r).is_some_and(|(s, e)| s < hi && lo < e) {
+            over.push(r);
+            if over.len() == RING_SHOW {
+                break;
+            }
+        }
+    }
+    over.reverse();
+    let _ = writeln!(out, "    ring: {} records written ({} held, oldest {:.0} ms before the fault); records over the {what} {lo:#x}..{hi:#x} (user pointer {exact_ptr:#x}), oldest first:", rp.ev.count(), rp.ev.held(), rp.ev.newest().last().map_or(0.0, |r| now.wrapping_sub(r[0]) as f64 / per_ms));
+    if over.is_empty() {
+        let _ = writeln!(out, "      none: no hooked alloc or free of the probed heap touched it in the {} held records", rp.ev.held());
+    }
+    let mut flushes: Vec<u64> = Vec::new();
+    for r in &over {
+        let _ = writeln!(out, "      {}{}", if r[2] == exact_ptr { "* " } else { "  " }, ring_event_text(r, &ago));
+        if r[1] & 0xff == EV_DELETER && !flushes.contains(&r[7]) {
+            flushes.push(r[7]);
+            match rp.ev.newest().find(|f| f[1] & 0xff == EV_FLUSH && f[7] & 0xffff_ffff == r[7] & 0xffff_ffff) {
+                Some(f) => {
+                    let _ = writeln!(out, "          the flush that did it: {}", ring_event_text(&f, &ago));
+                }
+                None => {
+                    let _ = writeln!(out, "          the flush {} that did it is no longer held", r[7]);
+                }
+            }
+        }
+    }
+    let exact: Vec<[u64; 8]> = over.iter().filter(|r| r[2] == exact_ptr).copied().collect();
+    let (recs, is_exact) = if exact.is_empty() { (&over, false) } else { (&exact, true) };
+    let _ = writeln!(out, "      (* = exactly the user pointer {exact_ptr:#x}; the others overlap the range)");
+    for l in ring_verdict(recs, is_exact) {
+        let _ = writeln!(out, "      {l}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The fault report
 // ---------------------------------------------------------------------------------------------
 
@@ -1225,39 +1554,81 @@ fn dump64(out: &mut String, a: u64) {
     }
 }
 
-/// Appends the probe's evidence to a fatal report when the fault is at one of the two heap sites. `ctx` is the faulting context.
-/// With `DS_HEAP_PROBE` off but `DS_MEM_TRAIL` on, the same tree walk runs on the heap the fault's registers name (rbx at the free
-/// path, r12 at the allocator, as the module note reads them from the guest code), and each block it names is answered from the
-/// memory-call trail instead of the probe's rings: no hook in the game's code, nothing recorded about the heap's own allocs and frees.
+/// The 16 general registers of a fault's context in encoding order (the order of the hook trampoline's saved file).
+fn regs_of(c: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> [u64; 16] {
+    [c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15]
+}
+
+/// Appends the heap evidence to a fatal report when the fault's guest pc is inside any function of the heap class's tree code (the
+/// table in `heapcode`: the allocate, the best-fit search it calls, the free, the coalescing and tree helpers, the reset, growth and
+/// region add; boot 10 faulted in the best-fit search at eboot+0x802cb0, boots 5 to 9 at 0x802aff and 0x80315f). The heap is the one
+/// the registers name at that pc (`heapcode::locate`). The walk of the free tree runs whatever the switches are (it only reads, and
+/// only at this fault); what it can say about each block depends on what is on: the probe's rings (`DS_HEAP_PROBE=<heap>`), the
+/// hook records alone (`DS_HEAP_PROBE=<heap>,ring`), the memory-call trail (`DS_MEM_TRAIL`), or nothing but the tree itself.
 pub fn report(ctx: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, rip: u64, out: &mut String) {
-    let probe = on();
-    if !probe && !crate::memtrail::on() {
-        return;
-    }
     let Some(off) = eboot_offset(rip) else { return };
-    if off != SITE_ALLOC && off != SITE_FREE {
+    report_at(off, &regs_of(ctx), out);
+}
+
+/// `report` for a fault at the eboot offset `off` with the registers `regs`.
+fn report_at(off: u64, regs: &[u64; 16], out: &mut String) {
+    let Some(hit) = crate::heapcode::locate(off, regs, &|h| rd(h.wrapping_add(ROOT)).is_some()) else { return };
+    let (full, ring, trail) = (on(), ring_on(), crate::memtrail::on());
+    let p = if full { PROBE.get() } else { None };
+    if full && p.is_none() {
         return;
     }
-    let p = if probe { PROBE.get() } else { None };
-    if probe && p.is_none() {
-        return;
-    }
-    let heap = if probe { HEAP.load(Ordering::Relaxed) } else if off == SITE_FREE { ctx.Rbx } else { ctx.R12 };
-    let (key, bad) = (ctx.Rdx, ctx.Rcx);
-    let _ = writeln!(out, "  HEAP {}: fault at eboot+{off:#x}; heap {heap:#x} (rbx {:#x}, r12 {:#x}); size searched {key:#x}; node whose header was read {bad:#x}", if probe { "PROBE" } else { "TRAIL (no hooks)" }, ctx.Rbx, ctx.R12);
+    let heap = hit.heap;
+    let mode = match (full, ring, trail) {
+        (true, _, _) => "PROBE",
+        (false, true, true) => "RING PROBE (hook records only) + TRAIL",
+        (false, true, false) => "RING PROBE (hook records only)",
+        (false, false, true) => "TRAIL (no hooks)",
+        _ => "FAULT WALK (no probe, no trail)",
+    };
+    let (via, sub) = hit.via;
+    let _ = writeln!(
+        out,
+        "  HEAP {mode}: fault at eboot+{off:#x} in {}; heap {heap:#x} (= {}{}); probed heap {:#x}{}",
+        hit.func,
+        crate::heapcode::reg_name(via),
+        if sub == 0 { String::new() } else { format!(" - {sub:#x}") },
+        HEAP.load(Ordering::Relaxed),
+        if (full || ring) && HEAP.load(Ordering::Relaxed) != heap { " (NOT the heap the fault names: the rings say nothing about it)" } else { "" }
+    );
+    let site = crate::heapcode::walk_site(off);
+    let (key, bad) = match site {
+        Some((k, b)) => {
+            let _ = writeln!(out, "  size searched ({}) {:#x}; node whose header was read ({}) {:#x}", crate::heapcode::reg_name(k), regs[k], crate::heapcode::reg_name(b), regs[b]);
+            (Some(regs[k]), regs[b])
+        }
+        None => {
+            let _ = writeln!(out, "  this pc is not one of the instructions that read a node's size word while descending: the whole tree is walked, no size is searched");
+            (None, 0)
+        }
+    };
     let nil = heap + ROOT;
     match rd(nil) {
         Some(root) => {
-            let _ = writeln!(out, "  tree root [{nil:#x}] = {root:#x}; [heap+0xb0] {:#x?}, [heap+0xc8] (block being inserted) {:#x?}", rd(heap + 0xb0), rd(heap + 0xc8));
+            let _ = writeln!(out, "  tree root [{nil:#x}] = {root:#x}; [heap+0xb0] (node count) {:#x?}, [heap+0xc8] (block being inserted) {:#x?}", rd(heap + 0xb0), rd(heap + 0xc8));
             if p.is_none() {
                 // The heap's chunk list head and the lock word: the memory calls over the head's chunk.
                 let head = rd(heap + 0xc0);
                 let _ = writeln!(out, "  [heap+0xc0] (chunk list head) {head:#x?}, [heap+0x78] (the heap's lock) {:#x?}", rd(heap + 0x78));
-                if let Some(h) = head {
+                if let (Some(h), true) = (head, trail) {
                     trail_lines(out, "chunk list head", h);
                 }
             }
-            walk(out, p, nil, root, key, bad);
+            let found = match key {
+                Some(k) => walk(out, p, nil, root, k, bad),
+                None => false,
+            };
+            if !found {
+                if key.is_some() {
+                    let _ = writeln!(out, "  the walk by the size searched found no bad node; walking the whole tree");
+                }
+                walk_all(out, p, nil, root, rd(heap + 0xb0).unwrap_or(0));
+            }
         }
         None => {
             let _ = writeln!(out, "  heap object {heap:#x} unreadable");
@@ -1265,6 +1636,30 @@ pub fn report(ctx: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, rip
     }
     if let Some(p) = p {
         let _ = writeln!(out, "  rings: {} events recorded ({} held), {} GPU writes ({} held), {} passed waits ({} held), {} flushes", p.ev.count(), p.ev.held(), p.gpu.count(), p.gpu.held(), p.waits.count(), p.waits.held(), FLUSH_SEQ.load(Ordering::Relaxed));
+    }
+    if let Some(rp) = RING_PROBE.get().filter(|_| ring) {
+        let _ = writeln!(out, "  ring: {} records written ({} held of {}), {} flushes", rp.ev.count(), rp.ev.held(), RING_ONLY_CAP, FLUSH_SEQ.load(Ordering::Relaxed));
+        for (what, at, err) in INSTALLED.lock().iter() {
+            let _ = writeln!(out, "    hook {what} at eboot+{at:#x}: {}", err.as_ref().map_or("installed".to_string(), |e| format!("NOT installed ({e})")));
+        }
+    }
+}
+
+/// The evidence about the block `[lo, hi)` (`lo` its header) in whatever mode is on: the probe's rings, the hook records alone, the
+/// memory-call trail; none of them on says so.
+fn block_ev(out: &mut String, p: Option<&Probe>, lo: u64, hi: u64, what: &str) {
+    if let Some(p) = p {
+        block_evidence(out, p, lo, hi, what);
+        return;
+    }
+    let ring = RING_PROBE.get().filter(|_| ring_on());
+    if let Some(rp) = ring {
+        ring_evidence(out, rp, lo, hi, what);
+    }
+    if crate::memtrail::on() {
+        trail_block(out, lo, hi, what);
+    } else if ring.is_none() {
+        let _ = writeln!(out, "    {what} {lo:#x}..{hi:#x}: neither DS_HEAP_PROBE nor DS_MEM_TRAIL is on, so nothing is known of its allocs, frees or memory calls");
     }
 }
 
@@ -1311,7 +1706,8 @@ fn node_faults(parent: Option<u64>, lo: u64, hi: u64, hdr: u64, up: u64) -> Vec<
 /// How many nodes are still walked after the first bad one, to reach the fault's own node.
 const WALK_AFTER_BAD: usize = 16;
 
-fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad: u64) {
+/// The walk by the size searched. True when it named a bad node or a bad link (false: the tree along that path passed every check).
+fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad: u64) -> bool {
     let mut node = root;
     let mut parent: Option<(u64, usize)> = None;
     let (mut lo, mut hi) = (0u64, u64::MAX);
@@ -1320,13 +1716,13 @@ fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad:
     for depth in 0..WALK_MAX {
         if node == nil {
             let _ = writeln!(out, "  walk ends at the empty marker after {depth} nodes");
-            return;
+            return first_bad.is_some();
         }
         if first_bad.is_some() {
             after_bad += 1;
             if after_bad > WALK_AFTER_BAD && node != bad {
                 let _ = writeln!(out, "  walk stopped {WALK_AFTER_BAD} nodes after the first bad node without reaching the fault's node {bad:#x}");
-                return;
+                return true;
             }
         }
         let readable = page_ok(node.wrapping_sub(0x10), 0x30);
@@ -1343,7 +1739,7 @@ fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad:
                     let _ = writeln!(out, "  BAD LINK: the root pointer [{nil:#x}] itself");
                 }
             }
-            return;
+            return true;
         }
         let g = |o: u64| rd(node.wrapping_add(o)).unwrap_or(0);
         let hdr = g(0u64.wrapping_sub(8));
@@ -1353,29 +1749,7 @@ fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad:
             let why = node_faults(parent.map(|(p, _)| p), lo, hi, hdr, g(0x20));
             if !why.is_empty() {
                 first_bad = Some(node);
-                let _ = writeln!(out, "  FIRST BAD NODE: walk[{depth}] node {node:#x}: {} (the walk below it follows this node's own words)", why.join("; "));
-                // Its header and links, and what is known of its block; the extent is only the header and links when the size word is bad.
-                let ext = if node_faults(None, lo, hi, hdr, 0).is_empty() { size.saturating_add(0x10).max(0x40) } else { 0x40 };
-                let _ = writeln!(out, "    64 bytes from {:#x} (header, size word, links); the six words after the size word as addresses:", node - 0x10);
-                dump64(out, node - 0x10);
-                for k in 0..6u64 {
-                    let w = g(8 * k);
-                    let _ = writeln!(out, "      [node+{:#x}] = {w:#x}: {}", 8 * k, if w >= 0x1_0000 { page_text(w) } else { "not an address".to_string() });
-                }
-                let _ = writeln!(out, "    block: {}", page_text(node));
-                // The six words as addresses: the memory calls over each (a descriptor base or a pointer that came from a mapping).
-                if p.is_none() {
-                    for k in 0..6u64 {
-                        let w = g(8 * k);
-                        if w >= 0x1_0000 && map_range(w).is_some() {
-                            trail_lines(out, &format!("word [node+{:#x}]", 8 * k), w);
-                        }
-                    }
-                }
-                match p {
-                    Some(p) => block_evidence(out, p, node - 0x10, node - 0x10 + ext, "bad block"),
-                    None => trail_block(out, node - 0x10, node - 0x10 + ext, "bad block"),
-                }
+                first_bad_block(out, p, node, depth, &why, hdr, lo, hi);
             }
         }
         let dir = if key < size {
@@ -1386,12 +1760,105 @@ fn walk(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, key: u64, bad:
             1
         } else {
             let _ = writeln!(out, "  walk ends: equal size, the key joins this node's equal-size list");
-            return;
+            return first_bad.is_some();
         };
         parent = Some((node, dir));
         node = g(8 * dir as u64);
     }
     let _ = writeln!(out, "  walk stopped after {WALK_MAX} nodes (a cycle?)");
+    first_bad.is_some()
+}
+
+/// The first node that fails a check: its 64 bytes, each of its six words as an address, its page and guest mapping, and its block's
+/// evidence (an extent of the header and links only when its size word fails: no clamp; the fault's own parent keeps the size word
+/// when no node above failed).
+#[allow(clippy::too_many_arguments)]
+fn first_bad_block(out: &mut String, p: Option<&Probe>, node: u64, depth: usize, why: &[String], hdr: u64, lo: u64, hi: u64) {
+    let size = hdr & !7;
+    let g = |o: u64| rd(node.wrapping_add(o)).unwrap_or(0);
+    let _ = writeln!(out, "  FIRST BAD NODE: walk[{depth}] node {node:#x}: {} (the walk below it follows this node's own words)", why.join("; "));
+    let ext = if node_faults(None, lo, hi, hdr, 0).is_empty() { size.saturating_add(0x10).max(0x40) } else { 0x40 };
+    let _ = writeln!(out, "    64 bytes from {:#x} (header, size word, links); the six words after the size word as addresses:", node - 0x10);
+    dump64(out, node - 0x10);
+    for k in 0..6u64 {
+        let w = g(8 * k);
+        let _ = writeln!(out, "      [node+{:#x}] = {w:#x}: {}", 8 * k, if w >= 0x1_0000 { page_text(w) } else { "not an address".to_string() });
+    }
+    let _ = writeln!(out, "    block: {}", page_text(node));
+    // The six words as addresses: the memory calls over each (a descriptor base or a pointer that came from a mapping).
+    if p.is_none() && crate::memtrail::on() {
+        for k in 0..6u64 {
+            let w = g(8 * k);
+            if w >= 0x1_0000 && map_range(w).is_some() {
+                trail_lines(out, &format!("word [node+{:#x}]", 8 * k), w);
+            }
+        }
+    }
+    block_ev(out, p, node - 0x10, node - 0x10 + ext, "bad block");
+}
+
+/// Most nodes and most seconds the whole-tree walk spends.
+const WALK_ALL_NODES: u64 = 20_000;
+const WALK_ALL_SECS: u64 = 3;
+
+/// The whole tree in pre-order (a fault at an instruction that does not name the size it searched): each node is checked as the
+/// keyed walk checks it (`node_faults`: up link, size bounds from the path), a node reached twice or an unreadable child ends it as
+/// a bad link, and the node count at `heap+0xb0` (plus slack) bounds it. True when it named a bad node or link.
+fn walk_all(out: &mut String, p: Option<&Probe>, nil: u64, root: u64, count: u64) -> bool {
+    struct Item {
+        node: u64,
+        parent: Option<(u64, usize)>,
+        lo: u64,
+        hi: u64,
+        depth: usize,
+    }
+    let budget = count.clamp(64, WALK_ALL_NODES) + 64;
+    let t0 = std::time::Instant::now();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut stack = vec![Item { node: root, parent: None, lo: 0, hi: u64::MAX, depth: 0 }];
+    let mut visited = 0u64;
+    while let Some(it) = stack.pop() {
+        if it.node == nil {
+            continue;
+        }
+        visited += 1;
+        if visited > budget || t0.elapsed().as_secs() >= WALK_ALL_SECS {
+            let _ = writeln!(out, "  whole-tree walk stopped after {} nodes ({budget} allowed by the node count {count:#x}, {WALK_ALL_SECS} s)", visited - 1);
+            return false;
+        }
+        let node = it.node;
+        let readable = page_ok(node.wrapping_sub(0x10), 0x30);
+        if !readable {
+            let _ = writeln!(out, "  whole-tree walk: node {node:#x} (depth {}) is not readable", it.depth);
+            match it.parent {
+                Some((par, dir)) => {
+                    let psize = rd(par - 8).map_or(0, |h| h & !7);
+                    let ext = if psize >= 0x10 { (psize + 0x10).max(0x40) } else { 0x40 };
+                    bad_parent(out, p, par, dir, node, ext, false);
+                }
+                None => {
+                    let _ = writeln!(out, "  BAD LINK: the root pointer [{nil:#x}] itself");
+                }
+            }
+            return true;
+        }
+        let g = |o: u64| rd(node.wrapping_add(o)).unwrap_or(0);
+        let hdr = g(0u64.wrapping_sub(8));
+        let mut why = node_faults(it.parent.map(|(q, _)| q), it.lo, it.hi, hdr, g(0x20));
+        if !seen.insert(node) {
+            why.push("the node is reached twice (the tree is not a tree)".to_string());
+        }
+        if !why.is_empty() {
+            let _ = writeln!(out, "  whole-tree walk: {} nodes visited before this one", visited - 1);
+            first_bad_block(out, p, node, it.depth, &why, hdr, it.lo, it.hi);
+            return true;
+        }
+        let size = hdr & !7;
+        stack.push(Item { node: g(8), parent: Some((node, 1)), lo: it.lo.max(size), hi: it.hi, depth: it.depth + 1 });
+        stack.push(Item { node: g(0), parent: Some((node, 0)), lo: it.lo, hi: it.hi.min(size), depth: it.depth + 1 });
+    }
+    let _ = writeln!(out, "  whole-tree walk: {visited} nodes, every node passes its up link and size bounds (the count at heap+0xb0 is {count:#x})");
+    false
 }
 
 /// The guest mapping holding `a`: (start, size).
@@ -1445,8 +1912,15 @@ fn bad_parent(out: &mut String, p: Option<&Probe>, par: u64, dir: usize, link: u
     let block_end = par - 0x10 + ext;
     let _ = writeln!(out, "    parent block {:#x}..{block_end:#x}{}: {}", par - 0x10, if ext == 0x40 { " (header and links only: the size word is not trusted)" } else { "" }, window_text(par - 0x10, ext));
     let _ = writeln!(out, "    bad link value {link:#x} as an address: {} ; {}", page_text(link), window_text(link, 8));
-    if p.is_none() && map_range(link).is_some() {
+    if p.is_none() && crate::memtrail::on() && map_range(link).is_some() {
         trail_lines(out, "bad link value", link);
+    }
+    if let Some(rp) = RING_PROBE.get().filter(|_| p.is_none() && ring_on()) {
+        if link >= 0x1_0000 && map_range(link).is_some() {
+            ring_evidence(out, rp, link, link.saturating_add(8), "bad link value's block");
+        } else {
+            let _ = writeln!(out, "    the bad link value {link:#x} is no address in any mapping: no block of it to look up in the ring");
+        }
     }
     let _ = writeln!(
         out,
@@ -1464,10 +1938,7 @@ fn bad_parent(out: &mut String, p: Option<&Probe>, par: u64, dir: usize, link: u
         let _ = writeln!(out, "    (this is the first bad node: its block's records are above)");
         return;
     }
-    match p {
-        Some(p) => block_evidence(out, p, par - 0x10, block_end, "parent block"),
-        None => trail_block(out, par - 0x10, block_end, "parent block"),
-    }
+    block_ev(out, p, par - 0x10, block_end, "parent block");
 }
 
 /// The records about the block `[lo, hi)` (`lo` its header): allocs, frees and deleter frees of the probed heap whose range holds or
@@ -1676,13 +2147,27 @@ fn extras(out: &mut String, p: &Probe, lo: u64, hi: u64, ago: &dyn Fn(u64) -> St
 
 /// TSC ticks per millisecond, from the ticks and the clock since the probe was installed (1 GHz if too little time passed).
 fn ticks_per_ms(p: &Probe, now: u64) -> f64 {
-    let ns = p.at0.elapsed().as_nanos() as f64;
-    if ns < 5.0e7 { 1.0e6 } else { now.wrapping_sub(p.tsc0) as f64 / (ns / 1.0e6) }
+    ticks_per_ms_at(p.tsc0, p.at0, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serialises the tests that set the process-wide switches (heap, mapped range, ring mode) the hooks and the report read.
+    static MODE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_ring_switch_is_the_address_with_ring() {
+        assert_eq!(parse_switch("102097fe00"), Some((0x10_2097_fe00, false)));
+        assert_eq!(parse_switch("102097fe00,ring"), Some((0x10_2097_fe00, true)));
+        assert_eq!(parse_switch(" 0x102097FE00 , ring "), Some((0x10_2097_fe00, true)));
+        assert_eq!(parse_switch("102097fe00,full"), None, "an unknown mode keeps the probe off");
+        assert_eq!(parse_switch("102097fe00,"), None);
+        assert_eq!(parse_switch("ring"), None);
+        assert_eq!(parse_switch(",ring"), None);
+        assert_eq!(parse_switch("1,ring"), None, "not an address");
+    }
 
     #[test]
     fn the_switch_value_is_a_hex_address() {
@@ -1852,6 +2337,8 @@ mod tests {
     #[test]
     fn the_hookless_walk_answers_from_the_memory_call_trail() {
         let _t = crate::memtrail::TEST_LOCK.lock();
+        let _m = MODE_LOCK.lock();
+        crate::memtrail::test_set_on(true);
         let mut mem = vec![0u64; 0x800];
         let base = mem.as_mut_ptr() as u64;
         let nil = base + ROOT;
@@ -1873,6 +2360,7 @@ mod tests {
         assert!(out.contains("no hook records this heap's own allocs and frees"), "{out}");
         assert!(out.contains("memory call over the bad block's header") && out.contains("hookless-test-marker"), "{out}");
         assert!(!out.contains("block record") && !out.contains("GPU writes touching"), "{out}");
+        crate::memtrail::test_set_on(false);
     }
 
     /// The freed set: a block freed, a hole carved by an alloc inside it, the overlap queries and the edges.
@@ -2006,6 +2494,7 @@ mod tests {
     /// The hook handlers on made-up registers and a made-up render backend: what each one stores.
     #[test]
     fn the_hooks_store_what_the_diagnosis_names() {
+        let _m = MODE_LOCK.lock();
         let p = PROBE.get_or_init(|| Probe { ev: Ring::new(8, RING), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), other: Ring::new(6, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() });
         let mut mem = vec![0u64; 0x1000];
         let base = mem.as_mut_ptr() as u64;
@@ -2119,5 +2608,246 @@ mod tests {
         assert_eq!(NO_RANGE_BY_KIND[2].load(Ordering::Relaxed), n0 + 1);
         assert!(overlap(&FREED.lock(), loose2, loose2 + 1).is_none());
         *TEST_MAPPED.lock() = None;
+    }
+    /// The ring-only hooks on made-up registers and a made-up render backend: each stores one 8-word record, another heap's free
+    /// stores nothing, a header outside the mapping table is NOT_READ, and nothing is queried or logged (the freed set stays empty).
+    #[test]
+    fn the_ring_hooks_store_one_record_per_event_and_nothing_else() {
+        let _m = MODE_LOCK.lock();
+        let rp = RING_PROBE.get_or_init(|| RingProbe { ev: Ring::new(8, 1 << 10), tsc0: tsc(), at0: std::time::Instant::now() });
+        let mut mem = vec![0u64; 0x1000];
+        let base = mem.as_mut_ptr() as u64;
+        let at = |i: usize| base + 8 * i as u64;
+        *TEST_MAPPED.lock() = Some((base, base + 8 * 0x1000));
+        let heap = at(0x800);
+        HEAP.store(heap, Ordering::SeqCst);
+        // A render backend at mem[0x100..]: slot 1, its frame-done word at mem[0x50], expected 9, the deleter object 0x7700.
+        let backend = at(0x100);
+        mem[0x50] = 9;
+        mem[0x100 + 0x918 / 8] = 1;
+        mem[0x100 + (0x8e8 + 8) / 8] = at(0x50);
+        mem[0x100 + (0x8f8 + 8) / 8] = 9;
+        mem[0x100 + 0x928 / 8] = 0x7700;
+        let seq0 = FLUSH_SEQ.load(Ordering::Relaxed);
+        let mut regs = [0u64; 16];
+        regs[3] = backend;
+        ring_flush(regs.as_ptr(), 1);
+        let r = rp.ev.newest().next().unwrap();
+        assert_eq!(r[1] & 0xff, EV_FLUSH);
+        assert_eq!((r[2], r[3], r[4], r[5], r[6]), (at(0x50), 9, 9, 1, 0x7700));
+        assert_eq!(r[7], (seq0 + 1) | 1 << 32);
+        // The deleter's loop: r14 points at the queued pointer; its header is read through the mapping table.
+        let user = at(0x400);
+        mem[0x3ff] = 0x80 | 1;
+        mem[0x20] = user;
+        let mut regs = [0u64; 16];
+        regs[14] = at(0x20);
+        ring_deleter(regs.as_ptr(), 0);
+        let r = rp.ev.newest().next().unwrap();
+        assert_eq!((r[1] & 0xff, r[2], r[3], r[4], r[5], r[6], r[7]), (EV_DELETER, user, 0x81, 1, 9, 9, seq0 + 1));
+        // The free entry of the probed heap: the pointer, its header word and the three callers; another heap records nothing.
+        mem[0x30] = 0xaaaa;
+        mem[0x40] = at(0x44);
+        mem[0x41] = 0xbbbb;
+        mem[0x44] = 0;
+        mem[0x45] = 0xcccc;
+        let mut regs = [0u64; 16];
+        regs[4] = at(0x30) - 0xd8;
+        regs[5] = at(0x40);
+        regs[6] = user;
+        regs[7] = heap;
+        let n = rp.ev.count();
+        ring_free(regs.as_ptr(), 0);
+        assert_eq!(rp.ev.count(), n + 1);
+        let r = rp.ev.newest().next().unwrap();
+        assert_eq!((r[1] & 0xff, r[2], r[3], r[4], r[5], r[6]), (EV_FREE, user, 0x81, 0xaaaa, 0xbbbb, 0xcccc));
+        regs[7] = heap + 8;
+        ring_free(regs.as_ptr(), 0);
+        assert_eq!(rp.ev.count(), n + 1, "another heap's free is not recorded");
+        // A pointer the mapping table does not hold: the record is made with the header NOT_READ and no caller beyond the first.
+        regs[7] = heap;
+        regs[6] = 0x7000_0000;
+        regs[5] = 0x7000_0100;
+        ring_free(regs.as_ptr(), 0);
+        let r = rp.ev.newest().next().unwrap();
+        assert_eq!((r[2], r[3], r[4], r[5], r[6]), (0x7000_0000, NOT_READ, 0xaaaa, 0, 0));
+        // The allocate epilogue: rbx the block, r12 the heap + 0x20, the allocate's frame above rbp.
+        let frame = 0x200;
+        mem[frame] = at(frame + 6);
+        mem[frame + 1] = 0xd1;
+        mem[frame + 6] = 0;
+        mem[frame + 7] = 0xd2;
+        mem[frame - 8] = 0x123;
+        let mut regs = [0u64; 16];
+        regs[3] = user;
+        regs[5] = at(frame);
+        regs[12] = heap + 0x20;
+        ring_alloc(regs.as_ptr(), 0);
+        let r = rp.ev.newest().next().unwrap();
+        assert_eq!((r[1] & 0xff, r[2], r[3], r[4], r[5], r[6], r[7] >> 32), (EV_ALLOC, user, 0x81, 0xd1, 0xd2, 0, 0x123));
+        let n = rp.ev.count();
+        regs[3] = 0;
+        ring_alloc(regs.as_ptr(), 0);
+        regs[3] = user;
+        regs[12] = heap + 0x40;
+        ring_alloc(regs.as_ptr(), 0);
+        assert_eq!(rp.ev.count(), n, "a failed allocation and another heap's are not recorded");
+        // No freed set, no use-after-free state, and the full probe's switch stays off.
+        assert!(overlap(&FREED.lock(), user - 0x10, user + 0x100).is_none() && overlap(&FREED.lock(), base, base + 8 * 0x1000).is_none(), "the ring hooks keep no freed set");
+        assert!(!on());
+        *TEST_MAPPED.lock() = None;
+    }
+
+    /// The ring's evidence for a block: the records over it oldest first with callers, thread, flip and the deleter's flush, and the
+    /// verdict: an alloc after the last free, a free with no alloc after it, a double free, and no record.
+    #[test]
+    fn the_ring_evidence_says_alloc_after_free_or_free_with_no_alloc() {
+        let rp = RingProbe { ev: Ring::new(8, 1 << 10), tsc0: tsc(), at0: std::time::Instant::now() };
+        let (b, d, e, f) = (0x1000_1000u64, 0x1000_2000u64, 0x1000_3000u64, 0x1000_8000u64);
+        let alloc = |p: u64, fl: u64, th: u64, c: u64| rp.ev.put(&[tsc(), EV_ALLOC | th << 8 | fl << 32, p, 0x81, c, c + 1, c + 2, 3 | 0x40 << 32]);
+        let free = |p: u64, fl: u64, th: u64, c: u64| rp.ev.put(&[tsc(), EV_FREE | th << 8 | fl << 32, p, 0x81, c, c + 1, c + 2, 4]);
+        // B: alloc, freed by the deleter in flush 7, allocated again.
+        alloc(b, 40, 5, 0xa00);
+        rp.ev.put(&[tsc(), EV_FLUSH | 9 << 8 | 42 << 32, 0x5000, 5, 6, 1, 0x7700, 7 | 1 << 32]);
+        rp.ev.put(&[tsc(), EV_DELETER | 9 << 8 | 42 << 32, b, 0x81, 1, 5, 6, 7]);
+        free(b, 42, 9, 0xf00);
+        alloc(b, 45, 6, 0xb00);
+        // D: alloc then free, nothing after. E: alloc, free, free again. F: a big block that holds the range asked about.
+        alloc(d, 40, 5, 0xc00);
+        free(d, 43, 9, 0xd00);
+        alloc(e, 40, 5, 0xc10);
+        free(e, 43, 9, 0xd10);
+        free(e, 44, 9, 0xd20);
+        rp.ev.put(&[tsc(), EV_ALLOC | 5 << 8 | 30 << 32, f - 0x100 + 0x10, 0x1001, 0xe00, 0, 0, 1]);
+        let ev = |lo: u64, hi: u64| {
+            let mut out = String::new();
+            ring_evidence(&mut out, &rp, lo, hi, "bad block");
+            out
+        };
+        let out = ev(b - 0x10, b - 0x10 + 0x40);
+        let i_alloc = out.find("alloc  user pointer 0x10001000").unwrap();
+        let i_del = out.find("deleter free of 0x10001000").unwrap();
+        let i_free = out.find("free   user pointer 0x10001000").unwrap();
+        assert!(i_alloc < i_del && i_del < i_free, "oldest first: {out}");
+        assert!(out.contains("thread 5 flip 40") && out.contains("callers 0xa00 <- 0xa01 <- 0xa02"), "{out}");
+        assert!(out.contains("the flush that did it: flush 7 site 1 thread 9 flip 42: frame-done word [0x5000] slot 1 value 0x5 expected 0x6"), "{out}");
+        assert!(out.contains("verdict: an ALLOC of exactly this user pointer came AFTER its last free"), "{out}");
+        assert!(out.contains("; the free: flip 42, thread 9, callers 0xf00 <- 0xf01 <- 0xf02)"), "{out}");
+        assert!(!out.contains("DOUBLE FREE"), "{out}");
+        let out = ev(d - 0x10, d + 0x30);
+        assert!(out.contains("verdict: the last event of exactly this user pointer is a FREE (flip 43, thread 9, callers 0xd00") && out.contains("with no alloc after it (the alloc before it: flip 40"), "{out}");
+        assert!(out.contains("kept writing after the free"), "{out}");
+        let out = ev(e - 0x10, e + 0x30);
+        assert!(out.contains("DOUBLE FREE: a free (flip 44, thread 9, callers 0xd20") && out.contains("follows a free (flip 43"), "{out}");
+        // A range inside the big block F holds: no record has exactly its user pointer, the overlapping alloc is named.
+        let out = ev(f, f + 8);
+        assert!(out.contains("verdict: an ALLOC overlapping this range (no record has exactly its user pointer)") && out.contains("and no free of it is held"), "{out}");
+        // Nothing over the range.
+        let out = ev(0x2000_0000, 0x2000_0040);
+        assert!(out.contains("none: no hooked alloc or free of the probed heap touched it") && out.contains("verdict: no alloc or free"), "{out}");
+    }
+
+    /// The whole-tree walk (a fault at an instruction that names no size): the first node that fails its checks in pre-order, a node
+    /// reached twice, an unreadable child, and a clean tree.
+    #[test]
+    fn the_whole_tree_walk_names_the_first_bad_node_without_a_key() {
+        let mut mem = vec![0u64; 0x800];
+        let base = mem.as_mut_ptr() as u64;
+        let nil = base + ROOT;
+        let (r, a, b, c) = (base + 0x400, base + 0x500, base + 0x600, base + 0x700);
+        let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
+        put(&mut mem, nil, r);
+        put(&mut mem, r - 8, 0x1000);
+        put(&mut mem, r, a);
+        put(&mut mem, r + 8, nil);
+        put(&mut mem, a - 8, 0x100);
+        put(&mut mem, a, nil);
+        put(&mut mem, a + 8, b);
+        put(&mut mem, a + 0x20, r);
+        put(&mut mem, b - 8, 0x200);
+        put(&mut mem, b, nil);
+        put(&mut mem, b + 8, nil);
+        put(&mut mem, b + 0x20, a);
+        // A clean tree: every node passes.
+        let mut out = String::new();
+        assert!(!walk_all(&mut out, None, nil, r, 3));
+        assert!(out.contains("whole-tree walk: 3 nodes, every node passes"), "{out}");
+        // C under B with a float size word and a wrong up link: found in pre-order at depth 3, with its block's evidence line.
+        put(&mut mem, b + 8, c);
+        put(&mut mem, c - 8, f32::to_bits(1.0) as u64);
+        put(&mut mem, c, nil);
+        put(&mut mem, c + 8, nil);
+        put(&mut mem, c + 0x20, r + 0x20);
+        let mut out = String::new();
+        assert!(walk_all(&mut out, None, nil, r, 4));
+        assert!(out.contains(&format!("FIRST BAD NODE: walk[3] node {c:#x}")) && out.contains("size word 0x3f800000 is outside the bounds the path implies (0x200..=0x1000)"), "{out}");
+        assert!(out.contains("whole-tree walk: 3 nodes visited before this one"), "{out}");
+        // A cycle: A's child 0 is the root.
+        put(&mut mem, b + 8, nil);
+        put(&mut mem, a, r);
+        let mut out = String::new();
+        assert!(walk_all(&mut out, None, nil, r, 3));
+        assert!(out.contains("is reached twice"), "{out}");
+        // An unreadable child (a float pair): reported as the bad link of its parent.
+        put(&mut mem, a, nil);
+        put(&mut mem, b + 8, f32::to_bits(1.42) as u64 | (f32::to_bits(74.7) as u64) << 32);
+        let mut out = String::new();
+        assert!(walk_all(&mut out, None, nil, r, 3));
+        assert!(out.contains("is not readable") && out.contains(&format!("BAD LINK: node {b:#x} child[1]")), "{out}");
+        // The budget: a count of 0 allows 64 + 64 nodes, and a tree longer than that stops.
+        assert_eq!(WALK_ALL_NODES, 20_000);
+    }
+
+    /// The fault report at a pc inside the best-fit search (boot 10's eboot+0x802cb0) in ring mode: the heap named by rdi, the size
+    /// searched in rsi and the bad node in r9, the keyed walk to the parent whose link is bad, and the ring's records over that parent's
+    /// block with a verdict; then at a pc that names no size (the tree-remove helper, rdi the head) the whole tree is walked.
+    #[test]
+    fn the_report_covers_the_best_fit_search_and_the_tree_helpers_in_ring_mode() {
+        let _m = MODE_LOCK.lock();
+        let mut mem = vec![0u64; 0x800];
+        let base = mem.as_mut_ptr() as u64;
+        let heap = base;
+        let nil = heap + ROOT;
+        let (r, a) = (base + 0x400, base + 0x500);
+        let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
+        put(&mut mem, nil, r);
+        put(&mut mem, heap + 0xb0, 2);
+        put(&mut mem, r - 8, 0x1000);
+        put(&mut mem, r, a);
+        put(&mut mem, r + 8, nil);
+        put(&mut mem, a - 8, 0x100);
+        put(&mut mem, a, nil);
+        put(&mut mem, a + 0x20, r);
+        let floats = 0x40e0_0000_beaa_aaabu64;
+        put(&mut mem, a + 8, floats);
+        let rp = RING_PROBE.get_or_init(|| RingProbe { ev: Ring::new(8, 1 << 10), tsc0: tsc(), at0: std::time::Instant::now() });
+        HEAP.store(heap, Ordering::SeqCst);
+        RING_ON.store(true, Ordering::SeqCst);
+        rp.ev.put(&[tsc(), EV_ALLOC | 5 << 8 | 40 << 32, a, 0x101, 0xa1, 0xa2, 0xa3, 3]);
+        rp.ev.put(&[tsc(), EV_FREE | 9 << 8 | 43 << 32, a, 0x101, 0xf1, 0xf2, 0xf3, 4]);
+        let mut regs = [0u64; 16];
+        regs[crate::heapcode::RDI] = heap;
+        regs[crate::heapcode::RSI] = 0x400;
+        regs[crate::heapcode::R9] = floats;
+        let mut out = String::new();
+        report_at(0x802cb0, &regs, &mut out);
+        assert!(out.contains("HEAP RING PROBE (hook records only)") && out.contains("in best-fit search (0x802c40)") && out.contains(&format!("heap {heap:#x} (= rdi)")), "{out}");
+        assert!(out.contains("size searched (rsi) 0x400; node whose header was read (r9) 0x40e00000beaaaaab"), "{out}");
+        assert!(out.contains(&format!("BAD LINK: node {a:#x} child[1] = {floats:#x}")) && out.contains("canonical address: false"), "{out}");
+        assert!(out.contains("records over the parent block") && out.contains("verdict: the last event of exactly this user pointer is a FREE (flip 43, thread 9, callers 0xf1"), "{out}");
+        assert!(out.contains("the bad link value 0x40e00000beaaaaab is no address in any mapping"), "{out}");
+        assert!(!out.contains("whole tree is walked"), "{out}");
+        // A pc inside the tree-remove helper: the tree head is rdi, no size is searched, the whole tree finds the same bad link.
+        let mut regs = [0u64; 16];
+        regs[crate::heapcode::RDI] = nil;
+        let mut out = String::new();
+        report_at(0x8034b0, &regs, &mut out);
+        assert!(out.contains("in tree remove (0x8034b0)") && out.contains(&format!("heap {heap:#x} (= rdi - 0x88)")) && out.contains("the whole tree is walked"), "{out}");
+        assert!(out.contains("whole-tree walk: node") && out.contains(&format!("BAD LINK: node {a:#x} child[1]")), "{out}");
+        // A pc outside the tree code says nothing.
+        let mut out = String::new();
+        report_at(0x801a10, &regs, &mut out);
+        assert!(out.is_empty(), "{out}");
+        RING_ON.store(false, Ordering::SeqCst);
     }
 }

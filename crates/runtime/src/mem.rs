@@ -998,6 +998,21 @@ pub fn mapped(a: u64, len: u64) -> bool {
     true
 }
 
+/// `mapped` that never waits: false when the map's lock is held by another thread (the caller treats that as "not known"). For the
+/// research hooks of `heapprobe` (ring mode), which run inside the guest's own allocator calls and must not queue behind a map change.
+pub fn mapped_try(a: u64, len: u64) -> bool {
+    let Some(st) = MEM.try_lock() else { return false };
+    let end = a.saturating_add(len.max(1));
+    let mut p = a;
+    while p < end {
+        match st.find(p) {
+            Some(v) if v.kind != VmaKind::Reserved && v.prot != 0 => p = v.end(),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Whether the mapping table holds [a, a+len) in mappings whose host pages
 /// are committed and readable (`win_prot` not PAGE_NOACCESS): what
 /// `os_readable` asks the operating system, from the table (bulk readers

@@ -1571,8 +1571,9 @@ pub trait ImageStore {
     fn guest_syncs(&self) -> (u64, u64) {
         (0, 0)
     }
-    /// A live engine, one store behind a short lock for every queue (`live::LockedImages`): the queue (`slot`) whose fetch follows. A
-    /// reshape the fetch makes is judged against the surfaces the OTHER queues' calls hold (`live_pin`). Nothing by default.
+    /// A live engine, one store behind a short lock for every queue (`live::LockedImages`): the queue (`slot`) whose fetch follows (the
+    /// surface-taken-away flag starts clear). A reshape the fetch makes is judged against the surfaces the OTHER queues' calls hold
+    /// (`live_pin`). Nothing by default.
     fn live_caller(&mut self, slot: usize) {
         let _ = slot;
     }

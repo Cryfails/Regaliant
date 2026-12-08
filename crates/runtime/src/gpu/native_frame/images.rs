@@ -4985,6 +4985,8 @@ impl ImageStore for NativeImages {
 
     fn live_caller(&mut self, slot: usize) {
         self.caller = slot;
+        // (A surface a method that is no fetch took away is not this fetch's: the flag starts clear.)
+        self.reshape_hit = false;
     }
 
     fn live_pin(&mut self, slot: usize, base: u64) {

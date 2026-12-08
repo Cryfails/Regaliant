@@ -130,11 +130,7 @@ pub fn owns(slot: usize) -> bool {
 fn parse(v: &str) -> (Vec<(u64, u64)>, Vec<(String, &'static str)>) {
     let mut ok = Vec::new();
     let mut refused = Vec::new();
-    for (i, item) in v.split(',').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
-        if i >= MAX_ENTRIES {
-            refused.push((item.to_string(), "more than four entries (the CPU has four debug registers)"));
-            continue;
-        }
+    for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let (a, l) = match item.split_once(':') {
             Some((a, l)) => (a, Some(l)),
             None => (item, None),
@@ -159,6 +155,10 @@ fn parse(v: &str) -> (Vec<(u64, u64)>, Vec<(String, &'static str)>) {
         }
         if addr % len != 0 {
             refused.push((item.to_string(), "address is not aligned to its length"));
+            continue;
+        }
+        if ok.len() >= MAX_ENTRIES {
+            refused.push((item.to_string(), "more than four entries (the CPU has four debug registers)"));
             continue;
         }
         ok.push((addr, len));
@@ -428,8 +428,8 @@ mod tests {
         let (ok, bad) = parse("1008bfec08:8, 1008bfec10:8,100ed7fcb0:8");
         assert_eq!(ok, vec![(0x1008bfec08, 8), (0x1008bfec10, 8), (0x100ed7fcb0, 8)]);
         assert!(bad.is_empty());
-        let (ok, bad) = parse("0x1000:4,1001:2,1002:3,xyz,10:8,2000,3000:1,4000:8,5000:8");
-        assert_eq!(ok, vec![(0x1000, 4), (0x2000, 8), (0x3000, 1), (0x4000, 8)]);
+        let (ok, bad) = parse("0x20000:4,20001:2,20002:3,xyz,10:8,30000,40000:1,50000:8,60000:8");
+        assert_eq!(ok, vec![(0x20000, 4), (0x30000, 8), (0x40000, 1), (0x50000, 8)]);
         let why: Vec<&str> = bad.iter().map(|b| b.1).collect();
         assert_eq!(
             why,

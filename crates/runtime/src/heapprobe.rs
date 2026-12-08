@@ -95,6 +95,13 @@
 //!    whether that block's user area ends exactly at this header, and prints the ring's (or the probe's) records over the block below
 //!    with a verdict that reads a live block as normal. Only at the fault; reads only; nothing runs while the game runs.
 //!
+//! Round 11 (boot 11: the probe named walk[1], a false positive, and so printed no records over the real bad block):
+//!  - The up-link check clears the tree's tag bits first (`UP_TAG_MASK` = 0x3, the mask of the game's own tree helper at eboot+0x8034f7,
+//!    0x803544, 0x802d3d, 0x802d77), so boot 11's walk[1..5] (tags 2, 1, 2, 2, 3) pass; a node whose size word is no block size at all
+//!    (`size_word_fault`: below `MIN_BLOCK`, or a block that does not lie in committed readable memory) is a bad node on that ground
+//!    alone, so walk[6] (a pointer as size word) is named. The report also prints the records over the bad node's parent block.
+//!  - `DS_HEAP_WATCH` (`heapwatch`): a CPU write watch on fixed addresses, merged into this report with the ring's records over them.
+//!
 //! Cost. Off: nothing is hooked; the GPU-write sites read one relaxed flag per recorded write (a write the engine records, never
 //! per frame work of its own); the fault path reads it once. On: every call of the guest's free function pays the hook trampoline
 //! (the register file and SSE state saved and restored, as for any `DS_TEXT_HOOK` site) and one compare; a free of heap `H` adds one
@@ -2472,11 +2479,13 @@ mod tests {
         // The fault's own node is reported once, its evidence not repeated.
         assert!(out.contains(&format!("BAD LINK: node {c:#x} child[0] = {one:#x}")) && out.contains("this is the first bad node"), "{out}");
         assert!(out.contains("header and links only: the size word is not trusted"), "{out}");
-        assert_eq!(out.matches("overlapping block record: alloc").count(), 1, "{out}");
+        // The holder covers the bad node's block and its parent B's block: one record under each (the parent's is new in round 11).
+        assert_eq!(out.matches("overlapping block record: alloc").count(), 2, "{out}");
+        assert!(out.contains("records over") || out.contains("bad node's parent block"), "{out}");
         // The node checks alone: a root is not judged on its up link, and the bounds are inclusive.
         assert!(node_faults(None, 0, u64::MAX, 0x100 | 1, 0xdead).is_empty());
-        assert!(node_faults(Some(5), 0x100, 0x100, 0x100, 5).is_empty());
-        assert_eq!(node_faults(Some(5), 0x100, 0x200, 0x300, 6).len(), 2);
+        assert!(node_faults(Some(0x10), 0x100, 0x100, 0x100, 0x10).is_empty());
+        assert_eq!(node_faults(Some(0x10), 0x100, 0x200, 0x300, 0x20).len(), 2);
     }
 
     /// With the probe off (no hook, no ring) the same walk runs and answers each named block from the memory-call trail: the first bad

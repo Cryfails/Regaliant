@@ -3448,6 +3448,21 @@ impl NativeImages {
         }
     }
 
+    /// Whether a proven fill of this frame touches the metadata a DCC texture's T# names (its extent `texture_dcc_meta`, else the
+    /// first byte the T# names): the fill ran after the frame start, so the old core's saved image of the texture is no longer what
+    /// the memory holds. Cost: a binary search when a fill is held, nothing otherwise.
+    fn dcc_meta_touched(&self, s: &TextureSpec) -> bool {
+        if !s.dcc || self.meta.is_empty() {
+            return false;
+        }
+        let first = ((u64::from(s.t.raw[6] >> 24)) | (u64::from(s.t.raw[7]) << 8)) << 8;
+        if first == 0 {
+            return false;
+        }
+        let hi = texture_dcc_meta(s).map_or(first + 1, |(lo, size)| lo + size);
+        !matches!(self.meta.find(first, hi), metaclear::Found::None)
+    }
+
     /// A texture whose T# has `Compression Enable` and whose metadata a proven fill of the frame cleared whole: the value the
     /// image holds. The fill is the dispatch the dataflow proved (`fillproof.rs`) writing one word over the T#'s own metadata
     /// range, exactly its extent (`texture_dcc_meta`); the word is a DCC clear code (`metaclear::dcc_code`). Only code 0x00 is
@@ -3637,9 +3652,13 @@ impl NativeImages {
             // some levels of a longer chain is no reason to refuse an image whose texels cover those. A later view of a level the
             // image was not filled for is refused by the ledger, `texture_view_unfilled`.)
             let view_levels = view_fill(&s).map_or(s.levels, |v| v.last_level + 1);
-            let dcc_saved = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
-            // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole).
-            let dcc_clear = if s.dcc && !dcc_saved && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none()) { self.texture_dcc_clear(&s) } else { None };
+            // A DCC texture the frame's own fill of its metadata cleared whole is that clear (and has no start hole). The fill ran in
+            // this frame, after the frame start the saved record is of, so it comes first: the record is the image the fill
+            // replaced. A fill of the metadata the clear rule cannot take (a partial one, a code that is not proven) replaced the
+            // record's contents too, so the record is not taken either (`dcc_meta_touched`).
+            let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());
+            let dcc_clear = if no_data_fill { self.texture_dcc_clear(&s) } else { None };
+            let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             if s.dcc && t.base == 0x10e9_1200_00 {
                 eprintln!("MAKEDIAG base {:#x} fmt {:?} {}x{} lv{} view {:?} dcc_saved {} dcc_clear {} kind {:?} fill_over {:?} view_levels {}", t.base, s.format, t.width, t.height, s.levels, view_fill(&s).map(|v| (v.base_level, v.last_level)), dcc_saved, dcc_clear.is_some(), io.arena.save_hole_at(t.base), s.layout.as_ref().ok().and_then(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64)), view_levels);
                 io.arena.gpu_image_where(t.base, &|r| { eprintln!("MAKEDIAG   rec vk{} {}x{} lv{} ly{}", r.vkformat, r.width, r.height, r.levels, r.layers); false });
@@ -3649,6 +3668,7 @@ impl NativeImages {
                 eprintln!("DCCDIAG base {:#x} fmt {:?} {}x{} lv{} ly{} d{} kind {:?} fill_over {:?} rec {:?} layout_ok {}", t.base, s.format, t.width, t.height, s.levels, s.layers, s.depth, io.arena.save_hole_at(t.base), s.layout.as_ref().ok().and_then(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64)), rec, s.layout.is_ok());
                 let m = texture_dcc_meta(&s);
                 let mrange = m.ok().map(|(lo, sz)| (lo, sz, io.arena.save_hole(GuestRange { base: lo, len: sz }).map(|x| x.to_string()), !matches!(self.meta.find(lo, lo + sz), metaclear::Found::None)));
+                if let Some((lo, sz, _, _)) = mrange { let mut b = vec![0u8; sz as usize]; let r = io.arena.read(GuestRange { base: lo, len: sz }, &mut b); eprintln!("DCCDIAG   metabytes read {:?} zero {} of {} first {:02x?}", r.is_ok(), b.iter().filter(|x| **x == 0).count(), b.len(), &b[..16.min(b.len())]); }
                 eprintln!("DCCDIAG   meta {:?} raw6 {:#x} raw7 {:#x} pending-meta-fills-overlap {:?}", mrange, t.raw[6], t.raw[7], mrange.as_ref().map(|r| r.3));
             }
             let plan = Plan {

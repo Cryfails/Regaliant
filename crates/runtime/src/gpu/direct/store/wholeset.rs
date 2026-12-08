@@ -627,15 +627,35 @@ pub(super) type MrtClasses = [u8; 8];
 /// two or three Locations) and the draw maps the attachment to the Location of its target's class, or refuses it as
 /// `mrt_class_mismatch`. A typed slot keeps its export format's class. One form per program.
 pub(super) fn mrt_variants(export_formats: u32, f: &Facts) -> Vec<MrtClasses> {
-    vec![std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8, f.classes[slot]))]
+    vec![mrt_fitted(export_formats, f, crate::gpu::native_frame::stagedecode::output_location_limit())]
 }
 
-/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`): one per typed
-/// exported slot and per float, signed or unsigned untyped one, two for a signed and unsigned one, three for one the code does
-/// not type. More than the device's fragment outputs is the named refusal `mrt_untyped_over_locations` (the pair is not built;
-/// the draw names the same).
+/// The classes of a pixel stage's one form before its Locations are fitted to the device's (`rdna::translate::mrt_fit`): what the
+/// code gives each slot (the dry run's "after typing").
+pub(super) fn mrt_unfit(export_formats: u32, f: &Facts) -> MrtClasses {
+    std::array::from_fn(|slot| crate::gpu::native_frame::stagedecode::one_form_mrt_class(((export_formats >> (4 * slot)) & 0xf) as u8, f.classes[slot]))
+}
+
+/// The one form's classes fitted to `limit` fragment output Locations (`rdna::translate::mrt_fit`).
+pub(super) fn mrt_fitted(export_formats: u32, f: &Facts, limit: u32) -> MrtClasses {
+    let class = mrt_unfit(export_formats, f);
+    let mut mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    rdna::translate::mrt_fit(&mut mrt, u32::from(f.exports), limit);
+    std::array::from_fn(|n| mrt[n].class)
+}
+
+/// How many fragment output Locations a pixel stage's one form takes (`rdna::translate::mrt_location_count`) once fitted to the
+/// device's (`rdna::translate::mrt_fit`): one per typed exported slot and per float, signed or unsigned untyped one, two for a
+/// signed and unsigned one, three for one the code does not type, the signed class of a slot dropped where the stage would not
+/// fit otherwise. More than the device's fragment outputs after that (only a device with fewer Locations than the stage has
+/// exported slots) is the named refusal `mrt_untyped_over_locations` (the pair is not built; the draw names the same).
 pub(super) fn output_locations(export_formats: u32, f: &Facts) -> u32 {
-    let class = mrt_variants(export_formats, f)[0];
+    output_locations_at(export_formats, f, crate::gpu::native_frame::stagedecode::output_location_limit())
+}
+
+/// `output_locations` for a form fitted to `limit` Locations.
+pub(super) fn output_locations_at(export_formats: u32, f: &Facts, limit: u32) -> u32 {
+    let class = mrt_fitted(export_formats, f, limit);
     let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
     rdna::translate::mrt_location_count(&mrt, u32::from(f.exports))
 }
@@ -907,6 +927,21 @@ mod tests {
         assert_eq!(section(&object, 0x18, 8), Err("object_pointer_null"));
         object[0x20..0x28].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(section(&object, 0x20, 8), Err("object_pointer"));
+    }
+
+    /// A stage whose slots need more Locations than the device has is fitted (`rdna::translate::mrt_fit`): the decal pass's shape
+    /// (two untyped slots the code does not type, two unsigned ones, two typed floats) is ten Locations and takes eight with the signed
+    /// class of the two untyped slots dropped; a stage that fits is the one the code gives.
+    #[test]
+    fn a_stage_over_the_device_locations_is_fitted_and_one_that_fits_is_not() {
+        use rdna::translate::{MRT_FLOAT_UINT, MRT_SPLIT};
+        let formats = 1 | (1 << 4) | (1 << 8) | (1 << 12) | (4 << 16) | (4 << 20);
+        let mut c = [None; 8];
+        (c[0], c[1], c[2], c[3]) = (Some(MRT_SPLIT), Some(2), Some(MRT_SPLIT), Some(2));
+        let f = Facts { exports: 0b11_1111, classes: c, ..Facts::default() };
+        assert_eq!(output_locations_at(formats, &f, u32::MAX), 10);
+        assert_eq!(mrt_fitted(formats, &f, 8), [MRT_FLOAT_UINT, 2, MRT_FLOAT_UINT, 2, 0, 0, 0, 0]);
+        assert_eq!(mrt_fitted(formats, &f, 10), mrt_unfit(formats, &f));
     }
 
     #[test]

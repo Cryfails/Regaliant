@@ -315,6 +315,20 @@ pub const MRT_FLOAT_SINT: u8 = 5;
 /// `MrtSpec::class` of an untyped slot that is float or unsigned: two Locations.
 pub const MRT_FLOAT_UINT: u8 = 6;
 
+/// `MrtSpec::class` of slot 1 in a dual-source form (`mrt_dual`, a session-only second form of a pixel stage: never stored): the
+/// slot's export is the second blend source of slot 0, a float output at Location 0 with Index 1. Vulkan (interfaces.adoc, Fragment
+/// Output Interface): "Outputs identified with an Index of one are directed to the second input of the corresponding blending
+/// unit". The form declares no other colour output: VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239 keeps every Location of a
+/// shader whose blend uses the second input below `maxFragmentDualSrcAttachments` (1 on the development card). The console's
+/// blender takes the second source from the program's export 1 (radeonsi `si_state.c`: `dual_src_blend` is set for MRT0 and the
+/// shader's colour outputs 0 and 1 feed it).
+pub const MRT_SRC1: u8 = 7;
+
+/// Whether the spec is the dual-source form: slot 1 is [`MRT_SRC1`], slot 0 the first source, and no other slot has an output.
+pub fn mrt_dual(mrt: &[MrtSpec; 8]) -> bool {
+    mrt[1].class == MRT_SRC1
+}
+
 /// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
 pub fn mrt_untyped(export_format: u8) -> bool {
     matches!(export_format, 1 | 2 | 3 | 9)
@@ -322,7 +336,7 @@ pub fn mrt_untyped(export_format: u8) -> bool {
 
 /// Whether a slot's class writes more than one output type (`MRT_SPLIT`, `MRT_INTS`); only an untyped export has one.
 pub fn mrt_multi(m: &MrtSpec) -> bool {
-    m.class >= MRT_SPLIT && mrt_untyped(m.export_format)
+    (MRT_SPLIT..=MRT_FLOAT_UINT).contains(&m.class) && mrt_untyped(m.export_format)
 }
 
 /// The output classes (0 float, 1 signed, 2 unsigned: the render target's) a colour slot writes, in Location order.
@@ -361,6 +375,10 @@ pub fn mrt_export_classes_why(code: &[Inst], why: &mut dyn FnMut(usize, &'static
 /// classes (`mrt_slot_classes`); a slot the program does not export has none (`u32::MAX`). The draw's location remap uses
 /// the same function over the same two inputs.
 pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
+    // The dual-source form: slots 0 and 1 are Location 0 (Index 0 and Index 1); no other slot has a Location.
+    if mrt_dual(mrt) {
+        return std::array::from_fn(|n| if n < 2 && exported >> n & 1 != 0 { 0 } else { u32::MAX });
+    }
     if !mrt.iter().enumerate().any(|(n, m)| mrt_multi(m) && exported >> n & 1 != 0) {
         return std::array::from_fn(|n| n as u32);
     }
@@ -377,8 +395,42 @@ pub fn mrt_locations(mrt: &[MrtSpec; 8], exported: u32) -> [u32; 8] {
 
 /// How many Locations the stage's colour outputs take (`mrt_locations`): the highest used plus one.
 pub fn mrt_location_count(mrt: &[MrtSpec; 8], exported: u32) -> u32 {
+    if mrt_dual(mrt) {
+        return u32::from(exported & 3 != 0);
+    }
     let at = mrt_locations(mrt, exported);
     (0..8).filter(|&n| exported >> n & 1 != 0).map(|n| at[n] + mrt_slot_classes(&mrt[n]).len() as u32).max().unwrap_or(0)
+}
+
+/// Fits a pixel stage's one form into the Locations the device has (`limit`: maxFragmentOutputAttachments). The stage writes
+/// every untyped colour slot as each output class its code allows and the draw maps the attachment to the Location of its target's
+/// class (`mrt_locations`); a stage whose slots need more Locations than the device has cannot be declared at all (Vulkan,
+/// interfaces.adoc, Location and Component Assignment: "Each effective Location must have a value less than the number of Location
+/// slots available"; fragment output: `maxFragmentOutputAttachments`). Two outputs of different numeric types cannot share a
+/// Location ("If two variables are placed within the same Location, they must have the same numeric type") and two attachments
+/// cannot share one (VUID-VkRenderingAttachmentLocationInfo-pColorAttachmentLocations-09513: each location must be unique), so
+/// every (slot, class) pair the form keeps takes a Location of its own. The classes are therefore dropped until the form fits:
+/// the signed class of the highest slot that has more than one class first, then the unsigned class likewise. A slot keeps at
+/// least one class. A draw whose target for a slot is of a dropped class is refused (`mrt_class_mismatch`, as for any class the
+/// slot's set lacks); nothing is ever written as a type its target is not. Whatever the code gives (a typed slot, a slot whose
+/// code names one class) is untouched, and a stage that already fits changes nothing. `exported`: `mrt_exports`.
+/// Per stage, at translation time only; no per-draw work.
+pub fn mrt_fit(mrt: &mut [MrtSpec; 8], exported: u32, limit: u32) {
+    // The class numbers dropped, in order: signed (1), then unsigned (2).
+    for drop in [1u8, 2u8] {
+        for n in (0..8).rev() {
+            if mrt_location_count(mrt, exported) <= limit {
+                return;
+            }
+            if exported >> n & 1 == 0 || !mrt_multi(&mrt[n]) {
+                continue;
+            }
+            let set = mrt_slot_classes(&mrt[n]).iter().fold(0u8, |m, &c| m | 1 << c);
+            if set >> drop & 1 != 0 && set.count_ones() > 1 {
+                mrt[n].class = export_class::slot_mrt_class(set & !(1 << drop));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -5905,6 +5957,49 @@ mod tests {
         assert!(mrt_untyped(9) && !mrt_untyped(4));
     }
 
+    /// `mrt_fit`: a stage that fits keeps every class; one over the limit loses the signed class of its highest multi-class slot
+    /// first, then the next, then the unsigned class; typed and single-class slots are never touched.
+    #[test]
+    fn mrt_fit_drops_signed_then_unsigned_until_the_form_fits() {
+        let typed = MrtSpec { export_format: 4, class: 0 };
+        let split = MrtSpec { export_format: 1, class: MRT_SPLIT };
+        let uint = MrtSpec { export_format: 1, class: 2 };
+        // The shape of a decal pass: two untyped slots the code does not type, two unsigned, two typed: 3+1+3+1+1+1 = 10.
+        let mrt = [split, uint, split, uint, typed, typed, MrtSpec::default(), MrtSpec::default()];
+        let exported = 0b11_1111;
+        assert_eq!(mrt_location_count(&mrt, exported), 10);
+        let mut fit = mrt;
+        mrt_fit(&mut fit, exported, 8);
+        // Dropping the signed class of slot 2 (9) and of slot 0 (8) makes it fit; slot 0 and 2 are float or unsigned.
+        assert_eq!(mrt_location_count(&fit, exported), 8);
+        assert_eq!((fit[0].class, fit[2].class), (MRT_FLOAT_UINT, MRT_FLOAT_UINT));
+        assert_eq!([fit[1], fit[3], fit[4], fit[5]], [mrt[1], mrt[3], mrt[4], mrt[5]]);
+        // One Location short only: the highest slot loses its signed class and the lower one keeps all three.
+        let mut fit = mrt;
+        mrt_fit(&mut fit, exported, 9);
+        assert_eq!((fit[0].class, fit[2].class), (MRT_SPLIT, MRT_FLOAT_UINT));
+        // A form that fits is untouched.
+        let mut same = mrt;
+        mrt_fit(&mut same, exported, 10);
+        assert_eq!(same, mrt);
+        // Signed and unsigned only: the signed one goes first and leaves the unsigned class alone; then nothing is left to drop
+        // from a slot with one class, so the form stays over the limit (the draw's `mrt_untyped_over_locations`).
+        let ints = MrtSpec { export_format: 9, class: MRT_INTS };
+        let mut many = [ints; 8];
+        mrt_fit(&mut many, 0xff, 8);
+        assert!(many.iter().all(|m| m.class == 2) && mrt_location_count(&many, 0xff) == 8);
+        let mut tiny = [ints; 8];
+        mrt_fit(&mut tiny, 0xff, 4);
+        assert_eq!(mrt_location_count(&tiny, 0xff), 8);
+        // Float or signed loses the signed class and keeps the float.
+        let fs = MrtSpec { export_format: 2, class: MRT_FLOAT_SINT };
+        let mut one = [fs, fs, typed, typed, typed, typed, typed, typed];
+        mrt_fit(&mut one, 0xff, 9);
+        assert_eq!((one[0].class, one[1].class), (MRT_FLOAT_SINT, 0));
+        mrt_fit(&mut one, 0xff, 8);
+        assert_eq!((one[0].class, one[1].class), (0, 0));
+    }
+
     /// `Spec::to_words` and `from_words`: every field away from its default comes back.
     #[test]
     fn spec_words_round_trip() {
@@ -7225,6 +7320,83 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
+    }
+
+    /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form
+    /// typed by the draw has one output per slot at the slot's Location; the dual-source form (`MRT_SRC1` on slot 1) has Location 0
+    /// at Index 0 and at Index 1, and none for slot 2.
+    fn colour_outputs(mrt: [MrtSpec; 8]) -> (Vec<(u32, u32, &'static str)>, u32) {
+        let mut words = Vec::new();
+        for t in 0..3u32 {
+            words.push(0xF800_0000 | (t << 4) | 0xF);
+            words.push(0x0302_0100);
+        }
+        words.push(0xBF81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.mrt = mrt;
+        let out = translate(&code, &plan, &spec).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let deco = |id: u32, d: spirv::Decoration| m.annotations.iter().find_map(|i| match (i.operands.first(), i.operands.get(1), i.operands.get(2)) {
+            (Some(rspirv::dr::Operand::IdRef(x)), Some(rspirv::dr::Operand::Decoration(y)), Some(rspirv::dr::Operand::LiteralBit32(v))) if *x == id && *y == d => Some(*v),
+            _ => None,
+        });
+        let mut found = Vec::new();
+        for v in m.types_global_values.iter().filter(|i| i.class.opcode == spirv::Op::Variable) {
+            if !matches!(v.operands.first(), Some(rspirv::dr::Operand::StorageClass(spirv::StorageClass::Output))) {
+                continue;
+            }
+            let id = v.result_id.unwrap();
+            let Some(loc) = deco(id, spirv::Decoration::Location) else { continue };
+            // The pointee's type: v4f, v4i or v4u (OpTypePointer, then OpTypeVector of OpTypeFloat / OpTypeInt).
+            let ptr = v.result_type.unwrap();
+            let pointee = m.types_global_values.iter().find(|i| i.result_id == Some(ptr)).and_then(|i| match i.operands.get(1) {
+                Some(rspirv::dr::Operand::IdRef(t)) => Some(*t),
+                _ => None,
+            }).unwrap();
+            let vec = m.types_global_values.iter().find(|i| i.result_id == Some(pointee)).unwrap();
+            let Some(rspirv::dr::Operand::IdRef(comp)) = vec.operands.first() else { panic!() };
+            let comp = m.types_global_values.iter().find(|i| i.result_id == Some(*comp)).unwrap();
+            let ty = match (comp.class.opcode, comp.operands.get(1)) {
+                (spirv::Op::TypeFloat, _) => "f",
+                (_, Some(rspirv::dr::Operand::LiteralBit32(1))) => "i",
+                _ => "u",
+            };
+            found.push((loc, deco(id, spirv::Decoration::Index).unwrap_or(0), ty));
+        }
+        found.sort_unstable();
+        (found, out.mrt_mask)
+    }
+
+    /// A form typed by the draw (each untyped slot has one class: `MrtSpec::class` 0, 1 or 2) has one output at each slot's own
+    /// Location, whatever the stored form's classes were; the dual-source form has Location 0 at Index 0 and Index 1 and no
+    /// output for a later slot, and still reports every exported slot in `mrt_mask`.
+    #[test]
+    fn a_form_typed_by_the_draw_and_the_dual_source_form_declare_their_outputs() {
+        let typed = |class| MrtSpec { export_format: 1, class };
+        let none = MrtSpec::default();
+        let mut mrt = [none; 8];
+        mrt[0] = typed(1);
+        mrt[1] = typed(2);
+        mrt[2] = typed(0);
+        assert_eq!(mrt_location_count(&mrt, 0b111), 3);
+        assert_eq!(colour_outputs(mrt), (vec![(0, 0, "i"), (1, 0, "u"), (2, 0, "f")], 0b111));
+        // The stored form of a split slot: three Locations for slot 0 (float, signed, unsigned), the others after it.
+        mrt[0] = typed(MRT_SPLIT);
+        assert_eq!(colour_outputs(mrt).0, vec![(0, 0, "f"), (1, 0, "i"), (2, 0, "u"), (3, 0, "u"), (4, 0, "f")]);
+        // Dual source: slot 0 typed by the draw, slot 1 the second source.
+        mrt[0] = typed(0);
+        mrt[1] = MrtSpec { export_format: 4, class: MRT_SRC1 };
+        assert!(mrt_dual(&mrt) && !mrt_multi(&mrt[1]));
+        assert_eq!(mrt_locations(&mrt, 0b111), [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(mrt_location_count(&mrt, 0b111), 1);
+        assert_eq!(colour_outputs(mrt), (vec![(0, 0, "f"), (0, 1, "f")], 0b111));
+        // A dual-source form of a program that exports slots 0 and 1 only.
+        assert_eq!(mrt_location_count(&mrt, 0b10), 1);
+        assert_eq!(mrt_location_count(&mrt, 0b100), 0);
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

@@ -1161,6 +1161,12 @@ pub struct GraphicsProgram {
     /// The class of each colour slot the pixel stage exports (None: not exported), as the store built it. The draw
     /// refuses a target of another class (`mrt_class_mismatch`).
     pub mrt: MrtClasses,
+    /// The program's own objects (set layouts, push ranges): what a second form's fragment object is created against
+    /// (`forms`). None in a program a test built.
+    pub objects: Option<crate::gpu::native_pass::direct::store::PreparedObjects>,
+    /// Set on a second form (`forms::FormService`): the form's colour outputs, which the draw maps its attachments by instead of
+    /// the stage's stored form's (`StageIo::mrt_*`).
+    pub form: Option<super::super::forms::MrtMap>,
 }
 
 /// Lane F: the native store built from this save (only under `temp/perf-runs/m1-store/`). Lookup only, nothing
@@ -1168,6 +1174,12 @@ pub struct GraphicsProgram {
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
+    /// The second form of a pixel program a draw needs (`forms`): the same program with its colour outputs typed by the draw's
+    /// targets, or as the dual-source form. It is translated and created on first use, in the background, and kept for the
+    /// session only. A store with no service refuses by the name the draw had before forms existed.
+    fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
+        super::super::forms::Form::Refused(if req.key.dual { super::super::drawstate::refusal::BLEND_DUAL_SOURCE } else { super::super::draw::refusal::MRT_CLASS_MISMATCH })
+    }
     /// The content hashes of compute programs the store built with no shader object next to their code, from the
     /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an
     /// address no header names only if its code hashes to one of these.

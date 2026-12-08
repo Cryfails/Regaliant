@@ -18,6 +18,11 @@ path = "src/main.rs"
 # Test builds only: the translator caps every loop (`rdna/loop-watchdog`) and the native frame binds the record buffer
 # and reads it back each frame. Default builds run the game's loops as written.
 loop-watchdog = ["rdna/loop-watchdog"]
+# Test builds only: `DS_FORM_PROBE=class|dual|both` makes the draw lane take a second form (`native_frame::forms`) where the stored form
+# would serve (every split colour slot typed by its target's class: the picture must not change), or build the dual-source form of every
+# program that exports slots 0 and 1 without drawing with it (the device must accept it). Proves the form path on the real objects of a save,
+# which has no draw that needs one. Default builds have none of this code.
+form-probe = []
 
 [dependencies]
 sce-elf = { path = "../sce-elf" }

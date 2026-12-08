@@ -412,6 +412,15 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
             "frame {i}: draws ran clean {}, ran tainted {}, refused {}; dispatches ran clean {}, ran tainted {}, refused {}",
             native.draws.done, native.draws.tainted, native.draws.refused(), native.dispatches.done, native.dispatches.tainted, native.dispatches.refused()
         );
+        if let Some(s) = &shaders {
+            let (built, refused, held) = s.form_counts();
+            println!("frame {i}: second_forms={built} refused={refused} held_draws={held}");
+            #[cfg(feature = "form-probe")]
+            {
+                let (dual, refused) = super::forms::probe::dual_counts();
+                println!("frame {i}: form_probe dual_built={dual} dual_refused={refused:?}");
+            }
+        }
         for l in super::stagedecode::take_type_dim() {
             println!("frame {i}: A7 IMAGE_TYPE_DIM {l}");
         }

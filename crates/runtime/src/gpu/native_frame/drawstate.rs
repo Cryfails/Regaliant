@@ -64,7 +64,22 @@ pub mod refusal {
     pub const LOGIC_OP_BLEND: &str = "logic_op_with_blend";
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
     pub const BLEND_INTEGER: &str = "blend_integer_target";
+    /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
+    /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
+    /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
+    /// corresponding blending unit") and then limits the whole shader: VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239, "the
+    /// maximum value of Location for any output attachment statically used in the Fragment Execution Model ... must be less than
+    /// maxFragmentDualSrcAttachments" (1 on the RTX 4090). The program's stored form declares each exported slot at a Location of its
+    /// own, so a draw of this blend is served by the program's dual-source second form (`forms`, `rdna::translate::MRT_SRC1`). This
+    /// refusal remains only for a store with no second-form service, or a device whose `maxFragmentDualSrcAttachments` is 0.
     pub const BLEND_DUAL_SOURCE: &str = "blend_dual_source_unsupported";
+    /// The second source is read by an attachment after the first (Vulkan's second input is the blend unit of Location 0 only,
+    /// VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239: no Location of the shader may reach `maxFragmentDualSrcAttachments`, 1).
+    pub const BLEND_DUAL_NOT_TARGET0: &str = "blend_dual_source_not_target0";
+    /// The program does not export both slots the second source needs (slot 0 and 1), or slot 1 cannot be a float.
+    pub const BLEND_DUAL_NO_SECOND_EXPORT: &str = "blend_dual_source_no_second_export";
+    /// A target after the first is bound, exported and written by the draw: the dual-source form has no output at its Location.
+    pub const BLEND_DUAL_OTHER_TARGET_WRITTEN: &str = "blend_dual_source_other_target_written";
     pub const DEPTH_BOUNDS_RANGE: &str = "depth_bounds_outside_unit";
     pub const LINE_WIDTH_ZERO: &str = "line_width_zero";
     pub const STREAMOUT: &str = "streamout_unsupported";

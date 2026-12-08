@@ -1702,7 +1702,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
         "foldmembers" => &AB_FOLD_MEMBERS,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, foldmembers)")),
+        "pendblocks" => &AB_PEND_BLOCKS,
+        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, foldmembers, pendblocks)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -4036,25 +4037,112 @@ fn loads_why_on() -> bool {
 
 static LOAD_CLEAN_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// `Run::pend`'s note of a range [a, e) GPU work wrote: each page of the window it covers gets the
-/// open set's number, and its lines (`page_lines`) join those written in its sets not yet done.
-fn pend_note(pend: &mut Vec<Option<Box<[(u32, u32)]>>>, open: u32, done: u32, a: u64, e: u64) {
-    let (a, e) = (a.max(MARKS_BASE), e.min(MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES));
-    if a >= e {
-        return;
+/// `native set pendblocks 0|1` (live; `DS_NATIVE_PEND_BLOCKS=0` off): `Pend::note` notes a range's
+/// whole 64 KiB blocks once each and its edges by page, and passes over a range the open set has
+/// noted already. Off: every page of every range noted, as before: ~25% of the executor's thread
+/// at the main walk's heaviest spot went to it, the written ranges being whole buffers (pf1
+/// -021229, NATIVE-FINDINGS.md 2026-12-08).
+pub static AB_PEND_BLOCKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn pend_blocks_on() -> bool {
+    ::native::exec::ab(&AB_PEND_BLOCKS, || std::env::var("DS_NATIVE_PEND_BLOCKS").ok().as_deref() != Some("0"))
+}
+
+/// The pages of a `Pend` block (64 KiB).
+const PEND_BLOCK_SHIFT: u32 = 4;
+const _: () = assert!(MARKS_BASE % (PAGE << PEND_BLOCK_SHIFT) == 0);
+
+/// The records' checks' flat summary of the GPU's writes not yet in guest memory (`Run::pend`,
+/// `Run::loads_flat_why`; NATIVE-DESIGN.md 10 step 2). Per page of the window (chunks of
+/// `COPY_CHUNK` pages, made at their first write) the number of the written set its latest write
+/// is in and its 128-byte lines written in sets not yet done; per 64 KiB block the number of the
+/// latest set that wrote all of it. The open set is `open`; a gather makes it the gather's
+/// (`seqs`, beside `Run::gather_pending`), done once that gather settles (`done`).
+struct Pend {
+    pg: Vec<Option<Box<[(u32, u32)]>>>,
+    blk: Vec<u32>,
+    /// The ranges the open set noted (`pend_blocks_on`).
+    seen: crate::gpu::fx::Set<(u64, u64)>,
+    open: u32,
+    done: u32,
+    seqs: VecDeque<u32>,
+}
+
+impl Pend {
+    fn new() -> Pend {
+        Pend { pg: Vec::new(), blk: Vec::new(), seen: Default::default(), open: 1, done: 0, seqs: VecDeque::new() }
     }
-    let base = MARKS_BASE >> 12;
-    if pend.is_empty() {
-        let n = (rdna::kernels::MARK_SPAN_BYTES >> 12) as usize;
-        *pend = (0..n.div_ceil(COPY_CHUNK)).map(|_| None).collect();
+
+    /// A range [a, e) GPU work wrote, in the open set: its whole blocks get the set's number, the
+    /// pages of its edges the set's number and their lines (`page_lines`) beside those written in
+    /// their sets not yet done. Clipped to the window.
+    fn note(&mut self, a: u64, e: u64) {
+        let (a, e) = (a.max(MARKS_BASE), e.min(MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES));
+        if a >= e {
+            return;
+        }
+        if self.pg.is_empty() {
+            let n = (rdna::kernels::MARK_SPAN_BYTES >> 12) as usize;
+            self.pg = (0..n.div_ceil(COPY_CHUNK)).map(|_| None).collect();
+            self.blk = vec![0; n >> PEND_BLOCK_SHIFT];
+        }
+        let blocks = pend_blocks_on();
+        if blocks && !self.seen.insert((a, e)) {
+            return;
+        }
+        let sh = 12 + PEND_BLOCK_SHIFT;
+        let (b0, b1) = ((a + (1 << sh) - 1) >> sh, e >> sh);
+        if blocks && b0 < b1 {
+            let first = (MARKS_BASE >> sh) as usize;
+            for b in b0 as usize..b1 as usize {
+                self.blk[b - first] = self.open;
+            }
+            self.note_pages(a, b0 << sh);
+            self.note_pages(b1 << sh, e);
+        } else {
+            self.note_pages(a, e);
+        }
     }
-    for p in a >> 12..=(e - 1) >> 12 {
-        let i = (p - base) as usize;
-        let lines = page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
-        let c = pend[i / COPY_CHUNK].get_or_insert_with(|| vec![(0u32, 0u32); COPY_CHUNK].into_boxed_slice());
-        let en = &mut c[i % COPY_CHUNK];
-        en.1 = if en.0 > done { en.1 | lines } else { lines };
-        en.0 = open;
+
+    fn note_pages(&mut self, a: u64, e: u64) {
+        if a >= e {
+            return;
+        }
+        let base = MARKS_BASE >> 12;
+        for p in a >> 12..=(e - 1) >> 12 {
+            let i = (p - base) as usize;
+            let lines = page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12));
+            let c = self.pg[i / COPY_CHUNK].get_or_insert_with(|| vec![(0u32, 0u32); COPY_CHUNK].into_boxed_slice());
+            let en = &mut c[i % COPY_CHUNK];
+            en.1 = if en.0 > self.done { en.1 | lines } else { lines };
+            en.0 = self.open;
+        }
+    }
+
+    /// The open set made a gather's: its number, the next one opened.
+    fn next_set(&mut self) -> u32 {
+        let k = self.open;
+        self.open += 1;
+        self.seen.clear();
+        k
+    }
+
+    /// The oldest gather not yet done settled: its set done.
+    fn settle_one(&mut self) {
+        if let Some(q) = self.seqs.pop_front() {
+            self.done = self.done.max(q);
+        }
+    }
+
+    /// Whether bytes [a, e) of page `p` (window index `i`) lie on GPU writes not yet done.
+    fn pending(&self, i: usize, p: u64, a: u64, e: u64) -> bool {
+        if self.blk.get(i >> PEND_BLOCK_SHIFT).is_some_and(|&g| g > self.done) {
+            return true;
+        }
+        self.pg.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).is_some_and(|c| {
+            let (g, l) = c[i % COPY_CHUNK];
+            g > self.done && l & page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12)) != 0
+        })
     }
 }
 
@@ -11309,16 +11397,9 @@ struct Run {
     /// in chunks of `COPY_CHUNK` pages made as landings reach them (`landed_at` then holds each
     /// block's latest, checked first, `landed_after`).
     landed_pg: Vec<Option<Box<[u64]>>>,
-    /// The records' checks' flat summary of the GPU's writes not yet in guest memory
-    /// (`loads_flat_why`, NATIVE-DESIGN.md 10 step 2): per page of the window (chunks of
-    /// `COPY_CHUNK` pages, made at their first write), the number of the written set its latest
-    /// write is in and its 128-byte lines written in sets not yet done (`pend_note`, beside each
-    /// `dirty_gather.add`). The open set is `pend_open`; a gather makes it the gather's
-    /// (`pend_seqs`, beside `gather_pending`), done once that gather settles (`pend_done`).
-    pend: Vec<Option<Box<[(u32, u32)]>>>,
-    pend_open: u32,
-    pend_done: u32,
-    pend_seqs: VecDeque<u32>,
+    /// The records' checks' flat summary of the GPU's writes not yet in guest memory (`Pend`),
+    /// noted beside each `dirty_gather.add`.
+    pend: Pend,
     /// `landed_exact`: the range write-backs' pages in the window by the timeline value of their
     /// guest point, stamped once the guest thread passed it (`settle_gathers`).
     ranges_pending: VecDeque<(u64, Pages)>,
@@ -13114,8 +13195,7 @@ impl Run {
         if gathered {
             let d = std::mem::take(&mut self.dirty_gather);
             gathered_bytes = Some(std::mem::take(&mut self.wb_bytes));
-            gathered_seq = self.pend_open;
-            self.pend_open += 1;
+            gathered_seq = self.pend.next_set();
             if self.ex.lanes_active() {
                 gath_by_lane = Some(std::mem::take(&mut self.dirty_by_lane));
             }
@@ -13170,7 +13250,7 @@ impl Run {
                 self.pending_union.add(a, b);
             }
             self.gather_pending.push_back((v, p));
-            self.pend_seqs.push_back(gathered_seq);
+            self.pend.seqs.push_back(gathered_seq);
             if wb_bytes_kept() {
                 self.wb_bytes_pending.push_back(gathered_bytes.take().unwrap_or_default());
             }
@@ -14726,9 +14806,7 @@ impl Run {
             let lost = LANDED_LOST.load(Ordering::Acquire);
             while self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
                 if let Some((v, p)) = self.gather_pending.pop_front() {
-                    if let Some(q) = self.pend_seqs.pop_front() {
-                        self.pend_done = self.pend_done.max(q);
-                    }
+                    self.pend.settle_one();
                     if wb_bytes_kept() {
                         self.wb_bytes_pending.pop_front();
                     }
@@ -14773,7 +14851,6 @@ impl Run {
         self.settle_gathers();
         let base = MARKS_BASE >> 12;
         let dma = self.dma_dirty.span();
-        let done = self.pend_done;
         let mut landed = false;
         for &(_, a, k) in loads {
             if k == 0 {
@@ -14786,11 +14863,8 @@ impl Run {
             }
             for p in a >> 12..=(e - 1) >> 12 {
                 let i = (p - base) as usize;
-                if let Some(c) = self.pend.get(i / COPY_CHUNK).and_then(|c| c.as_ref()) {
-                    let (g, l) = c[i % COPY_CHUNK];
-                    if g > done && l & page_lines(a.max(p << 12) - (p << 12), e.min((p + 1) << 12) - (p << 12)) != 0 {
-                        return 2;
-                    }
+                if self.pend.pending(i, p, a, e) {
+                    return 2;
                 }
                 if dma.is_some_and(|(lo, hi)| lo <= p && p < hi) && self.dma_dirty.overlaps(p, p + 1) {
                     return 2;
@@ -15284,7 +15358,7 @@ impl Run {
                 // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)
                 if load_filter() && alone() && SYNC_UPS.load(Ordering::Relaxed) && !data.is_empty() {
                     self.dirty_gather.add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
-                    pend_note(&mut self.pend, self.pend_open, self.pend_done, addr, addr + 4 * data.len() as u64);
+                    self.pend.note(addr, addr + 4 * data.len() as u64);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
                     }
@@ -17379,7 +17453,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
+                    self.pend.note(a, a + n);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
@@ -17741,7 +17815,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
+                    self.pend.note(a, a + n);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
@@ -18081,7 +18155,7 @@ impl Run {
                 for &(a, n) in &d.wb {
                     self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    pend_note(&mut self.pend, self.pend_open, self.pend_done, a, a + n);
+                    self.pend.note(a, a + n);
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
@@ -19043,7 +19117,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Vec::new(), pend_open: 1, pend_done: 0, pend_seqs: VecDeque::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

@@ -6957,8 +6957,6 @@ struct Sub {
     queue: u32,
     ops: Vec<Op>,
     upload_bytes: u64,
-    /// The extents' note at the title's hand-over (`shadow::CUR_NOTE`; 0 without the check).
-    note: u64,
 }
 
 struct CheckReq {
@@ -7450,8 +7448,6 @@ pub struct Front {
     snap_of: HashMap<u32, usize>,
     /// The submission walked: its index on main's queue (`Snap::cp`), and its start snapshot.
     sub_index: u64,
-    /// The extents' note at its hand-over (`shadow::CUR_NOTE`).
-    ext_note: u64,
     /// `exec_takes`: the window's page ranges the command being walked reads or writes.
     take_pages: Vec<(u64, u64)>,
     /// `take_dedupe`: the take ranges listed in the stretch so far, a table by the range (each
@@ -7501,7 +7497,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, ext_note: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -7772,7 +7768,7 @@ impl Front {
         if !first.is_empty() {
             let bytes: u64 = first.iter().map(|i| i.1.len() as u64).sum();
             self.stats.held_first += first.len() as u64;
-            held.insert(0, Sub { queue: 0, ops: vec![Op::Upload(first)], upload_bytes: bytes, note: 0 });
+            held.insert(0, Sub { queue: 0, ops: vec![Op::Upload(first)], upload_bytes: bytes });
         }
         // (Each queue's first held submission takes them first.)
         let mut seen: HashSet<u32> = HashSet::new();
@@ -7849,7 +7845,6 @@ impl Front {
         // (Main's index for this submission: its queue's count when the walk began, the walk
         // coming first in `gpu::submit`.)
         self.sub_index = crate::gpu::queue_counts(queue).map_or(0, |c| c.0) + 1;
-        self.ext_note = super::shadow::CUR_NOTE.load(Ordering::Acquire);
         self.sub_snap = None;
         // (The mirror's pages the executor proposes to give back, untouched since: the rule
         // forgets them, so the walk uploads them again when next met, and the executor unbinds
@@ -8202,7 +8197,7 @@ impl Front {
             *ALONE_WALKED.lock().entry(self.queue).or_insert(0) += 1;
         }
         self.ops_hint.insert(self.queue, self.ops.len());
-        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes, note: self.ext_note };
+        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
         self.stats.subs += 1;
         if self.exact && hold_frame() && !continuous() {
             self.held.push(sub);
@@ -8224,7 +8219,7 @@ impl Front {
         }
         self.flush_takes();
         self.ops_hint.insert(self.queue, self.ops.len());
-        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes), note: self.ext_note };
+        let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes) };
         self.stretch_start = 0;
         self.stats.streamed += 1;
         let ts = Instant::now();
@@ -10207,9 +10202,6 @@ impl Front {
     fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool) {
         let (first, n) = (data.first().copied(), data.len() as u64);
         mark_touch(addr, addr + 4 * data.len() as u64);
-        if crate::engine::extents_on() {
-            crate::engine::extents_own_write(addr, 4 * n);
-        }
         gc_note(self.queue, "write", 0, &[(addr, 4 * data.len() as u64, true)]);
         if alone() {
             note_writers(&[(addr, 4 * data.len() as u64)], self.queue);
@@ -11137,11 +11129,6 @@ struct XStats {
     /// found pages written, pages copied, pages read, pages a take with no look would copy, looks
     /// of a window looked at before in the same flip, and of those the ones finding writes.
     take_by_owner: HashMap<(u8, u8), [u64; 7]>,
-    /// `engine::extents_on`: the arena's pages the takes copied for a write the extents marked,
-    /// those they missed, those the takes read and left that the extents marked, first copies,
-    /// the missed below their MiB's allocation mark (with its entry as at the last submission)
-    /// and above it (in a MiB the frame allocators never allocated in).
-    ext_census: [u64; 18],
     /// The gathers' pages since the last report: summed over the gathers, and each flip's
     /// distinct ones summed.
     gath_sum: u64,
@@ -11457,10 +11444,6 @@ struct Run {
     /// to `queues`, and the next one (`walk_order_on`).
     seqs: BTreeMap<u32, VecDeque<u64>>,
     next_seq: u64,
-    /// The extents' note of each submission by its first op's arrival number (`extents_on`).
-    sub_notes: BTreeMap<u64, u64>,
-    /// The extents' note of the submission whose op runs (`extents_on`).
-    run_note: u64,
     /// The executor's order of traced dispatches and draws into the traced
     /// depth surface in the checked frame: (sequence, queue, what).
     order: Vec<(u64, u32, String)>,
@@ -11736,12 +11719,6 @@ impl Run {
                         }
                     }
                 }
-            }
-        }
-        if s.note != 0 {
-            self.sub_notes.insert(self.next_seq, s.note);
-            while self.sub_notes.len() > 65536 {
-                self.sub_notes.pop_first();
             }
         }
         let sq = self.seqs.entry(s.queue).or_default();
@@ -12898,14 +12875,6 @@ impl Run {
                     crate::info!("native exec: full barriers' first askers so far ({n}): {}", sites.iter().take(24).map(|(f, l, c)| format!("{}:{l} {:.1}%", f.rsplit(['/', '\\']).next().unwrap_or(f), 100.0 * *c as f64 / n.max(1) as f64)).collect::<Vec<_>>().join(", "));
                 }
             }
-            if crate::engine::extents_on() {
-                let c = std::mem::take(&mut self.stats.ext_census);
-                crate::info!("native exec: the arena's takes against its bytes allocated since each submission, a flip over the last {} flips: pages copied for a write since their last copy {:.0} (the extents marked {:.0}, missed {:.0}: below their MiB's allocation mark {:.0} ({:.0} with its entry as at the last submission), above it {:.0} ({:.0} in a MiB the frame allocators never allocated in)), pages the takes read and left that the extents marked {:.0} (counted at each take), first copies {:.0}; the extents marked {:.0} pages a flip (the command buffers' chunks the walk read {:.0} more); of the misses below the mark {:.0} and above it {:.0} in pages the executor's own CP writes touched (ever); pages the takes read in allocations made after the last submission {:.0} (copied {:.0}); of the pages the takes read, against the table at their own submission: allocated then in a MiB started again since {:.0} (copied {:.0}, a take range's first page {:.0}), not allocated then {:.0} (copied {:.0}), the entry then no longer kept {:.0}", fl as u64, (c[0] + c[1]) as f64 / fl, c[0] as f64 / fl, c[1] as f64 / fl, c[4] as f64 / fl, c[5] as f64 / fl, c[6] as f64 / fl, c[7] as f64 / fl, c[2] as f64 / fl, c[3] as f64 / fl, crate::engine::extents_marked() as f64 / fl, crate::engine::extents_stream_marked() as f64 / fl, c[8] as f64 / fl, c[9] as f64 / fl, c[10] as f64 / fl, c[11] as f64 / fl, c[12] as f64 / fl, c[13] as f64 / fl, c[14] as f64 / fl, c[15] as f64 / fl, c[16] as f64 / fl, c[17] as f64 / fl);
-                let s = crate::engine::extents_missed_report();
-                if !s.is_empty() {
-                    crate::info!("native exec: the extents' misses over the last {} flips\n{}", fl as u64, s.trim_end());
-                }
-            }
             if take_owners() && !self.stats.take_by_owner.is_empty() {
                 let names = crate::engine::names();
                 let mut by: HashMap<u8, [[u64; 7]; 4]> = HashMap::new();
@@ -12990,9 +12959,6 @@ impl Run {
         }
         let Some(o) = self.queues.get_mut(&q).and_then(|v| v.pop_front()) else { return };
         let seq = self.seqs.get_mut(&q).and_then(|v| v.pop_front());
-        if crate::engine::extents_on() {
-            self.run_note = seq.and_then(|s| self.sub_notes.range(..=s).next_back().map(|(_, &n)| n)).unwrap_or(0);
-        }
         if let (Op::Write { addr, data, .. }, Some(s)) = (&o, seq) {
             for k in 0..data.len() as u64 {
                 if let Some(set) = self.pending_writes.get_mut(&(addr + 4 * k)) {
@@ -13721,25 +13687,6 @@ impl Run {
                     let marked = super::ww::peek(p, p + 1, &mut d) && !d.is_empty();
                     check.push((p, self.known[i / 64] & (1 << (i % 64)) != 0, wdirty_bit(p), marked));
                 }
-            }
-        }
-        // (`DS_NATIVE_ARENA_EXTENTS=check`: the arena's pages against the bytes allocated since
-        // the last submission, `engine::extents_census`; a page copied before and found written
-        // again is one copied for a write.)
-        if crate::engine::extents_on() {
-            let mut written: Vec<u64> = pages
-                .iter()
-                .copied()
-                .filter(|&p| {
-                    let i = (p - base) as usize;
-                    self.known[i / 64] & (1 << (i % 64)) != 0
-                })
-                .collect();
-            written.sort_unstable();
-            written.dedup();
-            let c = crate::engine::extents_census(&written, &pages, &ranges, self.run_note);
-            for k in 0..18 {
-                self.stats.ext_census[k] += c[k];
             }
         }
         if pages.is_empty() {
@@ -19225,7 +19172,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, sub_notes: BTreeMap::new(), run_note: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

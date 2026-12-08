@@ -595,9 +595,6 @@ static ADV: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// title's thread): the census samples the GPU arena's frame allocators'
 /// cursors (C2's measure: what the title wrote there since the last one).
 pub fn on_submit() {
-    if extents_on() {
-        extents_note();
-    }
     if !census_on() {
         return;
     }
@@ -653,303 +650,6 @@ pub fn on_submit() {
     arena_scan_census();
 }
 
-/// The GPU arena's address range (MiB-aligned lo, hi) from the engine map, read again every 2 s.
-fn arena_span(arena: u8) -> (u64, u64) {
-    let mut g = ARENA_SPAN.lock();
-    if g.0.is_none_or(|t| t.elapsed().as_secs() >= 2) {
-        let (l, h) = census().into_iter().find(|x| x.0 == arena).map_or((0, 0), |x| (x.2, x.3));
-        *g = (Some(std::time::Instant::now()), l, h);
-    }
-    (g.1, g.2)
-}
-
-/// `DS_NATIVE_ARENA_EXTENTS=check` (NATIVE-DESIGN.md 10, step 2's first piece, checked first): at
-/// each title submission the GPU arena's bytes allocated since the last one, from the allocation
-/// table (per MiB its high-water mark's advance, a new generation's whole mark), marked by page
-/// for the executor's takes to set against what their looks find (`extents_census`).
-pub fn extents_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_ARENA_EXTENTS").ok().as_deref() == Some("check"))
-}
-
-/// Per MiB of the arena, its allocation table entry at the last submission (`extents_on`).
-static EXT_LAST: parking_lot::Mutex<Option<std::collections::HashMap<u64, u64>>> = parking_lot::Mutex::new(None);
-/// The arena's pages the extents marked and no take has copied since (`extents_on`).
-static EXT_MARKS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
-/// The pages the extents marked that were not marked already (`extents_on`; taken by
-/// `extents_marked`).
-static EXT_NEW: AtomicU64 = AtomicU64::new(0);
-/// The pages the extents missed (below their MiB's mark, above it) since the window report,
-/// kept to name the arena tags (and the allocations' call sites) holding them.
-static EXT_MISSED: parking_lot::Mutex<[Vec<u64>; 2]> = parking_lot::Mutex::new([Vec::new(), Vec::new()]);
-/// The pages the executor's own CP writes touched (`extents_on`; never cleared: a check).
-static EXT_OWN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
-/// The extents' notes so far (`extents_note`): the number of the latest, which a submission
-/// carries from the title's hand-over to its takes (`shadow::CUR_NOTE`, `exec::Sub::note`).
-static EXT_SEQ: AtomicU64 = AtomicU64::new(0);
-/// Per MiB of the arena, the changes of its table entry the notes found, (note, entry), the last
-/// 16, and whether older ones were dropped (`extents_on`): a take's pages set against the table
-/// as it was at its own submission's note (`extents_census`).
-#[allow(clippy::type_complexity)]
-static EXT_HIST: parking_lot::Mutex<Option<std::collections::HashMap<u64, (bool, std::collections::VecDeque<(u64, u64)>)>>> = parking_lot::Mutex::new(None);
-
-/// The pages the command buffers' chunks marked that were not marked already (`extents_on`;
-/// taken by `extents_stream_marked`).
-static EXT_NEW_STREAM: AtomicU64 = AtomicU64::new(0);
-
-/// A command buffer's chunk the walk reads (`extents_on`): its pages in the arena marked as
-/// written, the title having written them before the submission (the command buffers' memory
-/// is allocated once and written again each frame, past the allocation table's reach).
-pub fn extents_stream(a: u64, dwords: u32) {
-    let arena = arena_owner();
-    if arena == 0 || dwords == 0 {
-        return;
-    }
-    let e = a + 4 * dwords as u64;
-    let mut marks = EXT_MARKS.lock();
-    let marks = marks.get_or_insert_with(Default::default);
-    for p in a >> 12..=(e - 1) >> 12 {
-        if owner(p << 12) == arena && marks.insert(p) {
-            EXT_NEW_STREAM.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// The pages the command buffers' chunks marked anew since the last call (`extents_on`).
-pub fn extents_stream_marked() -> u64 {
-    EXT_NEW_STREAM.swap(0, Ordering::Relaxed)
-}
-
-/// The number of the extents' latest note (`extents_on`; 0 before the first and without them).
-pub fn extents_seq() -> u64 {
-    EXT_SEQ.load(Ordering::Acquire)
-}
-
-/// The executor's CP write into [a, a+n) (`extents_on`): its pages kept for `extents_census`.
-pub fn extents_own_write(a: u64, n: u64) {
-    if n == 0 {
-        return;
-    }
-    let mut g = EXT_OWN.lock();
-    let s = g.get_or_insert_with(Default::default);
-    for p in a >> 12..=(a + n - 1) >> 12 {
-        s.insert(p);
-    }
-}
-
-/// The extents' missed pages since the last call: by the arena tag holding them (with how many
-/// of the tag's MiBs the allocation table has frame allocations in), and with
-/// `DS_ALLOC_CENSUS=1` by the call site of the latest allocation holding them.
-pub fn extents_missed_report() -> String {
-    let [below, above] = std::mem::take(&mut *EXT_MISSED.lock());
-    let tags = arena_tags();
-    let mut runs: Vec<(u64, u64, usize)> = Vec::new();
-    for (k, t) in tags.iter().enumerate() {
-        for &(st, len) in &t.3 {
-            runs.push((st, st + len, k));
-        }
-    }
-    runs.sort_unstable();
-    let by_tag = |label: &str, pages: &[u64]| -> String {
-        if pages.is_empty() {
-            return String::new();
-        }
-        let mut n = vec![0u64; tags.len()];
-        let mut none = 0u64;
-        for &p in pages {
-            let i = runs.partition_point(|r| r.0 <= p);
-            match i.checked_sub(1).map(|i| runs[i]) {
-                Some((_, e, k)) if p < e => n[k] += 1,
-                _ => none += 1,
-            }
-        }
-        let mut order: Vec<usize> = (0..n.len()).filter(|&k| n[k] > 0).collect();
-        order.sort_by(|&a, &b| n[b].cmp(&n[a]));
-        let parts: Vec<String> = order
-            .iter()
-            .take(8)
-            .map(|&k| {
-                let t = &tags[k];
-                let mibs: Vec<u64> = t.3.iter().flat_map(|&(st, len)| (st >> 20)..((st + len) >> 20)).collect();
-                let framed = mibs.iter().filter(|&&m| alloc_entry(m) & 0x1F_FFFF != 0).count();
-                format!("[{}] tag {:#x} ({} units, {} of {} MiBs with frame allocations): {}", t.0, t.1, t.2, framed, mibs.len(), n[k])
-            })
-            .collect();
-        format!("    {label}: {} pages ({} in no tag's units): {}\n", pages.len(), none, parts.join("; "))
-    };
-    by_tag("the extents' misses below their MiB's mark by arena tag", &below)
-        + &by_tag("the extents' misses above their MiB's mark by arena tag", &above)
-        + &pages_by_site("the extents' misses below their MiB's mark by call site", &below)
-        + &pages_by_site("the extents' misses above their MiB's mark by call site", &above)
-}
-
-/// The pages the extents marked anew since the last call (`extents_on`).
-pub fn extents_marked() -> u64 {
-    EXT_NEW.swap(0, Ordering::Relaxed)
-}
-
-/// The arena's bytes allocated since the last title submission marked by page (`extents_on`).
-fn extents_note() {
-    let arena = arena_owner();
-    if arena == 0 || ALLOC.load(Ordering::Relaxed).is_null() {
-        return;
-    }
-    let (lo, hi) = arena_span(arena);
-    if hi <= lo {
-        return;
-    }
-    let mut last = EXT_LAST.lock();
-    let last = last.get_or_insert_with(Default::default);
-    let mut marks = EXT_MARKS.lock();
-    let marks = marks.get_or_insert_with(Default::default);
-    let mut hist = EXT_HIST.lock();
-    let hist = hist.get_or_insert_with(Default::default);
-    let seq = EXT_SEQ.load(Ordering::Relaxed) + 1;
-    for m in (lo >> 20)..(hi >> 20) {
-        let e = alloc_entry(m);
-        let prev = last.get(&m).copied().unwrap_or(0);
-        if e == prev {
-            continue;
-        }
-        last.insert(m, e);
-        if owner(m << 20) != arena {
-            continue;
-        }
-        let hv = hist.entry(m).or_default();
-        if hv.1.len() == 16 {
-            hv.1.pop_front();
-            hv.0 = true;
-        }
-        hv.1.push_back((seq, e));
-        let (h, h0) = (e & 0x1F_FFFF, prev & 0x1F_FFFF);
-        // (The same generation: the mark's advance; a new one: all its mark.)
-        let from = if e >> 32 == prev >> 32 && h >= h0 { h0 } else { 0 };
-        for p in ((m << 20) + from) >> 12..((m << 20) + h + 0xFFF) >> 12 {
-            if marks.insert(p) {
-                EXT_NEW.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-    EXT_SEQ.store(seq, Ordering::Release);
-}
-
-/// A take against the extents (`extents_on`; pages by number): of the arena's pages it copies for
-/// a write since their last copy (`written`, sorted), those the extents marked and those they
-/// missed; of the arena's pages its ranges read and it leaves, those the extents marked; its first
-/// copies in the arena; the missed pages below their MiB's allocation mark, those of them whose
-/// MiB's entry is as at the last submission, those above the mark, those of them in a MiB the
-/// frame allocators never allocated in. The marks of the pages it copies are taken. With `note`
-/// (the extents' note at the title's hand-over of the take's submission, 0 unknown), the pages
-/// its ranges read that were allocated at that note in a MiB started again since (its data
-/// reused, or a later allocation of that generation reached), of them copied and those a take
-/// range's first page; those not allocated at that note (reached past their data), of them
-/// copied; those whose MiB's entry at that note is no longer kept.
-pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)], note: u64) -> [u64; 18] {
-    let mut out = [0u64; 18];
-    let arena = arena_owner();
-    if arena == 0 {
-        return out;
-    }
-    let mut all: Vec<u64> = copied.to_vec();
-    all.sort_unstable();
-    all.dedup();
-    let mut read: Vec<u64> = Vec::new();
-    for &(p0, p1) in ranges {
-        read.extend(p0..p1.min(p0 + 65536));
-    }
-    read.sort_unstable();
-    read.dedup();
-    let mut starts: Vec<u64> = ranges.iter().map(|r| r.0).collect();
-    starts.sort_unstable();
-    // (The table's entries at the last submission locked before the marks, as `extents_note`
-    // takes them: the other order deadlocked the title's submission against a take.)
-    let last = EXT_LAST.lock();
-    let mut g = EXT_MARKS.lock();
-    let m = g.get_or_insert_with(Default::default);
-    let own = EXT_OWN.lock();
-    let hist = EXT_HIST.lock();
-    let mut miss: [Vec<u64>; 2] = Default::default();
-    for p in read {
-        if owner(p << 12) != arena {
-            continue;
-        }
-        // (A page in an allocation made after the last submission: no submitted command's data,
-        // so a take of it reads memory the title has reused since, or reaches past its data.)
-        let (e, l) = (alloc_entry(p >> 8), last.as_ref().and_then(|l| l.get(&(p >> 8)).copied()).unwrap_or(0));
-        let (off, h, h0) = ((p << 12) & 0xF_FFFF, e & 0x1F_FFFF, l & 0x1F_FFFF);
-        if if e >> 32 != l >> 32 { off < h } else { off >= h0 && off < h } {
-            out[10] += 1;
-            if all.binary_search(&p).is_ok() {
-                out[11] += 1;
-            }
-        }
-        // (Against the table at the take's own submission: a page allocated then in a MiB started
-        // again since held its data, reused since, or lies past it in a later allocation of
-        // that generation; a page not allocated then lies past its data.)
-        if note != 0 {
-            let at = match hist.as_ref().and_then(|h| h.get(&(p >> 8))) {
-                None => Some(0),
-                Some((cut, v)) => match v.iter().rev().find(|x| x.0 <= note) {
-                    Some(x) => Some(x.1),
-                    None if *cut => None,
-                    None => Some(0),
-                },
-            };
-            let cp = u64::from(all.binary_search(&p).is_ok());
-            match at {
-                None => out[17] += 1,
-                Some(es) if off < (es & 0x1F_FFFF) => {
-                    if e >> 32 != es >> 32 {
-                        out[12] += 1;
-                        out[13] += cp;
-                        out[14] += u64::from(starts.binary_search(&p).is_ok());
-                    }
-                }
-                Some(_) => {
-                    out[15] += 1;
-                    out[16] += cp;
-                }
-            }
-        }
-        if all.binary_search(&p).is_ok() {
-            let marked = m.remove(&p);
-            if written.binary_search(&p).is_ok() {
-                out[if marked { 0 } else { 1 }] += 1;
-                if !marked {
-                    let e = alloc_entry(p >> 8);
-                    miss[usize::from(!arena_allocated(p << 12))].push(p << 12);
-                    if own.as_ref().is_some_and(|o| o.contains(&p)) {
-                        out[if arena_allocated(p << 12) { 8 } else { 9 }] += 1;
-                    }
-                    if arena_allocated(p << 12) {
-                        out[4] += 1;
-                        if last.as_ref().and_then(|l| l.get(&(p >> 8)).copied()) == Some(e) {
-                            out[5] += 1;
-                        }
-                    } else {
-                        out[6] += 1;
-                        if e == 0 {
-                            out[7] += 1;
-                        }
-                    }
-                }
-            } else {
-                out[3] += 1;
-            }
-        } else if m.contains(&p) {
-            out[2] += 1;
-        }
-    }
-    if !miss[0].is_empty() || !miss[1].is_empty() {
-        let mut g = EXT_MISSED.lock();
-        for k in 0..2 {
-            let room = (1usize << 16).saturating_sub(g[k].len());
-            g[k].extend(miss[k].iter().take(room));
-        }
-    }
-    out
-}
-
 /// For the status report.
 pub fn status() -> String {
     if BASE.load(Ordering::Relaxed) == 0 {
@@ -984,7 +684,24 @@ pub fn status() -> String {
     let tags: Vec<String> = arena_tags().iter().map(|(i, tag, n, runs)| format!("[{i}] tag {tag:#x}: {n} units in {} runs", runs.len())).collect();
     s += &format!("    engine GPU arena tags: {}
 ", tags.join(", "));
-    s += &frame_alloc_lines();
+    if census_on() {
+        let fas = FRAME_ALLOCS.lock().clone();
+        let arena = GPU_ARENA.load(Ordering::Relaxed);
+        let flips = crate::gpu::FRAMES.load(Ordering::Relaxed).max(1) as f64;
+        let a: Vec<u64> = ADV.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+        s += &format!(
+            "    engine frame allocators: {} registered ({} on the GPU arena); at {:.1} submissions a flip their cursors advanced {:.2} MiB a flip in place, {:.1} chunk switches a flip (old chunks' rests {:.2} MiB)
+",
+            fas.len(),
+            fas.iter().filter(|x| x.1 == arena).count(),
+            a[3] as f64 / flips,
+            a[0] as f64 / flips / 1048576.0,
+            a[1] as f64 / flips,
+            a[2] as f64 / flips / 1048576.0
+        );
+        s += &format!("    engine allocation table against the cursors: {} compared, {} past their MiB's high-water mark (largest by {:#x}), {} behind it
+", a[7], a[4], a[5], a[6]);
+    }
     s + &census_line() + &bound_line()
 }
 
@@ -1198,7 +915,14 @@ fn arena_scan_census() {
     if arena == 0 || ALLOC.load(Ordering::Relaxed).is_null() {
         return;
     }
-    let (lo, hi) = arena_span(arena);
+    let (lo, hi) = {
+        let mut g = ARENA_SPAN.lock();
+        if g.0.is_none_or(|t| t.elapsed().as_secs() >= 2) {
+            let (l, h) = census().into_iter().find(|x| x.0 == arena).map_or((0, 0), |x| (x.2, x.3));
+            *g = (Some(std::time::Instant::now()), l, h);
+        }
+        (g.1, g.2)
+    };
     if hi <= lo {
         return;
     }
@@ -1369,7 +1093,7 @@ pub fn reset() {
             x.store(0, Ordering::Relaxed);
         }
     }
-    for x in UNB_STATS.iter().chain(ARENA_FREES.iter()).chain(REC_STATS.iter()).chain(SCAN.iter()).chain(ADV.iter()) {
+    for x in UNB_STATS.iter().chain(ARENA_FREES.iter()).chain(REC_STATS.iter()).chain(SCAN.iter()) {
         x.store(0, Ordering::Relaxed);
     }
     *BY_TAG.lock() = None;
@@ -1384,35 +1108,9 @@ pub fn reset() {
     STATS_FLIP0.store(f, Ordering::Relaxed);
 }
 
-/// The frame allocators' cursors at title submissions (`on_submit`, the census): their advance
-/// a flip and the allocation table checked against them; empty without the census.
-fn frame_alloc_lines() -> String {
-    if !census_on() {
-        return String::new();
-    }
-    let mut s = String::new();
-    let fas = FRAME_ALLOCS.lock().clone();
-    let arena = GPU_ARENA.load(Ordering::Relaxed);
-    let flips = crate::gpu::FRAMES.load(Ordering::Relaxed).saturating_sub(STATS_FLIP0.load(Ordering::Relaxed)).max(1) as f64;
-    let a: Vec<u64> = ADV.iter().map(|x| x.load(Ordering::Relaxed)).collect();
-    s += &format!(
-        "    engine frame allocators: {} registered ({} on the GPU arena); at {:.1} submissions a flip their cursors advanced {:.2} MiB a flip in place, {:.1} chunk switches a flip (old chunks' rests {:.2} MiB)
-",
-        fas.len(),
-        fas.iter().filter(|x| x.1 == arena).count(),
-        a[3] as f64 / flips,
-        a[0] as f64 / flips / 1048576.0,
-        a[1] as f64 / flips,
-        a[2] as f64 / flips / 1048576.0
-    );
-    s += &format!("    engine allocation table against the cursors: {} compared, {} past their MiB's high-water mark (largest by {:#x}), {} behind it
-", a[7], a[4], a[5], a[6]);
-    s
-}
-
 /// `engine report` (control): the census and the bounds' line.
 pub fn report() -> String {
-    frame_alloc_lines() + &census_line() + &bound_line() + &scan_line() + &crate::gpu::fe2::hot_by_owner(2) + &crate::gpu::fe2::hot_by_owner(16) + &alloc_census_lines() + &heap_census_lines() + &rb_census_line() + &hold_recs_line() + &wb_sites_line()
+    census_line() + &bound_line() + &scan_line() + &crate::gpu::fe2::hot_by_owner(2) + &crate::gpu::fe2::hot_by_owner(16) + &alloc_census_lines() + &heap_census_lines() + &rb_census_line() + &hold_recs_line() + &wb_sites_line()
 }
 
 /// The allocation table's and the bounds' status line (per flip).
@@ -1592,11 +1290,6 @@ fn alloc_census_lines() -> String {
 /// more passes after their last allocation or write) by the call site of the
 /// latest allocation holding them (`DS_ALLOC_CENSUS`'s log; "" without it).
 pub fn late_writes_by_site(pages: &[u64]) -> String {
-    pages_by_site("arena late writes by call site", pages)
-}
-
-/// Arena pages by the call site of the latest logged allocation holding them, one line.
-fn pages_by_site(label: &str, pages: &[u64]) -> String {
     if !alloc_census_on() || pages.is_empty() {
         return String::new();
     }
@@ -1623,7 +1316,7 @@ fn pages_by_site(label: &str, pages: &[u64]) -> String {
     order.sort_by(|&a, &b| n[b].cmp(&n[a]));
     let site = |i: usize| format!("[frame allocator {:#x}] {}", c.sites[i][4], c.sites[i][..4].iter().filter(|&&a| a != 0).map(|&a| eboot_off(a)).collect::<Vec<_>>().join(" <- "));
     format!(
-        "    {label}: {} pages ({} in no logged allocation), {} sites: {}\n",
+        "    arena late writes by call site: {} pages ({} in no logged allocation), {} sites: {}\n",
         pages.len(),
         none,
         order.len(),

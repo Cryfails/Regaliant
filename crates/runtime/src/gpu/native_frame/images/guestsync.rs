@@ -968,6 +968,11 @@ mod tests {
                     s.ledger.record_levels(BASE, 0, mips - 1, (0, layers));
                 }
                 let all = GuestRange { base: BASE, len: total };
+                // A buffer write newer than the image's over the middle of layer 0 (a recorded image write only): the sync leaves those bytes alone.
+                let kept = (source == 0).then(|| (ss / 4, ss / 2));
+                if let Some((lo, hi)) = kept {
+                    dev.w.add(BASE + lo, BASE + hi);
+                }
                 assert!(s.guest_sync_owed_of(&dev, all), "{name} source {source}: the image is newest");
                 let mut sink = Sink;
                 let n = s.sync_to_arena_of(&mut Io { arena: &dev, rec: &mut rec, holes: &mut sink }, all).unwrap_or_else(|e| panic!("{name} source {source}: {e}"));
@@ -977,6 +982,9 @@ mod tests {
                 for ((mip, layer), t) in &tight {
                     layout.tile_mip(t, *mip as usize, *layer, &mut want[..(*layer as usize + 1) * ss as usize]).expect("tile_mip");
                     compared += t.len() as u64;
+                }
+                if let Some((lo, hi)) = kept {
+                    want[lo as usize..hi as usize].copy_from_slice(&pattern[lo as usize..hi as usize]);
                 }
                 let got = unsafe { std::slice::from_raw_parts(ap, want.len()) };
                 assert!(got == &want[..], "{name} source {source}: the synced bytes differ from tile_mip at byte {:?}", got.iter().zip(&want).position(|(a, b)| a != b));

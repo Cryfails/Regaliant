@@ -15,7 +15,7 @@
 //! game dispatched is found here under the hash its dispatches carry). An object no slot pairs with a code address, or whose code
 //! is outside the image, is named `eboot_object_unresolved`; nothing is guessed from the code's neighbours.
 
-use super::wholeset::{RawStage, BUNDLE_COMPUTE};
+use super::wholeset::{RawStage, BUNDLE_COMPUTE, BUNDLE_PIXEL, BUNDLE_VERTEX};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -38,6 +38,8 @@ pub(super) struct EbootProgram {
 #[derive(Default)]
 pub(super) struct EbootSet {
     pub programs: Vec<EbootProgram>,
+    /// The vertex and pixel objects the same layout resolves (the cover verb names them; the store builds no pair from them).
+    pub graphics: Vec<EbootProgram>,
     /// Compute objects by the name they were not resolved with (`eboot_object_unresolved`).
     pub unresolved: u32,
     /// Shader objects of the executable that are not compute (vertex, pixel): counted, not built by this verb.
@@ -66,42 +68,131 @@ fn object_extent(image: &[u8], at: u64) -> Option<(u32, u32, u8)> {
     ((0x60..=64 * 1024).contains(&header) && (4..=256 * 1024).contains(&code)).then_some((header, code, stage))
 }
 
+/// The code of a packed shader table is laid out one object after the next, each code starting at the next multiple of this.
+const CODE_ALIGN: u64 = 0x100;
+
 /// The compute programs of an image whose pointer slots are `slots` (slot address, the value its relocation writes), and the
 /// counts of what did not resolve. The image is the loaded executable: segments at their virtual addresses, relocations applied.
+///
+/// Every shader object the image holds is found by its own header (not only those a slot names). An object a slot pairs with a
+/// code address (the next slot) is an anchor. The game also keeps its built-in shaders as a packed table: the objects follow one
+/// another in memory, their codes follow one another in a code area, each at the next `CODE_ALIGN` after the previous code's end,
+/// and only some objects have a slot of their own. A run of objects that follow each other is therefore read as one table only
+/// where the data itself shows the layout: the first object of the run must be an anchor, and every later anchor of the run must
+/// sit exactly where the layout puts it. An anchor that does not leaves the objects since the previous anchor unresolved, and the
+/// run starts again at that anchor. Objects after the run's last anchor have no anchor to check them, so they are taken only
+/// when the run had a later anchor check at all and no anchor of it failed. Anything else is `eboot_object_unresolved`.
 pub(super) fn find_programs(image: &[u8], slots: &BTreeMap<u64, u64>) -> EbootSet {
     let mut set = EbootSet::default();
-    let mut seen: BTreeMap<(u64, u64), ()> = BTreeMap::new();
-    // Every object the image holds, by address: a compute object a slot does not pair is unresolved, not skipped.
-    let mut objects: BTreeMap<u64, u8> = BTreeMap::new();
+    // Every object the image holds, by address: (header size, code size, stage).
+    let mut objects: BTreeMap<u64, (u32, u32, u8)> = BTreeMap::new();
+    let mut at = 0usize;
+    while at + 8 <= image.len() {
+        if image[at..at + 4] == MAGIC.to_le_bytes() {
+            if let Some(extent) = object_extent(image, at as u64) {
+                objects.insert(at as u64, extent);
+            }
+        }
+        at += 4;
+    }
+    // The codes the slots pair with each object.
+    let mut anchors: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for (&slot, &value) in slots {
-        let _ = slot;
-        if let Some((_, _, stage)) = object_extent(image, value) {
-            objects.insert(value, stage);
+        if objects.contains_key(&value) {
+            if let Some(&code_at) = slots.get(&(slot + 8)) {
+                let list = anchors.entry(value).or_default();
+                if !list.contains(&code_at) {
+                    list.push(code_at);
+                }
+            }
         }
     }
-    let mut resolved: BTreeMap<u64, bool> = BTreeMap::new();
-    for (&slot, &object_at) in slots {
-        let Some((header, code_size, stage)) = object_extent(image, object_at) else { continue };
+    // The objects that follow each other, in order.
+    let addrs: Vec<u64> = objects.keys().copied().collect();
+    let mut resolved: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut i = 0;
+    while i < addrs.len() {
+        let mut run = vec![addrs[i]];
+        while let Some(&next) = addrs.get(i + run.len()) {
+            let last = *run.last().unwrap();
+            if next != last + u64::from(objects[&last].0) {
+                break;
+            }
+            run.push(next);
+        }
+        i += run.len();
+        // Walk the run: `pending` are the objects since the last anchor, with the code the layout gives each.
+        let mut pending: Vec<(u64, u64)> = Vec::new();
+        let mut cursor: Option<u64> = None;
+        let (mut checked, mut failed) = (false, false);
+        for &obj in &run {
+            let size = objects[&obj].1;
+            let list = anchors.get(&obj).map(Vec::as_slice).unwrap_or(&[]);
+            let code_at = match (cursor, list) {
+                (Some(want), [_, ..]) if list.contains(&want) => {
+                    checked = true;
+                    for (o, c) in pending.drain(..) {
+                        resolved.insert(o, c);
+                    }
+                    resolved.insert(obj, want);
+                    want
+                }
+                (Some(_), [one]) => {
+                    failed = true;
+                    pending.clear();
+                    resolved.insert(obj, *one);
+                    *one
+                }
+                (None, [one]) => {
+                    resolved.insert(obj, *one);
+                    *one
+                }
+                (_, [_, _, ..]) => {
+                    // An object two slots pair with different codes: the layout cannot say which; the run starts again after it.
+                    failed = true;
+                    pending.clear();
+                    cursor = None;
+                    continue;
+                }
+                (Some(want), []) => {
+                    pending.push((obj, want));
+                    want
+                }
+                (None, []) => continue,
+            };
+            cursor = Some((code_at + u64::from(size) + CODE_ALIGN - 1) & !(CODE_ALIGN - 1));
+        }
+        if checked && !failed {
+            for (o, c) in pending.drain(..) {
+                resolved.insert(o, c);
+            }
+        }
+    }
+    for (&obj, &(header, code_size, stage)) in &objects {
+        let kind = match stage {
+            0 => BUNDLE_COMPUTE,
+            1 => BUNDLE_PIXEL,
+            2 => BUNDLE_VERTEX,
+            _ => {
+                set.graphics_objects += 1;
+                continue;
+            }
+        };
         if stage != 0 {
-            continue;
-        }
-        let Some(&code_at) = slots.get(&(slot + 8)) else { continue };
-        let (Some(object), Some(code)) = (
-            usize::try_from(object_at).ok().and_then(|a| image.get(a..a.checked_add(header as usize)?)),
-            usize::try_from(code_at).ok().and_then(|a| image.get(a..a.checked_add(code_size as usize)?)),
-        ) else { continue };
-        if seen.insert((object_at, code_at), ()).is_some() {
-            continue;
-        }
-        resolved.insert(object_at, true);
-        set.programs.push(EbootProgram { object_at, code_at, raw: RawStage { kind: BUNDLE_COMPUTE, code: code.to_vec(), object: object.to_vec() } });
-    }
-    for (&at, &stage) in &objects {
-        if stage == 0 {
-            set.unresolved += u32::from(!resolved.contains_key(&at));
-        } else {
             set.graphics_objects += 1;
         }
+        let Some(&code_at) = resolved.get(&obj) else {
+            set.unresolved += u32::from(stage == 0);
+            continue;
+        };
+        let object = usize::try_from(obj).ok().and_then(|a| image.get(a..a.checked_add(header as usize)?));
+        let code = usize::try_from(code_at).ok().and_then(|a| image.get(a..a.checked_add(code_size as usize)?));
+        let (Some(object), Some(code)) = (object, code) else {
+            set.unresolved += u32::from(stage == 0);
+            continue;
+        };
+        let program = EbootProgram { object_at: obj, code_at, raw: RawStage { kind, code: code.to_vec(), object: object.to_vec() } };
+        if stage == 0 { set.programs.push(program) } else { set.graphics.push(program) }
     }
     set.programs.sort_by_key(|p| p.object_at);
     set
@@ -209,6 +300,49 @@ mod tests {
         let slots: BTreeMap<u64, u64> = [(0x1000, 0x100), (0x1008, 0xff_0000), (0x1010, 0x400), (0x1018, 0x800)].into();
         let set = find_programs(&image, &slots);
         assert_eq!((set.programs.len(), set.unresolved, set.graphics_objects), (0, 1, 1));
+    }
+
+    /// Four objects that follow each other (codes of 4, 0x108, 4 and 4 bytes) and the slots that pair `anchored` of them with the code
+    /// address the slot table states for it.
+    fn packed(anchors: &[(usize, u64)]) -> EbootSet {
+        let mut image = vec![0u8; 0x8000];
+        let sizes = [4u32, 0x108, 4, 4];
+        let mut at = 0x1000usize;
+        let mut starts = Vec::new();
+        for (i, &size) in sizes.iter().enumerate() {
+            let o = object(size, 0x90 + i as u32);
+            starts.push(at as u64);
+            image[at..at + o.len()].copy_from_slice(&o);
+            at += o.len();
+        }
+        let mut slots = BTreeMap::new();
+        for (n, &(index, code)) in anchors.iter().enumerate() {
+            let slot = 0x6000 + 0x20 * n as u64;
+            slots.insert(slot, starts[index]);
+            slots.insert(slot + 8, code);
+        }
+        find_programs(&image, &slots)
+    }
+
+    #[test]
+    fn a_packed_table_takes_the_codes_the_layout_gives_where_every_anchor_agrees() {
+        // Object 0 at 0x2000 ends 0x2004, so object 1 sits at 0x2100 (it ends 0x2208) and object 2 at 0x2300: the anchor on 2 agrees.
+        let set = packed(&[(0, 0x2000), (2, 0x2300)]);
+        let at: Vec<(u64, u64)> = set.programs.iter().map(|p| (p.object_at, p.code_at)).collect();
+        assert_eq!((set.unresolved, at), (0, vec![(0x1000, 0x2000), (0x1090, 0x2100), (0x1120, 0x2300), (0x11b0, 0x2400)]));
+    }
+
+    #[test]
+    fn an_anchor_the_layout_does_not_reach_leaves_the_objects_since_the_last_anchor_and_after_the_run_open() {
+        let set = packed(&[(0, 0x2000), (2, 0x2400)]);
+        let at: Vec<u64> = set.programs.iter().map(|p| p.object_at).collect();
+        assert_eq!((set.unresolved, at), (2, vec![0x1000, 0x1120]));
+        // With no second anchor nothing checks the layout: the unpaired objects stay named.
+        let set = packed(&[(0, 0x2000)]);
+        assert_eq!((set.unresolved, set.programs.len()), (3, 1));
+        // An unpaired first object has no code to start from.
+        let set = packed(&[(1, 0x2100)]);
+        assert_eq!((set.unresolved, set.programs.len()), (3, 1));
     }
 
     #[test]

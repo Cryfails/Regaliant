@@ -377,6 +377,11 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
     for e in &all {
         *stage_hashes.entry(e.stage.code_hash).or_default() += 1;
     }
+    // The vertex and pixel objects of the executable (the same table layout as its compute ones): found, not built by the store (it
+    // lists no graphics pair of them; named `eboot_graphics_not_built`).
+    let eboot_graphics: BTreeSet<u64> = super::ebootset::read(game).graphics.iter().filter_map(|p| wholeset::Stage::from_raw(&p.raw).ok()).map(|s| s.code_hash).collect();
+    println!("A7 COVER_EBOOT_GRAPHICS stages={} also_in_files={} (found by the executable's table layout; the store builds no graphics pair of them: `eboot_graphics_not_built`)",
+        eboot_graphics.len(), eboot_graphics.iter().filter(|h| stage_hashes.contains_key(h)).count());
 
     // The open items of the gate, with numbers.
     {
@@ -434,7 +439,7 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
             g.compute.len(), counts(&c_tally), counts(&c_named));
         let mut s_tally: BTreeMap<String, u32> = BTreeMap::new();
         for (&hash, sources) in &g.stages {
-            let class = if stage_hashes.contains_key(&hash) { "file" } else {
+            let class = if stage_hashes.contains_key(&hash) { "file" } else if eboot_graphics.contains(&hash) { "eboot_graphics_not_built" } else {
                 not_found += 1;
                 println!("A7 COVER_NOT_FOUND group={name} kind=graphics_stage code={hash:016x} sources=[{}]", sources.iter().take(4).cloned().collect::<Vec<_>>().join(","));
                 "not_found"
@@ -452,6 +457,7 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
                     println!("A7 COVER_NOT_FOUND group={name} kind=graphics_pair vs={:016x} ps={:016x} sources=[{}] (both stages are in the files; no listed pair holds them)", key.0, key.1, sources.iter().take(4).cloned().collect::<Vec<_>>().join(","));
                     "pair_not_listed".to_owned()
                 }
+                None if eboot_graphics.contains(&key.0) || eboot_graphics.contains(&key.1) => "eboot_graphics_not_built".to_owned(),
                 None => "stage_not_found".to_owned(),
             };
             *p_tally.entry(class).or_default() += 1;

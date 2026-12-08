@@ -64,6 +64,13 @@ pub mod name {
     pub const READBACK_WAIT_TIMEOUT: &str = "readback_wait_timeout";
     /// A CP operation behind recorded GPU work could not be put in the stream.
     pub const CP_NOT_RECORDED: &str = "live_cp_not_recorded";
+    /// The game's CPU read GPU output whose newest writer was refused or skipped (a word book note no later native write cut), or may have
+    /// been (an unknown writer raised since the last flip): the read is a STOP and the game is handed no value.
+    pub const CPU_READ_OF_UNRUN_OUTPUT: &str = "cpu_read_of_unrun_output";
+    /// The detail `cpu_read_of_unrun_output` carries when the writer is an unknown one.
+    pub const UNKNOWN_WRITER: &str = "unknown_writer";
+    /// A hook's catch-up did not finish: a queue's reader had not taken every submission the game made before the read, within `gpu_stall`.
+    pub const READBACK_READER_BEHIND: &str = "readback_reader_behind";
 }
 
 /// The shader store root (`DS_NATIVE_STORE`): live consumers are installed only when it is set to a non-empty value.
@@ -224,6 +231,26 @@ pub struct LiveArena {
     pub(crate) mem: Mutex<Mem>,
     /// The engine's images across queues (`imagelife`): which are made, their home layout, which queue used them last.
     life: ImageLife,
+    /// What the unrun book says of a word, for the waits and the CPU hooks (leaf lock; never read under the world lock). Shared with
+    /// `LiveShared`, which feeds it.
+    pub(crate) words: Arc<super::wordbook::WordBook>,
+    /// Native writes recorded since the last `feed` (guest ranges), kept only while the word book holds a note: the call that fed the book
+    /// cuts the notes they cover (`WordBook::cut_written`). Leaf lock.
+    fresh: Mutex<Vec<(u64, u64)>>,
+    fresh_any: std::sync::atomic::AtomicBool,
+    /// The one range a hook keeps a cached verdict for (`watch`).
+    watched: Watch,
+}
+
+/// A range whose native writes are counted for a cached hook verdict: `seq` is even while the range is stable and grows by 2 with every native
+/// write that meets it; a change of the range makes it odd while it is made and even after. A verdict made at one value of `seq` holds only
+/// while `seq` is that value.
+#[derive(Default)]
+struct Watch {
+    reg: Mutex<()>,
+    seq: AtomicU64,
+    start: AtomicU64,
+    len: AtomicU64,
 }
 
 impl LiveArena {
@@ -233,7 +260,62 @@ impl LiveArena {
             let p = progress.clone();
             crate::heapprobe::set_progress(Box::new(move |s| p.done(s)));
         }
-        LiveArena { host, win, progress, mem: Mutex::new(Mem::default()), life: ImageLife::new() }
+        LiveArena {
+            host,
+            win,
+            progress,
+            mem: Mutex::new(Mem::default()),
+            life: ImageLife::new(),
+            words: Arc::new(Default::default()),
+            fresh: Mutex::new(Vec::new()),
+            fresh_any: std::sync::atomic::AtomicBool::new(false),
+            watched: Watch::default(),
+        }
+    }
+
+    /// Watches `[start, start + len)` for the cached verdict of a hook and returns the watch's sequence (even): while it stays the
+    /// value returned, no native write was recorded over the range since. Asking again for the same range costs three loads; another
+    /// range takes the watch over (a lock, and the sequence changes, so a verdict of the earlier range is no longer held).
+    pub fn watch(&self, start: u64, len: u64) -> u64 {
+        let w = &self.watched;
+        let s = w.seq.load(Ordering::Acquire);
+        if s & 1 == 0 && w.start.load(Ordering::Relaxed) == start && w.len.load(Ordering::Relaxed) == len && len != 0 {
+            return s;
+        }
+        let _g = w.reg.lock();
+        w.seq.fetch_add(1, Ordering::AcqRel);
+        w.start.store(start, Ordering::Relaxed);
+        w.len.store(len, Ordering::Relaxed);
+        w.seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The watch's sequence now (see `watch`).
+    pub fn watch_seq(&self) -> u64 {
+        self.watched.seq.load(Ordering::Acquire)
+    }
+
+    /// Native work wrote `[start, end)`: counted for the watched range's verdict, and kept for the next `feed` while a note could be cut by
+    /// it (one load of the word book's flag otherwise).
+    fn note_native(&self, start: u64, end: u64) {
+        let (ws, wl) = (self.watched.start.load(Ordering::Relaxed), self.watched.len.load(Ordering::Relaxed));
+        if wl != 0 && start < ws.saturating_add(wl) && ws < end {
+            self.watched.seq.fetch_add(2, Ordering::AcqRel);
+        }
+        if self.words.has_notes() {
+            let mut f = self.fresh.lock();
+            f.push((start, end));
+            self.fresh_any.store(true, Ordering::Release);
+        }
+    }
+
+    /// The native writes since the last take (nothing, with no lock, when there are none).
+    fn take_fresh(&self) -> Vec<(u64, u64)> {
+        if !self.fresh_any.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut f = self.fresh.lock();
+        self.fresh_any.store(false, Ordering::Release);
+        std::mem::take(&mut *f)
     }
 
     /// The engine's images across queues.
@@ -258,6 +340,7 @@ impl LiveArena {
             // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
             crate::heapprobe::gpu_write(r.base, r.base.saturating_add(r.len), slot, kind, value);
             self.mem.lock().note_gpu(r, slot, value);
+            self.note_native(r.base, r.base.saturating_add(r.len));
         }
     }
 
@@ -270,6 +353,9 @@ impl LiveArena {
         // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
         crate::heapprobe::cp_words(words, slot, batch);
         self.mem.lock().note_cp(words, slot, batch);
+        for &(addr, _) in words {
+            self.note_native(addr & !3, (addr & !3) + 4);
+        }
     }
 
     /// The pending writers of a range: (queue slot, batch value).
@@ -788,13 +874,23 @@ impl HoleLog {
     }
 }
 
-/// The seam's hole sink of a queue's consumers.
-pub struct LiveHoles(Arc<Mutex<HoleLog>>);
+/// The seam's hole sink of a queue's consumers (one per consumer call): the queue's hole log, and the first hole the call raised
+/// (its name and detail: what the refused-command ring keeps of the command).
+pub struct LiveHoles(Arc<Mutex<HoleLog>>, Option<(String, Option<u32>)>);
+
+impl LiveHoles {
+    fn new(log: Arc<Mutex<HoleLog>>) -> LiveHoles {
+        LiveHoles(log, None)
+    }
+}
 
 impl HoleSink for LiveHoles {
     fn hole(&mut self, h: Hole) {
         if HOLE_LINES.fetch_add(1, Ordering::Relaxed) < HOLE_LINES_MAX {
             crate::info!("NFRAME LIVE {h}");
+        }
+        if self.1.is_none() {
+            self.1 = Some((h.name.clone(), h.detail));
         }
         self.0.lock().note(intern(&h.name), 1);
     }
@@ -829,10 +925,12 @@ struct Inner {
 }
 
 /// The part of the unrun book already copied to the word book: the log's length and the unknown count.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Fed {
     log: usize,
     unknown: u64,
+    /// The unrun book's causes of its unknown writers as of the last feed: the one that grew is the cause of the call's raise.
+    why: BTreeMap<&'static str, u64>,
 }
 
 /// `Inner` holds trait objects of lanes that are not `Send`. Every touch of it is under the shared mutex, so it is never
@@ -848,8 +946,88 @@ pub struct LiveShared {
     inner: Mutex<Guarded>,
     /// The epochs the bindless table's slots are recycled by (`Epochs`).
     epochs: Mutex<Epochs>,
-    /// What the unrun book says of a word, for the waits (leaf lock; never read under the world lock).
-    words: super::wordbook::WordBook,
+    /// What the unrun book says of a word, for the waits and the hooks (leaf lock; never read under the world lock). The arena's.
+    words: Arc<super::wordbook::WordBook>,
+    /// The refused and skipped commands that made notes, by record sequence: what a STOP names (leaf lock, never held across a call).
+    ring: Mutex<RefusedRing>,
+}
+
+/// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
+#[derive(Clone, Copy)]
+struct Fed2 {
+    stamp: u64,
+    cause: Option<&'static str>,
+}
+
+/// One command the engine refused or skipped, with what a STOP line says of it.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    /// The queue's spine slot, and the game queue id and packet counter of the command (`At`); a CP operation has no command
+    /// (`Unrun::NO_CMD`), its queue id is `CP_QUEUE`.
+    pub slot: usize,
+    pub queue: u32,
+    pub seq: u64,
+    pub packet: u64,
+    /// The registered content hash of the dispatch's program (0: none, a draw or a CP operation).
+    pub program: u64,
+    /// The refusal's name (the first hole the command raised), and its detail (the first command that noted a write of what it read).
+    pub name: String,
+    pub detail: Option<u32>,
+}
+
+/// The queue id a CP operation's ring entry carries (not a game queue).
+const CP_QUEUE: u32 = u32::MAX - 1;
+/// Most refused commands kept; the oldest go first.
+const RING_CAP: usize = 1 << 16;
+
+/// The refused commands that made notes on the word book, by the record sequence of the note and by (queue slot, command number).
+#[derive(Default)]
+pub struct RefusedRing {
+    by_rseq: BTreeMap<u64, Refused>,
+    by_cmd: HashMap<(usize, u64), u64>,
+}
+
+impl RefusedRing {
+    pub fn put(&mut self, rseq: u64, r: Refused) {
+        if self.by_rseq.len() >= RING_CAP {
+            if let Some((old, o)) = self.by_rseq.pop_first() {
+                if self.by_cmd.get(&(o.slot, o.seq)) == Some(&old) {
+                    self.by_cmd.remove(&(o.slot, o.seq));
+                }
+            }
+        }
+        self.by_cmd.insert((r.slot, r.seq), rseq);
+        self.by_rseq.insert(rseq, r);
+    }
+
+    pub fn get(&self, rseq: u64) -> Option<&Refused> {
+        self.by_rseq.get(&rseq)
+    }
+
+    /// The command a refusal leads back to: a refusal that read what an earlier refused command wrote (`unrun_writer_read`, its
+    /// detail the first command that noted a write of the range) is followed to that command, until one has a refusal of its own.
+    /// (Number of steps taken, the root.) A detail that names no command in the ring ends the chain at the command that carries it.
+    pub fn root<'a>(&'a self, r: &'a Refused) -> (usize, &'a Refused) {
+        let mut cur = r;
+        let mut steps = 0;
+        while steps < 32 && cur.name == super::compute::refusal::UNRUN_WRITER_READ {
+            // (The live engine numbers a command by its queue's packet number alone: the same queue's command first, else any queue's. A
+            // search of the map is for a STOP, once.)
+            let Some(next) = cur.detail.and_then(|d| {
+                let d = u64::from(d);
+                let rs = self.by_cmd.get(&(cur.slot, d)).or_else(|| self.by_cmd.iter().find(|e| e.0.1 == d).map(|e| e.1));
+                rs.and_then(|rs| self.by_rseq.get(rs))
+            }) else {
+                break;
+            };
+            if std::ptr::eq(next, cur) {
+                break;
+            }
+            cur = next;
+            steps += 1;
+        }
+        (steps, cur)
+    }
 }
 
 /// Epochs of a live engine, the live form of the replay's frames for the bindless table (`bindless::Slots`): a slot a released surface
@@ -941,7 +1119,8 @@ static COPY_WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, draw: Box<dyn DrawSkip>) -> Arc<LiveShared> {
-        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words: Default::default() })
+        let words = arena.words.clone();
+        Arc::new(LiveShared { arena, shaders, inner: Mutex::new(Guarded(Inner { images, unrun: Unrun::default(), draw, fed: Fed::default() })), epochs: Mutex::new(Epochs::default()), words, ring: Mutex::new(RefusedRing::default()) })
     }
 
     /// The world lock for one command: a try first (the common case, no clock read), the wait timed when another queue holds it.
@@ -990,18 +1169,61 @@ impl LiveShared {
     /// After a consumer call of queue `slot`, the world lock held: copies what the call added to the unrun book (ranges a refused or
     /// skipped command would have written, a command that may have written anywhere) to the word book, stamped with the next record
     /// sequence. A call that added nothing costs two compares; a note costs a stamp and one insert under the word book's leaf lock.
-    fn feed(&self, g: &mut Guarded, slot: usize, spine: &Spine) {
+    ///
+    /// Native writes the arena was told of since the last feed cut the older notes over their ranges first (`WordBook::cut_written`, the
+    /// newest writer of those bytes is a native one); this call's own notes, stamped by the same number, stay. With no note in the book
+    /// and no native write pending a call costs what it did: two compares and a relaxed load.
+    ///
+    /// Returns the stamp when the call added a note or an unknown writer (what the refused-command ring is keyed by).
+    fn feed(&self, g: &mut Guarded, slot: usize, spine: &Spine) -> Option<Fed2> {
+        let fresh = self.arena.take_fresh();
         let Inner { unrun, fed, .. } = &mut g.0;
-        if unrun.log.len() == fed.log && unrun.unknown == fed.unknown {
-            return;
+        let added = unrun.log.len() != fed.log || unrun.unknown != fed.unknown;
+        if !added && fresh.is_empty() {
+            return None;
         }
         let stamp = spine.next_rseq();
+        if !fresh.is_empty() {
+            self.words.cut_written(fresh.iter().copied(), stamp);
+        }
+        if !added {
+            return None;
+        }
         // The call's whole addition under one take of the word book's lock.
         self.words.note_all(unrun.log[fed.log.min(unrun.log.len())..].iter().map(|&(start, end, _, _)| (start, end)), stamp, slot);
+        let mut cause = None;
         if unrun.unknown > fed.unknown {
             self.words.raise(slot, stamp);
+            // (A raise is rare enough to look at the causes: a handful of names.)
+            cause = unrun.why.iter().find(|&(k, v)| fed.why.get(k) != Some(v)).map(|(k, _)| *k);
+            fed.why = unrun.why.clone();
         }
-        *fed = Fed { log: unrun.log.len(), unknown: unrun.unknown };
+        fed.log = unrun.log.len();
+        fed.unknown = unrun.unknown;
+        Some(Fed2 { stamp, cause })
+    }
+
+    /// Native writes made outside a consumer call (CP words, copies and fills the queue recorded) cut the notes they cover at once. A
+    /// relaxed load when there are none. Never called under the world lock by a path that has not the lock (the word book's lock is a leaf).
+    fn cut_fresh(&self, spine: &Spine) {
+        let fresh = self.arena.take_fresh();
+        if !fresh.is_empty() {
+            let stamp = spine.next_rseq();
+            self.words.cut_written(fresh.iter().copied(), stamp);
+        }
+    }
+
+    /// The command that made the notes stamped `stamp`, for a STOP to name. `first`: the first hole it raised (name, detail), if any;
+    /// `fallback` names it when it raised none.
+    fn ring_put(&self, fed: Fed2, slot: usize, at: Option<&At>, program: u64, first: Option<&(String, Option<u32>)>, fallback: &str) {
+        let stamp = fed.stamp;
+        // (The name: the first hole the command raised; else the cause of the unknown writer it raised; else what the caller calls it.)
+        let (name, detail) = first.map_or((fed.cause.unwrap_or(fallback).to_string(), None), |(n, d)| (n.clone(), *d));
+        let r = match at {
+            Some(at) => Refused { slot, queue: at.queue, seq: at.seq, packet: at.packet, program, name, detail },
+            None => Refused { slot, queue: CP_QUEUE, seq: Unrun::NO_CMD, packet: 0, program: 0, name, detail },
+        };
+        self.ring.lock().put(stamp, r);
     }
 
     /// The gfx queue's flip ends an epoch: the bindless table records into the next one, and the slots released in epochs every queue has
@@ -1050,11 +1272,13 @@ impl LiveShared {
     }
 
     /// Notes a range the stream does not hold on the book (a CP operation that was not recorded).
-    fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine) {
+    fn note_unrecorded(&self, r: GuestRange, slot: usize, spine: &Spine, why: &str) {
         let mut g = self.inner.lock();
         g.0.unrun.cmd = Unrun::NO_CMD;
         g.0.unrun.note(r);
-        self.feed(&mut g, slot, spine);
+        if let Some(fed) = self.feed(&mut g, slot, spine) {
+            self.ring_put(fed, slot, None, 0, None, why);
+        }
     }
 
     /// A CP copy of `src` to `dst` was recorded. A source that a refused or skipped command is known to have written holds
@@ -1077,7 +1301,9 @@ impl LiveShared {
         }
         g.0.unrun.cmd = Unrun::NO_CMD;
         g.0.unrun.note(dst);
-        self.feed(&mut g, slot, spine);
+        if let Some(fed) = self.feed(&mut g, slot, spine) {
+            self.ring_put(fed, slot, None, 0, None, "cp_copy_of_unrun_source");
+        }
     }
 }
 
@@ -1109,7 +1335,7 @@ impl LiveQueue {
     }
 
     fn unrecorded(&self, r: GuestRange, why: &'static str) -> &'static str {
-        self.shared.note_unrecorded(r, self.slot, &self.spine);
+        self.shared.note_unrecorded(r, self.slot, &self.spine, why);
         self.holes.lock().note(why, 1);
         why
     }
@@ -1142,11 +1368,13 @@ impl LiveCp for LiveQueue {
         let taken = words[..recorded].to_vec();
         let batch = self.spine.book_stream_words(self.slot, taken, if recorded == words.len() { label } else { None })?;
         self.shared.arena.note_cp_words(&words[..recorded], self.slot, batch);
+        self.shared.cut_fresh(&self.spine);
         Ok(StreamWords { recorded, batch: Some(batch), refused })
     }
 
     fn cpu_words(&self, words: &[(u64, u32)], batch: u64, stream: bool) -> Result<(), &'static str> {
         self.shared.arena.note_cp_words(words, self.slot, batch);
+        self.shared.cut_fresh(&self.spine);
         if !stream {
             return Ok(());
         }
@@ -1170,6 +1398,7 @@ impl LiveCp for LiveQueue {
             self.rec.lock().cp_copy(sb, db)
         })();
         if done.is_ok() {
+            self.shared.cut_fresh(&self.spine);
             self.shared.note_copy(s, d, self.slot, &self.spine);
         }
         done.map_err(|n| self.unrecorded(d, n))
@@ -1181,6 +1410,9 @@ impl LiveCp for LiveQueue {
             let b = self.locate(d)?;
             self.rec.lock().cp_fill(b, value)
         })();
+        if done.is_ok() {
+            self.shared.cut_fresh(&self.spine);
+        }
         done.map_err(|n| self.unrecorded(d, n))
     }
 
@@ -1228,12 +1460,14 @@ impl DispatchSink for LiveDispatch {
         let Inner { images, unrun, .. } = &mut g.0;
         unrun.cmd = at.seq;
         let mut rec = self.rec.lock();
-        let mut holes = LiveHoles(self.holes.clone());
+        let mut holes = LiveHoles::new(self.holes.clone());
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         let verdict = self.consumer.dispatch(at, d, program, regs, &mut cx);
-        sh.feed(&mut g, self.slot, &self.spine);
+        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+            sh.ring_put(fed, self.slot, Some(at), program, holes.1.as_ref(), "dispatch_not_run");
+        }
         verdict
     }
 
@@ -1243,10 +1477,12 @@ impl DispatchSink for LiveDispatch {
         let Inner { images, unrun, .. } = &mut g.0;
         unrun.cmd = at.seq;
         let mut rec = self.rec.lock();
-        let mut holes = LiveHoles(self.holes.clone());
+        let mut holes = LiveHoles::new(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         self.consumer.skipped_before(at, addr, regs, why, &mut cx);
-        sh.feed(&mut g, self.slot, &self.spine);
+        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+            sh.ring_put(fed, self.slot, Some(at), 0, holes.1.as_ref(), why);
+        }
     }
 }
 
@@ -1272,10 +1508,12 @@ impl CommandHook for LiveDraws {
         let Inner { images, unrun, draw, .. } = &mut g.0;
         unrun.cmd = at.seq;
         let mut rec = self.rec.lock();
-        let mut holes = LiveHoles(self.holes.clone());
+        let mut holes = LiveHoles::new(self.holes.clone());
         let mut cx = Ctx::replay(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut **images, &*sh.shaders, unrun);
         draw.skip(&at, c, &mut cx, name::LIVE_DRAW_NOT_RUN);
-        sh.feed(&mut g, self.slot, &self.spine);
+        if let Some(fed) = sh.feed(&mut g, self.slot, &self.spine) {
+            sh.ring_put(fed, self.slot, Some(&at), 0, holes.1.as_ref(), name::LIVE_DRAW_NOT_RUN);
+        }
     }
 }
 
@@ -1593,62 +1831,249 @@ pub fn windows_may_cover(base: u64, len: u64) -> bool {
 // The game's CPU hooks: wait for the native writer (the PC readback pattern: a fence before reading results)
 // ---------------------------------------------------------------------------------------------
 
-/// How a hook's wait ended.
+/// How a hook's check ended. `NoWriter` and `Done` hand the game the value it reads; every other outcome is a STOP (`refuse_cpu_read`):
+/// the game is given no value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// No pending native write meets the range.
+    /// No pending native write meets the range, no note over it and no unknown writer: the readers had taken every earlier submission.
     NoWriter,
-    /// Every pending native writer of the range is done and published.
+    /// Every pending native writer of the range is done and published, and nothing newer than it was refused.
     Done,
-    /// A writer did not finish within the spine's `gpu_stall`: named `readback_wait_timeout`.
+    /// A writer did not finish within the spine's `gpu_stall`: named `readback_wait_timeout`. A hang guard, never a pacing rule.
     TimedOut,
+    /// The newest writer of a byte of the range is a command the engine refused or skipped (a word book note no later native write cut),
+    /// noted at record sequence `rseq` by queue slot `slot`: named `cpu_read_of_unrun_output`.
+    UnrunWriter { rseq: u64, slot: usize },
+    /// A command that may have written anywhere was raised since the last flip (queue slot `slot`, record sequence `rseq`): named
+    /// `cpu_read_of_unrun_output`, detail `unknown_writer`.
+    UnknownWriter { rseq: u64, slot: usize },
+    /// A queue's reader had not taken every submission the game made before the read within `gpu_stall`: named `readback_reader_behind`.
+    ReaderBehind,
+}
+
+impl Wait {
+    /// The refusal's name when the outcome is a STOP.
+    pub fn stop_name(&self) -> Option<&'static str> {
+        match self {
+            Wait::NoWriter | Wait::Done => None,
+            Wait::TimedOut => Some(name::READBACK_WAIT_TIMEOUT),
+            Wait::UnrunWriter { .. } | Wait::UnknownWriter { .. } => Some(name::CPU_READ_OF_UNRUN_OUTPUT),
+            Wait::ReaderBehind => Some(name::READBACK_READER_BEHIND),
+        }
+    }
+}
+
+/// A verdict of "nothing in the way" for one range, valid while nothing it was decided on has changed (a seqlock: the writers are
+/// rare, a read costs relaxed loads of six words and no lock or clock). Keyed by the range, the word book's generation, the arena's
+/// watch sequence over the range (native writes that met it) and the game's submission count, all taken before the check was made.
+#[derive(Default)]
+struct CachedVerdict {
+    seq: AtomicU64,
+    start: AtomicU64,
+    len: AtomicU64,
+    book: AtomicU64,
+    arena: AtomicU64,
+    subs: AtomicU64,
+}
+
+impl CachedVerdict {
+    fn hit(&self, start: u64, len: u64, book: u64, arena: u64, subs: u64) -> bool {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == 0 || s1 & 1 == 1 {
+            return false;
+        }
+        let same = self.start.load(Ordering::Relaxed) == start
+            && self.len.load(Ordering::Relaxed) == len
+            && self.book.load(Ordering::Relaxed) == book
+            && self.arena.load(Ordering::Relaxed) == arena
+            && self.subs.load(Ordering::Relaxed) == subs;
+        std::sync::atomic::fence(Ordering::Acquire);
+        same && self.seq.load(Ordering::Relaxed) == s1
+    }
+
+    fn put(&self, start: u64, len: u64, book: u64, arena: u64, subs: u64) {
+        let s = self.seq.load(Ordering::Relaxed);
+        if s & 1 == 1 || self.seq.compare_exchange(s, s + 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return;
+        }
+        self.start.store(start, Ordering::Relaxed);
+        self.len.store(len, Ordering::Relaxed);
+        self.book.store(book, Ordering::Relaxed);
+        self.arena.store(arena, Ordering::Relaxed);
+        self.subs.store(subs, Ordering::Relaxed);
+        self.seq.store(s + 2, Ordering::Release);
+    }
 }
 
 /// What the hooks need of the live engine.
 pub struct Hooks {
     spine: Arc<Spine>,
     arena: Arc<LiveArena>,
+    /// Rule (a): waits, at most the given time, until every queue's reader has taken every submission the game made before the call
+    /// (a reader parked at a wait counts as caught up); false: it had not. `gpu::caught_up_all` in the engine.
+    catch_up: Box<dyn Fn(Duration) -> bool + Send + Sync>,
+    /// The game's submissions so far (`native_frame::SUBMIT_TOTAL` in the engine): a cached verdict is keyed by it.
+    submits: Box<dyn Fn() -> u64 + Send + Sync>,
+    verdict: CachedVerdict,
+    /// Checks made, those that found a pending writer and waited, their time, the cached verdicts that answered at once.
+    calls: AtomicU64,
     waits: AtomicU64,
     waited_us: AtomicU64,
     timeouts: AtomicU64,
+    cached: AtomicU64,
+    /// Checks that went past the fast path (a writer to wait for, a catch-up that had to wait, or a book with a note or an unknown
+    /// writer to read), and the time they took: the cost of the rule when it has something to do.
+    slow: AtomicU64,
+    slow_us: AtomicU64,
+    /// Catch-ups that waited, their time.
+    caught_waits: AtomicU64,
+    caught_us: AtomicU64,
+    /// STOP outcomes by kind.
+    behind: AtomicU64,
+    unrun: AtomicU64,
+    unknown: AtomicU64,
 }
 
 impl Hooks {
     pub fn new(spine: Arc<Spine>, arena: Arc<LiveArena>) -> Hooks {
-        Hooks { spine, arena, waits: AtomicU64::new(0), waited_us: AtomicU64::new(0), timeouts: AtomicU64::new(0) }
+        Hooks {
+            spine,
+            arena,
+            catch_up: Box::new(|_| true),
+            submits: Box::new(|| 0),
+            verdict: CachedVerdict::default(),
+            calls: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            waited_us: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            cached: AtomicU64::new(0),
+            slow: AtomicU64::new(0),
+            slow_us: AtomicU64::new(0),
+            caught_waits: AtomicU64::new(0),
+            caught_us: AtomicU64::new(0),
+            behind: AtomicU64::new(0),
+            unrun: AtomicU64::new(0),
+            unknown: AtomicU64::new(0),
+        }
     }
 
-    /// The game's CPU is about to read [start, start+len) that recorded GPU work may write: look the writers up in the live
-    /// write table, ask each queue to submit what it holds, and wait until each writer's batch is done and published (at
-    /// most `gpu_stall`). Called on a game thread, never the queue's reader.
+    /// The readers' catch-up and the game's submission count (the engine's: `gpu::caught_up_all`, `native_frame::SUBMIT_TOTAL`).
+    pub fn with_queues(mut self, catch_up: Box<dyn Fn(Duration) -> bool + Send + Sync>, submits: Box<dyn Fn() -> u64 + Send + Sync>) -> Hooks {
+        self.catch_up = catch_up;
+        self.submits = submits;
+        self
+    }
+
+    /// The game's CPU is about to read [start, start+len) that recorded GPU work may write. In order (the rule for a CPU read of GPU
+    /// output: it reads only what the work that writes it has run, never output whose work did not):
+    ///  a) every queue's reader takes every submission the game made before the read (a reader parked at a wait counts as caught up),
+    ///     else `ReaderBehind`;
+    ///  b) the pending native writers of the range are waited for (each queue is asked to submit what it holds), at most `gpu_stall` in
+    ///     all, else `TimedOut`;
+    ///  c) a note over the range that no later native write cut (the newest writer was refused or skipped) is `UnrunWriter`;
+    ///  d) an unknown writer raised since the last flip is `UnknownWriter`;
+    ///  f) otherwise `Done` (a writer was waited for) or `NoWriter`.
+    /// Called on a game thread, never the queue's reader. The time of a) and b) together is bounded by `gpu_stall`: a hang guard, never
+    /// a rule of pacing (a wait that ends in time costs only what the writer takes).
+    ///
+    /// Cost with nothing to do (all queues caught up, no writer pending, the word book empty): two relaxed loads a queue, the arena's
+    /// write table taken once (a leaf lock) and two relaxed loads of the book; no clock is read.
     pub fn wait_for_writers(&self, start: u64, len: u64) -> Wait {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let stall = self.spine.cfg().gpu_stall;
+        let caught_fast = (self.catch_up)(Duration::ZERO);
         let writers = self.arena.writers(GuestRange { base: start, len });
-        if writers.is_empty() {
+        let quiet = self.arena.words.quiet();
+        if caught_fast && writers.is_empty() && quiet {
             return Wait::NoWriter;
         }
         let t = std::time::Instant::now();
-        for &(slot, _) in &writers {
-            self.spine.request_flush(slot);
+        let done = self.slow_check(start, len, caught_fast, writers, stall, t);
+        self.slow.fetch_add(1, Ordering::Relaxed);
+        self.slow_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        done
+    }
+
+    fn slow_check(&self, start: u64, len: u64, caught_fast: bool, mut writers: Vec<(usize, u64)>, stall: Duration, t: std::time::Instant) -> Wait {
+        // a) (The first catch-up asked for no waiting: this one waits.)
+        if !caught_fast {
+            let c = std::time::Instant::now();
+            let ok = (self.catch_up)(stall);
+            self.caught_waits.fetch_add(1, Ordering::Relaxed);
+            self.caught_us.fetch_add(c.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if !ok {
+                self.behind.fetch_add(1, Ordering::Relaxed);
+                return Wait::ReaderBehind;
+            }
+            // (What the readers took meanwhile may have recorded writers of the range.)
+            writers = self.arena.writers(GuestRange { base: start, len });
         }
-        let stall = self.spine.cfg().gpu_stall;
-        let ok = writers.iter().all(|&(slot, value)| self.spine.wait_done(slot, value, stall.saturating_sub(t.elapsed())));
-        self.waits.fetch_add(1, Ordering::Relaxed);
-        self.waited_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if ok {
-            Wait::Done
-        } else {
-            self.timeouts.fetch_add(1, Ordering::Relaxed);
-            Wait::TimedOut
+        // b)
+        let waited = !writers.is_empty();
+        if waited {
+            for &(slot, _) in &writers {
+                self.spine.request_flush(slot);
+            }
+            let ok = writers.iter().all(|&(slot, value)| self.spine.wait_done(slot, value, stall.saturating_sub(t.elapsed())));
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            self.waited_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if !ok {
+                self.timeouts.fetch_add(1, Ordering::Relaxed);
+                return Wait::TimedOut;
+            }
         }
+        // c), d)
+        if !self.arena.words.quiet() {
+            let book = self.arena.words.look(start, len);
+            if let Some((rseq, slot)) = book.refused {
+                self.unrun.fetch_add(1, Ordering::Relaxed);
+                return Wait::UnrunWriter { rseq, slot };
+            }
+            if let Some(slot) = (0..MAX_QUEUES).max_by_key(|&q| book.unknown[q]).filter(|&q| book.unknown[q] != 0) {
+                self.unknown.fetch_add(1, Ordering::Relaxed);
+                return Wait::UnknownWriter { rseq: book.unknown[slot], slot };
+            }
+        }
+        if waited { Wait::Done } else { Wait::NoWriter }
+    }
+
+    /// `wait_for_writers` for a range a hook asks about at a high rate (the depth pre-pass's count array: about 3,400 reads a flip): a
+    /// verdict of `NoWriter` is kept while the word book, the arena's native writes and the game's submissions are as they were when
+    /// it was made, so a read costs the loads of one slot and no lock. Any other outcome is not kept.
+    pub fn wait_for_writers_cached(&self, start: u64, len: u64) -> Wait {
+        let watch = self.arena.watch(start, len);
+        let (book, subs) = (self.arena.words.generation(), (self.submits)());
+        if self.verdict.hit(start, len, book, watch, subs) {
+            self.cached.fetch_add(1, Ordering::Relaxed);
+            return Wait::NoWriter;
+        }
+        let w = self.wait_for_writers(start, len);
+        if w == Wait::NoWriter {
+            self.verdict.put(start, len, book, watch, subs);
+        }
+        w
     }
 
     pub fn row(&self) -> String {
         let (gpu, cp) = self.arena.pending();
         format!(
-            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={} copy_world_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
+            "NFRAME LIVE imports={} import_bytes={} import_fails={} hook_calls={} hook_cached={} hook_slow={} hook_slow_us={} hook_catch_up_waits={} hook_catch_up_us={} {}={} {}={} {}={} unknown_writer={} hook_waits={} hook_wait_ms={} {}={} pending_gpu_writes={gpu} pending_cp_words={cp} world_takes={} world_contended={} world_wait_ms={} world_wait_max_us={} copy_world_takes={} import_snapshots={} import_snapshot_bytes={} import_code_pages={} import_mixed_protection={}",
             IMPORTS.load(Ordering::Relaxed),
             IMPORT_BYTES.load(Ordering::Relaxed),
             IMPORT_FAILS.load(Ordering::Relaxed),
+            self.calls.load(Ordering::Relaxed),
+            self.cached.load(Ordering::Relaxed),
+            self.slow.load(Ordering::Relaxed),
+            self.slow_us.load(Ordering::Relaxed),
+            self.caught_waits.load(Ordering::Relaxed),
+            self.caught_us.load(Ordering::Relaxed),
+            name::READBACK_READER_BEHIND,
+            self.behind.load(Ordering::Relaxed),
+            name::CPU_READ_OF_UNRUN_OUTPUT,
+            self.unrun.load(Ordering::Relaxed),
+            "readback_range_unresolved",
+            READ_RANGE_UNRESOLVED.load(Ordering::Relaxed),
+            self.unknown.load(Ordering::Relaxed),
             self.waits.load(Ordering::Relaxed),
             self.waited_us.load(Ordering::Relaxed) / 1000,
             name::READBACK_WAIT_TIMEOUT,
@@ -1672,6 +2097,79 @@ static HOOKS: OnceLock<Arc<Hooks>> = OnceLock::new();
 /// always did).
 pub fn wait_for_writers(start: u64, len: u64) -> Option<Wait> {
     HOOKS.get().map(|h| h.wait_for_writers(start, len))
+}
+
+/// [`wait_for_writers`] for a range read at a high rate: a clean verdict is kept while nothing it rests on has changed.
+pub fn wait_for_writers_cached(start: u64, len: u64) -> Option<Wait> {
+    HOOKS.get().map(|h| h.wait_for_writers_cached(start, len))
+}
+
+/// Reads of GPU output by a hook that named no range (the readback helper's V# could not be read or its size does not fit 32 bits): a
+/// named gap the boot row prints, not a pass.
+pub static READ_RANGE_UNRESOLVED: AtomicU64 = AtomicU64::new(0);
+
+/// The engine's STOP: one line naming what the game's CPU read, the writer and why its output does not exist, then the heap watch's
+/// report, then the end of the session. Text only (the test sees it): `site` is the hook's address in the game's image, the range the
+/// bytes read, `wait` the outcome, `ring` what is known of the refused commands.
+pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRing, flip: u64) -> String {
+    let nm = wait.stop_name().unwrap_or("none");
+    let describe = |r: &Refused| {
+        let program = if r.program == 0 { "none".to_string() } else { format!("{:016x}", r.program) };
+        let q = if r.queue == CP_QUEUE { format!("slot{}", r.slot) } else { format!("q{} #{}", r.queue, r.seq) };
+        let d = r.detail.map_or(String::new(), |d| format!(" detail {d}"));
+        (q, program, format!("{}{d}", r.name))
+    };
+    let (detail, writer, program, refusal, root) = match *wait {
+        Wait::UnrunWriter { rseq, slot } => match ring.get(rseq) {
+            Some(r) => {
+                let (q, program, refusal) = describe(r);
+                let (steps, root) = ring.root(r);
+                let (rq, rprogram, rrefusal) = describe(root);
+                ("none".to_string(), q, program, refusal, format!("{rq} program {rprogram} {rrefusal} (after {steps} steps)"))
+            }
+            None => ("none".to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into()),
+        },
+        Wait::UnknownWriter { rseq, slot } => match ring.get(rseq) {
+            Some(r) => {
+                let (q, program, refusal) = describe(r);
+                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, "unknown".into())
+            }
+            None => (name::UNKNOWN_WRITER.to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into()),
+        },
+        _ => ("none".into(), "none".into(), "none".into(), "none".into(), "none".into()),
+    };
+    format!(
+        "NFRAME LIVE STOP {nm} site eboot+{site:#x} range {start:#x}+{len:#x} detail {detail} writer {writer} program {program} refusal {refusal} root {root} flip {flip}"
+    )
+}
+
+/// A CPU read of GPU output that the rule refuses (`Hooks::wait_for_writers`): the game is handed no value. Writes the STOP line and the
+/// heap watch's report, marks the native submit fatal, and ends the session through the process's fatal path; the calling thread never
+/// returns. Called by a hook on a game thread, with the outcome that is not `NoWriter` or `Done`.
+pub fn refuse_cpu_read(site: u64, start: u64, len: u64, wait: Wait) -> ! {
+    let flip = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    let line = match GLOBAL.get().and_then(|g| g.as_ref().ok()) {
+        Some(g) => stop_line(site, start, len, &wait, &g.shared.ring.lock(), flip),
+        None => stop_line(site, start, len, &wait, &RefusedRing::default(), flip),
+    };
+    let mut report = format!("{line}\n");
+    crate::heapwatch::report(&mut report);
+    if let Some(h) = HOOKS.get() {
+        h.spine.stop_session(wait.stop_name().unwrap_or(name::CPU_READ_OF_UNRUN_OUTPUT));
+    }
+    end_session(&report)
+}
+
+/// The end of the session (a test sees the text as a panic).
+#[cfg(not(test))]
+fn end_session(report: &str) -> ! {
+    crate::fatal_report(report);
+    crate::fatal_exit(crate::EXIT_LIVE_STOP, "live engine: a CPU read of GPU output was refused")
+}
+
+#[cfg(test)]
+fn end_session(report: &str) -> ! {
+    panic!("{report}")
 }
 
 /// The live store (its miss log counts go on the status row).
@@ -1701,6 +2199,16 @@ struct Global {
 }
 
 static GLOBAL: OnceLock<Result<Arc<Global>, String>> = OnceLock::new();
+
+/// Whether a live engine is asked for (`DS_NATIVE_STORE` set): the game's CPU hooks that read GPU output follow its rule.
+pub fn requested() -> bool {
+    env_store().is_some()
+}
+
+/// Whether the live engine is installed (the hooks have a rule to follow).
+pub fn installed() -> bool {
+    HOOKS.get().is_some()
+}
 
 fn env_store() -> Option<PathBuf> {
     static P: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -1742,7 +2250,10 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // L2: a wait on a word a recorded shader writes has a known writer (the arena's pending GPU writes).
     let writers = arena.clone();
     spine.set_shader_writes(Box::new(move |addr, len| writers.writers(GuestRange { base: addr, len })));
-    let _ = HOOKS.set(Arc::new(Hooks::new(spine.clone(), arena)));
+    let _ = HOOKS.set(Arc::new(Hooks::new(spine.clone(), arena).with_queues(
+        Box::new(|max| crate::gpu::caught_up_all(max) == crate::gpu::CaughtUp::Yes),
+        Box::new(|| super::SUBMIT_TOTAL.load(Ordering::Acquire)),
+    )));
     Ok(Arc::new(Global { shared, slots: Arc::new(store) }))
 }
 
@@ -2021,6 +2532,7 @@ mod tests {
         spine: Arc<Spine>,
         arena: Arc<LiveArena>,
         queue: Arc<LiveQueue>,
+        dispatch: Mutex<LiveDispatch>,
         log: Log,
         slot: usize,
     }
@@ -2039,8 +2551,8 @@ mod tests {
             let shared = LiveShared::new(arena.clone(), Arc::new(NoShaders), Box::new(NoImages), Box::new(NoDraw));
             let log: Log = Arc::new(Mutex::new(Vec::new()));
             let ring = FakeRing { used: 0, cap: u64::MAX, resets: Arc::new(AtomicU64::new(0)) };
-            let (queue, _dispatch, _draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
-            Rig { fake, host, spine, arena, queue, log, slot }
+            let (queue, dispatch, _draws) = queue_parts(shared, spine.clone(), slot, true, Arc::new(NoSlots), Box::new(LogOps(log.clone(), fake.clone())), Box::new(ring));
+            Rig { fake, host, spine, arena, queue, dispatch: Mutex::new(dispatch), log, slot }
         }
 
         fn buf(&self, addr: u64, len: u64) -> BufRef {
@@ -2081,7 +2593,7 @@ mod tests {
         let r = Rig::new(true);
         let a = BASE + 0x1000;
         // A skipped command wrote [a, a + 0x80): on the unrun book and, through the feed, on the word book.
-        r.queue.shared.note_unrecorded(GuestRange { base: a, len: 0x80 }, r.slot, &r.spine);
+        r.queue.shared.note_unrecorded(GuestRange { base: a, len: 0x80 }, r.slot, &r.spine, "test");
         assert!(r.queue.shared.words.covers(a + 0x40, 4));
         // A copy from the middle of it: the destination is noted by the CP (NO_CMD) on the unrun book and on the word book.
         r.queue.copy(a + 0x2000, a + 0x40, 0x20).unwrap();
@@ -2309,6 +2821,238 @@ mod tests {
         assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::Done);
         assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter, "a finished writer is dropped from the table");
         assert!(hooks.row().contains("readback_wait_timeout=1"));
+    }
+
+
+    // ---- the rule for a CPU read of GPU output (live round 12): catch up, wait, then refuse what no native write answers ----
+
+    /// A queue's slot with a note over `[a, a + 0x80)` made by a refused CP operation named `why`; the note's record sequence.
+    fn note_over(r: &Rig, a: u64, why: &str) -> u64 {
+        r.queue.shared.note_unrecorded(GuestRange { base: a, len: 0x80 }, r.slot, &r.spine, why);
+        r.arena.words.look(a, 4).refused.expect("noted").0
+    }
+
+    #[test]
+    fn live_hook_a_note_no_later_native_write_cut_is_an_unrun_writer_and_the_stop_names_it() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let rseq = note_over(&r, a, "live_cp_not_recorded");
+        let w = hooks.wait_for_writers(a, 0x40);
+        assert_eq!(w, Wait::UnrunWriter { rseq, slot: r.slot });
+        assert_eq!(w.stop_name(), Some("cpu_read_of_unrun_output"));
+        let line = stop_line(0xa1f560, a, 0x40, &w, &r.queue.shared.ring.lock(), 17);
+        assert!(line.starts_with("NFRAME LIVE STOP cpu_read_of_unrun_output site eboot+0xa1f560 range 0x400001000+0x40 detail none writer slot0"), "{line}");
+        assert!(line.contains("refusal live_cp_not_recorded") && line.ends_with("flip 17"), "{line}");
+        // The read does not see it as a pass: a second look says the same (nothing consumed the note).
+        assert_eq!(hooks.wait_for_writers(a + 0x20, 4), Wait::UnrunWriter { rseq, slot: r.slot });
+        assert!(hooks.row().contains("cpu_read_of_unrun_output=2"), "{}", hooks.row());
+    }
+
+    #[test]
+    fn live_hook_a_later_native_write_over_the_note_answers_it() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let _rseq = note_over(&r, a, "live_cp_not_recorded");
+        // A native write of the first half only: the second half is still unrun output.
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x40), Use::Write);
+        r.queue.shared.cut_fresh(&r.spine);
+        let _pump = Pump::start(&r.fake, &r.spine);
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        assert!(matches!(hooks.wait_for_writers(a + 0x40, 0x40), Wait::UnrunWriter { .. }), "the bytes past the write are still noted");
+        // The writer is done, the read of its bytes is answered (Done: it waited, or NoWriter: it had finished).
+        let w = hooks.wait_for_writers(a, 0x40);
+        assert!(matches!(w, Wait::Done | Wait::NoWriter), "{w:?}");
+        assert!(!r.arena.words.covers(a, 0x40), "the note over the written half is gone");
+        assert!(r.arena.words.covers(a + 0x40, 0x40));
+        // A write over the rest, recorded through a consumer's own feed (the stamp of the call): cut too.
+        r.queue.rec.lock().buffer_use(r.buf(a + 0x40, 0x40), Use::Write);
+        {
+            let mut g = r.queue.shared.inner.lock();
+            r.queue.shared.feed(&mut g, r.slot, &r.spine);
+        }
+        assert!(!r.arena.words.covers(a, 0x80));
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        assert!(matches!(hooks.wait_for_writers(a, 0x80), Wait::Done | Wait::NoWriter));
+    }
+
+    #[test]
+    fn live_hook_a_note_newer_than_the_native_write_stays() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        // The native write first, then a refused command over the same bytes: the newest writer is the refused one.
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        let rseq = note_over(&r, a, "live_cp_not_recorded");
+        let _pump = Pump::start(&r.fake, &r.spine);
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::UnrunWriter { rseq, slot: r.slot });
+    }
+
+    #[test]
+    fn live_hook_a_range_never_written_is_no_writer_whatever_the_book_holds() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        note_over(&r, a, "live_cp_not_recorded");
+        // Beside the note, before it, past it, and far away: nothing noted, nothing written.
+        for probe in [a + 0x80, a - 0x40, a + 0x4000] {
+            assert_eq!(hooks.wait_for_writers(probe, 0x40), Wait::NoWriter, "{probe:#x}");
+        }
+        // The empty book: also NoWriter, by the two-load path.
+        let r2 = Rig::new(true);
+        let h2 = Hooks::new(r2.spine.clone(), r2.arena.clone());
+        assert!(r2.arena.words.quiet());
+        assert_eq!(h2.wait_for_writers(a, 0x40), Wait::NoWriter);
+        assert_eq!(h2.slow.load(Ordering::Relaxed), 0, "an empty book and no writer take no slow path");
+    }
+
+    #[test]
+    fn live_hook_a_refused_dispatch_with_no_program_in_the_store_stops_the_read_and_names_it() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let at = At { queue: crate::gpu::GFX, submit: 3, packet: 0x500, seq: 7 };
+        let d = DispatchPacket { groups: Some([1, 1, 1]), indirect: None, initiator: 0, predicated: false };
+        // The store has no such program (NoSlots, NoShaders): the dispatch is refused by name and may have written anywhere.
+        let v = r.dispatch.lock().dispatch(&at, &d, 0xd07cc984c3426d63, &Regs::new());
+        assert!(matches!(v, Verdict::Skip(_)), "{v:?}");
+        let w = hooks.wait_for_writers(a, 0x40);
+        let Wait::UnknownWriter { rseq, slot } = w else { panic!("{w:?}") };
+        assert_eq!(slot, r.slot);
+        assert_eq!(w.stop_name(), Some("cpu_read_of_unrun_output"));
+        let line = stop_line(0xad91de, a, 0x40, &w, &r.queue.shared.ring.lock(), 3);
+        assert!(line.contains(&format!("detail unknown_writer writer q{} #7 program d07cc984c3426d63 refusal ", crate::gpu::GFX)), "{line}");
+        let refusal = r.queue.shared.ring.lock().get(rseq).map(|x| x.name.clone()).unwrap();
+        assert!(!refusal.is_empty() && !line.contains("refusal none"), "{line}");
+        // A flip forgets the unknown writer (the book's own horizon): the same read is then clean again.
+        r.arena.words.flip();
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter);
+    }
+
+    #[test]
+    fn live_hook_catch_up_waits_for_an_undecoded_submission_and_a_stuck_reader_is_reader_behind() {
+        let r = Rig::new(true);
+        let a = BASE + 0x1000;
+        // The game submitted work the reader has not taken: the first (no-wait) look says so, the waiting one ends when it is taken.
+        let taken = Arc::new(AtomicBool::new(false));
+        let t = taken.clone();
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(
+            Box::new(move |max| {
+                if max.is_zero() {
+                    return t.load(Ordering::SeqCst);
+                }
+                t.store(true, Ordering::SeqCst);
+                true
+            }),
+            Box::new(|| 0),
+        );
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter);
+        assert_eq!(hooks.caught_waits.load(Ordering::Relaxed), 1, "it waited for the reader once");
+        assert_eq!(hooks.wait_for_writers(a, 0x40), Wait::NoWriter);
+        assert_eq!(hooks.caught_waits.load(Ordering::Relaxed), 1, "caught up: no second wait");
+        // A reader that never takes it: named, and a STOP.
+        let stuck = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(Box::new(|_| false), Box::new(|| 0));
+        let w = stuck.wait_for_writers(a, 0x40);
+        assert_eq!(w, Wait::ReaderBehind);
+        assert_eq!(w.stop_name(), Some("readback_reader_behind"));
+        assert!(stuck.row().contains("readback_reader_behind=1"));
+    }
+
+    #[test]
+    fn live_hook_an_unknown_writer_raised_since_the_flip_is_a_stop_with_that_detail() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let stamp = r.spine.next_rseq();
+        r.arena.words.raise(r.slot, stamp);
+        let w = hooks.wait_for_writers(a + 0x9000, 0x40);
+        assert_eq!(w, Wait::UnknownWriter { rseq: stamp, slot: r.slot });
+        let line = stop_line(0xa20cae, a, 0x40, &w, &r.queue.shared.ring.lock(), 1);
+        assert!(line.contains("detail unknown_writer"), "{line}");
+        r.arena.words.flip();
+        assert_eq!(hooks.wait_for_writers(a + 0x9000, 0x40), Wait::NoWriter);
+    }
+
+    #[test]
+    fn live_hook_a_timeout_is_a_stop_and_the_session_ends_with_no_value_for_the_game() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        let w = hooks.wait_for_writers(a, 0x40);
+        assert_eq!(w, Wait::TimedOut);
+        assert_eq!(w.stop_name(), Some("readback_wait_timeout"));
+        // The refusal ends the session: in a test build the end is a panic that carries the report; the call never returns.
+        let caught = std::panic::catch_unwind(|| refuse_cpu_read(0xa1f020, 0x4_0000_1000, 0x40, Wait::TimedOut));
+        let msg = *caught.expect_err("refuse_cpu_read returned").downcast::<String>().unwrap();
+        assert!(msg.starts_with("NFRAME LIVE STOP readback_wait_timeout site eboot+0xa1f020 range 0x400001000+0x40"), "{msg}");
+    }
+
+    #[test]
+    fn live_hook_the_cached_verdict_answers_while_nothing_changed_and_not_after() {
+        let r = Rig::new(true);
+        let subs = Arc::new(AtomicU64::new(5));
+        let s = subs.clone();
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone()).with_queues(Box::new(|_| true), Box::new(move || s.load(Ordering::SeqCst)));
+        let a = BASE + 0x1000;
+        assert_eq!(hooks.wait_for_writers_cached(a, 0x100), Wait::NoWriter);
+        assert_eq!(hooks.cached.load(Ordering::Relaxed), 0);
+        for _ in 0..10 {
+            assert_eq!(hooks.wait_for_writers_cached(a, 0x100), Wait::NoWriter);
+        }
+        assert_eq!(hooks.cached.load(Ordering::Relaxed), 10);
+        assert_eq!(hooks.calls.load(Ordering::Relaxed), 1, "ten reads answered from the slot, one check made");
+        // A submission the game made since: checked again (the readers may not have taken it).
+        subs.store(6, Ordering::SeqCst);
+        assert_eq!(hooks.wait_for_writers_cached(a, 0x100), Wait::NoWriter);
+        assert_eq!(hooks.calls.load(Ordering::Relaxed), 2);
+        // A native write the arena was told of: checked again, and it is a writer now.
+        r.queue.rec.lock().buffer_use(r.buf(a, 0x80), Use::Write);
+        assert_eq!(hooks.wait_for_writers_cached(a, 0x100), Wait::TimedOut);
+        // A note: checked again, and it is a STOP.
+        let r2 = Rig::new(true);
+        let h2 = Hooks::new(r2.spine.clone(), r2.arena.clone());
+        assert_eq!(h2.wait_for_writers_cached(a, 0x100), Wait::NoWriter);
+        let rseq = note_over(&r2, a, "live_cp_not_recorded");
+        assert_eq!(h2.wait_for_writers_cached(a, 0x100), Wait::UnrunWriter { rseq, slot: r2.slot });
+        // (Only a clean verdict is kept.)
+        assert_eq!(h2.wait_for_writers_cached(a, 0x100), Wait::UnrunWriter { rseq, slot: r2.slot });
+        assert_eq!(h2.cached.load(Ordering::Relaxed), 0);
+    }
+
+    /// The cost of the rule when it has nothing to do, measured here (debug build: an upper bound; the lead's boot row reports the real
+    /// numbers `hook_calls`, `hook_slow`, `hook_slow_us`): `cargo test live_hook_cost -- --nocapture --ignored`.
+    #[test]
+    #[ignore]
+    fn live_hook_cost_when_nothing_is_pending() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let a = BASE + 0x1000;
+        let n = 1_000_000u64;
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            assert_eq!(hooks.wait_for_writers(a + (k & 0xff) * 0x100, 0x100), Wait::NoWriter);
+        }
+        let plain = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            assert_eq!(hooks.wait_for_writers_cached(a, 0x100), Wait::NoWriter);
+        }
+        let cached = t.elapsed();
+        note_over(&r, a + 0x10_0000, "live_cp_not_recorded");
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            assert_eq!(hooks.wait_for_writers(a + (k & 0xff) * 0x100, 0x100), Wait::NoWriter);
+        }
+        let with_notes = t.elapsed();
+        eprintln!(
+            "LIVE HOOK COST ns per call: empty book {:.1}, cached verdict {:.1}, one note elsewhere in the book {:.1} ({n} calls each)",
+            plain.as_nanos() as f64 / n as f64,
+            cached.as_nanos() as f64 / n as f64,
+            with_notes.as_nanos() as f64 / n as f64
+        );
     }
 
     // ---- L3: images across two queues ----

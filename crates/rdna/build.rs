@@ -5,7 +5,8 @@
 //! written-bit map's layout, which translations use): until 2026-11-15 a kernel's
 //! edit made every stored translation cold (translated again at its first use). The
 //! pipeline store does not depend on this hash (a binary is taken by its key and the
-//! SPIR-V it was made from).
+//! SPIR-V it was made from). Every CR LF pair is read as LF, so a CRLF and an LF
+//! checkout of one commit give one hash (and one store key).
 
 use std::path::{Path, PathBuf};
 
@@ -21,13 +22,12 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every CR LF pair read as LF, so a CRLF and an LF checkout of one commit hash alike (a lone CR stays).
+/// Every CR LF pair read as LF (a lone CR stays).
 pub fn eol_normalized(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'' && bytes.get(i + 1) == Some(&b'
-') {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
             i += 1;
             continue;
         }
@@ -37,13 +37,13 @@ pub fn eol_normalized(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The hash of the tree `root` (holding `src/`), names taken relative to `root`.
+/// The hash of the tree `root` (holding `src/`), file names taken relative to `root`.
 pub fn hash_tree(root: &Path, loop_watchdog: bool) -> u64 {
     let mut files = Vec::new();
     collect(&root.join("src"), &mut files);
     let mut files: Vec<(String, PathBuf)> = files
         .into_iter()
-        .map(|f| (f.strip_prefix(root).unwrap_or(&f).to_string_lossy().replace('\', "/"), f))
+        .map(|f| (f.strip_prefix(root).unwrap_or(&f).to_string_lossy().replace('\\', "/"), f))
         .collect();
     files.sort();
     // FNV-1a over each file's path and bytes.
@@ -68,8 +68,7 @@ pub fn hash_tree(root: &Path, loop_watchdog: bool) -> u64 {
                     t.starts_with("pub const ") || t.starts_with("const ")
                 })
                 .collect::<Vec<_>>()
-                .join("
-")
+                .join("\n")
                 .into_bytes()
         } else {
             bytes

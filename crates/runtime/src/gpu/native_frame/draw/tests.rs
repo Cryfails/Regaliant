@@ -915,17 +915,17 @@ fn border_io(dst_sel: u32, border: u32) -> StageIo {
 }
 
 /// Vulkan leaves an opaque black border undefined under a view whose components are not the identity unless the sampler carries the
-/// view's mapping (`borderColorSwizzle`); without the feature (this test has no device) the draw is refused by name, for the compare
-/// sampler by the compare rule's name. A border that is not opaque black, and the identity DST_SEL, need nothing.
+/// view's mapping (`borderColorSwizzle`); without the feature (this test has no device) a compare sampler is refused by the compare
+/// rule's name and a plain sampler is bound as before. A border that is not opaque black, and the identity DST_SEL, need nothing.
 #[test]
 fn an_opaque_black_border_under_a_swizzled_view_needs_the_border_mapping() {
     const IDENTITY: u32 = 0xfac;
-    assert_eq!(border_io(0x1a4, 1).uses_of(1, false).unwrap_err(), refusal::SAMPLER_BORDER_SWIZZLE);
     assert_eq!(border_io(0x1a4, 1).uses_of(1, true).unwrap_err(), refusal::COMPARE_SAMPLER_SWIZZLE);
+    assert_eq!(border_io(0x1a4, 1).uses_of(1, false).unwrap().border_dst_sel, None);
     for border in [0, 2] {
-        assert_eq!(border_io(0x1a4, border).uses_of(1, false).unwrap().border_dst_sel, None);
+        assert_eq!(border_io(0x1a4, border).uses_of(1, true).unwrap().border_dst_sel, None);
     }
-    assert_eq!(border_io(IDENTITY, 1).uses_of(1, false).unwrap().border_dst_sel, None);
+    assert_eq!(border_io(IDENTITY, 1).uses_of(1, true).unwrap().border_dst_sel, None);
 }
 
 #[test]

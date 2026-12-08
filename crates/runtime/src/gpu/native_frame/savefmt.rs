@@ -165,7 +165,7 @@ pub fn write_cpuw_pages(dir: &Path, i: usize, pages: &[u64]) -> std::io::Result<
 /// Reads `cpuw-<i>.pages`.
 pub fn read_cpuw_pages(dir: &Path, i: usize) -> Result<Vec<u64>, String> {
     let path = dir.join(format!("cpuw-{i}.pages"));
-    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if raw.len() % 8 != 0 {
         return Err(format!("{} is truncated", path.display()));
     }
@@ -232,7 +232,7 @@ pub fn write_cpuv(dir: &Path, i: usize, vers: &[CpuVer]) -> std::io::Result<()> 
 /// Reads `cpuv-<i>.bin`.
 pub fn read_cpuv(dir: &Path, i: usize) -> Result<Vec<CpuVer>, String> {
     let path = dir.join(format!("cpuv-{i}.bin"));
-    decode_cpuv(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+    decode_cpuv(&super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -424,7 +424,7 @@ pub fn write_gimg(dir: &Path, i: usize, imgs: &[SavedTexels]) -> std::io::Result
 /// number of texels or an `fnv` that does not match is an error, never an empty or short image.
 pub fn read_gimg(dir: &Path, i: usize, meta: &GimgMeta) -> Result<Vec<SavedTexels>, String> {
     let path = dir.join(format!("gimg-{i}.bin"));
-    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if raw.len() as u64 != meta.bytes {
         return Err(format!("{}: {} bytes, meta.txt says {}", path.display(), raw.len(), meta.bytes));
     }
@@ -593,7 +593,7 @@ pub fn write_regs(dir: &Path, i: usize, seeds: &[(u32, RegSeed)]) -> std::io::Re
 /// Reads `regs-<i>.bin`.
 pub fn read_regs(dir: &Path, i: usize) -> Result<Vec<(u32, RegSeed)>, String> {
     let path = dir.join(format!("regs-{i}.bin"));
-    decode_regs(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+    decode_regs(&super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// What one frame adds to `meta.txt`.

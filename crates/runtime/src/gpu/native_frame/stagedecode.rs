@@ -222,40 +222,22 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
-    /// The engine's write-back switches (`DS_RESIDENT=2` or front end 2, `tune write_marks`, `mark_touch`, `DS_C5`,
-    /// `DS_MARKS_PART`): the process's own configuration, the same the game's translations follow.
-    pub marks: bool,
-    pub marks_untouched: bool,
-    pub touch_test: bool,
-    pub marks_part: bool,
-    pub marks_held: bool,
 }
 
 impl DeviceFacts {
     /// From the process's Vulkan context (all off before it exists).
     pub fn of_device() -> DeviceFacts {
-        let marks = (crate::gpu::resident::mirror_wanted() || crate::gpu::fe2::wanted()) && crate::gpu::tune::write_marks();
-        let part_off = std::env::var("DS_MARKS_PART").ok().as_deref() == Some("0");
-        let partitioned = crate::gpu::vk::subgroup_partitioned();
-        let marks_part = marks && partitioned && !part_off;
-        let engine = DeviceFacts {
-            marks,
-            marks_untouched: !crate::gpu::tune::mark_touch(),
-            touch_test: marks && crate::gpu::fe2::wanted(),
-            marks_part,
-            marks_held: marks && crate::gpu::fe2::c5_wanted(),
-            ..DeviceFacts::default()
-        };
+        // (No write-back switch of the old front end is read: a native stage translation has no written-bit map, by
+        // construction, see `common_spec_of`.)
         match crate::gpu::vk::try_ctx() {
             Some(c) => DeviceFacts {
                 barycentric: c.barycentric,
                 bary_gs: c.bary_gs,
                 robust2_null: c.robust2_null,
-                subgroup_partitioned: partitioned,
+                subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
-                ..engine
             },
-            None => engine,
+            None => DeviceFacts::default(),
         }
     }
 }
@@ -741,7 +723,6 @@ pub struct NativeStages {
 /// The fields every graphics stage's spec has from the engine's options and the device alone.
 pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
     let o = &OPTIONS;
-    let marks = device.marks;
     Spec {
         stage,
         user_sgprs: 0,
@@ -780,17 +761,19 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         sgpr_pc: None,
         addresses: false,
         batched: false,
-        write_marks: marks,
-        marks_untouched: device.marks_untouched,
-        touch_test: device.touch_test,
+        // A native translation never writes the old front end's written-bit map (the emulator's way of writing GPU results
+        // back to guest memory; the PS5 has none and a native engine needs none): no marks and none of their variants.
+        write_marks: false,
+        marks_untouched: false,
+        touch_test: false,
         pkrtz_rtz: o.pkrtz_rtz,
         bindless: false,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
         dep_loads: false,
-        marks_part: device.marks_part,
-        marks_held: device.marks_held,
+        marks_part: false,
+        marks_held: false,
         sgpr_ubo: o.sgpr_ubo,
         gpu_loads: 0,
         gpu_res: 0,

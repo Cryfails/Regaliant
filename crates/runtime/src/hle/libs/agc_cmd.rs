@@ -322,8 +322,21 @@ fn marker(cb: u64, compute: bool, operation: u32, s: *const u8, color: u32) -> u
 // ---- WAIT_REG_MEM: dw1 = function | mem_space(1)<<4 | operation<<6 |
 // engine<<8 | cache_policy<<25; 32-bit: addr lo/hi, reference, mask,
 // poll interval; 64-bit (WAIT_REG_MEM64): reference and mask lo/hi.
-fn wait_reg_mem(cb: u64, compute: bool, size: u32, func: u32, operation: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
-    let control = (func & 7) | (1 << 4) | ((operation & 3) << 6) | ((cache_policy & 3) << 25);
+//
+// The graphics-ring Agc writer takes one argument the compute-ring writer does not (`sceAgcAcbWaitRegMem` has no such
+// argument), as `sceAgcDcbAcquireMem` and `sceAgcDcbDmaData` take an `engine` the Acb writers do not. It is written to
+// the engine field (bits 9:8: 0 micro engine, 1 prefetch parser; AMD's PM4 packet headers define engine_sel there:
+// PAL's PFP_WAIT_REG_MEM_engine_sel_enum, and the Linux amdgpu `WAIT_REG_MEM_ENGINE(x) ((x) << 8)` "0 - me, 1 - pfp").
+// It is not the operation field (bits 7:6): the title's waits that carry the value 1 are memory-space waits on a label
+// with a 40-bit address in dwords 2 and 3, which an operation-1 packet (write, wait, write register: the register
+// addresses of dwords 2 and 3 are 18 bits each, the PM4 headers' `reg_write_addr1` and `reg_write_addr2`) cannot hold.
+// The operation field is always written 0 here; an argument value outside 0 and 1 is written to bits 9:8 unchanged, and
+// the reader (`native_frame/effects.rs`) names it instead of running it.
+fn wait_reg_mem_control(func: u32, engine: u32, cache_policy: u32) -> u32 {
+    (func & 7) | (1 << 4) | ((engine & 3) << 8) | ((cache_policy & 3) << 25)
+}
+fn wait_reg_mem(cb: u64, compute: bool, size: u32, func: u32, engine: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
+    let control = wait_reg_mem_control(func, engine, cache_policy);
     let poll = poll.clamp(1, 0xFFFF);
     let wide = size & 0xFF == 1;
     let packet = if wide {
@@ -913,8 +926,8 @@ sysv! {
     fn sceAgcQueueEndOfPipeActionPatchAddress(cmd: u64, label: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 3) = lo(label) & !3; *dw(cmd, 4) = hi(label); OK }
     fn sceAgcQueueEndOfPipeActionPatchData(cmd: u64, data: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 5) = lo(data); *dw(cmd, 6) = hi(data); OK }
 
-    fn sceAgcDcbWaitRegMem(cb: u64, size: u32, func: u32, operation: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
-        wait_reg_mem(cb, DCB, size, func, operation, cache_policy, addr, reference, mask, poll)
+    fn sceAgcDcbWaitRegMem(cb: u64, size: u32, func: u32, engine: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
+        wait_reg_mem(cb, DCB, size, func, engine, cache_policy, addr, reference, mask, poll)
     }
     fn sceAgcDcbWaitOnAddressGetSize(size: u32) -> u64 { wait_size_bytes(size) }
     fn sceAgcAcbWaitRegMem(cb: u64, size: u32, func: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
@@ -1286,6 +1299,20 @@ mod native_writer_tests {
         assert_eq!(cb[2], top);
         let header = hdr(op::DRAW_INDEX_INDIRECT, 4, DCB);
         assert_eq!(words, [header, offset, 0, 0, 0x20, header, offset, 0, 0, 0]);
+    }
+
+    /// The graphics ring's wait argument goes to the PM4 engine field (bits 9:8), never to the operation field (bits 7:6),
+    /// which is always 0 here; a value outside 0 and 1 is kept (not masked to a defined one) so the reader names it.
+    #[test]
+    fn wait_reg_mem_argument_is_the_engine_field_and_the_operation_stays_zero() {
+        for engine in 0..4u32 {
+            let c = wait_reg_mem_control(3, engine, 0);
+            assert_eq!((c >> 6) & 3, 0, "operation, engine arg {engine}");
+            assert_eq!((c >> 8) & 3, engine, "engine, engine arg {engine}");
+            assert_eq!((c >> 4) & 3, 1, "memory space");
+            assert_eq!(c & 7, 3, "function");
+        }
+        assert_eq!(wait_reg_mem_control(5, 1, 2) >> 25 & 3, 2, "cache policy");
     }
 
     #[test]

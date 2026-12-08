@@ -486,7 +486,7 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, dir: &Path, lax
     let seeds = save.regs(frame)?.ok_or("the save holds no registers for this frame (NFSAVE1): a store input needs regs-<i>.bin")?;
     let (blocks, bytes, problems) = map_frame(save, frame)?;
     let shared = Arc::new(Mutex::new(State { holes: save.meta.holes[frame].clone(), lax, ..State::default() }));
-    let records = trace::parse(&std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?)?;
+    let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
     host.reset(frame)?;
     let mirror = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();

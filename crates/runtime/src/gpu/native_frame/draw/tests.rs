@@ -31,6 +31,8 @@ struct FakeDev {
     count_feature: Rc<Cell<bool>>,
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
     joins: Rc<Cell<bool>>,
+    /// The device's maxFramebufferWidth and maxFramebufferHeight.
+    max_fb: Rc<Cell<u32>>,
 }
 
 impl DrawDevice for FakeDev {
@@ -59,6 +61,9 @@ impl DrawDevice for FakeDev {
     }
     fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
+    }
+    fn max_framebuffer(&self) -> (u32, u32) {
+        (self.max_fb.get(), self.max_fb.get())
     }
     fn caps(&self) -> Capabilities {
         Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
@@ -429,6 +434,8 @@ struct Rig {
     count_feature: Rc<Cell<bool>>,
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
+    /// What `DrawDevice::max_framebuffer` answers (both limits).
+    max_fb: Rc<Cell<u32>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
@@ -451,8 +458,9 @@ fn rig() -> Rig {
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
     let joins = Rc::new(Cell::new(false));
+    let max_fb = Rc::new(Cell::new(16384u32));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
@@ -469,6 +477,7 @@ fn rig() -> Rig {
         indirect,
         count_feature,
         joins,
+        max_fb,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
@@ -1251,13 +1260,20 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
         set(&mut regs, 0x28800, dctl);
         assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}");
     }
-    // A stencil test, a depth test that is not ALWAYS, depth bounds: refused by name, and the image is named refused.
+    // A stencil test, a depth test that is not ALWAYS, depth bounds, over the planes they test: refused by name, and the image is named
+    // refused. (With no plane bound they test nothing: `a_draw_with_no_attachment_...`.)
+    for (dctl, stencil) in [(1u32, true), (2 | (3 << 4), false), (8, false)] {
+        let mut r = storing_rig(false);
+        let regs = regs_with_depth(0x10d0980000, dctl, stencil);
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_STORE_TEST_ORDER), "dctl {dctl:#x}");
+        assert!(r.imgs.writes.contains(&("refused", 0x1234 << 8)), "{:?}", r.imgs.writes);
+    }
+    // Must change nothing for a colour draw with no plane bound: the tests that cannot reject nothing now.
     for dctl in [1u32, 2 | (3 << 4), 8] {
         let mut r = storing_rig(false);
         let mut regs = regs_with(0x10d0980000);
         set(&mut regs, 0x28800, dctl);
-        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_STORE_TEST_ORDER), "dctl {dctl:#x}");
-        assert!(r.imgs.writes.contains(&("refused", 0x1234 << 8)), "{:?}", r.imgs.writes);
+        assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}, no plane bound");
     }
     // The draw's own DEPTH_BEFORE_SHADER must be what the stored stage was built with, either way.
     let mut r = storing_rig(false);
@@ -3777,4 +3793,109 @@ fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
     set(&mut regs, 0x28780, DUAL_BLEND);
     assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_other_target_written"));
     assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A draw with no attachment
+// ---------------------------------------------------------------------------------------------
+
+/// The title's two attachless draws: a pixel stage that only stores to an image, no colour slot written, no plane bound, DB_DEPTH_CONTROL
+/// 0x007007f3, a 3840x2160 screen scissor.
+fn attachless_regs() -> Regs {
+    let mut r = regs_with(0x10d0980000);
+    set(&mut r, 0x28238, 0);
+    set(&mut r, 0x28800, 0x007007f3);
+    set(&mut r, 0x28030, 0);
+    set(&mut r, 0x28034, (2160 << 16) | 3840);
+    r
+}
+
+#[test]
+fn a_draw_with_no_attachment_records_one_rendering_instance_with_no_colour() {
+    let mut r = storing_rig(false);
+    assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
+    r.close();
+    let log = r.take();
+    let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin ")).collect();
+    assert_eq!(begins.len(), 1, "{log:?}");
+    assert!(begins[0].contains("3840x2160 colors[] depth None"), "{begins:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("end ")).count(), 1, "{log:?}");
+    assert!(r.holes.0.is_empty(), "{:?}", r.holes.0);
+}
+
+#[test]
+fn draws_with_one_attachless_area_share_one_instance_and_another_area_opens_another() {
+    let mut r = storing_rig(false);
+    for _ in 0..2 {
+        assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
+    }
+    let mut narrow = attachless_regs();
+    set(&mut narrow, 0x28034, (1080 << 16) | 1920);
+    assert_eq!(r.auto(&narrow), Verdict::Done);
+    r.close();
+    let log = r.take();
+    let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin ")).collect();
+    assert_eq!(begins.len(), 2, "{log:?}");
+    assert!(begins[0].contains("3840x2160") && begins[1].contains("1920x1080"), "{begins:?}");
+}
+
+#[test]
+fn an_attachless_draw_with_an_empty_scissor_records_nothing() {
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    // The window scissor and the generic scissor do not meet.
+    set(&mut regs, 0x28204, 0);
+    set(&mut regs, 0x28208, (10 << 16) | 10);
+    set(&mut regs, 0x28240, (20 << 16) | 20);
+    set(&mut regs, 0x28244, (30 << 16) | 30);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(!r.take().iter().any(|l| l.starts_with("begin ")));
+}
+
+#[test]
+fn an_attachless_area_over_the_device_limit_refuses_by_name() {
+    let mut r = storing_rig(false);
+    r.max_fb.set(2048);
+    assert_eq!(r.auto(&attachless_regs()), Verdict::Skip(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
+    // At the limit it is drawn (a fresh frame: the refused draw's image is unrun in the first); an area with an attachment is not asked
+    // about the limit.
+    let mut r = storing_rig(false);
+    r.max_fb.set(3840);
+    assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
+    let mut r = storing_rig(true);
+    r.max_fb.set(16);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
+#[test]
+fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_refusals() {
+    // With no plane bound, no test can reject, whatever DB_DEPTH_CONTROL asks: every value of the word draws.
+    for dctl in [0u32, 1, 2, 8, 2 | (3 << 4), 0x007007f3, 0x007007fb, 0xFFFF_FFFF] {
+        let mut r = storing_rig(false);
+        let mut regs = attachless_regs();
+        set(&mut regs, 0x28800, dctl);
+        assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}");
+    }
+    // The early-test bit the stored stage was not built with is still refused.
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
+    // Several samples are still refused by name, with or without an attachment.
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    set(&mut regs, 0x28BE0, 2);
+    assert_eq!(r.auto(&regs), Verdict::Skip(targets::refusal::MSAA_UNSUPPORTED));
+}
+
+#[test]
+fn the_reads_of_a_draw_with_no_attachment_are_empty() {
+    let regs = attachless_regs();
+    let sel = ColorSelect::of(&regs, 1);
+    let (t, facts) = targets::decode(&regs, sel).unwrap();
+    let state = state_of(&regs, &t, &facts, sel, false).unwrap();
+    assert!(!reads::reads_of(&state, &t, sel).any());
+    assert_eq!(state.color_count, 0);
 }

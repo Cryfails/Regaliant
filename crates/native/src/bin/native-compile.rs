@@ -7,6 +7,7 @@
 //! the programs with images they never sample, the others counted as not compiled.
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
 //! runtime's default where every compute subgroup of the device is 32 wide).
+//! `--inspect <hash> [--dis]`: one program's translation (with `--dis` its instructions too).
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -49,6 +50,8 @@ fn main() {
             "--only" => only = args.next(),
             "--dyn" => dynamic = true,
             "--wavesg" => wavesg = true,
+            // (`--inspect` with `--dis`: the program's instructions too.)
+            "--dis" => {}
             // (Read below, with its hash.)
             "--inspect" | "--probe" => {
                 args.next();
@@ -93,6 +96,11 @@ fn main() {
                 println!("resources: {:?}", pp.plan.resources.iter().map(|r| (r.kind, r.written, r.atomic)).collect::<Vec<_>>());
                 println!("loads: {:?}", pp.plan.loads);
                 println!("table loads: {:?}", pp.plan.table_loads.keys().collect::<Vec<_>>());
+                if std::env::args().any(|a| a == "--dis") {
+                    for i in &pp.insts {
+                        println!("{:#07x}: {}", i.pc, rdna::disasm(i));
+                    }
+                }
                 match native::compile::compile(&pp) {
                     Ok((out, lay)) => {
                         println!("translated: {} words, lockstep {}, wave masks {}, subgroup waves {}, the wave as one subgroup {}, subgroup appends {}, masked skips {}, handles {}", out.spirv.len(), out.lockstep, out.wave_masks, out.sg_waves, out.wave_sg, out.sg_appends, out.masked_skips, lay.handles.len());

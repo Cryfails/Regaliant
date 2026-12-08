@@ -680,7 +680,7 @@ static EXT_MARKS: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = p
 /// `extents_marked`).
 static EXT_NEW: AtomicU64 = AtomicU64::new(0);
 /// The pages the extents missed (below their MiB's mark, above it) since the window report,
-/// kept with `DS_ALLOC_CENSUS=1` to name the call sites of the allocations holding them.
+/// kept to name the arena tags (and the allocations' call sites) holding them.
 static EXT_MISSED: parking_lot::Mutex<[Vec<u64>; 2]> = parking_lot::Mutex::new([Vec::new(), Vec::new()]);
 /// The pages the executor's own CP writes touched (`extents_on`; never cleared: a check).
 static EXT_OWN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
@@ -697,14 +697,49 @@ pub fn extents_own_write(a: u64, n: u64) {
     }
 }
 
-/// The extents' missed pages since the last call by the call site of the latest allocation
-/// holding them (`DS_ALLOC_CENSUS`'s log; "" without it).
-pub fn extents_missed_by_site() -> String {
-    if !alloc_census_on() {
-        return String::new();
-    }
+/// The extents' missed pages since the last call: by the arena tag holding them (with how many
+/// of the tag's MiBs the allocation table has frame allocations in), and with
+/// `DS_ALLOC_CENSUS=1` by the call site of the latest allocation holding them.
+pub fn extents_missed_report() -> String {
     let [below, above] = std::mem::take(&mut *EXT_MISSED.lock());
-    pages_by_site("the extents' misses below their MiB's mark by call site", &below)
+    let tags = arena_tags();
+    let mut runs: Vec<(u64, u64, usize)> = Vec::new();
+    for (k, t) in tags.iter().enumerate() {
+        for &(st, len) in &t.3 {
+            runs.push((st, st + len, k));
+        }
+    }
+    runs.sort_unstable();
+    let by_tag = |label: &str, pages: &[u64]| -> String {
+        if pages.is_empty() {
+            return String::new();
+        }
+        let mut n = vec![0u64; tags.len()];
+        let mut none = 0u64;
+        for &p in pages {
+            let i = runs.partition_point(|r| r.0 <= p);
+            match i.checked_sub(1).map(|i| runs[i]) {
+                Some((_, e, k)) if p < e => n[k] += 1,
+                _ => none += 1,
+            }
+        }
+        let mut order: Vec<usize> = (0..n.len()).filter(|&k| n[k] > 0).collect();
+        order.sort_by(|&a, &b| n[b].cmp(&n[a]));
+        let parts: Vec<String> = order
+            .iter()
+            .take(8)
+            .map(|&k| {
+                let t = &tags[k];
+                let mibs: Vec<u64> = t.3.iter().flat_map(|&(st, len)| (st >> 20)..((st + len) >> 20)).collect();
+                let framed = mibs.iter().filter(|&&m| alloc_entry(m) & 0x1F_FFFF != 0).count();
+                format!("[{}] tag {:#x} ({} units, {} of {} MiBs with frame allocations): {}", t.0, t.1, t.2, framed, mibs.len(), n[k])
+            })
+            .collect();
+        format!("    {label}: {} pages ({} in no tag's units): {}\n", pages.len(), none, parts.join("; "))
+    };
+    by_tag("the extents' misses below their MiB's mark by arena tag", &below)
+        + &by_tag("the extents' misses above their MiB's mark by arena tag", &above)
+        + &pages_by_site("the extents' misses below their MiB's mark by call site", &below)
         + &pages_by_site("the extents' misses above their MiB's mark by call site", &above)
 }
 
@@ -776,7 +811,6 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
     let m = g.get_or_insert_with(Default::default);
     let own = EXT_OWN.lock();
     let mut miss: [Vec<u64>; 2] = Default::default();
-    let keep = alloc_census_on();
     for p in read {
         if owner(p << 12) != arena {
             continue;
@@ -787,9 +821,7 @@ pub fn extents_census(written: &[u64], copied: &[u64], ranges: &[(u64, u64)]) ->
                 out[if marked { 0 } else { 1 }] += 1;
                 if !marked {
                     let e = alloc_entry(p >> 8);
-                    if keep {
-                        miss[usize::from(!arena_allocated(p << 12))].push(p << 12);
-                    }
+                    miss[usize::from(!arena_allocated(p << 12))].push(p << 12);
                     if own.as_ref().is_some_and(|o| o.contains(&p)) {
                         out[if arena_allocated(p << 12) { 8 } else { 9 }] += 1;
                     }

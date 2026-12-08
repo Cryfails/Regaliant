@@ -519,6 +519,9 @@ impl Arena for Tried<'_> {
     fn gpu_written_pieces(&self, r: GuestRange) -> Vec<(u64, u64)> {
         self.inner.gpu_written_pieces(r)
     }
+    fn gpu_written_newer(&self, r: GuestRange, stamp: u64) -> bool {
+        self.inner.gpu_written_newer(r, stamp)
+    }
     fn forward_source(&self, addr: u64) -> Option<u64> {
         self.note(GuestRange { base: addr, len: 4 });
         self.inner.forward_source(addr)
@@ -535,6 +538,9 @@ impl Arena for Tried<'_> {
     }
     fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
         self.inner.save_hole_besides(r, kind)
+    }
+    fn gpu_image_from(&self, base: u64) -> Option<u64> {
+        self.inner.gpu_image_from(base)
     }
     fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
         self.inner.submission(queue, submit)

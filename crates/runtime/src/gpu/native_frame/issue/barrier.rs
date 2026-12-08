@@ -731,7 +731,7 @@ impl Recorder for VkRecorder {
             // gaps between runs hold no byte a read could see (`arena_gap`).
             if follow && !self.all_written {
                 self.all_written = true;
-                self.written.add(lo, hi);
+                self.written.add_unbounded(lo, hi);
             }
         }
     }

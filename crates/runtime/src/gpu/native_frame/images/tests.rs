@@ -2067,17 +2067,59 @@ fn an_image_over_gpu_written_memory_takes_the_device_path_for_every_layout() {
     assert_eq!(device_layer(&odd, base, &l, None, 0).unwrap_err(), name::IMAGE_GPU_WRITTEN_RANGE);
 }
 
-/// Memory with two homes (a recorded write through another image over it): the arena's copy is not the one true contents.
+/// Memory with two homes (a recorded write through another image over it that is not older than the buffer writes over it): the
+/// arena's copy is not the one true contents.
 #[test]
 fn an_image_over_memory_another_image_stored_to_is_two_homes() {
+    use crate::gpu::native_frame::issue::arena::{Written, write_stamp};
     let recorded: BTreeSet<(u64, u32, u32)> = [(0x2000, 0, 0)].into();
     let others = || vec![(0x2000u64, (0x2000u64, 0x1000u64)), (0x8000, (0x8000, 0x1000))].into_iter();
-    // Another image stored to memory that meets the range: two homes. Memory it does not meet, or the image's own base: not.
-    assert!(two_homes_among(others(), &recorded, 0x1000, 0x1800, 0x2800));
-    assert!(!two_homes_among(others(), &recorded, 0x1000, 0x1000, 0x2000));
-    assert!(!two_homes_among(others(), &recorded, 0x2000, 0x2000, 0x3000));
-    assert!(!two_homes_among(others(), &recorded, 0x1000, 0x8000, 0x9000), "that image stored nothing");
-    assert!(!two_homes_among(others(), &BTreeSet::new(), 0x1000, 0x1800, 0x2800));
+    let homes = |latest: &BTreeMap<u64, u64>, w: &Written, base, lo, hi| two_homes_among(others(), &recorded, latest, &|a, b, s| w.newer_than(a, b, s), base, lo, hi);
+    // No buffer write at all: another image stored to memory that meets the range: two homes. Memory it does not meet, or the image's own
+    // base, or an image with no rows: not.
+    let none = Written::default();
+    let at = |s| BTreeMap::from([(0x2000u64, s)]);
+    let s = write_stamp();
+    assert!(homes(&at(s), &none, 0x1000, 0x1800, 0x2800));
+    assert!(!homes(&at(s), &none, 0x1000, 0x1000, 0x2000));
+    assert!(!homes(&at(s), &none, 0x2000, 0x2000, 0x3000));
+    assert!(!homes(&at(s), &none, 0x1000, 0x8000, 0x9000), "that image stored nothing");
+    assert!(!two_homes_among(others(), &BTreeSet::new(), &at(s), &|_, _, _| false, 0x1000, 0x1800, 0x2800));
+    // The image stored first, a buffer write covering what it meets came after: the buffer write is the newer, the arena's copy is true.
+    let image_first = write_stamp();
+    let w = Written::default();
+    w.add(0x1800, 0x2800);
+    assert!(!homes(&at(image_first), &w, 0x1000, 0x1800, 0x2800), "equal to the meeting");
+    let w = Written::default();
+    w.add(0x1000, 0x3000);
+    assert!(!homes(&at(image_first), &w, 0x1000, 0x1800, 0x2800), "the buffer write is larger than the meeting");
+    // The buffer write came first, the image stored after: the image is the newer.
+    let w = Written::default();
+    w.add(0x1000, 0x3000);
+    let image_last = write_stamp();
+    assert!(homes(&at(image_last), &w, 0x1000, 0x1800, 0x2800));
+    // Partial: the newer buffer write covers only part of what the image meets, or only the part outside it.
+    let w = Written::default();
+    w.add(0x2000, 0x2400);
+    assert!(homes(&at(image_first), &w, 0x1000, 0x1800, 0x2800), "bytes 0x2400 to 0x2800 no buffer wrote");
+    let w = Written::default();
+    w.add(0x1800, 0x2000);
+    assert!(homes(&at(image_first), &w, 0x1000, 0x1800, 0x2800), "the buffer write is outside the meeting");
+    // Two buffer writes, one before the image's store and one after: the older half is the image's.
+    let w = Written::default();
+    w.add(0x2000, 0x2400);
+    let mid = write_stamp();
+    w.add(0x2400, 0x2800);
+    assert!(homes(&at(mid), &w, 0x1000, 0x1800, 0x2800));
+    assert!(!homes(&at(mid), &w, 0x1000, 0x2400, 0x2800), "the range holds only the newer half");
+    // A write of unknown extent is newer than nothing.
+    let w = Written::default();
+    w.add_unbounded(0x1000, 0x3000);
+    assert!(homes(&at(image_first), &w, 0x1000, 0x1800, 0x2800));
+    // A surface with rows and no stamp counts as the newest.
+    let w = Written::default();
+    w.add(0x1000, 0x3000);
+    assert!(homes(&BTreeMap::new(), &w, 0x1000, 0x1800, 0x2800));
 }
 
 /// The integer class of a border (`border_map`, Vulkan "Instruction/Format/Sampler/Image View Validation": an INT `borderColor` goes with integer
@@ -2105,4 +2147,52 @@ fn an_integer_view_takes_the_int_border_class_and_a_custom_border_under_a_remapp
     assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_unorm)), Ok(None));
     assert_eq!(border_check(&s(1, 6), &t(0x1a4, r8_unorm)), Ok(Some((0x1a4, false))));
     assert!(uses_border(&s(0, 6)) && !uses_border(&s(0, 2)) && uses_border(&[2 << 3 | 6 << 6, 0, 0, 0]));
+}
+
+/// Every S# clamp mode (RDNA2 ISA Table 46: 0 Wrap, 1 Mirror, 2 ClampLastTexel, 3 MirrorOnceLastTexel, 4 ClampHalfBorder, 5
+/// MirrorOnceHalfBorder, 6 ClampBorder, 7 MirrorOnceBorder), on each of the three axes alone: the modes 4 to 7 read the border colour, so an
+/// integer view takes the INT border class under each of them (the gate is not `CLAMP_TO_BORDER` alone), the modes 0 to 3 never do.
+#[test]
+fn every_clamp_mode_that_reads_the_border_takes_the_int_class() {
+    let t = |dst: u32, format: u32| [0x1000, format << 20, 0, (9 << 28) | dst, 0, 0, 0, 0];
+    let (r8_uint, r8_unorm) = (5, 1);
+    for mode in 0u32..8 {
+        let reads = mode >= 4;
+        for axis in 0..3 {
+            for border in 0u32..3 {
+                let s = [mode << (3 * axis), 0, 0, border << 30];
+                assert_eq!(uses_border(&s), reads, "mode {mode} on axis {axis}");
+                let want = if reads { Some((0xfac | BORDER_INT, false)) } else { None };
+                // (Opaque black needs its component mapping only under a view that is not the identity.)
+                assert_eq!(border_map(&s, &t(0xfac, r8_uint)), want, "mode {mode} axis {axis} border {border}");
+                assert_eq!(border_map(&s, &t(0xfac, r8_unorm)), None, "a float view reads the FLOAT class: no key change");
+                // The custom border under an integer view is the named refusal for every mode, whether or not it reads the border.
+                assert_eq!(border_check(&[s[0], 0, 0, 3 << 30], &t(0xfac, r8_uint)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED));
+            }
+        }
+    }
+    // A mix of axes: any one axis reading the border is enough.
+    assert!(uses_border(&[2 | 1 << 3 | 7 << 6, 0, 0, 0]) && !uses_border(&[3 | 1 << 3 | 2 << 6, 0, 0, 0]));
+}
+
+/// Each recorded image write takes the next place in the one clock the buffer writes use, a surface keeps its latest, and the order of a
+/// buffer write and an image write decides `image_two_homes` both ways (the case that must change nothing: an image write never recorded).
+#[test]
+fn recorded_image_writes_and_buffer_writes_share_one_order() {
+    use crate::gpu::native_frame::issue::arena::Written;
+    let mut l = WriteLedger::default();
+    let w = Written::default();
+    let others = || vec![(0x2000u64, (0x2000u64, 0x1000u64))].into_iter();
+    let homes = |l: &WriteLedger, w: &Written| two_homes_among(others(), &l.recorded, &l.latest, &|a, b, s| w.newer_than(a, b, s), 0x1000, 0x2000, 0x3000);
+    assert!(!homes(&l, &w), "nothing was recorded through the other image");
+    l.record_levels(0x2000, 0, 0, (0, 1));
+    w.add(0x2000, 0x3000);
+    assert!(!homes(&l, &w), "the image stored first, the buffer write overwrote it");
+    l.record_levels(0x2000, 0, 0, (0, 1));
+    assert!(homes(&l, &w), "the image stored again after the buffer write");
+    w.add(0x2000, 0x3000);
+    assert!(!homes(&l, &w), "and the buffer write after that");
+    let first = l.latest[&0x2000];
+    l.record_levels(0x5000, 0, 2, (0, 1));
+    assert!(l.latest[&0x5000] > first && l.latest.len() == 2);
 }

@@ -63,6 +63,7 @@ impl Inner {
 }
 
 impl WordBook {
+    #[cfg_attr(not(test), allow(dead_code))]
     /// A refused or skipped command of queue `slot`, recorded at `rseq`, would have written `[start, end)`. A note with no
     /// length covers no byte.
     pub fn note(&self, start: u64, end: u64, rseq: u64, slot: usize) {

@@ -248,8 +248,10 @@ impl LiveArena {
     }
 
     /// Recorded work (queue `slot`, batch `value`) writes the guest range `b` names.
-    pub fn note_gpu_write(&self, b: &BufRef, slot: usize, value: u64) {
+    pub fn note_gpu_write(&self, b: &BufRef, slot: usize, value: u64, kind: u8) {
         if let Some(r) = self.guest_range(b) {
+            // (`DS_HEAP_PROBE`: a relaxed flag read when off.)
+            crate::heapprobe::gpu_write(r.base, r.base.saturating_add(r.len), slot, kind, value);
             self.mem.lock().note_gpu(r, slot, value);
         }
     }
@@ -260,6 +262,11 @@ impl LiveArena {
     }
 
     pub fn note_cp_words(&self, words: &[(u64, u32)], slot: usize, batch: u64) {
+        if crate::heapprobe::on() {
+            for &(addr, _) in words {
+                crate::heapprobe::gpu_write(addr & !3, (addr & !3) + 4, slot, crate::heapprobe::KIND_CP_WORD, batch);
+            }
+        }
         self.mem.lock().note_cp(words, slot, batch);
     }
 
@@ -485,7 +492,7 @@ impl SpineRecorder {
         }
     }
 
-    fn use_buffer(&mut self, b: BufRef, u: Use, note_write: bool) -> Option<vk::CommandBuffer> {
+    fn use_buffer(&mut self, b: BufRef, u: Use, note_write: bool, kind: u8) -> Option<vk::CommandBuffer> {
         let cb = self.begin()?;
         let (k, s, e) = self.key(&b);
         if self.hazards.note(k, s, e, u) {
@@ -496,7 +503,7 @@ impl SpineRecorder {
         }
         // The game's CPU does not see what this writes until the batch is done: the arena refuses the range till then.
         if note_write && matches!(u, Use::Write | Use::TransferDst) {
-            self.arena.note_gpu_write(&b, self.slot, self.spine.open_value(self.slot));
+            self.arena.note_gpu_write(&b, self.slot, self.spine.open_value(self.slot), kind);
         }
         Some(cb)
     }
@@ -524,7 +531,7 @@ impl Recorder for SpineRecorder {
     }
 
     fn buffer_use(&mut self, b: BufRef, u: Use) {
-        self.use_buffer(b, u, true);
+        self.use_buffer(b, u, true, if u == Use::Write { crate::heapprobe::KIND_SHADER } else { crate::heapprobe::KIND_TRANSFER });
     }
 
     fn would_barrier(&self, b: BufRef, u: Use) -> bool {
@@ -584,7 +591,7 @@ impl Recorder for SpineRecorder {
         let cb = self.order_cp()?;
         let (k, s, e) = self.key(&src);
         self.hazards.note(k, s, e, Use::TransferSrc);
-        self.use_buffer(dst, Use::TransferDst, true);
+        self.use_buffer(dst, Use::TransferDst, true, crate::heapprobe::KIND_COPY);
         self.ops.copy_buffer(cb, src.buffer, dst.buffer, src.offset, dst.offset, src.len);
         Ok(())
     }
@@ -597,7 +604,7 @@ impl Recorder for SpineRecorder {
             return Err(CP_UNALIGNED);
         }
         let cb = self.order_cp()?;
-        self.use_buffer(dst, Use::TransferDst, true);
+        self.use_buffer(dst, Use::TransferDst, true, crate::heapprobe::KIND_FILL);
         self.ops.fill_buffer(cb, dst.buffer, dst.offset, dst.len, value);
         Ok(())
     }
@@ -1542,6 +1549,15 @@ impl VkWindows {
 
 /// The live engine's windows, for the memory manager's decommit rule (`gpu::imports_may_cover`).
 static LIVE_WINDOWS: OnceLock<Arc<VkWindows>> = OnceLock::new();
+
+/// `DS_HEAP_PROBE`, research only: the first live window that overlaps guest [base, base+len), as (start, end, class name). `Err(())`:
+/// the window list is busy or no live engine is installed (the answer is not known; never waits, for the fatal-fault report).
+pub fn probe_window_covering(base: u64, len: u64) -> Result<Option<(u64, u64, &'static str)>, ()> {
+    let w = LIVE_WINDOWS.get().ok_or(())?;
+    let st = w.state.try_lock().ok_or(())?;
+    let end = base.saturating_add(len);
+    Ok(st.by_start.range(..end).rev().take(LOOKBACK).find(|(_, w)| base < w.end).map(|(&s, w)| (s, w.end, if w.class == Class::Writable { "writable, imported in place" } else { "read-only copy" })))
+}
 
 /// Whether a live window (never freed in slice 1) may cover guest [base, base+len): true also while the window list is busy
 /// (an import in progress, or a caller inside the memory manager's lock while `window` holds the list and takes that lock).

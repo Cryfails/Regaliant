@@ -1754,6 +1754,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                 }
             }
         }
+        if code == 0xC0000005 {
+            // DS_HEAP_PROBE: the guest heap's free tree at its two crash sites (nothing unless the switch is on).
+            crate::heapprobe::report(ctx, rip, &mut r);
+        }
         if code != 0xC00000FD {
             // Exact host frames (unwind tables) down to the first guest frame,
             // then the guest frame-pointer chain (checked page by page, so it

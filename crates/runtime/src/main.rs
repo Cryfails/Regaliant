@@ -16,6 +16,7 @@ mod gpu;
 mod guestprof;
 mod hostprof;
 mod heap;
+mod heapprobe;
 mod heapsites;
 mod hosted;
 mod hostcensus;

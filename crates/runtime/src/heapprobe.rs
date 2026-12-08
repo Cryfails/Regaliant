@@ -58,6 +58,25 @@
 //!  - The world lock's takes and waits per call site (`#[track_caller]`), a wait charged also to the site that held the lock when the
 //!    waiter looked: the top 8 sites are printed in the `NFRAME LIVE` row.
 //!
+//! Round 8 part B (the Opus diagnosis of boot 7's crash: the bad node was one above the one the fault read, and the 1 MiB "block" was the
+//! probe's own clamp of a float size word):
+//!  - The tree walk checks every node on its path (`node_faults`: the up link `[node+0x20]` must be the parent, as it was on every node
+//!    above the corrupt one in boot 7, and the size must lie within the bounds the path implies) and reports the FIRST node that fails,
+//!    not its child: its 64 bytes, each of its six words as an address, its page and guest mapping, and its block's evidence (below)
+//!    with an extent of the header and links only when its size word fails (no clamp; the fault's own parent keeps the size word when no
+//!    node above failed). The walk then goes on (at most 16 nodes) to the fault's node, as before.
+//!  - The block's evidence lists every alloc, free and deleter free of the probed heap whose memory holds or touches the block
+//!    (the alloc record's size is now the larger of the header size and the size asked for), every region added over it, the guest
+//!    mapping that owns its page (the engine's memory map, `mem::MEM`), up to 12 GPU writes over it each marked before or after the
+//!    newest free that covers it, with the counts, and the waits passed since.
+//!  - The free hook reads the header word of every freed block (all heaps of the class; the same page query as the size) and logs at
+//!    once, the first 64 times, a free whose header lacks the in-use bit (0x1: set by the allocate at eboot+0x802bc6, cleared by the
+//!    free at eboot+0x80307e; the diagnosis named 0x4, which is the tail-dword flag set at 0x802c0d), and a deferred-deleter free of
+//!    memory the freed set already holds as freed. Both lines go to the log and to the fault report.
+//!  - Not built: the optional per-flush walk of the tree (one unlocked walk of every node per flip with a page query per word; its cost
+//!    is not measured and a racing walk would flag a node the guest is changing). The first-bad-node report and the free lines name the
+//!    block and the free instead.
+//!
 //! Cost. Off: nothing is hooked; the GPU-write sites read one relaxed flag per recorded write (a write the engine records, never
 //! per frame work of its own); the fault path reads it once. On: every call of the guest's free function pays the hook trampoline
 //! (the register file and SSE state saved and restored, as for any `DS_TEXT_HOOK` site) and one compare; a free of heap `H` adds one
@@ -350,20 +369,76 @@ extern "sysv64" fn free_entry(regs: *const u64, _index: u32) {
     if ptr == 0 {
         return;
     }
-    let size = block_size(ptr);
+    let hdr = header(ptr);
+    let size = hdr.map_or(0, |h| h & !7);
     let (dptr, dflush) = DELETING.with(|d| d.get());
     let via = if dptr == ptr { Via::Deleter(dflush) } else { Via::HeapFree };
-    if heap != HEAP.load(Ordering::Relaxed) {
-        other_event(EV_FREE, heap, ptr, size, ret_of(r));
-    } else {
-        let ret0 = rd(r[4].wrapping_add(0xd8)).unwrap_or(0);
-        let c = callers(ret0, r[5]);
+    let ours = heap == HEAP.load(Ordering::Relaxed);
+    let c = if ours { callers(rd(r[4].wrapping_add(0xd8)).unwrap_or(0), r[5]) } else { [ret_of(r), 0, 0] };
+    if ours {
         event(EV_FREE, ptr, size, c[0], c[1], c[2]);
+    } else {
+        other_event(EV_FREE, heap, ptr, size, c[0]);
+    }
+    // A free of a block whose header says it is not in use: a second free of the same block, or a pointer that is no block of the class.
+    if let Some(h) = hdr.filter(|h| h & IN_USE == 0) {
+        not_in_use(heap, ptr, h, via, c);
     }
     if via != Via::HeapFree {
         DELETING.with(|d| d.set((0, 0)));
     }
     freed_note(ptr.wrapping_sub(0x10), ptr.saturating_add(size), heap, via);
+}
+
+/// The in-use bit of a block's header word `[user pointer - 8]` (read from the guest instructions: the allocate sets it at
+/// eboot+0x802bc6, the free clears it at eboot+0x80307e and the neighbour merge of the free tests it at eboot+0x8032ca and 0x803337).
+/// Bit 0x4 is not this bit: the allocate sets it at eboot+0x802c0d only with a tail dword, which the free reads at 0x80305b.
+const IN_USE: u64 = 0x1;
+/// Lines logged of frees of a block not in use (the first 64, then counted).
+const NOT_IN_USE_MAX: u64 = 64;
+static NOT_IN_USE_HITS: AtomicU64 = AtomicU64::new(0);
+static NOT_IN_USE_TEXT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The header word of a block: None for a pointer that is not 8-aligned user memory or whose page is not readable.
+fn header(ptr: u64) -> Option<u64> {
+    if ptr >= 0x1_0000 && ptr & 7 == 0 { rd(ptr - 8) } else { None }
+}
+
+fn not_in_use(heap: u64, ptr: u64, hdr: u64, via: Via, c: [u64; 3]) {
+    let by = match via {
+        Via::Deleter(f) => format!("by the deferred deleter in flush {f} (see its line before for the freed set)"),
+        _ => format!("by a direct call, freed set says: {}", freed_overlap_text(ptr.wrapping_sub(0x10), ptr.saturating_add(hdr & !7))),
+    };
+    double_free_line(format!(
+        "free of a block not in use: heap {heap:#x}{} user pointer {ptr:#x} header word {hdr:#x} (in-use bit 0x1 clear) {by}, thread {} flip {}, callers {} <- {} <- {}",
+        if heap == HEAP.load(Ordering::Relaxed) { " (the probed heap)" } else { "" },
+        thread_id(),
+        flip(),
+        code_at(c[0]),
+        code_at(c[1]),
+        code_at(c[2]),
+    ));
+}
+
+/// One line about a free of memory that was already freed (the first `NOT_IN_USE_MAX`, then counted): logged at once and kept for
+/// the fault report.
+fn double_free_line(line: String) {
+    if NOT_IN_USE_HITS.fetch_add(1, Ordering::Relaxed) >= NOT_IN_USE_MAX {
+        return;
+    }
+    crate::warn!("heap probe: {line}");
+    NOT_IN_USE_TEXT.lock().push(line);
+}
+
+/// What the freed set says about `[lo, hi)`: the newest freed block it overlaps and who freed it, or that none does.
+fn freed_overlap_text(lo: u64, hi: u64) -> String {
+    match overlap(&FREED.lock(), lo, hi) {
+        Some((s, f)) => {
+            let per_ms = PROBE.get().map_or(1.0e6, |p| ticks_per_ms(p, tsc()));
+            format!("{s:#x}..{:#x} {}", f.end, via_text(&f, tsc(), per_ms))
+        }
+        None => "nothing freed since its last alloc overlaps it".to_string(),
+    }
 }
 
 /// The hook at the allocate's epilogue: rbx the user pointer (0: nothing allocated), r12 the heap or the heap + 0x20, `[rbp-0x40]`
@@ -381,7 +456,9 @@ extern "sysv64" fn alloc_epilogue(regs: *const u64, _index: u32) {
     freed_clear(ptr.wrapping_sub(0x10), ptr.saturating_add(block_size(ptr).max(size)));
     if h == heap || h.wrapping_sub(0x20) == heap {
         let c = callers(rd(r[5].wrapping_add(8)).unwrap_or(0), rd(r[5]).unwrap_or(0));
-        event(EV_ALLOC, ptr, size, c[0], c[1], c[2]);
+        // The span recorded is the larger of the block's header size and the size asked for, so that a later search for a block that
+        // lies inside an allocation finds it.
+        event(EV_ALLOC, ptr, size.max(block_size(ptr)), c[0], c[1], c[2]);
     } else {
         other_event(EV_ALLOC, h, ptr, size, rd(r[5].wrapping_add(8)).unwrap_or(0));
     }
@@ -420,6 +497,16 @@ extern "sysv64" fn deleter_free(regs: *const u64, _index: u32) {
     let size = block_size(ptr);
     event(EV_DELETER, ptr, size, FLUSH_SLOT.load(Ordering::Relaxed), FLUSH_VALUE.load(Ordering::Relaxed), FLUSH_EXPECT.load(Ordering::Relaxed));
     DELETING.with(|d| d.set((ptr, seq)));
+    // Memory the freed set already holds as freed (no hooked alloc since) is freed again here: a second free, named at once.
+    let (lo, hi) = (ptr.wrapping_sub(0x10), ptr.saturating_add(size));
+    if hi > lo && lo >= 0x1_0000 && overlap(&FREED.lock(), lo, hi).is_some() {
+        double_free_line(format!(
+            "the deferred deleter (flush {seq}, thread {}, flip {}) frees {ptr:#x} (size {size:#x}) which the freed set already holds as freed: {}",
+            thread_id(),
+            flip(),
+            freed_overlap_text(lo, hi)
+        ));
+    }
     // The deleter's queue is the memory's last owner's free whichever allocator the pointer goes back to: it is recorded as freed here
     // (a pointer that is no 8-aligned heap block has no size and is not).
     freed_note(ptr.wrapping_sub(0x10), ptr.saturating_add(size), 0, Via::Deleter(seq));
@@ -1051,19 +1138,56 @@ pub fn report(ctx: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, rip
     let _ = writeln!(out, "  rings: {} events recorded ({} held), {} GPU writes ({} held), {} passed waits ({} held), {} flushes", p.ev.count(), p.ev.held(), p.gpu.count(), p.gpu.held(), p.waits.count(), p.waits.held(), FLUSH_SEQ.load(Ordering::Relaxed));
 }
 
+/// The free tree's per-node checks: what a node reached by a path must satisfy. Seen on the boot-7 walk, not defined by any
+/// source: the word at `+0x20` of each tree node held its parent's user pointer on every node above the corrupt one; the size
+/// (`& !7`) of a node lies between the bounds the path gives (a child below a node whose size was searched under is no larger than
+/// it, one above no smaller; inclusive, so that a bound the code does not define strictly is never judged against it). `parent` is
+/// None for the root (its up link is not judged). Returns the reasons, empty when the node passes.
+fn node_faults(parent: Option<u64>, lo: u64, hi: u64, hdr: u64, up: u64) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(par) = parent
+        && up != par
+    {
+        v.push(format!("up link [node+0x20] = {up:#x} is not the parent {par:#x}"));
+    }
+    let size = hdr & !7;
+    if size < lo || size > hi {
+        v.push(format!("size word {hdr:#x} is outside the bounds the path implies ({lo:#x}..={hi:#x})"));
+    }
+    v
+}
+
+/// How many nodes are still walked after the first bad one, to reach the fault's own node.
+const WALK_AFTER_BAD: usize = 16;
+
 fn walk(out: &mut String, p: &Probe, nil: u64, root: u64, key: u64, bad: u64) {
     let mut node = root;
     let mut parent: Option<(u64, usize)> = None;
+    let (mut lo, mut hi) = (0u64, u64::MAX);
+    let mut first_bad: Option<u64> = None;
+    let mut after_bad = 0usize;
     for depth in 0..WALK_MAX {
         if node == nil {
             let _ = writeln!(out, "  walk ends at the empty marker after {depth} nodes");
             return;
         }
+        if first_bad.is_some() {
+            after_bad += 1;
+            if after_bad > WALK_AFTER_BAD && node != bad {
+                let _ = writeln!(out, "  walk stopped {WALK_AFTER_BAD} nodes after the first bad node without reaching the fault's node {bad:#x}");
+                return;
+            }
+        }
         let readable = page_ok(node.wrapping_sub(0x10), 0x30);
         if node == bad || !readable {
             let _ = writeln!(out, "  walk: node {node:#x} (depth {depth}) {}", if readable { "is the node whose header the fault read" } else { "is not readable" });
             match parent {
-                Some((par, dir)) => bad_parent(out, p, par, dir, node),
+                Some((par, dir)) => {
+                    // The parent's extent: its size word when it passed the path's bounds, else only the header and links.
+                    let psize = rd(par - 8).map_or(0, |h| h & !7);
+                    let ext = if first_bad.is_none() && psize >= 0x10 { (psize + 0x10).max(0x40) } else { 0x40 };
+                    bad_parent(out, p, par, dir, node, ext, first_bad == Some(par));
+                }
                 None => {
                     let _ = writeln!(out, "  BAD LINK: the root pointer [{nil:#x}] itself");
                 }
@@ -1074,9 +1198,28 @@ fn walk(out: &mut String, p: &Probe, nil: u64, root: u64, key: u64, bad: u64) {
         let hdr = g(0u64.wrapping_sub(8));
         let size = hdr & !7;
         let _ = writeln!(out, "  walk[{depth}] node {node:#x} size {size:#x} flags {:#x} child0 {:#x} child1 {:#x} equal {:#x} {:#x} up {:#x} mapping {}", hdr & 7, g(0), g(8), g(0x10), g(0x18), g(0x20), map_range(node).map_or("none".to_string(), |(s, n)| format!("{s:#x}+{n:#x}")));
+        if first_bad.is_none() {
+            let why = node_faults(parent.map(|(p, _)| p), lo, hi, hdr, g(0x20));
+            if !why.is_empty() {
+                first_bad = Some(node);
+                let _ = writeln!(out, "  FIRST BAD NODE: walk[{depth}] node {node:#x}: {} (the walk below it follows this node's own words)", why.join("; "));
+                // Its header and links, and what is known of its block; the extent is only the header and links when the size word is bad.
+                let ext = if node_faults(None, lo, hi, hdr, 0).is_empty() { size.saturating_add(0x10).max(0x40) } else { 0x40 };
+                let _ = writeln!(out, "    64 bytes from {:#x} (header, size word, links); the six words after the size word as addresses:", node - 0x10);
+                dump64(out, node - 0x10);
+                for k in 0..6u64 {
+                    let w = g(8 * k);
+                    let _ = writeln!(out, "      [node+{:#x}] = {w:#x}: {}", 8 * k, if w >= 0x1_0000 { page_text(w) } else { "not an address".to_string() });
+                }
+                let _ = writeln!(out, "    block: {}", page_text(node));
+                block_evidence(out, p, node - 0x10, node - 0x10 + ext, "bad block");
+            }
+        }
         let dir = if key < size {
+            hi = hi.min(size);
             0
         } else if key > size {
+            lo = lo.max(size);
             1
         } else {
             let _ = writeln!(out, "  walk ends: equal size, the key joins this node's equal-size list");
@@ -1128,14 +1271,16 @@ fn gpu_text(r: &[u64; 8], ago: &dyn Fn(u64) -> String) -> String {
     format!("{:#x}..{:#x} {} queue {} batch {} flip {} {}", r[1], r[2], kind_name((r[3] >> 8) as u8), r[3] & 0xff, r[3] >> 16, r[4], ago(r[0]))
 }
 
-fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
+/// The fault's own report: node `par`'s child `dir` is `link`, which cannot be read as a node. `ext` is the parent block's extent in
+/// bytes from its start (its size word when that is within the path's bounds, else the header and links only; never a clamped guess).
+fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64, ext: u64, evidence_done: bool) {
     let f = |v: u64| format!("{} / {}", f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32));
     let _ = writeln!(out, "  BAD LINK: node {par:#x} child[{dir}] = {link:#x} (as two f32: {}; as a 64-bit word: bits 47:0 {:#x}, bits 61:48 {}, canonical address: {})", f(link), link & 0xffff_ffff_ffff, (link >> 48) & 0x3fff, (link >> 47 == 0) || (link >> 47 == 0x1_ffff));
     let _ = writeln!(out, "    64 bytes from {:#x} (header, size word, links):", par - 0x10);
     dump64(out, par - 0x10);
     let _ = writeln!(out, "    parent block: {}", page_text(par));
-    let block_end = par + rd(par - 8).map_or(0x40, |h| (h & !7).clamp(0x10, 1 << 20));
-    let _ = writeln!(out, "    parent block {:#x}..{block_end:#x}: {}", par - 0x10, window_text(par - 0x10, block_end - par + 0x10));
+    let block_end = par - 0x10 + ext;
+    let _ = writeln!(out, "    parent block {:#x}..{block_end:#x}{}: {}", par - 0x10, if ext == 0x40 { " (header and links only: the size word is not trusted)" } else { "" }, window_text(par - 0x10, ext));
     let _ = writeln!(out, "    bad link value {link:#x} as an address: {} ; {}", page_text(link), window_text(link, 8));
     let _ = writeln!(
         out,
@@ -1149,10 +1294,21 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
             _ => "the parent is in no mapping",
         }
     );
+    if evidence_done {
+        let _ = writeln!(out, "    (this is the first bad node: its block's records are above)");
+        return;
+    }
+    block_evidence(out, p, par - 0x10, block_end, "parent block");
+}
+
+/// The records about the block `[lo, hi)` (`lo` its header): allocs, frees and deleter frees of the probed heap whose range holds or
+/// touches it, the other heaps' records, the GPU writes over it before and after its last free, the waits passed since, the flush that
+/// freed it, the freed set, the use-after-free and free-not-in-use lines, the frame-done word writes. `what` names it in the lines.
+fn block_evidence(out: &mut String, p: &Probe, lo: u64, hi: u64, what: &str) {
+    let par = lo + 0x10;
     let now = tsc();
     let per_ms = ticks_per_ms(p, now);
     let ago = |t: u64| format!("{:.1} ms before the fault", now.wrapping_sub(t) as f64 / per_ms);
-    let (lo, hi) = (par - 0x10, block_end);
 
     // The block's own records (alloc, free, deleter free), newest first, and records of blocks that overlap it.
     let mut own: Vec<[u64; 8]> = Vec::new();
@@ -1163,17 +1319,26 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
             continue;
         }
         let (ptr, size) = (r[2], r[3]);
-        if ptr == par {
+        if ptr == par && kind != EV_REGION {
             own.push(r);
             if own.len() == 12 {
                 break;
             }
-        } else if near.len() < 4 && ptr.wrapping_sub(0x10) < hi && lo < ptr.wrapping_sub(0x10) + size.max(0x10) {
-            near.push(r);
+        } else if near.len() < 12 {
+            // The memory the record names: a block (user pointer - 0x10, the header size or size asked for, plus the header) or a
+            // region added to the heap; the other kinds name no memory.
+            let span = match kind {
+                EV_ALLOC | EV_FREE | EV_DELETER => Some((ptr.wrapping_sub(0x10), ptr.wrapping_sub(0x10).saturating_add(size.max(0x10)))),
+                EV_REGION => Some((ptr, ptr.saturating_add(size))),
+                _ => None,
+            };
+            if span.is_some_and(|(s, e)| s < hi && lo < e) {
+                near.push(r);
+            }
         }
     }
     if own.is_empty() {
-        let _ = writeln!(out, "    no recorded alloc, free or deleter free of the parent block ({} events held)", p.ev.held());
+        let _ = writeln!(out, "    no recorded alloc, free or deleter free with exactly the {what}'s user pointer ({} events held)", p.ev.held());
     }
     for r in &own {
         let _ = writeln!(out, "    block record: {}", event_text(r, &ago));
@@ -1181,7 +1346,8 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
     for r in &near {
         let _ = writeln!(out, "    overlapping block record: {}", event_text(r, &ago));
     }
-    let freed_at = own.iter().find(|r| matches!(r[1] & 0xff, EV_FREE | EV_DELETER)).map(|r| r[0]);
+    // The block's last free: its own newest free or deleter free, or one of a block that holds it, whichever is newer.
+    let freed_at = own.iter().chain(near.iter()).filter(|r| matches!(r[1] & 0xff, EV_FREE | EV_DELETER)).map(|r| r[0]).max();
 
     // The flush that freed it (the deleter's newest record of the block) and that flush's frame-done word.
     if let Some(d) = own.iter().find(|r| r[1] & 0xff == EV_DELETER) {
@@ -1202,14 +1368,19 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
     }
 
     // GPU writes against the block: the last 4096 counted, the newest hits listed, each against the block's last free.
-    let (mut in_window, mut in_ring, mut shown) = (0, 0, 0);
+    let (mut in_window, mut in_ring, mut shown, mut after, mut before) = (0, 0, 0, 0, 0);
     for (k, r) in p.gpu.newest().enumerate() {
         if r[1] < hi && lo < r[2] {
             in_ring += 1;
             if k < GPU_WINDOW {
                 in_window += 1;
             }
-            if shown < 8 {
+            match freed_at {
+                Some(t) if r[0] >= t => after += 1,
+                Some(_) => before += 1,
+                None => {}
+            }
+            if shown < 12 {
                 shown += 1;
                 let rel = match freed_at {
                     Some(t) if r[0] >= t => "AFTER the block's last free",
@@ -1220,7 +1391,7 @@ fn bad_parent(out: &mut String, p: &Probe, par: u64, dir: usize, link: u64) {
             }
         }
     }
-    let _ = writeln!(out, "    GPU writes touching the parent block: {in_window} of the last {} recorded, {in_ring} of the {} held", GPU_WINDOW.min(p.gpu.held() as usize), p.gpu.held());
+    let _ = writeln!(out, "    GPU writes touching the {what}: {in_window} of the last {} recorded, {in_ring} of the {} held ({after} after its last free, {before} before it)", GPU_WINDOW.min(p.gpu.held() as usize), p.gpu.held());
 
     // Waits the CP passed without a proof, per queue and name, since the block's last free (all held when none is recorded).
     let since = freed_at.unwrap_or(0);
@@ -1298,6 +1469,10 @@ fn extras(out: &mut String, p: &Probe, lo: u64, hi: u64, ago: &dyn Fn(u64) -> St
     }
     let _ = writeln!(out, "    freed set holds {} blocks; {}", freed.len(), uaf_summary());
     drop(freed);
+    let _ = writeln!(out, "    frees of memory already freed: {} ({} lines kept)", NOT_IN_USE_HITS.load(Ordering::Relaxed), NOT_IN_USE_TEXT.lock().len());
+    for l in NOT_IN_USE_TEXT.lock().iter().take(8) {
+        let _ = writeln!(out, "    {l}");
+    }
     for l in UAF_TEXT.lock().iter().take(8) {
         let _ = writeln!(out, "    use after free: {l}");
     }
@@ -1403,6 +1578,7 @@ mod tests {
         put(&mut mem, a + 8, b); // child1: B
         put(&mut mem, b - 8, 0x200); // B: size 0x200
         put(&mut mem, b, nil);
+        put(&mut mem, b + 0x20, a); // B's up link: its parent A (a node that passes every check)
         let bad = f32::to_bits(1.42) as u64 | (f32::to_bits(74.7) as u64) << 32;
         put(&mut mem, b + 8, bad); // child1 of B: two floats
         let p = Probe { ev: Ring::new(8, 1 << 10), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), other: Ring::new(6, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() };
@@ -1423,6 +1599,7 @@ mod tests {
         assert!(out.contains(&format!("walk[0] node {a:#x} size 0x100")), "{out}");
         assert!(out.contains(&format!("walk[1] node {b:#x} size 0x200")), "{out}");
         assert!(out.contains(&format!("BAD LINK: node {b:#x} child[1] = {bad:#x}")), "{out}");
+        assert!(!out.contains("FIRST BAD NODE"), "every node passed its checks: {out}");
         assert!(out.contains("1.42 / 74.7") && out.contains("canonical address: false"), "{out}");
         assert!(out.contains("block record: alloc") && out.contains("callers 0xa1 <- 0xa2 <- 0xa3") && out.contains("thread 5 flip 40"), "{out}");
         assert!(out.contains("block record: free") && out.contains("thread 77 flip 43"), "{out}");
@@ -1440,6 +1617,65 @@ mod tests {
         let mut out = String::new();
         walk(&mut out, &p, nil, a, 0x50, 0xdead);
         assert!(out.contains("walk ends at the empty marker after 1 nodes"), "{out}");
+    }
+
+    /// The diagnosis' case: a node above the one the fault read is already corrupt (its up link is not its parent and its size
+    /// word is the float 1.0, outside the bounds the path implies). The walk names that node and reports its block (extent: the
+    /// header and links only, no clamped size), the allocation that holds it, and the GPU write over it after the holder's free.
+    #[test]
+    fn the_walk_names_the_first_node_that_fails_its_checks() {
+        let mut mem = vec![0u64; 0x800];
+        let base = mem.as_mut_ptr() as u64;
+        let heap = base;
+        let nil = heap + ROOT;
+        let (r, a, b, c) = (base + 0x400, base + 0x500, base + 0x600, base + 0x700);
+        let put = |mem: &mut Vec<u64>, addr: u64, v: u64| mem[((addr - base) / 8) as usize] = v;
+        put(&mut mem, nil, r);
+        // R (size 0x1000) -> child0 A (0x100) -> child1 B (0x200) -> child1 C: the key 0x400 goes left at R and right at A and B,
+        // so C must lie in 0x200..=0x1000.
+        put(&mut mem, r - 8, 0x1000);
+        put(&mut mem, r, a);
+        put(&mut mem, r + 8, nil);
+        put(&mut mem, a - 8, 0x100);
+        put(&mut mem, a, nil);
+        put(&mut mem, a + 8, b);
+        put(&mut mem, a + 0x20, r);
+        put(&mut mem, b - 8, 0x200);
+        put(&mut mem, b, nil);
+        put(&mut mem, b + 8, c);
+        put(&mut mem, b + 0x20, a);
+        // C: the size word is 1.0f32 and the up link a pointer into R's own range; its child words are pointers.
+        let one = f32::to_bits(1.0) as u64;
+        put(&mut mem, c - 8, one);
+        put(&mut mem, c, one);
+        put(&mut mem, c + 8, one);
+        put(&mut mem, c + 0x20, r + 0x20);
+        let p = Probe { ev: Ring::new(8, 1 << 10), gpu: Ring::new(5, 1 << 10), waits: Ring::new(5, 1 << 8), other: Ring::new(6, 1 << 8), tsc0: tsc(), at0: std::time::Instant::now() };
+        // An allocation of 0x800 bytes at c - 0x200 holds C's block; it was freed; then a shader wrote C's header.
+        let holder = c - 0x200;
+        p.ev.put(&[tsc(), EV_ALLOC | 5 << 8 | 40 << 32, holder, 0x800, 0xa1, 0xa2, 0xa3, 6]);
+        p.ev.put(&[tsc(), EV_FREE | 77 << 8 | 41 << 32, holder, 0x800, 0xf1, 0xf2, 0xf3, 7]);
+        p.gpu.put(&[tsc(), c - 0x10, c + 0x20, 2 | (KIND_SHADER as u64) << 8 | 3 << 16, 43]);
+        p.gpu.put(&[tsc(), 0x7e7e000, 0x7e7e100, 1 | (KIND_SHADER as u64) << 8 | 3 << 16, 43]);
+        let mut out = String::new();
+        // The fault read C's child0, which is the word 1.0 as an address.
+        walk(&mut out, &p, nil, r, 0x400, one);
+        assert!(out.contains(&format!("FIRST BAD NODE: walk[3] node {c:#x}")), "{out}");
+        assert!(out.contains(&format!("up link [node+0x20] = {:#x} is not the parent {b:#x}", r + 0x20)), "{out}");
+        assert!(out.contains("size word 0x3f800000 is outside the bounds the path implies (0x200..=0x1000)"), "{out}");
+        assert!(!out.contains("FIRST BAD NODE: walk[1]") && !out.contains("FIRST BAD NODE: walk[2]"), "the nodes above passed: {out}");
+        assert!(out.contains("no other heap of the class") || out.contains("other heap"), "{out}");
+        assert!(out.contains("overlapping block record: alloc user pointer") && out.contains("overlapping block record: free"), "{out}");
+        assert!(out.contains("AFTER the block's last free") && !out.contains("0x7e7e000"), "{out}");
+        assert!(out.contains("GPU writes touching the bad block: 1 of the last 2 recorded, 1 of the 2 held (1 after its last free, 0 before it)"), "{out}");
+        // The fault's own node is reported once, its evidence not repeated.
+        assert!(out.contains(&format!("BAD LINK: node {c:#x} child[0] = {one:#x}")) && out.contains("this is the first bad node"), "{out}");
+        assert!(out.contains("header and links only: the size word is not trusted"), "{out}");
+        assert_eq!(out.matches("overlapping block record: alloc").count(), 1, "{out}");
+        // The node checks alone: a root is not judged on its up link, and the bounds are inclusive.
+        assert!(node_faults(None, 0, u64::MAX, 0x100 | 1, 0xdead).is_empty());
+        assert!(node_faults(Some(5), 0x100, 0x100, 0x100, 5).is_empty());
+        assert_eq!(node_faults(Some(5), 0x100, 0x200, 0x300, 6).len(), 2);
     }
 
     /// The freed set: a block freed, a hole carved by an alloc inside it, the overlap queries and the edges.
@@ -1611,5 +1847,34 @@ mod tests {
         regs[3] = 0;
         alloc_epilogue(regs.as_ptr(), 0);
         assert_eq!(p.ev.count(), n, "an allocation that failed is not recorded");
+        // A free of a block whose header lacks the in-use bit (bit 0x4, the tail flag, is not it) is named at once, with the callers.
+        let h0 = NOT_IN_USE_HITS.load(Ordering::Relaxed);
+        let t0 = NOT_IN_USE_TEXT.lock().len();
+        let loose = at(0x500);
+        mem[0x4ff] = 0x80 | 4; // header: size 0x80, tail flag set, in-use bit clear
+        let mut regs = [0u64; 16];
+        regs[4] = at(0x30) - 0xd8;
+        regs[5] = at(0x40);
+        regs[6] = loose;
+        regs[7] = heap;
+        free_entry(regs.as_ptr(), 0);
+        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1);
+        let line = NOT_IN_USE_TEXT.lock()[t0].clone();
+        assert!(line.contains("free of a block not in use") && line.contains(&format!("user pointer {loose:#x} header word 0x84")) && line.contains("(the probed heap)"), "{line}");
+        assert!(line.contains("callers 0xaaaa <- 0xbbbb <- 0xcccc") || line.contains("<- 0xbbbb"), "{line}");
+        // A block in use is not named; a pointer that cannot be read is not either.
+        mem[0x4ff] = 0x80 | 1;
+        free_entry(regs.as_ptr(), 0);
+        regs[6] = 0x1234;
+        free_entry(regs.as_ptr(), 0);
+        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1);
+        // The deleter freeing a block the freed set already holds as freed (the first deleter free above recorded `user`).
+        let mut regs = [0u64; 16];
+        regs[14] = at(0x20);
+        deleter_free(regs.as_ptr(), 0);
+        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 1, "the first deleter free of the block is no second free");
+        deleter_free(regs.as_ptr(), 0);
+        assert_eq!(NOT_IN_USE_HITS.load(Ordering::Relaxed), h0 + 2);
+        assert!(NOT_IN_USE_TEXT.lock().last().unwrap().contains("which the freed set already holds as freed"));
     }
 }

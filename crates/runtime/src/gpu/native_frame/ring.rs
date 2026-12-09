@@ -4,10 +4,10 @@
 //! Layout (little endian). Header, 16 bytes: `{count, cap, overflow, frame}`. Then `cap` entries of 32 bytes each:
 //! `{seq u32, code u32, addr u64, detail u32, kind u32, extra u64}`. A shader takes a slot with one atomic add on
 //! `count`; a slot at or past `cap` is not written and sets `overflow` instead (to the sequence number of the first command that
-//! found the ring full, plus one). After the entries come the claim table's `CLAIM_SLOTS` slots of 16 bytes
-//! (`rdna::translate::ring::claim`): a shader names a refusal only when it is the first to claim the refusal's whole tuple (sequence number,
-//! queue, code, detail: every value of each, 32 bits kept in the slot), so the ring holds one entry for each distinct refusal of a frame,
-//! not one for each lane that hit it. The table is zeroed with the header at frame start (`CLAIM_BYTES`: 256 KiB, one fill).
+//! found the ring full, plus one). A shader names a refusal only when its command's gate has not seen the refusal's exact key
+//! (`rdna::translate::ring`, `GATE_WORDS`: a few words of device-local memory for each command, [`Gates`]), so the ring holds about one
+//! entry for each distinct refusal of a command, not one for each lane that hit it; the reader folds what repeats
+//! ([`holes_from_bytes_with`]).
 //!
 //! * `seq` is the command's sequence number (the walk's `At::seq`) and `detail` is its queue (`At::queue`).
 //! * `kind` is [`KIND_HOLE`] or [`KIND_USE`]. A HOLE entry is a refusal and becomes a named hole. A USE entry records
@@ -36,12 +36,13 @@ pub const ENTRY_BYTES: usize = rdna::translate::ring::ENTRY_BYTES as usize;
 /// hole carries), so the ring holds 2^18. The host reads only the entries a frame filled (`Ring::bytes`), so the size costs the device
 /// buffer (8 MiB, once) and nothing per frame; a frame that still asks for more names `ring_overflow`, as before.
 pub const CAP: u32 = 1 << 18;
-/// Bytes of the claim table that follows the entries (`rdna::translate::ring::CLAIM_BYTES`: `CLAIM_SLOTS` slots of `CLAIM_SLOT_BYTES`).
-pub const CLAIM_BYTES: usize = rdna::translate::ring::CLAIM_BYTES as usize;
-/// Bytes of the header and the entries: what the host reads (the claim table is the shaders' own).
+/// Bytes of the header and the entries: what the host reads.
 pub const READ_BYTES: usize = HEADER_BYTES + CAP as usize * ENTRY_BYTES;
 pub const KIND_HOLE: u32 = 0;
 pub const KIND_USE: u32 = 1;
+
+/// An image table entry of 0 to 63 named together with others (`rdna::translate::ring::CODE_IMAGE_TABLE_ENTRY_MASK`): `extra` holds one bit for each entry.
+pub const CODE_IMAGE_TABLE_ENTRY_MASK: u32 = rdna::translate::ring::CODE_IMAGE_TABLE_ENTRY_MASK;
 
 /// The hole for a count or overflow bit past the ring's capacity: some refusals were not recorded.
 pub const RING_OVERFLOW: &str = "ring_overflow";
@@ -151,12 +152,28 @@ pub fn holes_from_bytes(b: &[u8]) -> Vec<Hole> {
 pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    // The refusals a shader's gate may name more than once (a second value in a word of one, a command without a block): one hole for each
+    // (queue, command, code, key), with the smallest `addr` of the entries (the entry that came first is not the same on every run).
+    let mut folded: std::collections::BTreeMap<(u32, u32, u32, u64), usize> = std::collections::BTreeMap::new();
     if b.len() < HEADER_BYTES {
         return out;
     }
     let (count, cap, overflow) = (u32_at(b, 0), u32_at(b, 4), u32_at(b, 8));
     let fits = ((b.len() - HEADER_BYTES) / ENTRY_BYTES) as u32;
     let room = cap.min(fits);
+    // The hole of one image table entry the CPU left at the null slot, named from the note of its command.
+    let table_entry = |seq: u32, detail: u32, entry: u32, note: Option<&TableNote>| {
+        let (why, base) = note
+            .map(|n| match n.failed.iter().find(|f| f.0 == entry) {
+                Some(f) => (f.1.clone(), f.2),
+                None if entry >= n.entries => ("beyond_entries".to_string(), 0),
+                None => ("unnoted".to_string(), 0),
+            })
+            .unwrap_or(("unnoted".to_string(), 0));
+        let mut h = Hole::new(format!("image_table_entry:{why}"), base);
+        h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
+        h
+    };
     for i in 0..count.min(room) as usize {
         let o = HEADER_BYTES + i * ENTRY_BYTES;
         let (seq, code, addr, detail, kind) = (u32_at(b, o), u32_at(b, o + 4), u64_at(b, o + 8), u32_at(b, o + 16), u32_at(b, o + 20));
@@ -173,22 +190,42 @@ pub fn holes_from_bytes_with(b: &[u8], notes: &[TableNote]) -> Vec<Hole> {
             (KIND_HOLE, Some(_)) if code == CODE_IMAGE_TABLE_ENTRY => {
                 let entry = u64_at(b, o + 24) as u32;
                 if seen.insert((seq, code, u64::from(entry))) {
-                    let (why, base) = note
-                        .map(|n| match n.failed.iter().find(|f| f.0 == entry) {
-                            Some(f) => (f.1.clone(), f.2),
-                            None if entry >= n.entries => ("beyond_entries".to_string(), 0),
-                            None => ("unnoted".to_string(), 0),
-                        })
-                        .unwrap_or(("unnoted".to_string(), 0));
-                    let mut h = Hole::new(format!("image_table_entry:{why}"), base);
-                    h.at = Some(note.map_or(At { queue: detail, submit: 0, packet: 0, seq: u64::from(seq) }, |n| n.at));
-                    out.push(h);
+                    out.push(table_entry(seq, detail, entry, note));
+                }
+            }
+            // The entries of 0 to 63 a gate named together: each bit is the entry's own hole, once for each (command, entry) as a lone entry is.
+            (KIND_HOLE, None) if code == CODE_IMAGE_TABLE_ENTRY_MASK => {
+                let mask = u64_at(b, o + 24);
+                for entry in (0..64u32).filter(|e| mask >> e & 1 != 0) {
+                    if seen.insert((seq, CODE_IMAGE_TABLE_ENTRY, u64::from(entry))) {
+                        out.push(table_entry(seq, detail, entry, note));
+                    }
                 }
             }
             (KIND_HOLE, Some(name)) => {
-                let mut h = Hole::new(name, addr);
-                h.at = Some(At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) });
-                out.push(h);
+                let at = At { queue: detail, submit: 0, packet: addr, seq: u64::from(seq) };
+                if code == CODE_GLOBAL_OUT_OF_EXTENT || code == CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT || code == CODE_IMAGE_SLICE_OUT_OF_RANGE {
+                    // The key is the entry's `extra`: the resource, or the view's layer count.
+                    match folded.entry((detail, seq, code, u64_at(b, o + 24))) {
+                        std::collections::btree_map::Entry::Occupied(e) => {
+                            let h: &mut Hole = &mut out[*e.get()];
+                            if addr < h.addr {
+                                h.addr = addr;
+                                h.at = Some(at);
+                            }
+                        }
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(out.len());
+                            let mut h = Hole::new(name, addr);
+                            h.at = Some(at);
+                            out.push(h);
+                        }
+                    }
+                } else {
+                    let mut h = Hole::new(name, addr);
+                    h.at = Some(at);
+                    out.push(h);
+                }
             }
             _ => out.push(Hole::new(RING_CODE_UNKNOWN, addr)),
         }
@@ -234,6 +271,52 @@ pub fn uses_from_bytes(b: &[u8]) -> Vec<UseEntry> {
     out
 }
 
+/// Words of a stage's gate block, bytes of it (`rdna::translate::ring::GATE_WORDS`, `GATE_BYTES`).
+pub const GATE_BYTES: u64 = rdna::translate::ring::GATE_BYTES as u64;
+/// Blocks the gate buffer holds (a draw takes two: its vertex and pixel stages'; a dispatch one): 2^18, 8 MiB of device-local memory, made
+/// once. A command past what a frame has zeroed gets no block (address 0) and its lanes name their refusals without a gate (as the ring's
+/// contract had it before gates): extra entries the reader folds, never fewer.
+pub const GATE_BLOCKS: u32 = 1 << 18;
+
+/// The command gates of the ring (`rdna::translate::ring`, `GATE_WORDS`): a device-local buffer of blocks the shaders' refusal sites test
+/// before they append, handed out one command at a time (`take`) and zeroed at each frame start ([`Ring::reset`]). The host never reads it.
+/// The handle is shared by the ring and the walk's context; the counters are the frame's own.
+#[derive(Clone, Default)]
+pub struct Gates(Option<std::sync::Arc<GateBook>>);
+
+#[derive(Default)]
+struct GateBook {
+    /// The buffer's device address (0 without bufferDeviceAddress: no gates).
+    base: u64,
+    /// The next block to hand out.
+    next: std::sync::atomic::AtomicU32,
+    /// Blocks this frame's reset zeroed: the ones `take` may hand out.
+    filled: std::sync::atomic::AtomicU32,
+    /// Blocks asked for past what was zeroed this frame (commands that got none).
+    missed: std::sync::atomic::AtomicU32,
+}
+
+impl Gates {
+    /// A handle with no buffer: every `take` is 0 (a test's context, a device without addresses).
+    pub fn none() -> Gates {
+        Gates(None)
+    }
+
+    /// The device address of `blocks` consecutive zeroed blocks for one command (a pixel stage's follows the vertex stage's), or 0 when
+    /// this frame has no more: that command is not gated. One relaxed atomic add.
+    pub fn take(&self, blocks: u32) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(g) = &self.0 else { return 0 };
+        let at = g.next.fetch_add(blocks, Relaxed);
+        if u64::from(at) + u64::from(blocks) <= u64::from(g.filled.load(Relaxed)) {
+            g.base + u64::from(at) * GATE_BYTES
+        } else {
+            g.missed.fetch_add(1, Relaxed);
+            0
+        }
+    }
+}
+
 pub struct Ring {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -242,21 +325,39 @@ pub struct Ring {
     /// Frames this ring was reset for (the header's `frame`).
     frame: u32,
     notes: Notes,
+    /// The gate buffer (device-local; none without a device address) and the book of what a frame took.
+    gate_buffer: Option<(vk::Buffer, vk::DeviceMemory)>,
+    gates: Gates,
+    /// The most blocks any frame took so far: what the next reset zeroes, with headroom (the first reset zeroes them all).
+    gate_high: u32,
 }
 
 // SAFETY: the mapped pointer is the ring's own memory; the walk is the only user.
 unsafe impl Send for Ring {}
 
 impl Ring {
-    const BYTES: u64 = (READ_BYTES + CLAIM_BYTES) as u64;
+    const BYTES: u64 = READ_BYTES as u64;
 
     /// A storage buffer with a device address, in host-visible coherent memory, mapped for good.
     pub fn create() -> Result<Ring, String> {
         let c = ctx();
         let (buffer, memory, ptr) = c.host_buffer(Self::BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
         let addr = c.buffer_address(buffer);
-        unsafe { std::ptr::write_bytes(ptr, 0, HEADER_BYTES + CAP as usize * ENTRY_BYTES + CLAIM_BYTES) };
-        Ok(Ring { buffer, memory, ptr, addr, frame: 0, notes: Notes::default() })
+        unsafe { std::ptr::write_bytes(ptr, 0, HEADER_BYTES + CAP as usize * ENTRY_BYTES) };
+        // The gates: device-local, so the atomics of a refusing wave are not made in host-visible memory. A device that gives no buffer an
+        // address has no ring either (`addr` 0), and no gates.
+        let (gate_buffer, gates) = match c.device_buffer_addressed(u64::from(GATE_BLOCKS) * GATE_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST) {
+            Ok((b, m, a)) if a != 0 => (Some((b, m)), Gates(Some(std::sync::Arc::new(GateBook { base: a, ..Default::default() })))),
+            Ok((b, m, _)) => {
+                unsafe {
+                    c.device.destroy_buffer(b, None);
+                    c.device.free_memory(m, None);
+                }
+                (None, Gates::none())
+            }
+            Err(e) => return Err(format!("the ring's gate buffer: {e}")),
+        };
+        Ok(Ring { buffer, memory, ptr, addr, frame: 0, notes: Notes::default(), gate_buffer, gates, gate_high: 0 })
     }
 
     /// The notes the lanes leave for this frame's image tables.
@@ -269,14 +370,40 @@ impl Ring {
         self.addr
     }
 
-    /// Records the frame-start reset: the 16-byte header becomes `{0, CAP, 0, frame}`, and the write is made visible
-    /// to every later command.
+    /// The command gates (a handle the walk's context carries; `Gates::take` hands out a command's blocks).
+    pub fn gates(&self) -> Gates {
+        self.gates.clone()
+    }
+
+    /// What the frame's gates did, for one log line: (blocks taken, blocks zeroed, commands that got none).
+    pub fn gate_line(&self) -> (u32, u32, u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.gates.0.as_ref().map_or((0, 0, 0), |g| (g.next.load(Relaxed).min(GATE_BLOCKS), g.filled.load(Relaxed), g.missed.load(Relaxed)))
+    }
+
+    /// Records the frame-start reset: the 16-byte header becomes `{0, CAP, 0, frame}`, the gate blocks the frame may hand out are
+    /// zeroed, and the writes are made visible to every later command.
     pub fn reset(&mut self, cb: vk::CommandBuffer) {
         let c = ctx();
         let mut h = [0u8; HEADER_BYTES];
         h[4..8].copy_from_slice(&CAP.to_le_bytes());
         h[12..16].copy_from_slice(&self.frame.to_le_bytes());
         self.frame = self.frame.wrapping_add(1);
+        // The gates: the first frame zeroes the whole buffer (a fresh device allocation holds nothing defined), the next the most blocks any
+        // frame has taken with a quarter more (a frame that takes more than it was given has its later commands ungated, and the next
+        // frame is given what this one asked for). One fill of device-local memory, a few microseconds. Vulkan, `vkCmdFillBuffer`: the buffer
+        // has `TRANSFER_DST` usage, the offset and the size are multiples of 4 (a block is 32 bytes), and the command is recorded outside a
+        // render pass instance (the reset is the frame's first command).
+        let first = self.frame == 1;
+        if let (Some((gb, _)), Some(g)) = (&self.gate_buffer, &self.gates.0) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let asked = g.next.swap(0, Relaxed);
+            g.missed.store(0, Relaxed);
+            self.gate_high = self.gate_high.max(asked.min(GATE_BLOCKS));
+            let blocks = if first { GATE_BLOCKS } else { (self.gate_high + self.gate_high / 4 + 1024).min(GATE_BLOCKS) };
+            g.filled.store(blocks, Relaxed);
+            unsafe { c.device.cmd_fill_buffer(cb, *gb, 0, u64::from(blocks) * GATE_BYTES, 0) };
+        }
         let mb = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
@@ -284,8 +411,6 @@ impl Ring {
             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
         unsafe {
             c.device.cmd_update_buffer(cb, self.buffer, 0, &h);
-            // The claim table, after the entries: one fill of CLAIM_BYTES (256 KiB) a frame.
-            c.device.cmd_fill_buffer(cb, self.buffer, READ_BYTES as u64, CLAIM_BYTES as u64, 0);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
         }
     }
@@ -339,6 +464,10 @@ impl Drop for Ring {
         unsafe {
             c.device.destroy_buffer(self.buffer, None);
             c.device.free_memory(self.memory, None);
+            if let Some((b, m)) = self.gate_buffer.take() {
+                c.device.destroy_buffer(b, None);
+                c.device.free_memory(m, None);
+            }
         }
     }
 }
@@ -408,31 +537,52 @@ mod tests {
         assert_eq!(h[2].name, RING_OVERFLOW);
     }
 
-    /// What the shader does for each lane that names a refusal (`rdna::translate::ring::claim`, then the append of `ring_append`): the claim
-    /// table and the ring as bytes, for `lanes` lanes of one command.
-    fn lanes_name(table: &mut [u32], ring: &mut Vec<u8>, seq: u32, queue: u32, code: u32, addr: u32, extra: u32, lanes: u32) {
+    /// What the shader does for the lanes that name a refusal (`rdna::translate::ring::gate_tangle` for each subgroup of up to 32, then the
+    /// append of `ring_append`): the command's gate block (None: it has none) and the ring as bytes, for `lanes` lanes of one command.
+    fn lanes_name(gate: &mut Option<[u32; 8]>, ring: &mut Vec<u8>, seq: u32, queue: u32, code: u32, addr: u32, extra: u32, lanes: u32) {
         use rdna::translate::ring as rg;
         let cap = u32_at(ring, 4);
-        for _ in 0..lanes {
-            if rg::claim(table, seq, queue, code, rg::claim_detail(code, addr, extra)) {
-                continue;
-            }
-            let slot = u32_at(ring, 0);
-            ring[0..4].copy_from_slice(&(slot + 1).to_le_bytes());
-            if slot >= cap {
-                if u32_at(ring, 8) == 0 {
-                    ring[8..12].copy_from_slice(&(seq + 1).to_le_bytes());
+        let key = match code {
+            CODE_IMAGE_TABLE_ENTRY => rg::Gate::Entry(extra),
+            CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => rg::Gate::Index(addr),
+            CODE_IMAGE_SLICE_OUT_OF_RANGE => rg::Gate::Layers(extra),
+            _ => rg::Gate::Res(extra),
+        };
+        let mut left = lanes;
+        while left > 0 {
+            let n = left.min(32);
+            left -= n;
+            for (c, k) in rg::gate_tangle(gate.as_mut(), &vec![key; n as usize]) {
+                let (c, extra) = if c == 0 { (code, k) } else { (c, k) };
+                let slot = u32_at(ring, 0);
+                ring[0..4].copy_from_slice(&(slot + 1).to_le_bytes());
+                if slot >= cap {
+                    if u32_at(ring, 8) == 0 {
+                        ring[8..12].copy_from_slice(&(seq + 1).to_le_bytes());
+                    }
+                    continue;
                 }
-                continue;
+                let o = HEADER_BYTES + slot as usize * ENTRY_BYTES;
+                // The key a value gate names is the value itself; the entry keeps the lane's own address and `extra`.
+                let (addr_out, extra_out) = match c {
+                    CODE_IMAGE_TABLE_ENTRY_MASK => (0, extra),
+                    CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE => (u64::from(addr), 0),
+                    CODE_IMAGE_TABLE_ENTRY | CODE_IMAGE_SLICE_OUT_OF_RANGE | CODE_GLOBAL_OUT_OF_EXTENT | CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT => (u64::from(addr), u64::from(extra_of(c, extra, k))),
+                    _ => (u64::from(addr), extra),
+                };
+                ring[o..o + 4].copy_from_slice(&seq.to_le_bytes());
+                ring[o + 4..o + 8].copy_from_slice(&c.to_le_bytes());
+                ring[o + 8..o + 16].copy_from_slice(&addr_out.to_le_bytes());
+                ring[o + 16..o + 20].copy_from_slice(&queue.to_le_bytes());
+                ring[o + 20..o + 24].copy_from_slice(&KIND_HOLE.to_le_bytes());
+                ring[o + 24..o + 32].copy_from_slice(&extra_out.to_le_bytes());
             }
-            let o = HEADER_BYTES + slot as usize * ENTRY_BYTES;
-            ring[o..o + 4].copy_from_slice(&seq.to_le_bytes());
-            ring[o + 4..o + 8].copy_from_slice(&code.to_le_bytes());
-            ring[o + 8..o + 16].copy_from_slice(&u64::from(addr).to_le_bytes());
-            ring[o + 16..o + 20].copy_from_slice(&queue.to_le_bytes());
-            ring[o + 20..o + 24].copy_from_slice(&KIND_HOLE.to_le_bytes());
-            ring[o + 24..o + 32].copy_from_slice(&u64::from(extra).to_le_bytes());
         }
+    }
+
+    /// The `extra` of an entry whose key the gate returned (`k`).
+    fn extra_of(_code: u32, _extra: u64, k: u64) -> u32 {
+        k as u32
     }
 
     fn empty_ring(cap: u32) -> Vec<u8> {
@@ -445,34 +595,39 @@ mod tests {
     /// of one refusal take one slot and no overflow; the entries are the same refusals the reader names, the CPU's notes included.
     #[test]
     fn a_hundred_thousand_lanes_of_one_refusal_take_one_slot() {
-        let mut table = vec![0u32; (rdna::translate::ring::CLAIM_BYTES / 4) as usize];
-        let mut ring = empty_ring(8);
-        lanes_name(&mut table, &mut ring, 50006, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4, 100_000);
+        let gate = || Some([0u32; 8]);
+        let (mut g, mut ring) = (gate(), empty_ring(8));
+        lanes_name(&mut g, &mut ring, 50006, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4, 100_000);
         assert_eq!(u32_at(&ring, 0), 1);
         let h = holes_from_bytes(&ring);
         assert_eq!(h.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["image_table_entry:unnoted"]);
-        // Two entries of the same table, and the same entry of another command and of the same sequence number on a compute queue.
-        lanes_name(&mut table, &mut ring, 50006, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 5, 1000);
-        lanes_name(&mut table, &mut ring, 50007, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4, 1000);
-        lanes_name(&mut table, &mut ring, 50006, 1, CODE_IMAGE_TABLE_ENTRY, 0, 4, 1000);
+        // Two entries of the same table (one tangle's mask, one more bit), and the same entry of another command (its own gate) and of the
+        // same sequence number on a compute queue (its own gate).
+        lanes_name(&mut g, &mut ring, 50006, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 5, 1000);
+        let (mut g2, mut g3) = (gate(), gate());
+        lanes_name(&mut g2, &mut ring, 50007, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4, 1000);
+        lanes_name(&mut g3, &mut ring, 50006, 1, CODE_IMAGE_TABLE_ENTRY, 0, 4, 1000);
         assert_eq!(u32_at(&ring, 0), 4);
         assert_eq!(u32_at(&ring, 8), 0, "no overflow");
+        // (The reader keeps one hole for each (command number, entry), as it did: the compute queue's command 50006 is the graphics queue's.)
+        assert_eq!(holes_from_bytes(&ring).len(), 3, "one hole each: (50006, 4), (50006, 5), (50007, 4)");
         // An out-of-range index is told apart by the index (past 64 too), a resource's refusal by the resource, not by its offsets.
-        lanes_name(&mut table, &mut ring, 9, u32::MAX, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 64, 0, 100);
-        lanes_name(&mut table, &mut ring, 9, u32::MAX, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0, 100);
-        lanes_name(&mut table, &mut ring, 9, u32::MAX, CODE_GLOBAL_OUT_OF_EXTENT, 0x100, 2, 100);
-        lanes_name(&mut table, &mut ring, 9, u32::MAX, CODE_GLOBAL_OUT_OF_EXTENT, 0x2000, 2, 100);
+        // (Two values of one gate word are each named by every tangle but the first's: `a_gate_names_each_refusal_once...` in `rdna`.)
+        lanes_name(&mut gate(), &mut ring, 9, u32::MAX, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 64, 0, 100);
+        lanes_name(&mut gate(), &mut ring, 10, u32::MAX, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0, 100);
+        let mut g = gate();
+        lanes_name(&mut g, &mut ring, 9, u32::MAX, CODE_GLOBAL_OUT_OF_EXTENT, 0x100, 2, 100);
+        lanes_name(&mut g, &mut ring, 9, u32::MAX, CODE_GLOBAL_OUT_OF_EXTENT, 0x2000, 2, 100);
         assert_eq!(u32_at(&ring, 0), 7);
     }
 
-    /// More distinct refusals than the ring has slots still give `ring_overflow`, now with what was lost: the count of lanes' refusals
-    /// that asked for a slot and the first command that found the ring full.
+    /// More distinct refusals than the ring has slots still give `ring_overflow`, now with what was lost: the count of refusals that asked for
+    /// a slot and the first command that found the ring full.
     #[test]
     fn more_distinct_refusals_than_slots_still_overflow_and_say_where() {
-        let mut table = vec![0u32; (rdna::translate::ring::CLAIM_BYTES / 4) as usize];
         let mut ring = empty_ring(4);
         for entry in 0..6u32 {
-            lanes_name(&mut table, &mut ring, 100 + entry, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, entry, 50);
+            lanes_name(&mut Some([0u32; 8]), &mut ring, 100 + entry, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, entry, 50);
         }
         assert_eq!((u32_at(&ring, 0), u32_at(&ring, 8)), (6, 105));
         let h = holes_from_bytes(&ring);
@@ -481,23 +636,24 @@ mod tests {
         assert_eq!((over.name.as_str(), over.addr, over.detail), (RING_OVERFLOW, 6, Some(104)));
     }
 
-    /// The refusals the claim's earlier key could not hold (a sequence number past 2^17, a detail of 256 or more, a queue past 6, a code
-    /// with no number) are claimed once like any other: each takes one slot however many lanes hit it, and a ring too small for them says
-    /// `ring_overflow` with the count of the refusals that asked and the first command that found the ring full.
+    /// The refusals of every width (a sequence number past 2^17, a detail of 256 or more, a queue past 6) are named once like any other: each
+    /// takes one slot however many lanes hit it, a ring too small for them says `ring_overflow` with the count of the refusals that asked and
+    /// the first command that found the ring full.
     #[test]
-    fn refusals_of_every_width_are_claimed_once_and_overflow_keeps_the_count_and_the_first_command() {
-        let mut table = vec![0u32; (rdna::translate::ring::CLAIM_BYTES / 4) as usize];
+    fn refusals_of_every_width_are_named_once_and_overflow_keeps_the_count_and_the_first_command() {
         let mut ring = empty_ring(4);
         let wide: [(u32, u32, u32, u32, u32); 6] = [
             (1 << 20, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4),
             (u32::MAX, 0x50, CODE_IMAGE_TABLE_ENTRY, 0, 4),
             (7, 9, CODE_IMAGE_TABLE_ENTRY, 0, 300),
-            (7, 9, CODE_IMAGE_TABLE_ENTRY, 0, u32::MAX),
+            (7, 9, CODE_IMAGE_TABLE_ENTRY, 0, u32::MAX - 1),
             (8, 9, CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 0xFFFF_0000, 0),
-            (9, u32::MAX - 1, CODE_GLOBAL_OUT_OF_EXTENT, 0x40, u32::MAX),
+            (9, u32::MAX - 1, CODE_GLOBAL_OUT_OF_EXTENT, 0x40, u32::MAX - 1),
         ];
-        for &(seq, queue, code, addr, extra) in &wide {
-            lanes_name(&mut table, &mut ring, seq, queue, code, addr, extra, 1000);
+        let which = [0, 1, 2, 3, 4, 5];
+        let mut gates = vec![Some([0u32; 8]); 6];
+        for (&w, &(seq, queue, code, addr, extra)) in which.iter().zip(&wide) {
+            lanes_name(&mut gates[w], &mut ring, seq, queue, code, addr, extra, 1000);
         }
         // Six distinct refusals, six asks, four entries; the first command that found the ring full is the fifth.
         assert_eq!((u32_at(&ring, 0), u32_at(&ring, 8)), (6, 9));
@@ -505,11 +661,48 @@ mod tests {
         assert_eq!(h.len(), 5);
         let over = h.last().unwrap();
         assert_eq!((over.name.as_str(), over.addr, over.detail), (RING_OVERFLOW, 6, Some(8)));
-        // The same lanes again name nothing: the count stays.
-        for &(seq, queue, code, addr, extra) in &wide {
-            lanes_name(&mut table, &mut ring, seq, queue, code, addr, extra, 1000);
-        }
-        assert_eq!(u32_at(&ring, 0), 6);
+    }
+
+    /// A command with no gate block (the host's capacity ran out): every lane names its refusal, the reader folds the repeats of an entry
+    /// and of a resource's extent (the smallest address), and nothing is lost.
+    #[test]
+    fn a_command_with_no_gate_names_every_lane_and_the_reader_folds_them() {
+        let mut ring = empty_ring(64);
+        lanes_name(&mut None, &mut ring, 5, u32::MAX, CODE_IMAGE_TABLE_ENTRY, 0, 4, 10);
+        assert_eq!(u32_at(&ring, 0), 10);
+        assert_eq!(holes_from_bytes(&ring).len(), 1, "one hole for (command, entry)");
+        let b = ring_bytes(
+            3,
+            8,
+            0,
+            &[(6, CODE_GLOBAL_OUT_OF_EXTENT, 0x300, u32::MAX, KIND_HOLE), (6, CODE_GLOBAL_OUT_OF_EXTENT, 0x100, u32::MAX, KIND_HOLE), (6, CODE_GLOBAL_OUT_OF_EXTENT, 0x200, u32::MAX, KIND_HOLE)],
+        );
+        let h = holes_from_bytes(&b);
+        assert_eq!(h.iter().map(|h| (h.name.as_str(), h.addr)).collect::<Vec<_>>(), [("global_out_of_extent", 0x100)]);
+        // Another resource (`extra`) of the same command is another hole, and so is another command.
+        let mut b = ring_bytes(3, 8, 0, &[(6, CODE_GLOBAL_OUT_OF_EXTENT, 0x300, u32::MAX, KIND_HOLE), (6, CODE_GLOBAL_OUT_OF_EXTENT, 0x100, u32::MAX, KIND_HOLE), (7, CODE_GLOBAL_OUT_OF_EXTENT, 0x200, u32::MAX, KIND_HOLE)]);
+        b[HEADER_BYTES + ENTRY_BYTES + 24] = 9;
+        assert_eq!(holes_from_bytes(&b).len(), 3);
+    }
+
+    /// An entry mask is one hole for each bit, each named from the CPU's note of its command, once for each (command, entry) (a lone entry of
+    /// the same command is not named twice).
+    #[test]
+    fn an_entry_mask_is_one_hole_for_each_bit() {
+        let at = At { queue: 4_294_967_295, submit: 0, packet: 0x1000, seq: 9 };
+        let notes = [TableNote { at, entries: 3, failed: vec![(1, "texture_unmapped".to_string(), 0xa000)] }];
+        let mut b = ring_bytes(3, 8, 0, &[(9, CODE_IMAGE_TABLE_ENTRY_MASK, 0, u32::MAX, KIND_HOLE), (9, CODE_IMAGE_TABLE_ENTRY, 0, u32::MAX, KIND_HOLE), (9, CODE_IMAGE_TABLE_ENTRY_MASK, 0, u32::MAX, KIND_HOLE)]);
+        let set = |b: &mut Vec<u8>, i: usize, v: u64| {
+            let o = HEADER_BYTES + i * ENTRY_BYTES + 24;
+            b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+        set(&mut b, 0, 1 << 1 | 1 << 7 | 1 << 63);
+        set(&mut b, 1, 7);
+        set(&mut b, 2, 1 << 1);
+        let h = holes_from_bytes_with(&b, &notes);
+        let names: Vec<(&str, u64)> = h.iter().map(|h| (h.name.as_str(), h.addr)).collect();
+        assert_eq!(names, [("image_table_entry:texture_unmapped", 0xa000), ("image_table_entry:beyond_entries", 0), ("image_table_entry:beyond_entries", 0)]);
+        assert!(h.iter().all(|h| h.at == Some(at)));
     }
 
     #[test]

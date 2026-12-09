@@ -268,10 +268,11 @@ impl World {
     pub fn with_ctx<R>(&mut self, f: impl FnOnce(&mut Ctx<'_>, &mut dyn DrawConsumer, &mut dyn DispatchConsumer) -> R) -> R {
         let World { images, shaders, draw, dispatch, rec, holes, arena, unrun, .. } = self;
         let (unknown, ranged, noted) = (unrun.unknown, unrun.ranged, unrun.log.len());
-        let (ring, notes) = (rec.ring().address(), rec.ring().notes());
+        let (ring, notes, gates) = (rec.ring().address(), rec.ring().notes(), rec.ring().gates());
         let mut cx = Ctx::replay(Io { arena: &*arena, rec: &mut *rec as &mut dyn Recorder, holes: &mut *holes as &mut dyn HoleSink }, &mut **images, &**shaders, unrun);
         cx.ring = ring;
         cx.notes = Some(notes);
+        cx.gates = gates;
         let result = f(&mut cx, &mut **draw, &mut **dispatch);
         // A command that ran and wrote where only the device knows (`Unrun::device_ranged`) leaves every fill proof void as an
         // unknown writer does.
@@ -341,6 +342,9 @@ impl World {
     /// and test builds).
     pub fn holes_after_fence(&mut self) {
         let (found, uses) = self.rec.ring().after_fence();
+        // One line a frame: what the refusal sites' gates took (a command without one names every lane's refusal; the reader folds them).
+        let (taken, zeroed, missed) = self.rec.ring().gate_line();
+        eprintln!("ring gates: {taken} of {zeroed} blocks taken, commands without a gate {missed}");
         self.holes.0.extend(found);
         // The replay's strict check of what GPU-resolved reads bound, against the books as they were at each command.
         self.holes.0.extend(crate::gpu::native_frame::resolve::strict_check(&uses.iter().copied().filter(|u| u.code != USE_KEYMISS_WORDS).collect::<Vec<_>>(), &self.unrun));

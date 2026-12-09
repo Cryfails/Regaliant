@@ -1370,17 +1370,20 @@ pub struct Ctx<'a> {
     /// Where a lane leaves its notes on an image table's entries for the ring's holes (`ring::TableNote`); none where
     /// there is no ring.
     pub notes: Option<super::super::ring::Notes>,
+    /// The command gates of the ring (`ring::Gates`): a bindless command takes its gate blocks from here for its push constants
+    /// (`rdna::translate::ring::PUSH_GATE`); none where there is no ring (every `take` is 0).
+    pub gates: super::super::ring::Gates,
 }
 
 impl<'a> Ctx<'a> {
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None }
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None, gates: super::super::ring::Gates::none() }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None }
+        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None, gates: super::super::ring::Gates::none() }
     }
 }
 

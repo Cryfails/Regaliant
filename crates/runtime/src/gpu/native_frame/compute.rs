@@ -1166,10 +1166,10 @@ pub trait CsGpu {
     fn bind_table(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, recording: u64) {
         let _ = (cb, object, recording);
     }
-    /// A bindless program: the fixed push range's sequence number, the refusal ring's address and the device address of the
+    /// A bindless program: the fixed push range's sequence number, the refusal ring's address, the address of its gate block (0: none) and the device address of the
     /// dispatch's SGPR block (`bindless::PUSH_RANGE`, the two stage bases stay 0). Nothing by default.
-    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, sgpr: u64) {
-        let _ = (cb, object, seq, queue, ring, sgpr);
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, gate: u64, sgpr: u64) {
+        let _ = (cb, object, seq, queue, ring, gate, sgpr);
     }
     /// The slot of a sampled view in `layout` in the bindless table's array `binding` (made at the first request; a later
     /// request of the view is no descriptor write), and of a storage view and a sampler; `key` is the C4 entry of the
@@ -2894,7 +2894,9 @@ impl SeamCompute {
             let recording = cx.io.rec.recording();
             self.gpu.bind_table(cb, &prog.object, recording);
             let block_at = self.gpu.address_of(ring).map_err(Why::new)? + ring_at;
-            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, block_at);
+            // The command's gate block (`ring::Gates`): the refusal sites of the program name a refusal once, not once for each lane.
+            let gate = if cx.ring != 0 { cx.gates.take(1) } else { 0 };
+            self.gpu.push_fixed(cb, &prog.object, at.seq as u32, at.queue, cx.ring, gate, block_at);
         }
         self.gpu.dispatch(cb, &prog.object, &descs, launch).map_err(Why::new)?;
         // A store through a descriptor the device decoded: the dispatch may have written any byte of the arena. The next use of
@@ -3439,12 +3441,13 @@ impl CsGpu for VkGpu {
         }
     }
 
-    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, sgpr: u64) {
+    fn push_fixed(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, seq: u32, queue: u32, ring: u64, gate: u64, sgpr: u64) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[8..12].copy_from_slice(&seq.to_le_bytes());
         bytes[12..16].copy_from_slice(&queue.to_le_bytes());
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
         bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
+        bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }

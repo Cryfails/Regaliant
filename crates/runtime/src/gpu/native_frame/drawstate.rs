@@ -98,6 +98,10 @@ pub mod refusal {
     pub const VS_OUT_LINE_WIDTH: &str = "vs_out_unsupported:line_width";
     pub const POINT_SIZE: &str = "point_size_unwritten";
     pub const PS_MASK_EXPORT: &str = "ps_sample_mask_export";
+    /// A guard band factor (PA_CL_GB_*_CLIP_ADJ, *_DISC_ADJ) below 1 or not a finite number (`guard_band`).
+    pub const GUARD_BAND: &str = "guard_band_below_viewport";
+    /// A raster state field refused without a field of its own (cannot occur while every checked field has an entry).
+    pub const RASTER_STATE: &str = "raster_state_unnamed";
 }
 
 /// The primitive type (VGT_PRIMITIVE_TYPE.PRIM_TYPE, enum `VGT_DI_PRIM_TYPE`): its Vulkan topology, or `Rect` (the rectangle
@@ -870,6 +874,514 @@ pub fn shader_control(word: u32) -> Result<(), &'static str> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The raster state registers no other rule reads (round R7)
+// ---------------------------------------------------------------------------------------------
+
+/// When a field of `FIELDS` is read by a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Every draw.
+    Always,
+    /// A draw that rasterizes lines (a line topology, or the line polygon mode).
+    Lines,
+    /// A draw that rasterizes points (a point list, or the point polygon mode).
+    Points,
+}
+
+/// What a field of a raster state register means for a draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// No Vulkan state and no effect the Vulkan specification defines: any value is taken and none is read. The groups, each with
+    /// the reason it holds:
+    /// * hardware scheduling: how the card walks, bins, distributes and retires the work (PA_SC_MODE_CNTL_1 walk, tile and
+    ///   end-of-vector fields, the multi-engine primitive discard, PA_SC_BINNER_CNTL_0/1, PA_SC_NGG_MODE_CNTL, the dquad and wave
+    ///   break fields of PA_SC_SHADER_CONTROL, the keep-together and cmask-hint bits). The specification (fragops, "The following
+    ///   fragment operations adhere to rasterization order") defines the result of a draw in rasterization order and leaves
+    ///   everything about how the work is scheduled to the implementation;
+    /// * the layout of the card (PA_SC_RASTER_CONFIG and _1, PA_SC_SCREEN_EXTENT_CONTROL, PA_SC_TILE_STEERING_OVERRIDE: which
+    ///   render backend, packer and shader engine owns which tile): a property of the GPU, not of what the game draws;
+    /// * quantization and tie rules (PA_SU_VTX_CNTL ROUND_MODE and QUANT_MODE, PA_SU_HARDWARE_SCREEN_OFFSET, PA_SC_EDGERULE): the
+    ///   specification leaves the sub-pixel precision of the viewport transform (`subPixelPrecisionBits`) and the choice of the
+    ///   fragment on an edge two primitives share to the implementation, within rules that hold for any value;
+    /// * the small primitive filter (PA_SU_SMALL_PRIM_FILTER_CNTL): it drops only primitives that cover no sample, which
+    ///   rasterization turns into no fragment as well (RADV writes SMALL_PRIM_FILTER_ENABLE set for Vulkan, so Vulkan's result
+    ///   holds with the filter on; with it off the same primitives rasterize to nothing);
+    /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference.
+    Free,
+    /// The field is read only where another rule has already refused every value that makes it matter, so no value of the field
+    /// is read: the user clip plane words behind PA_CL_CLIP_CNTL.UCP_ENA, the viewports above zero behind the vertex stage's
+    /// viewport index (`vs_out_unsupported:viewport_index`, and the device is brought up without `multiViewport`), the clip
+    /// rectangles behind PA_SC_CLIPRECT_RULE (`cliprect_rule_unmodeled`), the line stipple behind
+    /// PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE, the sample locations, centroid priorities and MSAA fields behind
+    /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (`msaa_unsupported`: one sample per pixel), the conservative rasterization parameters
+    /// behind OVER_RAST_ENABLE and UNDER_RAST_ENABLE, the stereo state behind PA_STEREO_CNTL, the shading rate combiners behind
+    /// the vertex shading rate output.
+    Gated,
+    /// The field must hold this value (an enable or mode field of a hardware function Vulkan has no state for is 0, by the
+    /// register database's field name; RADV's value for the others): any other value is refused by name.
+    Is(u32),
+}
+
+/// One field of a raster state register the engine takes a decision on: `count` instances `stride` bytes apart from `addr`.
+#[derive(Clone, Copy, Debug)]
+pub struct Field {
+    /// The row of the coverage list.
+    pub row: &'static str,
+    /// `REGISTER.FIELD`, the register database's names.
+    pub name: &'static str,
+    /// The named refusal of a value the field must not hold (`raster_state:` and the name).
+    pub refusal: &'static str,
+    pub addr: u32,
+    pub count: u32,
+    pub stride: u32,
+    pub lo: u32,
+    pub bits: u32,
+    pub kind: Kind,
+    pub when: Need,
+}
+
+macro_rules! f {
+    ($kind:expr, $when:expr, $row:literal, $name:literal, $addr:literal, $count:literal, $stride:literal, $lo:literal, $bits:literal) => {
+        Field { row: $row, name: $name, refusal: concat!("raster_state:", $name), addr: $addr, count: $count, stride: $stride, lo: $lo, bits: $bits, kind: $kind, when: $when }
+    };
+}
+
+/// The fields of the raster state registers (Mesa gfx10.3 register database: names, bit positions) the engine decides on in
+/// `raster_registers`, one entry for each row of the coverage list that is not decided by an earlier rule of this file. A register
+/// whose rows belong to an earlier rule (the viewport, the clip volume, the polygon mode, the points and the line width, the
+/// assembly refusals, the alpha to mask word, the depth bias format, the sample mask, the logic op) is not here.
+pub static FIELDS: &[Field] = &[
+    // PA_SC_CLIPRECT_[0..3]_TL
+    f!(Kind::Gated, Need::Always, "ctx-0157", "PA_SC_CLIPRECT_[0..3]_TL.TL_X", 0x28210, 4, 0x8, 0, 15),
+    f!(Kind::Gated, Need::Always, "ctx-0158", "PA_SC_CLIPRECT_[0..3]_TL.TL_Y", 0x28210, 4, 0x8, 16, 15),
+    // PA_SC_CLIPRECT_[0..3]_BR
+    f!(Kind::Gated, Need::Always, "ctx-0159", "PA_SC_CLIPRECT_[0..3]_BR.BR_X", 0x28214, 4, 0x8, 0, 15),
+    f!(Kind::Gated, Need::Always, "ctx-0160", "PA_SC_CLIPRECT_[0..3]_BR.BR_Y", 0x28214, 4, 0x8, 16, 15),
+    // PA_SC_EDGERULE
+    f!(Kind::Free, Need::Always, "ctx-0161", "PA_SC_EDGERULE.ER_TRI", 0x28230, 1, 0x0, 0, 4),
+    f!(Kind::Free, Need::Always, "ctx-0162", "PA_SC_EDGERULE.ER_POINT", 0x28230, 1, 0x0, 4, 4),
+    f!(Kind::Free, Need::Always, "ctx-0163", "PA_SC_EDGERULE.ER_RECT", 0x28230, 1, 0x0, 8, 4),
+    f!(Kind::Free, Need::Always, "ctx-0164", "PA_SC_EDGERULE.ER_LINE_LR", 0x28230, 1, 0x0, 12, 6),
+    f!(Kind::Free, Need::Always, "ctx-0165", "PA_SC_EDGERULE.ER_LINE_RL", 0x28230, 1, 0x0, 18, 6),
+    f!(Kind::Free, Need::Always, "ctx-0166", "PA_SC_EDGERULE.ER_LINE_TB", 0x28230, 1, 0x0, 24, 4),
+    f!(Kind::Free, Need::Always, "ctx-0167", "PA_SC_EDGERULE.ER_LINE_BT", 0x28230, 1, 0x0, 28, 4),
+    // PA_SU_HARDWARE_SCREEN_OFFSET
+    f!(Kind::Free, Need::Always, "ctx-0168", "PA_SU_HARDWARE_SCREEN_OFFSET.HW_SCREEN_OFFSET_X", 0x28234, 1, 0x0, 0, 9),
+    f!(Kind::Free, Need::Always, "ctx-0169", "PA_SU_HARDWARE_SCREEN_OFFSET.HW_SCREEN_OFFSET_Y", 0x28234, 1, 0x0, 16, 9),
+    // PA_SC_VPORT_SCISSOR_[1..15]_TL
+    f!(Kind::Gated, Need::Always, "ctx-0196", "PA_SC_VPORT_SCISSOR_[1..15]_TL.TL_X", 0x28258, 15, 0x8, 0, 15),
+    f!(Kind::Gated, Need::Always, "ctx-0197", "PA_SC_VPORT_SCISSOR_[1..15]_TL.TL_Y", 0x28258, 15, 0x8, 16, 15),
+    f!(Kind::Gated, Need::Always, "ctx-0198", "PA_SC_VPORT_SCISSOR_[1..15]_TL.WINDOW_OFFSET_DISABLE", 0x28258, 15, 0x8, 31, 1),
+    // PA_SC_VPORT_SCISSOR_[1..15]_BR
+    f!(Kind::Gated, Need::Always, "ctx-0199", "PA_SC_VPORT_SCISSOR_[1..15]_BR.BR_X", 0x2825C, 15, 0x8, 0, 15),
+    f!(Kind::Gated, Need::Always, "ctx-0200", "PA_SC_VPORT_SCISSOR_[1..15]_BR.BR_Y", 0x2825C, 15, 0x8, 16, 15),
+    // PA_SC_VPORT_ZMIN_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0203", "PA_SC_VPORT_ZMIN_[1..15].raw", 0x282D8, 15, 0x8, 0, 32),
+    // PA_SC_VPORT_ZMAX_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0204", "PA_SC_VPORT_ZMAX_[1..15].raw", 0x282DC, 15, 0x8, 0, 32),
+    // PA_SC_RASTER_CONFIG
+    f!(Kind::Free, Need::Always, "ctx-0205", "PA_SC_RASTER_CONFIG.RB_MAP_PKR0", 0x28350, 1, 0x0, 0, 2),
+    f!(Kind::Free, Need::Always, "ctx-0206", "PA_SC_RASTER_CONFIG.RB_MAP_PKR1", 0x28350, 1, 0x0, 2, 2),
+    f!(Kind::Free, Need::Always, "ctx-0207", "PA_SC_RASTER_CONFIG.RB_XSEL2", 0x28350, 1, 0x0, 4, 2),
+    f!(Kind::Free, Need::Always, "ctx-0208", "PA_SC_RASTER_CONFIG.RB_XSEL", 0x28350, 1, 0x0, 6, 1),
+    f!(Kind::Free, Need::Always, "ctx-0209", "PA_SC_RASTER_CONFIG.RB_YSEL", 0x28350, 1, 0x0, 7, 1),
+    f!(Kind::Free, Need::Always, "ctx-0210", "PA_SC_RASTER_CONFIG.PKR_MAP", 0x28350, 1, 0x0, 8, 2),
+    f!(Kind::Free, Need::Always, "ctx-0211", "PA_SC_RASTER_CONFIG.PKR_XSEL", 0x28350, 1, 0x0, 10, 2),
+    f!(Kind::Free, Need::Always, "ctx-0212", "PA_SC_RASTER_CONFIG.PKR_YSEL", 0x28350, 1, 0x0, 12, 2),
+    f!(Kind::Free, Need::Always, "ctx-0213", "PA_SC_RASTER_CONFIG.PKR_XSEL2", 0x28350, 1, 0x0, 14, 2),
+    f!(Kind::Free, Need::Always, "ctx-0214", "PA_SC_RASTER_CONFIG.SC_MAP", 0x28350, 1, 0x0, 16, 2),
+    f!(Kind::Free, Need::Always, "ctx-0215", "PA_SC_RASTER_CONFIG.SC_XSEL", 0x28350, 1, 0x0, 18, 2),
+    f!(Kind::Free, Need::Always, "ctx-0216", "PA_SC_RASTER_CONFIG.SC_YSEL", 0x28350, 1, 0x0, 20, 2),
+    f!(Kind::Free, Need::Always, "ctx-0217", "PA_SC_RASTER_CONFIG.SE_MAP", 0x28350, 1, 0x0, 24, 2),
+    f!(Kind::Free, Need::Always, "ctx-0218", "PA_SC_RASTER_CONFIG.SE_XSEL", 0x28350, 1, 0x0, 26, 2),
+    f!(Kind::Free, Need::Always, "ctx-0219", "PA_SC_RASTER_CONFIG.SE_YSEL", 0x28350, 1, 0x0, 28, 2),
+    // PA_SC_RASTER_CONFIG_1
+    f!(Kind::Free, Need::Always, "ctx-0220", "PA_SC_RASTER_CONFIG_1.SE_PAIR_MAP", 0x28354, 1, 0x0, 0, 2),
+    f!(Kind::Free, Need::Always, "ctx-0221", "PA_SC_RASTER_CONFIG_1.SE_PAIR_XSEL", 0x28354, 1, 0x0, 2, 2),
+    f!(Kind::Free, Need::Always, "ctx-0222", "PA_SC_RASTER_CONFIG_1.SE_PAIR_YSEL", 0x28354, 1, 0x0, 4, 2),
+    // PA_SC_SCREEN_EXTENT_CONTROL
+    f!(Kind::Free, Need::Always, "ctx-0223", "PA_SC_SCREEN_EXTENT_CONTROL.SLICE_EVEN_ENABLE", 0x28358, 1, 0x0, 0, 2),
+    f!(Kind::Free, Need::Always, "ctx-0224", "PA_SC_SCREEN_EXTENT_CONTROL.SLICE_ODD_ENABLE", 0x28358, 1, 0x0, 2, 2),
+    // PA_SC_TILE_STEERING_OVERRIDE
+    f!(Kind::Free, Need::Always, "ctx-0225", "PA_SC_TILE_STEERING_OVERRIDE.ENABLE", 0x2835C, 1, 0x0, 0, 1),
+    f!(Kind::Free, Need::Always, "ctx-0226", "PA_SC_TILE_STEERING_OVERRIDE.NUM_SE", 0x2835C, 1, 0x0, 1, 2),
+    f!(Kind::Free, Need::Always, "ctx-0227", "PA_SC_TILE_STEERING_OVERRIDE.NUM_RB_PER_SE", 0x2835C, 1, 0x0, 5, 2),
+    f!(Kind::Free, Need::Always, "ctx-0228", "PA_SC_TILE_STEERING_OVERRIDE.NUM_SC", 0x2835C, 1, 0x0, 12, 2),
+    f!(Kind::Free, Need::Always, "ctx-0229", "PA_SC_TILE_STEERING_OVERRIDE.NUM_RB_PER_SC", 0x2835C, 1, 0x0, 16, 2),
+    f!(Kind::Free, Need::Always, "ctx-0230", "PA_SC_TILE_STEERING_OVERRIDE.NUM_PACKER_PER_SC", 0x2835C, 1, 0x0, 20, 2),
+    // PA_CL_VPORT_XSCALE_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0289", "PA_CL_VPORT_XSCALE_[1..15].raw", 0x28454, 15, 0x18, 0, 32),
+    // PA_CL_VPORT_XOFFSET_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0290", "PA_CL_VPORT_XOFFSET_[1..15].raw", 0x28458, 15, 0x18, 0, 32),
+    // PA_CL_VPORT_YSCALE_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0291", "PA_CL_VPORT_YSCALE_[1..15].raw", 0x2845C, 15, 0x18, 0, 32),
+    // PA_CL_VPORT_YOFFSET_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0292", "PA_CL_VPORT_YOFFSET_[1..15].raw", 0x28460, 15, 0x18, 0, 32),
+    // PA_CL_VPORT_ZSCALE_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0293", "PA_CL_VPORT_ZSCALE_[1..15].raw", 0x28464, 15, 0x18, 0, 32),
+    // PA_CL_VPORT_ZOFFSET_[1..15]
+    f!(Kind::Gated, Need::Always, "ctx-0294", "PA_CL_VPORT_ZOFFSET_[1..15].raw", 0x28468, 15, 0x18, 0, 32),
+    // PA_CL_UCP_[0..5]_X
+    f!(Kind::Gated, Need::Always, "ctx-0295", "PA_CL_UCP_[0..5]_X.raw", 0x285BC, 6, 0x10, 0, 32),
+    // PA_CL_UCP_[0..5]_Y
+    f!(Kind::Gated, Need::Always, "ctx-0296", "PA_CL_UCP_[0..5]_Y.raw", 0x285C0, 6, 0x10, 0, 32),
+    // PA_CL_UCP_[0..5]_Z
+    f!(Kind::Gated, Need::Always, "ctx-0297", "PA_CL_UCP_[0..5]_Z.raw", 0x285C4, 6, 0x10, 0, 32),
+    // PA_CL_UCP_[0..5]_W
+    f!(Kind::Gated, Need::Always, "ctx-0298", "PA_CL_UCP_[0..5]_W.raw", 0x285C8, 6, 0x10, 0, 32),
+    // PA_CL_PROG_NEAR_CLIP_Z
+    f!(Kind::Gated, Need::Always, "ctx-0299", "PA_CL_PROG_NEAR_CLIP_Z.raw", 0x2861C, 1, 0x0, 0, 32),
+    // PA_CL_POINT_X_RAD
+    f!(Kind::Is(0), Need::Points, "ctx-0454", "PA_CL_POINT_X_RAD.raw", 0x287D4, 1, 0x0, 0, 32),
+    // PA_CL_POINT_Y_RAD
+    f!(Kind::Is(0), Need::Points, "ctx-0455", "PA_CL_POINT_Y_RAD.raw", 0x287D8, 1, 0x0, 0, 32),
+    // PA_CL_POINT_SIZE
+    f!(Kind::Is(0), Need::Points, "ctx-0456", "PA_CL_POINT_SIZE.raw", 0x287DC, 1, 0x0, 0, 32),
+    // PA_CL_POINT_CULL_RAD
+    f!(Kind::Is(0), Need::Points, "ctx-0457", "PA_CL_POINT_CULL_RAD.raw", 0x287E0, 1, 0x0, 0, 32),
+    // PA_CL_CLIP_CNTL
+    f!(Kind::Gated, Need::Always, "ctx-0519", "PA_CL_CLIP_CNTL.PS_UCP_Y_SCALE_NEG", 0x28810, 1, 0x0, 13, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0520", "PA_CL_CLIP_CNTL.PS_UCP_MODE", 0x28810, 1, 0x0, 14, 2),
+    f!(Kind::Gated, Need::Always, "ctx-0522", "PA_CL_CLIP_CNTL.UCP_CULL_ONLY_ENA", 0x28810, 1, 0x0, 17, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0525", "PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT", 0x28810, 1, 0x0, 20, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0526", "PA_CL_CLIP_CNTL.VTX_KILL_OR", 0x28810, 1, 0x0, 21, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0529", "PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE", 0x28810, 1, 0x0, 25, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0532", "PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA", 0x28810, 1, 0x0, 28, 1),
+    // PA_SU_SC_MODE_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0541", "PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE", 0x28814, 1, 0x0, 13, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0545", "PA_SU_SC_MODE_CNTL.MULTI_PRIM_IB_ENA", 0x28814, 1, 0x0, 21, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0546", "PA_SU_SC_MODE_CNTL.RIGHT_TRIANGLE_ALTERNATE_GRADIENT_REF", 0x28814, 1, 0x0, 22, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0547", "PA_SU_SC_MODE_CNTL.NEW_QUAD_DECOMPOSITION", 0x28814, 1, 0x0, 23, 1),
+    f!(Kind::Free, Need::Always, "ctx-0548", "PA_SU_SC_MODE_CNTL.KEEP_TOGETHER_ENABLE", 0x28814, 1, 0x0, 24, 1),
+    // PA_CL_VTE_CNTL
+    f!(Kind::Is(1), Need::Always, "ctx-0557", "PA_CL_VTE_CNTL.VTX_W0_FMT", 0x28818, 1, 0x0, 10, 1),
+    f!(Kind::Free, Need::Always, "ctx-0558", "PA_CL_VTE_CNTL.PERFCOUNTER_REF", 0x28818, 1, 0x0, 11, 1),
+    // PA_CL_VS_OUT_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0576", "PA_CL_VS_OUT_CNTL.USE_VTX_EDGE_FLAG", 0x2881C, 1, 0x0, 17, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0580", "PA_CL_VS_OUT_CNTL.VS_OUT_MISC_VEC_ENA", 0x2881C, 1, 0x0, 21, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0581", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST0_VEC_ENA", 0x2881C, 1, 0x0, 22, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0582", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST1_VEC_ENA", 0x2881C, 1, 0x0, 23, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0583", "PA_CL_VS_OUT_CNTL.VS_OUT_MISC_SIDE_BUS_ENA", 0x2881C, 1, 0x0, 24, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0584", "PA_CL_VS_OUT_CNTL.USE_VTX_GS_CUT_FLAG", 0x2881C, 1, 0x0, 25, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0587", "PA_CL_VS_OUT_CNTL.BYPASS_VTX_RATE_COMBINER", 0x2881C, 1, 0x0, 29, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0588", "PA_CL_VS_OUT_CNTL.BYPASS_PRIM_RATE_COMBINER", 0x2881C, 1, 0x0, 30, 1),
+    // PA_CL_NANINF_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0589", "PA_CL_NANINF_CNTL.VTE_XY_INF_DISCARD", 0x28820, 1, 0x0, 0, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0590", "PA_CL_NANINF_CNTL.VTE_Z_INF_DISCARD", 0x28820, 1, 0x0, 1, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0591", "PA_CL_NANINF_CNTL.VTE_W_INF_DISCARD", 0x28820, 1, 0x0, 2, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0592", "PA_CL_NANINF_CNTL.VTE_0XNANINF_IS_0", 0x28820, 1, 0x0, 3, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0593", "PA_CL_NANINF_CNTL.VTE_XY_NAN_RETAIN", 0x28820, 1, 0x0, 4, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0594", "PA_CL_NANINF_CNTL.VTE_Z_NAN_RETAIN", 0x28820, 1, 0x0, 5, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0595", "PA_CL_NANINF_CNTL.VTE_W_NAN_RETAIN", 0x28820, 1, 0x0, 6, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0596", "PA_CL_NANINF_CNTL.VTE_W_RECIP_NAN_IS_0", 0x28820, 1, 0x0, 7, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0597", "PA_CL_NANINF_CNTL.VS_XY_NAN_TO_INF", 0x28820, 1, 0x0, 8, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0598", "PA_CL_NANINF_CNTL.VS_XY_INF_RETAIN", 0x28820, 1, 0x0, 9, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0599", "PA_CL_NANINF_CNTL.VS_Z_NAN_TO_INF", 0x28820, 1, 0x0, 10, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0600", "PA_CL_NANINF_CNTL.VS_Z_INF_RETAIN", 0x28820, 1, 0x0, 11, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0601", "PA_CL_NANINF_CNTL.VS_W_NAN_TO_INF", 0x28820, 1, 0x0, 12, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0602", "PA_CL_NANINF_CNTL.VS_W_INF_RETAIN", 0x28820, 1, 0x0, 13, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0603", "PA_CL_NANINF_CNTL.VS_CLIP_DIST_INF_DISCARD", 0x28820, 1, 0x0, 14, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0604", "PA_CL_NANINF_CNTL.VTE_NO_OUTPUT_NEG_0", 0x28820, 1, 0x0, 20, 1),
+    // PA_SU_LINE_STIPPLE_CNTL
+    f!(Kind::Gated, Need::Always, "ctx-0605", "PA_SU_LINE_STIPPLE_CNTL.LINE_STIPPLE_RESET", 0x28824, 1, 0x0, 0, 2),
+    f!(Kind::Gated, Need::Always, "ctx-0606", "PA_SU_LINE_STIPPLE_CNTL.EXPAND_FULL_LENGTH", 0x28824, 1, 0x0, 2, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0607", "PA_SU_LINE_STIPPLE_CNTL.FRACTIONAL_ACCUM", 0x28824, 1, 0x0, 3, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0608", "PA_SU_LINE_STIPPLE_CNTL.DIAMOND_ADJUST", 0x28824, 1, 0x0, 4, 1),
+    // PA_SU_LINE_STIPPLE_SCALE
+    f!(Kind::Gated, Need::Always, "ctx-0609", "PA_SU_LINE_STIPPLE_SCALE.raw", 0x28828, 1, 0x0, 0, 32),
+    // PA_SU_PRIM_FILTER_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0610", "PA_SU_PRIM_FILTER_CNTL.TRIANGLE_FILTER_DISABLE", 0x2882C, 1, 0x0, 0, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0611", "PA_SU_PRIM_FILTER_CNTL.LINE_FILTER_DISABLE", 0x2882C, 1, 0x0, 1, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0612", "PA_SU_PRIM_FILTER_CNTL.POINT_FILTER_DISABLE", 0x2882C, 1, 0x0, 2, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0613", "PA_SU_PRIM_FILTER_CNTL.RECTANGLE_FILTER_DISABLE", 0x2882C, 1, 0x0, 3, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0614", "PA_SU_PRIM_FILTER_CNTL.TRIANGLE_EXPAND_ENA", 0x2882C, 1, 0x0, 4, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0615", "PA_SU_PRIM_FILTER_CNTL.LINE_EXPAND_ENA", 0x2882C, 1, 0x0, 5, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0616", "PA_SU_PRIM_FILTER_CNTL.POINT_EXPAND_ENA", 0x2882C, 1, 0x0, 6, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0617", "PA_SU_PRIM_FILTER_CNTL.RECTANGLE_EXPAND_ENA", 0x2882C, 1, 0x0, 7, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0618", "PA_SU_PRIM_FILTER_CNTL.PRIM_EXPAND_CONSTANT", 0x2882C, 1, 0x0, 8, 8),
+    f!(Kind::Is(0), Need::Always, "ctx-0619", "PA_SU_PRIM_FILTER_CNTL.XMAX_RIGHT_EXCLUSION", 0x2882C, 1, 0x0, 30, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0620", "PA_SU_PRIM_FILTER_CNTL.YMAX_BOTTOM_EXCLUSION", 0x2882C, 1, 0x0, 31, 1),
+    // PA_SU_SMALL_PRIM_FILTER_CNTL
+    f!(Kind::Free, Need::Always, "ctx-0621", "PA_SU_SMALL_PRIM_FILTER_CNTL.SMALL_PRIM_FILTER_ENABLE", 0x28830, 1, 0x0, 0, 1),
+    f!(Kind::Free, Need::Always, "ctx-0622", "PA_SU_SMALL_PRIM_FILTER_CNTL.TRIANGLE_FILTER_DISABLE", 0x28830, 1, 0x0, 1, 1),
+    f!(Kind::Free, Need::Always, "ctx-0623", "PA_SU_SMALL_PRIM_FILTER_CNTL.LINE_FILTER_DISABLE", 0x28830, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0624", "PA_SU_SMALL_PRIM_FILTER_CNTL.POINT_FILTER_DISABLE", 0x28830, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0625", "PA_SU_SMALL_PRIM_FILTER_CNTL.RECTANGLE_FILTER_DISABLE", 0x28830, 1, 0x0, 4, 1),
+    // PA_CL_NGG_CNTL
+    f!(Kind::Free, Need::Always, "ctx-0626", "PA_CL_NGG_CNTL.VERTEX_REUSE_OFF", 0x28838, 1, 0x0, 0, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0627", "PA_CL_NGG_CNTL.INDEX_BUF_EDGE_FLAG_ENA", 0x28838, 1, 0x0, 1, 1),
+    f!(Kind::Free, Need::Always, "ctx-0628", "PA_CL_NGG_CNTL.VERTEX_REUSE_DEPTH", 0x28838, 1, 0x0, 2, 8),
+    // PA_SU_OVER_RASTERIZATION_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0629", "PA_SU_OVER_RASTERIZATION_CNTL.DISCARD_0_AREA_TRIANGLES", 0x2883C, 1, 0x0, 0, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0630", "PA_SU_OVER_RASTERIZATION_CNTL.DISCARD_0_AREA_LINES", 0x2883C, 1, 0x0, 1, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0631", "PA_SU_OVER_RASTERIZATION_CNTL.DISCARD_0_AREA_POINTS", 0x2883C, 1, 0x0, 2, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0632", "PA_SU_OVER_RASTERIZATION_CNTL.DISCARD_0_AREA_RECTANGLES", 0x2883C, 1, 0x0, 3, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0633", "PA_SU_OVER_RASTERIZATION_CNTL.USE_PROVOKING_ZW", 0x2883C, 1, 0x0, 4, 1),
+    // PA_STEREO_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0634", "PA_STEREO_CNTL.STEREO_MODE", 0x28840, 1, 0x0, 1, 4),
+    f!(Kind::Is(0), Need::Always, "ctx-0635", "PA_STEREO_CNTL.RT_SLICE_MODE", 0x28840, 1, 0x0, 5, 3),
+    f!(Kind::Is(0), Need::Always, "ctx-0636", "PA_STEREO_CNTL.RT_SLICE_OFFSET", 0x28840, 1, 0x0, 8, 4),
+    f!(Kind::Is(0), Need::Always, "ctx-0637", "PA_STEREO_CNTL.VP_ID_MODE", 0x28840, 1, 0x0, 16, 3),
+    f!(Kind::Is(0), Need::Always, "ctx-0638", "PA_STEREO_CNTL.VP_ID_OFFSET", 0x28840, 1, 0x0, 19, 4),
+    // PA_STATE_STEREO_X
+    f!(Kind::Gated, Need::Always, "ctx-0639", "PA_STATE_STEREO_X.raw", 0x28844, 1, 0x0, 0, 32),
+    // PA_CL_VRS_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0640", "PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 0, 3),
+    f!(Kind::Is(0), Need::Always, "ctx-0641", "PA_CL_VRS_CNTL.PRIMITIVE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 3, 3),
+    f!(Kind::Is(0), Need::Always, "ctx-0642", "PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 6, 3),
+    f!(Kind::Is(0), Need::Always, "ctx-0643", "PA_CL_VRS_CNTL.SAMPLE_ITER_COMBINER_MODE", 0x28848, 1, 0x0, 9, 3),
+    f!(Kind::Is(0), Need::Always, "ctx-0644", "PA_CL_VRS_CNTL.EXPOSE_VRS_PIXELS_MASK", 0x28848, 1, 0x0, 13, 1),
+    f!(Kind::Free, Need::Always, "ctx-0645", "PA_CL_VRS_CNTL.CMASK_RATE_HINT_FORCE_ZERO", 0x28848, 1, 0x0, 14, 1),
+    // PA_SC_LINE_STIPPLE
+    f!(Kind::Gated, Need::Always, "ctx-0651", "PA_SC_LINE_STIPPLE.LINE_PATTERN", 0x28A0C, 1, 0x0, 0, 16),
+    f!(Kind::Gated, Need::Always, "ctx-0652", "PA_SC_LINE_STIPPLE.REPEAT_COUNT", 0x28A0C, 1, 0x0, 16, 8),
+    f!(Kind::Gated, Need::Always, "ctx-0653", "PA_SC_LINE_STIPPLE.PATTERN_BIT_ORDER", 0x28A0C, 1, 0x0, 28, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0654", "PA_SC_LINE_STIPPLE.AUTO_RESET_CNTL", 0x28A0C, 1, 0x0, 29, 2),
+    // PA_SC_MODE_CNTL_0
+    f!(Kind::Is(0), Need::Always, "ctx-0698", "PA_SC_MODE_CNTL_0.MSAA_ENABLE", 0x28A48, 1, 0x0, 0, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0700", "PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE", 0x28A48, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0701", "PA_SC_MODE_CNTL_0.SEND_UNLIT_STILES_TO_PKR", 0x28A48, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0702", "PA_SC_MODE_CNTL_0.ALTERNATE_RBS_PER_TILE", 0x28A48, 1, 0x0, 5, 1),
+    f!(Kind::Free, Need::Always, "ctx-0703", "PA_SC_MODE_CNTL_0.COARSE_TILE_STARTS_ON_EVEN_RB", 0x28A48, 1, 0x0, 6, 1),
+    // PA_SC_MODE_CNTL_1
+    f!(Kind::Free, Need::Always, "ctx-0704", "PA_SC_MODE_CNTL_1.WALK_SIZE", 0x28A4C, 1, 0x0, 0, 1),
+    f!(Kind::Free, Need::Always, "ctx-0705", "PA_SC_MODE_CNTL_1.WALK_ALIGNMENT", 0x28A4C, 1, 0x0, 1, 1),
+    f!(Kind::Free, Need::Always, "ctx-0706", "PA_SC_MODE_CNTL_1.WALK_ALIGN8_PRIM_FITS_ST", 0x28A4C, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0707", "PA_SC_MODE_CNTL_1.WALK_FENCE_ENABLE", 0x28A4C, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0708", "PA_SC_MODE_CNTL_1.WALK_FENCE_SIZE", 0x28A4C, 1, 0x0, 4, 3),
+    f!(Kind::Free, Need::Always, "ctx-0709", "PA_SC_MODE_CNTL_1.SUPERTILE_WALK_ORDER_ENABLE", 0x28A4C, 1, 0x0, 7, 1),
+    f!(Kind::Free, Need::Always, "ctx-0710", "PA_SC_MODE_CNTL_1.TILE_WALK_ORDER_ENABLE", 0x28A4C, 1, 0x0, 8, 1),
+    f!(Kind::Free, Need::Always, "ctx-0711", "PA_SC_MODE_CNTL_1.TILE_COVER_DISABLE", 0x28A4C, 1, 0x0, 9, 1),
+    f!(Kind::Free, Need::Always, "ctx-0712", "PA_SC_MODE_CNTL_1.TILE_COVER_NO_SCISSOR", 0x28A4C, 1, 0x0, 10, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0713", "PA_SC_MODE_CNTL_1.ZMM_LINE_EXTENT", 0x28A4C, 1, 0x0, 11, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0714", "PA_SC_MODE_CNTL_1.ZMM_LINE_OFFSET", 0x28A4C, 1, 0x0, 12, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0715", "PA_SC_MODE_CNTL_1.ZMM_RECT_EXTENT", 0x28A4C, 1, 0x0, 13, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0716", "PA_SC_MODE_CNTL_1.KILL_PIX_POST_HI_Z", 0x28A4C, 1, 0x0, 14, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0717", "PA_SC_MODE_CNTL_1.KILL_PIX_POST_DETAIL_MASK", 0x28A4C, 1, 0x0, 15, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0718", "PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE", 0x28A4C, 1, 0x0, 16, 1),
+    f!(Kind::Free, Need::Always, "ctx-0719", "PA_SC_MODE_CNTL_1.MULTI_SHADER_ENGINE_PRIM_DISCARD_ENABLE", 0x28A4C, 1, 0x0, 17, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0720", "PA_SC_MODE_CNTL_1.MULTI_GPU_SUPERTILE_ENABLE", 0x28A4C, 1, 0x0, 18, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0721", "PA_SC_MODE_CNTL_1.GPU_ID_OVERRIDE_ENABLE", 0x28A4C, 1, 0x0, 19, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0722", "PA_SC_MODE_CNTL_1.GPU_ID_OVERRIDE", 0x28A4C, 1, 0x0, 20, 4),
+    f!(Kind::Is(0), Need::Always, "ctx-0723", "PA_SC_MODE_CNTL_1.MULTI_GPU_PRIM_DISCARD_ENABLE", 0x28A4C, 1, 0x0, 24, 1),
+    f!(Kind::Free, Need::Always, "ctx-0724", "PA_SC_MODE_CNTL_1.FORCE_EOV_CNTDWN_ENABLE", 0x28A4C, 1, 0x0, 25, 1),
+    f!(Kind::Free, Need::Always, "ctx-0725", "PA_SC_MODE_CNTL_1.FORCE_EOV_REZ_ENABLE", 0x28A4C, 1, 0x0, 26, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0726", "PA_SC_MODE_CNTL_1.OUT_OF_ORDER_PRIMITIVE_ENABLE", 0x28A4C, 1, 0x0, 27, 1),
+    f!(Kind::Free, Need::Always, "ctx-0727", "PA_SC_MODE_CNTL_1.OUT_OF_ORDER_WATER_MARK", 0x28A4C, 1, 0x0, 28, 3),
+    // PA_SC_CENTROID_PRIORITY_0
+    f!(Kind::Gated, Need::Always, "ctx-0881", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_0", 0x28BD4, 1, 0x0, 0, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0882", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_1", 0x28BD4, 1, 0x0, 4, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0883", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_2", 0x28BD4, 1, 0x0, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0884", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_3", 0x28BD4, 1, 0x0, 12, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0885", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_4", 0x28BD4, 1, 0x0, 16, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0886", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_5", 0x28BD4, 1, 0x0, 20, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0887", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_6", 0x28BD4, 1, 0x0, 24, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0888", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_7", 0x28BD4, 1, 0x0, 28, 4),
+    // PA_SC_CENTROID_PRIORITY_1
+    f!(Kind::Gated, Need::Always, "ctx-0889", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_8", 0x28BD8, 1, 0x0, 0, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0890", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_9", 0x28BD8, 1, 0x0, 4, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0891", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_10", 0x28BD8, 1, 0x0, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0892", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_11", 0x28BD8, 1, 0x0, 12, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0893", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_12", 0x28BD8, 1, 0x0, 16, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0894", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_13", 0x28BD8, 1, 0x0, 20, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0895", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_14", 0x28BD8, 1, 0x0, 24, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0896", "PA_SC_CENTROID_PRIORITY_1.DISTANCE_15", 0x28BD8, 1, 0x0, 28, 4),
+    // PA_SC_LINE_CNTL
+    f!(Kind::Is(0), Need::Lines, "ctx-0897", "PA_SC_LINE_CNTL.EXPAND_LINE_WIDTH", 0x28BDC, 1, 0x0, 9, 1),
+    f!(Kind::Is(0), Need::Lines, "ctx-0898", "PA_SC_LINE_CNTL.LAST_PIXEL", 0x28BDC, 1, 0x0, 10, 1),
+    f!(Kind::Is(0), Need::Lines, "ctx-0899", "PA_SC_LINE_CNTL.PERPENDICULAR_ENDCAP_ENA", 0x28BDC, 1, 0x0, 11, 1),
+    f!(Kind::Is(0), Need::Lines, "ctx-0900", "PA_SC_LINE_CNTL.DX10_DIAMOND_TEST_ENA", 0x28BDC, 1, 0x0, 12, 1),
+    f!(Kind::Is(0), Need::Lines, "ctx-0901", "PA_SC_LINE_CNTL.EXTRA_DX_DY_PRECISION", 0x28BDC, 1, 0x0, 13, 1),
+    // PA_SC_AA_CONFIG
+    f!(Kind::Gated, Need::Always, "ctx-0903", "PA_SC_AA_CONFIG.AA_MASK_CENTROID_DTMN", 0x28BE0, 1, 0x0, 4, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0904", "PA_SC_AA_CONFIG.MAX_SAMPLE_DIST", 0x28BE0, 1, 0x0, 13, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0905", "PA_SC_AA_CONFIG.MSAA_EXPOSED_SAMPLES", 0x28BE0, 1, 0x0, 20, 3),
+    f!(Kind::Gated, Need::Always, "ctx-0906", "PA_SC_AA_CONFIG.DETAIL_TO_EXPOSED_MODE", 0x28BE0, 1, 0x0, 24, 2),
+    f!(Kind::Is(0), Need::Always, "ctx-0907", "PA_SC_AA_CONFIG.COVERAGE_TO_SHADER_SELECT", 0x28BE0, 1, 0x0, 26, 2),
+    f!(Kind::Gated, Need::Always, "ctx-0908", "PA_SC_AA_CONFIG.SAMPLE_COVERAGE_ENCODING", 0x28BE0, 1, 0x0, 28, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0909", "PA_SC_AA_CONFIG.COVERED_CENTROID_IS_CENTER", 0x28BE0, 1, 0x0, 29, 1),
+    // PA_SU_VTX_CNTL
+    f!(Kind::Is(1), Need::Always, "ctx-0910", "PA_SU_VTX_CNTL.PIX_CENTER", 0x28BE4, 1, 0x0, 0, 1),
+    f!(Kind::Free, Need::Always, "ctx-0911", "PA_SU_VTX_CNTL.ROUND_MODE", 0x28BE4, 1, 0x0, 1, 2),
+    f!(Kind::Free, Need::Always, "ctx-0912", "PA_SU_VTX_CNTL.QUANT_MODE", 0x28BE4, 1, 0x0, 3, 3),
+    // PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#
+    f!(Kind::Gated, Need::Always, "ctx-0917", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S0_X", 0x28BF8, 4, 0x10, 0, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0918", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S0_Y", 0x28BF8, 4, 0x10, 4, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0919", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S1_X", 0x28BF8, 4, 0x10, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0920", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S1_Y", 0x28BF8, 4, 0x10, 12, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0921", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S2_X", 0x28BF8, 4, 0x10, 16, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0922", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S2_Y", 0x28BF8, 4, 0x10, 20, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0923", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S3_X", 0x28BF8, 4, 0x10, 24, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0924", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S3_Y", 0x28BF8, 4, 0x10, 28, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0925", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S4_X", 0x28BFC, 4, 0x10, 0, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0926", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S4_Y", 0x28BFC, 4, 0x10, 4, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0927", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S5_X", 0x28BFC, 4, 0x10, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0928", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S5_Y", 0x28BFC, 4, 0x10, 12, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0929", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S6_X", 0x28BFC, 4, 0x10, 16, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0930", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S6_Y", 0x28BFC, 4, 0x10, 20, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0931", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S7_X", 0x28BFC, 4, 0x10, 24, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0932", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S7_Y", 0x28BFC, 4, 0x10, 28, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0933", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S8_X", 0x28C00, 4, 0x10, 0, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0934", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S8_Y", 0x28C00, 4, 0x10, 4, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0935", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S9_X", 0x28C00, 4, 0x10, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0936", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S9_Y", 0x28C00, 4, 0x10, 12, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0937", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S10_X", 0x28C00, 4, 0x10, 16, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0938", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S10_Y", 0x28C00, 4, 0x10, 20, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0939", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S11_X", 0x28C00, 4, 0x10, 24, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0940", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S11_Y", 0x28C00, 4, 0x10, 28, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0941", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S12_X", 0x28C04, 4, 0x10, 0, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0942", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S12_Y", 0x28C04, 4, 0x10, 4, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0943", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S13_X", 0x28C04, 4, 0x10, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0944", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S13_Y", 0x28C04, 4, 0x10, 12, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0945", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S14_X", 0x28C04, 4, 0x10, 16, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0946", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S14_Y", 0x28C04, 4, 0x10, 20, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0947", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S15_X", 0x28C04, 4, 0x10, 24, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0948", "PA_SC_AA_SAMPLE_LOCS_PIXEL_X#Y#_#.S15_Y", 0x28C04, 4, 0x10, 28, 4),
+    // PA_SC_SHADER_CONTROL
+    f!(Kind::Free, Need::Always, "ctx-0953", "PA_SC_SHADER_CONTROL.REALIGN_DQUADS_AFTER_N_WAVES", 0x28C40, 1, 0x0, 0, 2),
+    f!(Kind::Is(0), Need::Always, "ctx-0954", "PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID", 0x28C40, 1, 0x0, 2, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0955", "PA_SC_SHADER_CONTROL.LOAD_INTRAWAVE_COLLISION", 0x28C40, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0956", "PA_SC_SHADER_CONTROL.WAVE_BREAK_REGION_SIZE", 0x28C40, 1, 0x0, 5, 2),
+    // PA_SC_BINNER_CNTL_0
+    f!(Kind::Free, Need::Always, "ctx-0957", "PA_SC_BINNER_CNTL_0.BINNING_MODE", 0x28C44, 1, 0x0, 0, 2),
+    f!(Kind::Free, Need::Always, "ctx-0958", "PA_SC_BINNER_CNTL_0.BIN_SIZE_X", 0x28C44, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0959", "PA_SC_BINNER_CNTL_0.BIN_SIZE_Y", 0x28C44, 1, 0x0, 3, 1),
+    f!(Kind::Free, Need::Always, "ctx-0960", "PA_SC_BINNER_CNTL_0.BIN_SIZE_X_EXTEND", 0x28C44, 1, 0x0, 4, 3),
+    f!(Kind::Free, Need::Always, "ctx-0961", "PA_SC_BINNER_CNTL_0.BIN_SIZE_Y_EXTEND", 0x28C44, 1, 0x0, 7, 3),
+    f!(Kind::Free, Need::Always, "ctx-0962", "PA_SC_BINNER_CNTL_0.CONTEXT_STATES_PER_BIN", 0x28C44, 1, 0x0, 10, 3),
+    f!(Kind::Free, Need::Always, "ctx-0963", "PA_SC_BINNER_CNTL_0.PERSISTENT_STATES_PER_BIN", 0x28C44, 1, 0x0, 13, 5),
+    f!(Kind::Free, Need::Always, "ctx-0964", "PA_SC_BINNER_CNTL_0.DISABLE_START_OF_PRIM", 0x28C44, 1, 0x0, 18, 1),
+    f!(Kind::Free, Need::Always, "ctx-0965", "PA_SC_BINNER_CNTL_0.FPOVS_PER_BATCH", 0x28C44, 1, 0x0, 19, 8),
+    f!(Kind::Free, Need::Always, "ctx-0966", "PA_SC_BINNER_CNTL_0.OPTIMAL_BIN_SELECTION", 0x28C44, 1, 0x0, 27, 1),
+    f!(Kind::Free, Need::Always, "ctx-0967", "PA_SC_BINNER_CNTL_0.FLUSH_ON_BINNING_TRANSITION", 0x28C44, 1, 0x0, 28, 1),
+    // BIN_MAPPING_MODE (bits 30:29): NONE 0 and RTA_INDEX 1 are binning by render target index (scheduling, taken); POPS 2 and the
+    // undefined 3 have bit 30 set and are refused: primitive ordered pixel shading has no Vulkan state here.
+    f!(Kind::Is(0), Need::Always, "ctx-0968", "PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE", 0x28C44, 1, 0x0, 30, 1),
+    // PA_SC_BINNER_CNTL_1
+    f!(Kind::Free, Need::Always, "ctx-0969", "PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT", 0x28C48, 1, 0x0, 0, 16),
+    f!(Kind::Free, Need::Always, "ctx-0970", "PA_SC_BINNER_CNTL_1.MAX_PRIM_PER_BATCH", 0x28C48, 1, 0x0, 16, 16),
+    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
+    f!(Kind::Is(0), Need::Always, "ctx-0971", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_ENABLE", 0x28C4C, 1, 0x0, 0, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0972", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_SAMPLE_SELECT", 0x28C4C, 1, 0x0, 1, 4),
+    f!(Kind::Is(0), Need::Always, "ctx-0973", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_ENABLE", 0x28C4C, 1, 0x0, 5, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0974", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_SAMPLE_SELECT", 0x28C4C, 1, 0x0, 6, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0975", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.PBB_UNCERTAINTY_REGION_ENABLE", 0x28C4C, 1, 0x0, 10, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0976", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.ZMM_TRI_EXTENT", 0x28C4C, 1, 0x0, 11, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0977", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.ZMM_TRI_OFFSET", 0x28C4C, 1, 0x0, 12, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0978", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVERRIDE_OVER_RAST_INNER_TO_NORMAL", 0x28C4C, 1, 0x0, 13, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0979", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVERRIDE_UNDER_RAST_INNER_TO_NORMAL", 0x28C4C, 1, 0x0, 14, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0980", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.DEGENERATE_OVERRIDE_INNER_TO_NORMAL_DISABLE", 0x28C4C, 1, 0x0, 15, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0981", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNCERTAINTY_REGION_MODE", 0x28C4C, 1, 0x0, 16, 2),
+    f!(Kind::Gated, Need::Always, "ctx-0982", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OUTER_UNCERTAINTY_EDGERULE_OVERRIDE", 0x28C4C, 1, 0x0, 18, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0983", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.INNER_UNCERTAINTY_EDGERULE_OVERRIDE", 0x28C4C, 1, 0x0, 19, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0984", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.NULL_SQUAD_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 20, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0985", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.COVERAGE_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 21, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0986", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.PREZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 22, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0987", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.POSTZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 23, 1),
+    f!(Kind::Is(0), Need::Always, "ctx-0988", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.CENTROID_SAMPLE_OVERRIDE", 0x28C4C, 1, 0x0, 24, 1),
+    f!(Kind::Gated, Need::Always, "ctx-0989", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNCERTAINTY_REGION_MULT", 0x28C4C, 1, 0x0, 25, 2),
+    f!(Kind::Gated, Need::Always, "ctx-0990", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNCERTAINTY_REGION_PBB_MULT", 0x28C4C, 1, 0x0, 27, 2),
+    // PA_SC_NGG_MODE_CNTL
+    f!(Kind::Free, Need::Always, "ctx-0991", "PA_SC_NGG_MODE_CNTL.MAX_DEALLOCS_IN_WAVE", 0x28C50, 1, 0x0, 0, 11),
+    f!(Kind::Free, Need::Always, "ctx-0992", "PA_SC_NGG_MODE_CNTL.MAX_FPOVS_IN_WAVE", 0x28C50, 1, 0x0, 16, 8),
+];
+
+/// The Vulkan-expressible form of the registers the fields above stand for, per register: the bits that must hold `want`
+/// (`Kind::Is`), for the draws that read them. Built once.
+#[derive(Clone, Copy, Debug)]
+struct Check {
+    addr: u32,
+    mask: u32,
+    want: u32,
+    when: Need,
+}
+
+fn checks() -> &'static [Check] {
+    static CHECKS: std::sync::OnceLock<Vec<Check>> = std::sync::OnceLock::new();
+    CHECKS.get_or_init(|| {
+        let mut v: Vec<Check> = Vec::new();
+        for f in FIELDS {
+            let Kind::Is(want) = f.kind else { continue };
+            let mask = (if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 }) << f.lo;
+            match v.iter_mut().find(|c| c.addr == f.addr && c.when == f.when) {
+                Some(c) => {
+                    c.mask |= mask;
+                    c.want |= want << f.lo;
+                }
+                None => v.push(Check { addr: f.addr, mask, want: want << f.lo, when: f.when }),
+            }
+        }
+        v
+    })
+}
+
+/// The refusal of the first field of register `addr` that does not hold its value in `word` (only reached on a refusal).
+fn first_bad(addr: u32, when: Need, word: u32) -> &'static str {
+    for f in FIELDS {
+        let Kind::Is(want) = f.kind else { continue };
+        let m = if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 };
+        if f.addr == addr && f.when == when && (word >> f.lo) & m != want {
+            return f.refusal;
+        }
+    }
+    refusal::RASTER_STATE
+}
+
+/// The window offset (PA_SC_WINDOW_OFFSET, X in bits 0..15 and Y in bits 16..31) moves the scissor of every scissor register that
+/// does not disable it (WINDOW_OFFSET_DISABLE, bit 31 of the register's TL word: the window scissor 0x28204, the generic scissor
+/// 0x28240 and the viewport scissor 0 at 0x28250, which a draw takes only with PA_SC_MODE_CNTL_0.VPORT_SCISSOR_ENABLE, bit 1).
+/// The engine's scissor is the rectangle as written (`scissor_of` masks the bit off), so a nonzero offset that one of the scissors
+/// takes has no Vulkan state here and is refused. The offset that the vertices take (PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE)
+/// is `assembly`'s.
+fn window_offset(regs: &Regs) -> Result<(), &'static str> {
+    if ctx(regs, 0x28200) == 0 {
+        return Ok(());
+    }
+    let takes = |tl: u32| tl >> 31 == 0;
+    let vport = ctx(regs, 0x28A48) & 2 != 0;
+    if takes(ctx(regs, 0x28204)) || takes(ctx(regs, 0x28240)) || (vport && takes(ctx(regs, 0x28250))) {
+        return Err(refusal::WINDOW_OFFSET);
+    }
+    Ok(())
+}
+
+/// The guard band (PA_CL_GB_VERT_CLIP_ADJ, VERT_DISC_ADJ, HORZ_CLIP_ADJ, HORZ_DISC_ADJ, f32): the factors of the clip and discard
+/// bands the clipper keeps around the viewport's extent. A factor of at least 1 keeps the viewport's whole extent (the clip
+/// volume the Vulkan specification clips to, primitive clipping), so no primitive that reaches the viewport is clipped away or
+/// discarded; a factor below 1, or one that is not a number, would cut geometry inside the viewport. Refused by name.
+fn guard_band(regs: &Regs) -> Result<(), &'static str> {
+    for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+        let v = f32::from_bits(ctx(regs, a));
+        if !(v >= 1.0) || !v.is_finite() {
+            return Err(refusal::GUARD_BAND);
+        }
+    }
+    Ok(())
+}
+
+/// The raster state registers of the coverage rows `FIELDS` names and the two words above. Every field of `Kind::Is` holds its
+/// value or the draw is refused by name; `Free` and `Gated` fields are not read. Cost (CPU, per draw): one pass over the
+/// `Check` list (about twenty registers, five of them only for line or point draws): a load, an exclusive or and a mask each,
+/// plus the window offset word and the four guard band words; no allocation, no GPU work, nothing recorded.
+pub fn raster_registers(regs: &Regs, lines: bool, points: bool) -> Result<(), &'static str> {
+    for c in checks() {
+        let read = match c.when {
+            Need::Always => true,
+            Need::Lines => lines,
+            Need::Points => points,
+        };
+        if read {
+            let word = ctx(regs, c.addr);
+            if (word ^ c.want) & c.mask != 0 {
+                return Err(first_bad(c.addr, c.when, word));
+            }
+        }
+    }
+    window_offset(regs)?;
+    guard_band(regs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,5 +1838,379 @@ mod tests {
         assert_eq!(shader_control(0x1410), Ok(()));
         assert_eq!(shader_control(0x80), Err(refusal::PS_MASK_EXPORT));
         assert_eq!(shader_control(0x100), Err(refusal::PS_MASK_EXPORT));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Round R7: the raster state rows
+    // -----------------------------------------------------------------------------------------
+
+    /// The register file of a draw whose raster state registers all hold the value the engine accepts: every `Is` field its value,
+    /// the guard band words 1.0, everything else clear.
+    fn raster_baseline() -> Regs {
+        let mut r = Regs::new();
+        for f in FIELDS {
+            if let Kind::Is(v) = f.kind {
+                let cur = r.ctx[((f.addr - 0x28000) / 4) as usize];
+                set(&mut r, f.addr, cur | v << f.lo);
+            }
+        }
+        for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+            set(&mut r, a, 1f32.to_bits());
+        }
+        r
+    }
+
+    fn field_mask(f: &Field) -> u32 {
+        (if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 }) << f.lo
+    }
+
+    fn put(r: &mut Regs, f: &Field, instance: u32, v: u32) {
+        let a = f.addr + instance * f.stride;
+        let cur = r.ctx[((a - 0x28000) / 4) as usize];
+        set(r, a, cur & !field_mask(f) | (v << f.lo) & field_mask(f));
+    }
+
+    /// The values of a `bits` wide field a test tries: every value of a narrow field, else the walking ones, all ones, a
+    /// checkerboard and the neighbours of zero.
+    fn values(bits: u32) -> Vec<u32> {
+        let max = if bits >= 32 { !0u32 } else { (1u32 << bits) - 1 };
+        if bits <= 8 {
+            return (0..=max).collect();
+        }
+        let mut v: Vec<u32> = (0..bits).map(|i| 1u32 << i).collect();
+        v.extend([0, 1, 2, max, max - 1, 0x5555_5555 & max, 0xAAAA_AAAA & max]);
+        v
+    }
+
+    #[test]
+    fn the_table_rows_are_unique_and_the_baseline_is_accepted() {
+        let mut rows: Vec<&str> = FIELDS.iter().map(|f| f.row).collect();
+        let n = rows.len();
+        rows.sort();
+        rows.dedup();
+        assert_eq!(rows.len(), n, "a row is in the table once");
+        assert_eq!(raster_registers(&raster_baseline(), true, true), Ok(()));
+        // The fields that share one register are checked together: no overlap of two fields of one register.
+        for (i, a) in FIELDS.iter().enumerate() {
+            for b in &FIELDS[i + 1..] {
+                if a.addr == b.addr {
+                    assert_eq!(field_mask(a) & field_mask(b), 0, "{} and {} overlap", a.name, b.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_table_every_checked_field_refuses_every_other_value() {
+        let mut tried = 0;
+        for f in FIELDS {
+            let Kind::Is(want) = f.kind else { continue };
+            let (lines, points) = (f.when == Need::Lines, f.when == Need::Points);
+            for v in values(f.bits) {
+                let mut r = raster_baseline();
+                put(&mut r, f, 0, v);
+                let got = raster_registers(&r, lines, points);
+                if v == want {
+                    assert_eq!(got, Ok(()), "{} = {v}", f.name);
+                } else {
+                    assert_eq!(got, Err(f.refusal), "{} = {v:#x}", f.name);
+                    if f.when != Need::Always {
+                        // A field only a line or point draw reads is not read by a draw of another kind.
+                        assert_eq!(raster_registers(&r, !lines && f.when == Need::Points, !points && f.when == Need::Lines), Ok(()), "{} unread", f.name);
+                    }
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 100);
+    }
+
+    #[test]
+    fn raster_table_free_and_gated_fields_change_nothing() {
+        let mut tried = 0;
+        for f in FIELDS {
+            if matches!(f.kind, Kind::Is(_)) {
+                continue;
+            }
+            for i in 0..f.count {
+                for v in values(f.bits) {
+                    let mut r = raster_baseline();
+                    put(&mut r, f, i, v);
+                    assert_eq!(raster_registers(&r, true, true), Ok(()), "{} instance {i} = {v:#x}", f.name);
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 1000);
+    }
+
+    #[test]
+    fn the_gates_of_the_gated_fields_refuse_what_makes_them_matter() {
+        // A gated field is read by nothing while its gate is closed; here is what opens each gate.
+        let ok = |mode, off, out, so, rule, lines| assembly(mode, off, out, so, rule, lines);
+        // The viewports above zero are reached only through the vertex stage's viewport index.
+        assert_eq!(ok(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        // The clip rectangles only through a clip rule other than pass-all.
+        assert_eq!(ok(0, 0, 0, 0, 0xFFFE, false), Err(refusal::CLIPRECT_RULE));
+        // The user clip plane words only through an enabled plane; the programmable near plane through its enable.
+        let (zmin, zmax) = (0f32.to_bits(), 1f32.to_bits());
+        for plane in 0..6 {
+            assert_eq!(clip_volume((1 << 19) | (1 << plane), 0, zmin, zmax, [zmin, zmax]), Err(refusal::CLIP_PLANES));
+        }
+        let mut r = raster_baseline();
+        set(&mut r, 0x28810, (1 << 19) | (1 << 28));
+        assert_eq!(raster_registers(&r, false, false), Err("raster_state:PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA"));
+        // The kill flag word and the shading rate outputs through their vertex stage outputs.
+        assert_eq!(ok(0, 0, 1 << 20, 0, 0xFFFF, false), Err(refusal::VS_OUT_KILL));
+        assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Err(refusal::VS_OUT_RATE));
+        // The line stipple through its enable, the stereo state through its modes, the conservative parameters through the two
+        // enables, the shading rate combiners through their modes.
+        for (addr, bit, name) in [
+            (0x28A48, 2, "raster_state:PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE"),
+            (0x28A48, 0, "raster_state:PA_SC_MODE_CNTL_0.MSAA_ENABLE"),
+            (0x28840, 1, "raster_state:PA_STEREO_CNTL.STEREO_MODE"),
+            (0x28C4C, 0, "raster_state:PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_ENABLE"),
+            (0x28C4C, 5, "raster_state:PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_ENABLE"),
+            (0x28848, 0, "raster_state:PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE"),
+        ] {
+            let mut r = raster_baseline();
+            set(&mut r, addr, 1 << bit);
+            assert_eq!(raster_registers(&r, false, false), Err(name));
+        }
+    }
+
+    #[test]
+    fn the_console_words_of_the_saves_are_all_accepted() {
+        // The words the saves' draws carry (in force at every draw): the table changes nothing for them, a draw of any topology.
+        let words: &[(u32, u32)] = &[
+            (0x28204, 0x8000_0000), (0x28240, 0x8000_0000), (0x28250, 0x8000_0000), (0x2820C, 0xFFFF),
+            (0x28234, 0x0010_003C), (0x28810, 0x0408_0000), (0x28818, 0x43F), (0x2881C, 0), (0x28830, 0x21),
+            (0x28840, 0x0400_0000), (0x28A48, 2), (0x28A4C, 0x0602_0000), (0x28BE4, 0x2D), (0x28C40, 0),
+            (0x28C44, 0x01FD_2002), (0x28C48, 0x03FF_0080), (0x28C4C, 0x6000), (0x28C50, 0x202),
+            (0x28BE8, 0x41EA_AAAB), (0x28BEC, 0x3F80_0000), (0x28BF0, 0x4180_8887), (0x28BF4, 0x3F80_0000),
+            (0x28814, 0x0100_024A), (0x28814, 0x0100_1A48), (0x28814, 0x240),
+        ];
+        let mut r = raster_baseline();
+        for &(a, v) in words {
+            set(&mut r, a, v);
+            assert_eq!(raster_registers(&r, true, true), Ok(()), "{a:#x} = {v:#x}");
+        }
+        // The clip word: both z clip disables and the DX clip space.
+        set(&mut r, 0x28810, 0x0408_0000);
+        assert_eq!(raster_registers(&r, true, true), Ok(()));
+    }
+
+    #[test]
+    fn window_offset_applies_to_every_scissor_that_takes_it() {
+        let mut r = raster_baseline();
+        for a in [0x28204, 0x28240, 0x28250] {
+            set(&mut r, a, 0x8000_0000);
+        }
+        // No offset: any scissor words.
+        set(&mut r, 0x28204, 0);
+        assert_eq!(raster_registers(&r, false, false), Ok(()));
+        set(&mut r, 0x28204, 0x8000_0000);
+        // An offset every scissor disables is not applied.
+        for off in [1, 0x10000, 0x7FFF_7FFF, 0xFFFF_FFFF] {
+            set(&mut r, 0x28200, off);
+            assert_eq!(raster_registers(&r, false, false), Ok(()), "{off:#x}");
+        }
+        // One scissor that takes it refuses the draw: the window scissor, the generic scissor, the viewport scissor (only with
+        // VPORT_SCISSOR_ENABLE).
+        set(&mut r, 0x28200, 0x0004_0003);
+        for a in [0x28204, 0x28240] {
+            let mut t = r.clone();
+            set(&mut t, a, 0);
+            assert_eq!(raster_registers(&t, false, false), Err(refusal::WINDOW_OFFSET), "{a:#x}");
+        }
+        let mut t = r.clone();
+        set(&mut t, 0x28250, 0);
+        assert_eq!(raster_registers(&t, false, false), Ok(()), "viewport scissor 0 is not taken without its enable");
+        set(&mut t, 0x28A48, 2);
+        assert_eq!(raster_registers(&t, false, false), Err(refusal::WINDOW_OFFSET));
+        // The vertex window offset is `assembly`'s.
+        assert_eq!(assembly(1 << 16, 0x0004_0003, 0, 0, 0xFFFF, false), Err(refusal::WINDOW_OFFSET));
+    }
+
+    #[test]
+    fn the_guard_band_is_at_least_the_viewport() {
+        for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+            for (v, ok) in [(1f32, true), (8190f32, true), (1.5, true), (0.99, false), (0.0, false), (-1.0, false), (f32::NAN, false), (f32::INFINITY, false), (f32::NEG_INFINITY, false)] {
+                let mut r = raster_baseline();
+                set(&mut r, a, v.to_bits());
+                assert_eq!(raster_registers(&r, false, false), if ok { Ok(()) } else { Err(refusal::GUARD_BAND) }, "{a:#x} = {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn viewports_above_zero_are_not_reached() {
+        // The viewport index is the only way a draw reaches viewport 1..15: refused as an output of the vertex stage, so the
+        // scissor, depth range and transform words of viewports 1..15 hold any value the draw does not read.
+        assert_eq!(assembly(0, 0, 1 << 19, 0, 0xFFFF, false), Err(refusal::VS_OUT_VIEWPORT));
+        let mut r = raster_baseline();
+        for i in 1..16 {
+            set(&mut r, 0x28250 + 8 * i, 0x1234_5678 ^ i);
+            set(&mut r, 0x28254 + 8 * i, 0x7654_3210 ^ i);
+            set(&mut r, 0x282D0 + 8 * i, 0x7FC0_0000);
+            set(&mut r, 0x282D4 + 8 * i, 0x7F80_0000);
+            for k in 0..6 {
+                set(&mut r, 0x2843C + 0x18 * i + 4 * k, 0x7FC0_0000 | i);
+            }
+        }
+        assert_eq!(raster_registers(&r, true, true), Ok(()));
+    }
+
+    #[test]
+    fn every_clip_rule_but_pass_all_is_refused() {
+        let ok = |rule| assembly(0, 0, 0, 0, rule, false);
+        assert_eq!(ok(0xFFFF), Ok(()));
+        assert_eq!(ok(0xFFFF | 0xABCD_0000), Ok(()), "the rule is the low sixteen bits");
+        for i in 0..16 {
+            assert_eq!(ok(1 << i), Err(refusal::CLIPRECT_RULE), "rule {:#x}", 1 << i);
+            assert_eq!(ok(0xFFFF & !(1 << i)), Err(refusal::CLIPRECT_RULE), "rule {:#x}", 0xFFFF & !(1 << i));
+        }
+        assert_eq!(ok(0), Err(refusal::CLIPRECT_RULE));
+        // With the pass-all rule the four rectangles' corners are not read (`Kind::Gated`, in the table test).
+    }
+
+    #[test]
+    fn every_vs_out_bit_is_refused_alone() {
+        let (tri, lines) = (false, true);
+        for bit in 0..16 {
+            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(refusal::VS_OUT_DISTANCE), "clip or cull distance bit {bit}");
+        }
+        for (bit, name) in [(18, refusal::VS_OUT_LAYER), (19, refusal::VS_OUT_VIEWPORT), (20, refusal::VS_OUT_KILL), (28, refusal::VS_OUT_RATE)] {
+            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(name), "bit {bit}");
+        }
+        assert_eq!(assembly(0, 0, 1 << 27, 0, 0xFFFF, lines), Err(refusal::VS_OUT_LINE_WIDTH));
+        assert_eq!(assembly(0, 0, 1 << 27, 0, 0xFFFF, tri), Ok(()));
+        // The vertex point size (bit 16) matters to a point draw only.
+        let p = vk::PrimitiveTopology::POINT_LIST;
+        let unit = (8 | (8 << 16), 8 | (8 << 16));
+        assert_eq!(points(p, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Err(refusal::POINT_SIZE));
+        assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(()));
+        // The edge flag and the geometry cut flag outputs are the table's; the misc, clip distance slot and side bus enables and
+        // the shading rate combiner bypasses are carried by the outputs above and read by nothing alone.
+        for bit in [17, 25] {
+            let mut r = raster_baseline();
+            set(&mut r, 0x2881C, 1 << bit);
+            assert!(raster_registers(&r, false, false).is_err(), "bit {bit}");
+        }
+        for bit in [21, 22, 23, 24, 29, 30] {
+            let mut r = raster_baseline();
+            set(&mut r, 0x2881C, 1 << bit);
+            assert_eq!(raster_registers(&r, false, false), Ok(()), "bit {bit}");
+            assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, lines), Ok(()), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn each_point_size_field_is_one_pixel_or_refused() {
+        let p = vk::PrimitiveTopology::POINT_LIST;
+        let fill = vk::PolygonMode::FILL;
+        let one = (8 | (8 << 16), 8 | (8 << 16));
+        for v in 0..64u32 {
+            let ok = v == 8;
+            assert_eq!(points(p, fill, 0, v | (8 << 16), one.1).is_ok(), ok, "HEIGHT {v}");
+            assert_eq!(points(p, fill, 0, 8 | (v << 16), one.1).is_ok(), ok, "WIDTH {v}");
+            assert_eq!(points(p, fill, 0, one.0, v | (8 << 16)).is_ok(), v <= 8, "MIN_SIZE {v}");
+            assert_eq!(points(p, fill, 0, one.0, 8 | (v << 16)).is_ok(), v >= 8, "MAX_SIZE {v}");
+        }
+        // Any other topology does not read the point registers.
+        assert_eq!(points(vk::PrimitiveTopology::LINE_LIST, fill, 0, 0, 0), Ok(()));
+        // The point clip radius words are the table's: read by a point draw only.
+        for a in [0x287D4, 0x287D8, 0x287DC, 0x287E0] {
+            let mut r = raster_baseline();
+            set(&mut r, a, 1f32.to_bits());
+            assert!(raster_registers(&r, false, true).is_err(), "{a:#x}");
+            assert_eq!(raster_registers(&r, true, false), Ok(()), "{a:#x}");
+        }
+    }
+
+    #[test]
+    fn each_viewport_word_is_a_unit_or_refused() {
+        let ok = console(960.0, 540.0, 1.0, 0.0);
+        let [xs, xo, ys, yo, zs, zo] = [0, 1, 2, 3, 4, 5];
+        for (i, name) in [(xs, "xscale"), (xo, "xoffset"), (ys, "yscale"), (yo, "yoffset")] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut w = ok;
+                w[i] = bad.to_bits();
+                assert_eq!(viewport(0x3F, w, true, false), Err(refusal::VIEWPORT_SCALE), "{name} {bad}");
+            }
+        }
+        for i in [xs, ys] {
+            let mut w = ok;
+            w[i] = 0f32.to_bits();
+            assert_eq!(viewport(0x3F, w, true, false), Err(refusal::VIEWPORT_SCALE));
+        }
+        for i in [zs, zo] {
+            for bad in [f32::NAN, f32::INFINITY, 4.0, -4.0] {
+                let mut w = ok;
+                w[i] = bad.to_bits();
+                assert_eq!(viewport(0x3F, w, false, false), Err(refusal::VIEWPORT_DEPTH_RANGE), "fixed point depth, word {i} = {bad}");
+            }
+            let mut w = ok;
+            w[i] = f32::NAN.to_bits();
+            assert_eq!(viewport(0x3F, w, true, false), Err(refusal::VIEWPORT_DEPTH_RANGE), "float depth, word {i} = NaN");
+        }
+    }
+
+    #[test]
+    fn every_aa_mask_pixel_must_equal_the_first() {
+        // PA_SC_AA_MASK_X1Y0 is the high half of the first word, X0Y1 the low and X1Y1 the high half of the second.
+        let m = 0x1234u32;
+        let same = (m | m << 16, m | m << 16);
+        assert_eq!(sample_mask(same.0, same.1), Ok([m | 0xFFFF_0000, !0]));
+        for bit in 0..16 {
+            for (w0, w1) in [(same.0 ^ (1 << (16 + bit)), same.1), (same.0, same.1 ^ (1 << bit)), (same.0, same.1 ^ (1 << (16 + bit)))] {
+                assert_eq!(sample_mask(w0, w1), Err(refusal::SAMPLE_MASK_PIXELS), "{w0:#x} {w1:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_alpha_to_mask_field_is_radvs_value_or_refused() {
+        // ALPHA_TO_MASK_OFFSET0..3 are two bits each from bit 8, OFFSET_ROUND is bit 16; RADV's words are 3, 1, 0, 2 and 1.
+        let radv = [(8, 2, 3), (10, 2, 1), (12, 2, 0), (14, 2, 2), (16, 1, 1)];
+        let word = radv.iter().fold(1u32, |w, &(lo, _, v)| w | v << lo);
+        assert_eq!(alpha_to_coverage(word), Ok(true));
+        for &(lo, bits, want) in &radv {
+            for v in 0..(1u32 << bits) {
+                let w = word & !(((1 << bits) - 1) << lo) | v << lo;
+                assert_eq!(alpha_to_coverage(w), if v == want { Ok(true) } else { Err(refusal::ALPHA_TO_MASK_DITHER) }, "field at {lo} = {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_streamout_config_field_is_refused_alone() {
+        // STREAMOUT_0..3_EN bits 0..3, RAST_STREAM bits 4..6, EN_PRIMS_NEEDED_CNT bit 7, RAST_STREAM_MASK bits 8..11, and
+        // USE_RAST_STREAM_MASK bit 31: any set bit is stream output, which the device is not brought up with.
+        assert_eq!(assembly(0, 0, 0, 0, 0xFFFF, false), Ok(()));
+        for (lo, bits) in [(0, 1), (1, 1), (2, 1), (3, 1), (4, 3), (7, 1), (8, 4), (31, 1)] {
+            for v in 1..(1u32 << bits) {
+                assert_eq!(assembly(0, 0, 0, v << lo, 0xFFFF, false), Err(refusal::STREAMOUT), "field at {lo} = {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_uconfig_raster_state_registers_are_stored_and_read_by_nothing_in_the_draw_state() {
+        // PA_SU_LINE_STIPPLE_VALUE, PA_SC_LINE_STIPPLE_STATE, PA_SC_SCREEN_EXTENT_MIN/MAX_0/1 and the three trap screen register
+        // sets (uconfig registers 0x30A00..0x30AD0): the register file stores them and returns them by address, and no
+        // draw-state rule reads them.
+        let addrs = [
+            0x30A00, 0x30A04, 0x30A10, 0x30A14, 0x30A18, 0x30A2C, 0x30A80, 0x30A84, 0x30A88, 0x30A8C, 0x30A90, 0x30AA0, 0x30AA4, 0x30AA8, 0x30AAC,
+            0x30AB0, 0x30AC0, 0x30AC4, 0x30AC8, 0x30ACC, 0x30AD0,
+        ];
+        let mut r = raster_baseline();
+        for (i, a) in addrs.into_iter().enumerate() {
+            for v in [0, !0, 0x1234_5678 ^ i as u32] {
+                assert!(r.write_by_addr(a, v), "{a:#x}");
+                assert_eq!(r.by_addr(a), v, "{a:#x} read back");
+                assert_eq!(raster_registers(&r, true, true), Ok(()), "{a:#x} = {v:#x}");
+            }
+        }
     }
 }

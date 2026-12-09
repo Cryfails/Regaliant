@@ -15,7 +15,7 @@
 //! Cost. A write whose surface has partners and whose (surface, extent) differs from the last one reported: one span per layer
 //! written, then per partner one test per (level, layer) of the partner inside the written spans' reach (a binary search each;
 //! one test for a target). A repeat of the same write, and any write of a surface with no partner, costs a comparison and a
-//! hash lookup. A read pays one set lookup per (level, layer) asked, and only while the image has subresource marks. GPU: none.
+//! hash lookup. A recorded row an alias write takes from a partner is kept as one `WriteLedger::dropped` entry (one set insert per row dropped, none per draw; taken and put back with the rows of its base) so that a creation still knows where the writer reached. A read pays one set lookup per (level, layer) asked, and only while the image has subresource marks. GPU: none.
 //!
 //! Homes (R18 step 1). Each distinct write also puts the bytes it reached into the frame's homes table (`ledger/homes.rs`: which
 //! image cell, or the arena, holds the newest bytes of each guest span, by the write clock), one map cut and insert per cell, and
@@ -347,14 +347,15 @@ impl NativeImages {
     }
 
     /// What the writers of the surface at `b` have reached so far, from its ledger rows: the spans of every (level, layer) a
-    /// writer recorded or was refused. Unknown when an earlier frame wrote it, an earlier shape wrote its bytes, a writer
+    /// writer recorded or was refused, or recorded before an alias write took the row away. Unknown when an earlier frame wrote it, an earlier shape wrote its bytes, a writer
     /// is known only by its attempt (no level, no layer) or there are no rows.
     fn reached_by_rows(&self, b: u64, e: &Entry) -> Reach {
         if e.native_made || e.prior_shape_wrote {
             return Reach::Unknown;
         }
         let key = |k: &(u64, u32, u32)| (k.1, k.2);
-        let cells: BTreeSet<(u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).chain(self.ledger.refused.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).map(key).collect();
+        // The rows an alias write took away (`WriteLedger::dropped`) still say where the writer reached.
+        let cells: BTreeSet<(u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).chain(self.ledger.refused.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).chain(self.ledger.dropped.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).map(key).collect();
         let attempted_only = self.ledger.attempted.range((b, 0)..=(b, u32::MAX)).any(|(_, l)| !cells.iter().any(|c| c.0 == *l));
         if cells.is_empty() || attempted_only {
             return Reach::Unknown;
@@ -692,6 +693,73 @@ mod tests {
         s.surfaces.get_mut(&A).unwrap().native_made = true;
         assert_eq!(s.marks_at_creation(b), Some(Marks::Whole));
         done(s);
+    }
+
+    /// The writer W at `A` has two layers, both written at level 0, so its layer 0 and layer 1 each have a row of level 0. P (another
+    /// base) lies over W's level 0 bytes of layer 0 and writes its tail level (`p_writes`), which meets only W's cell (0, 0). C is
+    /// then made from the save over the next bytes of that same cell: not P's bytes, not layer 1. W wrote those bytes and the save
+    /// does not hold them, so C's tail level is unproven whether or not P's write took W's row of (0, 0).
+    /// Returns what a read of C's tail level names, and whether P's write took exactly W's row of (0, 0). (The images hold null
+    /// handles: the state is dropped before anything is asserted.)
+    fn l1_scenario(p_writes: bool) -> (Option<(&'static str, u32)>, bool) {
+        let e0 = entry(A, chain(), 4, 2, Made::Texture);
+        let (ss, l0, tail) = (e0.slice.unwrap(), e0.level_span(0).0, e0.level_span(3).1);
+        let (p, c) = (A + l0, A + l0 + tail);
+        assert!(l0 + 2 * tail <= ss, "the tail blocks of P and C lie inside W's layer 0 level 0 bytes");
+        let mut rows_ok = true;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, e0);
+        s.link_overlaps(A);
+        s.mark_written_levels(A, 0, 0, (0, 2));
+        s.surf_insert(p, entry(p, chain(), 4, 1, Made::Texture));
+        s.link_overlaps(p);
+        if p_writes {
+            s.mark_written_levels(p, 3, 3, (0, 1));
+            rows_ok = !s.ledger.recorded.contains(&(A, 0, 0)) && s.ledger.recorded.contains(&(A, 0, 1));
+        }
+        s.surf_insert(c, entry(c, chain(), 4, 1, Made::Texture));
+        s.link_overlaps(c);
+        if let Some(marks) = s.marks_at_creation(c) {
+            s.apply_marks(c, marks);
+        }
+        let read = unproven(&s, c, 3, 0);
+        done(s);
+        (read, rows_ok)
+    }
+
+    #[test]
+    fn m18_control_a_creation_over_bytes_a_writer_reached_is_marked_when_no_alias_write_dropped_its_row() {
+        let (read, _) = l1_scenario(false);
+        assert_eq!(read, Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+    }
+
+    #[test]
+    fn m18_a_creation_over_bytes_a_writer_reached_is_marked_after_an_alias_write_dropped_its_row() {
+        let (read, rows_ok) = l1_scenario(true);
+        assert!(rows_ok, "P's write took W's row of (0, 0) only");
+        assert_eq!(read, Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+    }
+
+    #[test]
+    fn m18_the_rows_an_alias_write_dropped_go_with_the_rows_of_their_base() {
+        let ss = chain().slice_size;
+        let b = A + ss;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.surf_insert(b, entry(b, chain(), 4, 2, Made::Texture));
+        s.link_overlaps(A);
+        s.link_overlaps(b);
+        s.ledger.record_levels(b, 0, 0, (0, 2));
+        s.mark_written_levels(A, 0, 0, (1, 1));
+        let dropped: Vec<_> = s.ledger.dropped.iter().copied().collect();
+        let rows = s.ledger.take_rows(b);
+        let after_take: Vec<_> = s.ledger.dropped.iter().copied().collect();
+        s.ledger.put_rows(b, rows);
+        let after_put: Vec<_> = s.ledger.dropped.iter().copied().collect();
+        done(s);
+        assert_eq!(dropped, vec![(b, 0, 0)], "only the row the write met was dropped");
+        assert!(after_take.is_empty(), "taken with the rows of its base");
+        assert_eq!(after_put, dropped, "put back with them");
     }
 
     /// A store-only view owns none of the holes of the old bytes it makes the image over: every one is deferred, but the refusal of

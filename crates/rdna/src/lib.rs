@@ -23,6 +23,7 @@ pub mod translate;
 pub mod tables;
 pub mod tableidx;
 pub mod uniform;
+pub mod vgprs;
 pub mod wavemask;
 
 use std::fmt::Write;

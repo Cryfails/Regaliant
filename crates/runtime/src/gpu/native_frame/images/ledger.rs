@@ -32,6 +32,9 @@ pub(super) struct WriteLedger {
     /// A (level, layer) work was recorded to: an upper bound of what was written (the rules that need to know where a writer
     /// may have reached use it). It proves nothing about contents: `cover` does.
     pub(super) recorded: BTreeSet<(u64, u32, u32)>,
+    /// A (level, layer) whose `recorded` row an alias write took (`unprove_cell`): the writer of it did reach it, and the row that said so
+    /// is gone. `alias::reached_by_rows` reads it with the rows. Taken and put back with the rows of its base; one entry per row dropped.
+    pub(super) dropped: BTreeSet<(u64, u32, u32)>,
     /// The texels of a (level, layer) recorded writes are proven to have overwritten (`images/cover.rs`): a read reaches the
     /// whole level, so a (level, layer) is proven by a write only when this is the whole level. No entry: nothing proven.
     pub(super) cover: BTreeMap<(u64, u32, u32), Cover>,
@@ -84,6 +87,7 @@ pub(super) struct Rows {
     pub(super) named: bool,
     pub(super) writers: Vec<((u64, u32, u32), BTreeSet<u64>)>,
     pub(super) cover: Vec<((u64, u32, u32), Cover)>,
+    pub(super) dropped: Vec<(u64, u32, u32)>,
 }
 
 /// Whether `set` holds any level of the surface `base`.
@@ -220,6 +224,10 @@ impl WriteLedger {
         let refused: Vec<(u64, u32, u32)> = self.refused.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
         let writers: Vec<((u64, u32, u32), BTreeSet<u64>)> = self.writers.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
         let cover: Vec<((u64, u32, u32), Cover)> = self.cover.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).map(|(k, v)| (*k, v.clone())).collect();
+        let dropped: Vec<(u64, u32, u32)> = self.dropped.range((base, 0, 0)..=(base, u32::MAX, u32::MAX)).copied().collect();
+        for k in &dropped {
+            self.dropped.remove(k);
+        }
         for (k, _) in &cover {
             self.cover.remove(k);
         }
@@ -235,7 +243,7 @@ impl WriteLedger {
         for (k, _) in &writers {
             self.writers.remove(k);
         }
-        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover }
+        Rows { attempted, recorded, refused, named: self.named.remove(&base), writers, cover, dropped }
     }
 
     /// Puts the rows of a parked image back (it is the image at its base again).
@@ -248,6 +256,7 @@ impl WriteLedger {
         }
         self.writers.extend(r.writers);
         self.cover.extend(r.cover);
+        self.dropped.extend(r.dropped);
     }
 
     /// Whether recorded writes are proven to have overwritten every texel of `level` of `base` in every layer of `layers`
@@ -278,7 +287,9 @@ impl WriteLedger {
     /// A write through another alias, or a creation over written bytes, took the proof of the (level, layer) `k`: what recorded
     /// writes covered of it no longer holds.
     pub(super) fn unprove_cell(&mut self, k: &(u64, u32, u32)) {
-        self.recorded.remove(k);
+        if self.recorded.remove(k) {
+            self.dropped.insert(*k);
+        }
         self.cover.remove(k);
     }
 

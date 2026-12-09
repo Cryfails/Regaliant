@@ -279,6 +279,8 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
     let translate_us = start.elapsed().as_micros();
     let c = crate::gpu::vk::ctx();
     let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
+    // The form's module is checked against the device as the stored program's was (`spirv_code::float_check`, once per form).
+    crate::gpu::spirv_code::float_check(&out.spirv)?;
     let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
     let start = Instant::now();
     let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::FRAGMENT).then_some(32);

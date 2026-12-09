@@ -129,7 +129,7 @@ impl State {
         let wave64 = initiator & (1 << 15) == 0;
         let clean: CleanRegs = clean_copy(c.regs);
         let addr = (((clean.sh(0x20C) as u64) | ((clean.sh(0x20D) as u64 & 0xFF) << 32)) << 8) as u64;
-        let (rsrc2, threads) = (clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
+        let (rsrc1, rsrc2, threads) = (clean.sh(0x212), clean.sh(0x213), [clean.sh(0x207), clean.sh(0x208), clean.sh(0x209)]);
         let mut row = DispatchRow { queue: queue.to_string(), index, at: c.at, addr, code_hash: None, header: None, wave64, regs: "-", from_regs: None, lax: Vec::new(), outcome: Err(String::new()), variant: None };
         let lax_run = self.lax;
         row.outcome = (|| -> Result<u64, String> {
@@ -166,7 +166,7 @@ impl State {
                 None => {
                     row.from_regs = Some((rsrc2, threads));
                     row.regs = "no_header";
-                    ComputeCapture::from_dispatch_registers(&words, rsrc2, threads).map_err(|e| e.to_string())?
+                    ComputeCapture::from_dispatch_registers(&words, rsrc1, rsrc2, threads).map_err(|e| e.to_string())?
                 }
             };
             if capture.code_hash != stage.code.hash {
@@ -578,7 +578,7 @@ mod tests {
     const END: u32 = 0xbf81_0000;
 
     fn headerless(state: &mut State, addr: u64, rsrc2: u32, code: &[u32]) {
-        let capture = ComputeCapture::from_dispatch_registers(code, rsrc2, [64, 1, 1]).unwrap();
+        let capture = ComputeCapture::from_dispatch_registers(code, 0x402c_0000, rsrc2, [64, 1, 1]).unwrap();
         let id = state.compute.add(ComputeShape { capture, wave64: true, resources: Vec::new(), addresses: false });
         state.dispatches.push(DispatchRow {
             queue: "gfx".into(), index: state.dispatches.len() as u64, at: 0, addr, code_hash: None, header: None, wave64: true,
@@ -666,7 +666,7 @@ mod tests {
     #[test]
     fn a_compute_shape_spec_made_from_recorded_words_has_no_marks() {
         use crate::gpu::native_pass::direct::store::compute::native_spec;
-        let capture = ComputeCapture::from_dispatch_registers(&[END], 0x90, [64, 1, 1]).unwrap();
+        let capture = ComputeCapture::from_dispatch_registers(&[END], 0x402c_0000, 0x90, [64, 1, 1]).unwrap();
         let regs = ComputeRegs::read(&capture.header).unwrap();
         for wave64 in [false, true] {
             let spec = native_spec(&regs, wave64, Vec::new());

@@ -1318,8 +1318,9 @@ enum Bound {
     /// A storage image bound one view per level from the T#'s base: the view of each level (the last repeats past the T#'s
     /// last level) and the levels, counted from the base, the program's stores are proven to write.
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
-    /// `border`: the border colour mapping the sampler object carries (`images::border_map`).
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)> },
+    /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
+    /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]>, over: u32 },
@@ -1446,8 +1447,8 @@ pub fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
     };
     // The depth flag is the code's: a program that samples the image with a depth comparison has it set (`wholeset::image_choices`),
     // and a T#'s own spec (`image_spec`) never does, since no field of a T# says how the code samples it. A dispatch whose program
-    // compares through a sampler is the named refusal of its slot (`compare_sampler`, `refusal::BINDING_UNSUPPORTED`) before it gets here,
-    // and the image store reads the image as a depth format for the use (`ImageUses::compared`).
+    // compares through a sampler binds the comparing form of its S# (`compare.rs`), and the image store reads the image as a depth
+    // format for the use (`ImageUses::compared`).
     let depth_ok = |want: bool, have: bool| want == have || (want && !have);
     match (want, have) {
         (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth_ok(depth, dp),
@@ -1695,6 +1696,8 @@ pub struct Analysed {
     pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
     /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
     pub class_agnostic: Vec<usize>,
+    /// The (image, sampler) resource pairs of the program's depth-comparing samples (`compare::compare_pairs`), ascending.
+    pub compare_pairs: Vec<(usize, usize)>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -1817,7 +1820,8 @@ impl SeamCompute {
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
             let mimg = rdna::translate::mimg_facts(&insts, &plan);
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic }));
+            let compare_pairs = compare::compare_pairs(&insts, &plan);
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, compare_pairs }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2199,14 +2203,10 @@ impl SeamCompute {
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
         for (i, res) in plan.resources.iter().enumerate() {
             let slot = slots.res.iter().find(|s| s.res as usize == i).ok_or(Why::new(refusal::SLOT_MISSING))?;
-            // `--run-all` stand-ins for a binding the lowering made that a dispatch cannot fill: the Vulkan descriptor the shader
-            // declares for the slot, with the resource made from the descriptor's decoded fields. `image_alt` stays refused.
-            let mut stand_binding: Option<&'static str> = None;
-            if let Some(n) = slot.unsupported {
-                if !(run_all && n == "compare_sampler") {
-                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
-                }
-                stand_binding = Some(n);
+            // A binding the lowering made that a dispatch cannot fill is refused by its name. The comparing form of a sampler
+            // (`compare_sampler`) is bound where the program has a depth-comparing sample through it (`compare.rs`).
+            if let Some(n) = compare::unsupported(&slots, i, &analysed.compare_pairs) {
+                return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, at.packet));
             }
             let mut w = [0u32; 8];
             let mut gpu_words: Vec<Src> = Vec::new();
@@ -2227,6 +2227,10 @@ impl SeamCompute {
                 let first = gpu_words.iter().find_map(|s| if let Src::Chain(c) = s { Some(c.base) } else { None }).unwrap_or(0);
                 if res.kind == ResKind::Global {
                     return Err(Why::at(refusal::DESC_GPU_GLOBAL_POINTER, first));
+                }
+                // The resolver looks an S# up for the plain use; its comparing form has no job (`compare.rs`).
+                if let Some(n) = compare::gpu_refusal(&slots, i) {
+                    return Err(Why::named(refusal::BINDING_UNSUPPORTED, n, first));
                 }
                 // A formatted access through it: the card's unit needs the format on the CPU, and the device-resolved V# has none.
                 if res.formatted {
@@ -2539,14 +2543,11 @@ impl SeamCompute {
                 }
                 ResKind::Sampler => {
                     let s = [w[0], w[1], w[2], w[3]];
-                    let sampler = if stand_binding == Some("compare_sampler") {
-                        // The S# bound as a comparing sampler (Vulkan `compareEnable`), the form the shader declares for the slot.
-                        cx.images.sampler_compare_stand_in(&s)
-                    } else {
-                        cx.images.sampler(&s)
+                    // One bound sampler for each row of the S# the program has: the plain form, the comparing form, or both.
+                    for row in compare::sampler_rows(&slots, i) {
+                        let sampler = compare::sampler_of(&mut *cx.images, &s, row.compare, None).map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare });
                     }
-                    .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?;
-                    bound.push(Bound::Sampler { res: i, binding: slot.binding, sampler, words: s, border: None });
                 }
                 ResKind::ImageTable => {
                     // The entries of the table, each a view of the table's one kind (the stored program's spec) or the null
@@ -2658,8 +2659,8 @@ impl SeamCompute {
                 jobs[ji] = Job::sampler_mapped(words, out, binding, t.as_ref());
             }
             for k in 0..bound.len() {
-                let (res, words, binding) = match &bound[k] {
-                    Bound::Sampler { res, words, binding, .. } => (*res, *words, *binding),
+                let (res, words, binding, compare) = match &bound[k] {
+                    Bound::Sampler { res, words, binding, compare, .. } => (*res, *words, *binding, *compare),
                     _ => continue,
                 };
                 let named = |n: &'static str| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet);
@@ -2690,7 +2691,7 @@ impl SeamCompute {
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
                     if map.is_some() {
-                        let made = cx.images.sampler_compare(&words, false, super::images::SampleUses { border_dst_sel: map, ..Default::default() }).map_err(named)?;
+                        let made = compare::sampler_of(&mut *cx.images, &words, compare, map).map_err(named)?;
                         if let Bound::Sampler { sampler, border, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
@@ -2704,24 +2705,25 @@ impl SeamCompute {
                     if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == m) {
                         return Ok(s);
                     }
-                    let s = if m.is_some() {
-                        images.sampler_compare(&words, false, super::images::SampleUses { border_dst_sel: m, ..Default::default() })
-                    } else {
-                        images.sampler(&words)
-                    }
-                    .map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp(&words, false, m)));
+                    let s = compare::sampler_of(images, &words, compare, m).map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp(&words, compare, m)));
                     made.push((m, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
-                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize;
-                    if plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable) {
+                    // The comparing form's dwords of a pair are the second half of its row (`pair_block_offset`); a pair no depth-comparing
+                    // sample uses has none to fill.
+                    if compare && !analysed.compare_pairs.contains(&(img, res)) {
+                        continue;
+                    }
+                    let table = plan.resources.get(img).is_some_and(|r| r.kind == ResKind::ImageTable);
+                    let row = tr::pair_row_offset(plan, &pairs, pk) as usize + compare::pair_row_shift(compare, table);
+                    if table {
                         // One dword for each entry of the table: the unmapped sampler for an entry with no T# (its image is the null slot),
                         // the entry's own mapping otherwise. A table the device resolves has no T# the CPU knows: the border must need none.
                         let trow = tr::bind_info_offset(plan) as usize + tr::BIND_INFO_DWORDS as usize * img;
                         let (n, over) = (block[trow + tr::TABLE_ROW_LEN as usize] as usize, block[trow + tr::TABLE_ROW_OVERFLOW as usize] as usize);
-                        let col = tr::table_pair_over_column(&pairs, pk, false) as usize;
+                        let col = tr::table_pair_over_column(&pairs, pk, compare) as usize;
                         let at_of = |e: usize| if e < tr::IMAGE_TABLE_LEN as usize { row + e } else { over + col * (n - tr::IMAGE_TABLE_LEN as usize) + (e - tr::IMAGE_TABLE_LEN as usize) };
                         let entries = bound.iter().find_map(|b| match b {
                             Bound::Table { res: r, entries, .. } if *r == img => Some(entries),
@@ -2748,6 +2750,8 @@ impl SeamCompute {
                 }
             }
         }
+        // The views a depth-comparing sample reads (`compare.rs`): the draw lane's checks, per dispatch a few compares for each pair.
+        compare::check_views(&analysed.compare_pairs, &slots, &bound, &mut *cx.images)?;
         // A default build binds no watchdog: a program whose translation has one is refused by name.
         #[cfg(not(feature = "loop-watchdog"))]
         if slots.watchdog.is_some() {
@@ -2876,12 +2880,13 @@ impl SeamCompute {
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, false, *border)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp(words, *compare, *border)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
-                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
+                        // The comparing form's index is the bind row's second dword (`Translator::sampler_value`).
+                        block[bind_at + tr::BIND_INFO_DWORDS as usize * res + usize::from(*compare)] = slot.index;
                     }
                     Bound::Table { res, binding, entries, failed, len, classed, over, .. } => {
                         let at_table = tr::table_block_offset(plan) as usize + tr::IMAGE_TABLE_LEN as usize * tr::table_slot(plan, *res) as usize;
@@ -3762,4 +3767,7 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
     })
 }
 
+mod compare;
+#[cfg(test)]
+mod compare_tests;
 mod survey;

@@ -11,8 +11,13 @@
 //! device: they read lanes a subgroup has masked off and rely on invocations coming back together, which no device report can
 //! promise (the native compute spec never took them).
 //!
+//! A module with a cross-lane operation (or a subgroup-size built-in) is written for 32-lane subgroups: where the device's default
+//! size is not 32, its stage must be one the device can give 32 ([`Modes::subgroup32`]); otherwise the module is refused by name
+//! ([`REFUSAL_SUBGROUP_SIZE`]), never run in subgroups of the device's choice.
+//!
 //! Tests on made-up reports: a device that offers everything, one that offers nothing, the second device of the reference
-//! machine's report and its first, and the withhold names.
+//! machine's report and its first, the withhold names, and the subgroup size rule (a device that offers 32 for graphics, one for
+//! compute only, one with no size control, and one whose default is 32 where nothing changes).
 //!
 //! Cost: [`modes`] runs once at device creation. [`current`] is one `OnceLock` read. [`Modes::needs_reconvergence_declared`] and
 //! [`reconvergence_refusal`] scan one module's words once per translation or shader object creation (never per draw or
@@ -29,6 +34,15 @@ use std::sync::OnceLock;
 /// the invocations of a subgroup are together at a structured merge only to a module that declares `MaximallyReconvergesKHR`.
 pub const REFUSAL_RECONVERGENCE: &str = "reconvergence_not_offered";
 
+/// The refusal for a module with a cross-lane operation (or a subgroup-size dependent built-in) written for 32-lane subgroups, in a
+/// stage the device cannot run in 32-lane subgroups: its default subgroup size (`subgroupSize`) is not 32 and the stage is not one
+/// that `requiredSubgroupSizeStages` lists with `subgroupSizeControl` and 32 within `minSubgroupSize..=maxSubgroupSize`
+/// ([`Modes::subgroup32`]). Where the device can give the stage 32, the pipeline requires it (the existing required-size path) and
+/// nothing is refused. Vulkan, `VkPhysicalDeviceSubgroupProperties::subgroupSize`: "the default number of invocations in each
+/// subgroup"; `VkPhysicalDeviceSubgroupSizeControlProperties::requiredSubgroupSizeStages`: "the shader stages that support
+/// specifying a subgroup size" (specification text as the registry's property descriptions give it).
+pub const REFUSAL_SUBGROUP_SIZE: &str = "subgroup_size_not_offered_for_stage";
+
 /// What the translation declares on this device, from what the device offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Modes {
@@ -43,13 +57,17 @@ pub struct Modes {
     pub subgroup32: vk::ShaderStageFlags,
     /// Compute pipelines can require full 32-lane subgroups (lane identity programs need it).
     pub compute_full32: bool,
+    /// The device's default subgroup size (`subgroupSize`) is not 32: a stage not in [`Modes::subgroup32`] then runs in subgroups of
+    /// the device's choice, and a module with a cross-lane operation in such a stage is refused ([`REFUSAL_SUBGROUP_SIZE`]). False
+    /// where the default is 32 (nothing to require) and for [`Modes::NONE`].
+    pub subgroup_default_not_32: bool,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
 }
 
 impl Modes {
     /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0 };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, subgroup_default_not_32: false, float_controls: 0 };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -60,11 +78,19 @@ impl Modes {
     /// The digest as a number (`digest`'s 16 hex digits).
     pub fn digest_bits(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
+        let mut fold = |w: u32| {
             for b in w.to_le_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
+        };
+        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
+            fold(w);
+        }
+        // Folded only where the default is not 32, so a device whose default is 32 keeps the digest (and the stores) it had, and a
+        // device whose default is not 32 never shares one with it: its stages left out of `subgroup32` refuse what needs 32 lanes.
+        if self.subgroup_default_not_32 {
+            fold(1);
         }
         h
     }
@@ -76,6 +102,14 @@ impl Modes {
             format!("mode nan_preserve widths {:#05b}", self.nan_preserve),
             format!("mode subgroup32 stages {:?}", self.subgroup32),
             format!("mode compute_full32 {}", self.compute_full32),
+            format!(
+                "mode subgroup_size {}",
+                if self.subgroup_default_not_32 {
+                    format!("default is not 32: modules with cross-lane operations run only in {:?} (32 required there), else refused ({REFUSAL_SUBGROUP_SIZE})", self.subgroup32)
+                } else {
+                    "default is 32: nothing to require".to_string()
+                }
+            ),
             format!("mode float_controls {:#x}", self.float_controls),
             format!("modes digest {}", self.digest()),
         ]
@@ -107,7 +141,7 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let control = f.subgroup_size_control && l.min_subgroup_size <= 32 && l.max_subgroup_size >= 32;
     let subgroup32 = if control && l.subgroup_size != 32 { l.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() };
     let compute_full32 = control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key() }
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, subgroup_default_not_32: l.subgroup_size != 32, float_controls: float.key() }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -129,15 +163,81 @@ pub fn known() -> bool {
     MODES.get().is_some()
 }
 
-/// The named refusal of a module (its SPIR-V `spirv`) on this device: its subgroup operations run after a divergence and the device
-/// does not offer maximal reconvergence. None where no device exists (unit tests that build none).
+/// The named refusal of a module (its SPIR-V `spirv`) on this device, from the modes alone: its subgroup operations run after a
+/// divergence and the device does not offer maximal reconvergence ([`REFUSAL_RECONVERGENCE`]), or it has a cross-lane operation
+/// and the device cannot run its stage in 32-lane subgroups ([`REFUSAL_SUBGROUP_SIZE`]). One scan of the words per check, once per
+/// module load (never per draw or dispatch; none where the device's default is 32). None where no device exists (unit tests that build
+/// none).
 pub fn reconvergence_refusal(spirv: &[u32]) -> Option<&'static str> {
-    reconvergence_refusal_with(known().then(current), spirv)
+    let m = known().then(current);
+    reconvergence_refusal_with(m, spirv).or_else(|| subgroup_size_refusal_with(m, spirv))
 }
 
 fn reconvergence_refusal_with(m: Option<&Modes>, spirv: &[u32]) -> Option<&'static str> {
     let m = m?;
     (!m.max_reconv && rdna::translate::after_divergence(spirv)).then_some(REFUSAL_RECONVERGENCE)
+}
+
+/// What a module uses that depends on the subgroup's size: its entry points' stages, and whether it uses any.
+struct SizeUse {
+    stages: vk::ShaderStageFlags,
+    /// An entry point whose execution model is not one of the six classic stages (or no entry point): no size can be given there.
+    other_stage: bool,
+}
+
+/// The cross-lane operations and built-ins a module takes from the subgroup, or None if it has none. Cross-lane operations:
+/// `OpGroupNonUniformElect` to `OpGroupNonUniformLogicalXor` (333..=364), `OpSubgroupBallotKHR` to `OpSubgroupReadInvocationKHR`
+/// (4421..=4432) and `OpGroupNonUniformPartitionNV` (5296). The quad operations (`OpGroupNonUniformQuadBroadcast`, `...QuadSwap`) are
+/// left out: SPIR-V defines a quad as four invocations of a subgroup whatever its size. Built-ins whose value is the subgroup's size
+/// or an index in it: `SubgroupSize`, `NumSubgroups`, `SubgroupId`, `SubgroupLocalInvocationId` and the five lane masks
+/// (`SubgroupEqMask` to `SubgroupLtMask`), decorated by `OpDecorate ... BuiltIn` (they are never members of a block). The entry
+/// points are declared before the functions, so one pass sees them first.
+fn subgroup_size_use(spirv: &[u32]) -> Option<SizeUse> {
+    use rspirv::spirv::{BuiltIn as B, Decoration, ExecutionModel as M};
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_DECORATE: u32 = 71;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return None;
+    }
+    let is_cross_lane = |op: u32| (333..=364).contains(&op) || (4421..=4432).contains(&op) || op == 5296;
+    let is_size_builtin = |b: u32| {
+        [B::SubgroupSize, B::NumSubgroups, B::SubgroupId, B::SubgroupLocalInvocationId, B::SubgroupEqMask, B::SubgroupGeMask, B::SubgroupGtMask, B::SubgroupLeMask, B::SubgroupLtMask]
+            .iter()
+            .any(|&x| x as u32 == b)
+    };
+    let (mut stages, mut other_stage, mut entries, mut uses) = (vk::ShaderStageFlags::empty(), false, 0, false);
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return None;
+        }
+        if op == OP_ENTRY_POINT && wc >= 2 {
+            entries += 1;
+            match spirv[i + 1] {
+                m if m == M::Vertex as u32 => stages |= vk::ShaderStageFlags::VERTEX,
+                m if m == M::TessellationControl as u32 => stages |= vk::ShaderStageFlags::TESSELLATION_CONTROL,
+                m if m == M::TessellationEvaluation as u32 => stages |= vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+                m if m == M::Geometry as u32 => stages |= vk::ShaderStageFlags::GEOMETRY,
+                m if m == M::Fragment as u32 => stages |= vk::ShaderStageFlags::FRAGMENT,
+                m if m == M::GLCompute as u32 => stages |= vk::ShaderStageFlags::COMPUTE,
+                _ => other_stage = true,
+            }
+        } else if is_cross_lane(op) || (op == OP_DECORATE && wc >= 4 && spirv[i + 2] == Decoration::BuiltIn as u32 && is_size_builtin(spirv[i + 3])) {
+            uses = true;
+        }
+        i += wc;
+    }
+    uses.then_some(SizeUse { stages, other_stage: other_stage || entries == 0 })
+}
+
+fn subgroup_size_refusal_with(m: Option<&Modes>, spirv: &[u32]) -> Option<&'static str> {
+    let m = m?;
+    if !m.subgroup_default_not_32 {
+        return None;
+    }
+    let u = subgroup_size_use(spirv)?;
+    (u.other_stage || !m.subgroup32.contains(u.stages)).then_some(REFUSAL_SUBGROUP_SIZE)
 }
 
 /// The names `DS_OFFER_WITHHOLD` takes (comma separated): each clears one thing a device reports before any decision reads it, so
@@ -341,7 +441,7 @@ mod tests {
     fn a_device_that_offers_nothing_declares_nothing_and_refuses_what_needs_reconvergence() {
         let o = Offer::from_report(Report::nothing());
         let m = modes(&o, &nothing_float());
-        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), ..Modes::NONE });
+        assert_eq!(m, Modes { float_controls: FloatFacts::NONE.key(), subgroup_default_not_32: true, ..Modes::NONE });
         assert!(!m.needs_reconvergence_declared(&module(true, true)));
         // A subgroup operation after a divergent `if` is refused by name; one before any branch, and a module without one, run.
         assert_eq!(reconvergence_refusal_with(Some(&m), &module(true, true)), Some("reconvergence_not_offered"));
@@ -458,7 +558,142 @@ mod tests {
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[5], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[6], format!("modes digest {}", m.digest()));
+    }
+
+    /// What a made-up module has: nothing cross-lane, a ballot, only a quad operation, or the lane index built-in.
+    #[derive(Clone, Copy)]
+    enum Uses {
+        Nothing,
+        Ballot,
+        QuadOnly,
+        LaneIndex,
+    }
+
+    /// A module with one entry point of `model` and the `uses` (the words are not validated: only what the scan reads is real).
+    fn staged(model: spirv::ExecutionModel, uses: Uses) -> Vec<u32> {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.capability(Capability::GroupNonUniform);
+        b.capability(Capability::GroupNonUniformBallot);
+        b.capability(Capability::GroupNonUniformQuad);
+        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+        let void = b.type_void();
+        let bool_ = b.type_bool();
+        let u32t = b.type_int(32, 0);
+        let v4u = b.type_vector(u32t, 4);
+        let p_in = b.type_pointer(None, spirv::StorageClass::Input, u32t);
+        let lane = b.variable(p_in, None, spirv::StorageClass::Input, None);
+        if let Uses::LaneIndex = uses {
+            b.decorate(lane, spirv::Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(spirv::BuiltIn::SubgroupLocalInvocationId)]);
+        }
+        let fnty = b.type_function(void, []);
+        let f = b.begin_function(void, None, spirv::FunctionControl::NONE, fnty).unwrap();
+        b.entry_point(model, f, "main", []);
+        b.begin_block(None).unwrap();
+        let t = b.constant_true(bool_);
+        let sg = b.constant_bit32(u32t, spirv::Scope::Subgroup as u32);
+        match uses {
+            Uses::Ballot => {
+                b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+            }
+            Uses::QuadOnly => {
+                let idx = b.constant_bit32(u32t, 1);
+                b.group_non_uniform_quad_broadcast(u32t, None, sg, idx, idx).unwrap();
+            }
+            Uses::Nothing | Uses::LaneIndex => {}
+        }
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        rspirv::binary::Assemble::assemble(&b.module())
+    }
+
+    fn graphics_and_compute() -> vk::ShaderStageFlags {
+        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE
+    }
+
+    const NAME: &str = "subgroup_size_not_offered_for_stage";
+
+    #[test]
+    fn a_device_that_offers_the_size_for_graphics_runs_every_stage_in_32_lanes_and_refuses_nothing() {
+        let mut r = second_report();
+        r.limits.required_subgroup_size_stages = graphics_and_compute();
+        let m = modes(&Offer::from_report(r), &second_float());
+        assert!(m.subgroup_default_not_32);
+        assert_eq!(m.subgroup32, graphics_and_compute());
+        for model in [spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Geometry, spirv::ExecutionModel::Fragment, spirv::ExecutionModel::GLCompute] {
+            for u in [Uses::Ballot, Uses::LaneIndex, Uses::QuadOnly, Uses::Nothing] {
+                assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, u)), None);
+            }
+        }
+        // A stage the device does not list a size for (here tessellation, not in the report) is refused by name.
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::TessellationControl, Uses::Ballot)), Some(NAME));
+    }
+
+    #[test]
+    fn a_device_that_offers_the_size_for_compute_only_refuses_the_graphics_modules_that_need_it() {
+        let m = modes(&Offer::from_report(second_report()), &second_float());
+        assert_eq!(m.subgroup32, vk::ShaderStageFlags::COMPUTE);
+        assert!(m.subgroup_default_not_32);
+        // Compute is given 32 (its pipeline requires it); a graphics stage with a cross-lane operation or a lane index is refused.
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::GLCompute, Uses::Ballot)), None);
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Fragment, Uses::Ballot)), Some(NAME));
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Vertex, Uses::Ballot)), Some(NAME));
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Geometry, Uses::LaneIndex)), Some(NAME));
+        // No cross-lane operation (and a quad operation, which has no subgroup size in it): unchanged.
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Fragment, Uses::Nothing)), None);
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::Fragment, Uses::QuadOnly)), None);
+        // A mesh stage (no size can be given there) is refused.
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(spirv::ExecutionModel::MeshEXT, Uses::Ballot)), Some(NAME));
+    }
+
+    #[test]
+    fn a_device_with_no_size_control_refuses_every_stage_that_needs_it() {
+        let mut r = second_report();
+        withhold(&mut r, &["subgroup_size_control".to_string()]);
+        let m = modes(&Offer::from_report(r), &second_float());
+        assert_eq!(m.subgroup32, vk::ShaderStageFlags::empty());
+        assert!(m.subgroup_default_not_32);
+        for model in [spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Fragment, spirv::ExecutionModel::GLCompute] {
+            assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, Uses::Ballot)), Some(NAME));
+            assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, Uses::Nothing)), None);
+        }
+        // The nothing report (size 0) is not 32 either.
+        let none = modes(&Offer::from_report(Report::nothing()), &nothing_float());
+        assert_eq!(subgroup_size_refusal_with(Some(&none), &staged(spirv::ExecutionModel::Fragment, Uses::LaneIndex)), Some(NAME));
+    }
+
+    #[test]
+    fn a_device_whose_default_is_32_changes_nothing() {
+        // The must-change-nothing case: default 32 (everything, the owner's device): no refusal for any stage, no scan, and the digest is
+        // the five-word digest it was before the field existed; no device: nothing is refused.
+        for r in [Report::everything(), owner_report()] {
+            let m = modes(&Offer::from_report(r), &everything_float());
+            assert!(!m.subgroup_default_not_32);
+            for model in [spirv::ExecutionModel::Vertex, spirv::ExecutionModel::Fragment, spirv::ExecutionModel::GLCompute, spirv::ExecutionModel::MeshEXT] {
+                assert_eq!(subgroup_size_refusal_with(Some(&m), &staged(model, Uses::Ballot)), None);
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for w in [u32::from(m.max_reconv), m.nan_preserve, m.subgroup32.as_raw(), u32::from(m.compute_full32), m.float_controls] {
+                for b in w.to_le_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            assert_eq!(m.digest_bits(), h);
+        }
+        let m = modes(&Offer::from_report(second_report()), &second_float());
+        assert_eq!(subgroup_size_refusal_with(None, &staged(spirv::ExecutionModel::Fragment, Uses::Ballot)), None);
+        // Words that are not a module are not refused here (the driver refuses them).
+        assert_eq!(subgroup_size_refusal_with(Some(&m), &[1, 2, 3]), None);
+        // Two devices that both require nothing but differ in the default never share a digest.
+        let mut a = Report::everything();
+        withhold(&mut a, &["subgroup_size_control".to_string(), "compute_full_subgroups".to_string()]);
+        let mut b = a.clone();
+        b.limits.subgroup_size = 64;
+        b.limits.max_subgroup_size = 64;
+        assert_ne!(modes(&Offer::from_report(a), &everything_float()).digest(), modes(&Offer::from_report(b), &everything_float()).digest());
     }
 }

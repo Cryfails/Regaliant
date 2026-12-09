@@ -6800,6 +6800,44 @@ mod tests {
         assert!(e.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", e.warnings);
     }
 
+    /// s_sendmsg (RDNA 2 ISA 12.5.1): the NGG stage's GS alloc req (message 9, no operand bits) is the one message that emits nothing; every other
+    /// message of the table, a message the table does not define, a message 9 with operand bits, the message 9 in a stage that is not the NGG
+    /// stage, and `s_sendmsghalt` are refused by name.
+    #[test]
+    fn s_sendmsg_gs_alloc_req_is_a_nop_in_the_ngg_stage_and_every_other_message_is_refused() {
+        let tr = |w1: u32, stage: Stage| {
+            let code = crate::decode_program(&[w1, 0xBF810000]).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = stage;
+            translate(&code, &plan, &spec).unwrap()
+        };
+        let sendmsg = |simm: u32| 0xBF90_0000 | simm;
+        let nop = tr(0xBF800000, Stage::Vertex);
+        let a = tr(sendmsg(9), Stage::Vertex);
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+        assert_eq!(a.spirv, nop.spirv);
+        // Every other message id 0..=15 in the NGG stage.
+        for id in (0..=15).filter(|&id| id != 9) {
+            let r = tr(sendmsg(id), Stage::Vertex);
+            let name = match id { 0 => "message_none", 2 => "message_gs", 3 => "message_gs_done", 4 => "message_save_wave", 5 => "message_stall_wave_gen", 6 => "message_halt_waves", 7 => "message_ordered_ps_done", _ => "message_undefined" };
+            assert!(r.warnings.iter().any(|w| w.contains(&format!("unsupported s_sendmsg {name}"))), "id {id}: {:?}", r.warnings);
+        }
+        // The operation and stream bits (SIMM16[9:4]) belong to the GS messages: on message 9 they are not defined.
+        let b = tr(sendmsg(0x109), Stage::Vertex);
+        assert!(b.warnings.iter().any(|w| w.contains("unsupported s_sendmsg message_gs_alloc_req_with_operand_bits")), "{:?}", b.warnings);
+        let b = tr(sendmsg(0x19), Stage::Vertex);
+        assert!(b.warnings.iter().any(|w| w.contains("message_gs_alloc_req_with_operand_bits")), "{:?}", b.warnings);
+        // Not the NGG stage.
+        for stage in [Stage::Fragment, Stage::Compute] {
+            let c = tr(sendmsg(9), stage);
+            assert!(c.warnings.iter().any(|w| w.contains("unsupported s_sendmsg message_gs_alloc_req")), "{stage:?}: {:?}", c.warnings);
+        }
+        // s_sendmsghalt also halts the wave: never a nop.
+        let d = tr(0xBF91_0009, Stage::Vertex);
+        assert!(d.warnings.iter().any(|w| w.contains("unsupported s_sendmsghalt")), "{:?}", d.warnings);
+    }
+
     fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,

@@ -1557,6 +1557,9 @@ struct WriteLedger {
     /// With `log_on`: the reads of an image made with the zero under a non-resident span that `prt_nonresident_value_unproven` refused,
     /// by the image's format (`vk::Format` raw value).
     prt_refused: BTreeMap<i32, u32>,
+    /// With `log_on`: the images made this frame with the `prt_nonresident_value_unproven` hole (a layer over a span the save names
+    /// non-resident, with no proof of the zero), by the image's format.
+    prt_images: BTreeMap<i32, u32>,
     /// With `log_on`: the T# and S# fields of the reads of each image (by base), the levels they asked (`LevelReach`); first 64 per base.
     read_fields: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
     /// With `log_on`: every image (by base) whose contents a read named unproven this frame: (name) -> (reads, first command, the commands, first 40).
@@ -3370,6 +3373,10 @@ impl NativeImages {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
+        if self.ledger.log_on && names.contains(name::PRT_NONRESIDENT_VALUE_UNPROVEN) {
+            // Replay test tool: the images made with the hole, by format.
+            *self.ledger.prt_images.entry(p.format.as_raw()).or_default() += 1;
+        }
         Ok((names.into_iter().collect(), uploaded))
     }
 
@@ -5012,6 +5019,7 @@ impl ImageStore for NativeImages {
             checks: self.ledger.checks.borrow().get(&base).cloned().unwrap_or_default(),
             named_by_image: self.ledger.named_by_image.borrow().iter().map(|(b, (n, c, v))| (*b, n.to_string(), *c, v.clone())).collect(),
             read_fields: self.ledger.read_fields.borrow().get(&base).cloned().unwrap_or_default(),
+            prt_images: self.ledger.prt_images.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
             prt_refused: self.ledger.prt_refused.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
             start_holes: e.pending.clone(),
         })

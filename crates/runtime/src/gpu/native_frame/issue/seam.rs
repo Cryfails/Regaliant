@@ -1035,6 +1035,8 @@ pub struct DumpFacts {
     pub read_fields: Vec<String>,
     /// Reads refused as `prt_nonresident_value_unproven` this frame, by the format of the image: (format, count).
     pub prt_refused: Vec<(String, u32)>,
+    /// Images made this frame with the `prt_nonresident_value_unproven` hole, by format: (format, count).
+    pub prt_images: Vec<(String, u32)>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }

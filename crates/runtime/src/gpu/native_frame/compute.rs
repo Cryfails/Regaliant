@@ -2375,7 +2375,7 @@ impl SeamCompute {
                             cx.images.log_read(t.base, &|| {
                                 let mut smps: Vec<[u32; 4]> = Vec::new();
                                 for f in analysed.fetches.get(i).into_iter().flatten() {
-                                    if let super::images::Fetch::Sample(j) = *f {
+                                    if let super::images::Fetch::Sample(j) | super::images::Fetch::SampleLz(j) = *f {
                                         let words = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler).and_then(|r| {
                                             let mut sw = [0u32; 4];
                                             for (k, p) in r.dwords.iter().take(4).enumerate() {
@@ -2388,7 +2388,7 @@ impl SeamCompute {
                                         }
                                     }
                                 }
-                                super::images::describe_read(&t, uses.reach, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
+                                super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
                             });
                         }
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;

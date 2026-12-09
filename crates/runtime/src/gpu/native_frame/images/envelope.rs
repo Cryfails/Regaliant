@@ -77,8 +77,11 @@ pub fn image_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Imag
 /// One texel fetch of an image resource, by what decides the levels it can reach (`LevelReach`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fetch {
-    /// A sampling instruction (`image_sample*`, compare or not) through the sampler resource.
+    /// A sampling instruction (`image_sample*`, compare or not) through the sampler resource, its LOD from the derivatives, a bias, or an
+    /// explicit operand: any LOD the sampler's clamp allows.
     Sample(usize),
+    /// A `_lz` sampling instruction ("level zero": the explicit LOD operand is 0) through the sampler resource.
+    SampleLz(usize),
     /// A gather (`image_gather4*`): the view's base level.
     Gather,
     /// Anything else (a load, a store, an atomic, a sampling instruction with no sampler, an unnamed opcode): the whole view.
@@ -94,7 +97,7 @@ pub fn fetches(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Vec<Fet
         let f = match i.name() {
             Some("image_get_resinfo" | "image_get_lod") => continue,
             Some(n) if n.starts_with("image_gather4") => Fetch::Gather,
-            Some(n) if n.starts_with("image_sample") => smp.map_or(Fetch::Whole, Fetch::Sample),
+            Some(n) if n.starts_with("image_sample") => smp.map_or(Fetch::Whole, if n.split('_').skip(2).any(|m| m == "lz") { Fetch::SampleLz } else { Fetch::Sample }),
             _ => Fetch::Whole,
         };
         if !slot.contains(&f) {
@@ -117,10 +120,19 @@ pub fn reach_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u3
         acc.merge_use(match *f {
             Fetch::Gather => LevelReach::GATHER,
             Fetch::Whole => LevelReach::WHOLE,
-            Fetch::Sample(s) => match sampler(s).and_then(|w| rs::decode(w, false, caps).ok()) {
+            Fetch::Sample(s) | Fetch::SampleLz(s) => match sampler(s).and_then(|w| rs::decode(w, false, caps).ok()) {
                 Some(spec) => {
                     let (lo, hi) = rs::lod_interval(&spec);
-                    LevelReach::of_sampler(lo, hi, spec.mip == rs::Mip::Linear)
+                    let linear = spec.mip == rs::Mip::Linear;
+                    if matches!(*f, Fetch::SampleLz(_)) {
+                        // An explicit Lod of 0: `lambda' = 0 + clamp(sampler.bias + 0, -maxSamplerLodBias, maxSamplerLodBias)`; a sampler the
+                        // engine makes has `|bias| <= maxSamplerLodBias` (its decode refuses a larger one), so `lambda'` is the bias itself and
+                        // `lambda` is that clamped to the sampler's LOD range (Vulkan, "LOD Operation").
+                        let v = spec.lod_bias.clamp(lo as i32, hi as i32) as u32;
+                        LevelReach::of_sampler(v, v, linear)
+                    } else {
+                        LevelReach::of_sampler(lo, hi, linear)
+                    }
                 }
                 None => LevelReach::WHOLE,
             },
@@ -137,8 +149,9 @@ pub fn describe_sampler(w: [u32; 4]) -> String {
 }
 
 /// Replay test tool (`--dump-image`): a read's T# fields that decide its levels, with the reach the stage's fetches gave.
-pub fn describe_read(t: &crate::gpu::desc::Tsharp, reach: LevelReach, levels: (u32, u32), samplers: &[[u32; 4]]) -> String {
-    let mut s = format!("T# base_level {} last_level {} min_lod {}/256; reach {reach:?} -> levels {}..{}", t.base_level, t.last_level, t.min_lod, levels.0, levels.1);
+pub fn describe_read(t: &crate::gpu::desc::Tsharp, uses: ImageUses, levels: (u32, u32), samplers: &[[u32; 4]]) -> String {
+    let reach = uses.reach;
+    let mut s = format!("T# base_level {} last_level {} min_lod {}/256; instruction forms {:#06x} (1 sample, 2 sample_l, 4 sample_lz_o, 8 sample_d, 0x10 gather4_lz, 0x20 load, 0x40 load_mip, 0x80 sample_lz, 0x8000 unlisted); reach {reach:?} -> levels {}..{}", t.base_level, t.last_level, t.min_lod, uses.forms, levels.0, levels.1);
     for w in samplers {
         s.push_str("; ");
         s.push_str(&describe_sampler(*w));

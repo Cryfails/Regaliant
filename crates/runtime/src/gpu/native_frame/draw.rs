@@ -2750,7 +2750,7 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                                     }
                                 }
                             }
-                            super::images::describe_read(&d, reach, (lo, hi), &smps)
+                            super::images::describe_read(&d, io.image_uses_of(res), (lo, hi), &smps)
                         });
                         if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, lo, hi, super::images::texture_layers(&t)) {
                             found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);

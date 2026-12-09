@@ -357,6 +357,8 @@ fn one(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _imag
     }
     txt.push_str(&format!("reads refused as prt_nonresident_value_unproven this frame, by image format: {}
 ", if f.prt_refused.is_empty() { "none".to_string() } else { f.prt_refused.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ") }));
+    txt.push_str(&format!("images made this frame with the prt_nonresident_value_unproven hole, by image format: {}
+", if f.prt_images.is_empty() { "none".to_string() } else { f.prt_images.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ") }));
     txt.push_str(&format!("images whose contents a read named unproven this frame (first name of each): {}
 ", f.named_by_image.len()));
     for (b, n, c, cmds) in &f.named_by_image {

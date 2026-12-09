@@ -1017,6 +1017,32 @@ fn unproven_contents_are_named_by_what_is_known_of_the_surface() {
 }
 
 #[test]
+fn a_fetch_reaches_the_levels_its_sampler_and_form_allow() {
+    use super::envelope::{Fetch, reach_of_fetches};
+    // The S# of the game's trilinear sampler: MIN_LOD 0, MAX_LOD 4095/256, MIP_FILTER linear, no bias.
+    let wide = [0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000];
+    // The same with MAX_LOD 0 (word 1 bits 12 to 23 clear), and with a LOD bias of 2.0 (word 2 bits 0 to 13 = 512).
+    let base_only = [wide[0], 0, wide[2], wide[3]];
+    let biased = [wide[0], 0x00ff_f000, wide[2] | 512, wide[3]];
+    let words = |i: usize| [Some(wide), Some(base_only), Some(biased), None].get(i).copied().flatten();
+    let levels = |f: &[Fetch]| reach_of_fetches(f, words).levels(0, 5, 0);
+    // A derivative or explicit LOD through the wide sampler reaches the whole view, and through the clamped one the base level only.
+    assert_eq!(levels(&[Fetch::Sample(0)]), (0, 5));
+    assert_eq!(levels(&[Fetch::Sample(1)]), (0, 0));
+    // A `_lz` fetch asks LOD 0 plus the sampler's bias, clamped to its range.
+    assert_eq!(levels(&[Fetch::SampleLz(0)]), (0, 0));
+    assert_eq!(levels(&[Fetch::SampleLz(2)]), (2, 2));
+    // A gather is the base level; a load or an unresolved or unreadable sampler is the whole view; one of each is the union.
+    assert_eq!(levels(&[Fetch::Gather]), (0, 0));
+    assert_eq!(levels(&[Fetch::Whole]), (0, 5));
+    assert_eq!(levels(&[Fetch::Sample(3)]), (0, 5));
+    assert_eq!(levels(&[Fetch::SampleLz(0), Fetch::Gather]), (0, 0));
+    assert_eq!(levels(&[Fetch::SampleLz(0), Fetch::Whole]), (0, 5));
+    // No fetch at all says nothing: the whole view.
+    assert_eq!(levels(&[]), (0, 5));
+}
+
+#[test]
 fn an_overlap_unproves_only_its_cells_and_a_recorded_write_proves_them_again() {
     use std::collections::BTreeSet;
     const IMG: u64 = 0x4000;

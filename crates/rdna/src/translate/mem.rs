@@ -3944,21 +3944,27 @@ fn compare_texels(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, 
     let zero = tr.f(0.0);
     let t_true = tr.b.constant_true(bt);
     let t_false = tr.b.constant_false(bt);
+    // The function's codes are masks of the outcomes they pass (1 less, 2 equal, 4 greater:
+    // LESS 1, EQUAL 2, LEQUAL 3, GREATER 4, NOTEQUAL 5, GEQUAL 6, ALWAYS 7), NOTEQUAL and ALWAYS
+    // passing unordered operands too (8): each texel's outcome tested against the mask once.
+    let _ = (t_true, t_false);
+    let (k1, k2, k4, k8, k5, k0) = (tr.u(1), tr.u(2), tr.u(4), tr.u(8), tr.u(5), tr.u(0));
+    let is5 = e(tr.b.i_equal(bt, None, func, k5))?;
+    let is7 = e(tr.b.i_equal(bt, None, func, k7))?;
+    let un = e(tr.b.logical_or(bt, None, is5, is7))?;
+    let add = e(tr.b.select(u, None, un, k8, k0))?;
+    let mask = e(tr.b.bitwise_or(u, None, func, add))?;
     let mut c = [0; 4];
     for (k, ck) in c.iter_mut().enumerate() {
         let t = e(tr.b.composite_extract(f, None, g, [k as u32]))?;
         let lt = e(tr.b.f_ord_less_than(bt, None, zref, t))?;
         let eq = e(tr.b.f_ord_equal(bt, None, zref, t))?;
         let gt = e(tr.b.f_ord_greater_than(bt, None, zref, t))?;
-        let le = e(tr.b.logical_or(bt, None, lt, eq))?;
-        let ge = e(tr.b.logical_or(bt, None, gt, eq))?;
-        let ne = e(tr.b.f_unord_not_equal(bt, None, zref, t))?;
-        let mut r = t_false;
-        for (v, cond) in [(1u32, lt), (2, eq), (3, le), (4, gt), (5, ne), (6, ge), (7, t_true)] {
-            let kv = tr.u(v);
-            let is = e(tr.b.i_equal(bt, None, func, kv))?;
-            r = e(tr.b.select(bt, None, is, cond, r))?;
-        }
+        let o = e(tr.b.select(u, None, gt, k4, k8))?;
+        let o = e(tr.b.select(u, None, eq, k2, o))?;
+        let o = e(tr.b.select(u, None, lt, k1, o))?;
+        let hit = e(tr.b.bitwise_and(u, None, mask, o))?;
+        let r = e(tr.b.i_not_equal(bt, None, hit, k0))?;
         *ck = e(tr.b.select(f, None, r, one, zero))?;
     }
     if gather {

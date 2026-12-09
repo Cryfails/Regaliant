@@ -256,7 +256,30 @@ pub const HELD_BUDGET: u64 = 1 << 30;
 /// `DS_HELD_BUDGET_MIB=<n>` (a test: a small budget makes the walk settle often, a huge one never): the budget in MiB.
 fn held_budget() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("DS_HELD_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(HELD_BUDGET, |m| m << 20))
+    *B.get_or_init(|| budget_from_mib(std::env::var("DS_HELD_BUDGET_MIB").ok().as_deref()))
+}
+
+/// The budget `DS_HELD_BUDGET_MIB` names (`None`: unset): its value in MiB, or [`HELD_BUDGET`] when unset or not a whole number.
+/// A value too large for bytes in a `u64` is the largest budget, never a wrapped small one.
+pub(super) fn budget_from_mib(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse::<u64>().ok()).map_or(HELD_BUDGET, |m| m.saturating_mul(1 << 20))
+}
+
+/// The settle rule: the store holds more than the budget (equal is within it).
+pub(super) fn over_budget(held: u64, budget: u64) -> bool {
+    held > budget
+}
+
+/// A settle: the recorder submits what is recorded and waits for it; only when that completed, the store frees what it held
+/// only until a submit has completed. Vulkan spec, `vkDestroyBuffer` and `vkFreeMemory` valid usage: a buffer or memory used by
+/// submitted commands is destroyed or freed only after they have completed (`vkWaitForFences`). A settle that failed frees nothing.
+/// Returns whether the store was told.
+pub(super) fn settle_held(images: &mut dyn ImageStore, rec: &mut dyn Recorder) -> bool {
+    if rec.settle().is_err() {
+        return false;
+    }
+    images.settled(rec);
+    true
 }
 
 impl World {
@@ -294,15 +317,13 @@ impl World {
     /// 256 MiB of uploaded texels). The walk's recorder already submits mid-frame for a read back; its bindings are re-made after one
     /// (`Recorder::recording`).
     pub fn settle_over_budget(&mut self, at: &At) {
-        if self.images.held_bytes() <= held_budget() {
+        if !over_budget(self.images.held_bytes(), held_budget()) {
             return;
         }
         crate::info!("native issue: settle before command q{} #{} (the store holds {} MiB)", at.queue, at.seq, self.images.held_bytes() >> 20);
         let t = std::time::Instant::now();
         self.close_draw();
-        if self.rec.settle().is_ok() {
-            self.images.settled(&mut self.rec);
-        }
+        settle_held(&mut *self.images, &mut self.rec);
         crate::gpu::native_frame::memstat::settle_time(t.elapsed());
     }
 

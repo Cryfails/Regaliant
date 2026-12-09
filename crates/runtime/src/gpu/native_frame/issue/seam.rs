@@ -1210,6 +1210,11 @@ pub trait ImageStore {
     fn fill_notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Census counts of the frame by name (a count, never a refusal), for the frame's summary line: what a store notes without refusing
+    /// (`images::name::NOTED_*`). Empty by default and unless the census tool asked.
+    fn census_names(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {

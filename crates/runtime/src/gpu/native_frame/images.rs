@@ -218,6 +218,10 @@ pub mod name {
     /// save): its contents are what native drew, and that drawing was not whole (the frame that wrote it had holes, or
     /// the surface was made with holes, so what it covers is unknown).
     pub const CARRY_INCOMPLETE: &str = "carry_incomplete";
+    /// Census counts, never refusals (a name here is counted in the frame's summary line and nothing is refused for it): the T# uses the
+    /// survey met with RESOURCE_LEVEL (w2 bit 31) = 0 (desc-0158: no public source defines 0; owner G345), and all T# uses it met.
+    pub const NOTED_T_RESOURCE_LEVEL_0: &str = "noted_t_resource_level_0";
+    pub const NOTED_T_USES: &str = "noted_t_uses";
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -550,6 +554,9 @@ pub struct NativeImages {
     homes: parking_lot::Mutex<guestsync::Homes>,
     /// The frame's census counts of the buffer readers' queries (`guestsync::Counts`): kept only when the census tool asked, else untouched.
     counts: guestsync::Counts,
+    /// The frame's census count of the T# uses the survey met, by RESOURCE_LEVEL (w2 bit 31): [0, all] (desc-0158; `census_names`). Kept only when
+    /// the census tool asked (`counts.on()`): a store of the game adds nothing but that one flag test per use.
+    rl_uses: [std::cell::Cell<u64>; 2],
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -799,7 +806,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
 
@@ -1229,6 +1236,13 @@ impl ImageStore for NativeImages {
         self.fill_lines.iter().chain(self.target_lines.iter()).cloned().chain(self.counts.on().then(|| self.sync_line())).collect()
     }
 
+    fn census_names(&self) -> Vec<(&'static str, u64)> {
+        if !self.counts.on() {
+            return Vec::new();
+        }
+        vec![(name::NOTED_T_RESOURCE_LEVEL_0, self.rl_uses[0].get()), (name::NOTED_T_USES, self.rl_uses[1].get())]
+    }
+
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
         self.guest_cut_of(arena, base)
     }
@@ -1375,6 +1389,11 @@ impl ImageStore for NativeImages {
         // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
+        if self.counts.on() {
+            // desc-0158: T# w2 bit 31 (RESOURCE_LEVEL) = 0 is read and ignored (`tsharp.rs` UNMAPPED doc); every use is counted by name.
+            self.rl_uses[1].set(self.rl_uses[1].get() + 1);
+            self.rl_uses[0].set(self.rl_uses[0].get() + u64::from(tsharp[2] >> 31 == 0));
+        }
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = match texture_spec_view(tsharp, self.lax_unread, uses, write) {
             Ok(s) => s,
@@ -1529,6 +1548,7 @@ impl ImageStore for NativeImages {
         self.syncs = [0; 3];
         self.readers.get_mut().clear();
         self.counts.new_frame();
+        self.rl_uses = Default::default();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

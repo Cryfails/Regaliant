@@ -115,6 +115,21 @@ pub mod refusal {
     pub const TARGET_EQAA_UNMODELED: &str = "target_eqaa_unmodeled";
     /// DB_SRESULTS_COMPARE_STATE0 or 1 with ENABLE (bit 24) set while a depth or stencil plane is bound: a stencil-results compare.
     pub const DB_SRESULTS_COMPARE_UNMODELED: &str = "db_sresults_compare_unmodeled";
+    /// DB_SHADER_CONTROL.Z_ORDER 2 (RE_Z) or 3 (EARLY_Z_THEN_RE_Z) with DEPTH_BEFORE_SHADER clear and a pixel program that writes memory: Mesa's
+    /// table says re-Z "doesn't make sense" for such a program, and no source gives what a re-test does to its writes (round R6c).
+    pub const Z_ORDER_REZ_WITH_MEMORY_WRITES: &str = "z_order_rez_with_memory_writes";
+    /// DB_SHADER_CONTROL.Z_ORDER 1 (EARLY_Z_THEN_LATE_Z) with DEPTH_BEFORE_SHADER clear and a pixel program that writes memory, where neither
+    /// Vulkan form of "tests before the shader" gives the hardware's result: the program exports a depth or stencil value, or it can change the
+    /// late test (kill, sample mask, coverage to mask, alpha to mask) while the draw writes depth or stencil and the device has no
+    /// EarlyAndLateFragmentTests.
+    pub const Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE: &str = "z_order_early_with_memory_writes_unexpressible";
+    /// DB_SHADER_CONTROL.EXEC_ON_NOOP clear with tests before the shader, a pixel program that writes memory and no colour slot written: PAL says
+    /// the depth block then "turns off the PS" (its memory writes with it); Vulkan runs the program.
+    pub const EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES: &str = "exec_on_noop_off_with_memory_writes";
+    /// CB_COLORn_INFO.BLEND_CLAMP set on a written slot whose format is not UNORM, SNORM or sRGB: PAL and Mesa write it only for those.
+    pub const TARGET_BLEND_CLAMP_ON_UNNORMALIZED: &str = "target_blend_clamp_on_unnormalized";
+    /// CB_COLORn_INFO.ROUND_MODE set (ROUND_TRUNCATE) on a written UNORM, SNORM or sRGB slot: Vulkan rounds those to nearest.
+    pub const TARGET_ROUND_TRUNCATE_ON_NORMALIZED: &str = "target_round_truncate_on_normalized";
 }
 
 /// Context register by byte address (0x28000..).
@@ -299,6 +314,7 @@ fn slot_fields(regs: &Regs, n: u32) -> Result<(), &'static str> {
     if info & (1 << 16) != 0 && ctx(regs, 0x28780 + 4 * n) & (1 << 30) != 0 {
         return Err(refusal::TARGET_BLEND_BYPASS_WITH_BLEND);
     }
+    conversion_fields(info)?;
     // CB_COLORn_PITCH.TILE_MAX bits 10:0 and CB_COLORn_SLICE.TILE_MAX bits 21:0.
     if ctx(regs, 0x28C64 + 0x3C * n) & 0x7FF != 0 || ctx(regs, 0x28C68 + 0x3C * n) & 0x3F_FFFF != 0 {
         return Err(refusal::TARGET_PITCH_SLICE_UNMODELED);
@@ -308,6 +324,149 @@ fn slot_fields(regs: &Regs, n: u32) -> Result<(), &'static str> {
         return Err(refusal::SX_BLEND_OPT_UNMODELED);
     }
     Ok(())
+}
+
+/// How a colour format converts what the blender produces into the stored components (the classes of `conversion_fields`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum Conversion {
+    /// UNORM, SNORM and sRGB: a clamp to the format's range and a round to the nearest stored value.
+    Normalized,
+    /// UINT and SINT: the exported integer is stored whole, there is no fraction to round and no blender.
+    Integer,
+    /// 32-bit floating point (R32, R32G32, R32G32B32A32): the single-precision value is stored as it is.
+    Float32,
+    /// 16-bit floating point and B10G11R11: a narrowing conversion from single precision.
+    FloatNarrow,
+}
+
+/// The conversion class of a CB_COLORn_INFO format and number type pair the native table admits (`tables::color_format`); `None` for any
+/// other pair. The number types are Mesa `gfx103.json` enum SurfaceNumber (0 UNORM, 1 SNORM, 4 UINT, 5 SINT, 6 SRGB, 7 FLOAT); the formats
+/// 4, 11 and 14 are COLOR_32, COLOR_32_32 and COLOR_32_32_32_32.
+pub(in crate::gpu) fn conversion_of(fmt: u32, ntype: u32) -> Option<Conversion> {
+    match ntype {
+        0 | 1 | 6 => Some(Conversion::Normalized),
+        4 | 5 => Some(Conversion::Integer),
+        7 if matches!(fmt, 4 | 11 | 14) => Some(Conversion::Float32),
+        7 => Some(Conversion::FloatNarrow),
+        _ => None,
+    }
+}
+
+/// CB_COLORn_INFO BLEND_CLAMP (bit 15) and ROUND_MODE (bit 18) of a written slot, rows ctx-1009 and ctx-1012 (round R6c). Two bit tests and
+/// one table lookup per written slot at state decode; no GPU work, no allocation.
+///
+/// Sources (saved under the coverage public folder, `r6c/`):
+/// * PAL `gfx9ColorTargetView.cpp`: "Set bypass blending for any format that is not blendable. Blend clamp must be cleared if blend_bypass is
+///   set. Otherwise, it must be set iff any component is SNORM, UNORM, or SRGB." and "Selects between truncating (standard for floats) and
+///   rounding (standard for most other cases) to convert blender results to frame buffer components. Round mode must be set to ROUND_BY_HALF
+///   if any component is UNORM, SNORM or SRGB otherwise ROUND_TRUNCATE." Enum RoundMode: ROUND_BY_HALF 0, ROUND_TRUNCATE 1 (PAL
+///   `gfx9_plus_merged_enum.h`). Mesa `ac_descriptors.c` writes the same: BLEND_CLAMP 1 for UNORM, SNORM and SRGB, BLEND_BYPASS 1 and
+///   BLEND_CLAMP 0 for UINT and SINT, ROUND_MODE 0 for the normalized types and 1 for the rest.
+/// * Vulkan, Framebuffer, Blending: "If the color attachment is fixed-point, the components of the source and destination values and blend
+///   factors are each clamped to [0,1] or [-1,1] respectively for an unsigned normalized or signed normalized color attachment prior to
+///   evaluating the blend operations. If the color attachment is floating-point, no clamping occurs." Vulkan, Conversion From Floating-Point
+///   to Normalized Fixed-Point: the value is clamped, then converted to one of the two closest values ("Implementations should: round to
+///   nearest"). Vulkan, Floating-Point Format Conversions: "finite values falling between two representable finite values are rounded to one
+///   or the other. The rounding mode is not defined."
+///
+/// The rule per value and class:
+/// * BLEND_CLAMP 1 on a normalized format is Vulkan's own clamp: exact. BLEND_CLAMP 0 on a float format is Vulkan's no clamp: exact. On an
+///   integer format 0 is the bypass state: exact. BLEND_CLAMP 1 on any other class is outside what PAL and Mesa write and no source says what it
+///   clamps to: refused by name (`target_blend_clamp_on_unnormalized`). BLEND_CLAMP 0 on a normalized format with the slot's blend off
+///   (CB_BLENDn_CONTROL.ENABLE clear) clamps nothing the format's own conversion does not clamp: exact. With the blend on, Vulkan's blend always
+///   clamps and the hardware, told not to, would not: an exactness difference no Vulkan state can remove (owner trade-off `blend_clamp`).
+/// * ROUND_MODE on a normalized format: 0 (round by half) is Vulkan's round to nearest: exact; 1 (truncate) has no Vulkan form: refused by name
+///   (`target_round_truncate_on_normalized`). On an integer format or 32-bit float there is nothing to round: exact for both values. On a
+///   narrowing float format Vulkan leaves the rounding mode undefined: the hardware's own value (1, truncate, the one PAL writes) and 0 both
+///   go through Vulkan's conversion, an exactness difference the owner decides (trade-off `round_mode`); the only exact route would be a
+///   shader that does the conversion itself, which imitates what the PC card does its own way and is not built.
+fn conversion_fields(info: u32) -> Result<(), &'static str> {
+    let conv = conversion_of((info >> 2) & 0x1F, (info >> 8) & 7).ok_or(refusal::COLOR_FORMAT_UNMAPPED)?;
+    if info & (1 << 15) != 0 && conv != Conversion::Normalized {
+        return Err(refusal::TARGET_BLEND_CLAMP_ON_UNNORMALIZED);
+    }
+    if info & (1 << 18) != 0 && conv == Conversion::Normalized {
+        return Err(refusal::TARGET_ROUND_TRUNCATE_ON_NORMALIZED);
+    }
+    Ok(())
+}
+
+/// What the pixel stage's program must declare so Vulkan orders the depth and stencil tests against it as the hardware does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum Declare {
+    /// Nothing: Vulkan's default order (the program runs, then the tests), the order LATE_Z names, or an order that cannot be seen because the
+    /// program writes no memory.
+    Nothing,
+    /// EarlyFragmentTests (SPIR-V execution mode 9): DEPTH_BEFORE_SHADER, or EARLY_Z_THEN_LATE_Z for a program that writes memory where the late
+    /// test cannot change the result.
+    EarlyFragmentTests,
+    /// EarlyAndLateFragmentTests (the AMD or EXT execution mode, for a device that offers it): the early test culls the program, the late test
+    /// follows it, as EARLY_Z_THEN_LATE_Z does.
+    EarlyAndLateFragmentTests,
+}
+
+/// DB_SHADER_CONTROL's Z_ORDER (bits 5:4), DEPTH_BEFORE_SHADER (12) and EXEC_ON_NOOP (10) against the pixel program, rows ctx-0499 and ctx-0504
+/// (round R6c). `writes_memory` is `rdna::translate::writes_memory` of the pixel code, `color_written` whether the draw writes any colour slot
+/// (`Targets::color_count() > 0`), `facts` the depth decision, `early_and_late` whether the device offers EarlyAndLateFragmentTests. One
+/// register read and about ten bit tests per draw whose program writes memory; a draw whose program writes none returns at once (no GPU work:
+/// the declaration is part of the program, and it makes the hardware run fewer invocations, never more).
+///
+/// Sources (saved under the coverage public folder, `r6c/`):
+/// * Mesa `si_state_shaders.cpp`, the table above the DB_SHADER_CONTROL setup: (early Z/S, writes_mem) 1b false false: Z_ORDER EarlyZ_Then_LateZ,
+///   EXEC_ON_HIER_FAIL 0, EXEC_ON_NOOP 0; 2 false true: LateZ, 1, 0; 3 true false: EarlyZ_Then_LateZ, 0, 0; 4 true true: EarlyZ_Then_LateZ, 0, 1.
+///   "In cases 3 and 4, HW will force Z_ORDER to EarlyZ regardless of what's set in the register. In case 2, NOOP_CULL is a don't care field. In
+///   case 2, 3 and 4, ReZ doesn't make sense." The same program-to-register mapping in Mesa `radv_shader_graphics.c` (z_order is LATE_Z only for
+///   a program that writes memory without early tests). Enum ZOrder: LATE_Z 0, EARLY_Z_THEN_LATE_Z 1, RE_Z 2, EARLY_Z_THEN_RE_Z 3.
+/// * PAL `gfx9AbiToPipelineRegisters.h`: "Set EXEC_ON_NOOP to 1 to disallow the DB from turning off the PS entirely ... Without this bit set,
+///   the DB will check the CB_TARGET_MASK and turn off the PS if no consumers of the shader are present." PAL `PsAllowsPunchout` reads
+///   EXEC_ON_HIER_FAIL, EXEC_ON_NOOP and Z_ORDER together.
+/// * Vulkan, Fragment Operations: the depth and stencil tests follow fragment shading unless the program declares EarlyFragmentTests ("fragment
+///   shading ... operations must be performed after sample counting"); with EarlyAndLateFragmentTests and no DepthReplacing or
+///   StencilRefReplacing, shading is likewise performed after sample counting and the late test still runs.
+///
+/// The rule:
+/// * DEPTH_BEFORE_SHADER set: the hardware forces the early test whatever Z_ORDER says (Mesa, cases 3 and 4): EarlyFragmentTests, Z_ORDER
+///   ignored (a Z_ORDER of RE_Z is read the same: "regardless of what's set in the register"). This is the program's `Spec::early_tests` already.
+/// * Clear, program writes no memory: no order of the tests can be seen in what is drawn (Mesa picks EarlyZ_Then_LateZ or EarlyZ_Then_ReZ for one
+///   program by speed alone, rows 1a and 1b): every Z_ORDER value declares nothing.
+/// * Clear, program writes memory: LATE_Z (0) is the order Vulkan has by default and what Mesa writes for that case: nothing. EARLY_Z_THEN_LATE_Z
+///   (1) lets the early test keep the program from running for a fragment it rejects, which Vulkan gives only with a declared early test:
+///   EarlyAndLateFragmentTests when the device offers it (the late test also stays), else EarlyFragmentTests when the late test cannot change the
+///   result, else refused by name. RE_Z (2) and EARLY_Z_THEN_RE_Z (3) have no source for a memory-writing program: refused by name.
+/// * EXEC_ON_NOOP clear, tests before the shader, program writes memory, no colour slot written: the hardware may turn the program off; refused
+///   by name. With a colour slot written there is a consumer and the program runs for every fragment that passes, as in Vulkan. With the late
+///   order (case 2) the field is a don't care (Mesa). A program that writes no memory has nothing to lose when it is turned off. EXEC_ON_NOOP
+///   set runs the program for every fragment the tests let through, as Vulkan does.
+pub(in crate::gpu) fn pixel_order(regs: &Regs, facts: &DsFacts, color_written: bool, writes_memory: bool, early_and_late: bool) -> Result<Declare, &'static str> {
+    let shader = ctx(regs, 0x2880C);
+    if !writes_memory {
+        return Ok(if shader & (1 << 12) != 0 { Declare::EarlyFragmentTests } else { Declare::Nothing });
+    }
+    let declare = match (shader >> 4) & 3 {
+        _ if shader & (1 << 12) != 0 => Declare::EarlyFragmentTests,
+        0 => Declare::Nothing,
+        1 => {
+            // The program exports a depth or stencil value (bits 0 to 2): neither Vulkan form tests before such a program.
+            if shader & 7 != 0 {
+                return Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE);
+            }
+            // The late test of the hardware can drop a fragment after the program (KILL_ENABLE bit 6, COVERAGE_TO_MASK_ENABLE bit 7,
+            // MASK_EXPORT_ENABLE bit 8, DB_ALPHA_TO_MASK bit 0), which matters only when it also decides a depth or stencil write.
+            let late_matters = (facts.z_write || facts.s_write) && (shader & 0x1C0 != 0 || ctx(regs, 0x28B70) & 1 != 0);
+            if early_and_late {
+                Declare::EarlyAndLateFragmentTests
+            } else if late_matters {
+                return Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE);
+            } else {
+                Declare::EarlyFragmentTests
+            }
+        }
+        _ => return Err(refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES),
+    };
+    if declare != Declare::Nothing && shader & (1 << 10) == 0 && !color_written {
+        return Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES);
+    }
+    Ok(declare)
 }
 
 /// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
@@ -693,9 +852,10 @@ pub(in crate::gpu) enum Disp {
     /// The field is a hardware-only knob no Vulkan state has a form for, with the group's reason and source (`Why`); no decode reads it
     /// and the draw does not depend on its value.
     Inert(Why),
-    /// Named, not applied and not stopping, for the owner: the saves write a value that no primary source in the repository defines the
-    /// effect of on a drawn result. The key names the owner question (`owner_question`); a stopping refusal would fall draws the saves make.
-    Unsourced(&'static str),
+    /// Applied through Vulkan's own path, whose result differs in exactness from the hardware's for some value (`owner_question` names the
+    /// trade-off with the draws the saves make of it): the owner's decision, not a stopping refusal. The values with no Vulkan form or no source
+    /// refuse by name (the field's own refusals, tested beside the row).
+    Exactness(&'static str),
 }
 
 /// Why a field is inert: the group of hardware-only knobs it belongs to. `reason` is what the knob does, `source` the text it rests on.
@@ -767,19 +927,18 @@ impl Field {
             Disp::Inert(w) => format!("{}.{} (bits {}:{}): {}; source: {}", self.reg, self.name, self.hi, self.lo, w.reason(), w.source()),
             Disp::Refused(n) => format!("{}.{} (bits {}:{}): a value outside what is applied refuses as {}", self.reg, self.name, self.hi, self.lo, n),
             Disp::Applied(r) => format!("{}.{} (bits {}:{}): applied by {}", self.reg, self.name, self.hi, self.lo, r),
-            Disp::Unsourced(k) => format!("{}.{} (bits {}:{}): owner question {}: {}", self.reg, self.name, self.hi, self.lo, k, owner_question(k)),
+            Disp::Exactness(k) => format!("{}.{} (bits {}:{}): owner trade-off {}: {}", self.reg, self.name, self.hi, self.lo, k, owner_question(k)),
         }
     }
 }
 
-/// The owner questions of the `Disp::Unsourced` rows: what the saves write and what no primary source in the repository defines. The draws
-/// per save are the round's measurement (draw issues of the saved frame 3, title | 1-1 | 4-2; slot-draws count each written slot).
+/// The owner trade-offs of the `Disp::Exactness` rows (round R6c): where the hardware's value and Vulkan's own path differ in exactness, what
+/// differs, why no Vulkan state removes it, and the draws the saves make of it. The draws per save are round R6b's measurement (draw issues of
+/// the saved frame 3, title | 1-1 | 4-2; slot-draws count each written slot).
 pub(in crate::gpu) fn owner_question(key: &str) -> &'static str {
     match key {
-        "z_order" => "DB_SHADER_CONTROL.Z_ORDER is 1 (EARLY_Z_THEN_LATE_Z) on every draw (25 | 11733 | 2362). Does the source hardware skip a pixel stage with memory writes for a fragment the early depth test rejects, when DEPTH_BEFORE_SHADER is clear? Vulkan runs it (no EarlyFragmentTests) unless the translator declares them",
-        "exec_on_noop" => "DB_SHADER_CONTROL.EXEC_ON_NOOP is 1 on 1 | 1086 | 5 draws and 0 on the rest. What does the pixel stage do for a fragment the depth block finds a no-op when it is 0 (skipped?), and does a pixel stage with memory writes then lose those writes? Vulkan always runs it",
-        "blend_clamp" => "CB_COLORn_INFO.BLEND_CLAMP is 1 on 1 | 8 | 19 slot-draws (UNORM format, blend on for 0 | 7 | 18 of them) and 0 on UNORM with blend on for 0 | 1 | 1 slot-draws. Does 0 skip the clamp to the format range before the blend, as Vulkan's fixed-point blend always clamps?",
-        "round_mode" => "CB_COLORn_INFO.ROUND_MODE is 1 on 24 | 20528 | 2377 slot-draws (float and unsigned-integer formats) and 0 on UNORM. What rounding does 1 select for the float or integer write conversion, and does Vulkan's per-format conversion (implementation-defined for float to half) equal it?",
+        "blend_clamp" => "CB_COLORn_INFO.BLEND_CLAMP 0 on a UNORM, SNORM or sRGB slot with its blend on: the hardware does not clamp the blend inputs to the format range, and Vulkan always does (fixed-point attachments); no Vulkan state turns that clamp off, so the native blend can differ where an input is out of range (PAL and Mesa write 1 for these formats; the saves write 0 on 0 | 1 | 1 such slot-draws, title | 1-1 | 4-2, and 1 on 1 | 8 | 19). Taking Vulkan's clamp costs nothing; the exact route is a blend done in the shader with the destination read back, which a native engine does not build. BLEND_CLAMP 1 on any other format refuses (target_blend_clamp_on_unnormalized: no source says what it clamps to)",
+        "round_mode" => "CB_COLORn_INFO.ROUND_MODE on a 16-bit float or B10G11R11 slot: the hardware truncates (1, the value PAL and Mesa write for floats) and Vulkan leaves the rounding mode of the float conversion undefined, so a written value can differ by one step of the format; no Vulkan state sets it. The saves write 1 on 24 | 20528 | 2377 slot-draws (float and unsigned-integer formats together: 32-bit float and integer formats are exact, only the narrow floats are affected, the split is not measured). The exact route is a conversion in the shader with a rounding mode the device may offer (float controls), which imitates what the card does its own way and is not built. ROUND_MODE 0 on UNORM, SNORM and sRGB is Vulkan's round to nearest; 1 there refuses (target_round_truncate_on_normalized)",
         _ => "",
     }
 }
@@ -993,9 +1152,9 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", name: "MODE", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
     Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
     Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
-    Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced("z_order") },
+    Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Applied("targets.rs pixel_order (the program's declaration from Z_ORDER with DEPTH_BEFORE_SHADER and a memory-writing program; round R6c)") },
     Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_HIER_FAIL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
-    Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Unsourced("exec_on_noop") },
+    Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs pixel_order (EXEC_ON_NOOP clear with a memory-writing program and no colour slot refuses; round R6c)") },
     Field { id: "ctx-0505", reg: "DB_SHADER_CONTROL", name: "ALPHA_TO_MASK_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Refused(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE) },
     Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", name: "CONSERVATIVE_Z_EXPORT", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) },
     Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", name: "DUAL_QUAD_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DualQuad) },
@@ -1035,10 +1194,10 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1006", reg: "CB_COLORn_INFO", name: "COMP_SWAP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 11, hi: 12, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
     Field { id: "ctx-1007", reg: "CB_COLORn_INFO", name: "FAST_CLEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
     Field { id: "ctx-1008", reg: "CB_COLORn_INFO", name: "COMPRESSION", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
-    Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Unsourced("blend_clamp") },
+    Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Exactness("blend_clamp") },
     Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Refused(refusal::TARGET_BLEND_BYPASS_WITH_BLEND) },
     Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_SIMPLE_FLOAT_UNMODELED) },
-    Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Unsourced("round_mode") },
+    Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Exactness("round_mode") },
     Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
     Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
@@ -1587,8 +1746,8 @@ mod tests {
         assert_eq!(FIELDS.len(), 293);
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
-            (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Unsourced(_)))),
-            (4, 96, 189, 4)
+            (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Exactness(_)))),
+            (6, 96, 189, 2)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -1596,7 +1755,7 @@ mod tests {
             assert!(f.why().len() > 40, "{}", f.id);
             match f.disp {
                 Disp::Inert(w) => assert!(w.reason().len() > 20 && w.source().contains("Mesa") || w.source().contains("RDNA2"), "{}", f.id),
-                Disp::Unsourced(k) => assert!(owner_question(k).len() > 40, "{}", f.id),
+                Disp::Exactness(k) => assert!(owner_question(k).len() > 40, "{}", f.id),
                 _ => {}
             }
         }
@@ -1699,7 +1858,7 @@ mod tests {
         }
     }
 
-    /// The bits the gates leave alone: every inert field and every row left to the owner, set to all ones on each instance one field at a
+    /// The bits the gates leave alone: every inert field, set to all ones on each instance one field at a
     /// time, changes nothing in the decode (the must-change-nothing test of the round R6b), and so do the admitted values of the rows
     /// that refuse only some values.
     #[test]
@@ -1708,7 +1867,7 @@ mod tests {
         let want = decode(&base, all_sel(&base)).unwrap();
         let mut n = 0;
         for f in FIELDS {
-            if !matches!(f.disp, Disp::Inert(_) | Disp::Unsourced(_)) {
+            if !matches!(f.disp, Disp::Inert(_)) {
                 continue;
             }
             for k in 0..f.count {
@@ -1719,7 +1878,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert!(n >= 193, "{n}");
+        assert!(n >= 175, "{n}");
         // The DCC fields beside DCC_ENABLE, every slot: the encoding fields still change nothing; only the lossy precisions refuse.
         let mut with_dcc = all_targets();
         for k in 0..8 {
@@ -1880,5 +2039,168 @@ mod tests {
         let mut r = all_targets();
         set(&mut r, 0x28754, 0xFFFF_FFF0);
         assert!(decode(&r, ColorSelect::of(&r, 0x01)).is_ok());
+    }
+
+    /// The class of every colour format the native table admits, and the rule of BLEND_CLAMP (bit 15) and ROUND_MODE (bit 18) for each
+    /// class and value, with the slot's blend on and off (rows ctx-1009 and ctx-1012, round R6c).
+    #[test]
+    fn blend_clamp_and_round_mode_take_their_rule_per_class_and_value() {
+        let mut seen = [0usize; 4];
+        for fmt in 0..32u32 {
+            for ntype in 0..8u32 {
+                let Ok(format) = tables::color_format(fmt, ntype, 0) else {
+                    assert_eq!(conversion_of(fmt, ntype).is_some(), matches!(ntype, 0 | 1 | 4 | 5 | 6 | 7), "{fmt} {ntype}");
+                    continue;
+                };
+                let name = format!("{format:?}");
+                let want = if name.contains("UNORM") || name.contains("SNORM") || name.contains("SRGB") {
+                    Conversion::Normalized
+                } else if name.contains("UINT") || name.contains("SINT") {
+                    Conversion::Integer
+                } else if matches!(format, vk::Format::R32_SFLOAT | vk::Format::R32G32_SFLOAT | vk::Format::R32G32B32A32_SFLOAT) {
+                    Conversion::Float32
+                } else {
+                    assert!(name.contains("FLOAT"), "{name}");
+                    Conversion::FloatNarrow
+                };
+                assert_eq!(conversion_of(fmt, ntype), Some(want), "{name}");
+                seen[want as usize] += 1;
+                for blend in [false, true] {
+                    for (clamp, round) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+                        let mut r = all_targets();
+                        set(&mut r, 0x28C70, (fmt << 2) | (ntype << 8) | (clamp << 15) | (round << 18));
+                        set(&mut r, 0x28780, if blend { 1 << 30 } else { 0 });
+                        let got = decode(&r, ColorSelect::of(&r, 1)).map(|_| ());
+                        let normalized = want == Conversion::Normalized;
+                        let expect = if clamp == 1 && !normalized {
+                            Err(refusal::TARGET_BLEND_CLAMP_ON_UNNORMALIZED)
+                        } else if round == 1 && normalized {
+                            Err(refusal::TARGET_ROUND_TRUNCATE_ON_NORMALIZED)
+                        } else {
+                            Ok(())
+                        };
+                        assert_eq!(got, expect, "{name} clamp {clamp} round {round} blend {blend}");
+                    }
+                }
+            }
+        }
+        // Every class has formats in the table: 17 normalized pairs, 12 integer, 3 of 32-bit float, 5 narrow float (incl. B10G11R11).
+        assert!(seen.iter().all(|&n| n >= 3), "{seen:?}");
+        // The values the saves write: UNORM with 1 and 0 (blend on), float with ROUND_MODE 1, unsigned integer with ROUND_MODE 1.
+        for (info, ok) in [
+            ((10 << 2) | (1 << 15), true),
+            (10 << 2, true),
+            ((5 << 2) | (7 << 8) | (1 << 18), true),
+            ((12 << 2) | (4 << 8) | (1 << 18), true),
+            ((10 << 2) | (1 << 15) | (1 << 18), false),
+        ] {
+            let mut r = all_targets();
+            set(&mut r, 0x28C70, info);
+            assert_eq!(decode(&r, ColorSelect::of(&r, 1)).is_ok(), ok, "{info:#x}");
+        }
+        // A slot the draw does not write is not read.
+        let mut r = all_targets();
+        set(&mut r, 0x28C70 + 0x3C * 3, (5 << 2) | (7 << 8) | (1 << 15));
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_BLEND_CLAMP_ON_UNNORMALIZED));
+        assert!(decode(&r, ColorSelect::of(&r, 0xF7)).is_ok());
+        // The unwritten state (both bits clear) is every format's default and changes nothing: the base decode is the one a slot without
+        // either bit gives.
+        let base = all_targets();
+        assert!(decode(&base, all_sel(&base)).is_ok());
+    }
+
+    fn ds_facts(z_write: bool, s_write: bool) -> DsFacts {
+        DsFacts { has_z: true, has_s: true, z_test: true, z_write, s_test: false, s_write, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 }
+    }
+
+    /// DB_SHADER_CONTROL word of Z_ORDER `z`, DEPTH_BEFORE_SHADER `dbs`, EXEC_ON_NOOP `noop`, plus other bits.
+    fn shader_word(z: u32, dbs: bool, noop: bool, other: u32) -> u32 {
+        (z << 4) | (u32::from(dbs) << 12) | (u32::from(noop) << 10) | other
+    }
+
+    fn order(word: u32, facts: &DsFacts, color: bool, writes: bool, early_and_late: bool) -> Result<Declare, &'static str> {
+        let mut r = Regs::new();
+        set(&mut r, 0x2880C, word);
+        pixel_order(&r, facts, color, writes, early_and_late)
+    }
+
+    /// Z_ORDER (rows ctx-0499) and EXEC_ON_NOOP (ctx-0504): every value, with and without the early-test bit, the memory-writing program,
+    /// the colour consumer and a device that offers EarlyAndLateFragmentTests or not (a made-up device report, the same code for both).
+    #[test]
+    fn z_order_and_exec_on_noop_take_their_rule_per_value() {
+        let f = ds_facts(false, false);
+        for z in 0..4u32 {
+            for noop in [false, true] {
+                for color in [false, true] {
+                    for device in [false, true] {
+                        // A program that writes no memory: no order is seen, whatever the two fields say; DEPTH_BEFORE_SHADER is the program's early test.
+                        assert_eq!(order(shader_word(z, false, noop, 0), &f, color, false, device), Ok(Declare::Nothing), "z {z} noop {noop}");
+                        assert_eq!(order(shader_word(z, true, noop, 0), &f, color, false, device), Ok(Declare::EarlyFragmentTests), "z {z} noop {noop}");
+                        // A program that writes memory with DEPTH_BEFORE_SHADER: early tests whatever Z_ORDER says; EXEC_ON_NOOP clear and no colour refuses.
+                        let want = if noop || color { Ok(Declare::EarlyFragmentTests) } else { Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES) };
+                        assert_eq!(order(shader_word(z, true, noop, 0), &f, color, true, device), want, "z {z} noop {noop} color {color}");
+                    }
+                }
+            }
+        }
+        // A program that writes memory, DEPTH_BEFORE_SHADER clear.
+        for noop in [false, true] {
+            for color in [false, true] {
+                // LATE_Z: Vulkan's default order, EXEC_ON_NOOP a don't care.
+                assert_eq!(order(shader_word(0, false, noop, 0), &f, color, true, false), Ok(Declare::Nothing));
+                // EARLY_Z_THEN_LATE_Z: the early declaration the device offers; EXEC_ON_NOOP clear with no colour refuses.
+                let (plain, both) = if noop || color {
+                    (Ok(Declare::EarlyFragmentTests), Ok(Declare::EarlyAndLateFragmentTests))
+                } else {
+                    (Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES), Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES))
+                };
+                assert_eq!(order(shader_word(1, false, noop, 0), &f, color, true, false), plain);
+                assert_eq!(order(shader_word(1, false, noop, 0), &f, color, true, true), both);
+                // RE_Z and EARLY_Z_THEN_RE_Z: no source for a program that writes memory.
+                for z in [2, 3] {
+                    for device in [false, true] {
+                        assert_eq!(order(shader_word(z, false, noop, 0), &f, color, true, device), Err(refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES));
+                    }
+                }
+            }
+        }
+        // EARLY_Z_THEN_LATE_Z with an exported depth, stencil test value or stencil op value: neither form tests before such a program.
+        for bit in [0u32, 1, 2] {
+            for device in [false, true] {
+                assert_eq!(order(shader_word(1, false, true, 1 << bit), &f, true, true, device), Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE), "bit {bit}");
+            }
+        }
+        // A late test that can change a depth or stencil write (kill bit 6, coverage to mask 7, mask export 8, alpha to mask): plain early tests
+        // do not give the hardware's result, EarlyAndLateFragmentTests does, and a draw that writes neither depth nor stencil does not care.
+        for bit in [6u32, 7, 8] {
+            let w = shader_word(1, false, true, 1 << bit);
+            for facts in [ds_facts(true, false), ds_facts(false, true)] {
+                assert_eq!(order(w, &facts, true, true, false), Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE), "bit {bit}");
+                assert_eq!(order(w, &facts, true, true, true), Ok(Declare::EarlyAndLateFragmentTests), "bit {bit}");
+            }
+            assert_eq!(order(w, &f, true, true, false), Ok(Declare::EarlyFragmentTests), "bit {bit}");
+        }
+        let mut r = Regs::new();
+        set(&mut r, 0x2880C, shader_word(1, false, true, 0));
+        set(&mut r, 0x28B70, 1);
+        assert_eq!(pixel_order(&r, &ds_facts(true, false), true, true, false), Err(refusal::Z_ORDER_EARLY_WITH_MEMORY_WRITES_UNEXPRESSIBLE));
+        assert_eq!(pixel_order(&r, &f, true, true, false), Ok(Declare::EarlyFragmentTests));
+        // The must-change-nothing case: the default word (LATE_Z, no early test, EXEC_ON_NOOP clear) declares nothing for any program and
+        // refuses nothing.
+        for writes in [false, true] {
+            assert_eq!(pixel_order(&Regs::new(), &f, false, writes, false), Ok(Declare::Nothing));
+        }
+    }
+
+    /// The register-only decode does not read Z_ORDER, DEPTH_BEFORE_SHADER or EXEC_ON_NOOP: the program-dependent rule is `pixel_order`'s.
+    #[test]
+    fn the_target_decode_does_not_depend_on_the_pixel_order_bits() {
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        for word in [shader_word(1, false, false, 0), shader_word(2, false, true, 0), shader_word(3, true, false, 0), shader_word(0, true, true, 0)] {
+            let mut r = all_targets();
+            set(&mut r, 0x2880C, word);
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{word:#x}");
+        }
     }
 }

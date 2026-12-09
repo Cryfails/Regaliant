@@ -631,6 +631,7 @@ fn check_sources(
                 continue;
             }
         };
+        super::timer::add(super::timer::Phase::GfxTranslate, 1, checked.translate_ns, checked.translate_cycles);
         if checked.hashes_match { same += 1; } else { differ += 1; }
         if !checked.input_hashes_match {
             bad_input += 1;
@@ -736,8 +737,12 @@ pub(super) fn compile_sink(
     let mut first = |source: &Sources, program: &Program, modules: Modules| {
         let id = program.id();
         let headers = Headers::new(c, program, modules);
+        let span = super::timer::begin();
         let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
+        span.end(super::timer::Phase::GfxDriver);
+        let span = super::timer::begin();
         let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
+        span.end_more(super::timer::Phase::GfxDriver);
         Ok((headers, binaries, create_us))
     };
     let mut again = |source: &Sources, program: &Program| {

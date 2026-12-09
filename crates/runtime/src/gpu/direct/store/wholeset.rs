@@ -915,7 +915,10 @@ pub(super) fn relayout(canon: &mut super::Program, push_fits: super::fromsave::P
         crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().map_err(|_| "spec_not_canonical")?)
             .map_err(|e| super::shared::intern(&format!("translate_failed:{}", super::compute::normalized(&e))))
     };
-    let (vt, pt) = match translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?))) {
+    let span = super::timer::begin();
+    let translated = translate(&canon.vs).and_then(|vt| Ok((vt, canon.ps.as_ref().map(translate).transpose()?)));
+    span.end(super::timer::Phase::GfxTranslate);
+    let (vt, pt) = match translated {
         Ok(both) => both,
         // The one fixed layout does not come from the translation: a stage that does not translate has its key all the same, and
         // the refusal is stored under it (a draw names it, not `store_miss`).

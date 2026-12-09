@@ -161,6 +161,7 @@ pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &
     compute_entries(c, d, &shared, input, &mut list, &mut cs)?;
     list.dispatch = crate::gpu::native_frame::savedstore::read_refusal_names(input);
     println!("{}", cs.row("SHARED_COMPUTE"));
+    println!("A7 STORE_TIMER tool=shared {}", super::timer::fields(u64::from(tally.added), u64::from(cs.added)));
 
     list.write(&root, name)?;
     let (entries, refusals) = shared.counts();
@@ -292,7 +293,7 @@ fn compute_entries(
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = std::collections::BTreeSet::new();
     for shape in super::compute::read_shapes(input)? {
-        let lowered = match shape.lower() {
+        let lowered = match super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower()) {
             Ok(lowered) => lowered,
             Err(refusal) => {
                 tally.refuse(&refusal.name);

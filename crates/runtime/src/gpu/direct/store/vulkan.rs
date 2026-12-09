@@ -335,6 +335,9 @@ pub(super) struct CheckedSources {
     pub hashes_match: bool,
     pub input_hashes_match: bool,
     pub sources: Result<Sources, &'static str>,
+    /// The translation's own wall nanoseconds and calling-thread cycles (the span `translate_us` is made from; `timer`).
+    pub translate_ns: u64,
+    pub translate_cycles: u64,
 }
 
 impl Sources {
@@ -347,6 +350,7 @@ impl Sources {
 
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
         let start = Instant::now();
+        let cycles_before = super::timer::now_cycles();
         let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
@@ -356,6 +360,7 @@ impl Sources {
         let fs_words = fs.as_ref().map(module);
         let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t, program.classes_explicit())).transpose()?;
         let translate_us = start.elapsed().as_micros();
+        let (translate_ns, translate_cycles) = (start.elapsed().as_nanos() as u64, super::timer::now_cycles().wrapping_sub(cycles_before));
         let vs_hash = words_hash(&vs_words);
         let fs_hash = fs_words.as_deref().map(words_hash);
         let hashes_match = vs_hash == program.vs.spirv_hash && fs_hash == program.ps.as_ref().map(|p| p.spirv_hash);
@@ -371,7 +376,7 @@ impl Sources {
             };
             Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts })
         })();
-        Ok(CheckedSources { hashes_match, input_hashes_match, sources })
+        Ok(CheckedSources { hashes_match, input_hashes_match, sources, translate_ns, translate_cycles })
     }
 
     pub fn create<'a>(

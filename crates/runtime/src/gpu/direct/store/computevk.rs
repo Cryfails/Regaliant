@@ -222,16 +222,22 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
 pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
     let program = &lowered.program;
     let start = Instant::now();
+    let span = super::timer::begin();
     let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&lowered.spirv))?;
     let create_us = start.elapsed().as_micros();
+    span.end(super::timer::Phase::CmpDriver);
+    let span = super::timer::begin();
     let binary = binary_of(c, d, object.shader);
+    span.end_more(super::timer::Phase::CmpDriver);
     destroy(c, d, object);
     let binary = binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?;
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
     std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
     write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
         .map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    let span = super::timer::begin();
     let again = reload(c, d, folder, program).map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
+    span.end(super::timer::Phase::CmpVerify);
     destroy(c, d, again);
     Ok(create_us)
 }

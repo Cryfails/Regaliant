@@ -28,6 +28,7 @@ pub(crate) mod wholecover;
 pub(crate) mod wholeset;
 pub(crate) mod wholetool;
 mod sharedtool;
+mod timer;
 pub(crate) mod startup;
 pub(crate) mod tool;
 pub(in crate::gpu::native_pass::direct) mod vulkan;

@@ -3368,6 +3368,13 @@ pub const OP_LO: u32 = 2;
 pub const OP_HI: u32 = 3;
 /// Bytes a buffer's range is cut to when its V# does not bound it (a 32-bit field's last dword).
 pub const RESOLVE_UNBOUNDED_CAP: u32 = 0xFFFF_FFFC;
+/// The ring codes of a V# the kernel refuses for a field that makes it no buffer's or that no source lists (RDNA2 ISA 8.1.8, Table 37, and Mesa
+/// `gfx10-rsrc.json`; the CPU's rule is `Vsharp::unmapped_field`): TYPE (word 3 bits 31:30) not 0, and a set bit among word 3 bits 20:19 and 25
+/// ([`RESOLVE_V_UNLISTED_WORD3`]). (`static`s, not `const`s: see `RESOLVE_HEADER_DWORDS`.)
+pub static CODE_DESC_GPU_TYPE_NOT_BUFFER: u32 = 41;
+pub static CODE_DESC_GPU_WORDS_UNMAPPED: u32 = 42;
+/// Word 3 bits of a V# that neither Table 37 nor Mesa lists: bits 20:19 (V# 116:115) and bit 25 (V# 121). (A `static`: see `RESOLVE_HEADER_DWORDS`.)
+pub static RESOLVE_V_UNLISTED_WORD3: u32 = 0b11 << 19 | 1 << 25;
 
 // The indirect-arguments job (`JOB_ARGS`). All of these are `static`s, not `const`s: a constant line of this file is part of the
 // translator source hash (see `RESOLVE_HEADER_DWORDS`), and the engine's own kernels are not stored translations.
@@ -4327,6 +4334,15 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let r_tid = k.ne(add_tid, z)?;
             let r_sw = k.ne(sw, z)?;
             let strided = k.ne(stride, z)?;
+            // TYPE (word 3 bits 31:30, ISA Table 37 "Value == 0 for buffer") and the bits no source lists (word 3 bits 20:19 and 25): a V# the kernel
+            // does not read as a buffer's. The first failure keeps its name (`set_fail_first`): TYPE, then the unlisted bits, then the fields refused above.
+            let ty = k.shr(w3, 30)?;
+            let r_type = k.ne(ty, z)?;
+            let unl_mask = k.c(RESOLVE_V_UNLISTED_WORD3);
+            let unl = k.b.bitwise_and(k.u32t, None, w3, unl_mask)?;
+            let r_unl = k.ne(unl, z)?;
+            k.if_(r_type, |k| k.set_fail_first(CODE_DESC_GPU_TYPE_NOT_BUFFER))?;
+            k.if_(r_unl, |k| k.set_fail_first(CODE_DESC_GPU_WORDS_UNMAPPED))?;
             let refused = k.or(r_tid, r_sw)?;
             k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
             // The spec the stored program was made for (the raw form is (0, 0)).

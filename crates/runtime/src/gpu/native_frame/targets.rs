@@ -44,9 +44,9 @@ pub mod refusal {
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
-    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6 set on a draw that has an attachment (a copy, DECOMPRESS_ENABLE,
-    /// PS_INVOKE_DISABLE, COPY_CENTROID, COPY_SAMPLE, or a clear with no depth or stencil plane bound): `ATTACHLESS_DB_RENDER_CONTROL`'s
-    /// rule for a draw that has one.
+    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6 and 12 set on a draw that has an attachment (a copy, COPY_CENTROID,
+    /// COPY_SAMPLE, PS_INVOKE_DISABLE, or a clear with no depth or stencil plane bound): `ATTACHLESS_DB_RENDER_CONTROL`'s rule for a
+    /// draw that has one.
     pub const DB_RENDER_CONTROL_UNSUPPORTED: &str = "db_render_control_unsupported";
     /// DB_DEPTH_CONTROL ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) or DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) with a colour
     /// slot written and a depth or stencil test that can fail: Vulkan writes colour only for a fragment that passed every test.
@@ -483,9 +483,12 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
                 return Err(refusal::TARGET_SIZE);
             }
-            // DB_RENDER_CONTROL on a draw that has an attachment: only bits 4 to 6 (see below) pass; a clear of a bound plane was refused
-            // by name above (`DEPTH_CLEAR_UNSUPPORTED`).
-            if ctx(regs, 0x28000) & !0x70 != 0 {
+            // DB_RENDER_CONTROL on a draw that has an attachment: bits 4 to 6 (see below) and DECOMPRESS_ENABLE (bit 12) pass; a clear
+            // of a bound plane was refused by name above (`DEPTH_CLEAR_UNSUPPORTED`). DECOMPRESS_ENABLE is an in-place decompress of the
+            // depth surface's HTILE (radeonsi `si_blit_decompress_zs_planes_in_place`, RADV `radv_expand_depth_stencil`, cited at
+            // `draw::inert`): a native depth image has no HTILE, so on a draw that has an attachment it has nothing to apply and the
+            // word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13) have no such source and refuse.
+            if ctx(regs, 0x28000) & !0x1070 != 0 {
                 return Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED);
             }
         }
@@ -1197,8 +1200,10 @@ mod tests {
         set(&mut r, 0x28044, 1);
         set(&mut r, 0x2801C, (511 << 16) | 1023);
         set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x28050, (0x1102590000u64 >> 8) as u32);
         set(&mut r, 0x28068, (0x1102590000u64 >> 40) as u32);
         set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
         set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
         set(&mut r, 0x28800, 2 | 4 | (1 << 4));
         let (t, facts) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
@@ -1225,7 +1230,9 @@ mod tests {
         set(&mut r, 0x28044, 1);
         set(&mut r, 0x2801C, (511 << 16) | 1023);
         set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x28050, (0x1102590000u64 >> 8) as u32);
         set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
         // Depth test and write, stencil enabled with a REPLACE operation (ZPASS) and a write mask: both planes are written.
         set(&mut r, 0x28800, 2 | 4 | 1);
         set(&mut r, 0x2842C, 3 << 4);
@@ -1256,7 +1263,9 @@ mod tests {
         set(&mut r, 0x28044, 0x2000_0181);
         set(&mut r, 0x2801C, (2159 << 16) | 3839);
         set(&mut r, 0x28048, 0x10c7_8800);
+        set(&mut r, 0x28050, 0x10c7_8800);
         set(&mut r, 0x2804C, 0x10c9_8600);
+        set(&mut r, 0x28054, 0x10c9_8600);
         set(&mut r, 0x28800, 0x0060_07B3);
         set(&mut r, 0x2842C, 0x0011_1000);
         set(&mut r, 0x28430, 0x0180_C343);
@@ -1398,7 +1407,7 @@ mod tests {
     /// pair, a stencil export that needs a consumed stencil test) are checked by name in the tests after this one.
     #[test]
     fn every_refused_field_refuses_by_its_name_on_every_written_instance() {
-        let special = ["ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
+        let special = ["ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
         let mut exercised = 0;
         for f in FIELDS {
             let Disp::Refused(name) = f.disp else { continue };
@@ -1422,11 +1431,19 @@ mod tests {
             }
         }
         // 45 rows by one value each, the instanced ones on all eight slots.
-        assert!(exercised >= 45, "{exercised}");
+        assert!(exercised >= 44, "{exercised}");
     }
 
     #[test]
     fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
+        // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with one.
+        let mut r = all_targets();
+        set(&mut r, 0x28000, 1 << 12);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        let mut r = Regs::new();
+        set(&mut r, 0x28034, (64 << 16) | 64);
+        set(&mut r, 0x28000, 1 << 12);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL));
         // ctx-0094 DB_Z_INFO.FORMAT Z_24 (2): not admitted. Z_INVALID (0) with no stencil: no depth plane. Z_16 and Z_32_FLOAT: admitted.
         let mut r = all_targets();
         for (z, ok) in [(0u32, true), (1, true), (2, false), (3, true)] {
@@ -1458,8 +1475,8 @@ mod tests {
             assert!(decode(&r, all_sel(&r)).is_ok(), "bit {bit} not consumed");
         }
         // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
-        // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is.
-        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), false), ((5 << 2) | (7 << 8) | (1 << 11), true)] {
+        // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), false), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), false)] {
             let mut r = all_targets();
             set(&mut r, 0x28C70, info);
             let d = decode(&r, all_sel(&r));

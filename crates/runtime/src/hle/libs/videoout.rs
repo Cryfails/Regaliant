@@ -19,6 +19,17 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// The named refusals (owner G378): every argument error and every never-seen call or value is counted by a stable name.
+pub mod names;
+use names::{Refusal, refuse};
+
+/// The kept videoout's calls into the old core's observation, upscale, capture, timeline, image probe and image reads run only
+/// outside a native boot (`DS_NATIVE_FRAME=1`): one atomic load. The list of those calls and their gates is `names::OLD_HOOKS`.
+#[inline]
+fn old_core_hooks() -> bool {
+    !crate::gpu::native_frame::selected()
+}
+
 const ERR_INVALID_VALUE: i32 = 0x8029_0001u32 as i32;
 const ERR_INVALID_ADDRESS: i32 = 0x8029_0002u32 as i32;
 const ERR_INVALID_INDEX: i32 = 0x8029_0004u32 as i32;
@@ -464,16 +475,18 @@ fn vblank_thread() {
             }
         }
         if let Some((n, _)) = flipped {
-            crate::gpu::timeline::flipped(n as u64);
-            // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
-            // outside the display's lock, which the completion thread needs.)
-            crate::gpu::upscale::free_retired();
+            if old_core_hooks() {
+                crate::gpu::timeline::flipped(n as u64);
+                // (The upscalers' contexts of earlier sizes or of one no longer chosen, issue #26:
+                // outside the display's lock, which the completion thread needs.)
+                crate::gpu::upscale::free_retired();
+            }
         }
         if let Some(b) = show {
             let (n, generation, attr) = PORT.lock().as_ref()
                 .map(|p| (p.count, p.generation, p.sets.get(b.set as usize).copied().flatten()))
                 .unwrap_or((0, 0, None));
-            if let Some(a) = attr {
+            if let Some(a) = attr.filter(|_| old_core_hooks()) {
                 crate::gpu::capture::note_display_size(a.width, a.height);
             }
             maybe_screenshot(&b, n);
@@ -496,6 +509,35 @@ fn port<R>(handle: i32, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
     match g.as_mut() {
         Some(p) => Ok(f(p)),
         None => Err(ERR_INVALID_HANDLE),
+    }
+}
+
+/// `port`, counting a bad handle or a missing port under `bad` (one relaxed add on that path only).
+fn port_counted<R>(handle: i32, bad: Refusal, f: impl FnOnce(&mut Port) -> R) -> Result<R, i32> {
+    let r = port(handle, f);
+    if r.is_err() {
+        refuse(bad, format_args!("handle {handle}"));
+    }
+    r
+}
+
+/// Counts the attribute fields the title was never seen to set (L1-vo-0053, 0054, 0056, 0057, 0059): tiling, aspect, a pitch other
+/// than the width, option and DCC control other than 0. Nothing is changed; the attribute is stored as read.
+fn note_attr(a: &BufferAttr) {
+    if a.tiling != 0 {
+        refuse(Refusal::AttrTiling, format_args!("tiling {}", a.tiling));
+    }
+    if a.aspect != 0 {
+        refuse(Refusal::AttrAspect, format_args!("aspect {}", a.aspect));
+    }
+    if a.pitch != a.width {
+        refuse(Refusal::AttrPitch, format_args!("pitch {} width {}", a.pitch, a.width));
+    }
+    if a.option != 0 {
+        refuse(Refusal::AttrOption, format_args!("option {:#x}", a.option));
+    }
+    if a.dcc_control != 0 {
+        refuse(Refusal::AttrDcc, format_args!("dcc control {:#x}", a.dcc_control));
     }
 }
 
@@ -623,9 +665,15 @@ unsafe fn read_attr(attr: *const u8) -> BufferAttr {
 
 sysv! {
     fn sceVideoOutOpen(user: i32, bus: i32, index: i32, param: *const u8) -> i32 {
-        if bus != 0 { return ERR_INVALID_VALUE; }
+        if bus != 0 {
+            refuse(Refusal::OpenBus, format_args!("bus {bus}"));
+            return ERR_INVALID_VALUE;
+        }
         let mut g = PORT.lock();
-        if g.is_some() { return ERR_RESOURCE_BUSY; }
+        if g.is_some() {
+            refuse(Refusal::OpenSecond, format_args!("user {user} bus {bus} index {index}"));
+            return ERR_RESOURCE_BUSY;
+        }
         static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let generation = if crate::gpu::native_observe::boot_level() != 0
             || crate::gpu::flightrec::measurement_owned_by(crate::gpu::flightrec::MeasurementOwner::NativePass)
@@ -640,32 +688,63 @@ sysv! {
         crate::info!("sceVideoOutOpen -> 1");
         1
     }
-    fn sceVideoOutClose(h: i32) -> i32 { port(h, |_| 0).unwrap_or_else(|e| e) }
+    fn sceVideoOutClose(h: i32) -> i32 {
+        match port(h, |_| 0) {
+            Ok(v) => {
+                refuse(Refusal::CloseCalled, format_args!("handle {h}"));
+                v
+            }
+            Err(e) => {
+                refuse(Refusal::CloseHandle, format_args!("handle {h}"));
+                e
+            }
+        }
+    }
     fn sceVideoOutSetFlipRate(h: i32, rate: i32) -> i32 {
-        port(h, |p| {
+        port_counted(h, Refusal::FlipRateHandle, |p| {
+            if !(0..=2).contains(&rate) {
+                refuse(Refusal::FlipRateRange, format_args!("rate {rate} (clamped to 0..=2)"));
+            }
             p.flip_rate = rate.clamp(0, 2) as u32;
             crate::info!("sceVideoOutSetFlipRate({rate})");
             0
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutColorSettingsSetGamma_(settings: *mut f32, gamma: f32, size: u64) -> i32 {
-        if settings.is_null() { return ERR_INVALID_ADDRESS; }
-        if !(0.1..=2.0).contains(&gamma) { return ERR_INVALID_VALUE; }
+        if settings.is_null() {
+            refuse(Refusal::SetGammaNull, format_args!("gamma {gamma}"));
+            return ERR_INVALID_ADDRESS;
+        }
+        if !(0.1..=2.0).contains(&gamma) {
+            refuse(Refusal::SetGammaRange, format_args!("gamma {gamma}"));
+            return ERR_INVALID_VALUE;
+        }
         *settings = gamma;
         0
     }
     fn sceVideoOutAdjustColor_(h: i32, settings: *const f32, size: u64) -> i32 {
-        if settings.is_null() { return ERR_INVALID_ADDRESS; }
+        if settings.is_null() {
+            refuse(Refusal::AdjustNull, format_args!("handle {h}"));
+            return ERR_INVALID_ADDRESS;
+        }
         let gamma = *settings;
-        port(h, |p| {
+        port_counted(h, Refusal::AdjustHandle, |p| {
+            // Gamma 1 is the one value seen (identity, so the display copy without an output pass is exact); another needs an
+            // output pass this port has not got: counted, recorded as before, not applied.
+            if gamma != 1.0 {
+                refuse(Refusal::GammaNotIdentity, format_args!("gamma {gamma} (not applied: the display copy has no output pass)"));
+            }
             p.gamma = gamma;
             crate::info!("sceVideoOutAdjustColor: gamma {gamma} (recorded; not applied to presentation yet)");
             0
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutGetOutputStatus(h: i32, st: *mut u8) -> i32 {
-        if st.is_null() { return ERR_INVALID_ADDRESS; }
-        port(h, |_| {
+        if st.is_null() {
+            refuse(Refusal::StatusNull, format_args!("handle {h}"));
+            return ERR_INVALID_ADDRESS;
+        }
+        port_counted(h, Refusal::StatusHandle, |_| {
             std::ptr::write_bytes(st, 0, 0x30);
             *(st as *mut u32) = OUTPUT_RESOLUTION;
             *(st.add(4) as *mut u32) = dynamic_range();
@@ -674,7 +753,10 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSetBufferAttribute2(attr: *mut u8, pixel_format: u64, tiling: u32, width: u32, height: u32, option: u64, dcc_control: u32, dcc_clear: u64) {
-        if attr.is_null() { return; }
+        if attr.is_null() {
+            refuse(Refusal::SetAttrNull, format_args!("format {pixel_format:#x} {width}x{height}"));
+            return;
+        }
         std::ptr::write_bytes(attr, 0, 0x50);
         *(attr.add(0x04) as *mut u32) = tiling;
         *(attr.add(0x08) as *mut u32) = 0; // aspect ratio 16:9
@@ -687,10 +769,23 @@ sysv! {
         *(attr.add(0x30) as *mut u32) = dcc_control;
     }
     fn sceVideoOutRegisterBuffers2(h: i32, set: i32, start: i32, bufs: *const u64, num: i32, attr: *const u8, category: i32, option: u64) -> i32 {
-        if bufs.is_null() || attr.is_null() { return ERR_INVALID_ADDRESS; }
-        if !(0..16).contains(&set) || start < 0 || num <= 0 || start + num > 16 { return ERR_INVALID_INDEX; }
+        if bufs.is_null() || attr.is_null() {
+            refuse(Refusal::RegisterNull, format_args!("buffers null {} attribute null {}", bufs.is_null(), attr.is_null()));
+            return ERR_INVALID_ADDRESS;
+        }
+        if !(0..16).contains(&set) || start < 0 || num <= 0 || start.saturating_add(num) > 16 {
+            refuse(Refusal::RegisterRange, format_args!("set {set} start {start} num {num}"));
+            return ERR_INVALID_INDEX;
+        }
         let a = read_attr(attr);
-        port(h, |p| {
+        port_counted(h, Refusal::RegisterHandle, |p| {
+            if category != 0 {
+                refuse(Refusal::RegisterCategory, format_args!("category {category}"));
+            }
+            if option != 0 {
+                refuse(Refusal::RegisterOption, format_args!("option {option:#x}"));
+            }
+            note_attr(&a);
             p.sets[set as usize] = Some(a);
             let mut addrs = Vec::new();
             for i in 0..num as usize {
@@ -698,6 +793,9 @@ sysv! {
                 // (32 bytes; the title fills them at eboot+0x90a99b/0x90a9c6).
                 let data = *bufs.add(i * 4);
                 let meta = *bufs.add(i * 4 + 1);
+                if meta != 0 {
+                    refuse(Refusal::BufferMetadata, format_args!("buffer {i} data {data:#x} metadata {meta:#x}"));
+                }
                 p.buffers[start as usize + i] = Some(DisplayBuffer { addr: data, metadata: meta, set });
                 addrs.push((data, meta));
             }
@@ -709,17 +807,27 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSubmitChangeBufferAttribute2(h: i32, set: i32, attr: *const u8, option: u64) -> i32 {
-        if attr.is_null() { return ERR_INVALID_ADDRESS; }
-        if !(0..16).contains(&set) { return ERR_INVALID_INDEX; }
+        if attr.is_null() {
+            refuse(Refusal::ChangeNull, format_args!("set {set}"));
+            return ERR_INVALID_ADDRESS;
+        }
+        if !(0..16).contains(&set) {
+            refuse(Refusal::ChangeSet, format_args!("set {set}"));
+            return ERR_INVALID_INDEX;
+        }
         let a = read_attr(attr);
         port(h, |p| {
+            note_attr(&a);
             p.sets[set as usize] = Some(a);
             crate::info!("sceVideoOutSubmitChangeBufferAttribute2 set {set}: {}x{} format {:#x}", a.width, a.height, a.pixel_format);
             0
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutUnregisterBuffers(h: i32, set: i32) -> i32 {
-        if !(0..16).contains(&set) { return ERR_INVALID_INDEX; }
+        if !(0..16).contains(&set) {
+            refuse(Refusal::UnregisterSet, format_args!("set {set}"));
+            return ERR_INVALID_INDEX;
+        }
         port(h, |p| {
             p.sets[set as usize] = None;
             for b in p.buffers.iter_mut() {
@@ -729,26 +837,39 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSubmitFlip(h: i32, index: i32, mode: u32, arg: i64) -> i32 {
+        if mode != 1 {
+            refuse(Refusal::FlipMode, format_args!("mode {mode}"));
+        }
         submit_flip(h, index, arg)
     }
     fn sceVideoOutIsFlipPending(h: i32) -> i32 {
         let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip pending poll".into(), 0);
-        port(h, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
+        port_counted(h, Refusal::PendingHandle, |p| p.pending.len() as i32).unwrap_or_else(|e| e)
     }
     fn sceVideoOutWaitVblank(h: i32) -> i32 {
-        if h != 1 { return ERR_INVALID_HANDLE; }
+        if h != 1 {
+            refuse(Refusal::VblankHandle, format_args!("handle {h}"));
+            return ERR_INVALID_HANDLE;
+        }
         let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "wait vblank".into(), 0);
         let mut g = PORT.lock();
-        let Some(start) = g.as_ref().map(|p| p.vblanks) else { return ERR_INVALID_HANDLE };
+        let Some(start) = g.as_ref().map(|p| p.vblanks) else {
+            refuse(Refusal::VblankPort, format_args!("handle {h}"));
+            return ERR_INVALID_HANDLE;
+        };
         while g.as_ref().is_some_and(|p| p.vblanks == start) {
             VBLANK_CV.wait_for(&mut g, Duration::from_millis(50));
         }
         0
     }
     fn sceVideoOutGetFlipStatus(h: i32, st: *mut u8) -> i32 {
-        if st.is_null() { return ERR_INVALID_ADDRESS; }
+        if st.is_null() {
+            refuse(Refusal::FlipStatusNull, format_args!("handle {h}"));
+            return ERR_INVALID_ADDRESS;
+        }
         let _c = crate::hle::waitcensus::scope(crate::gpu::flightrec::GK_FLIP, || "flip status poll".into(), 0);
-        port(h, |p| {
+        port_counted(h, Refusal::FlipStatusHandle, |p| {
+            refuse(Refusal::FlipStatusCalled, format_args!("handle {h}"));
             std::ptr::write_bytes(st, 0, 0x88);
             *(st as *mut u64) = p.count;
             *(st.add(0x08) as *mut u64) = p.process_time;
@@ -762,7 +883,8 @@ sysv! {
         }).unwrap_or_else(|e| e)
     }
     fn sceVideoOutSetWindowModeMargins(h: i32, top: i32, bottom: i32) -> i32 {
-        port(h, |_| {
+        port_counted(h, Refusal::MarginsHandle, |_| {
+            refuse(Refusal::MarginsNotApplied, format_args!("top {top}, bottom {bottom} (no source says what the margins do)"));
             crate::info!("sceVideoOutSetWindowModeMargins(top {top}, bottom {bottom}) (recorded only)");
             0
         }).unwrap_or_else(|e| e)
@@ -802,7 +924,7 @@ fn present_buffer(b: &DisplayBuffer) -> bool {
     if crate::gpu::vk::try_ctx().is_none() {
         return false;
     }
-    if crate::gpu::exec::enabled() {
+    if old_core_hooks() && crate::gpu::exec::enabled() {
         let size = registered_size(b);
         if let Some((image, format, width, height)) = crate::gpu::images::with(|im| im.rendered_at(b.addr, size)) {
             // Diagnosis: the image each buffer presents, logged when it changes.
@@ -932,7 +1054,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
         r
     };
     if let Some((_, u, v)) = probe {
-        if crate::gpu::vk::try_ctx().is_some() && crate::gpu::exec::enabled() {
+        if crate::gpu::vk::try_ctx().is_some() && old_core_hooks() && crate::gpu::exec::enabled() {
             let lines = crate::gpu::images::with(|im| im.probe_used(u, v));
             crate::info!("probe flip {flip}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
         }
@@ -963,7 +1085,7 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
     // flips ~0.5 s per 4K shot (the boss fights' worst frames, 2026-11-01
     // night).
     let read = || -> Result<(Vec<u8>, ash::vk::Format, u32, u32, std::path::PathBuf), String> {
-        if crate::gpu::vk::try_ctx().is_none() || !crate::gpu::exec::enabled() {
+        if crate::gpu::vk::try_ctx().is_none() || !old_core_hooks() || !crate::gpu::exec::enabled() {
             return Err("GPU execution is off (DS_GPU=1 renders frames)".into());
         }
         let (raw, format, w, h) = crate::gpu::images::with(|im| -> Result<(Vec<u8>, ash::vk::Format, u32, u32), String> {
@@ -1020,6 +1142,7 @@ mod receipt_tests {
                 *PORT.lock() = None;
             }
         }
+        let _lock = names::test_lock();
         let _reset = ResetPort;
         let mut p = Port::new(7);
         p.count = 500;
@@ -1055,3 +1178,6 @@ mod receipt_tests {
         assert_eq!(port(1, |p| p.pending.back().unwrap().index), Ok(-1));
     }
 }
+
+#[cfg(test)]
+mod refuse_tests;

@@ -119,12 +119,6 @@ pub fn refusal_counts() -> Vec<(&'static str, u64)> {
     NAMES.iter().zip(COUNTS.iter()).map(|(n, c)| (*n, c.load(Relaxed))).collect()
 }
 
-/// The count of one name (tests).
-#[cfg(test)]
-pub(super) fn count(r: Refusal) -> u64 {
-    COUNTS[r as usize].load(Relaxed)
-}
-
 /// One lock for every test of this module that touches the port or the counts.
 #[cfg(test)]
 pub(super) fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
@@ -138,6 +132,7 @@ pub(super) fn test_lock() -> parking_lot::MutexGuard<'static, ()> {
 /// `videoout.rs`, that each call is within a few lines after its gate and that no other call into
 /// those modules exists. The list may only shrink: a call added must be added here and the
 /// length below lowered, never raised.
+#[cfg(test)]
 pub(super) const OLD_HOOKS: &[(&str, &str)] = &[
     ("flightrec::flip_queued", "flightrec::on()"),
     ("flightrec::flip_ready", "flightrec::on()"),
@@ -159,4 +154,5 @@ pub(super) const OLD_HOOKS: &[(&str, &str)] = &[
     ("pacing::note_flip", "none"),
 ];
 /// The most entries `OLD_HOOKS` may hold (it may only shrink).
+#[cfg(test)]
 pub(super) const OLD_HOOKS_MAX: usize = 13;

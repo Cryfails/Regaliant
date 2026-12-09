@@ -954,12 +954,15 @@ fn init_inner() -> Result<(), String> {
             subgroup32,
             if compute_full32 { "available" } else { "unavailable (lane identity programs are refused)" }
         );
-        // Where the default is not 32, a stage the device cannot give 32 lanes does not run modules with cross-lane operations: they are
-        // refused by name when loaded (`offer_modes::REFUSAL_SUBGROUP_SIZE`), so this is a row, not a warning.
+        // Where the default is not 32, a stage the device cannot give 32 lanes runs the guest wave as a window of its subgroup
+        // (`offer_modes::Modes::frame`), or refuses the guest's cross-lane forms by name where the size cannot hold one.
         if modes.subgroup_default_not_32 {
             let left = (vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT) & !subgroup32;
             if !left.is_empty() {
-                crate::info!("Vulkan subgroups: modules with cross-lane operations in {left:?} are refused ({}): the device runs those stages in subgroups of {subgroup_size} and does not let a pipeline require 32", crate::gpu::offer_modes::REFUSAL_SUBGROUP_SIZE);
+                crate::info!(
+                    "Vulkan subgroups: {left:?} run in subgroups of {subgroup_size} (the guest wave is a window of the subgroup: graphics {:?}, compute requires {} lanes: {:?})",
+                    modes.frame(vk::ShaderStageFlags::FRAGMENT), modes.compute_lanes, modes.frame(vk::ShaderStageFlags::COMPUTE)
+                );
             }
         }
         let first_instance = instance.get_physical_device_features(pdev).draw_indirect_first_instance != 0;
@@ -1120,7 +1123,7 @@ fn init_inner() -> Result<(), String> {
         };
         // (pipelineCreationCacheControl, required in 1.3: `pcache::pb_check` asks the driver to
         // serve a pipeline from cache data or fail.)
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty() || compute_full32).compute_full_subgroups(compute_full32).private_data(private_data).pipeline_creation_cache_control(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(true).subgroup_size_control(!subgroup32.is_empty() || modes.compute_lanes != 0).compute_full_subgroups(modes.compute_lanes != 0).private_data(private_data).pipeline_creation_cache_control(true);
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);

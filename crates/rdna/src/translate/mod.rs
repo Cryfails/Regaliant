@@ -70,6 +70,8 @@ pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
+pub mod sgframe;
+pub use sgframe::{translate_in_frame, SgFrame};
 /// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
 pub use mem::NGG_WAVE_INFO;
 pub mod native;
@@ -2249,6 +2251,9 @@ pub(crate) struct T<'a> {
     /// invocations such a group's partial subgroup holds, so any subgroup operation in the translation is a warning
     /// (a refusal in the native store).
     pub identity_unproven: bool,
+    /// What the translation does about the stage's subgroup size (`sgframe`): `Exact32` is the 32-lane subgroup as the translator
+    /// always assumed. Not part of the `Spec` (the runtime's modes decide it per device and are in every store's key).
+    pub frame: SgFrame,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -3025,7 +3030,15 @@ impl<'a> T<'a> {
     pub fn lane(&mut self) -> R<Word> {
         match self.lane_id {
             Some(l) => Ok(l),
-            None => self.subgroup_lane(),
+            // A wide subgroup holds the guest wave as a window of it: the guest lane is the lane in the window (`sgframe`).
+            None => match self.guest_window() {
+                Some(k) => self.window_lane(k),
+                None => {
+                    let pc = self.cur_pc;
+                    self.frame_site(pc, "a guest lane number");
+                    self.subgroup_lane()
+                }
+            },
         }
     }
 
@@ -3034,6 +3047,7 @@ impl<'a> T<'a> {
     /// [`crate::uniform`] calls uniform): in a block some invocations skipped, their lanes read 0 where the hardware reads
     /// their registers. Reported for compute (a warning is a refusal in the native store).
     pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
+        self.frame_site(ins.pc, what);
         if self.spec.stage == Stage::Compute && !self.uniformity.is_uniform(ins.pc) {
             self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
         }
@@ -3079,6 +3093,15 @@ impl<'a> T<'a> {
     /// (reported).
     pub fn wave_read(&mut self, ins: &Inst, v: Word, lane: Word) -> R<Word> {
         let u = self.t.u32;
+        self.frame_site(ins.pc, "a lane read");
+        // A wide subgroup holds the whole guest wave as a window (`sgframe`): lane S1 % wave size of this invocation's window, one
+        // shuffle, in divergent code too (a lane that is not executing reads 0, `lane_fetch`).
+        if let (Some(k), false) = (self.guest_window(), self.sg_waves) {
+            let km = self.u(k - 1);
+            let l = e(self.b.bitwise_and(u, None, lane, km))?;
+            let src = self.in_window(k, l)?;
+            return Ok(self.lane_fetch(v, src)?.0);
+        }
         let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
         if exchange {
             self.lds_state = 0;
@@ -3136,12 +3159,38 @@ impl<'a> T<'a> {
         }
         let u = self.t.u32;
         let bt = self.t.bool_;
+        self.frame_site(ins.pc, "a first-lane read");
         self.b.capability(Capability::GroupNonUniformBallot);
         let sg = self.u(spirv::Scope::Subgroup as u32);
         let one = self.u(1);
         let z = self.u(0);
         let act = self.active()?;
         let ballot = e(self.b.group_non_uniform_ballot(self.t.v4u, None, sg, act))?;
+        // A wide subgroup holds the whole guest wave as a window (`sgframe`): the first active lane of the window's ballot word or
+        // words (lane 0 of the window when none), read by one shuffle. Exact for every EXEC and group size.
+        if let (Some(k), false) = (self.guest_window(), self.sg_waves) {
+            let (lo, hi) = self.window_mask(ballot, k)?;
+            let find = |tr: &mut Self, w: Word| -> R<Word> {
+                let l = tr.glsl1(tr.t.i32, spirv::GlslStd450Op::FindILsb, w)?;
+                tr.to_u(l)
+            };
+            let any_lo = e(self.b.i_not_equal(bt, None, lo, z))?;
+            let lsb_lo = find(self, lo)?;
+            let in_window = if k == 32 {
+                e(self.b.select(u, None, any_lo, lsb_lo, z))?
+            } else {
+                let any_hi = e(self.b.i_not_equal(bt, None, hi, z))?;
+                let lsb_hi = find(self, hi)?;
+                let k32 = self.u(32);
+                let lsb_hi = e(self.b.i_add(u, None, lsb_hi, k32))?;
+                let upper = e(self.b.select(u, None, any_hi, lsb_hi, z))?;
+                e(self.b.select(u, None, any_lo, lsb_lo, upper))?
+            };
+            let first = self.in_window(k, in_window)?;
+            let (val, _) = self.lane_fetch(v, first)?;
+            self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
+            return Ok(val);
+        }
         if self.sg_waves {
             // Subgroup waves: the subgroup's first active invocation.
             self.b.capability(Capability::GroupNonUniformVote);
@@ -3962,6 +4011,11 @@ fn block_starts(code: &[Inst]) -> BTreeSet<u32> {
 }
 
 pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
+    translate_with(code, plan, spec, SgFrame::Exact32)
+}
+
+/// `translate` for a stage whose subgroups the device gives `frame` (`sgframe`).
+pub(crate) fn translate_with(code: &[Inst], plan: &Plan, spec: &Spec, frame: SgFrame) -> R<Output> {
     if code.is_empty() {
         return Err("empty program".into());
     }
@@ -4183,15 +4237,16 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         leader: None,
         known_active: crate::HashSet::default(),
         // (A wave64 pixel shader runs each subgroup as a wave of its own: [`waveor`].)
-        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks { waveor::or_reads(code) } else { HashMap::default() },
+        or_reads: if spec.stage == Stage::Fragment && spec.wave64 && !sg_waves && !wave_masks && frame == SgFrame::Exact32 { waveor::or_reads(code) } else { HashMap::default() },
         scalar_only: 0,
         unchecked_res: 0,
         cur_pc: 0,
         in_locs: 0,
         wave_masks,
         sg_waves,
-        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 == 0,
-        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % 32 != 0,
+        identity: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % u64::from(frame.lanes()) == 0,
+        identity_unproven: spec.lane_identity && spec.stage == Stage::Compute && !sg_waves && spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>() % u64::from(frame.lanes()) != 0,
+        frame,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -4220,6 +4275,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         rt_vsharp: None,
         consts64: HashMap::default(),
     };
+    sgframe::note_lane_modes(&mut tr);
     if let Some(why) = sg_why {
         tr.warn(format!("wave-aggregated appends left as they were ({why})"));
     }
@@ -5033,8 +5089,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     }
     if tr.identity_unproven && tr.uses_subgroup_ops() {
         tr.warn(format!(
-            "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
-            spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
+            "lane identity: a group of {} threads is not a whole number of {}-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
+            spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>(),
+            frame.lanes()
         ));
     }
     // The refusal function's subgroup operations (an elected lane, a broadcast, an OR over the lanes that name a refusal together) are correct

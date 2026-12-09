@@ -1822,7 +1822,9 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 None => {
                     let l = tr.operand(ins, v.src[1])?;
                     let lid = tr.lane()?;
-                    let k63 = tr.u(63);
+                    // (A wide subgroup's frame takes the guide's lane S1 % the wave size, 12.12; the 32-lane frame keeps its & 63.)
+                    let lane_mask = tr.guest_window().map_or(63, |k| k - 1);
+                    let k63 = tr.u(lane_mask);
                     let l = e(tr.b.bitwise_and(u, None, l, k63))?;
                     let here = e(tr.b.i_equal(bt, None, lid, l))?;
                     let old = tr.vreg(v.dst as u32)?;

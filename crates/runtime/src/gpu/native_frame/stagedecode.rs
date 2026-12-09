@@ -1681,7 +1681,9 @@ impl NativeStages {
         if let Some(found) = self.translations.get(&(code.hash, spec_hash)).and_then(|v| v.iter().find(|t| t.spec == spec)) {
             return Ok(found.clone());
         }
-        let out = translate::translate(&code.insts, plan, &spec).map_err(|e| {
+        // The guest's cross-lane code on the subgroup size this device gives the stage (`offer_modes::Modes::frame`).
+        let frame = crate::gpu::offer_modes::frame_of(spec.stage);
+        let out = translate::translate_in_frame(&code.insts, plan, &spec, frame).map_err(|e| {
             // A refusal of the formatted-buffer plan keeps its own name (`rdna::translate::fmtplan::refusal`); any other translator
             // error is `translate_failed`, its text noted once for each.
             use translate::fmtplan::refusal as fr;

@@ -66,14 +66,22 @@ impl BuildRow {
     }
 }
 
-/// Whether the program's group is a whole number of 32-lane subgroups, which its lane identity (`Spec::lane_identity`) is built on:
-/// the object is then made with a required subgroup size of 32 and full subgroups (Vulkan spec, VkPipelineShaderStageCreateFlagBits
-/// REQUIRE_FULL_SUBGROUPS, VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads
-/// (`T::identity`), a multiple of 32).
+/// The subgroup size a compute pipeline requires with full subgroups on this device (`Modes::compute_lanes`: 32 where the device can
+/// give it, else its smallest size from 32; 0 where it cannot require one).
+fn required_lanes() -> u32 {
+    crate::gpu::offer_modes::current().compute_lanes
+}
+
+/// Whether the program's group is a whole number of the required subgroups (32 lanes, or `Modes::compute_lanes` where the device can
+/// give only more), which its lane identity (`Spec::lane_identity`) is built on: the object is then made with that required subgroup
+/// size and full subgroups (Vulkan spec, VkPipelineShaderStageCreateFlagBits REQUIRE_FULL_SUBGROUPS,
+/// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo; the local size in X, one row of all the threads (`T::identity`), a multiple
+/// of the size). Where no size can be required the group is measured in 32 lanes, as the translation's identity is.
 fn whole_subgroups(program: &ComputeProgram) -> bool {
+    let lanes = u64::from(required_lanes().max(32));
     program.regs().map_or(false, |regs| {
         let threads: u64 = regs.num_thread.iter().map(|&x| u64::from((x & 0xFFFF).max(1))).product();
-        threads % 32 == 0
+        threads % lanes == 0
     })
 }
 
@@ -83,7 +91,7 @@ fn header(c: &runtime_vk::Ctx, program: &ComputeProgram) -> BinaryHeader {
         next_stage: 0,
         spirv_hash: program.cs.spirv_hash,
         bindings_hash: bindings_hash(program.flags, &program.bindings),
-        subgroup_size: if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) || (c.compute_full32 && whole_subgroups(program)) { 32 } else { 0 },
+        subgroup_size: if required_lanes() != 0 && whole_subgroups(program) { required_lanes() } else if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) { 32 } else { 0 },
         ps_facts: PsFacts::default(),
     }
 }
@@ -173,12 +181,12 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
         layout_generation: 0,
     };
     let whole = whole_subgroups(program);
-    if whole && !c.compute_full32 {
+    if whole && required_lanes() == 0 {
         destroy_layouts(c, set_layout, pipeline_layout);
         return Err(Refusal::new(refusal::LANE_IDENTITY_DEVICE));
     }
-    let full = whole && c.compute_full32;
-    let subgroup = (full || c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE)).then_some(32);
+    let full = whole && required_lanes() != 0;
+    let subgroup = if full { Some(required_lanes()) } else { c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32) };
     match unsafe { d.create_stage_full(&interface, vk::ShaderStageFlags::COMPUTE, vk::ShaderStageFlags::empty(), code_type, bytes, subgroup, full) } {
         Ok(shader) => Ok(ComputeObject {
             shader, set_layout, pipeline_layout, push: program.push, sgpr_pc: program.sgpr_pc, bindless, addresses,
@@ -238,10 +246,10 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
         return None;
     }
     let whole = whole_subgroups(program);
-    if whole && !c.compute_full32 {
+    if whole && required_lanes() == 0 {
         return None;
     }
-    let full = whole && c.compute_full32;
+    let full = whole && required_lanes() != 0;
     let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
     let sets = if bindless {
         vec![super::reuse::SetShape::table()]
@@ -254,7 +262,7 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
     let push: &[vk::PushConstantRange] = if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] };
     super::reuse::dri(c, &super::reuse::StageInput {
         stage: vk::ShaderStageFlags::COMPUTE.as_raw(), next_stage: 0, full,
-        subgroup: (full || c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE)).then_some(32), sets: &sets, push,
+        subgroup: if full { Some(required_lanes()) } else { c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32) }, sets: &sets, push,
     })
 }
 

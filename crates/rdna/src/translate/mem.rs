@@ -176,7 +176,9 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 tr.b.capability(Capability::GroupNonUniform);
                 let sg = e(tr.b.load(tr.t.u32, None, sgid, None, []))?;
                 let in_sg = tr.subgroup_lane()?;
-                let k32 = tr.u(32);
+                // The required subgroup size (`T::frame`): 32 lanes, or the wide size the pipeline requires (`sgframe`).
+                let r = tr.frame.lanes();
+                let k32 = tr.u(r);
                 let base = e(tr.b.i_mul(tr.t.u32, None, sg, k32))?;
                 let idx = e(tr.b.i_add(tr.t.u32, None, base, in_sg))?;
                 let [sx, sy, sz] = tr.spec.cs_local_size.map(|x| x.max(1));
@@ -6502,6 +6504,7 @@ fn gds(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
 /// (lane i of each quad reads lane offset[2i+1:2i]); otherwise lanes read
 /// lane ((id & and) | or) ^ xor within groups of 32.
 fn swizzle(tr: &mut T, ins: &Inst) -> R<()> {
+    tr.frame_site(ins.pc, "ds_swizzle_b32");
     let u = tr.t.u32;
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
@@ -6609,11 +6612,21 @@ fn swizzle_exact(tr: &mut T, ins: &Inst) -> R<()> {
     tr.exchange_site(ins, "ds_swizzle_b32");
     let off = ins.ds_offset0() | (ins.ds_offset1() << 8);
     let v = tr.vreg(ins.ds_data0() as u32)?;
-    let l = tr.subgroup_lane()?;
+    // The swizzle works inside a group of 32 lanes (`j |= i & 0x20`): in a wide subgroup the lane is the lane in its 32-lane window and
+    // the source lane is in that window too (`sgframe`); in the 32-lane frame the subgroup is the window.
+    let wide = tr.guest_window().is_some();
+    let s = tr.subgroup_lane()?;
+    let l = if wide {
+        let k31 = tr.u(31);
+        e(tr.b.bitwise_and(tr.t.u32, None, s, k31))?
+    } else {
+        s
+    };
     let Some(src) = swizzle_source(tr, off, l)? else {
         tr.warn(format!("{:#x}: ds_swizzle_b32 rotate with mask {:#x}: the guide's pseudocode and its examples disagree", ins.pc, off & 0x1F));
         return Ok(());
     };
+    let src = if wide { tr.in_window(32, src)? } else { src };
     let (r, _) = tr.lane_fetch_active(v, src)?;
     tr.set_vreg(ins.vdst() as u32, r)
 }
@@ -6645,7 +6658,11 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let idx = e(tr.b.bitwise_and(u, None, idx, k31))?;
     let v = tr.vreg(ins.ds_data0() as u32)?;
     let vd = ins.vdst() as u32;
+    // In a wide subgroup the 32 lanes of the permute are the lane's 32-lane window (`sgframe`): sources are `B | index`, ballots
+    // are read at the window's word.
+    let wide = tr.guest_window().is_some();
     if name == "ds_bpermute_b32" {
+        let idx = if wide { tr.in_window(32, idx)? } else { idx };
         let (r, _) = tr.lane_fetch_active(v, idx)?;
         return tr.set_vreg(vd, r);
     }
@@ -6655,7 +6672,11 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let lane = tr.subgroup_lane()?;
     let mut sources = {
         let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, act))?;
-        e(tr.b.composite_extract(u, None, b, [0]))?
+        if wide {
+            tr.window_mask(b, 32)?.0
+        } else {
+            e(tr.b.composite_extract(u, None, b, [0]))?
+        }
     };
     for bit in 0..5u32 {
         let kb = tr.u(bit);
@@ -6666,7 +6687,7 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
         let set = e(tr.b.i_not_equal(bt, None, ib, z))?;
         let c = e(tr.b.logical_and(bt, None, act, set))?;
         let b = e(tr.b.group_non_uniform_ballot(tr.t.v4u, None, sg, c))?;
-        let m = e(tr.b.composite_extract(u, None, b, [0]))?;
+        let m = if wide { tr.window_mask(b, 32)?.0 } else { e(tr.b.composite_extract(u, None, b, [0]))? };
         let nm = e(tr.b.not(u, None, m))?;
         let lb = e(tr.b.shift_right_logical(u, None, lane, kb))?;
         let lb = e(tr.b.bitwise_and(u, None, lb, one))?;
@@ -6679,6 +6700,7 @@ fn permute_exact(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     let msb = tr.glsl1(tr.t.i32, spirv::GlslStd450Op::FindUMsb, sources)?;
     let msb = tr.to_u(msb)?;
     let src = e(tr.b.select(u, None, any, msb, z))?;
+    let src = if wide { tr.in_window(32, src)? } else { src };
     let (x, _) = tr.lane_fetch(v, src)?;
     let r = e(tr.b.select(u, None, any, x, z))?;
     tr.set_vreg(vd, r)
@@ -6713,6 +6735,8 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
         if name == "ds_permute_b32" {
             tr.warn(format!("{:#x}: ds_permute_b32 approximated as a backward permute", ins.pc));
         }
+        tr.frame_site(ins.pc, name);
+        let l = if tr.guest_window().is_some() { tr.in_window(32, l)? } else { l };
         let (r, _) = tr.lane_fetch_active(v, l)?;
         return tr.set_vreg(vd, r);
     }

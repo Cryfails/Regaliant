@@ -11058,6 +11058,7 @@ impl Front {
             op::ACQUIRE_MEM | op::EVENT_WRITE => {
                 self.ops.push(Op::Barrier);
                 let ev = if opc == op::EVENT_WRITE { w(0) & 0x3F } else { 0x100 };
+                gc_note(self.queue, "barrier", ev as u64, &[]);
                 *self.stats.events.entry(ev).or_insert(0) += 1;
                 EVENTS[if ev == 0x100 { 64 } else { ev as usize & 63 }].fetch_add(1, Ordering::Relaxed);
             }

@@ -534,13 +534,19 @@ pub const REGS_MAGIC: &[u8; 8] = b"NFREGS1\0";
 const MAX_SPACE_DWORDS: usize = 1 << 20;
 const MAX_STACK: usize = 4096;
 
-/// A SET_PREDICATION still in force (as the old core keeps it).
+/// A SET_PREDICATION still in force, with every field of the packet: `op` (bits 18:16), `cond` (`pred_bool`, bit 8), `hint` (bit 12),
+/// `cont` (`continue_bit`, bit 31), the 16-byte-aligned address, and the fourth payload dword this title's command library writes
+/// (`count`, present when `has_count`). In `regs-<i>.bin` the `cond` word carries `cond | hint << 1 | cont << 2 | has_count << 3` (a
+/// file written before these fields held 0 or 1 there; its `count` is taken as present when nonzero, since it had no flag).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PredSeed {
     pub op: u32,
     pub cond: u32,
+    pub hint: u32,
+    pub cont: u32,
     pub addr: u64,
     pub count: u32,
+    pub has_count: bool,
 }
 
 /// One queue's command-processor state: the full register arrays, the fields a frame's packets read that earlier
@@ -580,7 +586,7 @@ pub fn encode_regs(seeds: &[(u32, RegSeed)]) -> Vec<u8> {
         let p = s.pred.unwrap_or_default();
         out.extend_from_slice(&(s.pred.is_some() as u32).to_le_bytes());
         out.extend_from_slice(&p.op.to_le_bytes());
-        out.extend_from_slice(&p.cond.to_le_bytes());
+        out.extend_from_slice(&(p.cond | p.hint << 1 | p.cont << 2 | (p.has_count as u32) << 3).to_le_bytes());
         out.extend_from_slice(&p.addr.to_le_bytes());
         out.extend_from_slice(&p.count.to_le_bytes());
         for w in s.ctx.iter().chain(&s.sh).chain(&s.uc) {
@@ -638,7 +644,8 @@ pub fn decode_regs(bytes: &[u8]) -> Result<Vec<(u32, RegSeed)>, String> {
         let (present, op, cond, addr, count) = (c.u32()?, c.u32()?, c.u32()?, c.u64()?, c.u32()?);
         s.pred = match present {
             0 => None,
-            1 => Some(PredSeed { op, cond, addr, count }),
+            1 if cond & !0xF != 0 => return Err(format!("regs file: predicate flags {cond:#x}")),
+            1 => Some(PredSeed { op, cond: cond & 1, hint: cond >> 1 & 1, cont: cond >> 2 & 1, addr, count, has_count: cond & 8 != 0 || count != 0 }),
             x => return Err(format!("regs file: predicate flag {x}")),
         };
         s.ctx = c.words(nc)?;
@@ -1110,7 +1117,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
             num_instances: 3,
             draw_indirect_base: 0x4_0040_0000,
             dispatch_indirect_base: 0x4_0050_0000,
-            pred: (k == 1).then_some(PredSeed { op: 2, cond: 1, addr: 0x4_0060_0000, count: 4 }),
+            pred: (k == 1).then_some(PredSeed { op: 2, cond: 1, hint: 1, cont: 1, addr: 0x4_0060_0000, count: 4, has_count: true }),
         };
         let seeds = vec![(crate::gpu::GFX, seed(0)), (0x50, seed(1))];
         let bytes = encode_regs(&seeds);

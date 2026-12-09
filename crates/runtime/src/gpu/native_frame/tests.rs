@@ -140,16 +140,16 @@ fn an_event_that_counts_occlusion_samples_is_named_with_its_type_and_every_other
     let names: Vec<(&str, u64)> = named.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     assert_eq!(
         names,
-        vec![("occlusion_event_unmodelled:0x15", 1), ("occlusion_event_unmodelled:0x38", 1), ("occlusion_event_unmodelled:0x39", 1), ("occlusion_event_unmodelled:0x3a", 1)]
+        vec![("occlusion_event_no_address:0x15", 1), ("occlusion_event_unmodelled:0x15", 1), ("occlusion_event_unmodelled:0x38", 1), ("occlusion_event_unmodelled:0x39", 1), ("occlusion_event_unmodelled:0x3a", 1)]
     );
     assert_eq!(rig.counts().events, 4);
     // The types the walk crosses or times, and the types either side of the named ones.
     let mut other = Rig::new();
-    for event in [0x04u32, 0x07, 0x0F, 0x10, 0x14, 0x16, 0x1E, 0x28, 0x2F, 0x30, 0x37, 0x3B] {
+    for event in [0x04u32, 0x07, 0x0F, 0x10, 0x14, 0x16, 0x1D, 0x1F, 0x28, 0x2F, 0x30, 0x37, 0x3B] {
         other.run(&pkt(op::EVENT_WRITE, &[event | 4 << 8]));
     }
     assert!(other.reader.skips.is_empty(), "{:?}", other.reader.skips);
-    assert_eq!(other.counts().events, 12);
+    assert_eq!(other.counts().events, 13);
 }
 
 #[test]
@@ -605,6 +605,140 @@ fn native_frame_predicated_draws_are_counted_and_named() {
     rig.run(&cat(&[draw.clone(), pkt(op::SET_PREDICATION, &[1 << 16, lo(BASE), hi(BASE), 4]), draw]));
     assert_eq!(rig.counts().draws, 2);
     assert_eq!(rig.skip(name::PREDICATION_NOT_APPLIED), 1, "only the draw after SET_PREDICATION");
+}
+
+fn named_skips(rig: &Rig) -> Vec<(String, u64)> {
+    let mut named = std::collections::BTreeMap::new();
+    rig.reader.skips.add_into(&mut named);
+    named.into_iter().collect()
+}
+
+fn predicated(mut p: Vec<u32>) -> Vec<u32> {
+    p[0] |= 1;
+    p
+}
+
+/// A SET_PREDICATION in force names every packet that carries the predicate bit and is not a draw or a dispatch, with its opcode; the same
+/// packet without the bit, or with no SET_PREDICATION in force, is not named; the draws and dispatches are named as before.
+#[test]
+fn a_predicated_packet_that_is_not_a_draw_or_dispatch_is_named_with_its_opcode_and_the_unpredicated_form_is_not() {
+    let set = pkt(op::SET_PREDICATION, &[1 << 16, lo(BASE), hi(BASE), 4]);
+    let others = || vec![pkt(op::SET_CONTEXT_REG, &[0x10, 0xAAAA]), pkt(op::WRITE_DATA, &[5 << 8, lo(BASE + 0x8_0000), hi(BASE + 0x8_0000), 7]), pkt(op::EVENT_WRITE, &[0x04 | 4 << 8])];
+    let mut on = Rig::new();
+    let mut parts = vec![set.clone()];
+    parts.extend(others().into_iter().map(predicated));
+    parts.push(predicated(pkt(op::DRAW_INDEX_AUTO, &[3, 0])));
+    on.run(&cat(&parts));
+    assert_eq!(
+        named_skips(&on),
+        vec![
+            // (sorted by name: 0x37 WRITE_DATA, 0x46 EVENT_WRITE, 0x69 SET_CONTEXT_REG)
+            (format!("predicated_packet_unmodelled:{:#04x}", op::WRITE_DATA), 1),
+            (format!("predicated_packet_unmodelled:{:#04x}", op::EVENT_WRITE), 1),
+            (format!("predicated_packet_unmodelled:{:#04x}", op::SET_CONTEXT_REG), 1),
+            ("predication_not_applied".to_string(), 1),
+        ]
+    );
+    // The same packets without the predicate bit, and the predicated ones with no SET_PREDICATION: nothing named.
+    let mut plain = Rig::new();
+    let mut parts = vec![set];
+    parts.extend(others());
+    plain.run(&cat(&parts));
+    assert!(plain.reader.skips.is_empty(), "{:?}", plain.reader.skips);
+    let mut none = Rig::new();
+    none.run(&cat(&others().into_iter().map(predicated).collect::<Vec<_>>()));
+    assert!(none.reader.skips.is_empty(), "{:?}", none.reader.skips);
+    // A cleared predication (operation 0) is no predication.
+    let mut cleared = Rig::new();
+    cleared.run(&cat(&[pkt(op::SET_PREDICATION, &[1 << 16, lo(BASE), hi(BASE), 4]), pkt(op::SET_PREDICATION, &[0, 0, 0, 0]), predicated(pkt(op::SET_CONTEXT_REG, &[0x10, 1]))]));
+    assert!(cleared.reader.skips.is_empty(), "{:?}", cleared.reader.skips);
+}
+
+/// PAL `VGT_EVENT_TYPE` `SAMPLE_PIPELINESTAT` (0x1e) is named; the event types either side of it are not.
+#[test]
+fn a_pipeline_statistics_event_is_named_and_its_neighbours_are_not() {
+    let mut rig = Rig::new();
+    rig.run(&pkt(op::EVENT_WRITE, &[0x1E | 2 << 8, lo(BASE + 0x8_0000), hi(BASE + 0x8_0000)]));
+    assert_eq!(named_skips(&rig), vec![("pipeline_stat_event_unmodelled".to_string(), 1)]);
+    let mut other = Rig::new();
+    other.run(&cat(&[pkt(op::EVENT_WRITE, &[0x1D | 2 << 8]), pkt(op::EVENT_WRITE, &[0x1F | 2 << 8])]));
+    assert!(other.reader.skips.is_empty(), "{:?}", other.reader.skips);
+}
+
+/// An index-1 dump (ZPASS_DONE 0x15, PIXEL_PIPE_STAT_DUMP 0x39) with fewer than 3 payload dwords has no address and is named; with its
+/// address words it is not (it is still `occlusion_event_unmodelled`); another event index is not named for the missing address.
+#[test]
+fn an_index_1_occlusion_dump_without_its_address_words_is_named() {
+    let at = BASE + 0x8_0000;
+    for event in [0x15u32, 0x39] {
+        let mut bare = Rig::new();
+        bare.run(&pkt(op::EVENT_WRITE, &[event | 1 << 8]));
+        assert_eq!(bare.skip(name::OCCLUSION_EVENT_NO_ADDRESS), 1, "{event:#x}");
+        let mut short = Rig::new();
+        short.run(&pkt(op::EVENT_WRITE, &[event | 1 << 8, lo(at)]));
+        assert_eq!(short.skip(name::OCCLUSION_EVENT_NO_ADDRESS), 1, "{event:#x}");
+        let mut full = Rig::new();
+        full.run(&pkt(op::EVENT_WRITE, &[event | 1 << 8, lo(at), hi(at)]));
+        assert_eq!(full.skip(name::OCCLUSION_EVENT_NO_ADDRESS), 0, "{event:#x}");
+        assert_eq!(full.skip(name::OCCLUSION_EVENT_UNMODELLED), 1);
+        let mut other = Rig::new();
+        other.run(&pkt(op::EVENT_WRITE, &[event | 2 << 8]));
+        assert_eq!(other.skip(name::OCCLUSION_EVENT_NO_ADDRESS), 0, "{event:#x}");
+    }
+}
+
+/// SET_PREDICATION keeps every field (operation, `pred_bool`, `hint`, `continue_bit`, address, the fourth dword) and names a value with
+/// no rule; a packet with every field in range is not named.
+#[test]
+fn set_predication_keeps_every_field_and_a_value_with_no_rule_is_named() {
+    let ctl = |op: u32, cond: u32, hint: u32, cont: u32| op << 16 | cond << 8 | hint << 12 | cont << 31;
+    let at = BASE + 0x1230;
+    let mut rig = Rig::new();
+    rig.run(&pkt(op::SET_PREDICATION, &[ctl(3, 1, 1, 1), lo(at & !0xF), hi(at), 9]));
+    let p = rig.reader.pred.unwrap();
+    assert_eq!((p.op, p.cond, p.hint, p.cont, p.addr, p.count, p.has_count), (3, 1, 1, 1, at & !0xF, 9, true));
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    // The state a seed carries is the same state (the packet's three-dword form has no fourth dword).
+    let mut three = Rig::new();
+    three.run(&pkt(op::SET_PREDICATION, &[ctl(4, 0, 0, 0), lo(at & !0xF), hi(at)]));
+    let p = three.reader.pred.unwrap();
+    assert_eq!((p.op, p.cond, p.hint, p.cont, p.count, p.has_count), (4, 0, 0, 0, 0, false));
+    assert!(three.reader.skips.is_empty(), "{:?}", three.reader.skips);
+    let seeded = three.reader.state();
+    assert_eq!(seeded.pred, three.reader.pred);
+    // Every operation 0 to 4 is in range; 5 to 7, a control bit outside the fields, a missing address and an unaligned one are named.
+    for (words, field) in [
+        (vec![ctl(5, 1, 0, 0), lo(at & !0xF), hi(at), 0], 2),
+        (vec![ctl(7, 1, 0, 0), lo(at & !0xF), hi(at), 0], 2),
+        (vec![ctl(2, 1, 0, 0) | 1 << 20, lo(at & !0xF), hi(at), 0], 1),
+        (vec![ctl(2, 1, 0, 0) | 1, lo(at & !0xF), hi(at), 0], 1),
+        (vec![ctl(2, 1, 0, 0)], 3),
+        (vec![ctl(2, 1, 0, 0), lo(at | 4), hi(at), 0], 4),
+    ] {
+        let mut bad = Rig::new();
+        bad.run(&pkt(op::SET_PREDICATION, &words));
+        assert_eq!(named_skips(&bad), vec![(format!("predication_field_unmodelled:{field}"), 1)], "{words:x?}");
+    }
+    for o in 0..=4u32 {
+        let mut ok = Rig::new();
+        ok.run(&pkt(op::SET_PREDICATION, &[ctl(o, 0, 0, 0), lo(at & !0xF), hi(at), 0]));
+        assert!(ok.reader.skips.is_empty(), "op {o}");
+    }
+}
+
+/// A frame with none of these packets records exactly the same commands and names nothing new: draws, dispatches, ordinary events and
+/// state packets with no SET_PREDICATION in force.
+#[test]
+fn a_stream_with_no_predication_and_no_such_event_names_nothing_and_counts_as_before() {
+    let mut rig = Rig::new();
+    rig.run(&cat(&[
+        pkt(op::SET_CONTEXT_REG, &[0x10, 1]),
+        pkt(op::EVENT_WRITE, &[0x04 | 4 << 8]),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        predicated(pkt(op::DRAW_INDEX_AUTO, &[3, 0])),
+    ]));
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    assert_eq!((rig.counts().draws, rig.counts().events), (2, 1));
 }
 
 #[test]

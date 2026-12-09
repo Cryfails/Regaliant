@@ -132,6 +132,416 @@ const DB_ALPHA_TO_MASK: u32 = ctx_addr(0x02dc);
 /// 0xC000 in `nvd.h`): dword index 0x242 of the UCONFIG file; the rect-list value is 0x11 (as `fromsave` has it).
 const VGT_PRIMITIVE_TYPE: usize = 0x242;
 
+// ---------------------------------------------------------------------------------------------
+// Stage interface registers (coverage round R8)
+// ---------------------------------------------------------------------------------------------
+//
+// The registers the draw lane's two stages are launched with besides the program and its user data: SPI_PS_INPUT_*,
+// SPI_PS_IN_CONTROL, SPI_VS_OUT_CONFIG, SPI_INTERP_CONTROL_0, SPI_BARYC_CNTL, the SPI_SHADER_*_FORMAT registers, the stages'
+// SPI_SHADER_PGM_RSRC1..4, REQ_CTRL and USER_ACCUM registers. `FIELDS` is the one table of what the native decode does with
+// each field (one entry per coverage row, `row`); `Rule` says which:
+//
+// * `Only(values)`: the decode takes exactly these values of the field; any other value is refused by name (`refusal`, a
+//   `stage_prepare_failed` detail) before the stage is prepared. Where the decode reads the field itself (OFFSET, NUM_INTERP,
+//   the COL_FORMAT nibbles, TRAP_PRESENT), the list is what that code takes. Where it does not, the values are the one value
+//   (or two) every command stream of the seven saved frames writes: no saved source (Mesa `gfx103.json`, Linux
+//   `gc_10_3_0_sh_mask.h`) gives these fields more than a name, and AMD's RDNA 2 ISA (section 3.12, "Initial Wave State")
+//   lists the state a wave starts with: the MODE register's round, denorm, debug and dx10_clamp from RSRC1, EXCP_EN from RSRC2,
+//   and the SGPRs the RSRC2 enables load. A value outside the list is a state the engine has no translation for.
+// * `Any`: no value changes anything a program can read. RSRC1's VGPRS and SGPRS, the CU masks, wave limits, request
+//   throttling, accumulation weights and late-allocation limits only size and place the hardware's waves; ISA section 3.12
+//   gives the complete initial state of a wave and none of these is in it. SPI_TMPRING_SIZE sizes the scratch ring, which a
+//   stage reads only with SCRATCH_EN (ISA 3.12.2), and SCRATCH_EN is `Only(0)`. VS_EXPORT_COUNT and PRIM_EXPORT_COUNT size the
+//   parameter cache for the exports the vertex program's own `exp` instructions make.
+// * `Gated`: a register of a stage the draw lane does not run (the legacy VS, GS_VS, HS and LS programs). It is never read;
+//   the stage runs only when VGT_SHADER_STAGES_EN names it, and a draw that does (or has no NGG, PRIMGEN_EN clear) is refused
+//   as `legacy_stage_enabled` (Mesa `gfx103.json` enums VGT_STAGES_*_EN; the NGG vertex stage uses the ES and GS registers).
+// * `FollowAddr`: SPI_PS_INPUT_ENA must equal SPI_PS_INPUT_ADDR, the word the translation lays the pixel VGPRs out by.
+//
+// Cost per draw: `pixel_spec` reads six registers and tests them against a mask and value each (one compare per register),
+// eight COL_FORMAT nibbles, and one AND and compare per interpolant; `vertex_spec` reads six registers and one gate word.
+// About forty ALU operations; no allocation, no GPU work.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sp {
+    Ctx,
+    Sh,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Rule {
+    Any,
+    Gated,
+    FollowAddr,
+    Only(&'static [u32]),
+}
+
+/// One field of a stage interface register: the coverage row it closes, where it is (`addr`: the register's byte address,
+/// `inst` registers `stride` bytes apart), its bits, what the decode does with it, and the refusal name for a value it does not take.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct Fld {
+    row: &'static str,
+    sp: Sp,
+    addr: u32,
+    lo: u8,
+    w: u8,
+    inst: u8,
+    stride: u8,
+    rule: Rule,
+    refusal: &'static str,
+}
+
+const UP_TO_32: [u32; 33] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+const UP_TO_9: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+/// SPI_PS_INPUT_CNTL_0 (`mmSPI_PS_INPUT_CNTL_0` 0x0191, Linux `gc_10_3_0_offset.h`), SPI_PS_INPUT_ENA 0x286CC, SPI_INTERP_CONTROL_0
+/// 0x286D4, SPI_BARYC_CNTL 0x286E0 and the three export formats, as Mesa `gfx103.json` `register_mappings` has them. The stage
+/// registers the decode already reads (`SPI_PS_IN_CONTROL`, `SPI_PS_INPUT_ADDR`, `SPI_SHADER_COL_FORMAT`, `*_RSRC2`) are above.
+const SPI_PS_INPUT_ENA: u32 = ctx_addr(0x01b3);
+const SPI_VS_OUT_CONFIG: u32 = ctx_addr(0x01b1);
+const VGT_STAGES_LEGACY: u32 = 0xFF;
+const VGT_STAGES_PRIMGEN_EN: u32 = 1 << 13;
+/// The refusal of a draw whose VGT_SHADER_STAGES_EN names a stage the draw lane does not run, or has no NGG.
+const LEGACY_STAGE_ENABLED: &str = "legacy_stage_enabled";
+
+/// The fields of the round, by coverage row.
+static FIELDS: &[Fld] = &[
+    Fld { row: "ctx-0300", sp: Sp::Ctx, addr: 0x28644, lo: 0, w: 6, inst: 20, stride: 4, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
+    Fld { row: "ctx-0303", sp: Sp::Ctx, addr: 0x28644, lo: 11, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0304", sp: Sp::Ctx, addr: 0x28644, lo: 13, w: 4, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0305", sp: Sp::Ctx, addr: 0x28644, lo: 17, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0306", sp: Sp::Ctx, addr: 0x28644, lo: 18, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0307", sp: Sp::Ctx, addr: 0x28644, lo: 19, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0308", sp: Sp::Ctx, addr: 0x28644, lo: 20, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0309", sp: Sp::Ctx, addr: 0x28644, lo: 21, w: 2, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0310", sp: Sp::Ctx, addr: 0x28644, lo: 23, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0311", sp: Sp::Ctx, addr: 0x28644, lo: 24, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0312", sp: Sp::Ctx, addr: 0x28644, lo: 25, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0313", sp: Sp::Ctx, addr: 0x28694, lo: 0, w: 6, inst: 12, stride: 4, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
+    Fld { row: "ctx-0316", sp: Sp::Ctx, addr: 0x28694, lo: 11, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0317", sp: Sp::Ctx, addr: 0x28694, lo: 18, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0318", sp: Sp::Ctx, addr: 0x28694, lo: 19, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0319", sp: Sp::Ctx, addr: 0x28694, lo: 20, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0320", sp: Sp::Ctx, addr: 0x28694, lo: 21, w: 2, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0323", sp: Sp::Ctx, addr: 0x286C4, lo: 1, w: 5, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0324", sp: Sp::Ctx, addr: 0x286C4, lo: 6, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_vs_out_config" },
+    Fld { row: "ctx-0325", sp: Sp::Ctx, addr: 0x286C4, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0, 1]), refusal: "spi_vs_out_config" },
+    Fld { row: "ctx-0326", sp: Sp::Ctx, addr: 0x286C4, lo: 8, w: 5, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0327", sp: Sp::Ctx, addr: 0x286CC, lo: 0, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0328", sp: Sp::Ctx, addr: 0x286CC, lo: 1, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0329", sp: Sp::Ctx, addr: 0x286CC, lo: 2, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0330", sp: Sp::Ctx, addr: 0x286CC, lo: 3, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0331", sp: Sp::Ctx, addr: 0x286CC, lo: 4, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0332", sp: Sp::Ctx, addr: 0x286CC, lo: 5, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0333", sp: Sp::Ctx, addr: 0x286CC, lo: 6, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0334", sp: Sp::Ctx, addr: 0x286CC, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0335", sp: Sp::Ctx, addr: 0x286CC, lo: 8, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0336", sp: Sp::Ctx, addr: 0x286CC, lo: 9, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0337", sp: Sp::Ctx, addr: 0x286CC, lo: 10, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0338", sp: Sp::Ctx, addr: 0x286CC, lo: 11, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0339", sp: Sp::Ctx, addr: 0x286CC, lo: 12, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0340", sp: Sp::Ctx, addr: 0x286CC, lo: 13, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0341", sp: Sp::Ctx, addr: 0x286CC, lo: 14, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0342", sp: Sp::Ctx, addr: 0x286CC, lo: 15, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0346", sp: Sp::Ctx, addr: 0x286D0, lo: 3, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0350", sp: Sp::Ctx, addr: 0x286D0, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0356", sp: Sp::Ctx, addr: 0x286D0, lo: 13, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0358", sp: Sp::Ctx, addr: 0x286D0, lo: 15, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0359", sp: Sp::Ctx, addr: 0x286D4, lo: 0, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[1]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0360", sp: Sp::Ctx, addr: 0x286D4, lo: 1, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0361", sp: Sp::Ctx, addr: 0x286D4, lo: 2, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0362", sp: Sp::Ctx, addr: 0x286D4, lo: 5, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0363", sp: Sp::Ctx, addr: 0x286D4, lo: 8, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0364", sp: Sp::Ctx, addr: 0x286D4, lo: 11, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0365", sp: Sp::Ctx, addr: 0x286D4, lo: 14, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0366", sp: Sp::Ctx, addr: 0x286D8, lo: 0, w: 6, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_32), refusal: "ps_in_control_count" },
+    Fld { row: "ctx-0367", sp: Sp::Ctx, addr: 0x286D8, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0372", sp: Sp::Ctx, addr: 0x286E0, lo: 0, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0373", sp: Sp::Ctx, addr: 0x286E0, lo: 4, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0374", sp: Sp::Ctx, addr: 0x286E0, lo: 8, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0375", sp: Sp::Ctx, addr: 0x286E0, lo: 12, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0376", sp: Sp::Ctx, addr: 0x286E0, lo: 16, w: 2, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0377", sp: Sp::Ctx, addr: 0x286E0, lo: 20, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0378", sp: Sp::Ctx, addr: 0x286E0, lo: 24, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[1]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0379", sp: Sp::Ctx, addr: 0x286E8, lo: 0, w: 12, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0380", sp: Sp::Ctx, addr: 0x286E8, lo: 12, w: 13, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0381", sp: Sp::Ctx, addr: 0x28708, lo: 0, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[1]), refusal: "spi_idx_format" },
+    Fld { row: "ctx-0382", sp: Sp::Ctx, addr: 0x2870C, lo: 0, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[4]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0383", sp: Sp::Ctx, addr: 0x2870C, lo: 4, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0384", sp: Sp::Ctx, addr: 0x2870C, lo: 8, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0385", sp: Sp::Ctx, addr: 0x2870C, lo: 12, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0386", sp: Sp::Ctx, addr: 0x2870C, lo: 16, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0388", sp: Sp::Ctx, addr: 0x28714, lo: 0, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0389", sp: Sp::Ctx, addr: 0x28714, lo: 4, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0390", sp: Sp::Ctx, addr: 0x28714, lo: 8, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0391", sp: Sp::Ctx, addr: 0x28714, lo: 12, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0392", sp: Sp::Ctx, addr: 0x28714, lo: 16, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0393", sp: Sp::Ctx, addr: 0x28714, lo: 20, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0394", sp: Sp::Ctx, addr: 0x28714, lo: 24, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0395", sp: Sp::Ctx, addr: 0x28714, lo: 28, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "sh-0002", sp: Sp::Sh, addr: 0xB004, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0004", sp: Sp::Sh, addr: 0xB01C, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0005", sp: Sp::Sh, addr: 0xB01C, lo: 22, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0006", sp: Sp::Sh, addr: 0xB01C, lo: 16, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0009", sp: Sp::Sh, addr: 0xB028, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0010", sp: Sp::Sh, addr: 0xB028, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0011", sp: Sp::Sh, addr: 0xB028, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[192]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0012", sp: Sp::Sh, addr: 0xB028, lo: 29, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0013", sp: Sp::Sh, addr: 0xB028, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0014", sp: Sp::Sh, addr: 0xB028, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0015", sp: Sp::Sh, addr: 0xB028, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0016", sp: Sp::Sh, addr: 0xB028, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0017", sp: Sp::Sh, addr: 0xB028, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0018", sp: Sp::Sh, addr: 0xB028, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0019", sp: Sp::Sh, addr: 0xB028, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0030", sp: Sp::Sh, addr: 0xB02C, lo: 7, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0032", sp: Sp::Sh, addr: 0xB0C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0033", sp: Sp::Sh, addr: 0xB0C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0034", sp: Sp::Sh, addr: 0xB0C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0035", sp: Sp::Sh, addr: 0xB0C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0036", sp: Sp::Sh, addr: 0xB0C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0037", sp: Sp::Sh, addr: 0xB0C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0038", sp: Sp::Sh, addr: 0xB0C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0039", sp: Sp::Sh, addr: 0xB0C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0040", sp: Sp::Sh, addr: 0xB0C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0041", sp: Sp::Sh, addr: 0xB104, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0043", sp: Sp::Sh, addr: 0xB118, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0044", sp: Sp::Sh, addr: 0xB118, lo: 22, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0045", sp: Sp::Sh, addr: 0xB118, lo: 16, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0046", sp: Sp::Sh, addr: 0xB11C, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0048", sp: Sp::Sh, addr: 0xB124, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0049", sp: Sp::Sh, addr: 0xB128, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0050", sp: Sp::Sh, addr: 0xB128, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0051", sp: Sp::Sh, addr: 0xB128, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0052", sp: Sp::Sh, addr: 0xB128, lo: 31, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0053", sp: Sp::Sh, addr: 0xB128, lo: 28, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0054", sp: Sp::Sh, addr: 0xB128, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0055", sp: Sp::Sh, addr: 0xB128, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0056", sp: Sp::Sh, addr: 0xB128, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0057", sp: Sp::Sh, addr: 0xB128, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0058", sp: Sp::Sh, addr: 0xB128, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0059", sp: Sp::Sh, addr: 0xB128, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0060", sp: Sp::Sh, addr: 0xB128, lo: 24, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0061", sp: Sp::Sh, addr: 0xB12C, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0062", sp: Sp::Sh, addr: 0xB12C, lo: 13, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0063", sp: Sp::Sh, addr: 0xB12C, lo: 7, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0064", sp: Sp::Sh, addr: 0xB12C, lo: 22, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0065", sp: Sp::Sh, addr: 0xB12C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0066", sp: Sp::Sh, addr: 0xB12C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0067", sp: Sp::Sh, addr: 0xB12C, lo: 8, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0068", sp: Sp::Sh, addr: 0xB12C, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0069", sp: Sp::Sh, addr: 0xB12C, lo: 10, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0070", sp: Sp::Sh, addr: 0xB12C, lo: 11, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0071", sp: Sp::Sh, addr: 0xB12C, lo: 12, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0072", sp: Sp::Sh, addr: 0xB12C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0073", sp: Sp::Sh, addr: 0xB12C, lo: 1, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0074", sp: Sp::Sh, addr: 0xB12C, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0076", sp: Sp::Sh, addr: 0xB1C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0077", sp: Sp::Sh, addr: 0xB1C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0078", sp: Sp::Sh, addr: 0xB1C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0079", sp: Sp::Sh, addr: 0xB1C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0080", sp: Sp::Sh, addr: 0xB1C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0081", sp: Sp::Sh, addr: 0xB1C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0082", sp: Sp::Sh, addr: 0xB1C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0083", sp: Sp::Sh, addr: 0xB1C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0084", sp: Sp::Sh, addr: 0xB1C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0085", sp: Sp::Sh, addr: 0xB1EC, lo: 7, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0086", sp: Sp::Sh, addr: 0xB1EC, lo: 19, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0087", sp: Sp::Sh, addr: 0xB1EC, lo: 18, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0088", sp: Sp::Sh, addr: 0xB1EC, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0089", sp: Sp::Sh, addr: 0xB1EC, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0090", sp: Sp::Sh, addr: 0xB1EC, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0091", sp: Sp::Sh, addr: 0xB1EC, lo: 1, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0092", sp: Sp::Sh, addr: 0xB1EC, lo: 28, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0093", sp: Sp::Sh, addr: 0xB1EC, lo: 16, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0095", sp: Sp::Sh, addr: 0xB204, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0096", sp: Sp::Sh, addr: 0xB204, lo: 16, w: 7, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0100", sp: Sp::Sh, addr: 0xB214, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0101", sp: Sp::Sh, addr: 0xB21C, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0102", sp: Sp::Sh, addr: 0xB21C, lo: 26, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0103", sp: Sp::Sh, addr: 0xB21C, lo: 22, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0104", sp: Sp::Sh, addr: 0xB21C, lo: 16, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[192]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0110", sp: Sp::Sh, addr: 0xB228, lo: 31, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0111", sp: Sp::Sh, addr: 0xB228, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0112", sp: Sp::Sh, addr: 0xB228, lo: 29, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0113", sp: Sp::Sh, addr: 0xB228, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0114", sp: Sp::Sh, addr: 0xB228, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0115", sp: Sp::Sh, addr: 0xB228, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0116", sp: Sp::Sh, addr: 0xB228, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0119", sp: Sp::Sh, addr: 0xB228, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0122", sp: Sp::Sh, addr: 0xB22C, lo: 19, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0123", sp: Sp::Sh, addr: 0xB22C, lo: 18, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0124", sp: Sp::Sh, addr: 0xB22C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0125", sp: Sp::Sh, addr: 0xB22C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0126", sp: Sp::Sh, addr: 0xB22C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0130", sp: Sp::Sh, addr: 0xB2C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0131", sp: Sp::Sh, addr: 0xB2C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0132", sp: Sp::Sh, addr: 0xB2C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0133", sp: Sp::Sh, addr: 0xB2C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0134", sp: Sp::Sh, addr: 0xB2C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0135", sp: Sp::Sh, addr: 0xB2C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0136", sp: Sp::Sh, addr: 0xB2C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0137", sp: Sp::Sh, addr: 0xB2C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0138", sp: Sp::Sh, addr: 0xB2C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0142", sp: Sp::Sh, addr: 0xB404, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0146", sp: Sp::Sh, addr: 0xB414, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0147", sp: Sp::Sh, addr: 0xB41C, lo: 16, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0148", sp: Sp::Sh, addr: 0xB41C, lo: 10, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0149", sp: Sp::Sh, addr: 0xB41C, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0150", sp: Sp::Sh, addr: 0xB41C, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0152", sp: Sp::Sh, addr: 0xB424, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0153", sp: Sp::Sh, addr: 0xB428, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0154", sp: Sp::Sh, addr: 0xB428, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0155", sp: Sp::Sh, addr: 0xB428, lo: 30, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0156", sp: Sp::Sh, addr: 0xB428, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0157", sp: Sp::Sh, addr: 0xB428, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0158", sp: Sp::Sh, addr: 0xB428, lo: 28, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0159", sp: Sp::Sh, addr: 0xB428, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0160", sp: Sp::Sh, addr: 0xB428, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0161", sp: Sp::Sh, addr: 0xB428, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0162", sp: Sp::Sh, addr: 0xB428, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0163", sp: Sp::Sh, addr: 0xB428, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0164", sp: Sp::Sh, addr: 0xB428, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0165", sp: Sp::Sh, addr: 0xB42C, lo: 9, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0166", sp: Sp::Sh, addr: 0xB42C, lo: 18, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0167", sp: Sp::Sh, addr: 0xB42C, lo: 7, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0168", sp: Sp::Sh, addr: 0xB42C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0169", sp: Sp::Sh, addr: 0xB42C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0170", sp: Sp::Sh, addr: 0xB42C, lo: 8, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0171", sp: Sp::Sh, addr: 0xB42C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0172", sp: Sp::Sh, addr: 0xB42C, lo: 1, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0173", sp: Sp::Sh, addr: 0xB42C, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0175", sp: Sp::Sh, addr: 0xB4C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0176", sp: Sp::Sh, addr: 0xB4C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0177", sp: Sp::Sh, addr: 0xB4C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0178", sp: Sp::Sh, addr: 0xB4C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0179", sp: Sp::Sh, addr: 0xB4C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0180", sp: Sp::Sh, addr: 0xB4C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0181", sp: Sp::Sh, addr: 0xB4C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0182", sp: Sp::Sh, addr: 0xB4C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0183", sp: Sp::Sh, addr: 0xB4C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0185", sp: Sp::Sh, addr: 0xB524, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+];
+
+/// A register read by space: context by byte address, SH by byte address from 0xB000.
+fn iface_read(regs: &Regs, sp: Sp, addr: u32) -> u32 {
+    match sp {
+        Sp::Ctx => targets::ctx(regs, addr),
+        Sp::Sh => sh(regs, (addr - 0xB000) / 4),
+    }
+}
+
+/// A register's fields that must be one value: `(value & mask) == value_wanted` or the draw is refused as `refusal`.
+struct Pin {
+    sp: Sp,
+    addr: u32,
+    mask: u32,
+    want: u32,
+    refusal: &'static str,
+}
+
+/// A field that may be one of a few values.
+struct Choice {
+    sp: Sp,
+    addr: u32,
+    lo: u8,
+    mask: u32,
+    values: &'static [u32],
+    refusal: &'static str,
+}
+
+/// `FIELDS` folded once into what each stage checks per draw.
+#[derive(Default)]
+struct Folded {
+    pixel: Vec<Pin>,
+    pixel_choices: Vec<Choice>,
+    vertex: Vec<Pin>,
+    vertex_choices: Vec<Choice>,
+    /// The SPI_PS_INPUT_CNTL bits no field takes beyond OFFSET: every interpolant's word.
+    cntl_mask: u32,
+}
+
+/// Whether a field is checked by the vertex stage's decode (the NGG stage's registers and the vertex-side SPI registers).
+fn vertex_side(f: &Fld) -> bool {
+    f.refusal.starts_with("ngg_") || f.sp == Sp::Ctx && matches!(f.addr, 0x286C4 | 0x28708 | 0x2870C)
+}
+
+fn folded() -> &'static Folded {
+    static FOLDED: std::sync::OnceLock<Folded> = std::sync::OnceLock::new();
+    FOLDED.get_or_init(|| {
+        let mut out = Folded::default();
+        for f in FIELDS {
+            let Rule::Only(values) = f.rule else { continue };
+            let mask = ((1u64 << f.w) - 1) as u32;
+            // Fields the decode reads itself: the interpolant offset and count, the colour format nibbles.
+            if matches!(f.refusal, "ps_input_offset" | "ps_in_control_count" | "spi_col_format") {
+                continue;
+            }
+            if f.refusal == "ps_input_control_bits" {
+                out.cntl_mask |= mask << f.lo;
+                continue;
+            }
+            // A field whose list is every value it can hold takes anything.
+            if values.len() as u64 == 1u64 << f.w {
+                continue;
+            }
+            let vertex = vertex_side(f);
+            if values.len() == 1 {
+                let (pins, sp, addr) = if vertex { (&mut out.vertex, f.sp, f.addr) } else { (&mut out.pixel, f.sp, f.addr) };
+                match pins.iter_mut().find(|p| p.sp == sp && p.addr == addr && p.refusal == f.refusal) {
+                    Some(p) => {
+                        p.mask |= mask << f.lo;
+                        p.want |= values[0] << f.lo;
+                    }
+                    None => pins.push(Pin { sp, addr, mask: mask << f.lo, want: values[0] << f.lo, refusal: f.refusal }),
+                }
+            } else {
+                let c = Choice { sp: f.sp, addr: f.addr, lo: f.lo, mask, values, refusal: f.refusal };
+                if vertex { out.vertex_choices.push(c) } else { out.pixel_choices.push(c) }
+            }
+        }
+        out
+    })
+}
+
+/// The first register of `pins` and `choices` whose value is not the one the decode takes, as its refusal name.
+fn iface_refusal(regs: &Regs, pins: &[Pin], choices: &[Choice]) -> Option<&'static str> {
+    for p in pins {
+        if iface_read(regs, p.sp, p.addr) & p.mask != p.want {
+            return Some(p.refusal);
+        }
+    }
+    for c in choices {
+        if !c.values.contains(&((iface_read(regs, c.sp, c.addr) >> c.lo) & c.mask)) {
+            return Some(c.refusal);
+        }
+    }
+    None
+}
+
+
 /// `s_endpgm`: SOPP opcode 1 with simm16 0 (RDNA 2 instruction set, SOPP encoding).
 const END_PGM: u32 = 0xBF81_0000;
 
@@ -1355,8 +1765,16 @@ impl NativeStages {
     }
 
     /// The translator's spec of the vertex (NGG) stage from the registers (the part before its resources).
-    fn vertex_spec(&self, regs: &Regs, base_instance: Option<u16>) -> Spec {
+    fn vertex_spec(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
         let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
+        // The NGG stage only: no LS, HS, ES, GS or legacy VS stage on and NGG primitive generation on (`FIELDS`, `Gated`).
+        if stages & VGT_STAGES_LEGACY != 0 || stages & VGT_STAGES_PRIMGEN_EN == 0 {
+            return Err(failed(LEGACY_STAGE_ENABLED));
+        }
+        let f = folded();
+        if let Some(d) = iface_refusal(regs, &f.vertex, &f.vertex_choices) {
+            return Err(failed(d));
+        }
         let rsrc2 = sh(regs, GS_RSRC2);
         let mut spec = self.common_spec(StageKind::Vertex);
         spec.user_sgprs = user_count(rsrc2);
@@ -1364,7 +1782,7 @@ impl NativeStages {
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
-        spec
+        Ok(spec)
     }
 
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
@@ -1373,6 +1791,21 @@ impl NativeStages {
         let ctx = |a: u32| targets::ctx(regs, a);
         let rsrc2 = sh(regs, PS_RSRC2);
         let in_control = ctx(SPI_PS_IN_CONTROL);
+        let f = folded();
+        if let Some(d) = iface_refusal(regs, &f.pixel, &f.pixel_choices) {
+            return Err(failed(d));
+        }
+        // The enabled inputs are the laid-out ones, and an interpolant count above the 32 words there are is no count.
+        if ctx(SPI_PS_INPUT_ENA) != ctx(SPI_PS_INPUT_ADDR) {
+            return Err(failed("ps_input_ena"));
+        }
+        if in_control & 0x3F > 32 {
+            return Err(failed("ps_in_control_count"));
+        }
+        let col = ctx(SPI_SHADER_COL_FORMAT);
+        if (0..8).any(|m| (col >> (4 * m)) & 0xF > 9) {
+            return Err(failed("spi_col_format"));
+        }
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
         spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
@@ -1382,15 +1815,17 @@ impl NativeStages {
         spec.barycentric = self.device.barycentric;
         spec.bary_gs = self.device.bary_gs;
         spec.binding_base = PS_BINDING_BASE;
-        for n in 0..(in_control & 0x3F).min(32) {
+        for n in 0..in_control & 0x3F {
             let c = ctx(SPI_PS_INPUT_CNTL_0 + 4 * n);
             let off = c & 0x3F;
+            if c & f.cntl_mask != 0 {
+                return Err(failed("ps_input_control_bits"));
+            }
             if off > 0x20 {
                 return Err(failed("ps_input_offset"));
             }
             spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
         }
-        let col = ctx(SPI_SHADER_COL_FORMAT);
         for (m, slot) in spec.mrt.iter_mut().enumerate() {
             let info = ctx(CB_COLOR0_INFO + CB_COLOR_STRIDE * m as u32);
             let class = match (info >> 8) & 7 {
@@ -1413,7 +1848,7 @@ impl NativeStages {
     /// One stage up to its spec: its program, plan, the descriptors the CPU can read and their specs.
     fn stage_pre(&mut self, kind: StageKind, regs: &Regs, mem: &StageMem<'_>, addr: u64, base_instance: Option<u16>) -> Result<Pre, Refuse> {
         let (mut spec, user_data) = match kind {
-            StageKind::Vertex => (self.vertex_spec(regs, base_instance), GS_USER_DATA),
+            StageKind::Vertex => (self.vertex_spec(regs, base_instance)?, GS_USER_DATA),
             _ => (self.pixel_spec(regs)?, PS_USER_DATA),
         };
         let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
@@ -2252,9 +2687,9 @@ mod tests {
 
     /// The registers of a draw with the reader as its vertex stage over `table`, no pixel stage.
     fn draw_regs(table: u64) -> Regs {
-        let mut regs = Regs::new();
+        let mut regs = iface_baseline();
         regs.sh[ES_PGM_LO as usize] = (PROGRAM >> 8) as u32;
-        regs.sh[GS_RSRC2 as usize] = 2 << 1;
+        regs.sh[GS_RSRC2 as usize] |= 2 << 1;
         regs.sh[GS_USER_DATA as usize] = table as u32;
         regs.sh[GS_USER_DATA as usize + 1] = (table >> 32) as u32;
         regs
@@ -2605,5 +3040,381 @@ mod tests {
         // More user data than the dispatch lane takes is its refusal, as it is there.
         regs.sh[compute::REG_RSRC2 as usize] = 17 << 1;
         assert_eq!(lane.dispatch_stage(&regs, &mem).err().map(|e| e.detail), Some("dispatch_user_sgprs"));
+    }
+}
+
+/// The registers of a draw that sends the values every saved command stream sends for the stage interface: each `Only` field at its
+/// first value, every `Any` and `Gated` field zero, no pixel interpolants.
+#[cfg(test)]
+fn iface_baseline() -> Regs {
+    let mut regs = Regs::new();
+    for f in FIELDS {
+        if let Rule::Only(v) = f.rule {
+            for k in 0..u32::from(f.inst) {
+                iface_write(&mut regs, f, k, v[0]);
+            }
+        }
+    }
+    regs.ctx[((VGT_SHADER_STAGES_EN - 0x28000) / 4) as usize] = 0x0200_2000;
+    regs
+}
+
+/// Writes `x` into the field of instance `k`.
+#[cfg(test)]
+fn iface_write(regs: &mut Regs, f: &Fld, k: u32, x: u32) {
+    let addr = f.addr + k * u32::from(f.stride);
+    let mask = (((1u64 << f.w) - 1) as u32) << f.lo;
+    let slot = match f.sp {
+        Sp::Ctx => &mut regs.ctx[((addr - 0x28000) / 4) as usize],
+        Sp::Sh => &mut regs.sh[((addr - 0xB000) / 4) as usize],
+    };
+    *slot = *slot & !mask | (x << f.lo) & mask;
+}
+
+/// The coverage rows of round R8 (the ids of COVERAGE.tsv): every one is a `FIELDS` entry or one of the two descriptor rows.
+#[cfg(test)]
+const R8_ROWS: &[&str] = &["ctx-0300", "ctx-0303", "ctx-0304", "ctx-0305", "ctx-0306", "ctx-0307", "ctx-0308", "ctx-0309", "ctx-0310", "ctx-0311", "ctx-0312", "ctx-0313", "ctx-0316", "ctx-0317", "ctx-0318", "ctx-0319", "ctx-0320", "ctx-0321", "ctx-0322", "ctx-0323", "ctx-0324", "ctx-0325", "ctx-0326", "ctx-0327", "ctx-0328", "ctx-0329", "ctx-0330", "ctx-0331", "ctx-0332", "ctx-0333", "ctx-0334", "ctx-0335", "ctx-0336", "ctx-0337", "ctx-0338", "ctx-0339", "ctx-0340", "ctx-0341", "ctx-0342", "ctx-0346", "ctx-0350", "ctx-0356", "ctx-0358", "ctx-0359", "ctx-0360", "ctx-0361", "ctx-0362", "ctx-0363", "ctx-0364", "ctx-0365", "ctx-0366", "ctx-0367", "ctx-0368", "ctx-0369", "ctx-0370", "ctx-0372", "ctx-0373", "ctx-0374", "ctx-0375", "ctx-0376", "ctx-0377", "ctx-0378", "ctx-0379", "ctx-0380", "ctx-0381", "ctx-0382", "ctx-0383", "ctx-0384", "ctx-0385", "ctx-0386", "ctx-0388", "ctx-0389", "ctx-0390", "ctx-0391", "ctx-0392", "ctx-0393", "ctx-0394", "ctx-0395", "desc-0050", "desc-0079", "sh-0002", "sh-0004", "sh-0005", "sh-0006", "sh-0009", "sh-0010", "sh-0011", "sh-0012", "sh-0013", "sh-0014", "sh-0015", "sh-0016", "sh-0017", "sh-0018", "sh-0019", "sh-0020", "sh-0021", "sh-0022", "sh-0023", "sh-0024", "sh-0025", "sh-0026", "sh-0027", "sh-0030", "sh-0032", "sh-0033", "sh-0034", "sh-0035", "sh-0036", "sh-0037", "sh-0038", "sh-0039", "sh-0040", "sh-0041", "sh-0043", "sh-0044", "sh-0045", "sh-0046", "sh-0048", "sh-0049", "sh-0050", "sh-0051", "sh-0052", "sh-0053", "sh-0054", "sh-0055", "sh-0056", "sh-0057", "sh-0058", "sh-0059", "sh-0060", "sh-0061", "sh-0062", "sh-0063", "sh-0064", "sh-0065", "sh-0066", "sh-0067", "sh-0068", "sh-0069", "sh-0070", "sh-0071", "sh-0072", "sh-0073", "sh-0074", "sh-0076", "sh-0077", "sh-0078", "sh-0079", "sh-0080", "sh-0081", "sh-0082", "sh-0083", "sh-0084", "sh-0085", "sh-0086", "sh-0087", "sh-0088", "sh-0089", "sh-0090", "sh-0091", "sh-0092", "sh-0093", "sh-0095", "sh-0096", "sh-0100", "sh-0101", "sh-0102", "sh-0103", "sh-0104", "sh-0106", "sh-0107", "sh-0108", "sh-0109", "sh-0110", "sh-0111", "sh-0112", "sh-0113", "sh-0114", "sh-0115", "sh-0116", "sh-0117", "sh-0118", "sh-0119", "sh-0120", "sh-0121", "sh-0122", "sh-0123", "sh-0124", "sh-0125", "sh-0126", "sh-0130", "sh-0131", "sh-0132", "sh-0133", "sh-0134", "sh-0135", "sh-0136", "sh-0137", "sh-0138", "sh-0142", "sh-0146", "sh-0147", "sh-0148", "sh-0149", "sh-0150", "sh-0152", "sh-0153", "sh-0154", "sh-0155", "sh-0156", "sh-0157", "sh-0158", "sh-0159", "sh-0160", "sh-0161", "sh-0162", "sh-0163", "sh-0164", "sh-0165", "sh-0166", "sh-0167", "sh-0168", "sh-0169", "sh-0170", "sh-0171", "sh-0172", "sh-0173", "sh-0175", "sh-0176", "sh-0177", "sh-0178", "sh-0179", "sh-0180", "sh-0181", "sh-0182", "sh-0183", "sh-0185"];
+
+#[cfg(test)]
+mod r8_tests {
+    use super::*;
+
+    fn lane() -> NativeStages {
+        NativeStages::with_device(false, DeviceFacts::default())
+    }
+
+    /// The values to try in a field of `w` bits: every one of a narrow field, the corners and two bit patterns of a wide one.
+    fn probes(w: u8) -> Vec<u32> {
+        let max = ((1u64 << w) - 1) as u32;
+        if w <= 6 {
+            (0..=max).collect()
+        } else {
+            let mut v = vec![0, 1, max, max - 1, 0x5555_5555 & max, 0xAAAA_AAAA & max, max / 2, max / 2 + 1];
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+    }
+
+    fn takes(f: &Fld, x: u32) -> bool {
+        match f.rule {
+            Rule::Only(v) => v.contains(&x),
+            _ => true,
+        }
+    }
+
+    /// The instances to try: the first and the last register (and the one between of a long run).
+    fn insts(f: &Fld) -> Vec<u32> {
+        let n = u32::from(f.inst);
+        let mut v = vec![0, n / 2, n - 1];
+        v.dedup();
+        v
+    }
+
+    /// A pixel stage's spec, or the refusal's detail.
+    fn pixel(lane: &NativeStages, regs: &Regs) -> Result<Spec, &'static str> {
+        lane.pixel_spec(regs).map_err(|e| e.detail)
+    }
+
+    fn vertex(lane: &NativeStages, regs: &Regs) -> Result<Spec, &'static str> {
+        lane.vertex_spec(regs, None).map_err(|e| e.detail)
+    }
+
+    /// The pixel interpolants all 32 interpolant words of a draw are read for.
+    fn all_interpolants(regs: &mut Regs) {
+        let f = FIELDS.iter().find(|f| f.row == "ctx-0366").unwrap();
+        iface_write(regs, f, 0, 32);
+    }
+
+    /// Every row of the round has a table entry (or is one of the two descriptor rows the tests below close), and no entry names a row
+    /// that is not the round's.
+    #[test]
+    fn r8_every_row_of_the_round_is_a_table_entry_or_a_descriptor_row() {
+        let mut table: Vec<&str> = FIELDS.iter().map(|f| f.row).collect();
+        table.extend(["desc-0050", "desc-0079"]);
+        table.sort_unstable();
+        let mut rows: Vec<&str> = R8_ROWS.to_vec();
+        rows.sort_unstable();
+        assert_eq!(table, rows);
+        assert_eq!(rows.len(), 238);
+        // A field fits its register, and a register run its file.
+        for f in FIELDS {
+            assert!(u32::from(f.lo) + u32::from(f.w) <= 32 && f.inst >= 1, "{}", f.row);
+        }
+    }
+
+    /// Where the change matters: the pixel stage's context registers (ctx-0300 to 0322, 0327 to 0342, 0346, 0350, 0356, 0358, 0359 to 0370,
+    /// 0372 to 0380, 0388 to 0395). Every value of each field (or the corners and patterns of a wide one) is written into the first,
+    /// the middle and the last register of its run on top of a draw that sends what the saves send; the stage prepares exactly when
+    /// the field takes the value, refuses with the field's name otherwise, and a taken value changes nothing else of the spec.
+    #[test]
+    fn r8_pixel_stage_interface_context_rows_take_or_refuse_every_value() {
+        let lane = lane();
+        let base = iface_baseline();
+        let mut regs = base.clone();
+        all_interpolants(&mut regs);
+        let want = pixel(&lane, &regs).expect("the baseline draw prepares");
+        assert_eq!(want.ps_inputs.len(), 32);
+        let mut rows = 0;
+        for f in FIELDS.iter().filter(|f| f.sp == Sp::Ctx && !vertex_side(f)) {
+            rows += 1;
+            for k in insts(f) {
+                for x in probes(f.w) {
+                    let mut regs = base.clone();
+                    all_interpolants(&mut regs);
+                    let note = format!("{} instance {k} value {x}", f.row);
+                    match f.rule {
+                        Rule::FollowAddr => {
+                            // The enabled inputs equal the laid-out ones: a bit set in one and not in the other is refused.
+                            iface_write(&mut regs, f, k, x);
+                            assert_eq!(pixel(&lane, &regs).err(), (x != 0).then_some("ps_input_ena"), "{note}: ENA alone");
+                            // The same bit in the layout word too: taken unless the layout does not take that bit (3, 7, 13, 15).
+                            ctx_addr_write(&mut regs, 0x286D0, f.lo, x);
+                            let layout_refuses = x != 0 && FIELDS.iter().any(|a| a.refusal == "ps_input_addr_bit" && a.lo == f.lo);
+                            assert_eq!(pixel(&lane, &regs).err(), layout_refuses.then_some("ps_input_addr_bit"), "{note}: ENA and ADDR");
+                        }
+                        _ => {
+                            if f.refusal == "ps_input_addr_bit" {
+                                // The layout word moves with the enable word, so only the layout field is judged.
+                                ctx_addr_write(&mut regs, 0x286CC, f.lo, x);
+                            }
+                            iface_write(&mut regs, f, k, x);
+                            let got = pixel(&lane, &regs);
+                            if takes(f, x) {
+                                let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
+                                match f.refusal {
+                                    "ps_in_control_count" => assert_eq!(spec.ps_inputs.len() as u32, x, "{note}"),
+                                    "ps_input_offset" => {
+                                        let p = spec.ps_inputs[((f.addr - SPI_PS_INPUT_CNTL_0) / 4 + k) as usize];
+                                        assert_eq!(u32::from(p.param), x & 0x1F, "{note}");
+                                        assert_eq!(p.default.is_some(), x == 0x20, "{note}");
+                                    }
+                                    "spi_col_format" => assert_eq!(spec.mrt.iter().map(|m| u32::from(m.export_format)).collect::<Vec<_>>()[(f.lo / 4) as usize], x, "{note}"),
+                                    _ => assert_eq!(spec, want, "{note}: a taken value changes nothing else"),
+                                }
+                            } else {
+                                assert_eq!(got.err(), Some(f.refusal), "{note}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 68);
+    }
+
+    /// Writes `x` into the bit position `lo` (a single bit) of the context register at byte address `addr`.
+    fn ctx_addr_write(regs: &mut Regs, addr: u32, lo: u8, x: u32) {
+        let slot = &mut regs.ctx[((addr - 0x28000) / 4) as usize];
+        *slot = *slot & !(1 << lo) | (x & 1) << lo;
+    }
+
+    /// An interpolant count above the 32 interpolant words there are was clamped to 32; it is refused now (ctx-0366 {33..63}), and
+    /// a count of 32 reads the last word.
+    #[test]
+    fn r8_an_interpolant_count_above_32_is_refused_not_clamped() {
+        let lane = lane();
+        let mut regs = iface_baseline();
+        for n in 33..64 {
+            regs.ctx[((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize] = n;
+            assert_eq!(pixel(&lane, &regs).err(), Some("ps_in_control_count"), "{n}");
+        }
+        regs.ctx[((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize] = 32;
+        // The last interpolant word (index 31) is read: an offset above 0x20 there is refused by name.
+        regs.ctx[((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize + 31] = 0x21;
+        assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_offset"));
+    }
+
+    /// Where the change matters: the vertex stage's context rows (ctx-0323 to 0326, 0381 to 0386).
+    #[test]
+    fn r8_vertex_stage_interface_context_rows_take_or_refuse_every_value() {
+        let lane = lane();
+        let base = iface_baseline();
+        let want = vertex(&lane, &base).expect("the baseline draw prepares");
+        let mut rows = 0;
+        for f in FIELDS.iter().filter(|f| f.sp == Sp::Ctx && vertex_side(f)) {
+            rows += 1;
+            for x in probes(f.w) {
+                let mut regs = base.clone();
+                iface_write(&mut regs, f, 0, x);
+                let note = format!("{} value {x}", f.row);
+                match vertex(&lane, &regs) {
+                    Ok(spec) => {
+                        assert!(takes(f, x), "{note}: taken");
+                        assert_eq!(spec, want, "{note}: a taken value changes nothing else");
+                    }
+                    Err(d) => {
+                        assert!(!takes(f, x), "{note}: refused {d}");
+                        assert_eq!(d, f.refusal, "{note}");
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 10);
+    }
+
+    /// The two stages' RSRC, REQ_CTRL, USER_ACCUM and late allocation registers (sh-0002 to 0030 and sh-0095 to 0126, with the NGG stage's
+    /// own HI words): an `Any` field takes every value and changes nothing of either spec, an `Only` field refuses what it does not take,
+    /// TRAP_PRESENT passes both values (sh-0027, sh-0126) and keeps its bit for the translator's `s_trap` refusal.
+    #[test]
+    fn r8_stage_resource_registers_take_or_refuse_every_value() {
+        let lane = lane();
+        let base = iface_baseline();
+        let want_ps = pixel(&lane, &base).unwrap();
+        let want_vs = vertex(&lane, &base).unwrap();
+        let mut rows = 0;
+        for f in FIELDS.iter().filter(|f| f.sp == Sp::Sh && !matches!(f.rule, Rule::Gated)) {
+            rows += 1;
+            let ps = f.addr < 0xB100;
+            for k in 0..u32::from(f.inst) {
+                for x in probes(f.w) {
+                    let mut regs = base.clone();
+                    iface_write(&mut regs, f, k, x);
+                    let note = format!("{} instance {k} value {x}", f.row);
+                    let got = if ps { pixel(&lane, &regs) } else { vertex(&lane, &regs) };
+                    let want = if ps { &want_ps } else { &want_vs };
+                    if takes(f, x) {
+                        let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
+                        if f.row == "sh-0027" || f.row == "sh-0126" {
+                            assert_eq!(spec.cs_rsrc2, x << 6, "{note}: the trap bit is kept");
+                            assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else {
+                            assert_eq!(&spec, want, "{note}: a taken value changes nothing else");
+                        }
+                    } else {
+                        assert_eq!(got.err(), Some(f.refusal), "{note}");
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 70);
+    }
+
+    /// The registers of the stages the draw lane does not run (the legacy VS, GS_VS, HS and LS programs; 88 rows of sh-0004 to 0185) are
+    /// never read: all ones or zero in every field changes neither stage's spec, and a draw that turns one of those stages on, or has no NGG,
+    /// is refused (`legacy_stage_enabled`) before any of them could matter.
+    #[test]
+    fn r8_legacy_stage_registers_are_not_read_and_the_stage_gate_refuses_their_use() {
+        let lane = lane();
+        let base = iface_baseline();
+        let want_ps = pixel(&lane, &base).unwrap();
+        let want_vs = vertex(&lane, &base).unwrap();
+        let mut rows = 0;
+        for f in FIELDS.iter().filter(|f| matches!(f.rule, Rule::Gated)) {
+            rows += 1;
+            for k in 0..u32::from(f.inst) {
+                for x in probes(f.w) {
+                    let mut regs = base.clone();
+                    iface_write(&mut regs, f, k, x);
+                    assert_eq!(pixel(&lane, &regs).unwrap(), want_ps, "{} instance {k} value {x}", f.row);
+                    assert_eq!(vertex(&lane, &regs).unwrap(), want_vs, "{} instance {k} value {x}", f.row);
+                }
+            }
+        }
+        assert_eq!(rows, 88);
+        // The gate: LS_EN [1:0], HS_EN 2, ES_EN [4:3], GS_EN 5, VS_EN [7:6] (any value but 0: DS, copy shader, reserved) and PRIMGEN_EN 13.
+        let at = ((VGT_SHADER_STAGES_EN - 0x28000) / 4) as usize;
+        for bit in 0..8 {
+            let mut regs = base.clone();
+            regs.ctx[at] |= 1 << bit;
+            assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "stage bit {bit}");
+        }
+        let mut regs = base.clone();
+        regs.ctx[at] &= !VGT_STAGES_PRIMGEN_EN;
+        assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "no NGG");
+        // Bits above the stage fields (wave size, fast launch, passthrough) are not the gate's.
+        let mut regs = base.clone();
+        regs.ctx[at] |= 0x0FFF_FF00 & !VGT_STAGES_PRIMGEN_EN | VGT_STAGES_PRIMGEN_EN;
+        assert!(vertex(&lane, &regs).is_ok());
+    }
+
+    /// Must change nothing: the values the seven saved frames write for these registers (every distinct value of the command-stream scan
+    /// that is in force at a draw) are all taken, and the spec of the draw is the baseline's but for the fields the decode reads.
+    #[test]
+    fn r8_the_values_the_saves_write_are_taken() {
+        let lane = lane();
+        let write = |regs: &mut Regs, addr: u32, v: u32| {
+            if addr >= 0x28000 {
+                regs.ctx[((addr - 0x28000) / 4) as usize] = v;
+            } else {
+                regs.sh[((addr - 0xB000) / 4) as usize] = v;
+            }
+        };
+        // (address, the saves' values)
+        let table: &[(u32, &[u32])] = &[
+            (0x286C4, &[0x0, 0x2, 0x4, 0x6, 0x8, 0xA, 0xC, 0x80]),
+            (0x286D4, &[0x1]),
+            (0x286D8, &[0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7]),
+            (0x286E0, &[0x0100_0000]),
+            (0x28708, &[0x1]),
+            (0x2870C, &[0x4, 0x44]),
+            (0x28714, &[0x0, 0x4, 0x44, 0x41111, 0x41144, 0x441111, 0x4444_4444]),
+            (0xB028, &[0x022C_0000, 0x022C_0001, 0x022C_0043, 0x022C_00C2, 0x022C_00C4, 0x022C_0083]),
+            (0xB02C, &[0x0, 0x4, 0x8, 0x20, 0x38, 0x104]),
+            (0xB228, &[0x622C_0042, 0x622C_0082, 0x622C_00C2, 0x622C_00C4, 0x622C_0104, 0x622C_0106]),
+            (0xB22C, &[0x30000, 0x30004, 0x30006, 0x30010, 0x30018]),
+        ];
+        let is_vertex = |a: u32| matches!(a, 0x286C4 | 0x28708 | 0x2870C | 0xB228 | 0xB22C);
+        for (addr, values) in table {
+            for &v in *values {
+                let mut regs = iface_baseline();
+                write(&mut regs, *addr, v);
+                let r = if is_vertex(*addr) { vertex(&lane, &regs).map(|_| ()) } else { pixel(&lane, &regs).map(|_| ()) };
+                assert_eq!(r, Ok(()), "0x{addr:X} = 0x{v:X}");
+            }
+        }
+        // The pair (enabled inputs, laid-out inputs) the saves write, and the interpolant words: an offset 0 to 31 with or without the flat bit.
+        for ena in [0x2, 0x302, 0x402, 0x802, 0xB02, 0x1002, 0x1302] {
+            let mut regs = iface_baseline();
+            write(&mut regs, 0x286CC, ena);
+            write(&mut regs, 0x286D0, ena);
+            write(&mut regs, 0x286D8, 7);
+            for n in 0..7 {
+                regs.ctx[((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize + n] = (n as u32 * 5 % 32) | if n % 2 == 1 { 0x400 } else { 0 };
+            }
+            let spec = pixel(&lane, &regs).unwrap_or_else(|e| panic!("{ena:#x}: {e}"));
+            assert_eq!(spec.ps_input_addr, ena);
+            assert_eq!(spec.ps_inputs.len(), 7);
+            assert!(spec.ps_inputs.iter().enumerate().all(|(n, i)| u32::from(i.param) == n as u32 * 5 % 32 && i.flat == (n % 2 == 1)));
+        }
+    }
+
+    /// desc-0050: a T# whose TYPE (word3[31:28]) is 0 (a buffer) or 1 to 7 (reserved) read by an image instruction is refused by its value;
+    /// the types 8 to 15 name a dimension (RDNA 2 ISA, Table 45).
+    #[test]
+    fn r8_a_t_sharp_type_of_a_buffer_or_a_reserved_value_is_refused_by_its_value() {
+        for ty in 0..8u32 {
+            assert_eq!(ImageDim::from_type(ty, 1), None, "{ty}");
+            let name = image_type_name(ty);
+            assert!(name.starts_with("image_type_unknown:"), "{name}");
+            assert!(name.contains(&ty.to_string()), "{name}");
+            assert_eq!(name.contains("buffer"), ty == 0, "{name}");
+        }
+        for ty in 8..16u32 {
+            assert!(ImageDim::from_type(ty, 1).is_some(), "{ty}");
+        }
+    }
+
+    /// desc-0079: every (T# dimension, MIMG DIM) pair is agreed where the instruction's DIM names the T#'s dimension (the 2D T# read as the
+    /// 2D array aside, `a_2d_t_sharp_read_with_the_2d_array_dim_agrees_where_the_slice_is_checked`), and every other pair is
+    /// `image_type_not_dim`.
+    #[test]
+    fn r8_every_other_type_and_dim_pair_is_image_type_not_dim() {
+        use ImageDim::*;
+        let dims = [D1, D2, D3, Cube, D1Array, D2Array, D2Msaa, D2MsaaArray, CubeArray];
+        for dim in dims {
+            for mimg in 0..8u8 {
+                let facts = translate::MimgFacts { dims: [mimg].into_iter().collect(), filtered: true, compared: false, slice_unproven: false, slice_unguarded: false, atomic: None };
+                let mut res = vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
+                let out = one_form_images(&mut res, &[(0, facts)], 0, true);
+                let names = translate::dims_of_mimg(mimg).contains(&dim);
+                let two_d_as_array = dim == D2 && mimg == 5;
+                if names || two_d_as_array {
+                    assert_eq!(out, Ok(()), "{dim:?} {mimg}");
+                } else {
+                    assert_eq!(out, Err("image_type_not_dim"), "{dim:?} {mimg}");
+                }
+            }
+        }
     }
 }

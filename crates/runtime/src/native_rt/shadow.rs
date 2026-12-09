@@ -110,7 +110,7 @@ pub(crate) fn clear_read_note(addr: u64, dwords: usize, site: u8, page: u64) {
     let th = CLEAR_THREAD.with(|c| {
         if c.get() == 255 {
             let k = match std::thread::current().name() {
-                Some("native-records") => 1,
+                Some("native-records" | "native-records2") => 1,
                 Some("native-prewalk") => 2,
                 Some("native-walk") => 3,
                 Some("native-exec") => 4,
@@ -776,17 +776,44 @@ enum PreCmd {
 /// (`PreCmd::Flip`'s stamps), taken by `exec::Front::flip`.
 pub(crate) static FLIP_STAMPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The records' pre-walk's commands for the walk, in chunks as it decodes them: (submission, the
-/// chunk, the submission's last). In the walk's order, so the walk reads them as they come; whole
-/// submissions made the walk wait for each before it began it (-204135: the walk ~4-5 ms a flip
-/// slower though its commands took less).
-static PRE_CHUNKS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>)> = OnceLock::new();
+/// The records' pre-walk's commands for the walk, in chunks as it decodes them: (the chunk's
+/// number, `CHUNK_N`, the submission, the chunk, the submission's last). Taken in the pre-walk's
+/// order (`next_chunk`), so the walk reads them as they come; whole submissions made the walk
+/// wait for each before it began it (-204135: the walk ~4-5 ms a flip slower though its commands
+/// took less).
+static PRE_CHUNKS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<(u64, u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>>)> = OnceLock::new();
 /// The commands a chunk holds before it is handed over.
 const PRE_CHUNK: usize = 32;
+/// The pre-walk's chunks so far: each chunk's number, the order the walk takes them in
+/// (`next_chunk`).
+static CHUNK_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The pre-walk's chunks in its order (`CHUNK_N`) for the walk: the records' workers hand each on
+/// as they finish it, out of order while two work (`rec_par_on`); a chunk come early waits here
+/// for its turn.
+static CHUNKS_AHEAD: Mutex<(u64, std::collections::BTreeMap<u64, (u64, Vec<PreCmd>, bool)>)> = Mutex::new((0, std::collections::BTreeMap::new()));
+
+/// The walk's next chunk in the pre-walk's order (`CHUNKS_AHEAD`): (submission, chunk, last).
+fn next_chunk(rx: &std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>) -> Option<(u64, Vec<PreCmd>, bool)> {
+    let mut g = CHUNKS_AHEAD.lock();
+    loop {
+        let next = g.0;
+        if let Some(c) = g.1.remove(&next) {
+            g.0 += 1;
+            return Some(c);
+        }
+        let (n, s, chunk, last) = rx.recv().ok()?;
+        if n == next {
+            g.0 += 1;
+            return Some((s, chunk, last));
+        }
+        g.1.insert(n, (s, chunk, last));
+    }
+}
 /// The walk's waits for a chunk: count and nanoseconds.
 static LIST_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>) {
+fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>>) {
     PRE_CHUNKS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         (parking_lot::Mutex::new(tx), parking_lot::Mutex::new(rx))
@@ -801,10 +828,11 @@ fn pre_send(ps: &mut PreState, last: bool) {
     if std::mem::take(&mut ps.flip_listed) {
         stamp_flips(&mut chunk, 0);
     }
+    let n = CHUNK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if ps.rec_thread {
-        let _ = rec_chunks().0.lock().send((ps.seq, chunk, last));
+        let _ = rec_chunks().0.lock().send((n, ps.seq, chunk, last));
     } else {
-        let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
+        let _ = pre_chunks().0.lock().send((n, ps.seq, chunk, last));
     }
 }
 
@@ -830,31 +858,52 @@ fn rec_thread_on() -> bool {
 }
 
 /// The pre-walk's chunks for the records' thread (`rec_thread_on`), as `PRE_CHUNKS` carries them.
-static REC_CHUNKS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>)> = OnceLock::new();
+static REC_CHUNKS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<(u64, u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>>)> = OnceLock::new();
 
-fn rec_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>) {
+fn rec_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, u64, Vec<PreCmd>, bool)>>) {
     REC_CHUNKS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel();
         (parking_lot::Mutex::new(tx), parking_lot::Mutex::new(rx))
     })
 }
 
-/// The records' thread's busy time (ns) and its id (the guest profiler's `DS_PROFILE_EXEC=1`).
+/// The records' threads' busy time (ns, both workers') and their ids (the guest profiler's
+/// `DS_PROFILE_EXEC=1`).
 pub(super) static REC_THREAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static REC_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static REC2_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The records' thread (`rec_thread_on`): each chunk's records written in order, each submission's
-/// last record of each kind given out again as the pre-walk gives it (`pre_record_rec`).
-fn rec_thread() {
+/// The records written by two workers (`native-records`, `native-records2`), each taking the
+/// pre-walk's next chunk as it is free, the walk taking them in the pre-walk's order
+/// (`next_chunk`); on by default since 2026-12-09, once the lister ran on its own thread
+/// (`DS_NATIVE_REC_PAR=0` one worker, `native set recpar 0|1` live). At window 2's spot uncapped
+/// (rc1 -140324, ABBA): +3.2%, the chain's walk part 6.3-6.7 -> 4.1-4.5 ms, the two workers ~3 ms
+/// a flip busier together than one. Not with the records' censuses (`rec_census_on`,
+/// `rec_wait_on`).
+fn rec_par_on() -> bool {
+    static E: OnceLock<bool> = OnceLock::new();
+    ::native::exec::ab(&super::exec::AB_REC_PAR, || *E.get_or_init(|| std::env::var("DS_NATIVE_REC_PAR").ok().as_deref() != Some("0")))
+}
+
+/// A records' worker (`rec_thread_on`; the second while `rec_par_on`): each chunk it takes has its
+/// records written in order, each submission's last record of each kind given out again as the
+/// pre-walk gives it (`pre_record_rec`). A chunk after one the other worker took begins its runs
+/// and last records afresh, so a run's members always follow their first in the walk's order.
+fn rec_thread(worker: usize) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
-    REC_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if worker == 0 {
+        REC_TID.store(tid, Ordering::Relaxed);
+    } else {
+        REC2_TID.store(tid, Ordering::Relaxed);
+    }
     let mut ps = PreState { records: true, list_on: true, ..Default::default() };
     if rec_census_on() {
         ps.census = Some(Box::default());
     }
-    let rx = rec_chunks().1.lock();
     let mut seq = u64::MAX;
+    let mut prev_n = u64::MAX;
     // (`rec_wait_on`: past a memory wait of the title's on a label no GPU command writes, not met
     // at this thread, in this submission; the labels the title's GPU commands write.)
     let census = rec_wait_on();
@@ -869,7 +918,14 @@ fn rec_thread() {
     // such pass, and whether the flag is 64 bits wide.)
     let mut watched: HashMap<u64, (bool, bool)> = HashMap::new();
     let mut polled = 0u64;
-    while let Ok((s, mut chunk, last)) = rx.recv() {
+    loop {
+        // (The second worker takes chunks only while `rec_par_on`.)
+        if worker > 0 && !rec_par_on() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        let got = rec_chunks().1.lock().recv();
+        let Ok((n, s, mut chunk, last)) = got else { break };
         let t = super::exec::Tick::now();
         let mut flip = false;
         if s != seq {
@@ -877,7 +933,13 @@ fn rec_thread() {
             ps.last = Default::default();
             ps.run = Default::default();
             past_unmet = false;
+        } else if n != prev_n.wrapping_add(1) {
+            // (After a chunk the other worker took: its runs and last records are not this one's
+            // to go on with.)
+            ps.last = Default::default();
+            ps.run = Default::default();
         }
+        prev_n = n;
         // (The unmet others' flags polled in guest memory every ~0.2 ms: when each turned met.)
         if census && !(pending.is_empty() && watched.is_empty()) && hand_clock_ns() > polled + 200_000 {
             let now = hand_clock_ns();
@@ -1034,7 +1096,7 @@ fn rec_thread() {
             stamp_flips(&mut chunk, 1);
         }
         REC_THREAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let _ = pre_chunks().0.lock().send((s, chunk, last));
+        let _ = pre_chunks().0.lock().send((n, s, chunk, last));
     }
 }
 
@@ -3385,7 +3447,12 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
         if rec_thread_on() {
             ps.rec_thread = true;
             ps.census = None;
-            std::thread::Builder::new().name("native-records".into()).spawn(rec_thread).expect("the native records' thread");
+            std::thread::Builder::new().name("native-records".into()).spawn(|| rec_thread(0)).expect("the native records' thread");
+            // (The second worker, idle unless `rec_par_on`; none with the records' censuses.)
+            if !rec_census_on() && !rec_wait_on() {
+                std::thread::Builder::new().name("native-records2".into()).spawn(|| rec_thread(1)).expect("the native records' second thread");
+                crate::info!("native shadow: the records written by {} (DS_NATIVE_REC_PAR=0: one; `native set recpar 0|1` live)", if rec_par_on() { "two workers" } else { "one worker, the second idle" });
+            }
             crate::info!("native shadow: the records' pre-walk decodes and lists, its records written in order on a thread of their own (DS_NATIVE_REC_THREAD)");
         }
     }
@@ -3734,6 +3801,36 @@ struct RunTpl {
     links: Vec<u64>,
 }
 
+/// The records' writer's registry (`pre_record_rec`): `IdRegistry`'s, locked only for an image's or
+/// a sampler's lookup, so the records' workers write at once (`rec_par_on`); a buffer's place
+/// needs no lock (`reg_address`). The images' owners and the program kept here, as
+/// `IdRegistry::cmd_owners`, `cur_code` and `cur_prog` hold them for the walk's writes.
+struct LazyReg {
+    owners: Vec<u8>,
+    code: u64,
+    prog: u64,
+}
+
+impl Registry for LazyReg {
+    fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
+        let (t, view, base) = image_key(raw, view);
+        self.owners.push(crate::engine::owner(base));
+        let mut g = reg();
+        g.cur_code = self.code;
+        g.cur_prog = self.prog;
+        g.image_keyed(raw, &t, view)
+    }
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        reg().sampler_of(s, compare)
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        reg_address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
 /// The records' thread's registry for run members (`Writer::member`): buffer addresses as
 /// `IdRegistry` gives them; a member's images and samplers are its first's.
 struct AddrReg;
@@ -3833,19 +3930,15 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     let mut log: Vec<(u64, u64)> = Vec::new();
     let items = !item_census_progs().is_empty();
     let logged = ps.census.is_some() && rec_sources_on() || items && item_census_progs().contains(&prog.hash);
-    let (r, owners) = {
-        let mut g = reg();
-        g.cmd_owners.clear();
-        g.cur_code = addr;
-        g.cur_prog = prog.hash;
-        let r = match (logged, runs) {
-            (true, true) => w.write_tpl(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
-            (true, false) => w.write_ex(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, Some(&mut srcs)),
-            (false, true) => w.write_tpl(&user, addr, &mut Guest, &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
-            (false, false) => w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs)),
-        };
-        (r, g.cmd_owners.clone())
+    // (The registry locked only for the record's images and samplers, `LazyReg`.)
+    let mut g = LazyReg { owners: Vec::new(), code: addr, prog: prog.hash };
+    let r = match (logged, runs) {
+        (true, true) => w.write_tpl(&user, addr, &mut Logged(&mut log), &mut g, &mut buf, &mut srcs, &mut ps.tpl_links),
+        (true, false) => w.write_ex(&user, addr, &mut Logged(&mut log), &mut g, &mut buf, Some(&mut srcs)),
+        (false, true) => w.write_tpl(&user, addr, &mut Guest, &mut g, &mut buf, &mut srcs, &mut ps.tpl_links),
+        (false, false) => w.write_ex(&user, addr, &mut Guest, &mut g, &mut buf, Some(&mut srcs)),
     };
+    let owners = g.owners;
     let Ok(outcome) = r else {
         ps.last[k] = None;
         if runs {
@@ -4219,7 +4312,7 @@ fn submit_locked(g: &mut Option<State>, queue: u32, buffers: &[(u64, u32)]) {
         let rx = pre_chunks().1.lock();
         loop {
             let t = Instant::now();
-            let Ok((s, chunk, last)) = rx.recv() else { break };
+            let Some((s, chunk, last)) = next_chunk(&rx) else { break };
             let waited = t.elapsed();
             if waited > std::time::Duration::from_micros(20) {
                 LIST_WAITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

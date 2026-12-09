@@ -1775,7 +1775,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "nolock" => &AB_NOLOCK,
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp)")),
+        "recpar" => &AB_REC_PAR,
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3433,6 +3434,10 @@ pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::Atom
 /// stage's added busy time tells how much of the stage's time is on the flip's path.
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `native set recpar 0|1`: the records written by two workers (`shadow::rec_par_on`, 2 as
+/// `DS_NATIVE_REC_PAR` says: on unless it is 0).
+pub static AB_REC_PAR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// `native set skipprogs 0|1` (a bound, off by default, the picture wrong while on): the
 /// pre-walk drops the draws and dispatches of the programs `DS_NATIVE_SKIP_PROGS` names

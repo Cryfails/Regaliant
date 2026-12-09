@@ -16,10 +16,13 @@ use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, Compu
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
-use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// The per-thread cache in front of the graphics lookup (`SavedStore::graphics`).
+#[path = "pipecache.rs"]
+pub mod pipecache;
 
 /// The store folders of a saved frame by the layout the lanes use: `<perf-runs>/saves/<name>` is stored in
 /// `<perf-runs>/m1-store/<name>` and built from `<perf-runs>/m1-store/<name>-input`.
@@ -50,7 +53,9 @@ pub struct SavedStore {
     /// The programs the shared store's build refused at lowering, by id (`KeyList::refused`): a lookup that finds no
     /// program for the id gives back that name instead of `store_miss`. Empty for a per-save store.
     compute_refused: BTreeMap<(u64, bool), &'static str>,
-    found: Mutex<BTreeMap<(u64, Option<u64>, Option<u8>, Option<u64>, Option<Result<u64, &'static str>>), Result<Arc<GraphicsProgram>, &'static str>>>,
+    /// The answers of the graphics lookup by the draw's five-field key (the single source of truth; each recording thread's cache,
+    /// `pipecache`, reads it only on a miss and is validated by its generation).
+    found: pipecache::PipeMap<GraphicsProgram>,
     /// `--run-all --lax-store`: the lax store, asked only after this store has no program for a dispatch (`lax_compute`).
     lax: Option<LaxStore>,
     /// The session's second forms of pixel programs (`forms`): made on first use in the background, never stored. A replay waits for
@@ -196,7 +201,7 @@ impl SavedStore {
         let (compute, report) = startup::load_saved_compute(c)?;
         println!("native store: {} compute programs loaded, {} failed to load", report.loaded, report.failed.len());
         let refusals = read_refusals(input);
-        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: Mutex::new(BTreeMap::new()), lax: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: false, refusals, compute_refused: BTreeMap::new(), found: pipecache::PipeMap::new(), lax: None, forms: super::forms::FormService::vulkan(true) })
     }
 
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
@@ -219,7 +224,7 @@ impl SavedStore {
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: Mutex::new(BTreeMap::new()), lax: None, forms: super::forms::FormService::vulkan(true) })
+        Ok(SavedStore { store, compute, shared: true, refusals, compute_refused, found: pipecache::PipeMap::new(), lax: None, forms: super::forms::FormService::vulkan(true) })
     }
 
     /// The session's second forms: (built, refused, draws held back while pending).
@@ -343,10 +348,18 @@ impl ShaderStore for SavedStore {
     }
 
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
-        let k = (key.vertex, key.pixel, key.instance_slot, key.key, key.rt);
-        if let Some(hit) = self.found.lock().get(&k) {
-            return hit.clone();
-        }
+        pipecache::graphics(&self.found, key, || self.graphics_from_store(key))
+    }
+}
+
+impl SavedStore {
+    /// The store reloaded: every recording thread's cached answer is dropped (`pipecache::PipeMap::bump`).
+    pub fn bump_generation(&self) {
+        self.found.bump();
+    }
+
+    /// The answer for `key` from the loaded store (the lookup the thread caches and the map sit in front of).
+    fn graphics_from_store(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> {
         let entry = match (self.shared, key.key) {
             (true, Some(shared)) => {
                 let plain = self.store.graphics_by_key(shared, key.vertex, key.pixel, key.instance_slot);
@@ -361,9 +374,7 @@ impl ShaderStore for SavedStore {
             (true, None) => Err("store_miss"),
             (false, _) => self.store.graphics_by_code(key.vertex, key.pixel, key.instance_slot),
         };
-        let made = entry.and_then(program_of).map(Arc::new);
-        self.found.lock().insert(k, made.clone());
-        made
+        entry.and_then(program_of).map(Arc::new)
     }
 }
 

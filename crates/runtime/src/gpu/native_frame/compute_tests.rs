@@ -691,6 +691,9 @@ mod seam_consumer {
     const BUFFER: u64 = MEM + 0x2000;
     const ARGS: u64 = MEM + 0x3000;
 
+    #[path = "../../readinplace_dispatch_tests.rs"]
+    mod readinplace_dispatch_tests;
+
     fn hash_of(words: &[u32]) -> u64 {
         content_hash(&words[..program_extent(words).unwrap()])
     }

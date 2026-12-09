@@ -3754,6 +3754,9 @@ fn an_unchecked_v_sharps_vertex_binding_is_its_arena_run() {
     assert_eq!(bound(&stage(0, None)), Ok(vec![(vk::Buffer::null(), 256, 32)]));
 }
 
+#[path = "../readinplace_draw_tests.rs"]
+mod readinplace_draw_tests;
+
 /// Vertex pulling (`vtxin`): a vertex fetch the vertex input unit cannot serve is not refused when the raw route has the V#'s layout: the
 /// resource is a raw buffer by device address (`VertexInput::raw`, the layout and the byte-position info block), its Locations are
 /// described by one-byte attributes of their class on one binding of no bytes, and the fetches the unit serves keep their input exactly.

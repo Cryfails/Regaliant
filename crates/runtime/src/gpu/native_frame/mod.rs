@@ -22,6 +22,7 @@
 pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
+pub mod readinplace;
 pub mod census;
 #[cfg(test)]
 mod cmdscan;

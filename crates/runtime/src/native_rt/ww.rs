@@ -67,6 +67,10 @@ pub const ZC_GUEST: usize = 7;
 /// left as the walk had read them although the CPU had written them since).
 const EPOCHS: u64 = 4;
 static RECENT: OnceLock<Vec<Vec<AtomicU64>>> = OnceLock::new();
+/// Each `RECENT` record's words a look set (from zero), for `new_epoch` to clear only those
+/// (`exec::lean_walk`: clearing the whole 3 MiB record every flip was ~2.9% of the walk's
+/// thread, the stage that sets the pace, pf13 -174559).
+static RECENT_SET: [parking_lot::Mutex<Vec<u32>>; EPOCHS as usize] = [const { parking_lot::Mutex::new(Vec::new()) }; EPOCHS as usize];
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Looks taken again before the range is hashed as before, and how long one waits for main's
 /// takes under way to end.
@@ -103,9 +107,27 @@ pub fn new_epoch(f: u64) {
     if f <= cur {
         return;
     }
+    let lean = super::exec::lean_walk();
     for e in (cur + 1).max(f.saturating_sub(EPOCHS - 1))..=f {
-        for w in &r[(e % EPOCHS) as usize] {
-            w.store(0, Ordering::Relaxed);
+        let slot = (e % EPOCHS) as usize;
+        let set = std::mem::take(&mut *RECENT_SET[slot].lock());
+        if lean {
+            for &i in &set {
+                if let Some(w) = r[slot].get(i as usize) {
+                    w.store(0, Ordering::Relaxed);
+                }
+            }
+        } else {
+            for w in &r[slot] {
+                w.store(0, Ordering::Relaxed);
+            }
+        }
+        // (The list's room kept for the record's next flips.)
+        let mut g = RECENT_SET[slot].lock();
+        if g.is_empty() && g.capacity() < set.capacity() {
+            let mut set = set;
+            set.clear();
+            *g = set;
         }
     }
     EPOCH.store(f, Ordering::SeqCst);
@@ -115,12 +137,19 @@ pub fn new_epoch(f: u64) {
 fn note_taken(pages: &[u64]) {
     let (Some(r), Some(_)) = (RECENT.get(), BITS.get()) else { return };
     let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
-    let bits = &r[(EPOCH.load(Ordering::SeqCst) % EPOCHS) as usize];
+    let slot = (EPOCH.load(Ordering::SeqCst) % EPOCHS) as usize;
+    let bits = &r[slot];
+    let mut set: smallvec::SmallVec<[u32; 32]> = smallvec::SmallVec::new();
     for &p in pages {
         if p >= b && p < e {
             let i = (p - b) as usize;
-            bits[i / 64].fetch_or(1 << (i % 64), Ordering::SeqCst);
+            if bits[i / 64].fetch_or(1 << (i % 64), Ordering::SeqCst) == 0 {
+                set.push((i / 64) as u32);
+            }
         }
+    }
+    if !set.is_empty() {
+        RECENT_SET[slot].lock().extend_from_slice(&set);
     }
 }
 

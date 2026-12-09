@@ -236,11 +236,15 @@ fn run_item(l: &mut Lister, it: Item) {
     match it {
         Item::Ctx(c) => l.begin(c),
         Item::Draw(d, unl) => {
-            let r = l.draw(d, &unl);
+            // (Its box given back for the walk's next draws, `op_done_draw`.)
+            let raw = Box::into_raw(d);
+            // SAFETY: the box's value, used here and dropped once by `op_done_draw`.
+            let r = l.draw(unsafe { &mut *raw }, &unl);
+            super::op_done_draw(raw);
             l.ok(r);
         }
         Item::Dispatch(d, unl) => {
-            let r = l.dispatch(*d, &unl);
+            let r = l.dispatch(super::op_take_disp(d), &unl);
             l.ok(r);
         }
         Item::Do(f) => f(l),

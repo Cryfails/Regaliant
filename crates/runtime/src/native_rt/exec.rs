@@ -1756,6 +1756,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
         "slowrec" => &AB_SLOW_REC,
+        "slowwalk" => &AB_SLOW_WALK,
+        "leanwalk" => &AB_LEAN_WALK,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
         "skiploads" => &AB_SKIP_LOADS,
@@ -1764,7 +1766,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3419,12 +3421,29 @@ const LANDED_SHIFT: u64 = 4;
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
-/// `native set slowexec|slowrec 0|1` (a diagnosis, off by default: which stage sets the pace at a
-/// spot): each executor op spun `DS_NATIVE_SLOW_EXEC_NS` (250) ns longer, each record the
-/// records' thread writes `DS_NATIVE_SLOW_REC_NS` (300) ns longer. The rate's loss against the
-/// stage's added busy time tells how much of the stage's time is on the flip's path.
+/// `native set slowexec|slowrec|slowwalk 0|1` (a diagnosis, off by default: which stage sets the
+/// pace at a spot): each executor op spun `DS_NATIVE_SLOW_EXEC_NS` (250) ns longer, each record
+/// the records' workers write `DS_NATIVE_SLOW_REC_NS` (300) ns longer, each draw and dispatch the
+/// walk takes `DS_NATIVE_SLOW_WALK_NS` (300) ns longer. The rate's loss against the stage's added
+/// busy time tells how much of the stage's time is on the flip's path.
 pub static AB_SLOW_EXEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static AB_SLOW_REC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub static AB_SLOW_WALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `native set leanwalk 0|1` (A/B; NATIVE-DESIGN.md 10 step 4 in the walk, the stage that sets
+/// the pace at window 2's spot: slowed by 2.32 ms a flip it cost the frame 1.75, sw2 -180835,
+/// while the order side slowed by 3.25 cost nothing, se1 -175651): a stage's record taken once a
+/// stretch (`PreRec::walk_taken`: its ranges, load words and GPU loads listed at its first
+/// command there, as the per-range check found every later one), the write watch's per-flip
+/// record cleared only where it was set (`ww::new_epoch`), a 64 KiB group's touch stamped once a
+/// flip in a row (`mark_touch`), and the draw and dispatch ops' boxes given back by the lister
+/// for the walk's next ops (`op_pool`). `DS_NATIVE_LEAN_WALK=0` off.
+pub static AB_LEAN_WALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+#[inline]
+pub(super) fn lean_walk() -> bool {
+    ::native::exec::ab(&AB_LEAN_WALK, || std::env::var("DS_NATIVE_LEAN_WALK").ok().as_deref() != Some("0"))
+}
 
 /// `native set recpar 0|1`: the records written by two workers (`shadow::rec_par_on`, 2 as
 /// `DS_NATIVE_REC_PAR` says: on unless it is 0).
@@ -3537,18 +3556,17 @@ pub fn set_form(n: u8) -> Result<(), String> {
 /// `shadow::SKIPPED` at the last A/B phase's start.
 static SKIP_AT_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `AB_SLOW_EXEC`, `AB_SLOW_REC`: spun `ns` while `s` is on.
+/// `AB_SLOW_EXEC`, `AB_SLOW_REC`, `AB_SLOW_WALK` (`k` 0, 1, 2): spun `ns` while `s` is on.
 #[inline]
-pub(super) fn slow_spin(s: &std::sync::atomic::AtomicU8, exec: bool) {
+pub(super) fn slow_spin(s: &std::sync::atomic::AtomicU8, k: usize) {
     if s.load(Ordering::Relaxed) != 1 {
         return;
     }
-    static NS: OnceLock<(u64, u64)> = OnceLock::new();
-    let (e, r) = *NS.get_or_init(|| {
+    static NS: OnceLock<[u64; 3]> = OnceLock::new();
+    let ns = NS.get_or_init(|| {
         let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
-        (v("DS_NATIVE_SLOW_EXEC_NS", 250), v("DS_NATIVE_SLOW_REC_NS", 300))
-    });
-    let ns = if exec { e } else { r };
+        [v("DS_NATIVE_SLOW_EXEC_NS", 250), v("DS_NATIVE_SLOW_REC_NS", 300), v("DS_NATIVE_SLOW_WALK_NS", 300)]
+    })[k.min(2)];
     let t = Instant::now();
     while (t.elapsed().as_nanos() as u64) < ns {
         std::hint::spin_loop();
@@ -6134,12 +6152,115 @@ fn mark_touch(a: u64, b: u64) {
     }
     let t = touch_map();
     let f = (WALK_FLIP.load(Ordering::Relaxed) + 1) as u32;
-    for g in ((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT) {
+    let (g0, g1) = ((a - SPAN_BASE) >> TOUCH_SHIFT, (b - 1 - SPAN_BASE) >> TOUCH_SHIFT);
+    // (`lean_walk`: a range in the group this thread stamped last in this flip stamps nothing:
+    // ~60 ns a range in the walk's thread, mostly the map's cache misses, pf13 -174559.)
+    let lean = lean_walk();
+    if lean && g0 == g1 && LAST_TOUCH.with(|c| c.get()) == (g0, f) {
+        return;
+    }
+    for g in g0..=g1 {
         let e = &t[g as usize];
         if e.load(Ordering::Relaxed) != f {
             e.store(f, Ordering::Relaxed);
         }
     }
+    if lean {
+        LAST_TOUCH.with(|c| c.set((g1, f)));
+    }
+}
+
+/// `lean_walk`: the draw and dispatch ops' boxes the lister is done with (their values dropped or
+/// moved out), given back for the walk's next ops (`op_box`): an allocation less on the walk's
+/// thread a command and a free less on the lister's (the boxes were ~28% of the walk's allocator
+/// time, itself ~14% of the walk, pf13 -174559). Raw addresses of `Box<DrawOp>` and `Box<Disp>`
+/// allocations; at most `OP_POOL_MAX` kept, the rest freed.
+static DRAW_POOL: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+static DISP_POOL: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+const OP_POOL_MAX: usize = 16384;
+const OP_POOL_BATCH: usize = 64;
+
+thread_local! {
+    /// The lister's boxes given back since its last hand-over to the pools (draws, dispatches).
+    static OP_BACK: std::cell::RefCell<[Vec<usize>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// A box whose value is gone given back to its pool (`k` 0 draws, 1 dispatches), a batch at a
+/// time; past `OP_POOL_MAX` freed. Safety: `raw` is a `Box<T>`'s allocation with no value in it.
+unsafe fn op_give<T>(k: usize, raw: *mut T) {
+    let pool = if k == 0 { &DRAW_POOL } else { &DISP_POOL };
+    OP_BACK.with(|b| {
+        let mut b = b.borrow_mut();
+        b[k].push(raw as usize);
+        if b[k].len() >= OP_POOL_BATCH {
+            let mut g = pool.lock();
+            if g.len() + b[k].len() <= OP_POOL_MAX {
+                g.extend(b[k].drain(..));
+            } else {
+                drop(g);
+                for p in b[k].drain(..) {
+                    // SAFETY: each was a `Box<T>`'s allocation, empty.
+                    unsafe { std::alloc::dealloc(p as *mut u8, std::alloc::Layout::new::<T>()) };
+                }
+            }
+        }
+    });
+}
+
+/// `v` in a box from the walk's share of its pool (`local`, refilled from the pool when empty), or
+/// a new one.
+fn op_box<T>(k: usize, local: &mut Vec<usize>, v: T) -> Box<T> {
+    if local.is_empty() && lean_walk() {
+        let pool = if k == 0 { &DRAW_POOL } else { &DISP_POOL };
+        let mut g = pool.lock();
+        if !g.is_empty() {
+            std::mem::swap(&mut *g, local);
+        }
+    }
+    match local.pop() {
+        // SAFETY: a `Box<T>`'s allocation with no value in it (`op_give`), written whole here.
+        Some(p) => unsafe {
+            let p = p as *mut T;
+            p.write(v);
+            Box::from_raw(p)
+        },
+        None => Box::new(v),
+    }
+}
+
+/// The lister done with a draw op: its value dropped here and its box given back (`lean_walk`),
+/// else freed.
+pub(super) fn op_done_draw(d: *mut DrawOp) {
+    // SAFETY: `d` is a `Box<DrawOp>` turned raw by the caller and used no more.
+    unsafe {
+        std::ptr::drop_in_place(d);
+        if lean_walk() {
+            op_give(0, d);
+        } else {
+            std::alloc::dealloc(d as *mut u8, std::alloc::Layout::new::<DrawOp>());
+        }
+    }
+}
+
+/// The lister taking a dispatch op's value: its box given back (`lean_walk`), else freed.
+pub(super) fn op_take_disp(d: Box<Disp>) -> Disp {
+    let raw = Box::into_raw(d);
+    // SAFETY: `raw` is the box's allocation; its value is moved out and the allocation is given
+    // back empty or freed.
+    unsafe {
+        let v = std::ptr::read(raw);
+        if lean_walk() {
+            op_give(1, raw);
+        } else {
+            std::alloc::dealloc(raw as *mut u8, std::alloc::Layout::new::<Disp>());
+        }
+        v
+    }
+}
+
+thread_local! {
+    /// `mark_touch`'s last group stamped on this thread and the flip it was stamped with.
+    static LAST_TOUCH: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((u64::MAX, 0)) };
 }
 
 /// The mirror's pages the executor proposes to give back, with the walk's flip (plus one) then
@@ -7328,6 +7449,12 @@ impl RecRef {
         RecRef { pre, own: None }
     }
 
+    /// An empty record left where one was taken out of an op whose box goes on (`op_done_draw`).
+    fn stand_in() -> RecRef {
+        static EMPTY: OnceLock<std::sync::Arc<super::shadow::PreRec>> = OnceLock::new();
+        RecRef { pre: EMPTY.get_or_init(|| std::sync::Arc::new(super::shadow::PreRec::empty())).clone(), own: None }
+    }
+
     fn words(&self) -> &[u32] {
         self.own.as_deref().unwrap_or(&self.pre.rec)
     }
@@ -8106,6 +8233,9 @@ struct FStats {
     take_ranges: u64,
     /// (`take_dedupe`: of them met again in their stretch, not listed again.)
     take_ranges_again: u64,
+    /// `lean_walk`: commands' stage records whose reads were listed, and those met again in their
+    /// stretch and not listed again (`rec_fresh`).
+    rec_takes: [u64; 2],
     /// Every frame drawn: read ranges walked whole again for a changed sample.
     sample_walks: u64,
     unreadable: u64,
@@ -8148,6 +8278,11 @@ pub struct Front {
     ops: Vec<Op>,
     /// Each queue's last submission's op count (`walk_lists`).
     ops_hint: HashMap<u32, usize>,
+    /// `op_box`: the walk's share of the draw and dispatch ops' pools.
+    draw_pool: Vec<usize>,
+    disp_pool: Vec<usize>,
+    /// The stretch's number (`flush_takes` ends one), from 1: `PreRec::walk_taken`'s stamp.
+    stretch_no: u64,
     upload_bytes: u64,
     flips: u64,
     /// A held check at the next submission: Some(compare).
@@ -8279,7 +8414,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { draw_pool: Vec::new(), disp_pool: Vec::new(), stretch_no: 1, take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Default::default(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -8915,6 +9050,55 @@ impl Front {
     /// the command, by the takes at execution or, without them, by the walk's uploads as a
     /// resource's range. Outside the takes' window the GPU reads zeros for it: counted, the first
     /// logged.
+    /// `lean_walk`: whether a record's reads are still to be listed in this stretch (each later
+    /// command with the same record found every range of it met already). A run member's own
+    /// reads (`dispatch_member`, `member`) are stamped apart from a whole record's.
+    #[inline]
+    fn rec_fresh_as(&mut self, pre: &super::shadow::PreRec, member: bool) -> bool {
+        if !(lean_walk() && exec_takes() && !self.exact) {
+            return true;
+        }
+        let again = pre.walk_taken.load(Ordering::Relaxed) == self.stretch_no | (member as u64) << 63;
+        self.stats.rec_takes[again as usize] += 1;
+        !again
+    }
+
+    #[inline]
+    fn rec_fresh(&mut self, pre: &super::shadow::PreRec) -> bool {
+        self.rec_fresh_as(pre, false)
+    }
+
+    /// `rec_fresh`'s record stamped as taken in this stretch.
+    #[inline]
+    fn rec_taken_as(&self, pre: &super::shadow::PreRec, member: bool) {
+        if lean_walk() && exec_takes() && !self.exact {
+            pre.walk_taken.store(self.stretch_no | (member as u64) << 63, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn rec_taken(&self, pre: &super::shadow::PreRec) {
+        self.rec_taken_as(pre, false)
+    }
+
+    /// `rec_fresh` for a draw's stages, by their index (past the fourth always fresh).
+    fn stage_fresh(&mut self, stages: &[Stage]) -> [bool; 4] {
+        let mut f = [true; 4];
+        for (i, s) in stages.iter().enumerate().take(4) {
+            f[i] = self.rec_fresh(&s.pre);
+        }
+        f
+    }
+
+    /// `rec_taken` for a draw's stages listed fresh.
+    fn stages_taken(&self, stages: &[Stage], fresh: &[bool; 4]) {
+        for (i, s) in stages.iter().enumerate().take(4) {
+            if fresh[i] {
+                self.rec_taken(&s.pre);
+            }
+        }
+    }
+
     fn take_gpu_load(&mut self, a: u64, n: u32, ups: &mut Vec<u64>) {
         if n == 0 {
             return;
@@ -8959,6 +9143,7 @@ impl Front {
         }
         self.stretch_start = self.ops.len();
         self.take_gen = self.take_gen.wrapping_add(1).max(1);
+        self.stretch_no += 1;
     }
 
     /// The look clock at the title's hand-over of the submission being walked (`shadow::CUR_H`).
@@ -9382,6 +9567,7 @@ impl Front {
                 let t = std::mem::replace(&mut self.take_pages, Vec::with_capacity(8));
                 self.ops.push(Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
                 self.take_gen = self.take_gen.wrapping_add(1).max(1);
+                self.stretch_no += 1;
             }
         }
         if ups.is_empty() {
@@ -9461,22 +9647,29 @@ impl Front {
         let mut ups = Vec::new();
         let mut wranges: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
         if let Some(m) = pre.member.as_deref() {
+            // (`lean_walk`: a member record met again in this stretch lists its reads no more.)
+            let fresh = self.rec_fresh_as(&pre, true);
             for &(r, base, size) in &pre.srcs.ranges {
                 if m.res.contains(&(r as u32)) {
                     let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
-                    self.take(base, size, write, prog.hash, &mut ups);
+                    if write || fresh {
+                        self.take(base, size, write, prog.hash, &mut ups);
+                    }
                     if write {
                         wranges.push((base, size));
                     }
                 }
             }
-            for &(_, a, n) in &m.loads {
-                if n > 0 && in_window(a & !3, 4 * n as u64) {
-                    self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+            if fresh {
+                for &(_, a, n) in &m.loads {
+                    if n > 0 && in_window(a & !3, 4 * n as u64) {
+                        self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                    }
                 }
-            }
-            for &(a, n) in &m.gpu {
-                self.take_gpu_load(a, n, &mut ups);
+                for &(a, n) in &m.gpu {
+                    self.take_gpu_load(a, n, &mut ups);
+                }
+                self.rec_taken_as(&pre, true);
             }
         }
         self.upload(ups);
@@ -9485,7 +9678,7 @@ impl Front {
             prog_census_note(0, prog.hash, 0, true, false, false);
         }
         let wb = if alone() && !wranges.is_empty() { alone_wb(&wranges, self.queue) } else { WbRanges::new() };
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new() })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
         if !wranges.is_empty() {
@@ -9567,6 +9760,7 @@ impl Front {
             return;
         }
         let groups = if initiator & (1 << 5) != 0 { thread_groups(prog.hash, groups, local, initiator) } else { groups };
+        slow_spin(&AB_SLOW_WALK, 2);
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
         let tm = Tick::now();
         if pre.member.is_some() && self.member_walk_ok(&pre, prog, local, rsrc2, initiator, groups) {
@@ -9780,9 +9974,13 @@ impl Front {
         let first_here = self.exact && !self.rule.inputs.contains_key(&prog.hash);
         let mut ins: Vec<(u64, u64)> = Vec::new();
         let mut ins_unreadable = 0u64;
+        // (`lean_walk`: its record met again in this stretch lists its reads no more.)
+        let fresh = self.rec_fresh(&pre);
         for &(r, base, size) in ranges {
             let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
-            self.take(base, size, write, prog.hash, &mut ups);
+            if write || fresh {
+                self.take(base, size, write, prog.hash, &mut ups);
+            }
             if first_here && !write && in_span(base, size) {
                 ins.push((base, size.min(16 << 20)));
                 ins_unreadable += self.last_unreadable;
@@ -9803,7 +10001,7 @@ impl Front {
         }
         // (`exec_takes`: the pages its record's load words come from, taken with its ranges, so
         // that the mirror holds the CPU's words beside the GPU's when they are copied from it.)
-        if exec_takes() {
+        if exec_takes() && fresh {
             for &(_, a, n) in &srcs.loads {
                 if n > 0 && in_window(a & !3, 4 * n as u64) {
                     self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
@@ -9811,8 +10009,11 @@ impl Front {
             }
         }
         // (The loads the program reads on the GPU, from the mirror: their pages taken alike.)
-        for &(a, n) in &srcs.gpu {
-            self.take_gpu_load(a, n, &mut ups);
+        if fresh {
+            for &(a, n) in &srcs.gpu {
+                self.take_gpu_load(a, n, &mut ups);
+            }
+            self.rec_taken(&pre);
         }
         self.stats.ns_take += t_t.elapsed().as_nanos() as u64;
         let t_u = Tick::now();
@@ -9844,7 +10045,7 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
             prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu })));
+        self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue) } else { WbRanges::new() }, h: self.load_h, gpu })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         for (b, n) in wranges {
@@ -10112,6 +10313,7 @@ impl Front {
         if !self.active() {
             return;
         }
+        slow_spin(&AB_SLOW_WALK, 2);
         let vs = stages.iter().position(|s| s.kind == 2);
         let ps = stages.iter().position(|s| s.kind == 1);
         let plan = if !super::draws::on() {
@@ -10424,13 +10626,18 @@ impl Front {
         // (Alone mode: the buffers the draw's programs store to, written back like a dispatch's:
         // the engine's counters and statistics the CPU reads back may be a pixel program's.)
         let mut dwr: Vec<(u64, u64)> = Vec::new();
-        for (s, &ranges) in stages.iter().zip(&stage_ranges) {
+        // (`lean_walk`: a stage whose record was taken already in this stretch lists none of its
+        // reads again, `stage_fresh`.)
+        let fresh = self.stage_fresh(&stages);
+        for (si, (s, &ranges)) in stages.iter().zip(&stage_ranges).enumerate() {
             for &(r, base, size) in ranges {
                 let write = s.prog.plan.resources.get(r).is_some_and(|x| x.written);
                 if write && alone() {
                     dwr.push((base, size));
                 }
-                self.take(base, size, write, s.prog.hash, &mut ups);
+                if write || fresh[si.min(3)] {
+                    self.take(base, size, write, s.prog.hash, &mut ups);
+                }
                 if first_here && !write && in_span(base, size) {
                     ins.push((base, size.min(16 << 20)));
                     ins_unreadable += self.last_unreadable;
@@ -10480,7 +10687,7 @@ impl Front {
         // (Draws' rule and copies timed too: until 2026-11-28 only dispatches' were, ~11 ms a
         // flip of the walk unaccounted at the main menu.)
         if exec_takes() {
-            for i in [vs, ps].into_iter().flatten() {
+            for i in [vs, ps].into_iter().flatten().filter(|&i| fresh[i.min(3)]) {
                 for &(_, a, n) in &stages[i].sources().loads {
                     if n > 0 && in_window(a & !3, 4 * n as u64) {
                         self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
@@ -10489,11 +10696,12 @@ impl Front {
             }
         }
         // (The loads the programs read on the GPU, from the mirror: their pages taken alike.)
-        for s in [vs, ps].into_iter().flatten() {
+        for s in [vs, ps].into_iter().flatten().filter(|&i| fresh[i.min(3)]) {
             for &(a, n) in &stages[s].sources().gpu {
                 self.take_gpu_load(a, n, &mut ups);
             }
         }
+        self.stages_taken(&stages, &fresh);
         let gl: Vec<(u64, u32, u64)> = if gpu_loads_check() > 0 {
             [vs, ps].into_iter().flatten().flat_map(|s| {
                 let h = stages[s].prog.hash;
@@ -10630,7 +10838,8 @@ impl Front {
             let after = matches!(self.ops.last(), Some(Op::Draw(d)) if d.vs.0.hash == op.vs.0.hash && ph(&d.ps) == ph(&op.ps));
             prog_census_note(1, op.vs.0.hash, ph(&op.ps), after, matches!(op.plan.args, ::native::exec::DrawArgs::Indirect { .. }), false);
         }
-        self.ops.push(Op::Draw(Box::new(op)));
+        let b = op_box(0, &mut self.draw_pool, op);
+        self.ops.push(Op::Draw(b));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
     }
@@ -10771,11 +10980,14 @@ impl Front {
         // (Its pages taken as a draw's: its buffers, the loads its program reads on the GPU and its
         // indirect record.)
         let mut ups = Vec::new();
-        for &(_, b, len) in &v.sources().ranges {
-            self.take(b, len, false, v.prog.hash, &mut ups);
-        }
-        for &(a, n) in &v.sources().gpu {
-            self.take_gpu_load(a, n, &mut ups);
+        if self.rec_fresh(&v.pre) {
+            for &(_, b, len) in &v.sources().ranges {
+                self.take(b, len, false, v.prog.hash, &mut ups);
+            }
+            for &(a, n) in &v.sources().gpu {
+                self.take_gpu_load(a, n, &mut ups);
+            }
+            self.rec_taken(&v.pre);
         }
         self.take(args, stride as u64, false, 0, &mut ups);
         if let Some((a, len)) = other_indices {
@@ -11276,6 +11488,10 @@ impl Front {
         }
         self.flips += 1;
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
+        if self.flips % 1000 == 0 && self.stats.rec_takes[0] + self.stats.rec_takes[1] > 0 {
+            let [n, again] = self.stats.rec_takes;
+            crate::info!("native exec: the walk's stage records by walk flip {}: {} listed, {} met again in their stretch and not listed again ({:.1}%, lean_walk)", self.flips, n, again, 100.0 * again as f64 / (n + again).max(1) as f64);
+        }
         if self.flips % 1000 == 0 && self.stats.take_ranges > 0 {
             crate::info!("native exec: the walk's take ranges by walk flip {}: {} met, {} of them met again in their stretch and not listed again ({:.1}%, DS_NATIVE_TAKE_DEDUPE)", self.flips, self.stats.take_ranges, self.stats.take_ranges_again, 100.0 * self.stats.take_ranges_again as f64 / self.stats.take_ranges as f64);
         }
@@ -13709,7 +13925,7 @@ impl Run {
         // (ab4 -031104: the executor 8.4% less a flip at the main walk's heaviest spot.)
         self.prefetch_ahead(q);
         let t = Tick::now();
-        slow_spin(&AB_SLOW_EXEC, true);
+        slow_spin(&AB_SLOW_EXEC, 0);
         self.run_op(q, o);
         let took = t.elapsed();
         self.stats.busy += took;
@@ -16277,7 +16493,7 @@ impl Run {
                     let mut d = d;
                     let gpu = std::mem::take(&mut d.gpu);
                     let chk = self.gpu_loads_capture(&gpu);
-                    let r = self.k.sync().draw(d, &unl);
+                    let r = self.k.sync().draw(&mut d, &unl);
                     self.gpu_loads_probe(chk);
                     r
                 }
@@ -20317,7 +20533,7 @@ impl Lister {
 
     /// (`d` in its box: moved out of it, ~1.4% of the executor's thread at the level load went to
     /// copying the op, run -215126.)
-    fn draw(&mut self, mut d: Box<DrawOp>, unl: &[Vec<u32>; 2]) -> Result<(), String> {
+    fn draw(&mut self, d: &mut DrawOp, unl: &[Vec<u32>; 2]) -> Result<(), String> {
         // (A draw is the graphics queue's: one asked for on lane 1 finished on lane 0,
         // `Exec::gfx_lane`; none since the draws' queue is their own, the lanes' report counts them.)
         if lanes_on() && self.ex.cur_lane() == 1 {
@@ -20544,12 +20760,14 @@ impl Lister {
         let t_key = Tick::now();
         // (`Front::join_items`: the op's own user words, its first draw's, beside its items'.)
         let own_user: Vec<u32> = if d.item_of.is_empty() { Vec::new() } else { d.vs.2.user().to_vec() };
-        let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
+        // (Its record taken out, a stand-in left in the op for its box's return, `op_done_draw`.)
+        let vref = std::mem::replace(&mut d.vs.2, RecRef::stand_in());
+        let mut vrec = vref.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
         if !d.vs.0.layout.handles.is_empty() {
             self.img.prepare(&mut self.ex, &d.vs.0.layout, &vrec, d.vs.0.hash).map_err(|e| format!("vs {:016x}: its images: {e}", d.vs.0.hash))?;
         }
-        let prec = match d.ps {
+        let prec = match d.ps.take() {
             Some((prog, w, rec)) => {
                 let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]), grave_on().then_some(&mut self.grave));
                 self.ex.place(w, &prog.plan, &mut rec)?;

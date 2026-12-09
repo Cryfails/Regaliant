@@ -1217,7 +1217,7 @@ fn rec_fill(ps: &mut PreState, s: &mut PreStage) {
         return;
     }
     let PreStage::Todo { kind, prog, w, addr, nuser, user } = std::mem::replace(s, PreStage::Missing { kind: 0, addr: 0 }) else { unreachable!() };
-    super::exec::slow_spin(&super::exec::AB_SLOW_REC, false);
+    super::exec::slow_spin(&super::exec::AB_SLOW_REC, 1);
     *s = match pre_record_rec(ps, prog, w, kind, addr, user) {
         Ok(rec) => PreStage::Done { kind, prog, w, addr, rec },
         Err(user) => PreStage::Raw { kind, addr, nuser, user },
@@ -1239,6 +1239,16 @@ pub(super) struct PreRec {
     /// A run's member: the words, resources and loads that are its own, the rest its first's
     /// (`Writer::member`).
     pub(super) member: Option<Box<::native::record::MemberParts>>,
+    /// The walk's stretch (`Front::take_gen`) whose takes listed this record's reads
+    /// (`exec::lean_walk`); 0 none.
+    pub(super) walk_taken: std::sync::atomic::AtomicU64,
+}
+
+impl PreRec {
+    /// A record of nothing (`exec::RecRef::stand_in`).
+    pub(super) fn empty() -> PreRec {
+        PreRec { addr: 0, user: Vec::new(), rec: Vec::new(), srcs: Default::default(), outcome: Default::default(), owners: Vec::new(), run: 0, member: None, walk_taken: Default::default() }
+    }
 }
 
 /// The pre-walk's records by (submission, command, stage kind); its position, (submission << 24)
@@ -1964,7 +1974,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 }
                 super::images::views_used(used);
             }
-            let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone(), run: 0, member: None });
+            let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone(), run: 0, member: None, walk_taken: Default::default() });
             if kind == 0 && matches!(cmd, Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. })) {
                 let l = dispatch_local(regs);
                 if !super::exec::group_ok(l) {
@@ -2840,7 +2850,7 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
             if let Some(f) = st.exec.as_mut() {
                 f.image_owners(&owners);
                 views(f);
-                let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run: 0, member: None });
+                let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run: 0, member: None, walk_taken: Default::default() });
                 match (disp, &r) {
                     (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, pre(*o), groups, initiator),
                     (Some(_), Err(e)) => f.no_program(addr, || format!("its record not written: {e:?}")),
@@ -3895,7 +3905,7 @@ fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
     }
     ITEM_RUN_REC[0].fetch_add(1, Relaxed);
     item_runs_note(prog.hash, 6);
-    Ok(std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome: Outcome { read, ..first.outcome }, owners: first.owners.clone(), run: first.run, member: Some(Box::new(parts)) }))
+    Ok(std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome: Outcome { read, ..first.outcome }, owners: first.owners.clone(), run: first.run, member: Some(Box::new(parts)), walk_taken: Default::default() }))
 }
 
 fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: Vec<u32>) -> Result<std::sync::Arc<PreRec>, Vec<u32>> {
@@ -3951,7 +3961,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     }
     // (A record the walk runs begins a run: one it leaves out, none.)
     let run = if runs && outcome.unread == 0 && outcome.unresolved == 0 && outcome.unplaced == 0 { RUN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 0 };
-    let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run, member: None });
+    let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run, member: None, walk_taken: Default::default() });
     if runs {
         let old = ps.run[k].take();
         if run != 0 {

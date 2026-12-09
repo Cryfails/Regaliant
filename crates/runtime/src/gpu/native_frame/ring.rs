@@ -302,6 +302,33 @@ impl Gates {
         Gates(None)
     }
 
+    /// A handle over a gate buffer of `blocks` blocks at device address `base` that its owner keeps zeroed on the host (the live engine's
+    /// rings, `live_ring`: host-visible memory, zeroed again when a ring is recycled, never by a device command). `take` hands out blocks
+    /// until the `blocks` are used; a command after that is ungated (`missed`), as in a frame that outgrew its zeroed blocks.
+    pub fn over(base: u64, blocks: u32) -> Gates {
+        Gates(Some(std::sync::Arc::new(GateBook { base, filled: std::sync::atomic::AtomicU32::new(blocks), ..Default::default() })))
+    }
+
+    /// The blocks handed out since the last `rearm`, at most the buffer's own (the ones the owner must zero before it hands them out again).
+    pub fn taken(&self) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.as_ref().map_or(0, |g| g.next.load(Relaxed).min(g.filled.load(Relaxed)))
+    }
+
+    /// Commands that asked for a block past what the buffer held since the last `rearm`.
+    pub fn missed(&self) -> u32 {
+        self.0.as_ref().map_or(0, |g| g.missed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Starts the hand-out over: the owner has zeroed the blocks `taken` named.
+    pub fn rearm(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(g) = &self.0 {
+            g.next.store(0, Relaxed);
+            g.missed.store(0, Relaxed);
+        }
+    }
+
     /// The device address of `blocks` consecutive zeroed blocks for one command (a pixel stage's follows the vertex stage's), or 0 when
     /// this frame has no more: that command is not gated. One relaxed atomic add.
     pub fn take(&self, blocks: u32) -> u64 {

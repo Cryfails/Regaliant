@@ -954,6 +954,12 @@ impl<'a> UnrunBook<'a> {
         !matches!(self.0, Kind::None)
     }
 
+    /// Whether the kernels append USE entries (what a GPU-resolved read bound) for the walk's strict check after the frame's fence
+    /// (`resolve::strict_check`): a replay only. A live call has no such check, and its entries would only fill the refusal ring.
+    pub fn records_uses(&self) -> bool {
+        matches!(self.0, Kind::Replay(_))
+    }
+
     /// Skipped commands that may have written anywhere (0 without a book).
     pub fn unknown(&self) -> u64 {
         self.book().map_or(0, |b| b.unknown())

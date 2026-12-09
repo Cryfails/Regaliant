@@ -27,6 +27,8 @@ use super::draw::DrawLane;
 use super::effects::{FlipInfo, Host, LiveCp, LiveHost, StreamWords, Words};
 use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
+use super::live_ring::LiveRings;
+use super::issue::arena::{DevRun, DeviceRuns};
 use super::issue::barrier::{Hazards, ImgStep};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
@@ -238,6 +240,31 @@ pub trait Windows: Send + Sync {
     fn window(&self, r: GuestRange) -> Result<BufRef, &'static str>;
     /// The guest address of byte 0 of a buffer this has handed out.
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64>;
+    /// Where guest memory lies on the device, as the run table the descriptor resolver kernel searches (`resolve.rs`): every window of
+    /// the game's own pages imported in place, as sorted, disjoint pieces with the device address of each piece's start; a version that
+    /// changes with the table. None: windows that have no device addresses (the table is then not offered and a command that needs the
+    /// resolver is refused by name, `desc_gpu_resolver_no_ring`).
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        None
+    }
+}
+
+/// The run table of windows given as (start, end, device address of start), in any order: sorted by start, a window that overlaps an
+/// earlier one is cut to the part past it (the same bytes are the same memory, so the earlier window's piece answers them), a window
+/// wholly inside an earlier one is dropped, and touching windows stay separate pieces (a range that straddles two is not in one buffer).
+fn run_table(mut wins: Vec<(u64, u64, u64)>) -> Vec<DevRun> {
+    wins.sort_unstable_by_key(|w| (w.0, std::cmp::Reverse(w.1)));
+    let mut out: Vec<DevRun> = Vec::with_capacity(wins.len());
+    let mut top = 0u64;
+    for (start, end, dev) in wins {
+        if end <= start || end <= top {
+            continue;
+        }
+        let from = start.max(top);
+        out.push(DevRun { start: from, end, dev: dev + (from - start) });
+        top = end;
+    }
+    out
 }
 
 /// The seam's arena over the game's memory in place (see the module's text).
@@ -442,6 +469,12 @@ impl Arena for LiveArena {
 
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
+    }
+
+    /// The device run table of the game's windows: what a descriptor chain a shader wrote is followed through on the device
+    /// (`resolve.rs`). Without it a draw or dispatch whose descriptors or arguments a shader wrote is refused (`desc_gpu_resolver_no_ring`).
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        self.win.device_runs()
     }
 }
 
@@ -1244,6 +1277,14 @@ impl HoleSink for LiveHoles {
     }
 }
 
+/// A hole a GPU refusal ring named (`live_ring`): logged as the first holes are, counted by name past the line cap (the flip's totals line).
+fn note_ring_hole(h: &Hole) {
+    let name = intern(&h.name);
+    if hole_line_wanted(&HOLE_LINES, HOLE_LINES_MAX, &TOTALS, name) {
+        crate::info!("NFRAME LIVE {h}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // What the queues share, and one queue's consumers
 // ---------------------------------------------------------------------------------------------
@@ -1335,6 +1376,9 @@ pub struct LiveShared {
     epochs: Mutex<Epochs>,
     /// What the unrun book says of a word, for the waits and the hooks (leaf lock). The arena's.
     words: Arc<super::wordbook::WordBook>,
+    /// The GPU refusal rings (`live_ring`): the resolver and the programs' refusal sites append to the current one, the gfx flip turns it.
+    /// Unset where the device gives no ring (a test): the contexts carry no ring and a command that needs one is refused by name.
+    rings: OnceLock<Arc<LiveRings>>,
     /// The refused and skipped commands that made notes, by record sequence: what a STOP names (leaf lock, never held across a call).
     ring: Mutex<RefusedRing>,
     /// The gfx queue's rendering-instance leaf (`live_draw`): shared with the draw lane's device and every queue's recorder.
@@ -1392,6 +1436,9 @@ pub struct Refused {
     /// The first range the command would have written (start, end), and how many ranges it added to the unrun book.
     pub would: Option<(u64, u64)>,
     pub ranges: u32,
+    /// What made the command a writer that may have written anywhere (the unrun book's `raise` cause: `target_msaa_extent`,
+    /// `stage_store_pointer`, `desc_gpu_written_store`, ...), when it raised one: its own reason, apart from the hole that refused it.
+    pub cause: Option<&'static str>,
 }
 
 /// Reader refusals whose writer was looked for (`LiveShared::book`) and the nanoseconds the look and the booking of those took.
@@ -1713,12 +1760,31 @@ impl LiveShared {
             spare_draw: Mutex::new(first_draw.map(SendDraw)),
             epochs: Mutex::new(Epochs::default()),
             words,
+            rings: OnceLock::new(),
             ring: Mutex::new(RefusedRing::default()),
             leaf,
             draws_refused: Mutex::new(None),
             flight,
             counts: Counts::default(),
         })
+    }
+
+    /// Gives the shared engine its refusal rings (once, when the device made them).
+    pub fn set_rings(&self, rings: Arc<LiveRings>) {
+        let _ = self.rings.set(rings);
+    }
+
+    /// The refusal ring a consumer call records with: the address the resolver and the programs' refusal sites append at, the command gates
+    /// and the notes for image tables (`Ctx::ring`, `Ctx::gates`, `Ctx::notes`). Taken at the start of the call: the ring that was current
+    /// then stays unread until every call that began in its epoch is done (`end_epoch`). Without rings the context is as it was (no ring).
+    /// Cost: one read lock and two reference counts.
+    fn arm(&self, cx: &mut Ctx<'_>) {
+        if let Some(r) = self.rings.get() {
+            let g = r.current();
+            cx.ring = g.addr;
+            cx.notes = Some(g.notes);
+            cx.gates = g.gates;
+        }
     }
 
     /// The image store for one method (a try first; the wait is timed when another queue holds it).
@@ -1860,6 +1926,7 @@ impl LiveShared {
             writer: None,
             would: fed.and_then(|f| f.would),
             ranges: fed.map_or(0, |f| f.ranges),
+            cause: fed.and_then(|f| f.cause),
         };
         let bases: &[Span] = if refused { attempts } else { &[] };
         let mut ring = self.ring.lock();
@@ -1892,6 +1959,16 @@ impl LiveShared {
         let snap: [u64; MAX_QUEUES] = std::array::from_fn(|s| spine.recorded_through(s));
         let tick = self.flight.now();
         let (cur, complete) = self.epochs.lock().end_quiet(snap, tick, &|s| spine.done_value(s), &|t| self.flight.clear(t));
+        // The refusal ring of the epoch that ended is retired and the next one is current; the rings of the epochs that are complete are read
+        // (the holes the resolver and the programs' refusal sites named are counted and logged as every hole is) and given back.
+        if let Some(rings) = self.rings.get() {
+            rings.rotate(cur.saturating_sub(1));
+            if let Some(e) = complete {
+                for h in rings.drain(e) {
+                    note_ring_hole(&h);
+                }
+            }
+        }
         if let Some(mut table) = super::bindless::existing() {
             table.set_frame(cur);
             if let Some(e) = complete {
@@ -2504,6 +2581,7 @@ impl DispatchSink for LiveDispatch {
         // named hole; nothing is read back.)
         let verdict = {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            sh.arm(&mut cx);
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
         self.images.finish();
@@ -2525,6 +2603,7 @@ impl DispatchSink for LiveDispatch {
         let mut holes = LiveHoles::new(self.holes.clone());
         {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            sh.arm(&mut cx);
             self.consumer.skipped_before(at, addr, regs, why, &mut cx);
         }
         self.images.finish();
@@ -2587,6 +2666,7 @@ impl CommandHook for LiveDraws {
         let mut skipped = true;
         if let Some(SendDraw(draw)) = lane.as_mut() {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
+            sh.arm(&mut cx);
             // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
             let refused = if !draw.runs() {
                 Some(name::LIVE_DRAW_NOT_RUN)
@@ -2730,6 +2810,8 @@ struct Win {
     class: Class,
     /// The flip it was imported at (the fault reports' "since when").
     born: u64,
+    /// The device address of the buffer's first byte (asked once, when the window was made; 0: the device gives no buffer an address).
+    dev: u64,
 }
 
 #[derive(Default)]
@@ -2740,6 +2822,10 @@ struct WinState {
     /// Windows (start, end) the driver refused to import, with the refusal's name: asked for again, they are answered from here
     /// (a refused import is a driver call that fails, and a command asks for its range again at every dispatch).
     failed: HashMap<(u64, u64), &'static str>,
+    /// Grows with every window made or dropped: the run table is made again when it differs (`Windows::device_runs`).
+    version: u64,
+    /// The run table of `version`.
+    table: Option<(u64, Arc<Vec<DevRun>>)>,
 }
 
 /// [`Windows`] on the process's Vulkan device: the game's memory imported in place (`VK_EXT_external_memory_host`), coherent
@@ -2876,6 +2962,7 @@ impl Windows for VkWindows {
         if let Some(start) = stale {
             // (The old copy is kept alive, never freed: a command already recorded may still read it.)
             st.by_start.remove(&start);
+            st.version += 1;
         }
         if st.by_start.len() >= WINDOWS_MAX {
             return Err(name::IMPORT_LIMIT);
@@ -2894,12 +2981,38 @@ impl Windows for VkWindows {
         };
         st.bytes += stop - start;
         st.by_buffer.insert(buffer.as_raw(), start);
-        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class, born: crate::gpu::frame_now() });
+        st.by_start.insert(start, Win { end: stop, buffer, _memory: memory, class, born: crate::gpu::frame_now(), dev: crate::gpu::vk::ctx().buffer_address(buffer) });
+        st.version += 1;
         Ok(BufRef { buffer, offset: r.base - start, len: r.len })
     }
 
     fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
         self.state.lock().by_buffer.get(&buffer.as_raw()).copied()
+    }
+
+    /// The windows that are the game's own pages in place (`Class::Writable`): a copy of read-only pages is the game's memory only while
+    /// the pages stay read-only, which a table the device keeps for a while cannot know, so a chain that ends in one is the resolver's
+    /// `desc_gpu_unmapped` (a named hole), never a read of a stale copy. Made again only when a window was made or dropped; the device
+    /// address of an imported buffer is asked once, when the window is made (`bufferDeviceAddress`; none: no table).
+    fn device_runs(&self) -> Option<DeviceRuns> {
+        let mut st = self.state.lock();
+        if let Some((v, runs)) = &st.table {
+            if *v == st.version {
+                return Some(DeviceRuns { version: *v + 1, runs: runs.clone() });
+            }
+        }
+        let mut wins = Vec::with_capacity(st.by_start.len());
+        for (&start, w) in st.by_start.iter().filter(|(_, w)| w.class == Class::Writable) {
+            if w.dev == 0 {
+                return None;
+            }
+            wins.push((start, w.end, w.dev));
+        }
+        let runs = Arc::new(run_table(wins));
+        let v = st.version;
+        st.table = Some((v, runs.clone()));
+        // (The resolver treats version 0 as "nothing sent": the table's own versions start at 1.)
+        Some(DeviceRuns { version: v + 1, runs })
     }
 }
 
@@ -3215,6 +3328,9 @@ pub fn wait_for_writers_cached(start: u64, len: u64) -> Option<Wait> {
 /// named gap the boot row prints, not a pass.
 pub static READ_RANGE_UNRESOLVED: AtomicU64 = AtomicU64::new(0);
 
+/// The offset in the game's image of the code that called the readback helper (`engine::rb_live_check`), set just before it stops the session.
+pub static READBACK_CALLER: AtomicU64 = AtomicU64::new(0);
+
 /// The engine's STOP: one line naming what the game's CPU read, the writer and why its output does not exist, then the heap watch's
 /// report, then the end of the session. Text only (the test sees it): `site` is the hook's address in the game's image, the range the
 /// bytes read, `wait` the outcome, `ring` what is known of the refused commands.
@@ -3247,14 +3363,23 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
         Wait::UnknownWriter { rseq, slot } => match ring.get(rseq) {
             Some(r) => {
                 let (q, program, refusal) = describe(r);
-                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, "unknown".into(), chain(&ring.walk(r)))
+                // The root is where the chain ends, as for a refused writer; the command's own cause (why it may have written anywhere)
+                // follows it. Only a command the ring does not hold has an unknown root.
+                let w = ring.walk(r);
+                let root = w.steps.last().unwrap_or(r);
+                let (rq, rprogram, rrefusal) = describe(root);
+                let cause = r.cause.map_or(String::new(), |c| format!(" cause {c}"));
+                (name::UNKNOWN_WRITER.to_string(), q, program, refusal, format!("{rq} program {rprogram} {rrefusal} (after {} steps){cause}", w.steps.len().saturating_sub(1)), chain(&w))
             }
             None => (name::UNKNOWN_WRITER.to_string(), format!("slot{slot} rseq {rseq}"), "unknown".into(), "unknown (not in the ring)".into(), "unknown".into(), "none".into()),
         },
         _ => ("none".into(), "none".into(), "none".into(), "none".into(), "none".into(), "none".into()),
     };
+    // (The game code that called the readback helper, when the hook knew it: an offset in the game's image, 0 when not.)
+    let caller = READBACK_CALLER.load(Ordering::Relaxed);
+    let caller = if caller != 0 { format!(" caller eboot+{caller:#x}") } else { String::new() };
     format!(
-        "NFRAME LIVE STOP {nm} site eboot+{site:#x} range {start:#x}+{len:#x} detail {detail} writer {writer} program {program} refusal {refusal} root {root} chain {chain} flip {flip}"
+        "NFRAME LIVE STOP {nm} site eboot+{site:#x} range {start:#x}+{len:#x} detail {detail} writer {writer} program {program} refusal {refusal} root {root} chain {chain} flip {flip}{caller}"
     )
 }
 
@@ -3326,8 +3451,9 @@ pub fn row() -> Option<String> {
     let images = GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|g| format!(" {}", g.shared.arena.life().row(super::FLIPS_SEEN.load(Ordering::Relaxed)))).unwrap_or_default();
     let (ring_n, img_n, img_dropped) = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or((0, 0, 0), |g| g.shared.ring.lock().sizes());
     let writers = format!(" writer_links={} writer_link_ms={} refused_ring={ring_n} writer_book={img_n} writer_book_dropped={img_dropped}", LINKS.load(Ordering::Relaxed), LINK_NS.load(Ordering::Relaxed) / 1_000_000);
+    let rings = GLOBAL.get().and_then(|g| g.as_ref().ok()).and_then(|g| g.shared.rings.get().map(|r| format!(" {}", r.row()))).unwrap_or_else(|| " live_rings none".to_string());
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed)) + &live_draw::row() + " " + &super::livepresent::row() + " " + &cost_row())
+    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed)) + &live_draw::row() + " " + &super::livepresent::row() + " " + &cost_row())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3391,6 +3517,12 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     GONE_ON.store(true, Ordering::Release);
     let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
+    // The GPU refusal rings: a command whose descriptors or arguments a shader wrote needs one (the resolver appends what it refuses). A device
+    // that gives them no address or no memory leaves the engine as it was: such a command is refused by name.
+    match super::live_ring::host_rings() {
+        Ok(r) => shared.set_rings(Arc::new(r)),
+        Err(e) => crate::warn!("native_frame live: no refusal rings ({e}): commands the device resolves are refused (desc_gpu_resolver_no_ring)"),
+    }
     if split {
         *shared.draws_refused.lock() = Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING);
     }
@@ -3543,6 +3675,26 @@ mod tests {
         }
     }
 
+    /// One window over all of the game's memory, with the device run table such a window has: guest [BASE, BASE + 1 MiB) at device address 0x20_0000.
+    struct RunWindow;
+
+    impl Windows for RunWindow {
+        fn window(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            OneWindow.window(r)
+        }
+        fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> {
+            OneWindow.guest_of(buffer)
+        }
+        fn device_runs(&self) -> Option<DeviceRuns> {
+            Some(DeviceRuns { version: 3, runs: Arc::new(vec![DevRun { start: BASE, end: BASE + (1 << 20), dev: 0x20_0000 }]) })
+        }
+    }
+
+    thread_local! {
+        /// What a draw lane that runs saw of its context on this thread: (ring address, a gate block, notes given, runs in the table).
+        static SEEN: std::cell::RefCell<Vec<(u64, u64, bool, Option<usize>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// Logs the commands a batch's command buffer is given: (command buffer, what).
     struct LogOps(Log, Arc<Fake>);
 
@@ -3659,7 +3811,8 @@ mod tests {
         fn runs(&self) -> bool {
             self.runs
         }
-        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, _cx: &mut Ctx<'_>) -> Verdict {
+        fn run(&mut self, _at: &At, _c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+            SEEN.with(|s| s.borrow_mut().push((cx.ring, cx.gates.take(2), cx.notes.is_some(), cx.io.arena.device_runs().map(|r| r.runs.len()))));
             self.skipped.lock().push("fake_run");
             Verdict::Skip("fake_run")
         }
@@ -3768,6 +3921,10 @@ mod tests {
         }
 
         fn build(live: bool, runs: bool, images: Box<dyn ImageStore>) -> Rig {
+            Rig::build_over(live, runs, images, Arc::new(OneWindow))
+        }
+
+        fn build_over(live: bool, runs: bool, images: Box<dyn ImageStore>, windows: Arc<dyn Windows>) -> Rig {
             let fake = Arc::new(Fake::default());
             let host = Arc::new(SparseHost::new());
             *fake.mem.lock() = Some(host.clone());
@@ -3776,7 +3933,7 @@ mod tests {
                 spine.set_live();
             }
             let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
-            let arena = Arc::new(LiveArena::new(host.clone(), Arc::new(OneWindow), spine.clone()));
+            let arena = Arc::new(LiveArena::new(host.clone(), windows, spine.clone()));
             let log: Log = Arc::new(Mutex::new(Vec::new()));
             let ended = log.clone();
             let leaf = Arc::new(RenderLeaf::new(Box::new(move |cb| ended.lock().push((cb.as_raw(), "end_rendering".into())))));
@@ -4215,7 +4372,7 @@ mod tests {
     /// level, not to a later refusal of another level of the same surface; a recorded write that covers a booking ends it.
     #[test]
     fn live_chain_the_book_of_writers_carries_levels_and_layers_and_a_recorded_write_clears_its_link() {
-        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0 };
+        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0, cause: None };
         let mut ring = RefusedRing::default();
         let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
         let lvl = |l: u32| Span { base: 0x7000, lo: l, hi: l, first: 0, count: u32::MAX };
@@ -4241,7 +4398,7 @@ mod tests {
     /// only a level), and a recorded write clears only the part it covers: the rest of the booking still links.
     #[test]
     fn live_chain_a_reader_span_matches_layers_and_a_partial_write_clears_only_its_part() {
-        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0 };
+        let rf = |id: u64| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: name::LIVE_DRAW_NOT_RUN, detail: None, id, addr: 0x1000, flip: 1, writer: None, would: None, ranges: 0, cause: None };
         let part = |lo: u32, hi: u32, first: u32, count: u32| Span { base: 0x7000, lo, hi, first, count };
         let mut ring = RefusedRing::default();
         ring.book(None, rf(0), &[part(0, 1, 0, 2)]); // booking 1: levels 0..1, layers 0 and 1
@@ -4285,7 +4442,7 @@ mod tests {
 
     #[test]
     fn live_chain_ends_are_named_for_an_evicted_writer_an_overwritten_one_a_cycle_a_long_chain_and_an_empty_ring() {
-        let rf = |n: &'static str, id: u64, writer: Option<Link>| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: n, detail: None, id, addr: 0x1000, flip: 1, writer, would: None, ranges: 0 };
+        let rf = |n: &'static str, id: u64, writer: Option<Link>| Refused { slot: 0, queue: 7, seq: id, packet: id, program: 0, name: n, detail: None, id, addr: 0x1000, flip: 1, writer, would: None, ranges: 0, cause: None };
         let mut ring = RefusedRing::default();
         // A writer that left the ring.
         assert_eq!(ring.walk(&rf(hole::READ_BEFORE_WRITE, 1, Some(Link::Rseq(999)))).end, End::Evicted);
@@ -5201,5 +5358,97 @@ mod tests {
         *r.queue.shared.draws_refused.lock() = Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING);
         r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 3));
         assert_eq!(r.skipped.lock().last().copied(), Some(live_draw::name::IMAGE_FAMILY_TRANSFER_MISSING));
+    }
+
+    // ---- the device run table and the refusal ring of the live engine (a command whose descriptors a shader wrote needs both) ----
+
+    #[test]
+    fn live_run_table_is_sorted_disjoint_and_cut_where_windows_overlap() {
+        // Out of order, one inside another, one overlapping the end of another, two touching.
+        let t = run_table(vec![(0x9000, 0xa000, 0x900), (0x1000, 0x3000, 0x100), (0x1800, 0x2000, 0x180), (0x2800, 0x4000, 0x280), (0x4000, 0x5000, 0x400), (0x7000, 0x7000, 0x700)]);
+        let v: Vec<(u64, u64, u64)> = t.iter().map(|r| (r.start, r.end, r.dev)).collect();
+        // The window [0x1800, 0x2000) is wholly inside the first: dropped. [0x2800, 0x4000) starts inside it: only [0x3000, 0x4000) is new,
+        // at the device address of its own byte 0x3000. [0x4000, 0x5000) touches it and stays a piece of its own. The empty window is gone.
+        assert_eq!(v, [(0x1000, 0x3000, 0x100), (0x3000, 0x4000, 0x280 + 0x800), (0x4000, 0x5000, 0x400), (0x9000, 0xa000, 0x900)]);
+        assert!(v.windows(2).all(|w| w[0].1 <= w[1].0), "sorted and disjoint");
+        assert!(run_table(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn live_a_window_over_the_game_gives_the_arena_a_device_run_table_and_one_without_addresses_gives_none() {
+        let r = Rig::build_over(true, false, Box::new(NoImages), Arc::new(RunWindow));
+        let t = Arena::device_runs(&*r.arena).expect("the windows have a table");
+        assert_eq!((t.version, t.runs.len(), t.runs[0].start, t.runs[0].dev), (3, 1, BASE, 0x20_0000));
+        // Must change nothing where the windows offer none (the default of `Windows`, as before): no table, the commands that need it are refused by name.
+        let r = Rig::new(true);
+        let bare = LiveArena::new(r.host.clone(), Arc::new(OneWindow), r.spine.clone());
+        assert!(Arena::device_runs(&bare).is_none());
+    }
+
+    fn fake_rings(n: usize) -> (Arc<LiveRings>, Vec<Arc<Mutex<Vec<u8>>>>) {
+        use super::super::live_ring::{RingMem, tests_support::FakeRing};
+        let rings: Vec<FakeRing> = (0..n as u64).map(|i| FakeRing::new(0x100_0000 * (i + 1))).collect();
+        let mems = rings.iter().map(|r| r.mem()).collect();
+        (Arc::new(LiveRings::new(rings.into_iter().map(|r| Box::new(r) as Box<dyn RingMem>).collect()).unwrap()), mems)
+    }
+
+    #[test]
+    fn live_a_draw_that_needs_the_resolver_gets_the_ring_the_gates_the_notes_and_the_run_table() {
+        let regs = Regs::new();
+        SEEN.with(|s| s.borrow_mut().clear());
+        // Without rings (the engine as it was): no ring, no gate, no notes, and the table the windows have.
+        let r = Rig::build_over(true, true, Box::new(NoImages), Arc::new(RunWindow));
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 1));
+        assert_eq!(SEEN.with(|s| s.borrow().clone()), vec![(0, 0, false, Some(1))]);
+        // With rings: the current ring's address, a block of its gates (a draw takes two), its notes.
+        let (rings, _) = fake_rings(3);
+        r.queue.shared.set_rings(rings.clone());
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 2));
+        let seen = SEEN.with(|s| s.borrow().clone());
+        assert_eq!(seen[1], (0x100_0000, 0x100_0000 + 0x1000, true, Some(1)), "{seen:?}");
+        // The flip turns the ring: the next draw records with the next one.
+        r.queue.shared.end_epoch(&r.spine);
+        r.draws.lock().command(&command_ctx(&regs, crate::gpu::GFX, 3));
+        let seen = SEEN.with(|s| s.borrow().clone());
+        assert_eq!(seen[2].0, 0x200_0000, "{seen:?}");
+        assert_eq!(rings.current().addr, 0x200_0000);
+    }
+
+    #[test]
+    fn live_the_flips_read_the_ring_of_a_completed_epoch_and_give_it_back() {
+        let (rings, mems) = fake_rings(3);
+        let r = Rig::new(true);
+        r.queue.shared.set_rings(rings.clone());
+        // A refusal of the resolver in the first ring (the one current in epoch 0).
+        {
+            let mut m = mems[0].lock();
+            m[0..4].copy_from_slice(&1u32.to_le_bytes());
+            let mut e = vec![0u8; 32];
+            e[0..4].copy_from_slice(&9u32.to_le_bytes());
+            e[4..8].copy_from_slice(&super::super::ring::CODE_DESC_GPU_UNMAPPED.to_le_bytes());
+            e[8..16].copy_from_slice(&0x4_0000_1000u64.to_le_bytes());
+            e[16..20].copy_from_slice(&(crate::gpu::GFX).to_le_bytes());
+            m.extend(e);
+        }
+        // The first flip ends epoch 0 (nothing is complete yet: epoch 1 has not ended), the second completes it.
+        r.queue.shared.end_epoch(&r.spine);
+        assert!(rings.row().contains("drained=0"), "{}", rings.row());
+        r.queue.shared.end_epoch(&r.spine);
+        assert!(rings.row().contains("rotations=2 drained=1 entries=1 holes=1"), "{}", rings.row());
+        assert_eq!(mems[0].lock().len(), 16, "the ring was recycled");
+    }
+
+    #[test]
+    fn live_a_stop_names_the_root_of_an_unknown_writers_chain_and_its_own_cause() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let stamp = r.spine.next_rseq();
+        r.arena.words.raise(r.slot, stamp);
+        let rf = Refused { slot: r.slot, queue: u32::MAX, seq: 16516, packet: 16516, program: 0, name: "desc_gpu_resolver_no_ring", detail: None, id: 1, addr: 0x1016b006b4, flip: 12, writer: None, would: Some((0x115d100000, 0x115d100000 + 0x1560000)), ranges: 2, cause: Some("target_msaa_extent") };
+        r.queue.shared.ring.lock().put(stamp, rf);
+        let w = hooks.wait_for_writers(BASE + 0x1000, 0x40);
+        let line = stop_line(0x909970, BASE + 0x1000, 0x1008, &w, &r.queue.shared.ring.lock(), 12);
+        assert!(line.contains("root q4294967295 #16516 program none desc_gpu_resolver_no_ring (after 0 steps) cause target_msaa_extent chain "), "{line}");
+        assert!(!line.contains("root unknown"), "{line}");
     }
 }

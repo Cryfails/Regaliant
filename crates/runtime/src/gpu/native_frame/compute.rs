@@ -3101,7 +3101,7 @@ impl SeamCompute {
             j.block = (ring, ring_at);
         }
         if let Some(runs) = &runs {
-            let uses = cx.unrun.is_replay();
+            let uses = cx.unrun.records_uses();
             let stamp = super::resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             self.gpu.resolve(cb, &jobs, stamp, at.seq as u32, at.queue, cx.ring, runs, uses).map_err(Why::new)?;
             // Memory no range names was read by address: a later write waits for it.

@@ -3961,7 +3961,7 @@ impl DrawLane {
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.is_replay())
+            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
         let same = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
@@ -4546,7 +4546,7 @@ impl DrawLane {
                     return Err(resolve::refusal::LOAD_ADDRESS_UNPROVEN);
                 }
             }
-            let uses = cx.unrun.is_replay();
+            let uses = cx.unrun.records_uses();
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.

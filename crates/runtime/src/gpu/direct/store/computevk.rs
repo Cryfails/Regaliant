@@ -213,6 +213,86 @@ fn binary_of(c: &runtime_vk::Ctx, d: &Device, shader: vk::ShaderEXT) -> Result<V
     Ok(data.bytes().into())
 }
 
+/// What `pdiag_claim` found and did in one module.
+struct PdiagClaim {
+    mode: &'static str,
+    fns: u32,
+    calls: u32,
+    loops: u32,
+}
+
+/// Diagnosis branch only (diag-claim, never merged): the emission of the refusal ring's claim function (`rdna` `mem::ring_claim_function`:
+/// the module's one function with `DontInline` and five parameters) is changed before the driver sees it, and nothing it computes:
+/// `PDIAG_CLAIM` unset or `dontunroll` marks the probe loop's `OpLoopMerge` `DontUnroll` (SPIR-V 3.23 Loop Control 0x2: "Strong request,
+/// to the degree possible, to keep this loop as a loop, without unrolling"); `inline` clears the function's `DontInline` (3.24 Function
+/// Control 0x2); `both` does the two; `none` leaves the module as it is. The counts are of the module as translated.
+fn pdiag_claim(words: &[u32]) -> (Vec<u32>, PdiagClaim) {
+    const OP_FUNCTION: u32 = 54;
+    const OP_FUNCTION_PARAMETER: u32 = 55;
+    const OP_FUNCTION_END: u32 = 56;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const OP_LOOP_MERGE: u32 = 246;
+    const DONT_INLINE: u32 = 0x2;
+    const DONT_UNROLL: u32 = 0x2;
+    const UNROLL: u32 = 0x1;
+    let mode: &'static str = match std::env::var("PDIAG_CLAIM").as_deref() {
+        Ok("inline") => "inline",
+        Ok("both") => "both",
+        Ok("none") => "none",
+        _ => "dontunroll",
+    };
+    let (unroll, inline) = (matches!(mode, "dontunroll" | "both"), matches!(mode, "inline" | "both"));
+    let mut out = words.to_vec();
+    let mut d = PdiagClaim { mode, fns: 0, calls: 0, loops: 0 };
+    if out.len() < 5 {
+        return (out, d);
+    }
+    // First pass: the claim functions (DontInline, five parameters) and where their OpFunction is.
+    let mut claims: Vec<(u32, usize, usize)> = Vec::new(); // (id, OpFunction index, OpFunctionEnd index)
+    let mut cur: Option<(u32, usize, bool, u32)> = None; // (id, index, dont_inline, params)
+    let mut i = 5;
+    while i < out.len() {
+        let (len, op) = ((out[i] >> 16) as usize, out[i] & 0xFFFF);
+        if len == 0 || i + len > out.len() {
+            return (words.to_vec(), d);
+        }
+        match op {
+            OP_FUNCTION => cur = Some((out[i + 2], i, out[i + 3] & DONT_INLINE != 0, 0)),
+            OP_FUNCTION_PARAMETER => {
+                if let Some(c) = cur.as_mut() {
+                    c.3 += 1;
+                }
+            }
+            OP_FUNCTION_END => {
+                if let Some((id, at, dont, params)) = cur.take() {
+                    if dont && params == 5 {
+                        claims.push((id, at, i));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    d.fns = claims.len() as u32;
+    let mut i = 5;
+    while i < out.len() {
+        let (len, op) = ((out[i] >> 16) as usize, out[i] & 0xFFFF);
+        if op == OP_FUNCTION_CALL && claims.iter().any(|c| c.0 == out[i + 3]) {
+            d.calls += 1;
+        }
+        if op == OP_LOOP_MERGE && claims.iter().any(|c| c.1 < i && i < c.2) && unroll && out[i + 3] & (UNROLL | DONT_UNROLL) == 0 {
+            out[i + 3] |= DONT_UNROLL;
+            d.loops += 1;
+        }
+        if op == OP_FUNCTION && inline && claims.iter().any(|c| c.1 == i) {
+            out[i + 3] &= !DONT_INLINE;
+        }
+        i += len;
+    }
+    (out, d)
+}
+
 fn words_as_bytes(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
 }
@@ -221,9 +301,11 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
 /// driver create the object from it. Returns the microseconds the first creation took.
 pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
     let program = &lowered.program;
+    let (spirv, diag) = pdiag_claim(&lowered.spirv);
     let start = Instant::now();
-    let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&lowered.spirv))?;
+    let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&spirv))?;
     let create_us = start.elapsed().as_micros();
+    eprintln!("PDIAG prog={:016x} mode={} claim_fns={} calls={} loops_marked={} words={} create_us={create_us}", program.id(), diag.mode, diag.fns, diag.calls, diag.loops, spirv.len());
     let binary = binary_of(c, d, object.shader);
     destroy(c, d, object);
     let binary = binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?;
@@ -231,8 +313,10 @@ pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowe
     std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
     write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
         .map_err(|e| Refusal::with(refusal::BINARY, e))?;
+    let r0 = Instant::now();
     let again = reload(c, d, folder, program).map_err(|r| Refusal::with(refusal::RELOAD, r.to_string()))?;
     destroy(c, d, again);
+    eprintln!("PDIAG_BIN prog={:016x} reload_us={} make_us={} binary_bytes={}", program.id(), r0.elapsed().as_micros(), start.elapsed().as_micros(), binary.len());
     Ok(create_us)
 }
 

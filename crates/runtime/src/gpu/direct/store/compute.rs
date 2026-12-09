@@ -527,14 +527,19 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     if regs.lds_dwords() > MAX_LDS_DWORDS {
         return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
     }
+    // diag-claim (diagnosis branch only): the time of each step of the lowering, one PDIAG_LOWER line for each program lowered.
+    let pd0 = std::time::Instant::now();
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
     let lanes = if check_lanes { super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
+    let pd_scan = pd0.elapsed().as_micros();
     if let Some(form) = lanes.refused {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
     }
     // The resource list: the plan's order, each from the dispatch's spec or its default.
     let user_sgprs = regs.user_sgprs() as u16;
+    let pd1 = std::time::Instant::now();
     let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs, 0, false, &regs.seeds());
+    let pd_analyze = pd1.elapsed().as_micros();
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }
@@ -557,8 +562,10 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     // The fixed layout has no storage buffer descriptor: a program with a buffer or a global base reads it by address.
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
     let spec_words = spec.to_words();
+    let pd2 = std::time::Instant::now();
     let translated = shaders::translate_code_unkept(&capture.code, capture.code_hash, spec.clone())
         .map_err(|e| Refusal::with(refusal::TRANSLATE_REFUSED, normalized(&e)))?;
+    let pd_translate = pd2.elapsed().as_micros();
     // The first-lane reads the scan left to the translation: each must have been translated by the path that is proven.
     if let Some(form) = super::lanes::first_lane_unproven(&lanes.first_lane, &lanes.first_lane_uniform, &translated.out.first_lane) {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
@@ -618,6 +625,8 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
         kinds.push(Resource { res: index as u32, kind, writes: res.written });
     }
     let program = ComputeProgram { cs: record, modifier: capture.modifier, from_registers: capture.from_registers, push, sgpr_pc, flags, bindings, watchdog };
+    eprintln!("PDIAG_LOWER code={:016x} wave64={wave64} insts={} scan_us={pd_scan} analyze_us={pd_analyze} translate_us={pd_translate} total_us={} spirv_words={}",
+        capture.code_hash, insts.len(), pd0.elapsed().as_micros(), spirv.len());
     Ok(Lowered { program, spirv, recipe: rows, resources: kinds, warnings: translated.out.warnings.clone() })
 }
 

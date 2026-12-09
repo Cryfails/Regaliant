@@ -700,10 +700,32 @@ mod tests {
         assert_eq!(Counts::get(&s.counts.queries), [2, 1, 1]);
         // Two layers judged by `verdicts`, and the owed query judged its layers too.
         assert!(Counts::get(&s.counts.verdicts)[1] >= 2 && Counts::get(&s.counts.verdicts)[0] == 0);
-        let line = s.fill_notes().into_iter().find(|l| l.starts_with("guest_syncs")).expect("the sync line");
+        // (The sync line is found by its name: `fill_notes` ends with the t_resource_level_0 commands line when the counts are on.)
+        let line = s.fill_notes().into_iter().find(|l| l.starts_with("guest_syncs")).unwrap();
         assert!(line.contains("buffer readers asked 2, over a registered surface 1, owing 1;"), "{line}");
         s.counts.new_frame();
         assert_eq!(Counts::get(&s.counts.queries), [0; 3]);
+        done(s);
+    }
+
+    /// The census row `float_denorm32_device_choice` (G374): the modules a frame's draws and dispatches ran whose f32 denormals the device decides, once
+    /// each by handle, only when the census tool asked, from zero each frame.
+    #[test]
+    fn the_float_denorm32_row_counts_each_module_once_a_frame_and_only_when_asked() {
+        let row = |s: &NativeImages| s.census_names().into_iter().find(|(n, _)| *n == name::FLOAT_DENORM32_DEVICE_CHOICE).map(|(_, c)| c);
+        let (mut s, _a, _ss) = store(|_| {});
+        s.counts.on = false;
+        s.note_float_module(7);
+        assert_eq!(row(&s), None, "nothing is kept or printed unless the census tool asked");
+        s.counts.on = true;
+        assert_eq!(row(&s), Some(0), "the row is always printed when asked, with its count");
+        for h in [7, 7, 9, 7, 9] {
+            s.note_float_module(h);
+        }
+        assert_eq!(row(&s), Some(2), "two modules, however many commands ran them");
+        s.float_left.clear(); // (`begin_frame` does this with the other counts)
+        assert_eq!(row(&s), Some(0));
+        assert_eq!(name::FLOAT_DENORM32_DEVICE_CHOICE, "float_denorm32_device_choice");
         done(s);
     }
 

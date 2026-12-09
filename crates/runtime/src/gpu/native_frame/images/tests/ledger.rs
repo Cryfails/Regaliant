@@ -521,3 +521,17 @@ fn the_write_ledger_lists_the_bases_a_live_host_asked_for_only_when_tracking() {
     assert_eq!(l.wrote[1], vec![Span { base: 0x2000, lo: 1, hi: 2, first: 0, count: 2 }]);
     assert_eq!(l.fresh[0].len(), ATTEMPTS_MAX);
 }
+
+/// ISA Table 45 (Image Resource Definition), field `type` [127:124]: "0 = buf, 8 = 1d, 9 = 2d, 10 = 3d, 11 = cube, 12 = 1d-array,
+/// 13 = 2d-array, 14 = 2d-msaa, 15 = 2d-msaa-array. 1-7 are reserved." Type 0 is the buffer resource, read through the V# path, and 1 to 7
+/// have no meaning the guide gives: the image decode refuses each by name and makes no image for it (COVERAGE mem-0061 to mem-0068).
+#[test]
+fn texture_types_the_isa_guide_gives_no_image_form_are_refused_by_name_each() {
+    for ty in 0u32..=7 {
+        let w = with(3, (good()[3] & 0x0fff_ffff) | (ty << 28));
+        assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_TYPE, "type {ty}");
+        assert_eq!(texture_bytes(&w), Err(name::TEXTURE_TYPE), "type {ty} as bytes");
+    }
+    // The case that must change nothing: type 9 (2D) is the one the T# of `good()` is.
+    assert!(texture_spec(&good()).is_ok());
+}

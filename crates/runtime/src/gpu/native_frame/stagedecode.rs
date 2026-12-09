@@ -214,7 +214,7 @@ mod src {
     pub const ROTATE: &str = "PAL gfx9AbiToPipelineRegisters.h SpiPsInputCntl writes ROTATE_PC_PTR (gfx10.3 on) from a pipeline flag; RADV 23.1.0 never sets it; no source gives value 1 a form the translator has";
     pub const CYL: &str = "PAL SpiPsInputCntl writes CYL_WRAP (gfx10) from the pipeline's cylWrap word; RADV never sets it; no source gives a nonzero wrap a form the translator has";
     pub const PTSPRITE: &str = "RADV radv_emit_ps_inputs sets PT_SPRITE_TEX with OFFSET 0x20 for gl_PointCoord; PAL SpiPsInputCntl writes it from a flag; the point coordinate needs the translator (list note, float-mode lane)";
-    pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) writes any value into it: no source defines a value but the reset 0";
+    pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) sets it: RADV writes the whole word, so 0 is the value a conformant driver sends and no source defines another";
     pub const FP16: &str = "RADV offset_to_ps_input sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input; PAL SpiPsInputCntl writes both from flags; the translator interpolates 32-bit parameters only";
     pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag; RADV never sets it; the translator has no second 16-bit attribute";
     pub const VSOUT_COUNT: &str = "RADV radv_emit_hw_ngg: VS_EXPORT_COUNT = param exports - 1 and PRIM_EXPORT_COUNT = per-primitive exports, both counted from the program's own exports, which the translation reads from its exp instructions";
@@ -229,7 +229,7 @@ mod src {
     pub const LATEPC: &str = "PAL SpiPsInControl writes LATE_PC_DEALLOC from a pipeline flag; RADV never sets it; no source states what value 1 changes for a program";
     pub const NUMPRIM: &str = "RADV radv_emit_fragment_shader: NUM_PRIM_INTERP = the program's per-primitive inputs (mesh shaders), listed last; the translation has no per-primitive interpolant";
     pub const BCOPT: &str = "PAL SpiPsInControl writes BC_OPTIMIZE_DISABLE from a pipeline flag; RADV never sets it; RDNA 2 ISA 3.12.2 pixel SGPRs {bc_optimize, prim_mask, lds_offset} carry the optimisation's bit";
-    pub const BARYC: &str = "RADV radv_emit_rasterization_samples writes only FRONT_FACE_ALL_BITS and POS_FLOAT_LOCATION of SPI_BARYC_CNTL; no source defines another value; centroid and linear interpolation need the translator (list note, float-mode lane)";
+    pub const BARYC: &str = "RADV radv_emit_rasterization_samples writes the whole SPI_BARYC_CNTL word from FRONT_FACE_ALL_BITS and POS_FLOAT_LOCATION only, so every other field is 0 there; no source defines another value; centroid and linear interpolation need the translator (list note, float-mode lane)";
     pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample needs the translator (list note, float-mode lane)";
     pub const FFALL: &str = "RADV 23.1.0 radv_emit_rasterization_samples writes FRONT_FACE_ALL_BITS(1) (later Mesa writes 0); the translation builds the front face VGPR from FrontFacing (rdna translate/mem.rs, input bit 12): whether that encoding is value 1's has no source text (list note, float-mode lane)";
     pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
@@ -253,7 +253,7 @@ mod src {
     pub const MEMBASE: &str = "RADV radv_emit_hw_ngg writes the NGG program address to SPI_SHADER_PGM_LO_ES only and the resources to RSRC1_GS and RSRC2_GS; the high word of the ES_GS and GS program registers is not the NGG program's";
     pub const GSCOMP: &str = "RADV radv_postprocess_config: GS_VGPR_COMP_CNT 3 when the program uses InvocationID, 2 PrimitiveID, 1 vertex offsets 2 and 3, else 0 (VGPR0..n loaded); the translation gives the vertex stage no value in v1..v3 (list note, float-mode lane)";
     pub const WGP: &str = "LLVM AMDGPUUsage WGP_MODE (gfx10): 0 executes work-groups in CU wavefront execution mode, 1 in WGP mode; RADV writes either (radv_should_use_wgp_mode); where a group runs is placement, the translation's workgroup memory and barriers are Vulkan's";
-    pub const ESCOMP: &str = "RADV radv_postprocess_config: ES_VGPR_COMP_CNT 3 when a vertex program needs the instance id (VGPR5 vertex id, VGPR8 instance id), else 0; 1 and 2 load the user VGPRs 6 and 7, which the translation does not give";
+    pub const ESCOMP: &str = "RADV radv_postprocess_config: ES_VGPR_COMP_CNT 3 when a vertex program needs the instance id, else 0 (VGPR5 vertex id, VGPR8 instance id: the two the translation gives, RDNA 2 ISA NGG vertex stage as rdna translate/mem.rs stage_inputs has it); 1 and 2 load the user VGPRs 6 and 7, which the translation does not give";
     pub const LDS: &str = "RADV radv_postprocess_config: LDS_SIZE(the program's LDS blocks) in the NGG stage's RSRC2; the vertex stage has no workgroup memory in the translation";
     pub const OCLDS: &str = "RDNA 2 ISA 3.12.2 GS: OC_LDS_EN enables the off-chip LDS base SGPR; RADV sets it only for tessellation evaluation (radv_postprocess_config)";
 }
@@ -455,7 +455,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0119", sp: Sp::Sh, addr: 0xB228, lo: 27, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::WGP, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::ESCOMP, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::ESCOMP, rule: Rule::Only(&[3, 0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0122", sp: Sp::Sh, addr: 0xB22C, lo: 19, w: 8, inst: 1, stride: 4, def: Def::All, src: src::LDS, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0123", sp: Sp::Sh, addr: 0xB22C, lo: 18, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::OCLDS, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },

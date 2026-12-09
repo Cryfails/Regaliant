@@ -61,8 +61,264 @@ pub const INITIATOR_COMPUTE_SHADER_EN: u32 = 1;
 pub const INITIATOR_ORDER_MODE: u32 = 1 << 6;
 pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_W32 | INITIATOR_COMPUTE_SHADER_EN | INITIATOR_ORDER_MODE;
 
+// ---------------------------------------------------------------------------------------------
+// The compute registers in force at a dispatch: what each field is allowed to hold (round R11)
+// ---------------------------------------------------------------------------------------------
+
+/// What a dispatch does with one field of the registers in force (`Regs`, the SH space). The table `FIELDS` is the one place that
+/// names every field the coverage rows of the compute registers list, with the row, the source and the rule; `registers_refusal`
+/// runs it at each dispatch and the test `cs_every_compute_register_field_follows_its_rule` runs every entry with each class of value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldRule {
+    /// Read and acted on by the launch itself (the `why` names where and the test that exercises it).
+    Acted,
+    /// No source we hold gives the field a meaning beyond its name. 0 (the state of a register no packet wrote: every save leaves it
+    /// there) passes; any other value is refused `cs_reg_field_undefined`. Nothing is guessed about what a nonzero value would do.
+    Undefined,
+    /// The RDNA2 ISA defines the field's effect on the program's results or its launch and nothing here models it: only the value
+    /// every dispatch of the saved frames carries passes (the program is the one the translator was proven on); any other value is
+    /// refused `cs_reg_field_unmodeled`. The value passing is not a claim that the translation reproduces the effect.
+    Unmodeled(u32),
+    /// A source defines the values up to this one; a larger value is refused `cs_reg_field_undefined`.
+    AtMost(u32),
+    /// No value of the field can reach the result of a dispatch that runs (the `why` gives the source and the code that proves it);
+    /// the field is never read.
+    NoEffect,
+    /// Not closed: the value is not checked and no rule claims it (the `why` says what the rule needs).
+    Open,
+}
+
+/// One field of one register: the coverage row, the register (SH dword index, byte address `0xB000 + 4 * index`; `Space::Uc` for the
+/// GDS registers), the bits, the rule and its source.
+#[derive(Clone, Copy, Debug)]
+pub struct Field {
+    pub row: &'static str,
+    pub name: &'static str,
+    pub space: Space,
+    pub index: u32,
+    pub lo: u32,
+    pub bits: u32,
+    pub rule: FieldRule,
+    pub why: &'static str,
+}
+
+impl Field {
+    /// The field's bits in place.
+    pub const fn mask(&self) -> u32 {
+        (if self.bits >= 32 { u32::MAX } else { (1u32 << self.bits) - 1 }) << self.lo
+    }
+    /// The register's byte address.
+    pub const fn address(&self) -> u32 {
+        (match self.space {
+            Space::Sh => 0xB000,
+            Space::Uc => 0x30000,
+            Space::Ctx => 0x28000,
+        }) + 4 * self.index
+    }
+}
+
+const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
+const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.2 (round and denorm modes, dx10_clamp initialised from COMPUTE_PGM_RSRC1); translate/ declares no float-controls execution mode and sets no mode from RSRC1";
+const SRC_GDS: &str = "RDNA2 ISA: GDS is reached only by DS instructions with the GDS bit, DS_GWS_* and DS_ORDERED_COUNT; the store refuses every program that has one (direct/store/compute.rs binding_refusal: BindingKind::Gds is `compute_binding_unsupported:gds`, translate/mod.rs layout_fixed_unsupported:gds), so no dispatch that runs reads a GDS register";
+
+macro_rules! fld {
+    ($row:expr, $name:expr, $sp:ident, $idx:expr, $lo:expr, $bits:expr, $rule:expr, $why:expr) => {
+        Field { row: $row, name: $name, space: Space::$sp, index: $idx, lo: $lo, bits: $bits, rule: $rule, why: $why }
+    };
+}
+
+/// Every field of the compute registers the R11 rows list (COMPUTE_* at 0xB828..0xB9F4 and COMPUTE_PGM_RSRC1/2/3), and the GDS
+/// registers (0x31028..0x31080). The fields of the same registers other rounds close (RSRC2 LDS_SIZE, TGID_*_EN, TG_SIZE_EN,
+/// TRAP_PRESENT, the program address) are not here.
+pub const FIELDS: &[Field] = &[
+    fld!("sh-0211", "COMPUTE_PIPELINESTAT_ENABLE.PIPELINESTAT_ENABLE", Sh, 0x20A, 0, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::Open, "left: the allocation bounds the VGPRs a program may name (RDNA2 ISA 3.6.1: a source VGPR out of range reads VGPR0, a destination is dropped); no analysis here gives a program's highest VGPR, so the value is not checked (see the round report)"),
+    fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
+    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Unmodeled(192), SRC_MODE),
+    fld!("sh-0227", "COMPUTE_PGM_RSRC1.PRIV", Sh, 0x212, 20, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0220", "COMPUTE_PGM_RSRC1.DX10_CLAMP", Sh, 0x212, 21, 1, FieldRule::Unmodeled(1), SRC_MODE),
+    fld!("sh-0224", "COMPUTE_PGM_RSRC1.IEEE_MODE", Sh, 0x212, 23, 1, FieldRule::Unmodeled(0), SRC_MODE),
+    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0222", "COMPUTE_PGM_RSRC1.FP16_OVFL", Sh, 0x212, 26, 1, FieldRule::Unmodeled(0), SRC_MODE),
+    fld!("sh-0230", "COMPUTE_PGM_RSRC1.WGP_MODE", Sh, 0x212, 29, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 10.3 (LDS modes and allocation: CU vs WGP mode: the waves of a workgroup may span both CUs of a WGP and the LDS is allocated by mode); nothing here models the WGP mode"),
+    fld!("sh-0225", "COMPUTE_PGM_RSRC1.MEM_ORDERED", Sh, 0x212, 30, 1, FieldRule::Unmodeled(1), SRC_NAME),
+    fld!("sh-0223", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", Sh, 0x212, 31, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0234", "COMPUTE_PGM_RSRC2.SCRATCH_EN", Sh, 0x213, 0, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 3.12.2 (CS SGPR order: the scratch offset follows the thread group SGPRs when COMPUTE_PGM_RSRC2.scratch_en is set); no scratch offset SGPR is built"),
+    fld!("sh-0241", "COMPUTE_PGM_RSRC2.USER_SGPR", Sh, 0x213, 1, 5, FieldRule::Acted, "read at compute.rs `ComputeConsumer::run` and `SeamCompute::run` (the user-data count, over 16 refused user_sgpr_over_16); the word must equal the program object's RSRC2"),
+    fld!("sh-0239", "COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT", Sh, 0x213, 11, 2, FieldRule::AtMost(2), "RDNA2 ISA 3.12.2: compute shaders have up to 3 VGPRs initialised, and the LLVM AMDGPUUsage table of `ENABLE_VGPR_WORKITEM_ID` defines 0 (X), 1 (X, Y), 2 (X, Y, Z) (rdna/src/lanes.rs:44); 3 names no axes and is refused"),
+    fld!("sh-0232", "COMPUTE_PGM_RSRC2.EXCP_EN_MSB", Sh, 0x213, 13, 2, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0231", "COMPUTE_PGM_RSRC2.EXCP_EN", Sh, 0x213, 24, 7, FieldRule::Undefined, "RDNA2 ISA 3.5 Table 4 (EXCP_EN: enable mask for exceptions; a trap is taken only if TRAP_EN is set); the dispatch has no trap handler, and no value other than 0 is proven to leave the results alone"),
+    fld!("sh-0242", "COMPUTE_VMID.DATA", Sh, 0x214, 0, 4, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0248", "COMPUTE_RESOURCE_LIMITS.WAVES_PER_SH", Sh, 0x215, 0, 10, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0247", "COMPUTE_RESOURCE_LIMITS.TG_PER_CU", Sh, 0x215, 12, 4, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0245", "COMPUTE_RESOURCE_LIMITS.LOCK_THRESHOLD", Sh, 0x215, 16, 6, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0246", "COMPUTE_RESOURCE_LIMITS.SIMD_DEST_CNTL", Sh, 0x215, 22, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0244", "COMPUTE_RESOURCE_LIMITS.FORCE_SIMD_DIST", Sh, 0x215, 23, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0243", "COMPUTE_RESOURCE_LIMITS.CU_GROUP_COUNT", Sh, 0x215, 24, 3, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0251", "COMPUTE_TMPRING_SIZE.WAVES", Sh, 0x218, 0, 12, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0252", "COMPUTE_TMPRING_SIZE.WAVESIZE", Sh, 0x218, 12, 13, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0258", "COMPUTE_THREAD_TRACE_ENABLE.THREAD_TRACE_ENABLE", Sh, 0x21E, 0, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0262", "COMPUTE_MISC_RESERVED.SEND_SEID", Sh, 0x21F, 0, 2, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0259", "COMPUTE_MISC_RESERVED.RESERVED2", Sh, 0x21F, 2, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0260", "COMPUTE_MISC_RESERVED.RESERVED3", Sh, 0x21F, 3, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0261", "COMPUTE_MISC_RESERVED.RESERVED4", Sh, 0x21F, 4, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0263", "COMPUTE_MISC_RESERVED.WAVE_ID_BASE", Sh, 0x21F, 5, 12, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0274", "COMPUTE_REQ_CTRL.SOFT_GROUPING_EN", Sh, 0x222, 0, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0271", "COMPUTE_REQ_CTRL.NUMBER_OF_REQUESTS_PER_CU", Sh, 0x222, 1, 4, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0273", "COMPUTE_REQ_CTRL.SOFT_GROUPING_ALLOCATION_TIMEOUT", Sh, 0x222, 5, 4, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0269", "COMPUTE_REQ_CTRL.HARD_LOCK_HYSTERESIS", Sh, 0x222, 9, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0270", "COMPUTE_REQ_CTRL.HARD_LOCK_LOW_THRESHOLD", Sh, 0x222, 10, 5, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0272", "COMPUTE_REQ_CTRL.PRODUCER_REQUEST_LOCKOUT", Sh, 0x222, 15, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0268", "COMPUTE_REQ_CTRL.GLOBAL_SCANNING_EN", Sh, 0x222, 16, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0266", "COMPUTE_REQ_CTRL.ALLOCATION_RATE_THROTTLING_THRESHOLD", Sh, 0x222, 17, 3, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0267", "COMPUTE_REQ_CTRL.DEDICATED_PREALLOCATION_BUFFER_LIMIT", Sh, 0x222, 20, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_0.CONTRIBUTION", Sh, 0x224, 0, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_1.CONTRIBUTION", Sh, 0x225, 0, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_2.CONTRIBUTION", Sh, 0x226, 0, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0275", "COMPUTE_USER_ACCUM_3.CONTRIBUTION", Sh, 0x227, 0, 7, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0276", "COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT", Sh, 0x228, 0, 4, FieldRule::Undefined, "RDNA2 ISA 3.6.4 (wave64 waves may be allocated wave-shared VGPRs in blocks of 16 dwords); nothing here models shared VGPRs, so only 0 passes"),
+    fld!("sh-0277", "COMPUTE_DDID_INDEX.INDEX", Sh, 0x229, 0, 11, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0281", "COMPUTE_RELAUNCH.PAYLOAD", Sh, 0x22B, 0, 30, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0279", "COMPUTE_RELAUNCH.IS_EVENT", Sh, 0x22B, 30, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0280", "COMPUTE_RELAUNCH.IS_STATE", Sh, 0x22B, 31, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0283", "COMPUTE_WAVE_RESTORE_ADDR_HI.ADDR", Sh, 0x22D, 0, 16, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0286", "COMPUTE_RELAUNCH2.PAYLOAD", Sh, 0x22E, 0, 30, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0284", "COMPUTE_RELAUNCH2.IS_EVENT", Sh, 0x22E, 30, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0285", "COMPUTE_RELAUNCH2.IS_STATE", Sh, 0x22E, 31, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0289", "COMPUTE_DISPATCH_TUNNEL.OFF_DELAY", Sh, 0x27D, 0, 10, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0288", "COMPUTE_DISPATCH_TUNNEL.IMMEDIATE", Sh, 0x27D, 10, 1, FieldRule::Undefined, SRC_NAME),
+    // The GDS registers (UCONFIG space, byte addresses 0x31028..0x31080): never read by a dispatch that runs.
+    fld!("sh-0718", "GDS_ATOM_CNTL.AINC", Uc, 0x40A, 0, 6, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0720", "GDS_ATOM_CNTL.UNUSED1", Uc, 0x40A, 6, 2, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0719", "GDS_ATOM_CNTL.DMODE", Uc, 0x40A, 8, 2, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0721", "GDS_ATOM_CNTL.UNUSED2", Uc, 0x40A, 10, 22, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0722", "GDS_ATOM_COMPLETE.COMPLETE", Uc, 0x40B, 0, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0723", "GDS_ATOM_COMPLETE.UNUSED", Uc, 0x40B, 1, 31, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0724", "GDS_ATOM_BASE.BASE", Uc, 0x40C, 0, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0725", "GDS_ATOM_BASE.UNUSED", Uc, 0x40C, 16, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0726", "GDS_ATOM_SIZE.SIZE", Uc, 0x40D, 0, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0727", "GDS_ATOM_SIZE.UNUSED", Uc, 0x40D, 16, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0728", "GDS_ATOM_OFFSET0.OFFSET0", Uc, 0x40E, 0, 8, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0729", "GDS_ATOM_OFFSET0.UNUSED", Uc, 0x40E, 8, 24, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0730", "GDS_ATOM_OFFSET1.OFFSET1", Uc, 0x40F, 0, 8, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0731", "GDS_ATOM_OFFSET1.UNUSED", Uc, 0x40F, 8, 24, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0733", "GDS_ATOM_OP.OP", Uc, 0x411, 0, 8, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0734", "GDS_ATOM_OP.UNUSED", Uc, 0x411, 8, 24, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0743", "GDS_GWS_RESOURCE_CNTL.INDEX", Uc, 0x41A, 0, 6, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0744", "GDS_GWS_RESOURCE_CNTL.UNUSED", Uc, 0x41A, 6, 26, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0747", "GDS_GWS_RESOURCE.FLAG", Uc, 0x41B, 0, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0745", "GDS_GWS_RESOURCE.COUNTER", Uc, 0x41B, 1, 12, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0754", "GDS_GWS_RESOURCE.TYPE", Uc, 0x41B, 13, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0746", "GDS_GWS_RESOURCE.DED", Uc, 0x41B, 14, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0753", "GDS_GWS_RESOURCE.RELEASE_ALL", Uc, 0x41B, 15, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0750", "GDS_GWS_RESOURCE.HEAD_QUEUE", Uc, 0x41B, 16, 11, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0752", "GDS_GWS_RESOURCE.HEAD_VALID", Uc, 0x41B, 27, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0749", "GDS_GWS_RESOURCE.HEAD_FLAG", Uc, 0x41B, 28, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0748", "GDS_GWS_RESOURCE.HALTED", Uc, 0x41B, 29, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0751", "GDS_GWS_RESOURCE.HEAD_QUEUE1", Uc, 0x41B, 30, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0755", "GDS_GWS_RESOURCE.UNUSED1", Uc, 0x41B, 31, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0756", "GDS_GWS_RESOURCE_CNT.RESOURCE_CNT", Uc, 0x41C, 0, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0757", "GDS_GWS_RESOURCE_CNT.UNUSED", Uc, 0x41C, 16, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0758", "GDS_OA_CNTL.INDEX", Uc, 0x41D, 0, 4, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0759", "GDS_OA_CNTL.UNUSED", Uc, 0x41D, 4, 28, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0763", "GDS_OA_ADDRESS.DS_ADDRESS", Uc, 0x41F, 0, 16, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0762", "GDS_OA_ADDRESS.CRAWLER_TYPE", Uc, 0x41F, 16, 4, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0761", "GDS_OA_ADDRESS.CRAWLER", Uc, 0x41F, 20, 4, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0766", "GDS_OA_ADDRESS.UNUSED", Uc, 0x41F, 24, 6, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0765", "GDS_OA_ADDRESS.NO_ALLOC", Uc, 0x41F, 30, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0764", "GDS_OA_ADDRESS.ENABLE", Uc, 0x41F, 31, 1, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0768", "GDS_OA_INCDEC.VALUE", Uc, 0x420, 0, 31, FieldRule::NoEffect, SRC_GDS),
+    fld!("sh-0767", "GDS_OA_INCDEC.INCDEC", Uc, 0x420, 31, 1, FieldRule::NoEffect, SRC_GDS),
+];
+
+/// The per-dispatch form of `FIELDS`: the registers to read, grouped so one dispatch costs one read and one compare per register.
+struct Checks {
+    /// (SH index, mask of the fields that must be zero).
+    zero: Vec<(u32, u32)>,
+    /// (SH index, mask, the value the masked bits must equal).
+    exact: Vec<(u32, u32, u32)>,
+    /// (SH index, shift, mask, largest value).
+    at_most: Vec<(u32, u32, u32, u32)>,
+}
+
+fn checks() -> &'static Checks {
+    static CHECKS: std::sync::OnceLock<Checks> = std::sync::OnceLock::new();
+    CHECKS.get_or_init(|| {
+        let mut zero: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new() };
+        for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
+            match f.rule {
+                FieldRule::Undefined => *zero.entry(f.index).or_insert(0) |= f.mask(),
+                FieldRule::Unmodeled(v) => c.exact.push((f.index, f.mask(), v << f.lo)),
+                FieldRule::AtMost(m) => c.at_most.push((f.index, f.lo, f.mask() >> f.lo, m)),
+                FieldRule::Acted | FieldRule::NoEffect | FieldRule::Open => {}
+            }
+        }
+        c.zero = zero.into_iter().collect();
+        c
+    })
+}
+
+/// The first field of the compute registers in force that holds a value its rule refuses: the refusal name and the register's byte
+/// address (the detail). Cost per dispatch: one read, one mask and one or per register of the rules (about 25 registers, no allocation,
+/// no branch until the end); the field lookup that names the offender runs only for a refused dispatch.
+pub fn registers_refusal(regs: &Regs) -> Option<(&'static str, u32)> {
+    let c = checks();
+    let mut bad = 0u32;
+    for &(i, mask) in &c.zero {
+        bad |= regs.get(Space::Sh, i) & mask;
+    }
+    for &(i, mask, want) in &c.exact {
+        bad |= (regs.get(Space::Sh, i) & mask) ^ want;
+    }
+    for &(i, lo, mask, max) in &c.at_most {
+        bad |= u32::from(((regs.get(Space::Sh, i) >> lo) & mask) > max);
+    }
+    if bad == 0 {
+        return None;
+    }
+    FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
+        let v = regs.get(Space::Sh, f.index);
+        let field = (v & f.mask()) >> f.lo;
+        match f.rule {
+            FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+            FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
+            FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
+            _ => None,
+        }
+    })
+}
+
+/// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail) or COMPUTE_SHADER_EN clear.
+pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> {
+    let unknown = initiator & !INITIATOR_KNOWN;
+    if unknown != 0 {
+        return Some((refusal::INITIATOR_BITS_UNKNOWN, Some(unknown)));
+    }
+    if initiator & INITIATOR_COMPUTE_SHADER_EN == 0 {
+        return Some((refusal::SHADER_EN_CLEAR, None));
+    }
+    None
+}
+
 /// Refusal names of the dispatch path (stable: lane T's scorer matches them).
 pub mod refusal {
+    /// COMPUTE_DISPATCH_INITIATOR bit 0 (COMPUTE_SHADER_EN, the enable of the dispatch itself) is clear: no source we hold says what a
+    /// dispatch with the shader disabled does (Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name the bit only), and every dispatch of
+    /// the saved frames sets it. Refused, never run as if it were set.
+    pub const SHADER_EN_CLEAR: &str = "compute_shader_en_clear";
+    /// A field of the compute registers in force that no source we hold gives a meaning beyond its name (`FieldRule::Undefined`) is not
+    /// zero, or a field holds a value the sources do not define (`FieldRule::AtMost`). Detail: the register's byte address.
+    pub const REG_FIELD_UNDEFINED: &str = "cs_reg_field_undefined";
+    /// A field of the compute registers whose effect on the program's results or launch the RDNA2 ISA defines, and which nothing here
+    /// models (`FieldRule::Unmodeled`), holds a value other than the one every dispatch of the saved frames carries. Detail: the
+    /// register's byte address.
+    pub const REG_FIELD_UNMODELED: &str = "cs_reg_field_unmodeled";
+
     /// The program address is not a registered shader object.
     pub const PGM_UNREGISTERED: &str = "cs_pgm_unregistered";
     /// Registered, but its code is not mapped.
@@ -943,9 +1199,10 @@ impl ComputeConsumer {
             }
             Err(n) => return Err(Verdict::Skip(n)),
         };
-        let unknown = d.initiator & !INITIATOR_KNOWN;
-        if unknown != 0 {
-            return Err(Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, unknown));
+        match initiator_refusal(d.initiator) {
+            Some((n, Some(detail))) => return Err(Verdict::SkipDetail(n, detail)),
+            Some((n, None)) => return Err(Verdict::Skip(n)),
+            None => {}
         }
         // The dispatch must run the object as the game created it: the old core masks the high half of
         // NUM_THREAD and takes RSRC2 from the registers; native refuses what differs (counted, not guessed).
@@ -959,6 +1216,9 @@ impl ComputeConsumer {
         }
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Verdict::Skip(refusal::REGS_DIFFER_HEADER));
+        }
+        if let Some((n, a)) = registers_refusal(regs) {
+            return Err(Verdict::SkipDetail(n, a));
         }
         let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
@@ -1999,9 +2259,8 @@ impl SeamCompute {
                 },
             }
         };
-        let unknown = d.initiator & !INITIATOR_KNOWN;
-        if unknown != 0 {
-            return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });
+        if let Some((n, detail)) = initiator_refusal(d.initiator) {
+            return Err(Why { detail, ..Why::new(n) });
         }
         let mut local = [0u32; 3];
         for (k, l) in local.iter_mut().enumerate() {
@@ -2013,6 +2272,9 @@ impl SeamCompute {
         }
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Why::new(refusal::REGS_DIFFER_HEADER));
+        }
+        if let Some((n, a)) = registers_refusal(regs) {
+            return Err(Why { detail: Some(a), ..Why::new(n) });
         }
         let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {

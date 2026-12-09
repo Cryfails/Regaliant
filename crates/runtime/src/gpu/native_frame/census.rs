@@ -198,6 +198,66 @@ impl Arena for MappedBlocks {
     }
 }
 
+/// The census and the scan's view of the frame's memory when the save holds page versions (`cpuv-<i>.bin`): the same bytes as `MappedBlocks`
+/// (the frame-start contents with the walk's writes), and for a page the CPU rewrote between reads (the one save hole kind that carries
+/// versions, `cpu_rewrote_between_reads`) the word the submission of the command sees: the stage decode (`Guest::word`) takes a word of
+/// such a page from the version and not from the frame-start bytes, which hold the page as its first reader saw it, as the replay's
+/// arena does (`issue::arena::GpuArena`). A word of such a page the save holds no version of for the submission is the stage's refusal
+/// `desc_not_proven` (as in the strict replay) and no longer a stale value. Other hole kinds are not read here (the scan counts what the
+/// frame-start bytes hold there, as before; only the strict replay proves them).
+/// Cost (test tool only, nothing on the frame path): one scan of the frame's `cpu_rewrote_between_reads` hole list and one binary search of
+/// the version list per descriptor word the stage decode reads; the lists are the save's own, taken once per frame.
+pub(super) struct VersionedBlocks {
+    holes: Vec<(String, u64)>,
+    vers: Vec<super::savefmt::CpuVer>,
+    subs: HashMap<(u32, u64), u32>,
+}
+
+/// The save hole kind whose pages the save holds versions of.
+const REWROTE: &str = "cpu_rewrote_between_reads";
+
+impl VersionedBlocks {
+    /// The frame's page versions, its holes of that kind and the submission numbering of its trace records.
+    pub(super) fn of_frame(save: &Save, frame: usize, records: &[trace::Record]) -> Result<VersionedBlocks, String> {
+        let holes = save.meta.holes.get(frame).map(|h| h.iter().filter(|(n, _)| n == REWROTE).cloned().collect()).unwrap_or_default();
+        let vers = save.cpu_versions(frame)?.unwrap_or_default();
+        Ok(VersionedBlocks::new(holes, vers, super::issue::arena::submission_map(records)))
+    }
+
+    pub(super) fn new(holes: Vec<(String, u64)>, vers: Vec<super::savefmt::CpuVer>, subs: HashMap<(u32, u64), u32>) -> VersionedBlocks {
+        VersionedBlocks { holes, vers, subs }
+    }
+
+    /// What the stage decode of the command `submit` of `queue` reads.
+    pub(super) fn mem(&self, queue: u32, submit: u64) -> StageMem<'_> {
+        StageMem { arena: self, images: &NoSurfaces, sub: self.submission(queue, submit), shaders: None }
+    }
+}
+
+impl Arena for VersionedBlocks {
+    fn locate(&self, r: super::compute::GuestRange) -> Result<BufRef, &'static str> {
+        MappedBlocks.locate(r)
+    }
+    fn read(&self, r: super::compute::GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        MappedBlocks.read(r, out)
+    }
+    fn save_hole(&self, r: super::compute::GuestRange) -> Option<&str> {
+        super::issue::arena::save_hole_of(&self.holes, r)
+    }
+    fn save_hole_besides(&self, r: super::compute::GuestRange, kind: &str) -> Option<&str> {
+        super::issue::arena::save_hole_besides_of(&self.holes, r, kind)
+    }
+    fn submission(&self, queue: u32, submit: u64) -> Option<u32> {
+        self.subs.get(&(queue, submit)).copied()
+    }
+    fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+        super::issue::arena::cpu_word_of(&self.vers, sub, addr)
+    }
+    fn cpu_page(&self, sub: u32, page: u64) -> Option<(u32, &[u8])> {
+        super::issue::arena::cpu_page_of(&self.vers, sub, page)
+    }
+}
+
 /// No surface of the frame is held (a tool with no device).
 pub(super) struct NoSurfaces;
 
@@ -685,6 +745,8 @@ struct Census {
     cmds: Vec<Cmd>,
     headers: HashMap<u64, String>,
     gpu_holes: BTreeSet<u64>,
+    /// The frame's memory as the stage decode reads it, with the save's page versions (`VersionedBlocks`).
+    mem: Arc<VersionedBlocks>,
 }
 
 impl Census {
@@ -695,13 +757,15 @@ impl Census {
     fn on_command(&mut self, queue: &str, index: u64, c: &CommandCtx) {
         let (kind, form) = kind_of(c.opcode);
         let clean = clean_copy(c.regs);
+        let versioned = self.mem.clone();
+        let mem = versioned.mem(c.queue, c.submit);
         let mut cmd = Cmd { queue: queue.to_string(), index, kind, form, at: c.at, stages: Vec::new(), not_set: Vec::new(), targets: Targets::default(), others: Vec::new() };
         if kind == "dispatch" {
             cmd.not_set = dispatch_regs_not_in_frame(c.regs);
             let addr = stagedecode::compute_addr(&clean.0);
             if addr != 0 {
                 let header = self.header(addr);
-                let prep = self.stages.dispatch_stage(&clean.0, &STAGE_MEM).map(|d| Decoded { code_hash: d.code.hash, plan: d.plan, resources: d.resources, reads: d.reads }).map_err(refusal_text);
+                let prep = self.stages.dispatch_stage(&clean.0, &mem).map(|d| Decoded { code_hash: d.code.hash, plan: d.plan, resources: d.resources, reads: d.reads }).map_err(refusal_text);
                 cmd.stages.push(stage_facts("cs", addr, header, prep, &self.gpu_holes));
             }
         } else {
@@ -711,12 +775,12 @@ impl Census {
             let ps = stagedecode::pixel_addr(&clean.0);
             if es != 0 {
                 let header = self.header(es);
-                let prep = self.stages.vertex_stage(&clean.0, &STAGE_MEM, None).map(|s| Decoded::of_stage(&s)).map_err(refusal_text);
+                let prep = self.stages.vertex_stage(&clean.0, &mem, None).map(|s| Decoded::of_stage(&s)).map_err(refusal_text);
                 cmd.stages.push(stage_facts("es", es, header, prep, &self.gpu_holes));
             }
             if ps != 0 {
                 let header = self.header(ps);
-                let prep = self.stages.pixel_stage(&clean.0, &STAGE_MEM).map(|s| s.map(|s| Decoded::of_stage(&s)).ok_or_else(|| "no_pixel_program".to_string())).map_err(refusal_text).and_then(|r| r);
+                let prep = self.stages.pixel_stage(&clean.0, &mem).map(|s| s.map(|s| Decoded::of_stage(&s)).ok_or_else(|| "no_pixel_program".to_string())).map_err(refusal_text).and_then(|r| r);
                 cmd.stages.push(stage_facts("ps", ps, header, prep, &self.gpu_holes));
             }
             for (n, lo) in [("vs", 0x48u32), ("gs", 0x88), ("hs", 0x108), ("ls", 0x148)] {
@@ -862,8 +926,9 @@ pub fn run(save: &Arc<Save>, host: &Arc<FileHost>, frame: usize, a7: Option<&Pat
     let (blocks, bytes, problems) = map_frame(save, frame)?;
     let map_ms = t0.elapsed().as_secs_f64() * 1e3;
     let gpu_holes: BTreeSet<u64> = save.meta.holes[frame].iter().filter(|(n, _)| n == "gpu_image_contents").map(|(_, a)| *a).collect();
-    let shared = Arc::new(Mutex::new(Census { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), cmds: Vec::new(), headers: HashMap::new(), gpu_holes }));
     let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
+    let mem = Arc::new(VersionedBlocks::of_frame(save, frame, &records)?);
+    let shared = Arc::new(Mutex::new(Census { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), cmds: Vec::new(), headers: HashMap::new(), gpu_holes, mem }));
     host.reset(frame)?;
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
@@ -1230,5 +1295,53 @@ mod tests {
         t.format = 0xFFFF;
         t.sw_mode = 27;
         assert_eq!(tex_of(0, &t, false, &none).detile, "detile_format_unmapped");
+    }
+
+    /// A made-up page the CPU rewrote between two submissions (holes name it `cpu_rewrote_between_reads`, `cpuv` holds its two versions): the scan's
+    /// stage decode reads a V# on it as the version of the command's own submission, not as the frame-start bytes (the fault the census had: it saw
+    /// the first version only, a V# with TYPE 3, in a submission that sees TYPE 0), and a submission no version covers is `desc_not_proven`; a page
+    /// the save names no hole for is read from memory (here unmapped: `arena_gap`), and a hole of another kind is not read as a version.
+    #[test]
+    fn the_scan_reads_a_versioned_page_as_the_commands_submission_sees_it() {
+        use crate::gpu::native_frame::compute::{GuestRange, refusal};
+        use crate::gpu::native_frame::guest::Guest;
+        use crate::gpu::native_frame::issue::arena::RangeSet;
+        use crate::gpu::native_frame::savefmt::CpuVer;
+        let page = 0x7000_1000u64;
+        let at = page + 0x10;
+        let mut v0 = vec![0u8; 4096];
+        let mut v1 = vec![0u8; 4096];
+        // Version 0 (submission 0): a V# with TYPE 3 (word 3 bits 31:30) and the unlisted bit 25; version 1 (submission 1): the V# the game meant.
+        for (k, w) in [0x1000u32, 0x2000_0000 >> 8, 64, 0xC200_0FAC].iter().enumerate() {
+            v0[0x10 + 4 * k..0x14 + 4 * k].copy_from_slice(&w.to_le_bytes());
+        }
+        for (k, w) in [0x1000u32, 0x2000_0000 >> 8, 64, 0x0100_0FAC].iter().enumerate() {
+            v1[0x10 + 4 * k..0x14 + 4 * k].copy_from_slice(&w.to_le_bytes());
+        }
+        let vers = vec![CpuVer { page, first_sub: 0, last_sub: 0, bytes: v0 }, CpuVer { page, first_sub: 1, last_sub: 1, bytes: v1 }];
+        let subs: HashMap<(u32, u64), u32> = [((crate::gpu::GFX, 1), 0), ((crate::gpu::GFX, 2), 1), ((crate::gpu::GFX, 3), 2)].into_iter().collect();
+        let blocks = VersionedBlocks::new(vec![("cpu_rewrote_between_reads".into(), page), ("gpu_image_contents".into(), 0x7100_0000)], vers, subs);
+        let stale = RangeSet::default();
+        let words = |sub: Option<u32>, at: u64| -> Result<Vec<u32>, &'static str> {
+            let g = Guest { arena: &blocks, stale: &stale, unrun: None, blanket: false, log: None, sub, lax: None };
+            (0..4).map(|k| g.word(at + 4 * k).map_err(|w| w.verdict)).collect()
+        };
+        // The numbering: the command's own (queue, submission) gives its place among the START records; none for a submission the trace has not.
+        assert_eq!(blocks.mem(crate::gpu::GFX, 1).sub, Some(0));
+        assert_eq!(blocks.mem(crate::gpu::GFX, 2).sub, Some(1));
+        assert_eq!(blocks.mem(crate::gpu::GFX, 9).sub, None);
+        let seen = |submit: u64| words(blocks.mem(crate::gpu::GFX, submit).sub, at).map(|w| crate::gpu::desc::Vsharp::decode(&w));
+        let first = seen(1).expect("submission 0 sees version 0");
+        assert_eq!((first.descriptor_type(), first.unmapped_field()), (3, Some(crate::gpu::desc::V_TYPE_NOT_BUFFER)));
+        let second = seen(2).expect("submission 1 sees version 1");
+        assert_eq!((second.descriptor_type(), second.unmapped_field()), (0, None), "the version the submission sees is a buffer's V#");
+        assert_eq!((second.base, second.num_records), (0x1000, 64));
+        // Submission 2 (page version list ends at submission 1) and an unnumbered one: the page names a hole and no version covers them.
+        assert_eq!(seen(3).err(), Some(refusal::DESC_NOT_PROVEN));
+        assert_eq!(seen(9).err(), Some(refusal::DESC_NOT_PROVEN));
+        // Another page: no hole, so the word is read from memory (not mapped here); a hole of another kind is no version (the scan reads memory).
+        assert_eq!(words(Some(0), page + 0x2000).err(), Some(crate::gpu::native_frame::issue::seam::hole::ARENA_GAP));
+        assert_eq!(blocks.save_hole(GuestRange { base: 0x7100_0000, len: 4 }), None);
+        assert_eq!(blocks.save_hole(GuestRange { base: at, len: 4 }), Some("cpu_rewrote_between_reads"));
     }
 }

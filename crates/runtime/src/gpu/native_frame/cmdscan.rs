@@ -33,7 +33,7 @@
 //! Cost: nothing here is in a frame path. The state walk adds one memcmp of the register files per command to the census's
 //! work; the packet scan is one pass over the saved words.
 
-use super::census::{self, MirrorHost, STAGE_MEM, UNSET, clean_copy, map_frame, refusal_text};
+use super::census::{self, MirrorHost, UNSET, VersionedBlocks, clean_copy, map_frame, refusal_text};
 use super::effects::{Host, LabelBook};
 use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -694,6 +694,8 @@ struct Walk {
     cur_code: Option<Arc<stagedecode::Code>>,
     /// Buffer descriptors with RESOURCE_LEVEL (word 3 bit 24) set: one text block per use.
     v1: Vec<String>,
+    /// The frame's memory as the stage decode reads it, with the save's CPU page versions as the command's submission sees them (`VersionedBlocks`).
+    mem: Arc<VersionedBlocks>,
 }
 
 fn stage_flags(r: &rdna::analysis::Resource) -> String {
@@ -880,6 +882,8 @@ impl Walk {
         self.st.commands[is_dispatch as usize] += 1;
         self.track_regs(c.queue, c.regs, !is_dispatch);
         let clean = clean_copy(c.regs);
+        let versioned = self.mem.clone();
+        let mem = versioned.mem(c.queue, c.submit);
         let mut cmd_rl0 = false;
         let (mut cmd_aniso, mut cmd_trunc) = (BTreeMap::new(), BTreeMap::new());
         let mut note_header = |me: &mut Walk, addr: u64| {
@@ -894,7 +898,7 @@ impl Walk {
                 *self.st.not_read.entry(("cs", "no_compute_program".into())).or_insert(0) += 1;
             } else {
                 note_header(self, addr);
-                match self.stages.dispatch_stage(&clean.0, &STAGE_MEM) {
+                match self.stages.dispatch_stage(&clean.0, &mem) {
                     Ok(d) => {
                         self.st.stage_programs.insert(("cs", d.code.hash));
                         self.cur_code = Some(d.code.clone());
@@ -908,7 +912,7 @@ impl Walk {
             let ps = stagedecode::pixel_addr(&clean.0);
             if es != 0 {
                 note_header(self, es);
-                match self.stages.vertex_stage(&clean.0, &STAGE_MEM, None) {
+                match self.stages.vertex_stage(&clean.0, &mem, None) {
                     Ok(s) => {
                         self.st.stage_programs.insert(("es", s.code.hash));
                         self.cur_code = Some(s.code.clone());
@@ -922,7 +926,7 @@ impl Walk {
             }
             if ps != 0 {
                 note_header(self, ps);
-                match self.stages.pixel_stage(&clean.0, &STAGE_MEM) {
+                match self.stages.pixel_stage(&clean.0, &mem) {
                     Ok(Some(s)) => {
                         self.st.stage_programs.insert(("ps", s.code.hash));
                         self.cur_code = Some(s.code.clone());
@@ -1164,8 +1168,9 @@ pub(super) fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
         let kind = p.split(' ').next().unwrap_or("map_problem");
         let _ = writeln!(out, "X\tmap_problem:{kind}\t1");
     }
-    let shared = Arc::new(Mutex::new(Walk { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), st: StateScan::default(), tracks: HashMap::new(), headers: HashSet::new(), relied: vec![[0; 3]; CTX_DWORDS], cur: (0, 0, 0, 0, 0), cur_code: None, v1: Vec::new() }));
     let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
+    let mem = Arc::new(VersionedBlocks::of_frame(&save, frame, &records)?);
+    let shared = Arc::new(Mutex::new(Walk { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), st: StateScan::default(), tracks: HashMap::new(), headers: HashSet::new(), relied: vec![[0; 3]; CTX_DWORDS], cur: (0, 0, 0, 0, 0), cur_code: None, v1: Vec::new(), mem }));
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
     let seeds = save.regs(frame)?;

@@ -1493,6 +1493,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
+    ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
@@ -3552,6 +3553,10 @@ impl DrawLane {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
+                }
+                // The scissor reaches outside the viewport: the console's guard band may keep geometry Vulkan's clip volume removes there.
+                if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
+                    notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).

@@ -12,6 +12,21 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, GlslStd450Op as GLOp,
 /// PS input VGPR counts per SPI_PS_INPUT_ADDR bit.
 const PS_INPUT_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1];
 
+/// COMPUTE_PGM_RSRC2.LDS_SIZE counts 128 dwords: AMD's PAL (`GPUOpen-Drivers/pal`, `src/core/hw/gfxip/gfx9/gfx9Chip.h`, shared by the
+/// GFX10 parts), under the comment "Gfx9 interpretation of the LDS_SIZE register field: the granularity of the value in DWORDs and the
+/// amount of bits to shift": `Gfx9LdsDwGranularity = 128`, `Gfx9LdsDwGranularityShift = 7`. The field is bits 23:15 (Mesa
+/// `gfx103.json`, COMPUTE_PGM_RSRC2.LDS_SIZE).
+pub const LDS_UNIT_DWORDS: u32 = 128;
+/// The most workgroup memory a translation declares: 12288 dwords (48 KiB). The RDNA 2 ISA guide (section 2.3.1) lets "a single
+/// workgroup ... allocate up to 64kB of LDS space", and Vulkan's `maxComputeSharedMemorySize` is a device limit (the least it may
+/// report is 16 KiB), so what a device takes is checked where the pipeline is made; this bound is the one the store's compute path
+/// refuses above too (`store/compute.rs` `MAX_LDS_DWORDS`), 96 field units. A larger LDS_SIZE is the named refusal
+/// `lds_size_over_limit` (the translation keeps the old clamp so the old path is unchanged; the warning refuses the program).
+pub const LDS_MAX_DWORDS: u32 = 12_288;
+
+/// COMPUTE_PGM_RSRC2.TG_SIZE_EN (Mesa `gfx103.json`: bit 10).
+const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
+
 /// The merged wave info (s3) the vertex stage starts with: ES threads in [7:0], GS threads in [15:8], wave id in the group 0 (a
 /// stage is one wave). `export_class` proves scalar constants from it.
 pub const NGG_WAVE_INFO: u32 = 0x4040;
@@ -218,10 +233,8 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                     s += 1;
                 }
             }
-            if tr.spec.cs_rsrc2 & (1 << 10) != 0 {
-                // TG_SIZE: wave id in group [5:0], wave count [11:6]
-                // (single-lane waves: report one wave).
-                let v = tr.u(1 << 6);
+            if tr.spec.cs_rsrc2 & RSRC2_TG_SIZE_EN != 0 {
+                let v = tg_size_sgpr(tr, idx)?;
                 tr.set_sreg(s, v)?;
             }
             tr.local_index = Some(idx);
@@ -230,11 +243,11 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
                 let km = tr.u(if tr.spec.wave64 { 63 } else { 31 });
                 tr.lane_id = Some(e(tr.b.bitwise_and(tr.t.u32, None, idx, km))?);
             }
-            let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * 128;
+            let lds_dwords = ((tr.spec.cs_rsrc2 >> 15) & 0x1FF) * LDS_UNIT_DWORDS;
             if lds_dwords > 0 {
-                let n = lds_dwords.min(12288);
+                let n = lds_dwords.min(LDS_MAX_DWORDS);
                 if n < lds_dwords {
-                    tr.warn(format!("LDS of {lds_dwords} dwords clamped to {n}"));
+                    tr.warn(format!("lds_size_over_limit: LDS of {lds_dwords} dwords clamped to {n}"));
                 }
                 let len = tr.u(n);
                 let arr = tr.b.type_array(tr.t.u32, len);
@@ -245,6 +258,45 @@ pub fn stage_inputs(tr: &mut T) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// The thread-group info SGPR of a compute stage with COMPUTE_PGM_RSRC2.TG_SIZE_EN set, as the RDNA 2 ISA guide (section 3.12,
+/// "Initial Wave State", Compute Shader table) lays it out: `{first_wave, 6'h00, wave_id_in_group[4:0], 2'h0, ordered_append_term[11:0],
+/// threadgroup_size_in_waves[5:0]}`, that is `[5:0]` the waves of the group, `[24:20]` this wave's id in it, `[31]` set on the first
+/// wave (id 0). Each invocation is a wave of its own scalars, so the value is made per invocation from its group index: the guest's
+/// wave is `wave_size` consecutive indices (x fastest, as the translation numbers lanes: `lane_id = index & (wave_size - 1)`), so
+/// the wave id is `index / wave_size` and the count is `ceil(threads / wave_size)` of the dispatch's local size. `ordered_append_term`
+/// is 0: the guide names it and uses it nowhere but the ordered-append unit (`ds_ordered_count`, section 11.2 table of DS opcodes),
+/// and `gds` refuses that opcode by warning. Subgroup waves (`Spec::sg_waves`) make the host's subgroup the wave, whose size and
+/// numbering the device chooses, so the guest's wave count is not known: the named refusal `tg_size_subgroup_waves`. More than 32
+/// waves do not fit the 5-bit wave id: `tg_size_waves_over_field`. Cost: none per frame; per invocation one shift, one compare, one
+/// select and two ors at the start of the shader, or a constant when the group is one wave.
+fn tg_size_sgpr(tr: &mut T, idx: Word) -> R<Word> {
+    let u = tr.t.u32;
+    let threads: u32 = tr.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
+    let (wave_size, shift) = if tr.spec.wave64 { (64u32, 6u32) } else { (32, 5) };
+    let waves = threads.div_ceil(wave_size);
+    if tr.sg_waves {
+        tr.warn("tg_size_subgroup_waves: TG_SIZE_EN with subgroup waves (the guest wave is the host subgroup, its count unknown)".to_string());
+    }
+    if waves > 32 {
+        tr.warn(format!("tg_size_waves_over_field: TG_SIZE_EN with {waves} waves (wave id is 5 bits)"));
+    }
+    let first = 1u32 << 31;
+    if waves <= 1 {
+        return Ok(tr.u(first | waves));
+    }
+    let k_shift = tr.u(shift);
+    let wid = e(tr.b.shift_right_logical(u, None, idx, k_shift))?;
+    let k20 = tr.u(20);
+    let at = e(tr.b.shift_left_logical(u, None, wid, k20))?;
+    let zero = tr.u(0);
+    let is_first = e(tr.b.i_equal(tr.t.bool_, None, wid, zero))?;
+    let kf = tr.u(first);
+    let top = e(tr.b.select(u, None, is_first, kf, zero))?;
+    let kw = tr.u(waves);
+    let low = e(tr.b.bitwise_or(u, None, at, kw))?;
+    e(tr.b.bitwise_or(u, None, top, low))
 }
 
 // ---------------------------------------------------------------------------
@@ -4448,7 +4500,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
     let (a16, d16) = (ins.mimg_a16(), ins.mimg_d16());
     let packed_ok = matches!(name, "image_load" | "image_load_mip" | "image_store" | "image_store_mip");
     if (a16 || d16) && !packed_ok {
-        tr.warn(format!("{:#x}: {name} with a16/d16 unsupported", ins.pc));
+        tr.warn(format!("{:#x}: {name} with a16/d16 unsupported: image_a16_d16_unsupported (translated for image_load, image_load_mip, image_store, image_store_mip only)", ins.pc));
         return Ok(());
     }
     let idim = inst_dim(ins.mimg_dim());
@@ -4672,7 +4724,7 @@ fn image_with(tr: &mut T, ins: &Inst) -> R<()> {
                 return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
             };
             if !matches!(op, "swap" | "cmpswap" | "add" | "sub" | "smin" | "umin" | "smax" | "umax" | "and" | "or" | "xor") {
-                tr.warn(format!("{:#x}: unsupported {name}", ins.pc));
+                tr.warn(format!("{:#x}: unsupported {name}: image_atomic_form_unsupported (translated: swap, cmpswap, add, sub, smin, umin, smax, umax, and, or, xor)", ins.pc));
                 return Ok(());
             }
             let mut cs = Vec::new();
@@ -6091,6 +6143,9 @@ fn mrtz(tr: &mut T, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
 }
 
 pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
+    // The DONE flag ("the final pixel shader or vertex-position export of the program ... set to zero for parameters", RDNA 2 ISA
+    // guide, Table 56) marks the last export for the hardware's output unit; it carries no data, so it changes nothing in the
+    // translation (`exp_done` is read by no rule: both values give the same module). Cost: none.
     let tgt = ins.exp_target();
     let en = ins.exp_en();
     let f = tr.t.f32;
@@ -6114,6 +6169,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
     match tgt {
         0..=7 => {
             let mrt = tr.spec.mrt[tgt as usize];
+            // SPI_SHADER_COL_FORMAT is a 4-bit field whose enum (Mesa `gfx103.json`, SPI_SHADER_EX_FORMAT) names 0 to 9; 10 to 15 name
+            // nothing, so an export to a slot with one is the named refusal `export_format_undefined` (it used to be taken as FP16).
+            if mrt.export_format > 9 {
+                tr.warn(format!("{:#x}: export to mrt{tgt} with SPI_SHADER_COL_FORMAT {} ignored: export_format_undefined (the enum names 0 to 9)", ins.pc, mrt.export_format));
+                return Ok(());
+            }
             let comps: Vec<Word> = if ins.exp_compr() {
                 let mut c = Vec::new();
                 for &w in vals.iter().take(2) {
@@ -6316,7 +6377,10 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 clip_distances(tr, cs[2], cs[3])?;
             }
         }
-        13..=15 => tr.warn(format!("export to pos{} ignored", tgt - 12)),
+        // The guide's target list has "12-16 Position 0..4" (Table 56) and says what only POS0 carries (x, y, z, w); what the channels
+        // of POS1 to POS4 hold (point size, layer, viewport index, clip distances ...) is in no source this port holds, so the export
+        // is a named refusal: `export_pos_channels_undefined`.
+        13..=16 => tr.warn(format!("export to pos{} ignored: export_pos_channels_undefined (the guide defines the target, not its channels)", tgt - 12)),
         32..=63 => {
             let p = tgt - 32;
             // The interface by semantic: a parameter is written at its semantic's Location, and one no semantic names is not.
@@ -6342,7 +6406,8 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             let pv = e(tr.b.composite_construct(tr.t.v4f, None, cs))?;
             ok(tr.b.store(var, pv, None, []))?;
         }
-        _ => tr.warn(format!("export target {tgt} ignored")),
+        // Targets the guide's list (Table 56: 0..7, 8, 9, 12..16, 20, 32..63) does not name: 10, 11, 17..19, 21..31.
+        _ => tr.warn(format!("export target {tgt} ignored: export_target_undefined (not in the guide's target list)")),
     }
     Ok(())
 }
@@ -6842,3 +6907,6 @@ pub fn ds(tr: &mut T, ins: &Inst) -> R<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

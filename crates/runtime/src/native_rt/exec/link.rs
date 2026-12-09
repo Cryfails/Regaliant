@@ -1,7 +1,7 @@
 //! The executor's second stage (NATIVE-DESIGN.md 10): the order side (`Run`) hands each
 //! command's resolution and listing to the lister (`Lister`) as items, in its order. The lister
-//! runs them on a thread of its own (`DS_NATIVE_LISTER=1`), or on the order side's thread: as
-//! they are sent (the default until the thread is measured), or held to a batch's end
+//! runs them on a thread of its own (the default), or on the order side's thread: as they are
+//! sent (`DS_NATIVE_LISTER=0`, and with the lanes), or held to a batch's end
 //! (`DS_NATIVE_LISTER=defer`, the lag the thread brings without a thread). What the order side
 //! needs of the lister's state it reads through `Link::sync`, once the lister has run every item
 //! sent before: the lister's thread is idle then, and nothing is sent while the order side holds
@@ -14,18 +14,19 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How the lister runs: 0 on the order side's thread as each item is sent, 1 on a thread of its
-/// own, 2 on the order side's thread at each batch's end.
+/// How the lister runs: 1 on a thread of its own (the default), 0 on the order side's thread as
+/// each item is sent (`DS_NATIVE_LISTER=0`, and with the lanes), 2 on the order side's thread at
+/// each batch's end (`DS_NATIVE_LISTER=defer`).
 pub(super) fn mode() -> u8 {
     static M: OnceLock<u8> = OnceLock::new();
     *M.get_or_init(|| match std::env::var("DS_NATIVE_LISTER").ok().as_deref() {
-        Some("1") if !super::lanes_on() => 1,
-        Some("1") => {
-            crate::warn!("native exec: the lister's thread not with the lanes (DS_NATIVE_LANES=1): on the executor's thread");
+        Some("0") => 0,
+        Some("defer") => 2,
+        _ if super::lanes_on() => {
+            crate::info!("native exec: the lister on the executor's thread with the lanes (DS_NATIVE_LANES=1)");
             0
         }
-        Some("defer") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -88,6 +89,9 @@ pub(super) struct Link {
     shared: Option<Arc<Shared>>,
     /// Batches handed to the lister's thread.
     sent: u64,
+    /// Items sent and calls made so far (a call may record work too): the order side's idle
+    /// flushes only after new ones (`Run::flush_idle`).
+    pub pushed: u64,
     batch: Vec<Item>,
     /// The context the next item stands in, and the last the lister was given.
     pub want: Ctx,
@@ -106,7 +110,7 @@ impl Link {
     pub(super) fn new(l: Lister) -> Link {
         let mode = mode();
         let p = Box::into_raw(Box::new(l));
-        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default(), sites: HashMap::new() };
+        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, pushed: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default(), sites: HashMap::new() };
         if mode == 1 {
             let (tx, rx) = sync_channel::<Vec<Item>>(IN_FLIGHT);
             let (btx, brx) = sync_channel::<Vec<Item>>(IN_FLIGHT + 2);
@@ -122,7 +126,7 @@ impl Link {
             k.tx = Some(tx);
             k.back = Some(brx);
             k.shared = Some(sh);
-            crate::info!("native exec: the lister on a thread of its own (DS_NATIVE_LISTER=1, NATIVE-DESIGN.md 10)");
+            crate::info!("native exec: the lister on a thread of its own (NATIVE-DESIGN.md 10; DS_NATIVE_LISTER=0 on the executor's)");
         } else if mode == 2 {
             crate::info!("native exec: the lister's items held to each batch's end (DS_NATIVE_LISTER=defer)");
         }
@@ -143,6 +147,7 @@ impl Link {
     }
 
     fn push(&mut self, it: Item) {
+        self.pushed += 1;
         if self.mode == 0 {
             // SAFETY: on this thread alone (mode 0).
             run_item(unsafe { &mut *self.l }, it);
@@ -190,6 +195,7 @@ impl Link {
     /// thread, which is idle after), in the context of what comes next.
     #[track_caller]
     pub(super) fn sync(&mut self) -> &mut Lister {
+        self.pushed += 1;
         self.hand();
         if let Some(sh) = self.shared.as_ref() {
             if sh.done.load(Ordering::Acquire) != self.sent {

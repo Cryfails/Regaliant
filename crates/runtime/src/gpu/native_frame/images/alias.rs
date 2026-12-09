@@ -1017,4 +1017,58 @@ mod tests {
         assert_eq!(s.marks_at_creation(A), None);
         done(s);
     }
+
+    // The transfer decision of R18 step 3 (upload.rs, not called until the read path asks it); its tests sit here with the others of the round.
+
+    fn fam(format: vk::Format, sw_mode: u32, w: u32) -> Family {
+        Family { format, width: w, height: w, volume_depth: None, levels: 1, sw_mode }
+    }
+
+    #[test]
+    fn size_compatible_formats_of_one_addressing_copy_directly_and_the_rest_go_through_the_arena() {
+        let c = TransferCaps::default();
+        let rgba = fam(vk::Format::R8G8B8A8_UNORM, 27, 256);
+        // Same size, other format and numeric type: size-compatible (Vulkan, Size Compatibility).
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R32_UINT, 27, 256), c), Transfer::Direct);
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::B8G8R8A8_SRGB, 27, 256), c), Transfer::Direct);
+        // Another element size, another swizzle mode or another extent: the bytes are not in the same places.
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R16_UINT, 27, 256), c), Transfer::ViaArena);
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R8G8B8A8_UNORM, 24, 256), c), Transfer::ViaArena);
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R8G8B8A8_UNORM, 27, 128), c), Transfer::ViaArena);
+        // Compressed and uncompressed formats of one block size differ in block extent: not a direct copy of this engine's.
+        assert_eq!(transfer_between(&fam(vk::Format::BC1_RGBA_UNORM_BLOCK, 27, 256), &fam(vk::Format::R32G32_UINT, 27, 256), c), Transfer::ViaArena);
+        assert_eq!(transfer_between(&fam(vk::Format::BC1_RGBA_UNORM_BLOCK, 27, 256), &fam(vk::Format::BC4_UNORM_BLOCK, 27, 256), c), Transfer::Direct);
+    }
+
+    #[test]
+    fn depth_copies_directly_only_to_itself_or_with_maintenance8_to_the_listed_colour_formats() {
+        let d32 = fam(vk::Format::D32_SFLOAT, 27, 256);
+        let r32 = fam(vk::Format::R32_SFLOAT, 27, 256);
+        let off = TransferCaps::default();
+        let m8 = TransferCaps { maintenance8: true, ..off };
+        assert_eq!(transfer_between(&d32, &d32, off), Transfer::Direct);
+        assert!(!size_compatible(vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D32_SFLOAT, off), "depth formats are compatible only with themselves");
+        assert_eq!(transfer_between(&fam(vk::Format::D32_SFLOAT_S8_UINT, 27, 256), &d32, off), Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE));
+        assert_eq!(transfer_between(&d32, &r32, m8), Transfer::Direct);
+        assert_eq!(transfer_between(&fam(vk::Format::D16_UNORM, 27, 256), &fam(vk::Format::R16_UNORM, 27, 256), m8), Transfer::Direct);
+        assert!(!size_compatible(vk::Format::D32_SFLOAT, vk::Format::R32G32_SFLOAT, m8));
+        assert!(!size_compatible(vk::Format::D16_UNORM, vk::Format::R32_SFLOAT, m8));
+        assert!(!size_compatible(vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, off), "without maintenance8 there is no such copy");
+    }
+
+    #[test]
+    fn a_refill_of_float_depth_without_the_range_extension_is_refused_by_name_and_other_refills_are_not() {
+        let off = TransferCaps::default();
+        let on = TransferCaps { depth_range_unrestricted: true, ..off };
+        let r32 = fam(vk::Format::R32_SFLOAT, 27, 256);
+        let d32 = fam(vk::Format::D32_SFLOAT, 24, 256);
+        assert_eq!(transfer_between(&r32, &d32, off), Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE));
+        assert_eq!(transfer_between(&r32, &d32, on), Transfer::ViaArena);
+        // 16-bit unorm depth lies in [0, 1] whatever the bits.
+        assert_eq!(transfer_between(&fam(vk::Format::R16_UNORM, 27, 256), &fam(vk::Format::D16_UNORM, 24, 256), off), Transfer::ViaArena);
+        // A 24-bit packing is not one the plane copy defines.
+        assert_eq!(transfer_between(&r32, &fam(vk::Format::D24_UNORM_S8_UINT, 24, 256), on), Transfer::Refuse(IMAGE_REFILL_DEPTH_PACKING));
+        // The case that must change nothing: a colour cell refilled from a colour cell of another addressing.
+        assert_eq!(transfer_between(&r32, &fam(vk::Format::R32_SFLOAT, 24, 256), off), Transfer::ViaArena);
+    }
 }

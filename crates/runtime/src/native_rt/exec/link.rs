@@ -1,0 +1,263 @@
+//! The executor's second stage (NATIVE-DESIGN.md 10): the order side (`Run`) hands each
+//! command's resolution and listing to the lister (`Lister`) as items, in its order. The lister
+//! runs them on a thread of its own (`DS_NATIVE_LISTER=1`), or on the order side's thread: as
+//! they are sent (the default until the thread is measured), or held to a batch's end
+//! (`DS_NATIVE_LISTER=defer`, the lag the thread brings without a thread). What the order side
+//! needs of the lister's state it reads through `Link::sync`, once the lister has run every item
+//! sent before: the lister's thread is idle then, and nothing is sent while the order side holds
+//! the lister (the borrow of the link).
+
+use super::{Disp, DrawOp, Lister};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How the lister runs: 0 on the order side's thread as each item is sent, 1 on a thread of its
+/// own, 2 on the order side's thread at each batch's end.
+pub(super) fn mode() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_NATIVE_LISTER").ok().as_deref() {
+        Some("1") if !super::lanes_on() => 1,
+        Some("1") => {
+            crate::warn!("native exec: the lister's thread not with the lanes (DS_NATIVE_LANES=1): on the executor's thread");
+            0
+        }
+        Some("defer") => 2,
+        _ => 0,
+    })
+}
+
+/// Items in a batch before it is handed over (and at every sync, wait and idle moment).
+const BATCH: usize = 256;
+/// Batches in flight before the order side waits for the lister.
+const IN_FLIGHT: usize = 48;
+
+/// Where the items after it stand in the order side's work: its queue, flip, op count and
+/// sequence, its count of ops that end a streak of small dispatches (`Lister::streak`), and
+/// whether the op before was a draw (`Lister::prev_draw`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Ctx {
+    pub q: u32,
+    pub flips: u64,
+    pub op_n: u64,
+    pub seq: u64,
+    pub breaks: u64,
+    pub prev_draw: bool,
+}
+
+pub(super) enum Item {
+    Ctx(Ctx),
+    /// A draw, with the T#s whose pages were not landed for each stage (`Run::unlanded_tsharps`).
+    Draw(Box<DrawOp>, [Vec<u32>; 2]),
+    Dispatch(Box<Disp>, Vec<u32>),
+    /// Work recorded in its place whose result the order side does not wait for.
+    Do(Box<dyn FnOnce(&mut Lister) + Send>),
+}
+
+// SAFETY: an item is handed whole from the order side to the lister, which alone uses it after:
+// its references are to the walk's programs and records, which nothing changes while they live.
+unsafe impl Send for Item {}
+
+/// The lister's time in its items and their count, and its thread's idle time (its census).
+pub(super) static LIST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+pub(super) static LIST_ITEMS: AtomicU64 = AtomicU64::new(0);
+pub(super) static LIST_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+/// The order side's waits for the lister: its syncs that waited, their time, and its waits for
+/// room in the batches in flight.
+pub(super) static SYNCS: AtomicU64 = AtomicU64::new(0);
+pub(super) static SYNC_NS: AtomicU64 = AtomicU64::new(0);
+pub(super) static FULL_NS: AtomicU64 = AtomicU64::new(0);
+/// The lister's thread (the profiler's, `DS_PROFILE_EXEC=1`).
+pub static LIST_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct Shared {
+    /// Batches the lister has run.
+    done: AtomicU64,
+    /// The order side waits for `done` (unparked by the lister).
+    waiting: AtomicBool,
+    order: std::thread::Thread,
+}
+
+pub(super) struct Link {
+    mode: u8,
+    l: *mut Lister,
+    tx: Option<SyncSender<Vec<Item>>>,
+    back: Option<Receiver<Vec<Item>>>,
+    shared: Option<Arc<Shared>>,
+    /// Batches handed to the lister's thread.
+    sent: u64,
+    batch: Vec<Item>,
+    /// The context the next item stands in, and the last the lister was given.
+    pub want: Ctx,
+    last: Ctx,
+}
+
+struct SendPtr(*mut Lister);
+// SAFETY: the lister is used by one thread at a time: its own while it runs a batch, the order
+// side's only once the lister has run every batch handed to it (`Link::sync`).
+unsafe impl Send for SendPtr {}
+
+impl Link {
+    pub(super) fn new(l: Lister) -> Link {
+        let mode = mode();
+        let p = Box::into_raw(Box::new(l));
+        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default() };
+        if mode == 1 {
+            let (tx, rx) = sync_channel::<Vec<Item>>(IN_FLIGHT);
+            let (btx, brx) = sync_channel::<Vec<Item>>(IN_FLIGHT + 2);
+            let sh = Arc::new(Shared { done: AtomicU64::new(0), waiting: AtomicBool::new(false), order: std::thread::current() });
+            let (sp, sh2) = (SendPtr(p), sh.clone());
+            std::thread::Builder::new()
+                .name("native-list".into())
+                .spawn(move || {
+                    let sp = sp;
+                    lister_thread(sp.0, rx, btx, sh2)
+                })
+                .expect("native exec: the lister's thread");
+            k.tx = Some(tx);
+            k.back = Some(brx);
+            k.shared = Some(sh);
+            crate::info!("native exec: the lister on a thread of its own (DS_NATIVE_LISTER=1, NATIVE-DESIGN.md 10)");
+        } else if mode == 2 {
+            crate::info!("native exec: the lister's items held to each batch's end (DS_NATIVE_LISTER=defer)");
+        }
+        k
+    }
+
+    pub(super) fn mode(&self) -> u8 {
+        self.mode
+    }
+
+    pub(super) fn send(&mut self, it: Item) {
+        if self.want != self.last {
+            self.last = self.want;
+            let c = Item::Ctx(self.want);
+            self.push(c);
+        }
+        self.push(it);
+    }
+
+    fn push(&mut self, it: Item) {
+        if self.mode == 0 {
+            // SAFETY: on this thread alone (mode 0).
+            run_item(unsafe { &mut *self.l }, it);
+            return;
+        }
+        self.batch.push(it);
+        if self.batch.len() >= BATCH {
+            self.hand();
+        }
+    }
+
+    /// Work in its place whose result the order side does not wait for.
+    pub(super) fn go(&mut self, f: impl FnOnce(&mut Lister) + Send + 'static) {
+        self.send(Item::Do(Box::new(f)));
+    }
+
+    /// The batch handed to the lister.
+    pub(super) fn hand(&mut self) {
+        if self.batch.is_empty() {
+            return;
+        }
+        match self.mode {
+            1 => {
+                let spare = self.back.as_ref().and_then(|r| r.try_recv().ok()).unwrap_or_else(|| Vec::with_capacity(BATCH));
+                let b = std::mem::replace(&mut self.batch, spare);
+                let tx = self.tx.as_ref().unwrap();
+                self.sent += 1;
+                if let Err(std::sync::mpsc::TrySendError::Full(b)) = tx.try_send(b) {
+                    let t = Instant::now();
+                    let _ = tx.send(b);
+                    FULL_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+            _ => {
+                // SAFETY: on this thread alone (mode 2).
+                let l = unsafe { &mut *self.l };
+                for it in std::mem::take(&mut self.batch) {
+                    run_item(l, it);
+                }
+            }
+        }
+    }
+
+    /// The lister itself, once it has run every item sent before (the order side waiting for its
+    /// thread, which is idle after), in the context of what comes next.
+    pub(super) fn sync(&mut self) -> &mut Lister {
+        self.hand();
+        if let Some(sh) = self.shared.as_ref() {
+            if sh.done.load(Ordering::Acquire) != self.sent {
+                let t = Instant::now();
+                loop {
+                    if sh.done.load(Ordering::Acquire) == self.sent {
+                        break;
+                    }
+                    if t.elapsed() < Duration::from_micros(20) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    sh.waiting.store(true, Ordering::SeqCst);
+                    if sh.done.load(Ordering::SeqCst) == self.sent {
+                        sh.waiting.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(2));
+                    sh.waiting.store(false, Ordering::Relaxed);
+                }
+                SYNCS.fetch_add(1, Ordering::Relaxed);
+                SYNC_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        // SAFETY: the lister's thread has run every batch and waits for the next, which nothing
+        // sends while the returned borrow lives.
+        let l = unsafe { &mut *self.l };
+        if self.want != self.last {
+            self.last = self.want;
+            l.begin(self.want);
+        }
+        l
+    }
+}
+
+fn run_item(l: &mut Lister, it: Item) {
+    match it {
+        Item::Ctx(c) => l.begin(c),
+        Item::Draw(d, unl) => {
+            let r = l.draw(d, &unl);
+            l.ok(r);
+        }
+        Item::Dispatch(d, unl) => {
+            let r = l.dispatch(*d, &unl);
+            l.ok(r);
+        }
+        Item::Do(f) => f(l),
+    }
+}
+
+fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<Item>>, sh: Arc<Shared>) {
+    LIST_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    crate::thread::pin_native();
+    loop {
+        let tw = Instant::now();
+        let Ok(mut b) = rx.recv() else { break };
+        LIST_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t = Instant::now();
+        let n = b.len() as u64;
+        {
+            // SAFETY: the order side does not use the lister while a batch is handed and not run.
+            let l = unsafe { &mut *l };
+            for it in b.drain(..) {
+                run_item(l, it);
+            }
+        }
+        LIST_BUSY_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LIST_ITEMS.fetch_add(n, Ordering::Relaxed);
+        sh.done.fetch_add(1, Ordering::SeqCst);
+        if sh.waiting.load(Ordering::SeqCst) {
+            sh.order.unpark();
+        }
+        let _ = back.try_send(b);
+    }
+    crate::info!("native exec: the lister's thread ends");
+}

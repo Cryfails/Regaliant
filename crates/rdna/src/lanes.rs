@@ -490,10 +490,15 @@ impl Lanes {
             out: Rc::new(std::cell::RefCell::new(TaintOut::default())),
             collect: false,
         };
-        // The thread ids of the launch: in the lanes the hardware launched, VGPR `k` holds a value of `0..=tid_max[k]`.
+        // The thread ids of the launch: in every lane that runs, VGPR `k` holds a value of `0..=tid_max[k]`. The piece covers every lane,
+        // not only the lanes EXEC started with. The native translation makes one invocation per thread of the group and cuts the
+        // guest's thread ids from the invocation's index (`T::identity`; Vulkan spec, built-in variables, LocalInvocationId: "Each
+        // component ranges from zero through to the size of the workgroup in that dimension minus one"), so a lane that has no thread
+        // has no invocation and executes nothing, and every lane that does run has ids in range, whatever mask the program's own
+        // writes give EXEC (`s_bfm_b64 exec_lo, 10, 0`, a mask built from SGPRs). Without a launch there is no piece at all.
         for (k, max) in seeds.tid_max.iter().enumerate() {
             if let (Some(max), true) = (max, l.live(k as u16)) {
-                l.pieces.push(Piece { reg: k as u16, mask: Set::atom(ENTRY_ATOM), lo: 0, hi: *max });
+                l.pieces.push(Piece { reg: k as u16, mask: Set::full(), lo: 0, hi: *max });
             }
         }
         l

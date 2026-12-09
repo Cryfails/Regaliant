@@ -31,8 +31,11 @@ use ash::vk;
 
 pub const HEADER_BYTES: usize = rdna::translate::ring::HEADER_BYTES as usize;
 pub const ENTRY_BYTES: usize = rdna::translate::ring::ENTRY_BYTES as usize;
-/// Entries the ring holds (a clean frame has none).
-pub const CAP: u32 = 4096;
+/// Entries the ring holds (a clean frame has none). A replay's USE entries (one for each resource each resolve job binds) are the bulk of it:
+/// the run-all replay of the 1-1 frame asked for 104979 slots against the 4096 this ring held before (`ring_overflow`, with the count the
+/// hole carries), so the ring holds 2^18. The host reads only the entries a frame filled (`Ring::bytes`), so the size costs the device
+/// buffer (8 MiB, once) and nothing per frame; a frame that still asks for more names `ring_overflow`, as before.
+pub const CAP: u32 = 1 << 18;
 /// Bytes of the claim table that follows the entries (`rdna::translate::ring::CLAIM_BYTES`: `CLAIM_SLOTS` slots of `CLAIM_SLOT_BYTES`).
 pub const CLAIM_BYTES: usize = rdna::translate::ring::CLAIM_BYTES as usize;
 /// Bytes of the header and the entries: what the host reads (the claim table is the shaders' own).
@@ -301,8 +304,12 @@ impl Ring {
 
     /// The bytes the host sees. Only after the fence of the submit that ended with [`Ring::to_host`].
     pub fn bytes(&self) -> Vec<u8> {
-        let mut v = vec![0u8; READ_BYTES];
-        unsafe { std::ptr::copy_nonoverlapping(self.ptr, v.as_mut_ptr(), v.len()) };
+        // The header first, then the entries the shaders took (a count past the capacity is read as the capacity: the reader names the overflow).
+        let mut v = vec![0u8; HEADER_BYTES];
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr, v.as_mut_ptr(), HEADER_BYTES) };
+        let used = u32_at(&v, 0).min(u32_at(&v, 4)).min(CAP) as usize;
+        v.resize(HEADER_BYTES + used * ENTRY_BYTES, 0);
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(HEADER_BYTES), v.as_mut_ptr().add(HEADER_BYTES), used * ENTRY_BYTES) };
         v
     }
 

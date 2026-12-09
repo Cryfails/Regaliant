@@ -35,6 +35,7 @@ pub mod gimgcmp;
 pub mod compute;
 pub mod effects;
 pub mod file_host;
+pub mod copyfresh;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;

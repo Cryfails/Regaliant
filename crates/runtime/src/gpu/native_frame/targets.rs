@@ -44,6 +44,43 @@ pub mod refusal {
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
+    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6 set on a draw that has an attachment (a copy, DECOMPRESS_ENABLE,
+    /// PS_INVOKE_DISABLE, COPY_CENTROID, COPY_SAMPLE, or a clear with no depth or stencil plane bound): `ATTACHLESS_DB_RENDER_CONTROL`'s
+    /// rule for a draw that has one.
+    pub const DB_RENDER_CONTROL_UNSUPPORTED: &str = "db_render_control_unsupported";
+    /// DB_DEPTH_CONTROL ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) or DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) with a colour
+    /// slot written and a depth or stencil test that can fail: Vulkan writes colour only for a fragment that passed every test.
+    pub const DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED: &str = "depth_result_color_write_unsupported";
+    /// CB_COLOR_CONTROL.DEGAMMA_ENABLE (bit 3) with a colour slot written.
+    pub const CB_DEGAMMA_UNSUPPORTED: &str = "cb_degamma_unsupported";
+    /// A written depth or stencil plane whose write base (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE, with their HI words) is not its
+    /// read base: Vulkan has one image address for the read and the write of an attachment.
+    pub const DEPTH_WRITE_BASE_DIFFERS: &str = "depth_write_base_differs";
+    /// A bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12, DB_STENCIL_INFO bit 12).
+    pub const TARGET_PARTIALLY_RESIDENT: &str = "target_partially_resident";
+    /// A written slot whose CB_COLORn_INFO FAST_CLEAR (bit 13) or COMPRESSION (bit 14) is set, or whose CMASK or FMASK base is not
+    /// zero: surface contents that live partly in colour-clear and fragment-mask metadata the native image does not carry.
+    pub const TARGET_CMASK_FMASK_UNMODELED: &str = "target_cmask_fmask_unmodeled";
+    /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set.
+    pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
+    /// A written slot whose CB_COLORn_ATTRIB FORCE_DST_ALPHA_1 (bit 17) is set.
+    pub const TARGET_FORCE_DST_ALPHA_UNSUPPORTED: &str = "target_force_dst_alpha_unsupported";
+    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
+    pub const TARGET_RESOURCE_TYPE_UNMODELED: &str = "target_resource_type_unmodeled";
+    /// A written slot whose CB_COLORn_VIEW SLICE_MAX (bits 25:13, Mesa gfx103.json) names a layer of 2048 or more, or has a bit set
+    /// in 31:30 that the image rule's view-slice reader takes as a high bit of its own.
+    pub const TARGET_VIEW_SLICE_MAX_WIDE: &str = "target_view_slice_max_wide";
+    /// Variable rate shading state set: CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE, DB_HTILE_SURFACE.VRS_HTILE_ENCODING, or
+    /// DB_VRS_OVERRIDE_CNTL's combiner mode not PASSTHRU.
+    pub const VRS_UNSUPPORTED: &str = "vrs_unsupported";
+    /// CB_COVERAGE_OUT_CONTROL.COVERAGE_OUT_ENABLE with a colour slot written.
+    pub const COVERAGE_OUT_UNSUPPORTED: &str = "coverage_out_unsupported";
+    /// SX_PS_DOWNCONVERT names an export conversion (a value other than 0, NO_CONVERSION) for a written slot.
+    pub const SX_DOWNCONVERT_UNSUPPORTED: &str = "sx_downconvert_unsupported";
+    /// DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16).
+    pub const POPS_UNSUPPORTED: &str = "pops_unsupported";
+    /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23).
+    pub const POST_DEPTH_COVERAGE_UNSUPPORTED: &str = "post_depth_coverage_unsupported";
 }
 
 /// Context register by byte address (0x28000..).
@@ -166,6 +203,106 @@ pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: b
     }
 }
 
+/// The fields of a written colour slot's registers that no native image can express, each refused by name (the rows of coverage
+/// round R6; `FIELDS` lists them with the others). One read of each of the slot's six registers; no allocation. The values are
+/// the register database's (Mesa `gfx103.json`, AMD's `gc_10_3_0_sh_mask.h` names), the consequence is Vulkan's: the native image is a
+/// plain single-sample image of `sw_mode`'s layout with no colour-clear or fragment-mask metadata (the DCC metadata is the image
+/// rule's, `images::target_spec`).
+fn slot_fields(regs: &Regs, n: u32) -> Result<(), &'static str> {
+    let info = ctx(regs, 0x28C70 + 0x3C * n);
+    if info & (1 << 7) != 0 {
+        return Err(refusal::TARGET_LINEAR_GENERAL_UNMODELED);
+    }
+    let attrib = ctx(regs, 0x28C74 + 0x3C * n);
+    // CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15): a sample or fragment count above one is MSAA or EQAA.
+    if attrib & ((7 << 12) | (3 << 15)) != 0 {
+        return Err(refusal::MSAA_UNSUPPORTED);
+    }
+    if attrib & (1 << 17) != 0 {
+        return Err(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED);
+    }
+    if info & (3 << 13) != 0
+        || ctx(regs, 0x28C7C + 0x3C * n) != 0
+        || ctx(regs, 0x28C84 + 0x3C * n) != 0
+        || ctx(regs, 0x28E60 + 4 * n) & 0xFF != 0
+        || ctx(regs, 0x28E80 + 4 * n) & 0xFF != 0
+    {
+        return Err(refusal::TARGET_CMASK_FMASK_UNMODELED);
+    }
+    let a3 = ctx(regs, 0x28EE0 + 4 * n);
+    if (a3 >> 24) & 3 == 3 {
+        return Err(refusal::TARGET_RESOURCE_TYPE_UNMODELED);
+    }
+    if a3 >> 31 != 0 {
+        return Err(refusal::VRS_UNSUPPORTED);
+    }
+    // CB_COLORn_VIEW (Mesa `gfx103.json`): SLICE_START bits 12:0, SLICE_MAX bits 25:13, MIP_LEVEL bits 29:26; bits 31:30 are unnamed.
+    // Vulkan, Image Creation Limits: "VkImageFormatProperties::maxArrayLayers is
+    // VkPhysicalDeviceLimits::maxImageArrayLayers", a device limit; a SLICE_MAX of 2048 or more is not a layer the native image is sized
+    // for (`images::color_target_spec` takes the slices the slots name), so it is refused by name. The image rule's `view_slices` reads bits 31:30 as high bits of its own, so they refuse too.
+    if ctx(regs, 0x28C6C + 0x3C * n) & ((3 << 24) | (3 << 30)) != 0 {
+        return Err(refusal::TARGET_VIEW_SLICE_MAX_WIDE);
+    }
+    Ok(())
+}
+
+/// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
+/// CB_COLOR_CONTROL, SX_PS_DOWNCONVERT, CB_COVERAGE_OUT_CONTROL, DB_DEPTH_CONTROL, DB_SHADER_CONTROL, DB_VRS_OVERRIDE_CNTL and, with a
+/// plane bound, DB_Z_INFO, DB_STENCIL_INFO and DB_HTILE_SURFACE. `colors` are the written slots, `facts` the depth decision.
+fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts) -> Result<(), &'static str> {
+    let any_color = colors.iter().any(Option::is_some);
+    if any_color {
+        if ctx(regs, 0x28808) & (1 << 3) != 0 {
+            return Err(refusal::CB_DEGAMMA_UNSUPPORTED);
+        }
+        if ctx(regs, 0x28428) & 1 != 0 {
+            return Err(refusal::COVERAGE_OUT_UNSUPPORTED);
+        }
+        let down = ctx(regs, 0x28754);
+        if down != 0 && colors.iter().flatten().any(|c| (down >> (4 * c.slot as u32)) & 0xF != 0) {
+            return Err(refusal::SX_DOWNCONVERT_UNSUPPORTED);
+        }
+        // A colour write that depends on the depth or stencil result. Vulkan, Fragment Operations: "If a fragment operation results in
+        // all bits of the coverage mask being 0, the fragment is discarded, and no further operations are performed", so a fragment
+        // that fails a test writes no colour and ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) has no form; the same holds for
+        // DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) turning a passed fragment's colour write off. Field names and bits: Mesa
+        // `gfx103.json` type DB_DEPTH_CONTROL.
+        if (facts.z_test || facts.s_test) && ctx(regs, 0x28800) >> 30 != 0 {
+            return Err(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED);
+        }
+    }
+    let shader = ctx(regs, 0x2880C);
+    if shader & (1 << 16) != 0 {
+        return Err(refusal::POPS_UNSUPPORTED);
+    }
+    if shader & (1 << 23) != 0 {
+        return Err(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED);
+    }
+    if ctx(regs, 0x28064) & 7 != 0 {
+        return Err(refusal::VRS_UNSUPPORTED);
+    }
+    let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
+    let (z_bound, s_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
+    if z_bound || s_bound {
+        // DB_Z_INFO NUM_SAMPLES (bits 3:2).
+        if z_bound && zinfo & (3 << 2) != 0 {
+            return Err(refusal::MSAA_UNSUPPORTED);
+        }
+        if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
+            return Err(refusal::TARGET_PARTIALLY_RESIDENT);
+        }
+        if ctx(regs, 0x28ABC) & (3 << 19) != 0 {
+            return Err(refusal::VRS_UNSUPPORTED);
+        }
+        // A written plane is read at DB_*_READ_BASE and written at DB_*_WRITE_BASE; the native attachment has one address.
+        let word = |lo: u32, hi: u32| (ctx(regs, lo), ctx(regs, hi) & 0xFF);
+        if (facts.z_write && word(0x28050, 0x28070) != word(0x28048, 0x28068)) || (facts.s_write && word(0x28054, 0x28074) != word(0x2804C, 0x2806C)) {
+            return Err(refusal::DEPTH_WRITE_BASE_DIFFERS);
+        }
+    }
+    Ok(())
+}
+
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
 /// written.
 fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
@@ -188,6 +325,7 @@ fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_
             continue;
         }
         let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+        slot_fields(regs, n)?;
         let a2 = ctx(regs, 0x28EC0 + 4 * n);
         let a3 = ctx(regs, 0x28EE0 + 4 * n);
         let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
@@ -338,11 +476,17 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
     }
     let colors = colors_of(regs, sel)?;
     let (depth, facts) = depth_of(regs)?;
+    draw_fields(regs, &colors, &facts)?;
     let mut t = Targets { colors, depth, attachless: None };
     match t.area() {
         Some((w, h)) => {
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
                 return Err(refusal::TARGET_SIZE);
+            }
+            // DB_RENDER_CONTROL on a draw that has an attachment: only bits 4 to 6 (see below) pass; a clear of a bound plane was refused
+            // by name above (`DEPTH_CLEAR_UNSUPPORTED`).
+            if ctx(regs, 0x28000) & !0x70 != 0 {
+                return Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED);
             }
         }
         // (One sample: the MSAA refusal above is the only sample count a draw has, so the instance's is one.)
@@ -437,6 +581,320 @@ pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::R
         None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
     }
 }
+
+/// One row of coverage round R6: a field of a colour or depth target register, with what the decode does with its value.
+/// `count` instances `stride` bytes apart (CB_COLORn_*); the field is bits `lo..=hi`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct Field { pub id: &'static str, pub reg: &'static str, pub addr: u32, pub count: u32, pub stride: u32, pub lo: u8, pub hi: u8, pub disp: Disp }
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) enum Disp {
+    /// A decode reads the field and the value reaches a Vulkan word (the reader is named).
+    Applied(&'static str),
+    /// A value outside what the decode applies is refused by this name (a stopping refusal in `decode`).
+    Refused(&'static str),
+    /// No decode reads the field and no primary source in the repository defines what it does to a drawn result (the register
+    /// databases name the field and give no meaning). The draw takes the register as the game wrote it and the field is named
+    /// here, not applied: the refusal is by name only (`target_field_unsourced`), it does not stop the draw.
+    Unsourced,
+}
+
+/// Every ctx field of coverage round R6, by row id (COVERAGE.tsv `ctx-NNNN`).
+pub(in crate::gpu) const FIELDS: &[Field] = &[
+    Field { id: "ctx-0002", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
+    Field { id: "ctx-0003", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
+    Field { id: "ctx-0004", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0005", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-0014", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0015", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0016", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0017", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0018", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0019", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 12, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0020", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 16, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0021", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Unsourced },
+    Field { id: "ctx-0022", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0023", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0031", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0032", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0033", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0034", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0035", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0036", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Unsourced },
+    Field { id: "ctx-0037", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-0038", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0039", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0040", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Unsourced },
+    Field { id: "ctx-0041", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Unsourced },
+    Field { id: "ctx-0042", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0044", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0045", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 18, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-0046", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0047", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 21, hi: 25, disp: Disp::Unsourced },
+    Field { id: "ctx-0048", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0049", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0050", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Unsourced },
+    Field { id: "ctx-0051", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Unsourced },
+    Field { id: "ctx-0052", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Unsourced },
+    Field { id: "ctx-0053", reg: "DB_RENDER_OVERRIDE", addr: 0x2800C, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0054", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0055", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 2, hi: 4, disp: Disp::Unsourced },
+    Field { id: "ctx-0056", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0057", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0058", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0059", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Unsourced },
+    Field { id: "ctx-0060", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-0061", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0062", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0063", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Unsourced },
+    Field { id: "ctx-0064", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 15, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0065", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 18, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0066", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0067", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 22, hi: 22, disp: Disp::Unsourced },
+    Field { id: "ctx-0068", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Unsourced },
+    Field { id: "ctx-0069", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Unsourced },
+    Field { id: "ctx-0070", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0071", reg: "DB_RENDER_OVERRIDE2", addr: 0x28010, count: 1, stride: 0x0, lo: 27, hi: 28, disp: Disp::Unsourced },
+    Field { id: "ctx-0083", reg: "DB_DFSM_CONTROL", addr: 0x28038, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0084", reg: "DB_DFSM_CONTROL", addr: 0x28038, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0085", reg: "DB_DFSM_CONTROL", addr: 0x28038, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0086", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0087", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 4, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0088", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 8, hi: 12, disp: Disp::Unsourced },
+    Field { id: "ctx-0089", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Unsourced },
+    Field { id: "ctx-0090", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 15, hi: 16, disp: Disp::Unsourced },
+    Field { id: "ctx-0091", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 17, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-0092", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0093", reg: "DB_RESERVED_REG_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0094", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Refused(refusal::DEPTH_FORMAT_UNMAPPED) },
+    Field { id: "ctx-0095", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-0097", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0098", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0099", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
+    Field { id: "ctx-0100", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0102", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0103", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 23, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0104", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0105", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Unsourced },
+    Field { id: "ctx-0107", reg: "DB_Z_INFO", addr: 0x28040, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0111", reg: "DB_STENCIL_INFO", addr: 0x28044, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0112", reg: "DB_STENCIL_INFO", addr: 0x28044, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
+    Field { id: "ctx-0113", reg: "DB_STENCIL_INFO", addr: 0x28044, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0114", reg: "DB_STENCIL_INFO", addr: 0x28044, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0115", reg: "DB_STENCIL_INFO", addr: 0x28044, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0119", reg: "DB_Z_WRITE_BASE", addr: 0x28050, count: 1, stride: 0x0, lo: 0, hi: 31, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0120", reg: "DB_STENCIL_WRITE_BASE", addr: 0x28054, count: 1, stride: 0x0, lo: 0, hi: 31, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0121", reg: "DB_RESERVED_REG_1", addr: 0x28058, count: 1, stride: 0x0, lo: 0, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0122", reg: "DB_RESERVED_REG_1", addr: 0x28058, count: 1, stride: 0x0, lo: 11, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0123", reg: "DB_RESERVED_REG_3", addr: 0x2805C, count: 1, stride: 0x0, lo: 0, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0124", reg: "DB_VRS_OVERRIDE_CNTL", addr: 0x28064, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+    Field { id: "ctx-0125", reg: "DB_VRS_OVERRIDE_CNTL", addr: 0x28064, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0126", reg: "DB_VRS_OVERRIDE_CNTL", addr: 0x28064, count: 1, stride: 0x0, lo: 6, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0129", reg: "DB_Z_WRITE_BASE_HI", addr: 0x28070, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0130", reg: "DB_STENCIL_WRITE_BASE_HI", addr: 0x28074, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0132", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0133", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0134", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0135", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 6, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0136", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 16, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0137", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 18, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0138", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 20, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0139", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Unsourced },
+    Field { id: "ctx-0140", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Unsourced },
+    Field { id: "ctx-0141", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0142", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0143", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Unsourced },
+    Field { id: "ctx-0144", reg: "DB_RMI_L2_CACHE_CONTROL", addr: 0x2807C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Unsourced },
+    Field { id: "ctx-0239", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0240", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0241", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0242", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 6, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0243", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 16, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0244", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 18, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0245", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 20, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0246", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 22, hi: 23, disp: Disp::Unsourced },
+    Field { id: "ctx-0247", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Unsourced },
+    Field { id: "ctx-0248", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Unsourced },
+    Field { id: "ctx-0249", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0250", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0251", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Unsourced },
+    Field { id: "ctx-0252", reg: "CB_RMI_GL2_CACHE_CONTROL", addr: 0x28410, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0257", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-0258", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 2, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0259", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Unsourced },
+    Field { id: "ctx-0260", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-0261", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0262", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Unsourced },
+    Field { id: "ctx-0263", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Unsourced },
+    Field { id: "ctx-0264", reg: "CB_DCC_CONTROL", addr: 0x28424, count: 1, stride: 0x0, lo: 14, hi: 14, disp: Disp::Unsourced },
+    Field { id: "ctx-0265", reg: "CB_COVERAGE_OUT_CONTROL", addr: 0x28428, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Refused(refusal::COVERAGE_OUT_UNSUPPORTED) },
+    Field { id: "ctx-0266", reg: "CB_COVERAGE_OUT_CONTROL", addr: 0x28428, count: 1, stride: 0x0, lo: 1, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0267", reg: "CB_COVERAGE_OUT_CONTROL", addr: 0x28428, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0268", reg: "CB_COVERAGE_OUT_CONTROL", addr: 0x28428, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0279", reg: "DB_STENCILREFMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
+    Field { id: "ctx-0280", reg: "DB_STENCILREFMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 8, hi: 15, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
+    Field { id: "ctx-0281", reg: "DB_STENCILREFMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 16, hi: 23, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
+    Field { id: "ctx-0282", reg: "DB_STENCILREFMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Applied("targets.rs decode (stencil_consumed gate; the op value is read only through the exported op, refused)") },
+    Field { id: "ctx-0396", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-0397", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0398", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0399", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0400", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 4, hi: 4, disp: Disp::Unsourced },
+    Field { id: "ctx-0401", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0402", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0403", reg: "SX_PS_DOWNCONVERT_CONTROL", addr: 0x28750, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0404", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0405", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 4, hi: 7, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0406", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0407", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 12, hi: 15, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0408", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 16, hi: 19, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0409", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0410", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0411", reg: "SX_PS_DOWNCONVERT", addr: 0x28754, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0412", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0413", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 4, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0414", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0415", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 12, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0416", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 16, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0417", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Unsourced },
+    Field { id: "ctx-0418", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0419", reg: "SX_BLEND_OPT_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0420", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-0421", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0422", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 4, hi: 4, disp: Disp::Unsourced },
+    Field { id: "ctx-0423", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0424", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Unsourced },
+    Field { id: "ctx-0425", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-0426", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Unsourced },
+    Field { id: "ctx-0427", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Unsourced },
+    Field { id: "ctx-0428", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Unsourced },
+    Field { id: "ctx-0429", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0430", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0431", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0432", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Unsourced },
+    Field { id: "ctx-0433", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Unsourced },
+    Field { id: "ctx-0434", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Unsourced },
+    Field { id: "ctx-0435", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Unsourced },
+    Field { id: "ctx-0436", reg: "SX_BLEND_OPT_CONTROL", addr: 0x2875C, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0437", reg: "SX_MRTn_BLEND_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 0, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0438", reg: "SX_MRTn_BLEND_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 4, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0439", reg: "SX_MRTn_BLEND_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 8, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0440", reg: "SX_MRTn_BLEND_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 16, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-0441", reg: "SX_MRTn_BLEND_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 20, hi: 22, disp: Disp::Unsourced },
+    Field { id: "ctx-0442", reg: "SX_MRTn_BLEND_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 24, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0477", reg: "DB_DEPTH_CONTROL", addr: 0x28800, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Refused(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED) },
+    Field { id: "ctx-0478", reg: "DB_DEPTH_CONTROL", addr: 0x28800, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Refused(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED) },
+    Field { id: "ctx-0479", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0480", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-0481", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 8, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0482", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Unsourced },
+    Field { id: "ctx-0483", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Unsourced },
+    Field { id: "ctx-0484", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0485", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 18, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-0486", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 19, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0487", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-0488", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-0489", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 24, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-0490", reg: "DB_EQAA", addr: 0x28804, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-0491", reg: "CB_COLOR_CONTROL", addr: 0x28808, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-0492", reg: "CB_COLOR_CONTROL", addr: 0x28808, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::CB_DEGAMMA_UNSUPPORTED) },
+    Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
+    Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
+    Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
+    Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced },
+    Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0505", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Unsourced },
+    Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Refused(refusal::POPS_UNSUPPORTED) },
+    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Unsourced },
+    Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
+    Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-0777", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-0778", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0779", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-0780", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 4, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-0781", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 10, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0782", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Unsourced },
+    Field { id: "ctx-0783", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-0785", reg: "DB_HTILE_SURFACE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+    Field { id: "ctx-0786", reg: "DB_SRESULTS_COMPARE_STATE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0787", reg: "DB_SRESULTS_COMPARE_STATE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 4, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0788", reg: "DB_SRESULTS_COMPARE_STATE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 12, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0789", reg: "DB_SRESULTS_COMPARE_STATE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Unsourced },
+    Field { id: "ctx-0790", reg: "DB_SRESULTS_COMPARE_STATE1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Unsourced },
+    Field { id: "ctx-0791", reg: "DB_SRESULTS_COMPARE_STATE1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 4, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-0792", reg: "DB_SRESULTS_COMPARE_STATE1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 12, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-0793", reg: "DB_SRESULTS_COMPARE_STATE1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Unsourced },
+    Field { id: "ctx-0794", reg: "DB_PRELOAD_CONTROL", addr: 0x28AC8, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Unsourced },
+    Field { id: "ctx-0795", reg: "DB_PRELOAD_CONTROL", addr: 0x28AC8, count: 1, stride: 0x0, lo: 8, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-0796", reg: "DB_PRELOAD_CONTROL", addr: 0x28AC8, count: 1, stride: 0x0, lo: 16, hi: 23, disp: Disp::Unsourced },
+    Field { id: "ctx-0797", reg: "DB_PRELOAD_CONTROL", addr: 0x28AC8, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-0902", reg: "PA_SC_AA_CONFIG", addr: 0x28BE0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-0996", reg: "CB_COLORn_PITCH", addr: 0x28C64, count: 8, stride: 0x3C, lo: 0, hi: 10, disp: Disp::Unsourced },
+    Field { id: "ctx-0997", reg: "CB_COLORn_PITCH", addr: 0x28C64, count: 8, stride: 0x3C, lo: 20, hi: 30, disp: Disp::Unsourced },
+    Field { id: "ctx-0998", reg: "CB_COLORn_SLICE", addr: 0x28C68, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-1000", reg: "CB_COLORn_VIEW", addr: 0x28C6C, count: 8, stride: 0x3C, lo: 13, hi: 25, disp: Disp::Refused(refusal::TARGET_VIEW_SLICE_MAX_WIDE) },
+    Field { id: "ctx-1003", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 2, hi: 6, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
+    Field { id: "ctx-1004", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 7, hi: 7, disp: Disp::Refused(refusal::TARGET_LINEAR_GENERAL_UNMODELED) },
+    Field { id: "ctx-1005", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 8, hi: 10, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
+    Field { id: "ctx-1006", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 11, hi: 12, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
+    Field { id: "ctx-1007", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1008", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1009", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Unsourced },
+    Field { id: "ctx-1010", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Unsourced },
+    Field { id: "ctx-1011", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-1012", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-1013", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-1014", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Unsourced },
+    Field { id: "ctx-1015", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Unsourced },
+    Field { id: "ctx-1016", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 26, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-1017", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 27, hi: 27, disp: Disp::Unsourced },
+    Field { id: "ctx-1019", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Unsourced },
+    Field { id: "ctx-1020", reg: "CB_COLORn_INFO", addr: 0x28C70, count: 8, stride: 0x3C, lo: 31, hi: 31, disp: Disp::Unsourced },
+    Field { id: "ctx-1021", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 0, hi: 4, disp: Disp::Unsourced },
+    Field { id: "ctx-1022", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 5, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-1023", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 10, hi: 11, disp: Disp::Unsourced },
+    Field { id: "ctx-1024", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 12, hi: 14, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-1025", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 15, hi: 16, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-1026", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED) },
+    Field { id: "ctx-1027", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-1028", reg: "CB_COLORn_ATTRIB", addr: 0x28C74, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-1029", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 0, hi: 0, disp: Disp::Unsourced },
+    Field { id: "ctx-1030", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 1, hi: 1, disp: Disp::Unsourced },
+    Field { id: "ctx-1031", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 2, hi: 3, disp: Disp::Unsourced },
+    Field { id: "ctx-1032", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 4, hi: 4, disp: Disp::Unsourced },
+    Field { id: "ctx-1033", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 5, hi: 6, disp: Disp::Unsourced },
+    Field { id: "ctx-1034", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 7, hi: 8, disp: Disp::Unsourced },
+    Field { id: "ctx-1035", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 9, hi: 9, disp: Disp::Unsourced },
+    Field { id: "ctx-1036", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 10, hi: 13, disp: Disp::Unsourced },
+    Field { id: "ctx-1037", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 14, hi: 17, disp: Disp::Unsourced },
+    Field { id: "ctx-1038", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Unsourced },
+    Field { id: "ctx-1039", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Unsourced },
+    Field { id: "ctx-1040", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 20, hi: 20, disp: Disp::Unsourced },
+    Field { id: "ctx-1041", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 21, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-1042", reg: "CB_COLORn_DCC_CONTROL", addr: 0x28C78, count: 8, stride: 0x3C, lo: 22, hi: 22, disp: Disp::Unsourced },
+    Field { id: "ctx-1043", reg: "CB_COLORn_CMASK", addr: 0x28C7C, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1044", reg: "CB_COLORn_CMASK_SLICE", addr: 0x28C80, count: 8, stride: 0x3C, lo: 0, hi: 13, disp: Disp::Unsourced },
+    Field { id: "ctx-1045", reg: "CB_COLORn_FMASK", addr: 0x28C84, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1046", reg: "CB_COLORn_FMASK_SLICE", addr: 0x28C88, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Unsourced },
+    Field { id: "ctx-1051", reg: "CB_COLORn_CMASK_BASE_EXT", addr: 0x28E60, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1052", reg: "CB_COLORn_FMASK_BASE_EXT", addr: 0x28E80, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1060", reg: "CB_COLORn_ATTRIB3", addr: 0x28EE0, count: 8, stride: 0x4, lo: 19, hi: 23, disp: Disp::Unsourced },
+    Field { id: "ctx-1061", reg: "CB_COLORn_ATTRIB3", addr: 0x28EE0, count: 8, stride: 0x4, lo: 24, hi: 25, disp: Disp::Refused(refusal::TARGET_RESOURCE_TYPE_UNMODELED) },
+    Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Unsourced },
+    Field { id: "ctx-1063", reg: "CB_COLORn_ATTRIB3", addr: 0x28EE0, count: 8, stride: 0x4, lo: 27, hi: 29, disp: Disp::Unsourced },
+    Field { id: "ctx-1065", reg: "CB_COLORn_ATTRIB3", addr: 0x28EE0, count: 8, stride: 0x4, lo: 31, hi: 31, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+];
 
 #[cfg(test)]
 mod tests {
@@ -868,5 +1326,245 @@ mod tests {
         let a = attachment(Some(v), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
         assert_eq!(attachment(None, vk::ImageLayout::GENERAL).image_view, vk::ImageView::null());
+    }
+
+    // ---- coverage round R6: the field table and its gates ----
+
+    /// One colour slot `n` written: its own surface base, 256x128, RG16F (mode 27), the draw's masks and export format naming it.
+    fn color_n(r: &mut Regs, n: u32) {
+        set(r, 0x28808, 0x00CC0010);
+        let (m, f) = (ctx(r, 0x28238) | (0xF << (4 * n)), ctx(r, 0x28714) | (4 << (4 * n)));
+        set(r, 0x28238, m);
+        set(r, 0x2823C, m);
+        set(r, 0x28714, f);
+        let base = 0x10d0_0000_0000u64 + 0x100_0000 * n as u64;
+        set(r, 0x28C60 + 0x3C * n, (base >> 8) as u32);
+        set(r, 0x28E40 + 4 * n, (base >> 40) as u32);
+        set(r, 0x28C70 + 0x3C * n, (5 << 2) | (7 << 8));
+        set(r, 0x28EC0 + 4 * n, (255 << 14) | 127);
+        set(r, 0x28EE0 + 4 * n, 27 << 14);
+    }
+
+    /// The base state of the field tests: all eight colour slots written, a D32 plane with an S8 plane tested and written (depth
+    /// LESS, stencil REPLACE with a write mask), read and write bases equal, no clear. It decodes.
+    fn all_targets() -> Regs {
+        let mut r = Regs::new();
+        for n in 0..8 {
+            color_n(&mut r, n);
+        }
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (127 << 16) | 255);
+        for (read, write, hi_read, hi_write, base) in [(0x28048, 0x28050, 0x28068, 0x28070, 0x1102_5900u32), (0x2804C, 0x28054, 0x2806C, 0x28074, 0x1102_7900)] {
+            set(&mut r, read, base);
+            set(&mut r, write, base);
+            set(&mut r, hi_read, 0);
+            set(&mut r, hi_write, 0);
+        }
+        set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4));
+        set(&mut r, 0x2842C, 3 << 4);
+        set(&mut r, 0x28430, 0xFF << 16);
+        r
+    }
+
+    fn all_sel(r: &Regs) -> ColorSelect {
+        ColorSelect::of(r, 0xFF)
+    }
+
+    /// The field value `v` written into bits `lo..=hi` of the register of instance `k`.
+    fn put_field(r: &mut Regs, f: &Field, k: u32, v: u32) {
+        let a = f.addr + k * f.stride;
+        let mask = if f.hi - f.lo == 31 { u32::MAX } else { ((1u32 << (f.hi - f.lo + 1)) - 1) << f.lo };
+        let w = (ctx(r, a) & !mask) | ((v << f.lo) & mask);
+        set(r, a, w);
+    }
+
+    #[test]
+    fn the_field_table_is_one_row_per_id_and_every_field_fits_its_register() {
+        let mut seen = std::collections::HashSet::new();
+        for f in FIELDS {
+            assert!(seen.insert(f.id), "{} twice", f.id);
+            assert!(f.lo <= f.hi && f.hi < 32 && f.addr >= 0x28000 && f.addr % 4 == 0 && f.count >= 1, "{}", f.id);
+            assert!(f.count == 1 || f.stride >= 4, "{}", f.id);
+        }
+        assert_eq!(FIELDS.len(), 293);
+        let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
+        assert_eq!((count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Unsourced))), (4, 52, 237));
+        assert!(decode(&all_targets(), all_sel(&all_targets())).is_ok());
+    }
+
+    /// Every row that names a refusal: with the field set to its smallest value outside what the decode applies, on every instance
+    /// of the register the draw writes, the decode refuses by that name. The rows whose trigger is not one field value (a format
+    /// pair, a stencil export that needs a consumed stencil test) are checked by name in the tests after this one.
+    #[test]
+    fn every_refused_field_refuses_by_its_name_on_every_written_instance() {
+        let special = ["ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
+        let mut exercised = 0;
+        for f in FIELDS {
+            let Disp::Refused(name) = f.disp else { continue };
+            if special.contains(&f.id) {
+                continue;
+            }
+            // The smallest value outside what is applied: 1, except where the field is a width of a count (SLICE_MAX 2048 and up, a
+            // RESOURCE_TYPE of 3, whose 0..2 the image rule reads).
+            let v = match f.id {
+                "ctx-1000" => 1 << 11,
+                "ctx-1061" => 3,
+                _ => 1,
+            };
+            for k in 0..f.count {
+                let mut r = all_targets();
+                put_field(&mut r, f, k, v);
+                let got = decode(&r, all_sel(&r)).err();
+                // A clear of a bound plane is named for the plane (`depth_clear_unsupported`); the rest by the row's own name.
+                assert_eq!(got, Some(name), "{} instance {} value {}", f.id, k, v);
+                exercised += 1;
+            }
+        }
+        // 45 rows by one value each, the instanced ones on all eight slots.
+        assert!(exercised >= 45, "{exercised}");
+    }
+
+    #[test]
+    fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
+        // ctx-0094 DB_Z_INFO.FORMAT Z_24 (2): not admitted. Z_INVALID (0) with no stencil: no depth plane. Z_16 and Z_32_FLOAT: admitted.
+        let mut r = all_targets();
+        for (z, ok) in [(0u32, true), (1, true), (2, false), (3, true)] {
+            set(&mut r, 0x28040, z);
+            set(&mut r, 0x28044, if z == 1 { 0 } else { 1 });
+            let d = decode(&r, all_sel(&r));
+            assert_eq!(d.is_ok(), ok, "format {z}");
+            if !ok {
+                assert_eq!(d, Err(refusal::DEPTH_FORMAT_UNMAPPED));
+            }
+        }
+        // ctx-0494 CB_COLOR_CONTROL.MODE 2..7 refuse; 0 and 1 are the two applied modes.
+        let mut r = all_targets();
+        for mode in 0..8u32 {
+            set(&mut r, 0x28808, 0x00CC0000 | (mode << 4));
+            assert_eq!(decode(&r, all_sel(&r)).is_ok(), mode < 2, "mode {mode}");
+            if mode > 1 {
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::CB_MODE_UNSUPPORTED));
+            }
+        }
+        // ctx-0497 and ctx-0498: the exported stencil test or op value with a consumed stencil test.
+        for bit in [1u32, 2] {
+            let mut r = all_targets();
+            set(&mut r, 0x2880C, 1 << bit);
+            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED), "bit {bit}");
+            // Not consumed (both faces ALWAYS, every operation KEEP): admitted.
+            set(&mut r, 0x2842C, 0);
+            set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4) | (7 << 8) | (7 << 20) | (1 << 7));
+            assert!(decode(&r, all_sel(&r)).is_ok(), "bit {bit} not consumed");
+        }
+        // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
+        // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is.
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), false), ((5 << 2) | (7 << 8) | (1 << 11), true)] {
+            let mut r = all_targets();
+            set(&mut r, 0x28C70, info);
+            let d = decode(&r, all_sel(&r));
+            assert_eq!(d.is_ok(), ok, "info {info:#x}");
+            if !ok {
+                assert_eq!(d, Err(refusal::COLOR_FORMAT_UNMAPPED));
+            }
+        }
+    }
+
+    /// The bits the gates leave alone: the applied values and the rows no decode reads must change nothing (the must-change-nothing
+    /// test of the round). Each unsourced field is set to all ones, on each instance, one field at a time.
+    #[test]
+    fn an_unsourced_field_changes_nothing_in_the_decode() {
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        let mut n = 0;
+        for f in FIELDS {
+            if !matches!(f.disp, Disp::Unsourced) {
+                continue;
+            }
+            for k in 0..f.count {
+                let mut r = all_targets();
+                let ones = if f.hi - f.lo == 31 { u32::MAX } else { (1u32 << (f.hi - f.lo + 1)) - 1 };
+                put_field(&mut r, f, k, ones);
+                assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{} instance {}", f.id, k);
+                n += 1;
+            }
+        }
+        assert!(n >= 237, "{n}");
+    }
+
+    /// The conditions the gates have: a field acts only on the surface or slot the draw uses.
+    #[test]
+    fn the_gates_look_only_at_what_the_draw_uses() {
+        // A slot the draw does not write: its field changes nothing.
+        let mut r = all_targets();
+        set(&mut r, 0x28808, 0x00CC0010);
+        let ok = decode(&r, ColorSelect::of(&r, 0x01)).unwrap();
+        set(&mut r, 0x28C70 + 0x3C * 3, ((5 << 2) | (7 << 8)) | (1 << 13));
+        set(&mut r, 0x28C74 + 0x3C * 3, 1 << 12);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0x01)), Ok(ok));
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
+        // No colour slot: DEGAMMA, coverage out and the depth-result colour writes have no colour write to act on.
+        let mut r = all_targets();
+        set(&mut r, 0x28808, 0x00CC0018);
+        set(&mut r, 0x28428, 1);
+        let dctl = ctx(&r, 0x28800) | (3 << 30);
+        set(&mut r, 0x28800, dctl);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::CB_DEGAMMA_UNSUPPORTED));
+        // A write base other than the read base is no matter for a plane the draw does not write (depth read-only: DB_DEPTH_VIEW bit 24).
+        let mut r = all_targets();
+        set(&mut r, 0x28050, 0x1234);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DEPTH_WRITE_BASE_DIFFERS));
+        set(&mut r, 0x28008, 1 << 24);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        // The depth-result colour bits only when a test can fail: depth and stencil tests off.
+        let mut r = all_targets();
+        set(&mut r, 0x28800, 3 << 30);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+    }
+
+    /// DB_STENCILREFMASK_BF (0x28434) as the back face's Vulkan words: reference bits 7:0, compare mask 15:8, write mask 23:16; the
+    /// op value (31:24) is read only through the exported stencil op, which a consumed stencil test refuses, so it changes no word.
+    #[test]
+    fn the_back_face_stencil_fields_reach_the_vulkan_words() {
+        use crate::gpu::native_pass::direct::part::RasterRegs;
+        let words = |bf: u32, back: bool| {
+            let dctl = 1 | (if back { 1 << 7 } else { 0 }) | (7 << 8) | (7 << 20);
+            RasterRegs {
+                mode: 0, rect: false, prim: 0, indexed: false, restart_word: 0, dctl, sctl: 0, z_test: false, z_write: false,
+                refm: 0x0011_2233, refm_bf: bf, poly: [0; 5], depth_clear: 0, eq_bias: None,
+            }
+            .facts()
+            .stencil
+        };
+        let s = words(0x7A_5C_3E_91, true);
+        assert_eq!((s[1].reference, s[1].compare_mask, s[1].write_mask), (0x91, 0x3E, 0x5C));
+        // The front face keeps its own register.
+        assert_eq!((s[0].reference, s[0].compare_mask, s[0].write_mask), (0x33, 0x22, 0x11));
+        // The op value does not reach a word.
+        assert_eq!(words(0x7A_5C_3E_91, true), words(0xFF_5C_3E_91, true));
+        // With BACKFACE_ENABLE clear the back face takes the front words and the BF register is not read.
+        assert_eq!(words(0x7A_5C_3E_91, false)[1], words(0, false)[1]);
+    }
+
+    /// The three fmt rows of the downconvert values: 0 (NO_CONVERSION) is applied (nothing converts), every other value of the 4-bit
+    /// field, 1..11 named by Mesa and 12..15 unnamed, refuses on a written slot.
+    #[test]
+    fn sx_ps_downconvert_values_refuse_except_no_conversion() {
+        for slot in 0..8u32 {
+            for v in 0..16u32 {
+                let mut r = all_targets();
+                set(&mut r, 0x28754, v << (4 * slot));
+                let d = decode(&r, all_sel(&r));
+                assert_eq!(d.is_ok(), v == 0, "slot {slot} value {v}");
+                if v != 0 {
+                    assert_eq!(d, Err(refusal::SX_DOWNCONVERT_UNSUPPORTED));
+                }
+            }
+        }
+        // A slot the draw does not write: not read.
+        let mut r = all_targets();
+        set(&mut r, 0x28754, 0xFFFF_FFF0);
+        assert!(decode(&r, ColorSelect::of(&r, 0x01)).is_ok());
     }
 }

@@ -142,30 +142,42 @@ const VGT_PRIMITIVE_TYPE: usize = 0x242;
 // each field (one entry per coverage row, `row`); `Rule` says which:
 //
 // * `Only(values)`: the decode takes exactly these values of the field; any other value is refused by name (`refusal`, a
-//   `stage_prepare_failed` detail) before the stage is prepared. Where the decode reads the field itself (OFFSET, NUM_INTERP,
-//   the COL_FORMAT nibbles, TRAP_PRESENT), the list is what that code takes. Where it does not, the values are the one value
-//   (or two) every command stream of the seven saved frames writes: no saved source (Mesa `gfx103.json`, Linux
-//   `gc_10_3_0_sh_mask.h`) gives these fields more than a name, and AMD's RDNA 2 ISA (section 3.12, "Initial Wave State")
-//   lists the state a wave starts with: the MODE register's round, denorm, debug and dx10_clamp from RSRC1, EXCP_EN from RSRC2,
-//   and the SGPRs the RSRC2 enables load. A value outside the list is a state the engine has no translation for.
+//   `stage_prepare_failed` detail) before the stage is prepared. Each field names its primary source (`src`, the `src` module
+//   below: AMD's RDNA 2 instruction set manual, PAL's pipeline ABI register code, Mesa's `gfx103.json` and RADV 23.1.0's own
+//   register settings, LLVM's AMDGPUUsage field text) and the values that source defines for it (`def`: every value the field can
+//   hold, or the list). The taken values are a subset of the defined ones: a defined value is taken when the decode reads it
+//   (OFFSET, NUM_INTERP, the COL_FORMAT nibbles) or the translation provably does not depend on it (the source says so, in the
+//   field's `src`), and is refused by name when the source defines it and the translation has no form for it (the extra
+//   SGPRs of RSRC2, 16-bit and point sprite interpolants); a value no source defines is refused as undefined. No value is
+//   taken because a saved command stream writes it (owner G272): `r8_every_taken_value_is_defined_by_the_fields_source`.
 // * `Any`: no value changes anything a program can read. RSRC1's VGPRS and SGPRS, the CU masks, wave limits, request
 //   throttling, accumulation weights and late-allocation limits only size and place the hardware's waves; ISA section 3.12
 //   gives the complete initial state of a wave and none of these is in it. SPI_TMPRING_SIZE sizes the scratch ring, which a
 //   stage reads only with SCRATCH_EN (ISA 3.12.2), and SCRATCH_EN is `Only(0)`. VS_EXPORT_COUNT and PRIM_EXPORT_COUNT size the
 //   parameter cache for the exports the vertex program's own `exp` instructions make.
-// * `Gated`: a register of a stage the draw lane does not run (the legacy VS, GS_VS, HS and LS programs). It is never read;
-//   the stage runs only when VGT_SHADER_STAGES_EN names it, and a draw that does (or has no NGG, PRIMGEN_EN clear) is refused
-//   as `legacy_stage_enabled` (Mesa `gfx103.json` enums VGT_STAGES_*_EN; the NGG vertex stage uses the ES and GS registers).
+// * `Gated`: a register of a stage the draw lane does not run (the legacy VS, GS_VS, HS and LS programs). The decode never reads
+//   it, and a draw whose VGT_SHADER_STAGES_EN names such a stage (or has no NGG, PRIMGEN_EN clear) is refused as
+//   `legacy_stage_enabled` (Mesa `gfx103.json` enums VGT_STAGES_*_EN; RADV 23.1.0 radv_emit_hw_ngg writes the NGG stage's program
+//   to the ES register and its resources to the GS registers). No saved source says that a legacy register left in the file
+//   is ignored while its stage is off, so the 88 rows stay refused by name, not handled (R8b, brief item 3).
 // * `FollowAddr`: SPI_PS_INPUT_ENA must equal SPI_PS_INPUT_ADDR, the word the translation lays the pixel VGPRs out by.
 //
 // Cost per draw: `pixel_spec` reads six registers and tests them against a mask and value each (one compare per register),
-// eight COL_FORMAT nibbles, and one AND and compare per interpolant; `vertex_spec` reads six registers and one gate word.
-// About forty ALU operations; no allocation, no GPU work.
+// eight COL_FORMAT nibbles, and one AND, one offset compare and one bit test (OFFSET 0x20 with FLAT_SHADE) per interpolant;
+// `vertex_spec` reads six registers and one gate word. About forty ALU operations; no allocation, no GPU work. The `src` and `def`
+// of a field are table data read by the tests only.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sp {
     Ctx,
     Sh,
+}
+
+/// The values a primary source defines for a field: every value of its width, or a list.
+#[derive(Clone, Copy, Debug)]
+enum Def {
+    All,
+    List(&'static [u32]),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,8 +200,62 @@ struct Fld {
     w: u8,
     inst: u8,
     stride: u8,
+    /// The values the field's source defines (`src`).
+    def: Def,
+    /// The primary source of the field's meaning, from the `src` module.
+    src: &'static str,
     rule: Rule,
     refusal: &'static str,
+}
+
+/// What the primary source of each field says (one line each; file names are the sources' own).
+mod src {
+    pub const OFFSET: &str = "RADV 23.1.0 radv_pipeline_graphics.c offset_to_ps_input: OFFSET 0..31 is a parameter (FLAT_SHADE by the interpolation mode); the passthrough (explicit) form ORs bit 5 into a parameter number and sets FLAT_SHADE; a DEFAULT_VAL constant is OFFSET 0x20 with DEFAULT_VAL and no FLAT_SHADE";
+    pub const ROTATE: &str = "PAL gfx9AbiToPipelineRegisters.h SpiPsInputCntl writes ROTATE_PC_PTR (gfx10.3 on) from a pipeline flag; RADV 23.1.0 never sets it; no source gives value 1 a form the translator has";
+    pub const CYL: &str = "PAL SpiPsInputCntl writes CYL_WRAP (gfx10) from the pipeline's cylWrap word; RADV never sets it; no source gives a nonzero wrap a form the translator has";
+    pub const PTSPRITE: &str = "RADV radv_emit_ps_inputs sets PT_SPRITE_TEX with OFFSET 0x20 for gl_PointCoord; PAL SpiPsInputCntl writes it from a flag; the point coordinate needs the translator (list note, float-mode lane)";
+    pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) writes any value into it: no source defines a value but the reset 0";
+    pub const FP16: &str = "RADV offset_to_ps_input sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input; PAL SpiPsInputCntl writes both from flags; the translator interpolates 32-bit parameters only";
+    pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag; RADV never sets it; the translator has no second 16-bit attribute";
+    pub const VSOUT_COUNT: &str = "RADV radv_emit_hw_ngg: VS_EXPORT_COUNT = param exports - 1 and PRIM_EXPORT_COUNT = per-primitive exports, both counted from the program's own exports, which the translation reads from its exp instructions";
+    pub const HALFPACK: &str = "PAL SpiVsOutConfig sets VS_HALF_PACK when the export count passes a driver setting; RADV 23.1.0 never sets it; half-packed exports have no form in the translation";
+    pub const NOPC: &str = "RADV radv_emit_hw_ngg: NO_PC_EXPORT = the program has no parameter and no per-primitive exports; PAL SpiVsOutConfig writes it from a flag; both values follow the program's own exports";
+    pub const ENA: &str = "RADV radv_compute_spi_ps_input (radv_shader.c) builds ENA from the inputs the program reads; the translation lays the pixel VGPRs out by SPI_PS_INPUT_ADDR, so ENA must equal it";
+    pub const ADDR: &str = "RADV radv_compute_spi_ps_input sets PERSP_PULL_MODEL and ANCILLARY from the inputs read and never LINE_STIPPLE_TEX or POS_FIXED_PT; the translation fills these VGPRs with zero (rdna translate/mem.rs stage_inputs), a value no source gives";
+    pub const INTERP_FLAT: &str = "RADV si_cmd_buffer.c writes FLAT_SHADE_ENA 1 on every draw and PAL SpiInterpControl0 writes (shadeMode == Flat), 0 for the Vulkan default: with either value the per-interpolant FLAT_SHADE bit (SPI_PS_INPUT_CNTL) decides what is flat";
+    pub const SPRITE: &str = "RADV si_cmd_buffer.c writes PNT_SPRITE_ENA 1, OVRD_X S, OVRD_Y T, OVRD_Z 0, OVRD_W 1, TOP_1 0; PAL SpiInterpControl0 writes them from the pipeline; Mesa enum SPI_PNT_SPRITE_OVERRIDE 0..4; the point coordinate needs the translator (list note, float-mode lane)";
+    pub const NUMINTERP: &str = "RADV radv_emit_fragment_shader: NUM_INTERP = the program's input count; Mesa gfx103.json NUM_INTERP[5:0]; the interpolant words are SPI_PS_INPUT_CNTL_0..31, so a count above 32 is no count";
+    pub const OFFCHIP: &str = "PAL SpiPsInControl writes OFFCHIP_PARAM_EN from a pipeline flag; RADV never sets it; parameters read off chip have no form";
+    pub const LATEPC: &str = "PAL SpiPsInControl writes LATE_PC_DEALLOC from a pipeline flag; RADV never sets it; no source states what value 1 changes for a program";
+    pub const NUMPRIM: &str = "RADV radv_emit_fragment_shader: NUM_PRIM_INTERP = the program's per-primitive inputs (mesh shaders), listed last; the translation has no per-primitive interpolant";
+    pub const BCOPT: &str = "PAL SpiPsInControl writes BC_OPTIMIZE_DISABLE from a pipeline flag; RADV never sets it; RDNA 2 ISA 3.12.2 pixel SGPRs {bc_optimize, prim_mask, lds_offset} carry the optimisation's bit";
+    pub const BARYC: &str = "RADV radv_emit_rasterization_samples writes only FRONT_FACE_ALL_BITS and POS_FLOAT_LOCATION of SPI_BARYC_CNTL; no source defines another value; centroid and linear interpolation need the translator (list note, float-mode lane)";
+    pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample needs the translator (list note, float-mode lane)";
+    pub const FFALL: &str = "RADV 23.1.0 radv_emit_rasterization_samples writes FRONT_FACE_ALL_BITS(1) (later Mesa writes 0); the translation builds the front face VGPR from FrontFacing (rdna translate/mem.rs, input bit 12): whether that encoding is value 1's has no source text (list note, float-mode lane)";
+    pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
+    pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
+    pub const COL: &str = "Mesa gfx103.json enum SPI_SHADER_EX_FORMAT (0 ZERO, 1 32_R, 2 32_GR, 3 32_AR, 4 FP16_ABGR, 5 UNORM16_ABGR, 6 SNORM16_ABGR, 7 UINT16_ABGR, 8 SINT16_ABGR, 9 32_ABGR): the export format of each colour slot, which the translation reads (MrtSpec.export_format)";
+    pub const SIZING: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a wave and none of this field is in it: it sizes or places waves, or sizes the parameter cache for exports the program makes";
+    pub const GATE: &str = "Mesa gfx103.json enums VGT_STAGES_*_EN name the stages; a register of a stage that is off is not read by the decode (no saved source says the hardware ignores it: refused by name)";
+    pub const CUGRP: &str = "Mesa gfx103.json names CU_GROUP_DISABLE (pixel) and CU_GROUP_ENABLE (NGG); neither RADV 23.1.0 nor PAL's ABI path writes them; no source defines value 1";
+    pub const FMTR: &str = "FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL: owned by the float-mode lane (tree Regaliant-fmtr), left refused here; RADV writes DX10_CLAMP 1 and the shader's FLOAT_MODE (radv_postprocess_config)";
+    pub const FWD: &str = "LLVM AMDGPUUsage FWD_PROGRESS: 1 executes SIMD wavefronts so that wavefronts make forward progress (a program that waits on another wave); RADV never sets it; the engine promises no forward progress between invocations";
+    pub const PROVOKE: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_PROVOKING_VTX adds the provoking vertex as one more SGPR; the translation initialises none";
+    pub const MEMORD: &str = "LLVM AMDGPUUsage MEM_ORDERED: 0 or 1 only changes the order in which s_waitcnt's vmcnt counts loads and samples completing; RADV writes 1 for gfx10 on; the translation takes s_waitcnt as a nop (rdna translate/alu.rs): every access completes before its result is used, so no counter order is observable";
+    pub const PRIO: &str = "RDNA 2 ISA 4.1 S_SETPRIO: priority 0 lowest to 3 highest, scheduling only; LLVM AMDGPUUsage PRIORITY: the wavefront's starting priority; the translation takes s_setprio as a nop (rdna translate/alu.rs)";
+    pub const PRIV: &str = "LLVM AMDGPUUsage PRIV (the same-named field of SPI_SHADER_PGM_RSRC1_*, Mesa gfx103.json): start in privilege trap handler mode, must be 0; RADV never sets it";
+    pub const EXCP: &str = "RDNA 2 ISA MODE.EXCP_EN[8:0] floating point and memory exception enables, Mesa enum EXCP_EN bits 0..8; RADV sets bit 8 (memory violation) only with a trap handler; the engine runs no trap handler";
+    pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_COLLISION_WAVEID adds the POPS collision wave id, LOAD_INTRAWAVE_COLLISION the quad overlap word; ordered pixel shading has no native form";
+    pub const SCRATCH: &str = "RDNA 2 ISA 3.12.2: SCRATCH_EN adds the scratch offset SGPR; RADV sets it when the program uses scratch (scratch_bytes_per_wave > 0); the translation has no scratch ring";
+    pub const SHARED: &str = "RADV radv_postprocess_config: SHARED_VGPR_CNT in blocks of 8 shared VGPRs (RDNA ref 3.6.5), from the program's own count; the translation has no shared VGPR file";
+    pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
+    pub const WAVECNT: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: WAVE_CNT_EN adds {ps_wave_id, ps_wave_index} as an SGPR; the translation initialises none";
+    pub const MEMBASE: &str = "RADV radv_emit_hw_ngg writes the NGG program address to SPI_SHADER_PGM_LO_ES only and the resources to RSRC1_GS and RSRC2_GS; the high word of the ES_GS and GS program registers is not the NGG program's";
+    pub const GSCOMP: &str = "RADV radv_postprocess_config: GS_VGPR_COMP_CNT 3 when the program uses InvocationID, 2 PrimitiveID, 1 vertex offsets 2 and 3, else 0 (VGPR0..n loaded); the translation gives the vertex stage no value in v1..v3 (list note, float-mode lane)";
+    pub const WGP: &str = "LLVM AMDGPUUsage WGP_MODE (gfx10): 0 executes work-groups in CU wavefront execution mode, 1 in WGP mode; RADV writes either (radv_should_use_wgp_mode); where a group runs is placement, the translation's workgroup memory and barriers are Vulkan's";
+    pub const ESCOMP: &str = "RADV radv_postprocess_config: ES_VGPR_COMP_CNT 3 when a vertex program needs the instance id (VGPR5 vertex id, VGPR8 instance id), else 0; 1 and 2 load the user VGPRs 6 and 7, which the translation does not give";
+    pub const LDS: &str = "RADV radv_postprocess_config: LDS_SIZE(the program's LDS blocks) in the NGG stage's RSRC2; the vertex stage has no workgroup memory in the translation";
+    pub const OCLDS: &str = "RDNA 2 ISA 3.12.2 GS: OC_LDS_EN enables the off-chip LDS base SGPR; RADV sets it only for tessellation evaluation (radv_postprocess_config)";
 }
 
 const UP_TO_32: [u32; 33] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
@@ -207,242 +273,242 @@ const LEGACY_STAGE_ENABLED: &str = "legacy_stage_enabled";
 
 /// The fields of the round, by coverage row.
 static FIELDS: &[Fld] = &[
-    Fld { row: "ctx-0300", sp: Sp::Ctx, addr: 0x28644, lo: 0, w: 6, inst: 20, stride: 4, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
-    Fld { row: "ctx-0303", sp: Sp::Ctx, addr: 0x28644, lo: 11, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0304", sp: Sp::Ctx, addr: 0x28644, lo: 13, w: 4, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0305", sp: Sp::Ctx, addr: 0x28644, lo: 17, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0306", sp: Sp::Ctx, addr: 0x28644, lo: 18, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0307", sp: Sp::Ctx, addr: 0x28644, lo: 19, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0308", sp: Sp::Ctx, addr: 0x28644, lo: 20, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0309", sp: Sp::Ctx, addr: 0x28644, lo: 21, w: 2, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0310", sp: Sp::Ctx, addr: 0x28644, lo: 23, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0311", sp: Sp::Ctx, addr: 0x28644, lo: 24, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0312", sp: Sp::Ctx, addr: 0x28644, lo: 25, w: 1, inst: 20, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0313", sp: Sp::Ctx, addr: 0x28694, lo: 0, w: 6, inst: 12, stride: 4, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
-    Fld { row: "ctx-0316", sp: Sp::Ctx, addr: 0x28694, lo: 11, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0317", sp: Sp::Ctx, addr: 0x28694, lo: 18, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0318", sp: Sp::Ctx, addr: 0x28694, lo: 19, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0319", sp: Sp::Ctx, addr: 0x28694, lo: 20, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0320", sp: Sp::Ctx, addr: 0x28694, lo: 21, w: 2, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
-    Fld { row: "ctx-0323", sp: Sp::Ctx, addr: 0x286C4, lo: 1, w: 5, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
-    Fld { row: "ctx-0324", sp: Sp::Ctx, addr: 0x286C4, lo: 6, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_vs_out_config" },
-    Fld { row: "ctx-0325", sp: Sp::Ctx, addr: 0x286C4, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0, 1]), refusal: "spi_vs_out_config" },
-    Fld { row: "ctx-0326", sp: Sp::Ctx, addr: 0x286C4, lo: 8, w: 5, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
-    Fld { row: "ctx-0327", sp: Sp::Ctx, addr: 0x286CC, lo: 0, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0328", sp: Sp::Ctx, addr: 0x286CC, lo: 1, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0329", sp: Sp::Ctx, addr: 0x286CC, lo: 2, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0330", sp: Sp::Ctx, addr: 0x286CC, lo: 3, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0331", sp: Sp::Ctx, addr: 0x286CC, lo: 4, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0332", sp: Sp::Ctx, addr: 0x286CC, lo: 5, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0333", sp: Sp::Ctx, addr: 0x286CC, lo: 6, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0334", sp: Sp::Ctx, addr: 0x286CC, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0335", sp: Sp::Ctx, addr: 0x286CC, lo: 8, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0336", sp: Sp::Ctx, addr: 0x286CC, lo: 9, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0337", sp: Sp::Ctx, addr: 0x286CC, lo: 10, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0338", sp: Sp::Ctx, addr: 0x286CC, lo: 11, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0339", sp: Sp::Ctx, addr: 0x286CC, lo: 12, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0340", sp: Sp::Ctx, addr: 0x286CC, lo: 13, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0341", sp: Sp::Ctx, addr: 0x286CC, lo: 14, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0342", sp: Sp::Ctx, addr: 0x286CC, lo: 15, w: 1, inst: 1, stride: 0, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0346", sp: Sp::Ctx, addr: 0x286D0, lo: 3, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0350", sp: Sp::Ctx, addr: 0x286D0, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0356", sp: Sp::Ctx, addr: 0x286D0, lo: 13, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0358", sp: Sp::Ctx, addr: 0x286D0, lo: 15, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0359", sp: Sp::Ctx, addr: 0x286D4, lo: 0, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[1]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0360", sp: Sp::Ctx, addr: 0x286D4, lo: 1, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0361", sp: Sp::Ctx, addr: 0x286D4, lo: 2, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0362", sp: Sp::Ctx, addr: 0x286D4, lo: 5, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0363", sp: Sp::Ctx, addr: 0x286D4, lo: 8, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0364", sp: Sp::Ctx, addr: 0x286D4, lo: 11, w: 3, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0365", sp: Sp::Ctx, addr: 0x286D4, lo: 14, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
-    Fld { row: "ctx-0366", sp: Sp::Ctx, addr: 0x286D8, lo: 0, w: 6, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_32), refusal: "ps_in_control_count" },
-    Fld { row: "ctx-0367", sp: Sp::Ctx, addr: 0x286D8, lo: 7, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-0372", sp: Sp::Ctx, addr: 0x286E0, lo: 0, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0373", sp: Sp::Ctx, addr: 0x286E0, lo: 4, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0374", sp: Sp::Ctx, addr: 0x286E0, lo: 8, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0375", sp: Sp::Ctx, addr: 0x286E0, lo: 12, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0376", sp: Sp::Ctx, addr: 0x286E0, lo: 16, w: 2, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0377", sp: Sp::Ctx, addr: 0x286E0, lo: 20, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0378", sp: Sp::Ctx, addr: 0x286E0, lo: 24, w: 1, inst: 1, stride: 0, rule: Rule::Only(&[1]), refusal: "ps_baryc_cntl" },
-    Fld { row: "ctx-0379", sp: Sp::Ctx, addr: 0x286E8, lo: 0, w: 12, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
-    Fld { row: "ctx-0380", sp: Sp::Ctx, addr: 0x286E8, lo: 12, w: 13, inst: 1, stride: 0, rule: Rule::Any, refusal: "" },
-    Fld { row: "ctx-0381", sp: Sp::Ctx, addr: 0x28708, lo: 0, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[1]), refusal: "spi_idx_format" },
-    Fld { row: "ctx-0382", sp: Sp::Ctx, addr: 0x2870C, lo: 0, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[4]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0383", sp: Sp::Ctx, addr: 0x2870C, lo: 4, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0384", sp: Sp::Ctx, addr: 0x2870C, lo: 8, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0385", sp: Sp::Ctx, addr: 0x2870C, lo: 12, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0386", sp: Sp::Ctx, addr: 0x2870C, lo: 16, w: 4, inst: 1, stride: 0, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0388", sp: Sp::Ctx, addr: 0x28714, lo: 0, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0389", sp: Sp::Ctx, addr: 0x28714, lo: 4, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0390", sp: Sp::Ctx, addr: 0x28714, lo: 8, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0391", sp: Sp::Ctx, addr: 0x28714, lo: 12, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0392", sp: Sp::Ctx, addr: 0x28714, lo: 16, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0393", sp: Sp::Ctx, addr: 0x28714, lo: 20, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0394", sp: Sp::Ctx, addr: 0x28714, lo: 24, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "ctx-0395", sp: Sp::Ctx, addr: 0x28714, lo: 28, w: 4, inst: 1, stride: 0, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
-    Fld { row: "sh-0002", sp: Sp::Sh, addr: 0xB004, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0004", sp: Sp::Sh, addr: 0xB01C, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0005", sp: Sp::Sh, addr: 0xB01C, lo: 22, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0006", sp: Sp::Sh, addr: 0xB01C, lo: 16, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0009", sp: Sp::Sh, addr: 0xB028, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0010", sp: Sp::Sh, addr: 0xB028, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0011", sp: Sp::Sh, addr: 0xB028, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[192]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0012", sp: Sp::Sh, addr: 0xB028, lo: 29, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0013", sp: Sp::Sh, addr: 0xB028, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0014", sp: Sp::Sh, addr: 0xB028, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0015", sp: Sp::Sh, addr: 0xB028, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0016", sp: Sp::Sh, addr: 0xB028, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0017", sp: Sp::Sh, addr: 0xB028, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0018", sp: Sp::Sh, addr: 0xB028, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0019", sp: Sp::Sh, addr: 0xB028, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0030", sp: Sp::Sh, addr: 0xB02C, lo: 7, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0032", sp: Sp::Sh, addr: 0xB0C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0033", sp: Sp::Sh, addr: 0xB0C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0034", sp: Sp::Sh, addr: 0xB0C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0035", sp: Sp::Sh, addr: 0xB0C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0036", sp: Sp::Sh, addr: 0xB0C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0037", sp: Sp::Sh, addr: 0xB0C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0038", sp: Sp::Sh, addr: 0xB0C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0039", sp: Sp::Sh, addr: 0xB0C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0040", sp: Sp::Sh, addr: 0xB0C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0041", sp: Sp::Sh, addr: 0xB104, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0043", sp: Sp::Sh, addr: 0xB118, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0044", sp: Sp::Sh, addr: 0xB118, lo: 22, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0045", sp: Sp::Sh, addr: 0xB118, lo: 16, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0046", sp: Sp::Sh, addr: 0xB11C, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0048", sp: Sp::Sh, addr: 0xB124, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0049", sp: Sp::Sh, addr: 0xB128, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0050", sp: Sp::Sh, addr: 0xB128, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0051", sp: Sp::Sh, addr: 0xB128, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0052", sp: Sp::Sh, addr: 0xB128, lo: 31, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0053", sp: Sp::Sh, addr: 0xB128, lo: 28, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0054", sp: Sp::Sh, addr: 0xB128, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0055", sp: Sp::Sh, addr: 0xB128, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0056", sp: Sp::Sh, addr: 0xB128, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0057", sp: Sp::Sh, addr: 0xB128, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0058", sp: Sp::Sh, addr: 0xB128, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0059", sp: Sp::Sh, addr: 0xB128, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0060", sp: Sp::Sh, addr: 0xB128, lo: 24, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0061", sp: Sp::Sh, addr: 0xB12C, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0062", sp: Sp::Sh, addr: 0xB12C, lo: 13, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0063", sp: Sp::Sh, addr: 0xB12C, lo: 7, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0064", sp: Sp::Sh, addr: 0xB12C, lo: 22, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0065", sp: Sp::Sh, addr: 0xB12C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0066", sp: Sp::Sh, addr: 0xB12C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0067", sp: Sp::Sh, addr: 0xB12C, lo: 8, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0068", sp: Sp::Sh, addr: 0xB12C, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0069", sp: Sp::Sh, addr: 0xB12C, lo: 10, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0070", sp: Sp::Sh, addr: 0xB12C, lo: 11, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0071", sp: Sp::Sh, addr: 0xB12C, lo: 12, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0072", sp: Sp::Sh, addr: 0xB12C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0073", sp: Sp::Sh, addr: 0xB12C, lo: 1, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0074", sp: Sp::Sh, addr: 0xB12C, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0076", sp: Sp::Sh, addr: 0xB1C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0077", sp: Sp::Sh, addr: 0xB1C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0078", sp: Sp::Sh, addr: 0xB1C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0079", sp: Sp::Sh, addr: 0xB1C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0080", sp: Sp::Sh, addr: 0xB1C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0081", sp: Sp::Sh, addr: 0xB1C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0082", sp: Sp::Sh, addr: 0xB1C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0083", sp: Sp::Sh, addr: 0xB1C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0084", sp: Sp::Sh, addr: 0xB1C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0085", sp: Sp::Sh, addr: 0xB1EC, lo: 7, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0086", sp: Sp::Sh, addr: 0xB1EC, lo: 19, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0087", sp: Sp::Sh, addr: 0xB1EC, lo: 18, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0088", sp: Sp::Sh, addr: 0xB1EC, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0089", sp: Sp::Sh, addr: 0xB1EC, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0090", sp: Sp::Sh, addr: 0xB1EC, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0091", sp: Sp::Sh, addr: 0xB1EC, lo: 1, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0092", sp: Sp::Sh, addr: 0xB1EC, lo: 28, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0093", sp: Sp::Sh, addr: 0xB1EC, lo: 16, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0095", sp: Sp::Sh, addr: 0xB204, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0096", sp: Sp::Sh, addr: 0xB204, lo: 16, w: 7, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0100", sp: Sp::Sh, addr: 0xB214, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0101", sp: Sp::Sh, addr: 0xB21C, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0102", sp: Sp::Sh, addr: 0xB21C, lo: 26, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0103", sp: Sp::Sh, addr: 0xB21C, lo: 22, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0104", sp: Sp::Sh, addr: 0xB21C, lo: 16, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[192]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0110", sp: Sp::Sh, addr: 0xB228, lo: 31, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0111", sp: Sp::Sh, addr: 0xB228, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0112", sp: Sp::Sh, addr: 0xB228, lo: 29, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0113", sp: Sp::Sh, addr: 0xB228, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0114", sp: Sp::Sh, addr: 0xB228, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0115", sp: Sp::Sh, addr: 0xB228, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0116", sp: Sp::Sh, addr: 0xB228, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0119", sp: Sp::Sh, addr: 0xB228, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0122", sp: Sp::Sh, addr: 0xB22C, lo: 19, w: 8, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0123", sp: Sp::Sh, addr: 0xB22C, lo: 18, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0124", sp: Sp::Sh, addr: 0xB22C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0125", sp: Sp::Sh, addr: 0xB22C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0126", sp: Sp::Sh, addr: 0xB22C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0130", sp: Sp::Sh, addr: 0xB2C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0131", sp: Sp::Sh, addr: 0xB2C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0132", sp: Sp::Sh, addr: 0xB2C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0133", sp: Sp::Sh, addr: 0xB2C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0134", sp: Sp::Sh, addr: 0xB2C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0135", sp: Sp::Sh, addr: 0xB2C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0136", sp: Sp::Sh, addr: 0xB2C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0137", sp: Sp::Sh, addr: 0xB2C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0138", sp: Sp::Sh, addr: 0xB2C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0142", sp: Sp::Sh, addr: 0xB404, lo: 0, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0146", sp: Sp::Sh, addr: 0xB414, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0147", sp: Sp::Sh, addr: 0xB41C, lo: 16, w: 16, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0148", sp: Sp::Sh, addr: 0xB41C, lo: 10, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0149", sp: Sp::Sh, addr: 0xB41C, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0150", sp: Sp::Sh, addr: 0xB41C, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0152", sp: Sp::Sh, addr: 0xB424, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0153", sp: Sp::Sh, addr: 0xB428, lo: 21, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0154", sp: Sp::Sh, addr: 0xB428, lo: 12, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0155", sp: Sp::Sh, addr: 0xB428, lo: 30, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0156", sp: Sp::Sh, addr: 0xB428, lo: 25, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0157", sp: Sp::Sh, addr: 0xB428, lo: 23, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0158", sp: Sp::Sh, addr: 0xB428, lo: 28, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0159", sp: Sp::Sh, addr: 0xB428, lo: 24, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0160", sp: Sp::Sh, addr: 0xB428, lo: 10, w: 2, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0161", sp: Sp::Sh, addr: 0xB428, lo: 20, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0162", sp: Sp::Sh, addr: 0xB428, lo: 6, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0163", sp: Sp::Sh, addr: 0xB428, lo: 0, w: 6, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0164", sp: Sp::Sh, addr: 0xB428, lo: 26, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0165", sp: Sp::Sh, addr: 0xB42C, lo: 9, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0166", sp: Sp::Sh, addr: 0xB42C, lo: 18, w: 9, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0167", sp: Sp::Sh, addr: 0xB42C, lo: 7, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0168", sp: Sp::Sh, addr: 0xB42C, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0169", sp: Sp::Sh, addr: 0xB42C, lo: 28, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0170", sp: Sp::Sh, addr: 0xB42C, lo: 8, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0171", sp: Sp::Sh, addr: 0xB42C, lo: 6, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0172", sp: Sp::Sh, addr: 0xB42C, lo: 1, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0173", sp: Sp::Sh, addr: 0xB42C, lo: 27, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0175", sp: Sp::Sh, addr: 0xB4C0, lo: 17, w: 3, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0176", sp: Sp::Sh, addr: 0xB4C0, lo: 16, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0177", sp: Sp::Sh, addr: 0xB4C0, lo: 9, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0178", sp: Sp::Sh, addr: 0xB4C0, lo: 10, w: 5, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0179", sp: Sp::Sh, addr: 0xB4C0, lo: 1, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0180", sp: Sp::Sh, addr: 0xB4C0, lo: 15, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0181", sp: Sp::Sh, addr: 0xB4C0, lo: 5, w: 4, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0182", sp: Sp::Sh, addr: 0xB4C0, lo: 0, w: 1, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0183", sp: Sp::Sh, addr: 0xB4C8, lo: 0, w: 7, inst: 4, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
-    Fld { row: "sh-0185", sp: Sp::Sh, addr: 0xB524, lo: 0, w: 8, inst: 1, stride: 4, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "ctx-0300", sp: Sp::Ctx, addr: 0x28644, lo: 0, w: 6, inst: 20, stride: 4, def: Def::All, src: src::OFFSET, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
+    Fld { row: "ctx-0303", sp: Sp::Ctx, addr: 0x28644, lo: 11, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::ROTATE, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0304", sp: Sp::Ctx, addr: 0x28644, lo: 13, w: 4, inst: 20, stride: 4, def: Def::All, src: src::CYL, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0305", sp: Sp::Ctx, addr: 0x28644, lo: 17, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::PTSPRITE, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0306", sp: Sp::Ctx, addr: 0x28644, lo: 18, w: 1, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0307", sp: Sp::Ctx, addr: 0x28644, lo: 19, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0308", sp: Sp::Ctx, addr: 0x28644, lo: 20, w: 1, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0309", sp: Sp::Ctx, addr: 0x28644, lo: 21, w: 2, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0310", sp: Sp::Ctx, addr: 0x28644, lo: 23, w: 1, inst: 20, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0311", sp: Sp::Ctx, addr: 0x28644, lo: 24, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0312", sp: Sp::Ctx, addr: 0x28644, lo: 25, w: 1, inst: 20, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0313", sp: Sp::Ctx, addr: 0x28694, lo: 0, w: 6, inst: 12, stride: 4, def: Def::All, src: src::OFFSET, rule: Rule::Only(&UP_TO_32), refusal: "ps_input_offset" },
+    Fld { row: "ctx-0316", sp: Sp::Ctx, addr: 0x28694, lo: 11, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ROTATE, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0317", sp: Sp::Ctx, addr: 0x28694, lo: 18, w: 1, inst: 12, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0318", sp: Sp::Ctx, addr: 0x28694, lo: 19, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0319", sp: Sp::Ctx, addr: 0x28694, lo: 20, w: 1, inst: 12, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0320", sp: Sp::Ctx, addr: 0x28694, lo: 21, w: 2, inst: 12, stride: 4, def: Def::List(&[0]), src: src::UNWRITTEN, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
+    Fld { row: "ctx-0323", sp: Sp::Ctx, addr: 0x286C4, lo: 1, w: 5, inst: 1, stride: 0, def: Def::All, src: src::VSOUT_COUNT, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0324", sp: Sp::Ctx, addr: 0x286C4, lo: 6, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::HALFPACK, rule: Rule::Only(&[0]), refusal: "spi_vs_out_config" },
+    Fld { row: "ctx-0325", sp: Sp::Ctx, addr: 0x286C4, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::NOPC, rule: Rule::Only(&[0, 1]), refusal: "spi_vs_out_config" },
+    Fld { row: "ctx-0326", sp: Sp::Ctx, addr: 0x286C4, lo: 8, w: 5, inst: 1, stride: 0, def: Def::All, src: src::VSOUT_COUNT, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0327", sp: Sp::Ctx, addr: 0x286CC, lo: 0, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0328", sp: Sp::Ctx, addr: 0x286CC, lo: 1, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0329", sp: Sp::Ctx, addr: 0x286CC, lo: 2, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0330", sp: Sp::Ctx, addr: 0x286CC, lo: 3, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0331", sp: Sp::Ctx, addr: 0x286CC, lo: 4, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0332", sp: Sp::Ctx, addr: 0x286CC, lo: 5, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0333", sp: Sp::Ctx, addr: 0x286CC, lo: 6, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0334", sp: Sp::Ctx, addr: 0x286CC, lo: 7, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0335", sp: Sp::Ctx, addr: 0x286CC, lo: 8, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0336", sp: Sp::Ctx, addr: 0x286CC, lo: 9, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0337", sp: Sp::Ctx, addr: 0x286CC, lo: 10, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0338", sp: Sp::Ctx, addr: 0x286CC, lo: 11, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0339", sp: Sp::Ctx, addr: 0x286CC, lo: 12, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0340", sp: Sp::Ctx, addr: 0x286CC, lo: 13, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0341", sp: Sp::Ctx, addr: 0x286CC, lo: 14, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0342", sp: Sp::Ctx, addr: 0x286CC, lo: 15, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
+    Fld { row: "ctx-0346", sp: Sp::Ctx, addr: 0x286D0, lo: 3, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0350", sp: Sp::Ctx, addr: 0x286D0, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0356", sp: Sp::Ctx, addr: 0x286D0, lo: 13, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0358", sp: Sp::Ctx, addr: 0x286D0, lo: 15, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0359", sp: Sp::Ctx, addr: 0x286D4, lo: 0, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::INTERP_FLAT, rule: Rule::Only(&[1, 0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0360", sp: Sp::Ctx, addr: 0x286D4, lo: 1, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0361", sp: Sp::Ctx, addr: 0x286D4, lo: 2, w: 3, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0362", sp: Sp::Ctx, addr: 0x286D4, lo: 5, w: 3, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0363", sp: Sp::Ctx, addr: 0x286D4, lo: 8, w: 3, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0364", sp: Sp::Ctx, addr: 0x286D4, lo: 11, w: 3, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0365", sp: Sp::Ctx, addr: 0x286D4, lo: 14, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::SPRITE, rule: Rule::Only(&[0]), refusal: "ps_interp_control" },
+    Fld { row: "ctx-0366", sp: Sp::Ctx, addr: 0x286D8, lo: 0, w: 6, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]), src: src::NUMINTERP, rule: Rule::Only(&UP_TO_32), refusal: "ps_in_control_count" },
+    Fld { row: "ctx-0367", sp: Sp::Ctx, addr: 0x286D8, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::OFFCHIP, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::LATEPC, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, def: Def::All, src: src::NUMPRIM, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::BCOPT, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0372", sp: Sp::Ctx, addr: 0x286E0, lo: 0, w: 1, inst: 1, stride: 0, def: Def::List(&[0]), src: src::BARYC, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0373", sp: Sp::Ctx, addr: 0x286E0, lo: 4, w: 1, inst: 1, stride: 0, def: Def::List(&[0]), src: src::BARYC, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0374", sp: Sp::Ctx, addr: 0x286E0, lo: 8, w: 1, inst: 1, stride: 0, def: Def::List(&[0]), src: src::BARYC, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0375", sp: Sp::Ctx, addr: 0x286E0, lo: 12, w: 1, inst: 1, stride: 0, def: Def::List(&[0]), src: src::BARYC, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0376", sp: Sp::Ctx, addr: 0x286E0, lo: 16, w: 2, inst: 1, stride: 0, def: Def::List(&[0, 2]), src: src::POSLOC, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0377", sp: Sp::Ctx, addr: 0x286E0, lo: 20, w: 1, inst: 1, stride: 0, def: Def::List(&[0]), src: src::BARYC, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0378", sp: Sp::Ctx, addr: 0x286E0, lo: 24, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::FFALL, rule: Rule::Only(&[1]), refusal: "ps_baryc_cntl" },
+    Fld { row: "ctx-0379", sp: Sp::Ctx, addr: 0x286E8, lo: 0, w: 12, inst: 1, stride: 0, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0380", sp: Sp::Ctx, addr: 0x286E8, lo: 12, w: 13, inst: 1, stride: 0, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "ctx-0381", sp: Sp::Ctx, addr: 0x28708, lo: 0, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::IDX, rule: Rule::Only(&[1]), refusal: "spi_idx_format" },
+    Fld { row: "ctx-0382", sp: Sp::Ctx, addr: 0x2870C, lo: 0, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[4]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0383", sp: Sp::Ctx, addr: 0x2870C, lo: 4, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0384", sp: Sp::Ctx, addr: 0x2870C, lo: 8, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0385", sp: Sp::Ctx, addr: 0x2870C, lo: 12, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0386", sp: Sp::Ctx, addr: 0x2870C, lo: 16, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0388", sp: Sp::Ctx, addr: 0x28714, lo: 0, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0389", sp: Sp::Ctx, addr: 0x28714, lo: 4, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0390", sp: Sp::Ctx, addr: 0x28714, lo: 8, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0391", sp: Sp::Ctx, addr: 0x28714, lo: 12, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0392", sp: Sp::Ctx, addr: 0x28714, lo: 16, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0393", sp: Sp::Ctx, addr: 0x28714, lo: 20, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0394", sp: Sp::Ctx, addr: 0x28714, lo: 24, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "ctx-0395", sp: Sp::Ctx, addr: 0x28714, lo: 28, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
+    Fld { row: "sh-0002", sp: Sp::Sh, addr: 0xB004, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0004", sp: Sp::Sh, addr: 0xB01C, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0005", sp: Sp::Sh, addr: 0xB01C, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0006", sp: Sp::Sh, addr: 0xB01C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0009", sp: Sp::Sh, addr: 0xB028, lo: 24, w: 1, inst: 1, stride: 4, def: Def::List(&[0]), src: src::CUGRP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0010", sp: Sp::Sh, addr: 0xB028, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0011", sp: Sp::Sh, addr: 0xB028, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[192]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0012", sp: Sp::Sh, addr: 0xB028, lo: 29, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0013", sp: Sp::Sh, addr: 0xB028, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::FWD, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0014", sp: Sp::Sh, addr: 0xB028, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0015", sp: Sp::Sh, addr: 0xB028, lo: 27, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PROVOKE, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0016", sp: Sp::Sh, addr: 0xB028, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::MEMORD, rule: Rule::Only(&[1, 0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0017", sp: Sp::Sh, addr: 0xB028, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::PRIO, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0018", sp: Sp::Sh, addr: 0xB028, lo: 20, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PRIV, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0019", sp: Sp::Sh, addr: 0xB028, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0030", sp: Sp::Sh, addr: 0xB02C, lo: 7, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::WAVECNT, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0032", sp: Sp::Sh, addr: 0xB0C0, lo: 17, w: 3, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0033", sp: Sp::Sh, addr: 0xB0C0, lo: 16, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0034", sp: Sp::Sh, addr: 0xB0C0, lo: 9, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0035", sp: Sp::Sh, addr: 0xB0C0, lo: 10, w: 5, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0036", sp: Sp::Sh, addr: 0xB0C0, lo: 1, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0037", sp: Sp::Sh, addr: 0xB0C0, lo: 15, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0038", sp: Sp::Sh, addr: 0xB0C0, lo: 5, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0039", sp: Sp::Sh, addr: 0xB0C0, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0040", sp: Sp::Sh, addr: 0xB0C8, lo: 0, w: 7, inst: 4, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0041", sp: Sp::Sh, addr: 0xB104, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0043", sp: Sp::Sh, addr: 0xB118, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0044", sp: Sp::Sh, addr: 0xB118, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0045", sp: Sp::Sh, addr: 0xB118, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0046", sp: Sp::Sh, addr: 0xB11C, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0048", sp: Sp::Sh, addr: 0xB124, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0049", sp: Sp::Sh, addr: 0xB128, lo: 26, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0050", sp: Sp::Sh, addr: 0xB128, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0051", sp: Sp::Sh, addr: 0xB128, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0052", sp: Sp::Sh, addr: 0xB128, lo: 31, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0053", sp: Sp::Sh, addr: 0xB128, lo: 28, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0054", sp: Sp::Sh, addr: 0xB128, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0055", sp: Sp::Sh, addr: 0xB128, lo: 27, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0056", sp: Sp::Sh, addr: 0xB128, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0057", sp: Sp::Sh, addr: 0xB128, lo: 20, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0058", sp: Sp::Sh, addr: 0xB128, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0059", sp: Sp::Sh, addr: 0xB128, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0060", sp: Sp::Sh, addr: 0xB128, lo: 24, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0061", sp: Sp::Sh, addr: 0xB12C, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0062", sp: Sp::Sh, addr: 0xB12C, lo: 13, w: 9, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0063", sp: Sp::Sh, addr: 0xB12C, lo: 7, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0064", sp: Sp::Sh, addr: 0xB12C, lo: 22, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0065", sp: Sp::Sh, addr: 0xB12C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0066", sp: Sp::Sh, addr: 0xB12C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0067", sp: Sp::Sh, addr: 0xB12C, lo: 8, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0068", sp: Sp::Sh, addr: 0xB12C, lo: 9, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0069", sp: Sp::Sh, addr: 0xB12C, lo: 10, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0070", sp: Sp::Sh, addr: 0xB12C, lo: 11, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0071", sp: Sp::Sh, addr: 0xB12C, lo: 12, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0072", sp: Sp::Sh, addr: 0xB12C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0073", sp: Sp::Sh, addr: 0xB12C, lo: 1, w: 5, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0074", sp: Sp::Sh, addr: 0xB12C, lo: 27, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0076", sp: Sp::Sh, addr: 0xB1C0, lo: 17, w: 3, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0077", sp: Sp::Sh, addr: 0xB1C0, lo: 16, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0078", sp: Sp::Sh, addr: 0xB1C0, lo: 9, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0079", sp: Sp::Sh, addr: 0xB1C0, lo: 10, w: 5, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0080", sp: Sp::Sh, addr: 0xB1C0, lo: 1, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0081", sp: Sp::Sh, addr: 0xB1C0, lo: 15, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0082", sp: Sp::Sh, addr: 0xB1C0, lo: 5, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0083", sp: Sp::Sh, addr: 0xB1C0, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0084", sp: Sp::Sh, addr: 0xB1C8, lo: 0, w: 7, inst: 4, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0085", sp: Sp::Sh, addr: 0xB1EC, lo: 7, w: 9, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0086", sp: Sp::Sh, addr: 0xB1EC, lo: 19, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0087", sp: Sp::Sh, addr: 0xB1EC, lo: 18, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0088", sp: Sp::Sh, addr: 0xB1EC, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0089", sp: Sp::Sh, addr: 0xB1EC, lo: 27, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0090", sp: Sp::Sh, addr: 0xB1EC, lo: 6, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0091", sp: Sp::Sh, addr: 0xB1EC, lo: 1, w: 5, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0092", sp: Sp::Sh, addr: 0xB1EC, lo: 28, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0093", sp: Sp::Sh, addr: 0xB1EC, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0095", sp: Sp::Sh, addr: 0xB204, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0096", sp: Sp::Sh, addr: 0xB204, lo: 16, w: 7, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0100", sp: Sp::Sh, addr: 0xB214, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0101", sp: Sp::Sh, addr: 0xB21C, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0102", sp: Sp::Sh, addr: 0xB21C, lo: 26, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0103", sp: Sp::Sh, addr: 0xB21C, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0104", sp: Sp::Sh, addr: 0xB21C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, def: Def::List(&[0]), src: src::CUGRP, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[192]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0110", sp: Sp::Sh, addr: 0xB228, lo: 31, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0111", sp: Sp::Sh, addr: 0xB228, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::FWD, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0112", sp: Sp::Sh, addr: 0xB228, lo: 29, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GSCOMP, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0113", sp: Sp::Sh, addr: 0xB228, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0114", sp: Sp::Sh, addr: 0xB228, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::MEMORD, rule: Rule::Only(&[1, 0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0115", sp: Sp::Sh, addr: 0xB228, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::PRIO, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0116", sp: Sp::Sh, addr: 0xB228, lo: 20, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PRIV, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0119", sp: Sp::Sh, addr: 0xB228, lo: 27, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::WGP, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::ESCOMP, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0122", sp: Sp::Sh, addr: 0xB22C, lo: 19, w: 8, inst: 1, stride: 4, def: Def::All, src: src::LDS, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0123", sp: Sp::Sh, addr: 0xB22C, lo: 18, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::OCLDS, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0124", sp: Sp::Sh, addr: 0xB22C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0125", sp: Sp::Sh, addr: 0xB22C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0126", sp: Sp::Sh, addr: 0xB22C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0130", sp: Sp::Sh, addr: 0xB2C0, lo: 17, w: 3, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0131", sp: Sp::Sh, addr: 0xB2C0, lo: 16, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0132", sp: Sp::Sh, addr: 0xB2C0, lo: 9, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0133", sp: Sp::Sh, addr: 0xB2C0, lo: 10, w: 5, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0134", sp: Sp::Sh, addr: 0xB2C0, lo: 1, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0135", sp: Sp::Sh, addr: 0xB2C0, lo: 15, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0136", sp: Sp::Sh, addr: 0xB2C0, lo: 5, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0137", sp: Sp::Sh, addr: 0xB2C0, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0138", sp: Sp::Sh, addr: 0xB2C8, lo: 0, w: 7, inst: 4, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0142", sp: Sp::Sh, addr: 0xB404, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0146", sp: Sp::Sh, addr: 0xB414, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0147", sp: Sp::Sh, addr: 0xB41C, lo: 16, w: 16, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0148", sp: Sp::Sh, addr: 0xB41C, lo: 10, w: 6, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0149", sp: Sp::Sh, addr: 0xB41C, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0150", sp: Sp::Sh, addr: 0xB41C, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0152", sp: Sp::Sh, addr: 0xB424, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0153", sp: Sp::Sh, addr: 0xB428, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0154", sp: Sp::Sh, addr: 0xB428, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0155", sp: Sp::Sh, addr: 0xB428, lo: 30, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0156", sp: Sp::Sh, addr: 0xB428, lo: 25, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0157", sp: Sp::Sh, addr: 0xB428, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0158", sp: Sp::Sh, addr: 0xB428, lo: 28, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0159", sp: Sp::Sh, addr: 0xB428, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0160", sp: Sp::Sh, addr: 0xB428, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0161", sp: Sp::Sh, addr: 0xB428, lo: 20, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0162", sp: Sp::Sh, addr: 0xB428, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0163", sp: Sp::Sh, addr: 0xB428, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0164", sp: Sp::Sh, addr: 0xB428, lo: 26, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0165", sp: Sp::Sh, addr: 0xB42C, lo: 9, w: 9, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0166", sp: Sp::Sh, addr: 0xB42C, lo: 18, w: 9, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0167", sp: Sp::Sh, addr: 0xB42C, lo: 7, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0168", sp: Sp::Sh, addr: 0xB42C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0169", sp: Sp::Sh, addr: 0xB42C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0170", sp: Sp::Sh, addr: 0xB42C, lo: 8, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0171", sp: Sp::Sh, addr: 0xB42C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0172", sp: Sp::Sh, addr: 0xB42C, lo: 1, w: 5, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0173", sp: Sp::Sh, addr: 0xB42C, lo: 27, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0175", sp: Sp::Sh, addr: 0xB4C0, lo: 17, w: 3, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0176", sp: Sp::Sh, addr: 0xB4C0, lo: 16, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0177", sp: Sp::Sh, addr: 0xB4C0, lo: 9, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0178", sp: Sp::Sh, addr: 0xB4C0, lo: 10, w: 5, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0179", sp: Sp::Sh, addr: 0xB4C0, lo: 1, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0180", sp: Sp::Sh, addr: 0xB4C0, lo: 15, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0181", sp: Sp::Sh, addr: 0xB4C0, lo: 5, w: 4, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0182", sp: Sp::Sh, addr: 0xB4C0, lo: 0, w: 1, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0183", sp: Sp::Sh, addr: 0xB4C8, lo: 0, w: 7, inst: 4, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
+    Fld { row: "sh-0185", sp: Sp::Sh, addr: 0xB524, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
 ];
 
 /// A register read by space: context by byte address, SH by byte address from 0xB000.
@@ -1821,7 +1887,10 @@ impl NativeStages {
             if c & f.cntl_mask != 0 {
                 return Err(failed("ps_input_control_bits"));
             }
-            if off > 0x20 {
+            // OFFSET above 0x20 is a passthrough read of a parameter, and so is OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0
+            // `offset_to_ps_input`: the explicit form ORs bit 5 into parameter 0 and sets FLAT_SHADE; a DEFAULT_VAL constant has no
+            // FLAT_SHADE): the translator has no passthrough form.
+            if off > 0x20 || (off == 0x20 && c & (1 << 10) != 0) {
                 return Err(failed("ps_input_offset"));
             }
             spec.ps_inputs.push(PsInput { param: (off & 0x1F) as u8, flat: (c >> 10) & 1 != 0, default: (off == 0x20).then_some(((c >> 8) & 3) as u8) });
@@ -3201,6 +3270,93 @@ mod r8_tests {
             }
         }
         assert_eq!(rows, 68);
+    }
+
+    /// Brief R8b item 1: no value is taken because a saved stream writes it. Every `Only` field names a source (`src`, none of them a save)
+    /// and the values that source defines (`def`); each taken value is one of them, and a value outside `def` is refused by the field's name.
+    #[test]
+    fn r8_every_taken_value_is_defined_by_the_fields_source() {
+        let mut fmtr = Vec::new();
+        for f in FIELDS {
+            assert!(f.src.len() > 40, "{}: a source", f.row);
+            assert!(!f.src.to_lowercase().contains("saved stream") && !f.src.contains("title-") && !f.src.contains("4-2-v6"), "{}: {}", f.row, f.src);
+            let max = ((1u64 << f.w) - 1) as u32;
+            let defined = |x: u32| match f.def {
+                Def::All => x <= max,
+                Def::List(v) => v.contains(&x),
+            };
+            if let Def::List(v) = f.def {
+                assert!(v.iter().all(|&x| x <= max), "{}: a defined value fits the field", f.row);
+            }
+            if let Rule::Only(v) = f.rule {
+                assert!(!v.is_empty() && v.iter().all(|&x| defined(x)), "{}: every taken value is defined by its source", f.row);
+                assert!(!f.refusal.is_empty(), "{}", f.row);
+            }
+            if f.src == src::FMTR {
+                fmtr.push(f.row);
+            }
+        }
+        // The float and mode fields belong to the float-mode lane (tree Regaliant-fmtr): the same eight rows, each still refused for a
+        // value the table does not take.
+        assert_eq!(fmtr, ["sh-0010", "sh-0011", "sh-0012", "sh-0014", "sh-0108", "sh-0109", "sh-0110", "sh-0113"]);
+        let lane = lane();
+        for row in &fmtr {
+            let f = FIELDS.iter().find(|f| f.row == *row).unwrap();
+            let Rule::Only(v) = f.rule else { panic!("{row}") };
+            let outside = (0..=(((1u64 << f.w) - 1) as u32)).find(|x| !v.contains(x)).expect("a value not taken");
+            let mut regs = iface_baseline();
+            iface_write(&mut regs, f, 0, outside);
+            let got = if f.addr < 0xB100 { pixel(&lane, &regs) } else { vertex(&lane, &regs) };
+            assert_eq!(got.err(), Some(f.refusal), "{row}");
+        }
+        // Where a source gives both values of a flag and the translation cannot tell them apart, both are taken and each is a field of
+        // its own row: FLAT_SHADE_ENA, MEM_ORDERED (pixel and NGG), WGP_MODE (NGG), PRIORITY (pixel and NGG).
+        for row in ["ctx-0359", "sh-0016", "sh-0114", "sh-0119", "sh-0017", "sh-0115"] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+            let all = matches!(f.rule, Rule::Any) || matches!(f.rule, Rule::Only(v) if v.len() == 1 << f.w);
+            assert!(all, "{row}: every value taken");
+        }
+    }
+
+    /// OFFSET (ctx-0300, 0313): 0 to 31 a parameter, 0x20 with no FLAT_SHADE a DEFAULT_VAL constant (all four values), and every passthrough
+    /// form refused: OFFSET 0x21 to 0x3F, and OFFSET 0x20 with FLAT_SHADE (RADV 23.1.0 `offset_to_ps_input`: the explicit form of parameter 0).
+    #[test]
+    fn r8_offset_0x20_with_flat_shade_is_the_passthrough_form_and_is_refused() {
+        let lane = lane();
+        let mut base = iface_baseline();
+        let at = ((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize;
+        base.ctx[at] = 1;
+        let word = ((SPI_PS_INPUT_CNTL_0 - 0x28000) / 4) as usize;
+        // A constant: OFFSET 0x20 and DEFAULT_VAL 0..3 without FLAT_SHADE.
+        for dv in 0..4u32 {
+            let mut regs = base.clone();
+            regs.ctx[word] = 0x20 | dv << 8;
+            let spec = pixel(&lane, &regs).unwrap();
+            assert_eq!(spec.ps_inputs[0], PsInput { param: 0, flat: false, default: Some(dv as u8) }, "{dv}");
+        }
+        // The passthrough form of parameter 0, whatever DEFAULT_VAL says.
+        for dv in 0..4u32 {
+            let mut regs = base.clone();
+            regs.ctx[word] = 0x20 | 1 << 10 | dv << 8;
+            assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_offset"), "{dv}");
+        }
+        // The passthrough form of parameters 1 to 31 (OFFSET 0x21 to 0x3F), flat or not.
+        for off in 0x21..0x40u32 {
+            for flat in [0, 1 << 10] {
+                let mut regs = base.clone();
+                regs.ctx[word] = off | flat;
+                assert_eq!(pixel(&lane, &regs).err(), Some("ps_input_offset"), "{off:#x} {flat:#x}");
+            }
+        }
+        // A parameter 0 to 31, flat or smooth, is taken as before.
+        for off in 0..0x20u32 {
+            for flat in [0, 1 << 10] {
+                let mut regs = base.clone();
+                regs.ctx[word] = off | flat;
+                let spec = pixel(&lane, &regs).unwrap();
+                assert_eq!(spec.ps_inputs[0], PsInput { param: off as u8, flat: flat != 0, default: None }, "{off:#x} {flat:#x}");
+            }
+        }
     }
 
     /// Writes `x` into the bit position `lo` (a single bit) of the context register at byte address `addr`.

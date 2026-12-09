@@ -123,6 +123,9 @@ pub(crate) mod refusal {
     pub const CROSS_LANE_UNPROVEN: &str = "cross_lane_unproven";
     /// The dispatch's resources are not the ones the program's own analysis lists (their kinds or count differ).
     pub const RESOURCE_PLAN_DIFFERS: &str = "resource_plan_differs";
+    /// A subgroup operation after a divergence in a program, on a device that does not offer maximal reconvergence
+    /// (`offer_modes::reconvergence_refusal`).
+    pub const RECONVERGENCE_NOT_OFFERED: &str = crate::gpu::offer_modes::REFUSAL_RECONVERGENCE;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -317,8 +320,8 @@ impl ComputeRegs {
 /// from the object's own header and the dispatch's wave bit, structured control flow with dominator
 /// nesting, one variable per register, lane guards, per-mip storage views, known-active lanes, hardware
 /// bounds for scalar loads, the portable lane model (no per-lane, lockstep-off, subgroup-wave or
-/// subgroup-append mode: those come from the old runtime's per-program lists, `shaders::apply_modes`,
-/// and rely on how a driver treats lanes that are off), no LOD statistics, no mirror marks, no batching,
+/// subgroup-append mode: `shaders::apply_modes` takes none of them on any device, they rely on how a
+/// driver treats lanes that are off), no LOD statistics, no mirror marks, no batching,
 /// no device addresses, and the uniform SGPR block (`sgpr_ubo` 1, no push constant). The set is the
 /// default the old store's compute specs carry (`K` lines), minus the diagnosis modes and the mirror.
 pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSpec>) -> Spec {
@@ -648,6 +651,11 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
             _ => None,
         },
     }).collect();
+    // A subgroup operation after a divergence needs maximal reconvergence: a device that does not offer it refuses the program by name
+    // (no device, as in a unit test: nothing is refused).
+    if let Some(name) = crate::gpu::offer_modes::reconvergence_refusal(&translated.out.spirv) {
+        return Err(Refusal::new(name));
+    }
     let spirv = spirv_code::module_code_for_objects(&translated.out.spirv).into_owned();
     // A module that declares what the device does not offer (`Offer::module_missing`: capabilities against features, subgroup
     // operations and stages against the device's subgroup properties) is refused by name here, before any shader object.

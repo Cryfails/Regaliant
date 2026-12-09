@@ -136,8 +136,7 @@ static DEDICATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// images, so each with an allocation of its own would run out; NVIDIA states no limit).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // (`DS_GPU_COMPAT` takes AMD's or Intel's limit as given.)
-    *ON.get_or_init(|| card_size() >= 16 << 30 || ctx().limits.max_memory_allocation_count < 1 << 20 || super::vk::gpu_compat().is_some())
+    *ON.get_or_init(|| card_size() >= 16 << 30 || ctx().limits.max_memory_allocation_count < 1 << 20)
 }
 
 /// The card's video memory as these choices see it (`vk::card_size`: under `DS_SIM_VRAM_MIB` the

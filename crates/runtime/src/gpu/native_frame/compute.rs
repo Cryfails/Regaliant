@@ -143,7 +143,7 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translator keeps all 256), RDNA1 ISA 3.6.4 (4 and 8 dwords) and RDNA2 ISA 3.6.4 (8 and 16): the program fits only when its highest VGPR is inside the allocation under the smaller granule, which is inside under the larger one too"),
+    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translation of an M0-relative access checks the index against the program's own allocation, Spec::vgprs), RDNA1 ISA 3.6.4 (4 and 8 dwords) and RDNA2 ISA 3.6.4 (8 and 16): the program fits only when its highest VGPR is inside the allocation under the smaller granule, which is inside under the larger one too"),
     fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
     fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Program, SRC_MODE),
@@ -321,8 +321,8 @@ pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<
 /// The VGPR allocation rule (`FieldRule::VgprAlloc`): the allocation is `(VGPRS + 1)` granules (LLVM AMDGPUUsage GFX10-GFX12:
 /// `max(0, ceil(vgprs_used / g) - 1)`), the granule `g` 4 dwords for wave64 and 8 for wave32; the RDNA2 ISA guide (3.6.4) prints twice
 /// that (8, 16) and the RDNA1 guide the same as LLVM. A program passes only when its highest VGPR plus one fits under the smaller
-/// granule, so it fits under either reading; else `vgpr_beyond_allocation` (nothing here models the hardware's answer for a register
-/// outside the allocation, ISA 3.6.1). A program whose extent could not be sized is refused by the pass's own name. A program with an
+/// granule, so it fits under either reading; else `vgpr_beyond_allocation` (a static register outside the allocation: the hardware's answer
+/// is ISA 3.6.1's, and the translation of a plain register access does not model it). A program whose extent could not be sized is refused by the pass's own name. A program with an
 /// M0-relative access (`Extent::relative`) has its explicit base registers checked the same way; the reach past the base is bounded by
 /// the allocation and by nothing the instructions name (see `CsProgram::vgprs`).
 fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
@@ -333,6 +333,11 @@ fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'s
     let granule = if wave64 { 4 } else { 8 };
     if need > (vgprs_field + 1) * granule {
         return Some((refusal::VGPR_BEYOND_ALLOCATION, 0xB848));
+    }
+    // A program with an M0-relative access was translated for its own allocation (`Spec::vgprs`: an index at or past it reads VGPR0 or is
+    // dropped, RDNA2 ISA 3.6.1), so the dispatch's must be the same one. Other programs do not read their allocation.
+    if prog.vgprs.is_ok_and(|e| e.relative) && vgprs_field != prog.rsrc1 & rdna::vgprs::FIELD_MASK {
+        return Some((refusal::VGPR_ALLOCATION_DIFFERS, 0xB848));
     }
     None
 }
@@ -369,6 +374,9 @@ pub mod refusal {
     /// The program names a VGPR outside the allocation COMPUTE_PGM_RSRC1.VGPRS gives it (under the smaller of the two granule readings,
     /// `vgpr_refusal`). Detail: the register's byte address.
     pub const VGPR_BEYOND_ALLOCATION: &str = "vgpr_beyond_allocation";
+    /// The program has an M0-relative VGPR access, which its translation range checks against the allocation of its own header
+    /// (`Spec::vgprs`), and COMPUTE_PGM_RSRC1.VGPRS in force differs from it. Detail: the register's byte address.
+    pub const VGPR_ALLOCATION_DIFFERS: &str = "vgpr_allocation_differs_from_program";
 
     /// The program address is not a registered shader object.
     pub const PGM_UNREGISTERED: &str = "cs_pgm_unregistered";
@@ -1059,9 +1067,10 @@ pub struct CsProgram {
     /// The program's highest named VGPR plus one, from its stored code (`rdna::vgprs::vgpr_extent_bounded`, made once at store load),
     /// or the name the pass refused it by. For a program with an M0-relative VGPR access (`Extent::relative`, v_movrels_b32 and the like)
     /// `fixed` holds the explicit base registers only; the register the offset reaches is bounded by the allocation, not by the code.
-    /// The translation keeps all 256 VGPRs in an array and wraps the index at 256 (translate/alu.rs v_movrel*, translate/mod.rs relative
-    /// register file), so it equals the hardware only while the index stays inside the allocation (RDNA2 ISA 3.6.1: outside it a source
-    /// reads VGPR0 and a destination is dropped): the bound is exact for in-allocation indices and not proven for others.
+    /// The translation keeps all 256 VGPRs in an array and range checks the index against the program's own allocation (`Spec::vgprs`,
+    /// translate/alu.rs `relative_index`: outside it a source reads VGPR0 and a destination is dropped, RDNA2 ISA 3.6.1), and is refused
+    /// by name (`vgpr_allocation_reading_unproven`) where the two granule readings tell the allocation apart. The dispatch's allocation
+    /// must be the header's (`vgpr_allocation_differs_from_program`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
 }
 

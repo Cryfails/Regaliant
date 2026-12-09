@@ -280,6 +280,11 @@ impl ComputeRegs {
         rdna::translate::floatmode::FloatMode::from_rsrc1(Stage::Compute, self.rsrc1)
     }
 
+    /// The program's own VGPR allocation, RSRC1's VGPRS field (`Spec::vgprs`): what the translation checks an M0-relative VGPR index against.
+    pub(crate) fn vgprs(&self, wave64: bool) -> rdna::vgprs::Allocation {
+        rdna::vgprs::Allocation::of_field(self.rsrc1, wave64)
+    }
+
     pub(crate) fn user_sgprs(&self) -> u32 {
         (self.rsrc2 >> RSRC2_USER_SGPRS.0) & RSRC2_USER_SGPRS.1
     }
@@ -359,6 +364,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         lane_identity: true,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
+        vgprs: Some(regs.vgprs(wave64)),
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -1565,9 +1571,38 @@ mod tests {
         assert!(!plain.same_program(&other), "the float mode and allocation are part of the program");
         // The control: no instruction names a VGPR.
         assert_eq!(facts_of(0x402c_0000, &[END]).vgprs, Ok(rdna::vgprs::Extent { fixed: 0, relative: false }));
-        // An M0-relative access is bounded by the allocation, its bases are named.
-        let relative = facts_of(0x402c_0145, &[movrels, END]);
+        // An M0-relative access is bounded by the allocation, its bases are named. (It lowers where the two granule readings agree on the
+        // allocation: VGPRS 63 fills the file in wave64, `Spec::vgprs`.)
+        let relative = facts_of(0x402c_017f, &[movrels, END]);
         assert_eq!(relative.vgprs, Ok(rdna::vgprs::Extent { fixed: 8, relative: true }));
+    }
+
+    /// The program's spec carries the allocation its own header's VGPRS gives under each granule reading and the dispatch's wave size
+    /// (`Spec::vgprs`), and a program with an M0-relative access is refused by name where the two readings tell its allocation apart.
+    #[test]
+    fn a_stored_programs_spec_holds_its_headers_vgpr_allocation_and_a_relative_program_needs_both_readings_to_agree() {
+        const END: u32 = 0xBF81_0000;
+        let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
+        let movrels = 0x7E00_0000 | 5 << 17 | 67 << 9 | (256 + 7);
+        let lowered = |rsrc1: u32, code: &[u32], wave64: bool| {
+            let mut pairs = regs(rsrc2(2, 0), [64, 1, 1]);
+            pairs.iter_mut().find(|(r, _)| *r == REG_RSRC1).unwrap().1 = rsrc1;
+            let cap = ComputeCapture::new(header(&pairs), code, 0x12).unwrap();
+            lower(&cap, wave64, None)
+        };
+        let words = |l: Result<Lowered, Refusal>| l.ok().expect("lowers").program.cs.spec;
+        // A plain program: the allocation is in its spec, per wave size (VGPRS 5: 6 granules of 4 or 8, and twice that).
+        assert!(words(lowered(0x402c_0005, &[mov, END], true)).split(' ').any(|w| w == "g24.48"));
+        assert!(words(lowered(0x402c_0005, &[mov, END], false)).split(' ').any(|w| w == "g48.96"));
+        // Only the VGPRS field [5:0], not the float bits above it.
+        assert!(words(lowered(0x402c_0045, &[mov, END], true)).split(' ').any(|w| w == "g24.48"));
+        // A relative program: refused where the readings differ (VGPRS 5), lowered where both fill the file (63 for wave64, 31 for wave32).
+        for (rsrc1, wave64) in [(0x402c_0005, true), (0x402c_0005, false), (0x402c_003e, true), (0x402c_001e, false)] {
+            let refusal = lowered(rsrc1, &[movrels, END], wave64).err().expect("refused");
+            assert!(refusal.detail.contains("vgpr_allocation_reading_unproven"), "{rsrc1:#x} {wave64}: {} {}", refusal.name, refusal.detail);
+        }
+        assert!(words(lowered(0x402c_003f, &[movrels, END], true)).split(' ').any(|w| w == "g256.512"));
+        assert!(words(lowered(0x402c_001f, &[movrels, END], false)).split(' ').any(|w| w == "g256.512"));
     }
 
     #[test]

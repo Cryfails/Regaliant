@@ -906,6 +906,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         lane_identity: false,
         vertex_input_limit: None,
         float_mode: None,
+        vgprs: None,
     }
 }
 
@@ -1368,6 +1369,7 @@ impl NativeStages {
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)));
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
         spec
     }
@@ -1384,6 +1386,7 @@ impl NativeStages {
         spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, PS_RSRC1), spec.wave64));
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
         spec.barycentric = self.device.barycentric;
         spec.bary_gs = self.device.bary_gs;

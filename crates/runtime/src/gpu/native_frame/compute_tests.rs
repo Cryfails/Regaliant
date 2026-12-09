@@ -735,6 +735,35 @@ fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_
 }
 
 #[test]
+fn cs_a_relative_program_runs_only_under_the_allocation_it_was_translated_for() {
+    // Row sh 229: the translation of an M0-relative access range checks the index against the allocation of the program's own header
+    // (`Spec::vgprs`), so the VGPRS in force must be that one; a program without such an access does not read its allocation, so any
+    // VGPRS that holds its registers passes (the fit rule above).
+    let run = |relative: bool, header: u32, in_force: u32| {
+        let mut p = program(vec![]);
+        p.vgprs = Ok(rdna::vgprs::Extent { fixed: 4, relative });
+        p.rsrc1 = RSRC1_BASELINE | header;
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE | in_force);
+        let mut c = consumer(Some(p), Box::new(Resolves), 0);
+        let verdict = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+        (verdict, c.recorded.lock().len())
+    };
+    for header in [0, 1, 7, 63] {
+        for in_force in [0, 1, 7, 63] {
+            let (verdict, recorded) = run(true, header, in_force);
+            if header == in_force {
+                assert_eq!((verdict, recorded), (Verdict::Done, 1), "header {header} in force {in_force}");
+            } else {
+                assert_eq!((verdict, recorded), (Verdict::SkipDetail(refusal::VGPR_ALLOCATION_DIFFERS, 0xB848), 0), "header {header} in force {in_force}");
+            }
+            // The control: the same dispatch of a program with no relative access is not asked for the same allocation.
+            assert_eq!(run(false, header, in_force), (Verdict::Done, 1), "plain: header {header} in force {in_force}");
+        }
+    }
+}
+
+#[test]
 fn cs_the_compute_register_table_names_each_row_once_and_the_baseline_passes() {
     // Where it must change nothing: the registers of the saved frames (RSRC1 baseline, every other field 0) pass, with the rows' fields
     // all named once. The row ids are the coverage list's notes [sh-NNNN].

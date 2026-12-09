@@ -243,8 +243,6 @@ fn every_declared_capability_is_checked_against_its_feature() {
     let cases: &[(C, &str, fn(&mut Features))] = &[
         (C::Int64, "Int64", |f| f.shader_int64 = false),
         (C::ImageGatherExtended, "ImageGatherExtended", |f| f.shader_image_gather_extended = false),
-        (C::StorageImageReadWithoutFormat, "StorageImageReadWithoutFormat", |f| f.shader_storage_image_read_without_format = false),
-        (C::StorageImageWriteWithoutFormat, "StorageImageWriteWithoutFormat", |f| f.shader_storage_image_write_without_format = false),
         (C::SampledCubeArray, "SampledCubeArray", |f| f.image_cube_array = false),
         (C::ImageCubeArray, "ImageCubeArray", |f| f.image_cube_array = false),
         (C::DrawParameters, "DrawParameters", |f| f.shader_draw_parameters = false),
@@ -258,6 +256,7 @@ fn every_declared_capability_is_checked_against_its_feature() {
         (C::StorageBuffer8BitAccess, "StorageBuffer8BitAccess", |f| f.storage_buffer8_bit_access = false),
         (C::RuntimeDescriptorArray, "RuntimeDescriptorArray", |f| f.runtime_descriptor_array = false),
         (C::SampledImageArrayNonUniformIndexing, "SampledImageArrayNonUniformIndexing", |f| f.shader_sampled_image_array_non_uniform_indexing = false),
+        (C::FragmentBarycentricKHR, "FragmentBarycentricKHR", |f| f.fragment_shader_barycentric = false),
     ];
     for (cap, what, clear) in cases {
         let m = module(&[C::Shader, *cap], M::GLCompute);
@@ -271,6 +270,71 @@ fn every_declared_capability_is_checked_against_its_feature() {
     assert_eq!(offer(Report::nothing()).module_missing(&core), None);
     // Not a module: left to the driver.
     assert_eq!(offer(Report::nothing()).module_missing(&[1, 2, 3]), None);
+}
+
+/// The appendix's FragmentBarycentricKHR row names the feature, not only the extension: the extension listed with the feature off
+/// is refused; no extension is refused too.
+#[test]
+fn barycentric_needs_the_feature_not_only_the_extension() {
+    let m = module(&[C::Shader, C::FragmentBarycentricKHR], M::Fragment);
+    let mut r = device_a();
+    assert!(r.extensions.contains("VK_KHR_fragment_shader_barycentric"));
+    assert_eq!(offer(r.clone()).module_missing(&m), None);
+    r.features.fragment_shader_barycentric = false;
+    assert_eq!(offer(r).module_missing(&m), Some(Missing { name: "capability_not_offered", what: "FragmentBarycentricKHR" }));
+    assert_eq!(offer(Report::nothing()).module_missing(&m), Some(Missing { name: "capability_not_offered", what: "FragmentBarycentricKHR" }));
+}
+
+/// The appendix's StorageImage{Read,Write}WithoutFormat rows: the feature, or the core version VK_VERSION_1_3 (made-up reports).
+#[test]
+fn without_format_is_the_feature_or_vulkan_1_3() {
+    for (cap, what) in [(C::StorageImageReadWithoutFormat, "StorageImageReadWithoutFormat"), (C::StorageImageWriteWithoutFormat, "StorageImageWriteWithoutFormat")] {
+        let m = module(&[C::Shader, cap], M::GLCompute);
+        let refused = Some(Missing { name: "capability_not_offered", what });
+        let mut r = Report::everything();
+        // Feature on, any version: offered.
+        r.api_version = vk::API_VERSION_1_2;
+        assert_eq!(offer(r.clone()).module_missing(&m), None, "{what} feature on, 1.2");
+        // Feature off: 1.2 refuses, 1.3 and later offer it by the core version (variant and patch do not enter).
+        r.features.shader_storage_image_read_without_format = false;
+        r.features.shader_storage_image_write_without_format = false;
+        assert_eq!(offer(r.clone()).module_missing(&m), refused, "{what} feature off, 1.2");
+        r.api_version = vk::make_api_version(0, 1, 2, 999);
+        assert_eq!(offer(r.clone()).module_missing(&m), refused, "{what} feature off, 1.2.999");
+        r.api_version = vk::make_api_version(0, 1, 3, 0);
+        assert_eq!(offer(r.clone()).module_missing(&m), None, "{what} feature off, 1.3");
+        r.api_version = vk::make_api_version(0, 1, 4, 357);
+        assert_eq!(offer(r.clone()).module_missing(&m), None, "{what} feature off, 1.4");
+        r.api_version = vk::API_VERSION_1_0;
+        assert_eq!(offer(r).module_missing(&m), refused, "{what} feature off, 1.0");
+    }
+}
+
+/// VUID-RuntimeSpirv-None-06342: quad operations in fragment and compute only, unless subgroupQuadOperationsInAllStages.
+#[test]
+fn quad_operations_follow_the_all_stages_flag() {
+    let quad = |model| module(&[C::Shader, C::GroupNonUniform, C::GroupNonUniformQuad], model);
+    let refused = Some(Missing { name: "subgroup_stage_not_offered", what: "GroupNonUniformQuad" });
+    let mut r = device_a();
+    r.limits.subgroup_supported_stages = STAGES6;
+    // All stages: every stage the device lists supports quads.
+    r.limits.subgroup_quad_operations_in_all_stages = true;
+    let o = offer(r.clone());
+    for model in [M::Vertex, M::Geometry, M::Fragment, M::GLCompute] {
+        assert_eq!(o.module_missing(&quad(model)), None, "{model:?}, all stages");
+    }
+    // Not all stages: fragment and compute run, vertex and geometry are refused by the stage.
+    r.limits.subgroup_quad_operations_in_all_stages = false;
+    let o = offer(r.clone());
+    assert_eq!(o.module_missing(&quad(M::Fragment)), None);
+    assert_eq!(o.module_missing(&quad(M::GLCompute)), None);
+    assert_eq!(o.module_missing(&quad(M::Vertex)), refused);
+    assert_eq!(o.module_missing(&quad(M::Geometry)), refused);
+    // Other operations in a vertex stage are not held to the quad rule.
+    assert_eq!(o.module_missing(&module(&[C::Shader, C::GroupNonUniform, C::GroupNonUniformBallot], M::Vertex)), None);
+    // supportedStages still decides first: quads in a fragment module of a compute-only device.
+    r.limits.subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE;
+    assert_eq!(offer(r).module_missing(&quad(M::Fragment)), Some(Missing { name: "subgroup_stage_not_offered", what: "GroupNonUniform" }));
 }
 
 /// Layered drivers: the report, not a driver id.

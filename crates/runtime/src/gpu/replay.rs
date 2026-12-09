@@ -1423,6 +1423,46 @@ pub(super) fn rec_spec(t: &super::native_frame::savefmt::SavedTexels) -> RecSpec
 
 /// The note name of a record the save writer does not save (`replaced_records`).
 pub(super) const RECORD_REPLACED: &str = "gpu_image_record_replaced";
+/// The note name of a record the writer keeps because GPU work wrote the same memory through another shape and the old core's
+/// record does not say whether that write came after the record: no stamp for the write, or the two in one frame with no order
+/// that separates them (`replaced_records`).
+pub(super) const RECORD_ORDER_UNKNOWN: &str = "gpu_image_record_order_unknown";
+/// The note name of a record the writer keeps because a later write through another shape is known but its bytes are not known to
+/// contain the record's (`RecGen::span` of either is not known).
+pub(super) const RECORD_COVER_UNKNOWN: &str = "gpu_image_record_cover_unknown";
+
+/// Whether a write came after a record's last change, as the old core's stamps say (`replaced_records`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteAfter {
+    /// A later frame, or the same frame and a later command of the same lane.
+    Yes,
+    /// An earlier frame, or the same frame and an earlier command of the same lane: the record is the newer.
+    No,
+    /// No stamp for the write, or one frame and no order that separates the two.
+    Unknown,
+}
+
+fn write_after(rec: &super::images::RecGen, w: &super::images::RecGen) -> WriteAfter {
+    use super::images::order_lane;
+    if w.wrote == 0 {
+        WriteAfter::Unknown
+    } else if w.wrote > rec.last {
+        WriteAfter::Yes
+    } else if w.wrote < rec.last {
+        WriteAfter::No
+    } else if rec.made == w.wrote && rec.made_ord != 0 && w.wrote_ord != 0 && order_lane(rec.made_ord) == order_lane(w.wrote_ord) {
+        // (One frame: both changed in it, and the old core noted each command's place in the stream of one lane.)
+        if w.wrote_ord > rec.made_ord { WriteAfter::Yes } else { WriteAfter::No }
+    } else {
+        WriteAfter::Unknown
+    }
+}
+
+/// Whether a write through one shape wrote the bytes of a record at the same base: both guest spans are known (`RecGen::span`, from
+/// the T# that described the image exactly) and the writer's holds the record's (base to base plus size). `None`: not known.
+fn write_covers(rec: &super::images::RecGen, w: &super::images::RecGen) -> Option<bool> {
+    (rec.span != 0 && w.span != 0).then_some(w.span >= rec.span)
+}
 
 /// Whether a record of a T#'s own spec (`VkFormat`, width and height, at least its layers; a volume of its slices) is the image the
 /// T# reads: the image record rule, without the levels.
@@ -1452,8 +1492,21 @@ fn rec_text(t: &super::native_frame::savefmt::SavedTexels) -> String {
 /// holds the writer's bytes, the record is the old core's stale image. Frames order the two; the same frame, or no known write,
 /// proves nothing and the record stays. No byte of a record is looked at. Cost: once a saved frame, at its analysis, a pass over the
 /// records at the named bases.
-fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures: &[super::desc::Tsharp], images: &[super::native_frame::savefmt::SavedTexels], gens: &[super::images::RecGen], by_base: &std::collections::HashMap<u64, Vec<usize>>) -> std::collections::BTreeMap<usize, (u64, String)> {
-    use std::collections::{BTreeMap, HashMap};
+///
+/// Order within a frame (`write_after`): the old core stamps each change of an image with its frame and the command's order
+/// (`images::order_next`: one lane is one recording thread on one queue); a write of the record's own last frame comes after it when
+/// both orders are of one lane and the write's is the later. "Covers" is by guest bytes (`write_covers`: the writer's span holds
+/// the record's), not by the length of the saved data. What the stamps cannot settle is kept and named, never silently: a write with
+/// no stamp, or one the order does not separate from the record (`RECORD_ORDER_UNKNOWN`), and a later write whose bytes are not
+/// known to hold the record's (`RECORD_COVER_UNKNOWN`).
+#[derive(Default)]
+struct Replaced {
+    dropped: std::collections::BTreeMap<usize, (u64, String)>,
+    kept: Vec<(&'static str, u64, String)>,
+}
+
+fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures: &[super::desc::Tsharp], images: &[super::native_frame::savefmt::SavedTexels], gens: &[super::images::RecGen], by_base: &std::collections::HashMap<u64, Vec<usize>>) -> Replaced {
+    use std::collections::HashMap;
     let (r32, r16, r8) = (ash::vk::Format::R32_SFLOAT.as_raw(), ash::vk::Format::R16_UNORM.as_raw(), ash::vk::Format::R8_UINT.as_raw());
     let mut kinds: HashMap<u64, Vec<&str>> = HashMap::new();
     for (name, a) in holes {
@@ -1465,7 +1518,7 @@ fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures
             }
         }
     }
-    let mut out = BTreeMap::new();
+    let mut out = Replaced::default();
     for (base, ks) in &kinds {
         let Some(at) = by_base.get(base).filter(|v| v.len() > 1) else { continue };
         let keys: Vec<super::images::ImageKey> = textures.iter().filter(|t| t.base == *base).filter_map(super::images::Images::key_of).collect();
@@ -1485,9 +1538,29 @@ fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures
             if gr.parts {
                 continue;
             }
-            let by = at.iter().copied().filter(|&w| w != r && rec_shape(&rec_spec(&images[w])) != rec_shape(&rs)).filter_map(|w| gens.get(w).map(|g| (w, g))).filter(|(w, g)| g.gpu_written && g.wrote > gr.last && images[*w].data.len() >= rec.data.len()).max_by_key(|(_, g)| g.wrote);
-            if let Some((w, _)) = by {
-                out.insert(r, (*base, format!("{} not saved: replaced by the later write of {}", rec_text(rec), rec_text(&images[w]))));
+            // (The writers: GPU-written records of another shape at the base. Newest first by frame and command order.)
+            let mut ws: Vec<(usize, WriteAfter)> = at.iter().copied().filter(|&w| w != r && rec_shape(&rec_spec(&images[w])) != rec_shape(&rs)).filter_map(|w| gens.get(w).filter(|g| g.gpu_written).map(|g| (w, write_after(gr, g)))).collect();
+            ws.sort_by_key(|(w, _)| std::cmp::Reverse((gens[*w].wrote, gens[*w].wrote_ord)));
+            let mut cover_unknown = None;
+            let mut dropped_by = None;
+            for (w, _) in ws.iter().filter(|(_, a)| *a == WriteAfter::Yes) {
+                match write_covers(gr, &gens[*w]) {
+                    Some(true) => {
+                        dropped_by = Some(*w);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => cover_unknown = cover_unknown.or(Some(*w)),
+                }
+            }
+            if let Some(w) = dropped_by {
+                out.dropped.insert(r, (*base, format!("{} not saved: replaced by the later write of {}", rec_text(rec), rec_text(&images[w]))));
+            } else if let Some((w, _)) = ws.iter().find(|(_, a)| *a == WriteAfter::Unknown) {
+                let g = &gens[*w];
+                let why = if g.wrote == 0 { "the write has no stamp" } else { "no command order separates the write from the record in their frame" };
+                out.kept.push((RECORD_ORDER_UNKNOWN, *base, format!("{} kept: {why} ({})", rec_text(rec), rec_text(&images[*w]))));
+            } else if let Some(w) = cover_unknown {
+                out.kept.push((RECORD_COVER_UNKNOWN, *base, format!("{} kept: the later write of {} is not known to hold its bytes", rec_text(rec), rec_text(&images[w]))));
             }
         }
     }
@@ -1560,7 +1633,7 @@ pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], text
         if image_kind(name) {
             if covered(name, *a) {
                 plan.gpu.push((name.clone(), *a));
-                keep.extend(by_base.get(a).into_iter().flatten().copied().filter(|k| !replaced.contains_key(k)));
+                keep.extend(by_base.get(a).into_iter().flatten().copied().filter(|k| !replaced.dropped.contains_key(k)));
             } else {
                 plan.holes.push((name.clone(), *a));
                 if *a != 0 {
@@ -1589,10 +1662,11 @@ pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], text
         }
     }
     plan.keep = keep.into_iter().collect();
-    for (k, (base, why)) in replaced {
+    for (k, (base, why)) in replaced.dropped {
         plan.dropped.push(k);
         plan.notes.push((RECORD_REPLACED.to_string(), base, why));
     }
+    plan.notes.extend(replaced.kept.into_iter().map(|(n, base, why)| (n.to_string(), base, why)));
     plan
 }
 
@@ -2170,8 +2244,21 @@ mod plan_gimg_tests {
         SavedTexels { base, vkformat: Format::R16G16B16A16_SFLOAT.as_raw(), width: w, height: h, layers: 1, depth: 1, levels: 1, data: vec![0; (w * h * 8) as usize] }
     }
 
+    /// The small record's guest bytes (64x64 at 8 bytes a texel) and the large one's.
+    const SMALL: u64 = 0x8000;
+    const LARGE: u64 = 0x20000;
+
     fn rgen(gpu_written: bool, wrote: u64, last: u64) -> super::super::images::RecGen {
-        super::super::images::RecGen { gpu_written, parts: false, wrote, last }
+        super::super::images::RecGen { gpu_written, parts: false, wrote, last, made: last, made_ord: 0, wrote_ord: 0, span: 0 }
+    }
+
+    fn rgen_s(gpu_written: bool, wrote: u64, last: u64, span: u64) -> super::super::images::RecGen {
+        super::super::images::RecGen { span, ..rgen(gpu_written, wrote, last) }
+    }
+
+    /// A command order of lane `lane` (the compute queue bit clear) at position `pos` (`images::order_next`).
+    fn ord(lane: u64, pos: u64) -> u64 {
+        (lane << 33) | pos
     }
 
     /// The writer rule: a base that holds a stale small record under a later large write keeps only the large one and names the
@@ -2181,21 +2268,49 @@ mod plan_gimg_tests {
         let holes = vec![("gpu_image_contents".to_string(), 0x1000u64)];
         let images = vec![sized(0x1000, 64, 64), sized(0x1000, 128, 128)];
         let big = [reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)];
-        // The small record was last changed in frame 5; the large one was written in frame 9: the small one is replaced.
-        let gens = [rgen(false, 0, 5), rgen(true, 9, 9)];
+        // The small record was last changed in frame 5; the large one was written in frame 9 and holds its bytes: the small one is replaced.
+        let gens = [rgen_s(false, 0, 5, SMALL), rgen_s(true, 9, 9, LARGE)];
         let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
         assert_eq!((plan.keep.clone(), plan.dropped.clone(), plan.gpu.len(), plan.extra.len()), (vec![1], vec![0], 1, 0), "{plan:?}");
         assert_eq!(plan.notes.len(), 1, "{plan:?}");
         let (name, base, text) = &plan.notes[0];
         assert_eq!((name.as_str(), *base), (RECORD_REPLACED, 0x1000));
         assert!(text.contains("64x64") && text.contains("32768 bytes") && text.contains("128x128") && text.contains(&Format::R16G16B16A16_SFLOAT.as_raw().to_string()), "{text}");
-        // A write in the same frame as the record's last change, a write nothing noted, a record holding block-view parts and a
-        // writer whose texels do not cover the record prove nothing: both stay.
-        for gens in [[rgen(false, 0, 9), rgen(true, 9, 9)], [rgen(false, 0, 5), rgen(true, 0, 9)], [rgen(false, 0, 5), rgen(false, 9, 9)], [super::super::images::RecGen { parts: true, ..rgen(false, 0, 5) }, rgen(true, 9, 9)]] {
+        // A write nothing noted, and a write in the record's own last frame with no order between them: both stay, and each is named.
+        for gens in [[rgen_s(false, 0, 5, SMALL), rgen_s(true, 0, 9, LARGE)], [rgen_s(false, 0, 9, SMALL), rgen_s(true, 9, 9, LARGE)]] {
+            let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, 1), "{plan:?}");
+            assert_eq!((plan.notes[0].0.as_str(), plan.notes[0].1), (RECORD_ORDER_UNKNOWN, 0x1000), "{plan:?}");
+        }
+        // A record holding block-view parts, a writer GPU work did not write and a writer of an earlier frame prove nothing against
+        // the record and need no name: both stay.
+        for gens in [[super::super::images::RecGen { parts: true, ..rgen_s(false, 0, 5, SMALL) }, rgen_s(true, 9, 9, LARGE)], [rgen_s(false, 0, 5, SMALL), rgen_s(false, 9, 9, LARGE)], [rgen_s(false, 0, 9, SMALL), rgen_s(true, 5, 5, LARGE)]] {
             let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
             assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, 0), "{plan:?}");
         }
-        let small_writer = [rgen(true, 9, 9), rgen(false, 0, 5)];
+        // A later write whose bytes are not known to hold the record's (no span known) stays and is named; one known not to stays.
+        for (spans, notes) in [((SMALL, 0), 1), ((0, LARGE), 1), ((LARGE, SMALL), 0)] {
+            let gens = [rgen_s(false, 0, 5, spans.0), rgen_s(true, 9, 9, spans.1)];
+            let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, notes), "{plan:?}");
+            if notes == 1 {
+                assert_eq!(plan.notes[0].0, RECORD_COVER_UNKNOWN, "{plan:?}");
+            }
+        }
+        // The same frame, with the order noted: a later command of one lane replaces the record, an earlier one leaves it the newer,
+        // two lanes are not comparable and are named.
+        let same_frame = |rec_ord: u64, w_ord: u64| {
+            let gens = [super::super::images::RecGen { made_ord: rec_ord, ..rgen_s(false, 0, 9, SMALL) }, super::super::images::RecGen { wrote_ord: w_ord, ..rgen_s(true, 9, 9, LARGE) }];
+            plan_gimg(&holes, &[], &big, &images, &gens, &[], &[])
+        };
+        let plan = same_frame(ord(1, 3), ord(1, 5));
+        assert_eq!((plan.keep.clone(), plan.dropped.clone(), plan.notes[0].0.as_str()), (vec![1], vec![0], RECORD_REPLACED), "{plan:?}");
+        let plan = same_frame(ord(1, 5), ord(1, 3));
+        assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, 0), "{plan:?}");
+        for plan in [same_frame(ord(1, 3), ord(2, 5)), same_frame(0, ord(1, 5)), same_frame(ord(1, 3), 0)] {
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes[0].0.as_str()), (vec![0, 1], 0, RECORD_ORDER_UNKNOWN), "{plan:?}");
+        }
+        let small_writer = [rgen_s(true, 9, 9, SMALL), rgen_s(false, 0, 5, LARGE)];
         let plan = plan_gimg(&holes, &[], &[reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)], &images, &small_writer, &[], &[]);
         assert_eq!((plan.keep.clone(), plan.dropped.len()), (vec![0, 1], 0), "the small record's write is not over the large record: {plan:?}");
         // No generations (an old read) or no T# at the base: nothing is dropped.
@@ -2210,7 +2325,7 @@ mod plan_gimg_tests {
     fn two_shapes_both_asked_for_are_both_kept_and_a_single_shape_base_is_unchanged() {
         let holes = vec![("gpu_image_contents".to_string(), 0x1000u64)];
         let images = vec![sized(0x1000, 64, 64), sized(0x1000, 128, 128)];
-        let gens = [rgen(false, 0, 5), rgen(true, 9, 9)];
+        let gens = [rgen_s(false, 0, 5, SMALL), rgen_s(true, 9, 9, LARGE)];
         let both = [reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 64, 64, 0), reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)];
         let plan = plan_gimg(&holes, &[], &both, &images, &gens, &[], &[]);
         assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len(), plan.gpu.len()), (vec![0, 1], 0, 0, 1), "{plan:?}");

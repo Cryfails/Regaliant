@@ -1361,6 +1361,36 @@ mod rres_try_tests {
     }
 
     #[test]
+    fn rec_gens_name_the_order_of_the_newest_change_and_write_of_one_lane() {
+        // One thread is one lane: its commands are ordered by the position each event took; a draw's order is shared by its targets.
+        let u = UseStamp::new(4);
+        let born = u.0.born_ord.load(std::sync::atomic::Ordering::Relaxed);
+        u.note_upload(4);
+        let d = order_next(false);
+        u.stamp_drawn(4, d);
+        let (wrote, last, made, made_ord, wrote_ord) = u.gens();
+        assert_eq!((wrote, last, made, made_ord, wrote_ord), (4, 4, 4, d, d));
+        assert!(d > u.0.uploaded_ord.load(std::sync::atomic::Ordering::Relaxed) && u.0.uploaded_ord.load(std::sync::atomic::Ordering::Relaxed) > born);
+        assert_eq!(order_lane(born), order_lane(d));
+        // A later frame's upload is the newest change, the draw of the older frame is still the newest write.
+        u.note_upload(6);
+        let (wrote, _, made, made_ord, wrote_ord) = u.gens();
+        assert_eq!((wrote, made, wrote_ord), (4, 6, d));
+        assert!(made_ord > d);
+        // Two lanes in the newest frame: no order. Another thread is another lane.
+        let other = std::thread::spawn(order_bound).join().unwrap();
+        assert_ne!(order_lane(other), order_lane(d));
+        u.0.uploaded_ord.store(other, std::sync::atomic::Ordering::Relaxed);
+        u.0.stored.store(6, std::sync::atomic::Ordering::Relaxed);
+        u.0.stored_ord.store(d, std::sync::atomic::Ordering::Relaxed);
+        let (_, _, made, made_ord, wrote_ord) = u.gens();
+        assert_eq!((made, made_ord, wrote_ord), (6, 0, d));
+        // A change with no order noted makes the newest order unknown.
+        u.0.stored_ord.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(u.gens().4, 0);
+    }
+
+    #[test]
     fn rres_write_gen_of_reads_the_stored_generation_and_moves_nothing() {
         let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
         let (mut im, key) = (images(true), depth_key(0x4000, 1));
@@ -2969,6 +2999,47 @@ pub struct Stamps {
     born: std::sync::atomic::AtomicU64,
     uploaded: std::sync::atomic::AtomicU64,
     stored: std::sync::atomic::AtomicU64,
+    /// Recording only: the command order (`order_next`) of the last event of each of the four stamps above (`drawn` and `stored`
+    /// are the two GPU writes), 0: none noted. A relaxed store at the place that already makes the frame stamp.
+    born_ord: std::sync::atomic::AtomicU64,
+    uploaded_ord: std::sync::atomic::AtomicU64,
+    stored_ord: std::sync::atomic::AtomicU64,
+    drawn_ord: std::sync::atomic::AtomicU64,
+}
+
+thread_local! {
+    /// The recording thread's lane number (0: not taken yet) and its command position (the events this thread noted so far).
+    static ORDER: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+static ORDER_LANES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The command order of one noted event (recording only; the save tool's image record): the lane in the high bits (the thread that
+/// records the command, and `queue_c`: the compute family's queue or the main one) and that thread's count of events in the low 32.
+/// Commands one thread records on one queue are submitted in the order it records them, so two orders of one lane are in the
+/// old core's own submission order, and two of different lanes are not comparable (`order_lane`). Cost: one thread-local read and
+/// write per event; per draw once, not per target.
+#[inline]
+pub fn order_next(queue_c: bool) -> u64 {
+    ORDER.with(|c| {
+        let (mut lane, pos) = c.get();
+        if lane == 0 {
+            lane = ORDER_LANES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        }
+        let pos = pos.wrapping_add(1).max(1);
+        c.set((lane, pos));
+        (((lane as u64) << 1 | queue_c as u64) << 32) | pos as u64
+    })
+}
+
+/// `order_next` for an event noted while bindings are resolved on this thread (`BINDING_C` is its queue).
+#[inline]
+fn order_bound() -> u64 {
+    order_next(BINDING_C.with(|c| c.get()))
+}
+
+/// The lane of a command order (0: none).
+pub fn order_lane(ord: u64) -> u64 {
+    ord >> 32
 }
 
 /// What the old core knows of when an image's contents last changed, taken with its record at the save's hold
@@ -2984,6 +3055,14 @@ pub struct RecGen {
     pub wrote: u64,
     /// The newest frame of anything the old core noted of it: made, uploaded, written, used.
     pub last: u64,
+    /// The newest frame of a change of its contents (made, uploaded, written), and the command order of that last change
+    /// (`order_next`; 0: not known, or events of two lanes in that frame).
+    pub made: u64,
+    pub made_ord: u64,
+    /// The command order of the last write at frame `wrote` (0: not known, or writes of two lanes in that frame).
+    pub wrote_ord: u64,
+    /// Its guest bytes from its base (`Image::span`; 0: not known, no T# described it exactly).
+    pub span: u64,
 }
 
 impl UseStamp {
@@ -2992,19 +3071,21 @@ impl UseStamp {
     }
 
     fn new(frame: u64) -> Self {
-        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), xq: std::sync::atomic::AtomicU64::new(0), born: std::sync::atomic::AtomicU64::new(frame), uploaded: std::sync::atomic::AtomicU64::new(0), stored: std::sync::atomic::AtomicU64::new(0) })))
+        UseStamp(Box::leak(Box::new(Stamps { used: std::sync::atomic::AtomicU64::new(frame), drawn: std::sync::atomic::AtomicU64::new(0), xq: std::sync::atomic::AtomicU64::new(0), born: std::sync::atomic::AtomicU64::new(frame), uploaded: std::sync::atomic::AtomicU64::new(0), stored: std::sync::atomic::AtomicU64::new(0), born_ord: std::sync::atomic::AtomicU64::new(order_bound()), uploaded_ord: std::sync::atomic::AtomicU64::new(0), stored_ord: std::sync::atomic::AtomicU64::new(0), drawn_ord: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     /// Notes (recording only) an upload from guest memory in `frame`.
     #[inline]
     fn note_upload(&self, frame: u64) {
         self.0.uploaded.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+        self.0.uploaded_ord.store(order_bound(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Notes (recording only) a storage binding that writes the image in `frame`.
     #[inline]
     fn note_stored(&self, frame: u64) {
         self.0.stored.fetch_max(frame, std::sync::atomic::Ordering::Relaxed);
+        self.0.stored_ord.store(order_bound(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The frame of the last draw that wrote the image as an attachment (0: none).
@@ -3012,11 +3093,26 @@ impl UseStamp {
         self.0.drawn.load(std::sync::atomic::Ordering::Relaxed) >> 16
     }
 
-    /// `RecGen::wrote` and `RecGen::last` of the image's stamps.
-    fn gens(&self) -> (u64, u64) {
+    /// `RecGen::wrote`, `RecGen::last`, `RecGen::made` and the orders of the last change and the last write, of the image's stamps.
+    fn gens(&self) -> (u64, u64, u64, u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        let wrote = self.0.stored.load(Relaxed).max(self.last_drawn());
-        (wrote, wrote.max(self.0.born.load(Relaxed)).max(self.0.uploaded.load(Relaxed)).max(self.get()))
+        let drawn = self.last_drawn();
+        let (stored, stored_ord, drawn_ord) = (self.0.stored.load(Relaxed), self.0.stored_ord.load(Relaxed), self.0.drawn_ord.load(Relaxed));
+        let wrote = stored.max(drawn);
+        let (born, uploaded) = (self.0.born.load(Relaxed), self.0.uploaded.load(Relaxed));
+        let made = wrote.max(born).max(uploaded);
+        // (The newest events' orders: one lane, the later one; two lanes or an event with no order, none.)
+        let newest = |ev: &[(u64, u64)]| -> u64 {
+            let top = ev.iter().map(|e| e.0).max().unwrap_or(0);
+            if top == 0 {
+                return 0;
+            }
+            let at: Vec<u64> = ev.iter().filter(|e| e.0 == top).map(|e| e.1).collect();
+            if at.iter().any(|&o| o == 0 || order_lane(o) != order_lane(at[0])) { 0 } else { at.into_iter().max().unwrap_or(0) }
+        };
+        let wrote_ord = newest(&[(stored, stored_ord), (drawn, drawn_ord)]);
+        let made_ord = newest(&[(stored, stored_ord), (drawn, drawn_ord), (born, self.0.born_ord.load(Relaxed)), (uploaded, self.0.uploaded_ord.load(Relaxed))]);
+        (wrote, wrote.max(born).max(uploaded).max(self.get()), made, made_ord, wrote_ord)
     }
 
     /// Notes a use in `frame` (one store per image and frame).
@@ -3042,7 +3138,8 @@ impl UseStamp {
     /// Notes that a draw writes the image as an attachment in `frame` (one
     /// store per image and frame; racing threads may lose a frame's bit).
     #[inline]
-    pub fn stamp_drawn(&self, frame: u64) {
+    pub fn stamp_drawn(&self, frame: u64, ord: u64) {
+        self.0.drawn_ord.store(ord, std::sync::atomic::Ordering::Relaxed);
         let v = self.0.drawn.load(std::sync::atomic::Ordering::Relaxed);
         let last = v >> 16;
         if last == frame && v & 1 != 0 {
@@ -9109,7 +9206,7 @@ impl Images {
             let Some(img) = self.map.get_mut(&key) else { return };
             img.used.stamp(frame);
             if p.drawn {
-                img.used.stamp_drawn(frame);
+                img.used.stamp_drawn(frame, order_bound());
             }
             let moved = !img.gpu_written;
             // GPU-owned from now on: guest memory is no longer its source.
@@ -9953,8 +10050,8 @@ impl Images {
         let mut room = room;
         for k in keys {
             let Some((image, rg)) = self.map.get(&k).map(|i| {
-                let (wrote, last) = i.used.gens();
-                (i.image, RecGen { gpu_written: i.gpu_written, parts: !i.gpu_parts.is_empty(), wrote, last })
+                let (wrote, last, made, made_ord, wrote_ord) = i.used.gens();
+                (i.image, RecGen { gpu_written: i.gpu_written, parts: !i.gpu_parts.is_empty(), wrote, last, made, made_ord, wrote_ord, span: i.span })
             }) else {
                 continue;
             };

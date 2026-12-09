@@ -219,12 +219,14 @@ const REWROTE: &str = "cpu_rewrote_between_reads";
 impl VersionedBlocks {
     /// The frame's page versions, its holes of that kind and the submission numbering of its trace records.
     pub(super) fn of_frame(save: &Save, frame: usize, records: &[trace::Record]) -> Result<VersionedBlocks, String> {
-        let holes = save.meta.holes.get(frame).map(|h| h.iter().filter(|(n, _)| n == REWROTE).cloned().collect()).unwrap_or_default();
+        let holes = save.meta.holes.get(frame).cloned().unwrap_or_default();
         let vers = save.cpu_versions(frame)?.unwrap_or_default();
         Ok(VersionedBlocks::new(holes, vers, super::issue::arena::submission_map(records)))
     }
 
-    pub(super) fn new(holes: Vec<(String, u64)>, vers: Vec<super::savefmt::CpuVer>, subs: HashMap<(u32, u64), u32>) -> VersionedBlocks {
+    /// `holes`: the frame's save holes; only the ones of the kind that carries versions are kept.
+    pub(super) fn new(mut holes: Vec<(String, u64)>, vers: Vec<super::savefmt::CpuVer>, subs: HashMap<(u32, u64), u32>) -> VersionedBlocks {
+        holes.retain(|(n, _)| n == REWROTE);
         VersionedBlocks { holes, vers, subs }
     }
 

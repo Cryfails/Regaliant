@@ -40,6 +40,7 @@ mod ledger;
 mod planes;
 mod sheet;
 mod standin;
+pub mod stagingretire;
 mod target_spec;
 mod tsharp;
 mod upload;
@@ -484,6 +485,9 @@ struct Staging {
     memory: vk::DeviceMemory,
     /// What it holds of the budget (`memstat`).
     bytes: u64,
+    /// The queue slot whose call recorded the work that reads it (`ledger.slot`): a live engine ties it to that queue's timeline
+    /// (`stagingretire`).
+    slot: usize,
 }
 
 /// The seam's [`ImageStore`] on the Vulkan device.
@@ -513,6 +517,9 @@ pub struct NativeImages {
     staging: Vec<Staging>,
     /// Bytes of `staging`: what `held_bytes` says.
     staging_bytes: u64,
+    /// A live engine's upload queue (`stagingretire`, `set_live_staging`): the staging a call held goes to it, tied to its queue's timeline, and is
+    /// freed once the queue has passed it. None (a replay): held until a settle or the store goes.
+    live_staging: Option<Arc<stagingretire::StagingBook>>,
     /// The device buffer plane copies go through: one, as large as the largest copy so far, reused (`scratch_for`).
     scratch: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
     /// The frame of a session the store is in (0 for the first).
@@ -876,7 +883,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, live_staging: None, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
     }
 
 
@@ -1008,7 +1015,7 @@ impl NativeImages {
     fn hold(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64) {
         super::memstat::held(kind, bytes);
         self.staging_bytes += bytes;
-        self.staging.push(Staging { buffer, memory, bytes });
+        self.staging.push(Staging { buffer, memory, bytes, slot: self.ledger.slot });
     }
 
     /// A device buffer of at least `bytes` for a copy that goes through a buffer (a depth plane to a colour image and back: the
@@ -1633,6 +1640,8 @@ impl ImageStore for NativeImages {
     }
 
     fn live_caller(&mut self, slot: usize) {
+        // The staging the call before this one held is recorded: it waits for its queue's timeline now (`stagingretire`).
+        self.stamp_staging();
         self.ledger.slot = slot;
     }
 
@@ -1656,6 +1665,7 @@ impl ImageStore for NativeImages {
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        self.stamp_staging();
         self.reap_retired(gate);
     }
 

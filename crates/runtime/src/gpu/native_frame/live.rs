@@ -1389,6 +1389,9 @@ pub struct LiveShared {
     flight: Arc<Flight>,
     /// Flips, consumer calls and their time, draw lanes made.
     counts: Counts,
+    /// The upload queue (`images::stagingretire`): the image store pushes each upload's staging with its queue's timeline value, the flip frees what
+    /// the queues have passed, and a command waits for the oldest value when more than the budget waits. Unset where the engine has no device (a test).
+    staging: OnceLock<Arc<super::images::stagingretire::StagingBook>>,
 }
 
 /// What a feed that added a note or an unknown writer returns: its record sequence and the cause of the unknown writer it raised, if it raised one.
@@ -1766,7 +1769,27 @@ impl LiveShared {
             draws_refused: Mutex::new(None),
             flight,
             counts: Counts::default(),
+            staging: OnceLock::new(),
         })
+    }
+
+    /// Gives the shared engine its upload queue (once, when the store was made).
+    pub fn set_staging(&self, book: Arc<super::images::stagingretire::StagingBook>) {
+        let _ = self.staging.set(book);
+    }
+
+    /// Before a command of queue `rec`: with more than the budget of staging waiting, the queue's recorded work goes to the device and the command
+    /// waits for the oldest waiting value (`StagingBook::relieve`), at a command boundary, outside the image store's lock and with no use of this
+    /// command declared. A refusal (the device is lost, the wait did not end) is the recorder's failure by name: the command is refused by it.
+    /// Cost: one relaxed load when the budget is not passed.
+    fn staging_pressure(&self, rec: &mut SpineRecorder) {
+        if let Some(b) = self.staging.get() {
+            if b.over() {
+                if let Err(n) = b.relieve(rec.slot) {
+                    rec.failed.set(Some(n));
+                }
+            }
+        }
     }
 
     /// Gives the shared engine its refusal rings (once, when the device made them).
@@ -1989,6 +2012,11 @@ impl LiveShared {
             g.0.retire_ranges(&gone);
         }
         g.0.reap(&gate);
+        drop(g);
+        // The upload staging the queues have finished is freed (the store has just handed over what its last call held).
+        if let Some(b) = self.staging.get() {
+            b.reap();
+        }
     }
 
     /// What the unrun book says of the word at `addr`: `refused_writer=` the command (seq) a skipped or refused command noted a
@@ -2371,7 +2399,10 @@ impl ImageStore for LockedImages {
     }
 
     fn sync_to_arena(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
-        self.shared.lock_images().0.sync_to_arena(io, r)
+        let mut g = self.shared.lock_images();
+        // (The sync's staging is tied to this queue's timeline: `stagingretire`.)
+        g.0.live_caller(self.slot);
+        g.0.sync_to_arena(io, r)
     }
 
     fn guest_syncs(&self) -> (u64, u64) {
@@ -2576,6 +2607,7 @@ impl DispatchSink for LiveDispatch {
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
         rec.begin_call();
+        sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         // (A descriptor word a pending GPU write covers is refused by the arena, `desc_block_gpu_written`, and the dispatch is a
         // named hole; nothing is read back.)
@@ -2600,6 +2632,7 @@ impl DispatchSink for LiveDispatch {
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
         rec.begin_call();
+        sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         {
             let mut cx = Ctx::live_call(Io { arena: &*sh.arena, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
@@ -2649,6 +2682,7 @@ impl CommandHook for LiveDraws {
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
         let mut rec = self.rec.lock();
         rec.begin_call();
+        sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
         let mut lane = self.draw.lock();
         if lane.is_none() {
@@ -3450,6 +3484,7 @@ pub fn row() -> Option<String> {
     // arrays by use (size, in use, peak, requests refused for want of a slot): the numbers that say what filled an array.
     let (buried, freed, waiting) = super::images::retire_counts();
     let (by_decommit, dropped) = (super::images::decommit_retired(), GONE_OVERFLOW.load(Ordering::Relaxed));
+    let staging = GLOBAL.get().and_then(|g| g.as_ref().ok()).and_then(|g| g.shared.staging.get().map(|b| format!(" {}", b.row()))).unwrap_or_default();
     let arrays = super::bindless::arrays_note().unwrap_or_else(|| "bindless arrays: none".into());
     let word_overflow = GLOBAL.get().and_then(|g| g.as_ref().ok()).map_or(0, |g| g.shared.words.overflow());
     // L3: images across queues (sharing mode, waits between queues, split batches, the images carried over a split, home returns, commands
@@ -3459,7 +3494,7 @@ pub fn row() -> Option<String> {
     let writers = format!(" writer_links={} writer_link_ms={} refused_ring={ring_n} writer_book={img_n} writer_book_dropped={img_dropped}", LINKS.load(Ordering::Relaxed), LINK_NS.load(Ordering::Relaxed) / 1_000_000);
     let rings = GLOBAL.get().and_then(|g| g.as_ref().ok()).and_then(|g| g.shared.rings.get().map(|r| format!(" {}", r.row()))).unwrap_or_else(|| " live_rings none".to_string());
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed)) + &live_draw::row() + " " + &super::livepresent::row() + " " + &cost_row())
+    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} images_freed={freed} images_waiting={waiting}{staging} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed)) + &live_draw::row() + " " + &super::livepresent::row() + " " + &cost_row())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3518,11 +3553,15 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     // Retired surfaces are freed once the queues are finished with them (`ImageStore::set_live_retire`).
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
+    // Each upload's host staging is freed once its queue's timeline has passed it (`images::stagingretire`), not when the store goes.
+    let staging = super::images::stagingretire::StagingBook::new(spine.clone());
+    images.set_live_staging(staging.clone());
     // The live host books the command behind each refused or skipped write of a surface (`LiveShared::book`).
     ImageStore::track_writers(&mut images);
     GONE_ON.store(true, Ordering::Release);
     let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
+    shared.set_staging(staging);
     // The GPU refusal rings: a command whose descriptors or arguments a shader wrote needs one (the resolver appends what it refuses). A device
     // that gives them no address or no memory leaves the engine as it was: such a command is refused by name.
     match super::live_ring::host_rings() {

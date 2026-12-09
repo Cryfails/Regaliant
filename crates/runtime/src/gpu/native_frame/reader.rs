@@ -63,18 +63,46 @@ pub(crate) fn occlusion_event(event_type: u32) -> bool {
 /// primitive counts, the invocation counts) to memory; they are not modelled, so the event is named, not counted silently.
 const EVENT_SAMPLE_PIPELINESTAT: u32 = 0x1e;
 
+/// PAL `VGT_EVENT_TYPE` `SAMPLE_STREAMOUTSTATS1`, `2`, `3` (0x01 to 0x03) and `SAMPLE_STREAMOUTSTATS` (0x20): each writes the streamout
+/// counters to memory; the streamout stage is not modelled, so the event is named, not counted silently.
+fn streamout_stat_event(event_type: u32) -> bool {
+    matches!(event_type, 0x01..=0x03 | 0x20)
+}
+
+/// The event index (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`, bits 11:8) with which an event type's packet carries an address
+/// (`address_lo` bits 31:3 and `address_hi`: ordinal3 and ordinal4, so 3 payload dwords), or None when the fetched sources define no
+/// address for the type. One rule for every type:
+///  - ZPASS_DONE (0x15, gfx10) and PIXEL_PIPE_STAT_DUMP (0x39): index 1. Mesa `radv_emit_event_write`: `PKT3(PKT3_EVENT_WRITE, 2, 0)`,
+///    `EVENT_TYPE(V_028A90_PIXEL_PIPE_STAT_DUMP) | EVENT_INDEX(1)` or `EVENT_TYPE(V_028A90_ZPASS_DONE) | EVENT_INDEX(1)`, then `va`, `va >> 32`;
+///  - SAMPLE_PIPELINESTAT (0x1e): index 2, the same function (`EVENT_INDEX(2)`);
+///  - SAMPLE_STREAMOUTSTATS (0x20) and 1 to 3: index 3, the same function (`EVENT_INDEX(3)`); PAL
+///    `event_index__me_event_write__sample_streamoutstats__GFX10` = 3.
+/// PIXEL_PIPE_STAT_CONTROL (0x38) has no address: PAL `PM4_ME_EVENT_WRITE` `bitfieldsB` gives ordinal3 as `counter_id`, `stride` and
+/// `instance_enable`, and Mesa `ac_cmdbuf.c` writes `PIXEL_PIPE_STATE_CNTL_COUNTER_ID | STRIDE | INSTANCE_EN_LO` and `INSTANCE_EN_HI` there.
+/// PIXEL_PIPE_STAT_RESET (0x3a): the fetched sources define no payload for it (unconfirmed), so it has no rule here.
+fn event_address_index(event_type: u32) -> Option<u32> {
+    match event_type {
+        0x15 | 0x39 => Some(1),
+        EVENT_SAMPLE_PIPELINESTAT => Some(2),
+        e if streamout_stat_event(e) => Some(3),
+        _ => None,
+    }
+}
+
+/// A packet's address high dword with a bit above 47 set. PAL defines `address_hi` and `start_addr_hi` as the whole dword (no width), and
+/// the fetched PM4 sources give no width of the address space a packet's address may name; the RDNA 2 ISA's 48-bit pointers (the V# base
+/// bits 47:0, the 48-bit PC) are the width the engine already holds every guest pointer to (`guest::pointer_address`), so a wider value
+/// is named and never read as an address or masked. Cost: one shift and compare per SET_PREDICATION or address-carrying event packet.
+fn address_beyond_48_bits(hi: u32) -> bool {
+    hi >> 16 != 0
+}
+
 /// The details of `predication_field_unmodelled`: the SET_PREDICATION field whose value has no rule.
 const PRED_FIELD_CONTROL_BITS: u32 = 1;
 const PRED_FIELD_OPERATION: u32 = 2;
 const PRED_FIELD_NO_ADDRESS: u32 = 3;
 const PRED_FIELD_ADDRESS_ALIGNMENT: u32 = 4;
-
-/// An occlusion dump (ZPASS_DONE 0x15, PIXEL_PIPE_STAT_DUMP 0x39) with event index 1 (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`,
-/// bits 11:8: 1 for the pixel pipe stat control or dump events and ZPASS_DONE) whose packet has fewer than 3 payload dwords: the
-/// packet's address words (`address_lo`, `address_hi`: ordinal3 and ordinal4) are missing, so there is no place to write the count.
-fn dump_without_address(event: u32, first: u32, payload_dwords: u64) -> bool {
-    matches!(event, 0x15 | 0x39) && (first >> 8) & 0xF == 1 && payload_dwords < 3
-}
+const PRED_FIELD_ADDRESS_HIGH_BITS: u32 = 5;
 
 /// The packets whose predicate bit the reader tests (`draw`, `dispatch`).
 fn draw_or_dispatch(opcode: u32) -> bool {
@@ -610,15 +638,25 @@ impl Reader {
             op::ACQUIRE_MEM => self.counts.events += 1,
             op::EVENT_WRITE => {
                 self.counts.events += 1;
-                // Bits 5:0 of the first payload dword are the event type (PAL `PM4_ME_EVENT_WRITE`, ordinal2 `event_type : 6`).
-                let event = p(0) & 0x3F;
+                // Bits 5:0 of the first payload dword are the event type, bits 11:8 the event index (PAL `PM4_ME_EVENT_WRITE`,
+                // ordinal2 `event_type : 6`, `reserved1 : 2`, `event_index : 4`).
+                let first = p(0);
+                let event = first & 0x3F;
                 if occlusion_event(event) {
                     self.skips.note_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
-                    if dump_without_address(event, p(0), n) {
-                        self.skips.note_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
-                    }
                 } else if event == EVENT_SAMPLE_PIPELINESTAT {
                     self.skips.note(name::PIPELINE_STAT_EVENT_UNMODELLED);
+                } else if streamout_stat_event(event) {
+                    self.skips.note_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
+                }
+                // One rule for every event type that carries an address (`event_address_index`): with its index and fewer than 3
+                // payload dwords the address words are missing; with a high dword past bit 47 the address is not one the engine reads.
+                if event_address_index(event) == Some((first >> 8) & 0xF) {
+                    if n < 3 {
+                        self.skips.note_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
+                    } else if address_beyond_48_bits(p(2)) {
+                        self.skips.note_detail(name::EVENT_ADDRESS_HIGH_BITS, event);
+                    }
                 }
             }
             op::INDEX_TYPE => {
@@ -713,14 +751,18 @@ impl Reader {
     }
 
     /// SET_PREDICATION: the whole packet is kept, so a later route (conditional rendering) needs no new decode. PAL
-    /// `PM4_PFP_SET_PREDICATION`: ordinal2 holds `pred_bool` (bit 8: 1 draws when the predicate is true, 0 when false), `hint`
-    /// (bit 12: wait or no-wait for the result), `pred_op` (bits 18:16) and `continue_bit` (bit 31); ordinal3 and ordinal4 are the
-    /// 16-byte-aligned address (`start_addr_lo` bits 31:4, `start_addr_hi`); this title's command library writes a fourth payload
-    /// dword (the dwords the predicate covers) that PAL does not define, kept as `count`. `pred_op` 0 clears, 1 is ZPASS (occlusion
-    /// counts), 2 PRIMCOUNT (streamout), 3 BOOL32 and 4 BOOL64 (a memory value). A value with no rule (an operation of 5 to 7, a
-    /// control bit outside the four fields, an address with its low four bits set, an address missing) is named
-    /// `predication_field_unmodelled` with the field (the packet's state is still kept as written). A draw or dispatch under it still
-    /// refuses as `draw_predicated`.
+    /// `PM4_PFP_SET_PREDICATION` (`gfx9_plus_merged_f32_pfp_pm4_packets.h`), ordinal2: `reserved1 : 8`, `pred_bool : 1` (bit 8; 0
+    /// `draw_if_not_visible_or_overflow`, 1 `draw_if_visible_or_no_overflow`), `reserved2 : 3`, `hint : 1` (bit 12; 0
+    /// `wait_until_final_zpass_written`, 1 `draw_if_not_final_zpass_written`), `reserved3 : 3`, `pred_op : 3` (bits 18:16), `reserved4 : 12`,
+    /// `continue_bit : 1` (bit 31; 0 `new_set_predication`, 1 `continue_set_predication`); ordinal3: `reserved1 : 4`, `start_addr_lo : 28`
+    /// (so a 16-byte-aligned address), ordinal4: `start_addr_hi`, 4 dwords with the header. `pred_op`: 0 `clear_predicate`, 1
+    /// `set_zpass_predicate`, 2 `set_primcount_predicate`, 3 `DX12`, 4 `Vulkan`; Mesa `sid.h` names them `PREDICATION_OP_CLEAR`, `_ZPASS`,
+    /// `_PRIMCOUNT`, `PREDICATION_OP_BOOL64 V_201_DX12` and `PREDICATION_OP_BOOL32 V_201_VULKAN`: 3 is a 64-bit value in memory and 4 a
+    /// 32-bit one. The title's own command library (`sceAgcDcbSetPredication`, the module the game ships) writes exactly these four dwords;
+    /// a fourth payload dword, which neither PAL's packet nor that library has (saves taken from an earlier port writer carry one), is kept as `count`. A value with no
+    /// rule (an operation of 5 to 7, a control bit outside the four fields, an address with its low four bits set, an address missing or
+    /// with a high dword past bit 47) is named `predication_field_unmodelled` with the field (the packet's state is still kept as
+    /// written). A draw or dispatch under it still refuses as `draw_predicated`.
     fn set_predication(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let ctl = p(0);
         let pop = (ctl >> 16) & 7;
@@ -737,8 +779,13 @@ impl Reader {
         }
         if n < 3 {
             self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_NO_ADDRESS);
-        } else if p(1) & 0xF != 0 {
-            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
+        } else {
+            if p(1) & 0xF != 0 {
+                self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
+            }
+            if address_beyond_48_bits(p(2)) {
+                self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_HIGH_BITS);
+            }
         }
         self.pred = Some(Pred {
             op: pop,

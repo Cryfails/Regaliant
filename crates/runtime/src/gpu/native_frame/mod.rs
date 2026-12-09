@@ -274,7 +274,11 @@ fn render_name(n: &str, detail: u32) -> String {
     match detail {
         NO_DETAIL => n.to_string(),
         d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
-        d if n == name::OCCLUSION_EVENT_UNMODELLED || n == name::OCCLUSION_EVENT_NO_ADDRESS || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
+        d if n == name::OCCLUSION_EVENT_UNMODELLED
+            || n == name::OCCLUSION_EVENT_NO_ADDRESS
+            || n == name::EVENT_ADDRESS_HIGH_BITS
+            || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
+            || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
         d if n == name::PREDICATION_FIELD_UNMODELLED => format!("{n}:{d}"),
         d => format!("{n}{d}"),
     }
@@ -293,16 +297,22 @@ pub mod name {
     /// An EVENT_WRITE of an event that counts or dumps occlusion samples or the pixel pipe's statistics (`reader::occlusion_event`): the
     /// counts are not modelled for any draw; the detail is the event type (`occlusion_event_unmodelled:0x15`).
     pub const OCCLUSION_EVENT_UNMODELLED: &str = "occlusion_event_unmodelled";
-    /// An EVENT_WRITE dump (ZPASS_DONE or PIXEL_PIPE_STAT_DUMP, event index 1) with fewer than 3 payload dwords: no address to write the count to;
-    /// the detail is the event type (`occlusion_event_no_address:0x15`).
+    /// An EVENT_WRITE of a type that carries an address (`reader::event_address_index`: ZPASS_DONE, PIXEL_PIPE_STAT_DUMP,
+    /// SAMPLE_PIPELINESTAT, the SAMPLE_STREAMOUTSTATS events) with the event index that carries it and fewer than 3 payload dwords: no
+    /// address to write the count to; the detail is the event type (`occlusion_event_no_address:0x15`).
     pub const OCCLUSION_EVENT_NO_ADDRESS: &str = "occlusion_event_no_address";
+    /// The same events with their address words and a high dword past bit 47; the detail is the event type.
+    pub const EVENT_ADDRESS_HIGH_BITS: &str = "event_address_high_bits";
+    /// An EVENT_WRITE SAMPLE_STREAMOUTSTATS (0x20) or SAMPLE_STREAMOUTSTATS1 to 3 (0x01 to 0x03): the streamout statistics are not modelled;
+    /// the detail is the event type.
+    pub const STREAMOUT_STAT_EVENT_UNMODELLED: &str = "streamout_stat_event_unmodelled";
     /// An EVENT_WRITE SAMPLE_PIPELINESTAT (0x1e): the pipeline statistics are not modelled.
     pub const PIPELINE_STAT_EVENT_UNMODELLED: &str = "pipeline_stat_event_unmodelled";
     /// A packet other than a draw or a dispatch with the predicate bit under a SET_PREDICATION: the reader tests the bit for draws and
     /// dispatches only; the detail is the opcode (`predicated_packet_unmodelled:0x37`).
     pub const PREDICATED_PACKET_UNMODELLED: &str = "predicated_packet_unmodelled";
     /// A SET_PREDICATION field value with no rule; the detail is the field (`PRED_FIELD_*` of the reader: 1 control bits, 2 operation,
-    /// 3 no address, 4 address alignment).
+    /// 3 no address, 4 address alignment, 5 address high dword past bit 47).
     pub const PREDICATION_FIELD_UNMODELLED: &str = "predication_field_unmodelled";
     pub const SET_SH_REG_OFFSET: &str = "set_sh_reg_offset";
     pub const PREDICATION_NOT_APPLIED: &str = "predication_not_applied";

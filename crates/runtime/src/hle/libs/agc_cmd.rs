@@ -482,31 +482,38 @@ fn indirect_trace(what: &str, offset: u32) {
     crate::info!("agc: {what} offset {offset:#x}: {}{stack}", frames.join(" <- "));
 }
 
-// ---- EVENT_WRITE: dw1 = event_type | event_index<<8. Event types 0x38/0x39
-// (with an address, per the Agc size rule) carry addr lo/hi.
-fn event_index(t: u32) -> u32 {
-    match t {
-        0x07 | 0x10 => 4,        // CS/PS partial flush style events
-        0x14 | 0x15 => 1,        // ZPASS_DONE family
-        0x1E | 0x1F => 2,        // SAMPLE_PIPELINESTAT
-        0x04 | 0x0F => 4,        // CACHE_FLUSH / VS/PS partial flushes
-        0x28 | 0x2F | 0x30 => 5, // timestamp events
-        _ => 0,
+// ---- EVENT_WRITE: dw1 = event_type | event_index<<8, as the title's libSceAgc `sceAgcDcbEventWrite` writes it (the module the
+// game ships, read from its code): with `wide = (t & 0xFE) == 0x38` the packet is 16 bytes (header, dw1, address lo, address hi)
+// when `wide` and 8 bytes (header, dw1) otherwise; for t <= 0x39, the partial flushes 0x07 (CS), 0x0F (VS) and 0x10 (PS) carry
+// event index 4, PIXEL_PIPE_STAT_CONTROL and PIXEL_PIPE_STAT_DUMP (0x38, 0x39) carry index 1 and the address (address lo with its low
+// three bits cleared, address hi), and every other event type is written as `t & 0x3F` with index 0 and no address: ZPASS_DONE
+// (0x15), PIXEL_PIPE_STAT_RESET (0x3a), SAMPLE_PIPELINESTAT (0x1e) and the timestamp and cache events included. A value past 0x39
+// is written as `t & 0x3F`, index 0, and carries the address when `wide`.
+fn event_write_words(compute: bool, t: u32, addr: u64) -> ([u32; 4], usize) {
+    let wide = t & 0xFE == 0x38;
+    let (dw1, address) = match t {
+        0x07 | 0x0F | 0x10 => (t | 4 << 8, wide),
+        0x38 | 0x39 => (t | 1 << 8, true),
+        _ => (t & 0x3F, wide),
+    };
+    if address {
+        ([hdr(op::EVENT_WRITE, 3, compute), dw1, lo(addr) & !7, hi(addr)], 4)
+    } else {
+        ([hdr(op::EVENT_WRITE, 1, compute), dw1, 0, 0], 2)
     }
+}
+
+fn predication_words(condition: u32, operation: u32, wait: u32, addr: u64) -> [u32; 4] {
+    [hdr(op::SET_PREDICATION, 3, DCB), ((condition & 1) << 8) | ((wait & 1) << 12) | ((operation & 7) << 16), lo(addr) & !0xF, hi(addr)]
 }
 
 fn event_write(cb: u64, compute: bool, t: u32, addr: u64) -> u64 {
-    let t = t & 0x3F;
-    let cntl = t | (event_index(t) << 8);
-    if t & 0x3E == 0x38 {
-        emit(cb, &[hdr(op::EVENT_WRITE, 3, compute), cntl, lo(addr) & !7, hi(addr)])
-    } else {
-        emit(cb, &[hdr(op::EVENT_WRITE, 1, compute), cntl])
-    }
+    let (dw, n) = event_write_words(compute, t, addr);
+    emit(cb, &dw[..n])
 }
 
 fn event_write_size(t: u32) -> u64 {
-    if t & 0x3E == 0x38 { 16 } else { 8 }
+    if t & 0xFE == 0x38 { 16 } else { 8 }
 }
 
 // ---- RELEASE_MEM (gfx10, 8 dwords): event_cntl = event_type | index<<8 |
@@ -955,10 +962,11 @@ sysv! {
     fn sceAgcCondExecPatchSetCommandAddress(cmd: u64, addr: u64) -> i32 { if cmd == 0 { return ERR_INVALID; } *dw(cmd, 1) = lo(addr) & !3; *dw(cmd, 2) = hi(addr); OK }
 
     // ---- predication
-    /// SET_PREDICATION: control (pred_op<<16 | wait<<12 | condition<<8),
-    /// addr lo/hi, count (dwords covered; 0 = until changed).
-    fn sceAgcDcbSetPredication(cb: u64, condition: u32, operation: u32, wait: u32, addr: u64, count: u32) -> u64 {
-        emit(cb, &[hdr(op::SET_PREDICATION, 4, DCB), ((condition & 1) << 8) | ((wait & 1) << 12) | ((operation & 7) << 16), lo(addr) & !0xF, hi(addr), count])
+    /// SET_PREDICATION: control (pred_op<<16 | wait<<12 | condition<<8), addr lo (low four bits cleared), addr hi: four dwords with
+    /// the header, as the title's libSceAgc `sceAgcDcbSetPredication` writes them (read from its code: header 0xC0022000, no fourth
+    /// payload dword). The last argument is not written anywhere.
+    fn sceAgcDcbSetPredication(cb: u64, condition: u32, operation: u32, wait: u32, addr: u64, _unused: u32) -> u64 {
+        emit(cb, &predication_words(condition, operation, wait, addr))
     }
     fn sceAgcSetPacketPredication(packet: u64, predicate: u32) -> i32 {
         if packet == 0 { return ERR_INVALID; }
@@ -1313,6 +1321,30 @@ mod native_writer_tests {
             assert_eq!(c & 7, 3, "function");
         }
         assert_eq!(wait_reg_mem_control(5, 1, 2) >> 25 & 3, 2, "cache policy");
+    }
+
+    /// The packets `sceAgcDcbEventWrite` and `sceAgcDcbSetPredication` write are the ones the title's own libSceAgc writes (read from
+    /// the module's code): no address for ZPASS_DONE (0x15) or PIXEL_PIPE_STAT_RESET (0x3a), event index 0 for them, 4 for the partial
+    /// flushes, 1 and the address for 0x38 and 0x39; the predication packet has three payload dwords and no count.
+    #[test]
+    fn event_and_predication_packets_are_the_title_library_s() {
+        let at = 0x1234_5678_9ABC_DEF9u64;
+        let (w, n) = event_write_words(false, 0x39, at);
+        assert_eq!((&w[..n], event_write_size(0x39)), (&[0xC002_4600, 0x139, 0x9ABC_DEF8, 0x1234_5678][..], 16));
+        let (w, n) = event_write_words(false, 0x38, at);
+        assert_eq!((&w[..n], event_write_size(0x38)), (&[0xC002_4600, 0x138, 0x9ABC_DEF8, 0x1234_5678][..], 16));
+        for t in [0x15u32, 0x3A, 0x1E, 0x28, 0x14, 0x04, 0x2F] {
+            let (w, n) = event_write_words(false, t, at);
+            assert_eq!((&w[..n], event_write_size(t)), (&[0xC000_4600, t][..], 8), "{t:#x}");
+        }
+        for t in [0x07u32, 0x0F, 0x10] {
+            let (w, n) = event_write_words(false, t, at);
+            assert_eq!(&w[..n], &[0xC000_4600, t | 0x400][..], "{t:#x}");
+        }
+        // A value past 0x39 with the size rule's bit pattern carries the address and no index.
+        let (w, n) = event_write_words(false, 0x138, at);
+        assert_eq!((&w[..n], event_write_size(0x138)), (&[0xC002_4600, 0x38, 0x9ABC_DEF8, 0x1234_5678][..], 16));
+        assert_eq!(predication_words(1, 4, 1, at), [0xC002_2000, 1 << 8 | 1 << 12 | 4 << 16, 0x9ABC_DEF0, 0x1234_5678]);
     }
 
     #[test]

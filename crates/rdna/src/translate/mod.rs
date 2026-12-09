@@ -6975,7 +6975,7 @@ mod tests {
         assert_eq!(mad_result(&unfused_mac), 0.0);
     }
 
-    fn cs_spec(local: [u32; 3]) -> Spec {
+    pub(super) fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,
             user_sgprs: 2,
@@ -7929,7 +7929,7 @@ mod tests {
         assert!(!kinds(&straight, 0).contains(&BindingKind::Watchdog));
     }
 
-    fn ps_spec(inputs: &[(u8, bool)]) -> Spec {
+    pub(super) fn ps_spec(inputs: &[(u8, bool)]) -> Spec {
         let mut s = cs_spec([1, 1, 1]);
         s.stage = Stage::Fragment;
         s.barycentric = true;

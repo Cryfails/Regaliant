@@ -610,7 +610,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0005", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
-    Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::ATTACHLESS_DB_RENDER_CONTROL) },
     Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Unsourced },
     Field { id: "ctx-0014", reg: "DB_COUNT_CONTROL", addr: 0x28004, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Unsourced },

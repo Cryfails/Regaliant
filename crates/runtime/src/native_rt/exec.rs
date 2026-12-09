@@ -1846,6 +1846,9 @@ fn title_watched(a: u64) -> bool {
 
 /// The held pages' counts at the last A/B phase's end (`native_rt::hold::counts`).
 static HOLD_AT_PHASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The order side's waits for the look thread's looks (`look_waits`, `look_wait_ns`) at the last
+/// A/B phase's start.
+static LOOK_AT_PHASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Switch changes so far (`set_switch`): each ends an A/B phase (`Run::ab_phase`).
 static SWITCH_GEN: AtomicU64 = AtomicU64::new(0);
@@ -16436,6 +16439,8 @@ impl Run {
                     let (lo, ta, nk, dc) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED), bound(2, &NOLOCK_DISPATCHES), bound(3, &DEPTHCMP_COMMANDS));
                     let hc = super::hold::counts();
                     let hd: Vec<u64> = (0..4).map(|k| hc[k].saturating_sub(HOLD_AT_PHASE[k].swap(hc[k], Ordering::Relaxed))).collect();
+                    let lw = [self.stats.look_waits, self.stats.look_wait_ns];
+                    let lwd: Vec<u64> = (0..2).map(|k| lw[k].saturating_sub(LOOK_AT_PHASE[k].swap(lw[k], Ordering::Relaxed))).collect();
                     if f0 > 0 {
                         let mut more = String::new();
                         if dropped > 0 {
@@ -16455,6 +16460,9 @@ impl Run {
                         }
                         if super::hold::on() {
                             more += &format!(", {} pages held at its end, {} releases in it ({} pages for faults, {} faults waiting {:.2} ms in all)", super::hold::held_now(), hd[0], hd[1], hd[2], hd[3] as f64 / 1e6);
+                        }
+                        if look_thread_on() {
+                            more += &format!(", the order side waiting {:.1} times a flip for looks under way on the look thread ({:.2} ms a flip)", lwd[0] as f64 / n as f64, lwd[1] as f64 / 1e6 / n as f64);
                         }
                         crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.k.sync().ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }

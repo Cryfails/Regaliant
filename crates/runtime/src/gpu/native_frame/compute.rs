@@ -1710,6 +1710,8 @@ pub struct SeamCompute {
     /// `--run-all`: the words the guest reads of this command took as the arena holds them (address, what they would have
     /// been refused by).
     lax: std::cell::RefCell<Vec<(u64, &'static str)>>,
+    /// The texel buffer refusals logged so far, once per key (`fmtbuf::RefusalLog`); the repeats are reported at the end of the frame.
+    texel_log: std::cell::RefCell<super::fmtbuf::RefusalLog>,
 }
 
 /// What the dispatch's own registers give the program's entry state: the largest thread id of each axis its launch initialises (the
@@ -1734,7 +1736,7 @@ pub(super) const CODE_READS: [u64; 5] = [512, 2048, 8192, 32768, 131072];
 
 impl SeamCompute {
     pub fn new(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> SeamCompute {
-        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()) }
+        SeamCompute { slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(feature = "loop-watchdog")] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default() }
     }
 
     /// On the process's Vulkan device.
@@ -2411,15 +2413,14 @@ impl SeamCompute {
                             let limits = self.gpu.fmt_limits();
                             let gpu = &*self.gpu;
                             let (bind, view_class, info) = super::fmtbuf::texel_view(&limits, &|fm, ft| gpu.buffer_format_supports(fm, ft), &v, &mine, class, storage, stride, placed.range.len, buf_offset).map_err(|n| {
-                                // (A texel buffer refusal names its V# and accesses once, where the dispatch is refused: the census gives the name only.)
-                                crate::info!(
-                                    "DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {}",
-                                    v.format,
-                                    v.dst_sel,
-                                    v.stride,
-                                    v.num_records,
-                                    mine.iter().map(|t| format!("{}{}{}{}", if t.store { "store" } else { "load" }, t.comps, t.own_format.map_or(String::new(), |f| format!("@fmt{f}")), if t.idxen { "" } else { "@noidx" })).collect::<Vec<_>>().join(",")
-                                );
+                                // (A texel buffer refusal names its V# and accesses once per key, the first time it is refused: the repeats are
+                                // counted and reported at the end of the frame, `frame_end`; the census gives the name only.)
+                                let accesses = mine.iter().map(|t| format!("{}{}{}{}", if t.store { "store" } else { "load" }, t.comps, t.own_format.map_or(String::new(), |f| format!("@fmt{f}")), if t.idxen { "" } else { "@noidx" })).collect::<Vec<_>>().join(",");
+                                let key = format!("{n}|{}|{:#05x}|{}|{accesses}", v.format, v.dst_sel, v.stride);
+                                let detail = format!("({n}): V# format {} dst_sel {:#05x} stride {}; accesses {accesses}", v.format, v.dst_sel, v.stride);
+                                if self.texel_log.borrow_mut().note(key, &detail) {
+                                    crate::info!("DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {accesses}", v.format, v.dst_sel, v.stride, v.num_records);
+                                }
                                 Why::at(n, base)
                             })?;
                             // (The info block's stride and index limit words, as the shader's texel access reads them.)
@@ -3284,8 +3285,20 @@ impl DispatchConsumer for SeamCompute {
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the
     /// translation counts each stopped invocation there and stores its program address (`LOOP_LIMIT`'s record).
     /// (Only in a build with the `loop-watchdog` feature: a default build reads nothing back.)
-    #[cfg(feature = "loop-watchdog")]
+    /// Also reports, once, how many more times each texel buffer refusal already logged this frame was refused (`fmtbuf::RefusalLog`).
+    #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
     fn frame_end(&mut self, cx: &mut Ctx<'_>) {
+        for (detail, n) in self.texel_log.borrow_mut().repeats() {
+            crate::info!("DISPATCH texel buffer refused again {n} times this frame {detail}");
+        }
+        #[cfg(feature = "loop-watchdog")]
+        self.read_watchdog(cx);
+    }
+}
+
+#[cfg(feature = "loop-watchdog")]
+impl SeamCompute {
+    fn read_watchdog(&mut self, cx: &mut Ctx<'_>) {
         if self.watchdog.is_empty() {
             return;
         }

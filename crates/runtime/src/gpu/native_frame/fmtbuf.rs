@@ -28,6 +28,36 @@ use ash::vk;
 use rdna::format::{self, Num};
 use rdna::translate::NumClass;
 
+/// The once-per-key log of refused texel buffers: a refusal is logged with its detail the first time its key (refusal name, V# format,
+/// DST_SEL, stride, accesses; not NUM_RECORDS, which is the range's size) is seen, and every later refusal of the key is counted. `repeats`
+/// hands the counts over at the end of a frame (each key's count since the last call, then zero). The refusal and the census counts are not
+/// touched. Cost: one key string and one map lookup per refused dispatch (the refusal path only); nothing on a dispatch that is not refused.
+#[derive(Default)]
+pub struct RefusalLog {
+    keys: std::collections::BTreeMap<String, (String, u64)>,
+}
+
+impl RefusalLog {
+    /// Notes one refusal; true when its key is new (the caller logs `detail` then).
+    pub fn note(&mut self, key: String, detail: &str) -> bool {
+        match self.keys.get_mut(&key) {
+            Some(e) => {
+                e.1 += 1;
+                false
+            }
+            None => {
+                self.keys.insert(key, (detail.to_string(), 0));
+                true
+            }
+        }
+    }
+
+    /// The keys refused again since the last call, with the repeat count of each (in key order); the counts start again.
+    pub fn repeats(&mut self) -> Vec<(String, u64)> {
+        self.keys.values_mut().filter(|e| e.1 > 0).map(|e| (e.0.clone(), std::mem::take(&mut e.1))).collect()
+    }
+}
+
 /// The refusal names of this file, and for each what serves the access now and what stays refused with its primary source (round 7 of
 /// lane vtx: no saved frame has a row under any of these names, `pint12f3` and `pvtx8` census; the rules below hold for any game).
 ///
@@ -957,6 +987,21 @@ pub fn class_of(format: u16) -> Option<NumClass> {
 
 #[cfg(test)]
 mod tests {
+    /// A key logs once; a new key logs again; the repeats are counted and handed over once per frame; nothing is dropped.
+    #[test]
+    fn refusal_log_logs_a_key_once_and_counts_the_repeats() {
+        let mut log = RefusalLog::default();
+        assert!(log.note("a|1|0x688|4|load4".into(), "A"));
+        assert!(!log.note("a|1|0x688|4|load4".into(), "A"));
+        assert!(!log.note("a|1|0x688|4|load4".into(), "A"));
+        assert!(log.note("a|1|0x688|8|load4".into(), "B"), "a new stride is a new key");
+        assert!(log.note("b|1|0x688|4|load4".into(), "C"), "a new refusal name is a new key");
+        assert_eq!(log.repeats(), vec![("A".to_string(), 2)]);
+        assert!(log.repeats().is_empty(), "the counts start again");
+        assert!(!log.note("a|1|0x688|4|load4".into(), "A"), "a key seen in an earlier frame is not logged again");
+        assert_eq!(log.repeats(), vec![("A".to_string(), 1)]);
+    }
+
     use super::*;
 
     const SELS: [u16; 6] = [0, 1, 4, 5, 6, 7];

@@ -118,7 +118,7 @@ impl SeamCompute {
             out.push(Reason::unknown("plan"));
             return;
         }
-        let analysed = match self.plan(cx.io.arena, program, code_base, regs.get(Space::Sh, REG_RSRC2)) {
+        let analysed = match self.plan(cx.io.arena, program, code_base, regs.get(Space::Sh, REG_RSRC2), super::tid_seeds(regs)) {
             Ok(a) => a,
             Err(w) => {
                 out.push(hole_of(&w));
@@ -311,7 +311,12 @@ impl SeamCompute {
                                     }
                                 }
                                 if readable {
-                                    survey_image(cx, &tw, false, true, uses, slot.map(|s| s.spec), out);
+                                    // The run binds an entry that is not the stored program's kind of view as the null slot and names it only
+                                    // if a lane selects it (`run`: `spec_fits`), so such an entry is no reason of the command; one that fits is
+                                    // checked by every rule but the spec (which `table_entry_fits` is).
+                                    if table_entry_fits(slot.map(|s| s.spec), &tw) {
+                                        survey_image(cx, &tw, false, true, uses, None, out);
+                                    }
                                 } else {
                                     any_unread = true;
                                     break;
@@ -330,6 +335,19 @@ impl SeamCompute {
             out.push(Reason::with(refusal::UNRUN_WRITER_READ, true, cx.unrun.unknown_roots()));
         }
         let _ = unknown_writers_done;
+    }
+}
+
+/// Whether an entry of an image table (the T# words `w`) is one the dispatch binds as its resource's view, by the rule the run applies
+/// to every entry (`compute::spec_fits` on `image_spec`): the T#'s own spec is the stored program's, or of the same dimension where the
+/// program takes any class. An entry whose type no image has, or a resource with no stored spec, stands as it did (it is checked).
+/// Vulkan: a descriptor "that is not dynamically used need not contain valid descriptors" (`VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT`),
+/// and an accessed view's `viewType` "must match the Dim operand of the OpTypeImage" (VUID-vkCmdDispatch-viewType-07752): an entry of
+/// another dimension is not bound as a view, and the shader's lane that selects it names itself.
+fn table_entry_fits(spec: Option<ResSpec>, w: &[u32; 8]) -> bool {
+    match (spec, image_spec(&Tsharp::decode(w))) {
+        (Some(want), Ok(have)) => super::spec_fits(want, have),
+        _ => true,
     }
 }
 
@@ -382,5 +400,30 @@ fn survey_image(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: cra
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rdna::translate::{ImageDim, NumClass};
+
+    fn entry(ty: u32) -> [u32; 8] {
+        [0, 0, 0, ty << 28, 0, 0, 0, 0]
+    }
+
+    /// RDNA2 ISA T# type: 9 is 2D, 11 is cube. A table of cubes and the game's 2D placeholder, against a cube spec: the cubes fit, the
+    /// placeholder does not (it is the null slot in the run, no reason of the command); a cube array spec takes a cube; a table with no
+    /// stored spec checks every entry; and the one-image path is not this function (a plain image with another type still differs).
+    #[test]
+    fn a_table_entry_of_another_dimension_is_not_a_reason_and_one_that_fits_is_checked() {
+        let cube = |class| ResSpec::Image { dim: ImageDim::Cube, class, depth: false };
+        let have = image_spec(&Tsharp::decode(&entry(11))).unwrap();
+        let ResSpec::Image { class, .. } = have else { panic!("{have:?}") };
+        assert!(table_entry_fits(Some(cube(class)), &entry(11)));
+        assert!(!table_entry_fits(Some(cube(class)), &entry(9)));
+        assert!(table_entry_fits(Some(ResSpec::Image { dim: ImageDim::CubeArray, class, depth: false }), &entry(11)));
+        assert!(table_entry_fits(Some(ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }), &entry(11)));
+        assert!(table_entry_fits(None, &entry(9)));
     }
 }

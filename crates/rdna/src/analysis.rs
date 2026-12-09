@@ -9,7 +9,9 @@
 //! register clobbered on one branch does not affect the others.
 
 use crate::lanes::{self, Lanes};
+pub use crate::lanes::Seeds;
 use crate::{Enc, Inst};
+use std::rc::Rc;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use crate::HashMap;
 
@@ -516,6 +518,12 @@ pub fn analyze(code: &[Inst], user_sgprs: u16, user_base: u16) -> Plan {
 /// title computes per-view constants on the GPU) then costs the command
 /// processor no wait for that work to complete.
 pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool) -> Plan {
+    analyze_seeded(code, user_sgprs, user_base, gpu_data_loads, &Seeds::default())
+}
+
+/// `analyze_opts` for a program whose launch is known: `seeds` gives the thread ids the launch hands the program (a compute
+/// dispatch's NUM_THREAD and RSRC2; `Seeds::default()` gives none, which is `analyze_opts`).
+pub fn analyze_seeded(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loads: bool, seeds: &Seeds) -> Plan {
     let with_data = |mut p: Plan| {
         p.load_data = data_only_loads(&p);
         table_extents(&mut p);
@@ -523,7 +531,7 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
         p.number_chains();
         p
     };
-    let plan = run(code, user_sgprs, user_base, &HashSet::new());
+    let plan = run(code, user_sgprs, user_base, &HashSet::new(), seeds, None).0;
     if !gpu_data_loads || plan.loads.is_empty() {
         return with_data(plan);
     }
@@ -532,11 +540,74 @@ pub fn analyze_opts(code: &[Inst], user_sgprs: u16, user_base: u16, gpu_data_loa
     if force.is_empty() {
         return with_data(plan);
     }
-    let p2 = run(code, user_sgprs, user_base, &force);
+    let p2 = run(code, user_sgprs, user_base, &force, seeds, None).0;
     if p2.errors.len() > plan.errors.len() {
         return with_data(plan);
     }
     with_data(p2)
+}
+
+/// The refusal `fetched_bits` names for a program whose control flow the analysis does not follow (an indirect jump or call, or a
+/// branch out of the program).
+pub const FETCH_FLOW_UNFOLLOWED: &str = "fetch_bits_flow_unfollowed";
+
+/// The bits of the values a program fetches through one image resource that can change what the program does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FetchedBits {
+    /// By the DMASK component (0 to 3) of the fetch: the bits of it that reach a store, an export, an address, or a compare, mask
+    /// or branch (`lanes/taint.rs`). A component of an instruction that returns it any other way (gather, compare sample, packed
+    /// or atomic forms, 16-bit data) has every bit of every component it may reach.
+    pub bits: [u32; 4],
+    /// Some fetch is a sample (`image_sample*`): its value is what the sampler's filter makes of the texels, so `bits` hold for it
+    /// only for a filter that returns a texel as it is (nearest).
+    pub sampled: bool,
+    /// Some fetch is a gather: its four returns are texels of one channel (the DMASK names it), so the components are not the
+    /// image's DMASK components.
+    pub gathered: bool,
+}
+
+/// The bits of fetched values of image resource `res` that the program's behaviour depends on (`FetchedBits`), or why
+/// that is not followed. `inst_res` is the plan's (`Plan::inst_res`: the image resource of each image instruction of `code`).
+///
+/// Every instruction of the resource that returns data is a fetch: `image_load` and `image_load_mip`, and the plain `image_sample*`
+/// forms, return each component as it is; every other form that returns data of the resource (a gather, a compare sample, a packed
+/// load, an atomic) may let any bit of it reach any returned register. `image_get_resinfo` and `image_get_lod` return the shape,
+/// not the contents, and stores return nothing.
+///
+/// Cost: one more analysis run of the program, made when a draw asks (never per frame).
+pub fn fetched_bits(code: &[Inst], user_sgprs: u16, user_base: u16, inst_res: &HashMap<u32, (usize, Option<usize>)>, res: usize) -> Result<FetchedBits, &'static str> {
+    let pcs: HashSet<u32> = code.iter().map(|i| i.pc).collect();
+    for ins in code {
+        let name = ins.base_name().unwrap_or("");
+        if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_rfe_b64" | "s_call_b64") || ins.branch_target().is_some_and(|t| !pcs.contains(&t)) {
+            return Err(FETCH_FLOW_UNFOLLOWED);
+        }
+    }
+    let mut req = lanes::TaintReq::default();
+    let mut out = FetchedBits::default();
+    for ins in code.iter().filter(|i| i.enc == Enc::Mimg && inst_res.get(&i.pc).is_some_and(|r| r.0 == res)) {
+        let name = ins.base_name().unwrap_or("");
+        if name.starts_with("image_store") || matches!(name, "image_get_resinfo" | "image_get_lod") {
+            continue;
+        }
+        let compare = name.strip_prefix("image_sample_").is_some_and(|m| m.split('_').any(|t| t == "c"));
+        let form = if matches!(name, "image_load" | "image_load_mip") {
+            lanes::FetchForm::Exact
+        } else if name.starts_with("image_sample") && !compare {
+            out.sampled = true;
+            lanes::FetchForm::Exact
+        } else {
+            out.gathered |= name.starts_with("image_gather4");
+            lanes::FetchForm::All
+        };
+        req.seeds.insert(ins.pc, form);
+    }
+    if req.seeds.is_empty() {
+        return Ok(out);
+    }
+    let (_, got) = run(code, user_sgprs, user_base, &HashSet::new(), &Seeds::default(), Some(Rc::new(req)));
+    out.bits = got.bits;
+    Ok(out)
 }
 
 /// Image tables read by T#-sized s_loads at run-time offsets (a pointer,
@@ -633,8 +704,11 @@ fn data_only_loads(plan: &Plan) -> Vec<bool> {
 
 /// The analysis proper; s_load instructions at the pcs in `force` are read
 /// at run time through a binding of their base (see `analyze_opts`).
-fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> Plan {
-    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new(lanes::relevant_vgprs(code), lanes::is_wave32(code)) };
+fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>, seeds: &Seeds, taint: Option<Rc<lanes::TaintReq>>) -> (Plan, lanes::TaintOut) {
+    let taint_run = taint.is_some();
+    let mut init = State { s: vec![Prov::Unknown; 128], rng: vec![None; 128], scc: None, gates: Vec::new(), lanes: Vec::new(), lm: Lanes::new(lanes::relevant_vgprs(code), lanes::is_wave32(code), seeds, taint) };
+    // The handle the final pass's sinks write to (every state clone shares it).
+    let probe = taint_run.then(|| init.lm.clone());
     for i in 0..user_sgprs.min(32) {
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
@@ -642,7 +716,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
     }
     let n = code.len();
     if n == 0 {
-        return Plan::default();
+        return (Plan::default(), lanes::TaintOut::default());
     }
     // Basic blocks.
     let index: HashMap<u32, usize> = code.iter().enumerate().map(|(i, ins)| (ins.pc, i)).collect();
@@ -842,6 +916,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
         let Some(mut st) = entry[b].clone() else { continue };
         st.scc = None;
         st.gates.clear();
+        st.lm.set_collect(true);
         for ins in &code[starts[b]..end(b)] {
             step(&mut st, ins, &mut plan, force, true);
         }
@@ -864,7 +939,7 @@ fn run(code: &[Inst], user_sgprs: u16, user_base: u16, force: &HashSet<u32>) -> 
             r.proven_extent = None;
         }
     }
-    plan
+    (plan, probe.map(|p| p.taint_out()).unwrap_or_default())
 }
 
 /// Whether the branch `ins` is taken when the SCC is 1 (`Some(true)`, s_cbranch_scc1) or 0 (`Some(false)`, s_cbranch_scc0);

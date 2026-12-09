@@ -7,6 +7,7 @@
 //! slots, SIGNALED fences, wait, reset, one-time submit), the all-commands image `barrier`, and the one-queue submit.
 //! Acquire and queue present time come from `vk::present::TIMED`/`present::last_times`.
 
+use super::images::SharedPlacer;
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
 use crate::gpu::vk::{self, ctx};
 use ash::vk as avk;
@@ -101,10 +102,10 @@ fn run(mailbox: Arc<Mailbox>) {
     state.destroy();
 }
 
-/// The native image the clear goes to (display size) with the memory behind it.
+/// The native image the clear goes to (display size). Its memory is a range of a block of the shared image placer
+/// (`images::SharedPlacer`), given back with the image.
 struct Target {
     image: avk::Image,
-    memory: avk::DeviceMemory,
     width: u32,
     height: u32,
 }
@@ -226,6 +227,8 @@ impl Clearer {
             }
             c.device.destroy_command_pool(self.pool, None);
         }
+        // Blocks no image is left in go back to the device (blocks of the store's images stay: the placer is shared).
+        SharedPlacer::default().free_idle_on(c);
     }
 }
 
@@ -246,19 +249,21 @@ fn make_target(w: u32, h: u32) -> Result<Target, String> {
             .tiling(avk::ImageTiling::OPTIMAL)
             .usage(avk::ImageUsageFlags::TRANSFER_DST | avk::ImageUsageFlags::TRANSFER_SRC);
         let image = c.device.create_image(&ici, None).map_err(|e| format!("create image {w}x{h}: {e}"))?;
-        let memory = match c.alloc(c.device.get_image_memory_requirements(image), avk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
+        // Device-local memory from the shared placer: a range of a block, or an allocation of its own where the device requires one.
+        let placer = SharedPlacer::default();
+        let placed = match placer.place_on(c, image) {
+            Ok(p) => p,
             Err(e) => {
                 c.device.destroy_image(image, None);
                 return Err(e);
             }
         };
-        if let Err(e) = c.device.bind_image_memory(image, memory, 0) {
+        if let Err(e) = c.device.bind_image_memory(image, placed.memory, placed.offset) {
             c.device.destroy_image(image, None);
-            c.device.free_memory(memory, None);
+            placer.release_on(c, image);
             return Err(format!("bind image: {e}"));
         }
-        Ok(Target { image, memory, width: w, height: h })
+        Ok(Target { image, width: w, height: h })
     }
 }
 
@@ -266,8 +271,9 @@ fn destroy_target(t: &Target) {
     let c = ctx();
     unsafe {
         c.device.destroy_image(t.image, None);
-        c.device.free_memory(t.memory, None);
     }
+    // The image is gone: its range goes back to its block (the block itself is freed at the worker's stop, `Clearer::destroy`).
+    SharedPlacer::default().release_on(c, t.image);
 }
 
 /// `vk/present.rs`'s image barrier (all commands to all commands, one colour mip).

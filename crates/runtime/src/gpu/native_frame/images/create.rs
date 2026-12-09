@@ -49,7 +49,7 @@ impl NativeImages {
             name::IMAGE_CREATE
         })?;
         // Device-local memory from a block, or an allocation of its own where the device requires one (`memplace`).
-        let memory = match self.placer.bind(c, image) {
+        let memory = match self.placer.bind_on(c, image) {
             Ok(m) => m,
             Err(e) => {
                 crate::warn!("native images: image memory: {e}");

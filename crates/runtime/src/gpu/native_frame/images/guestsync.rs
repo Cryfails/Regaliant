@@ -1074,8 +1074,9 @@ mod tests {
                     .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
                     .initial_layout(vk::ImageLayout::UNDEFINED);
                 let image = unsafe { c.device.create_image(&ci, None) }.unwrap();
-                let memory = c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
-                unsafe { c.device.bind_image_memory(image, memory, 0) }.unwrap();
+                // Memory from the shared placer, as every image the engine makes (`memplace`).
+                let placer = super::memplace::SharedPlacer::default();
+                let memory = placer.bind_on(c, image).unwrap();
                 // The arena: one device buffer of the surface's bytes holding a pattern, as the save's bytes would be, and the recorder that notes
                 // its writes in the stamped set.
                 let total = ss * u64::from(layers);
@@ -1171,7 +1172,8 @@ mod tests {
                 unsafe {
                     c.wait_idle();
                     c.device.destroy_image(image, None);
-                    c.device.free_memory(memory, None);
+                    placer.release_on(c, image);
+                    placer.free_idle_on(c);
                 }
             }
         }

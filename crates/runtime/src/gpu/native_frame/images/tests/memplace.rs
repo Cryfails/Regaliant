@@ -337,3 +337,175 @@ fn a_large_limit_without_dedicated_need_changes_nothing_in_the_images_made() {
     assert_eq!(a, b);
     assert_eq!(na, nb);
 }
+
+// ---- the shared placer: the store's images, the picture's display image and the worker's image draw on one budget ----
+
+fn needs_own(size: u64) -> Req {
+    Req { size, alignment: 4096, requires_dedicated: true, prefers_dedicated: false }
+}
+
+#[test]
+fn offscreen_and_worker_images_together_stay_under_the_count() {
+    // The picture's image and the worker's image are two sites on one placer: with a limit of 64 the images' share is 32, and the
+    // two sites together (every image needing its own allocation, the worst case for the count) never pass it.
+    let mut f = Fake::new(64, 24 * GIB);
+    let offscreen = SharedPlacer::new();
+    let worker = offscreen.clone();
+    let mut placed = 0u32;
+    let mut refused = None;
+    for i in 0..200u64 {
+        let site = if i % 2 == 0 { &offscreen } else { &worker };
+        match site.place(&mut f, img(i + 1), 0, needs_own(8 * MIB)) {
+            Ok(_) => placed += 1,
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(placed, 32, "the two sites share one budget of half the limit");
+    assert_eq!(refused, Some(Refusal::CountSpent), "the refusal keeps its name");
+    assert_eq!(f.live.len(), 32);
+    assert_eq!(offscreen.allocations(), 32);
+    assert_eq!(worker.allocations(), 32, "one count seen from both handles");
+    // Each site gives its image back; the count is the same one.
+    assert!(worker.release(&mut f, img(1)) && offscreen.release(&mut f, img(2)));
+    assert_eq!(f.live.len(), 30);
+    assert!(offscreen.place(&mut f, img(1000), 0, needs_own(MIB)).is_ok());
+}
+
+#[test]
+fn many_offscreen_and_worker_images_share_blocks_under_a_small_limit() {
+    // 3000 ordinary images from the two sites under the guaranteed minimum limit of 4096: all are made, in the same blocks.
+    let mut f = Fake::new(4096, 24 * GIB);
+    let a = SharedPlacer::new();
+    let b = a.clone();
+    let mut placed = Vec::new();
+    for i in 0..3000u64 {
+        let site = if i % 2 == 0 { &a } else { &b };
+        let size = [MIB, 4 * MIB, 8 * MIB][(i % 3) as usize];
+        placed.push((site.place(&mut f, img(i + 1), 0, req(size, 4096)).unwrap_or_else(|e| panic!("image {i}: {e}")), size, 4096));
+    }
+    check_placements(&f, &placed);
+    assert!(f.live.len() <= 2048 && f.live.len() < 100, "blocks hold them: {} allocations", f.live.len());
+    assert!(placed.windows(2).any(|w| w[0].0.memory == w[1].0.memory && w[0].0.offset != w[1].0.offset), "images of the two sites sit in one block");
+    assert_eq!(a.allocations(), f.live.len() as u32);
+}
+
+#[test]
+fn a_required_dedicated_offscreen_image_sits_at_zero_in_its_own_allocation() {
+    let mut f = Fake::new(4096, 24 * GIB);
+    let sh = SharedPlacer::new();
+    // The store's images are already in a block.
+    let s = sh.place(&mut f, img(1), 0, req(MIB, 4096)).unwrap();
+    let o = sh.clone().place(&mut f, img(2), 0, needs_own(8 * MIB)).unwrap();
+    assert_eq!(o.offset, 0);
+    assert_ne!(o.memory, s.memory, "its own allocation, not the block");
+    assert_eq!(f.live[&o.memory.as_raw()], (0, 8 * MIB, Some(2)), "sized to the image and naming it (VkMemoryDedicatedAllocateInfo)");
+    // Gone with the image: the block of the store is untouched.
+    assert!(sh.release(&mut f, img(2)));
+    assert!(!f.live.contains_key(&o.memory.as_raw()));
+    assert!(f.live.contains_key(&s.memory.as_raw()));
+}
+
+#[test]
+fn every_value_of_the_dedicated_requirements_through_the_shared_placer() {
+    // required, preferred (large and small), both, neither: the shared placer decides as the plain placer does.
+    for (requires, prefers, size, own) in [
+        (false, false, MIB, false),
+        (true, false, MIB, true),
+        (true, true, MIB, true),
+        (false, true, MIB, false),
+        (false, true, 40 * MIB, true),
+        (false, false, 40 * MIB, false),
+    ] {
+        let mut f = Fake::new(4096, 24 * GIB);
+        let sh = SharedPlacer::new();
+        let p = sh.place(&mut f, img(1), 0, Req { size, alignment: 4096, requires_dedicated: requires, prefers_dedicated: prefers }).unwrap();
+        assert_eq!(f.live[&p.memory.as_raw()].2.is_some(), own, "requires {requires} prefers {prefers} size {size}");
+        if own {
+            assert_eq!(p.offset, 0);
+        }
+    }
+}
+
+#[test]
+fn the_images_of_a_store_place_exactly_as_before_through_the_shared_placer() {
+    // Must change nothing: the same images through the plain placer and through the shared one land in the same blocks at the
+    // same offsets (the blocks numbered by their order of allocation).
+    let run = |shared: bool| {
+        let mut f = Fake::new(4096, 64 * GIB);
+        let mut plain = Placer::default();
+        let sh = SharedPlacer::new();
+        let mut out = Vec::new();
+        for i in 0..2000u64 {
+            let size = [64 * 1024, 256 * 1024, MIB, 4 * MIB, 40 * MIB][(i % 5) as usize] + (i % 7) * 4096;
+            let r = Req { size, alignment: 65536, requires_dedicated: i % 97 == 0, prefers_dedicated: i % 13 == 0 };
+            let p = if shared { sh.place(&mut f, img(i + 1), 0, r) } else { plain.place(&mut f, img(i + 1), 0, r) }.unwrap();
+            out.push((p.memory.as_raw(), p.offset));
+            if i % 11 == 0 {
+                let j = i / 2 + 1;
+                if shared { sh.release(&mut f, img(j)) } else { plain.release(&mut f, img(j)) };
+            }
+        }
+        (out, f.live.len(), f.calls)
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn free_idle_frees_blocks_no_image_is_in_and_keeps_the_others() {
+    let mut f = Fake::new(4096, 24 * GIB);
+    let sh = SharedPlacer::new();
+    // Three blocks (one 200 MiB image fills most of a 256 MiB block), a dedicated allocation, all alive.
+    let p1 = sh.place(&mut f, img(1), 0, req(200 * MIB, 4096)).unwrap();
+    let p2 = sh.place(&mut f, img(2), 0, req(200 * MIB, 4096)).unwrap();
+    let p3 = sh.place(&mut f, img(3), 0, req(200 * MIB, 4096)).unwrap();
+    let d = sh.place(&mut f, img(4), 0, needs_own(MIB)).unwrap();
+    assert!(p1.memory != p2.memory && p2.memory != p3.memory);
+    assert_eq!(f.live.len(), 4);
+    // Nothing idle: nothing changes.
+    sh.free_idle(&mut f);
+    assert_eq!(f.live.len(), 4);
+    // The first block's image goes: its block is freed, the others stay and still release by their images.
+    assert!(sh.release(&mut f, img(1)));
+    sh.free_idle(&mut f);
+    assert!(!f.live.contains_key(&p1.memory.as_raw()));
+    assert_eq!(f.live.len(), 3);
+    assert_eq!(sh.allocations(), 3);
+    assert!(sh.release(&mut f, img(3)), "a block after the freed one is found by its memory, not by a position");
+    sh.free_idle(&mut f);
+    assert_eq!(f.live.len(), 2);
+    assert!(f.live.contains_key(&p2.memory.as_raw()) && f.live.contains_key(&d.memory.as_raw()));
+    // The next image goes into a new block and still places.
+    let p5 = sh.place(&mut f, img(5), 0, req(200 * MIB, 4096)).unwrap();
+    assert_ne!(p5.memory, p2.memory);
+    assert!(sh.release(&mut f, img(5)) && sh.release(&mut f, img(2)) && sh.release(&mut f, img(4)));
+    sh.free_idle(&mut f);
+    assert!(f.live.is_empty());
+    assert_eq!(f.room, 24 * GIB);
+    assert!(sh.is_empty());
+    assert_eq!(sh.allocations(), 0);
+}
+
+#[test]
+fn a_site_that_drops_its_images_leaves_another_sites_block_alone() {
+    // The store drops (releases its images, frees the idle blocks) while the worker's image is alive in the same block.
+    let mut f = Fake::new(4096, 24 * GIB);
+    let store = SharedPlacer::new();
+    let worker = store.clone();
+    let s: Vec<Placed> = (1..=5u64).map(|i| store.place(&mut f, img(i), 0, req(MIB, 4096)).unwrap()).collect();
+    let w = worker.place(&mut f, img(100), 0, req(8 * MIB, 4096)).unwrap();
+    assert!(s.iter().all(|p| p.memory == w.memory), "one block");
+    for i in 1..=5u64 {
+        assert!(store.release(&mut f, img(i)));
+    }
+    store.free_idle(&mut f);
+    assert!(f.live.contains_key(&w.memory.as_raw()), "the worker's image still lives in it");
+    assert!(!store.is_empty());
+    assert!(worker.release(&mut f, img(100)));
+    worker.free_idle(&mut f);
+    assert!(f.live.is_empty() && store.is_empty());
+    // An image the placer never placed is not its to release.
+    assert!(!worker.release(&mut f, img(9999)));
+}

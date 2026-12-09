@@ -38,6 +38,7 @@ mod envelope;
 mod guestsync;
 mod ledger;
 mod memplace;
+pub(crate) use memplace::SharedPlacer;
 mod planes;
 mod sheet;
 mod standin;
@@ -518,8 +519,9 @@ pub struct NativeImages {
     frame_no: u64,
     /// Surfaces a later frame replaced: kept until the store goes (the recorder still knows their handles' layouts).
     graveyard: Vec<Entry>,
-    /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks.
-    placer: memplace::Placer,
+    /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
+    /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
+    placer: SharedPlacer,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
     stencil_of: HashMap<u64, u64>,
     /// This frame's first touches of surfaces of earlier frames: kept, kept named, replaced; and of those, by whether
@@ -1615,7 +1617,7 @@ impl Drop for NativeImages {
                     c.device.free_memory(e.memory, None);
                 }
             }
-            self.placer.free_all_on(c);
+            self.placer.free_idle_on(c);
             self.samplers.clear();
             for (_, s) in self.sampler_states.drain() {
                 c.device.destroy_sampler(s, None);

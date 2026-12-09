@@ -18,11 +18,19 @@
 //! Every number below comes from the device report (its limits and memory properties), never from a card name. A full device
 //! is still the named stop `image_create_failed`: there is no system-memory placement here.
 //!
+//! One placer serves every image the engine makes (`SharedPlacer`): the images of the store (`create.rs`), the picture's
+//! display image (`offscreen.rs`) and the present worker's image (`worker.rs`) all draw on the one device-wide
+//! `maxMemoryAllocationCount`, so they share one budget and one set of blocks. Blocks left with no image in them are given back
+//! by `free_idle` (at a store's drop and at the worker's stop), never one by one while images come and go.
+//!
 //! Cost: per image made, one free-list search (one pass over the free ranges of the blocks of its memory type) and one
-//! `vkGetImageMemoryRequirements2`; per block, one `vkAllocateMemory` (at most 256 MiB each); per draw or dispatch, nothing.
+//! `vkGetImageMemoryRequirements2`; per block, one `vkAllocateMemory` (at most 256 MiB each); per draw or dispatch, nothing. The shared placer takes one
+//! uncontended lock per image made or destroyed (never per draw); a block allocation holds it for the one `vkAllocateMemory`.
 
 use super::*;
 use ash::vk::Handle;
+use parking_lot::Mutex;
+use std::sync::LazyLock;
 
 /// The most a block holds, bytes ("about 256 MiB"): the block is smaller where the heap is (`Policy`).
 pub(super) const BLOCK_CAP: u64 = 256 << 20;
@@ -96,7 +104,7 @@ impl std::fmt::Display for Refusal {
 
 /// Where an image was bound: the allocation and the offset in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Placed {
+pub(crate) struct Placed {
     pub memory: vk::DeviceMemory,
     pub offset: u64,
 }
@@ -156,8 +164,8 @@ impl Block {
 }
 
 enum Owned {
-    /// A range of block `block` of type `ty`.
-    Range { ty: u32, block: usize, offset: u64, size: u64 },
+    /// A range of the block of type `ty` whose memory is `memory` (the block is found by it: blocks come and go in `free_idle`).
+    Range { ty: u32, memory: vk::DeviceMemory, offset: u64, size: u64 },
     /// An allocation of its own.
     Dedicated(vk::DeviceMemory),
 }
@@ -185,9 +193,9 @@ impl Placer {
             return Ok(Placed { memory, offset: 0 });
         }
         let blocks = self.blocks.entry(ty).or_default();
-        for (i, b) in blocks.iter_mut().enumerate() {
+        for b in blocks.iter_mut() {
             if let Some(offset) = b.carve(req.size, req.alignment) {
-                self.owned.insert(image.as_raw(), Owned::Range { ty, block: i, offset, size: req.size });
+                self.owned.insert(image.as_raw(), Owned::Range { ty, memory: b.memory, offset, size: req.size });
                 return Ok(Placed { memory: b.memory, offset });
             }
         }
@@ -204,7 +212,7 @@ impl Placer {
         let mut b = Block::new(memory, size);
         let offset = b.carve(req.size, req.alignment).expect("a new block holds an image no larger than itself at offset 0");
         blocks.push(b);
-        self.owned.insert(image.as_raw(), Owned::Range { ty, block: blocks.len() - 1, offset, size: req.size });
+        self.owned.insert(image.as_raw(), Owned::Range { ty, memory, offset, size: req.size });
         Ok(Placed { memory, offset })
     }
 
@@ -212,8 +220,9 @@ impl Placer {
     /// allocation is freed. False when the placer did not place the image.
     pub(super) fn release(&mut self, dev: &mut dyn Device, image: vk::Image) -> bool {
         match self.owned.remove(&image.as_raw()) {
-            Some(Owned::Range { ty, block, offset, size }) => {
-                self.blocks.get_mut(&ty).expect("a placed range's type has blocks")[block].give_back(offset, size);
+            Some(Owned::Range { ty, memory, offset, size }) => {
+                let blocks = self.blocks.get_mut(&ty).expect("a placed range's type has blocks");
+                blocks.iter_mut().find(|b| b.memory == memory).expect("a placed range's block is alive while the range is").give_back(offset, size);
                 true
             }
             Some(Owned::Dedicated(m)) => {
@@ -226,6 +235,7 @@ impl Placer {
     }
 
     /// Frees every block and dedicated allocation still held (the images are destroyed first).
+    #[cfg(test)]
     pub(super) fn free_all(&mut self, dev: &mut dyn Device) {
         for (_, o) in self.owned.drain() {
             if let Owned::Dedicated(m) = o {
@@ -240,6 +250,24 @@ impl Placer {
         self.count = 0;
     }
 
+    /// Frees every block that has no image in it (one `vkFreeMemory` each). Blocks that still hold an image stay, so the
+    /// placer can be shared: whoever drops its images calls this and the memory nobody uses goes back to the device.
+    pub(super) fn free_idle(&mut self, dev: &mut dyn Device) {
+        let mut freed = 0;
+        for bs in self.blocks.values_mut() {
+            bs.retain(|b| {
+                let idle = b.free_total == b.size;
+                if idle {
+                    dev.free(b.memory);
+                    freed += 1;
+                }
+                !idle
+            });
+        }
+        self.blocks.retain(|_, bs| !bs.is_empty());
+        self.count -= freed;
+    }
+
     /// Whether the placer holds nothing.
     pub(super) fn is_empty(&self) -> bool {
         self.owned.is_empty() && self.blocks.is_empty()
@@ -250,10 +278,59 @@ impl Placer {
     pub(super) fn allocations(&self) -> u32 {
         self.count
     }
+}
+
+/// The one placer of the process's images, shared by every site that makes an image (see the module doc). A handle is cheap to
+/// copy around; all handles reach the same blocks and the same count.
+#[derive(Clone)]
+pub(crate) struct SharedPlacer(Arc<Mutex<Placer>>);
+
+static DEVICE_PLACER: LazyLock<SharedPlacer> = LazyLock::new(SharedPlacer::new);
+
+impl Default for SharedPlacer {
+    /// The device's placer (what every store, the worker and the picture use).
+    fn default() -> Self {
+        DEVICE_PLACER.clone()
+    }
+}
+
+impl SharedPlacer {
+    /// A placer of its own (the device's is `default()`).
+    pub(super) fn new() -> SharedPlacer {
+        SharedPlacer(Arc::new(Mutex::new(Placer::default())))
+    }
+
+    /// [`Placer::place`] under the lock.
+    pub(super) fn place(&self, dev: &mut dyn Device, image: vk::Image, ty: u32, req: Req) -> Result<Placed, Refusal> {
+        self.0.lock().place(dev, image, ty, req)
+    }
+
+    /// [`Placer::release`] under the lock.
+    pub(super) fn release(&self, dev: &mut dyn Device, image: vk::Image) -> bool {
+        self.0.lock().release(dev, image)
+    }
+
+    /// [`Placer::free_idle`] under the lock.
+    pub(super) fn free_idle(&self, dev: &mut dyn Device) {
+        self.0.lock().free_idle(dev)
+    }
+
+    /// Whether the placer holds nothing (no block, no image).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
+
+    /// Allocations alive now.
+    #[cfg(test)]
+    pub(super) fn allocations(&self) -> u32 {
+        self.0.lock().allocations()
+    }
 
     /// Makes memory for `image` as the device asks (`VkMemoryDedicatedRequirements` of `vkGetImageMemoryRequirements2`),
-    /// device-local, and binds it. The memory handle is the block's or the dedicated allocation's.
-    pub(super) fn bind(&mut self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> Result<vk::DeviceMemory, String> {
+    /// device-local, without binding it: the allocation and the offset in it. The caller binds (`vkBindImageMemory`) and
+    /// names a failure there itself; the image's range is its own to give back with [`SharedPlacer::release_on`].
+    /// The error is the refusal text (`no suitable memory type`, or `image memory (N bytes): <why>`).
+    pub(crate) fn place_on(&self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> Result<Placed, String> {
         let mut ded = vk::MemoryDedicatedRequirements::default();
         let mut req2 = vk::MemoryRequirements2::default().push_next(&mut ded);
         unsafe { c.device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut req2) };
@@ -261,23 +338,27 @@ impl Placer {
         let (requires, prefers) = (ded.requires_dedicated_allocation != 0, ded.prefers_dedicated_allocation != 0);
         let ty = c.memory_type(r.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).ok_or("no suitable memory type")?;
         let req = Req { size: r.size, alignment: r.alignment, requires_dedicated: requires, prefers_dedicated: prefers };
-        let mut dev = CtxDevice(c);
-        let placed = self.place(&mut dev, image, ty, req).map_err(|e| format!("image memory ({} bytes): {e}", r.size))?;
+        self.place(&mut CtxDevice(c), image, ty, req).map_err(|e| format!("image memory ({} bytes): {e}", r.size))
+    }
+
+    /// [`SharedPlacer::place_on`] and `vkBindImageMemory`. The memory handle is the block's or the dedicated allocation's.
+    pub(crate) fn bind_on(&self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> Result<vk::DeviceMemory, String> {
+        let placed = self.place_on(c, image)?;
         if let Err(e) = unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset) } {
-            self.release(&mut dev, image);
+            self.release_on(c, image);
             return Err(format!("bind image memory: {e}"));
         }
         Ok(placed.memory)
     }
 
-    /// [`Placer::release`] on the real device.
-    pub(super) fn release_on(&mut self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> bool {
+    /// [`SharedPlacer::release`] on the real device (call after `vkDestroyImage`).
+    pub(crate) fn release_on(&self, c: &crate::gpu::vk::Ctx, image: vk::Image) -> bool {
         self.release(&mut CtxDevice(c), image)
     }
 
-    /// [`Placer::free_all`] on the real device.
-    pub(super) fn free_all_on(&mut self, c: &crate::gpu::vk::Ctx) {
-        self.free_all(&mut CtxDevice(c));
+    /// [`SharedPlacer::free_idle`] on the real device.
+    pub(crate) fn free_idle_on(&self, c: &crate::gpu::vk::Ctx) {
+        self.free_idle(&mut CtxDevice(c));
     }
 }
 

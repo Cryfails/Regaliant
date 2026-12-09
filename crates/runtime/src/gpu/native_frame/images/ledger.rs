@@ -1,5 +1,8 @@
 use super::*;
 
+pub(super) mod homes;
+pub(super) use homes::{Home, WriteHomes, CELL_LIMIT};
+
 /// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
 /// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
 /// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
@@ -38,6 +41,9 @@ pub(super) struct WriteLedger {
     /// The same stamp by (surface, array layer): the latest recorded write that reached the layer. A layer no write of this frame
     /// reached has none (0: older than every write of the frame). 16 bytes per layer written, one more map insert per layer written.
     pub(super) latest_layer: BTreeMap<(u64, u32), u64>,
+    /// Which home holds the newest bytes of each guest span, by the same stamps (`images/ledger/homes.rs`). Bookkeeping of the
+    /// engine's own writes only; nothing reads GPU memory to fill it.
+    pub(super) homes: WriteHomes,
     /// A (level, layer) a refused or skipped writer would have written since the last recorded write of it (a recorded
     /// write clears it: that command ran, and the contents are what the commands that ran left).
     pub(super) refused: BTreeSet<(u64, u32, u32)>,

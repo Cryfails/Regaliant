@@ -448,3 +448,143 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
     }
     done
 }
+
+// ---------------------------------------------------------------------------------------------
+// Which transfer gives a stale cell the bytes of a newer home (R18 step 3; not called until the read path of `images.rs` asks it)
+// ---------------------------------------------------------------------------------------------
+
+/// The name a refill of a 32-bit float depth cell is refused by when the device lacks `VK_EXT_depth_range_unrestricted`: Vulkan,
+/// "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the VK_EXT_depth_range_unrestricted
+/// extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as poison". The bytes of a
+/// float depth plane are not known on the CPU (nothing reads GPU memory to decide), so none is proven to lie in [0,1].
+pub(super) const IMAGE_REFILL_DEPTH_RANGE: &str = "image_refill_depth_range";
+/// A depth packing `depth_aspect_texel` does not take (a 24-bit one): no buffer copy of its plane is defined here.
+pub(super) const IMAGE_REFILL_DEPTH_PACKING: &str = "image_refill_depth_packing";
+
+/// What the device gives the transfers: `VK_KHR_maintenance8` (depth-stencil aspects size-compatible with single-component colour
+/// formats for bitwise copies), and `VK_EXT_depth_range_unrestricted`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TransferCaps {
+    pub(super) maintenance8: bool,
+    pub(super) depth_range_unrestricted: bool,
+}
+
+/// How the newest bytes of one cell reach another cell of the same guest span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Transfer {
+    /// `vkCmdCopyImage` between the two cells, outside a rendering instance (Vulkan, "Copying Data Between Images": the formats must be
+    /// size-compatible; the levels "need not have the same index"). Same addressing: the bytes of the guest span are in the same places.
+    Direct,
+    /// The newer cell is written back to the arena (the `guestsync` path) and the stale cell is refilled from it (the `gpudetile` path:
+    /// the detile kernel and `vkCmdCopyBufferToImage`). Bytes move, nothing is converted.
+    ViaArena,
+    /// No defined transfer: the reader is refused by this name.
+    Refuse(&'static str),
+}
+
+/// Whether two layouts put the bytes of a guest span in the same places: the same swizzle mode, level and layer extents, and the same
+/// element size, compressed or not. (A copy between them then moves bytes as the guest memory has them.)
+pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
+    a.sw_mode == b.sw_mode
+        && (a.width, a.height, a.levels, a.volume_depth) == (b.width, b.height, b.levels, b.volume_depth)
+        && old::texel_bytes(a.format) != 0
+        && old::texel_bytes(a.format) == old::texel_bytes(b.format)
+        && is_compressed(a.format) == is_compressed(b.format)
+}
+
+/// Vulkan, "Size Compatibility": colour formats with the same texel block size are size-compatible as long as neither or both are alpha
+/// formats (`A8_UNORM`); an image of one block extent is represented in another at the ratio of the extents; and, "Each depth/stencil format
+/// is only compatible with itself" except the maintenance8 list: 32-bit depth with `R32_{SFLOAT,SINT,UINT}`, 16-bit depth with
+/// `R16_{SFLOAT,UNORM,SNORM,UINT,SINT}`. Block extents here are 4x4 for every compressed format the engine makes and 1x1 for the rest.
+pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) -> bool {
+    let (da, db) = (old::is_depth(a), old::is_depth(b));
+    match (da, db) {
+        (true, true) => a == b,
+        (false, false) => old::texel_bytes(a) != 0 && old::texel_bytes(a) == old::texel_bytes(b) && is_compressed(a) == is_compressed(b),
+        (true, false) | (false, true) => {
+            let (depth, colour) = if da { (a, b) } else { (b, a) };
+            caps.maintenance8
+                && match depth_aspect_texel(depth) {
+                    Some(4) => matches!(colour, vk::Format::R32_SFLOAT | vk::Format::R32_SINT | vk::Format::R32_UINT),
+                    Some(2) => matches!(colour, vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R16_SNORM | vk::Format::R16_UINT | vk::Format::R16_SINT),
+                    _ => false,
+                }
+        }
+    }
+}
+
+/// The transfer that gives a cell of `dst` (format and shape) the newest bytes, which a cell of `src` holds. Direct only where the two
+/// share addressing and their formats are size-compatible; else through the arena, and a refill of a depth cell is refused where Vulkan
+/// leaves the copied values undefined (`IMAGE_REFILL_DEPTH_RANGE`) or no packing is defined (`IMAGE_REFILL_DEPTH_PACKING`). Cost: a few
+/// comparisons, once per stale cell read.
+pub(super) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
+    if same_addressing(src, dst) && size_compatible(src.format, dst.format, caps) {
+        return Transfer::Direct;
+    }
+    if old::is_depth(dst.format) {
+        return match depth_aspect_texel(dst.format) {
+            None => Transfer::Refuse(IMAGE_REFILL_DEPTH_PACKING),
+            Some(4) if !caps.depth_range_unrestricted => Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE),
+            // 16-bit unorm depth lies in [0,1] whatever the bits: the copy cannot write poison.
+            Some(_) => Transfer::ViaArena,
+        };
+    }
+    Transfer::ViaArena
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    fn fam(format: vk::Format, sw_mode: u32, w: u32) -> Family {
+        Family { format, width: w, height: w, volume_depth: None, levels: 1, sw_mode }
+    }
+
+    #[test]
+    fn size_compatible_formats_of_one_addressing_copy_directly_and_the_rest_go_through_the_arena() {
+        let c = TransferCaps::default();
+        let rgba = fam(vk::Format::R8G8B8A8_UNORM, 27, 256);
+        // Same size, other format and numeric type: size-compatible (Vulkan, Size Compatibility).
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R32_UINT, 27, 256), c), Transfer::Direct);
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::B8G8R8A8_SRGB, 27, 256), c), Transfer::Direct);
+        // Another element size, another swizzle mode or another extent: the bytes are not in the same places.
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R16_UINT, 27, 256), c), Transfer::ViaArena);
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R8G8B8A8_UNORM, 24, 256), c), Transfer::ViaArena);
+        assert_eq!(transfer_between(&rgba, &fam(vk::Format::R8G8B8A8_UNORM, 27, 128), c), Transfer::ViaArena);
+        // Compressed and uncompressed formats of one block size differ in block extent: not a direct copy of this engine's.
+        assert_eq!(transfer_between(&fam(vk::Format::BC1_RGBA_UNORM_BLOCK, 27, 256), &fam(vk::Format::R32G32_UINT, 27, 256), c), Transfer::ViaArena);
+        assert_eq!(transfer_between(&fam(vk::Format::BC1_RGBA_UNORM_BLOCK, 27, 256), &fam(vk::Format::BC4_UNORM_BLOCK, 27, 256), c), Transfer::Direct);
+    }
+
+    #[test]
+    fn depth_copies_directly_only_to_itself_or_with_maintenance8_to_the_listed_colour_formats() {
+        let d32 = fam(vk::Format::D32_SFLOAT, 27, 256);
+        let r32 = fam(vk::Format::R32_SFLOAT, 27, 256);
+        let off = TransferCaps::default();
+        let m8 = TransferCaps { maintenance8: true, ..off };
+        assert_eq!(transfer_between(&d32, &d32, off), Transfer::Direct);
+        assert!(!size_compatible(vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D32_SFLOAT, off), "depth formats are compatible only with themselves");
+        assert_eq!(transfer_between(&fam(vk::Format::D32_SFLOAT_S8_UINT, 27, 256), &d32, off), Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE));
+        assert_eq!(transfer_between(&d32, &r32, m8), Transfer::Direct);
+        assert_eq!(transfer_between(&fam(vk::Format::D16_UNORM, 27, 256), &fam(vk::Format::R16_UNORM, 27, 256), m8), Transfer::Direct);
+        assert!(!size_compatible(vk::Format::D32_SFLOAT, vk::Format::R32G32_SFLOAT, m8));
+        assert!(!size_compatible(vk::Format::D16_UNORM, vk::Format::R32_SFLOAT, m8));
+        assert!(!size_compatible(vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, off), "without maintenance8 there is no such copy");
+    }
+
+    #[test]
+    fn a_refill_of_float_depth_without_the_range_extension_is_refused_by_name_and_other_refills_are_not() {
+        let off = TransferCaps::default();
+        let on = TransferCaps { depth_range_unrestricted: true, ..off };
+        let r32 = fam(vk::Format::R32_SFLOAT, 27, 256);
+        let d32 = fam(vk::Format::D32_SFLOAT, 24, 256);
+        assert_eq!(transfer_between(&r32, &d32, off), Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE));
+        assert_eq!(transfer_between(&r32, &d32, on), Transfer::ViaArena);
+        // 16-bit unorm depth lies in [0, 1] whatever the bits.
+        assert_eq!(transfer_between(&fam(vk::Format::R16_UNORM, 27, 256), &fam(vk::Format::D16_UNORM, 24, 256), off), Transfer::ViaArena);
+        // A 24-bit packing is not one the plane copy defines.
+        assert_eq!(transfer_between(&r32, &fam(vk::Format::D24_UNORM_S8_UINT, 24, 256), on), Transfer::Refuse(IMAGE_REFILL_DEPTH_PACKING));
+        // The case that must change nothing: a colour cell refilled from a colour cell of another addressing.
+        assert_eq!(transfer_between(&r32, &fam(vk::Format::R32_SFLOAT, 24, 256), off), Transfer::ViaArena);
+    }
+}

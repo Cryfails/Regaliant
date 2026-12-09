@@ -16,6 +16,11 @@
 //! written, then per partner one test per (level, layer) of the partner inside the written spans' reach (a binary search each;
 //! one test for a target). A repeat of the same write, and any write of a surface with no partner, costs a comparison and a
 //! hash lookup. A read pays one set lookup per (level, layer) asked, and only while the image has subresource marks. GPU: none.
+//!
+//! Homes (R18 step 1). Each distinct write also puts the bytes it reached into the frame's homes table (`ledger/homes.rs`: which
+//! image cell, or the arena, holds the newest bytes of each guest span, by the write clock), one map cut and insert per cell, and
+//! shadows the parked images of other bases over those bytes (a parked image over written memory cannot come back by `Restore`).
+//! A repeat of the frame's last write, with nothing put since, costs the comparison it did before.
 
 use super::*;
 
@@ -205,9 +210,16 @@ impl NativeImages {
     pub(super) fn alias_write_extent(&mut self, base: u64, extent: Extent) {
         let canon = self.canon(base);
         let extent = if canon == base { extent } else { None };
-        if std::mem::replace(&mut self.alias_last, (canon, extent)) == (canon, extent) {
+        let key = (canon, extent);
+        // A repeat is skipped only when the homes table says it is a repeat of this frame's last write with nothing put since:
+        // `alias_last` outlives the frame, and the first write of a frame by the surface that wrote last in the one before
+        // was skipped though the partners made since hold the save's bytes (COVERAGE mem-0016).
+        if std::mem::replace(&mut self.alias_last, key) == key && self.ledger.homes.is_repeat(key) {
             return;
         }
+        let spans = self.put_homes(canon, extent, canon != base);
+        self.ledger.homes.set_last(key);
+        self.shadow_parked_by(canon, &spans);
         let Some(partners) = self.overlap.get(&canon).cloned() else { return };
         let reach = self.surfaces.get(&canon).map_or(Reach::Unknown, |e| e.reach(extent));
         for b in partners {
@@ -231,6 +243,86 @@ impl NativeImages {
                 }
             }
             self.apply_marks(b, marks);
+        }
+    }
+
+    /// Puts the guest bytes a write of `canon` reached into the homes table (`ledger/homes.rs`), at the next stamp of the one write
+    /// clock: per (level, layer) cell where the write names its levels and layers (at most [`CELL_LIMIT`] cells), else the surface's
+    /// whole range as one piece. A surface whose layout gives no bytes (no range or layer stride) has no span to put: counted
+    /// (`WriteHomes::unplaced`) and left to the partner rule. Returns the spans put (sorted, may touch). Cost: one map cut and
+    /// insert per cell, one per write of a surface not written just before.
+    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool) -> Spans {
+        let stamp = super::issue::arena::write_stamp();
+        let Some(e) = self.surfaces.get(&canon) else { return Vec::new() };
+        let (Some((lo, len)), Some(slice)) = (e.range, e.slice) else {
+            self.ledger.homes.unplaced += 1;
+            self.ledger.log_removal(canon, "homes: a write through a surface whose layout gives no bytes has no span to place (COVERAGE mem-0014; the dump counts them)".to_string());
+            return Vec::new();
+        };
+        let whole = |h: &mut WriteHomes, a: u64, b: u64| h.put(a, b, Home::Surface { base: canon }, stamp);
+        let mut spans: Spans = Vec::new();
+        match extent {
+            Some((l0, l1, (first, count))) if slice > 0 && l1.max(l0) < e.levels && first.saturating_add(count.max(1)) <= e.layers => {
+                let (l1, last) = (l1.max(l0), first + count.max(1));
+                if ((l1 - l0 + 1) as usize).saturating_mul((last - first) as usize) <= CELL_LIMIT {
+                    for y in first..last {
+                        for l in l0..=l1 {
+                            if let Some((a, b)) = e.cell_span(l, y) {
+                                self.ledger.homes.put(a, b, Home::Cell { base: canon, level: l, layer: y }, stamp);
+                                spans.push((a, b));
+                            }
+                        }
+                    }
+                } else if let Reach::Spans(reach) = e.reach(extent) {
+                    for (a, b) in reach {
+                        whole(&mut self.ledger.homes, a, b);
+                        spans.push((a, b));
+                    }
+                }
+            }
+            _ => {
+                // A stencil plane's write (the canon is the depth image) lies in the plane's memory; any other write that names no
+                // level reached the surface's range.
+                let (a, b) = if plane { e.stencil.map_or((lo, lo + len), |(sb, sl)| (sb, sb + sl)) } else { (lo, lo + len) };
+                whole(&mut self.ledger.homes, a, b);
+                spans.push((a, b));
+            }
+        }
+        spans
+    }
+
+    /// A recorded buffer, CP, DMA or fill write of `r`: the arena is the newest home of those bytes. The hook is
+    /// `ImageStore::memory_written` (images.rs; one call after R5 has merged). Cost: one map cut and insert per write.
+    pub(super) fn homes_memory_written(&mut self, r: GuestRange) {
+        let stamp = super::issue::arena::write_stamp();
+        self.ledger.homes.put(r.base, r.base.saturating_add(r.len), Home::Arena, stamp);
+    }
+
+    /// A skipped command would have written `r` (through an image's own binding or as a buffer store): nobody the engine can prove
+    /// holds those bytes, and an image made over them is named by the writer that did not run (`read_before_write`). The hook is
+    /// `ImageStore::skipped_wrote` (images.rs; one call after R5 has merged). Cost: as `homes_memory_written`.
+    pub(super) fn homes_skipped_wrote(&mut self, r: GuestRange) {
+        let stamp = super::issue::arena::write_stamp();
+        self.ledger.homes.put(r.base, r.base.saturating_add(r.len), Home::Unknown(hole::READ_BEFORE_WRITE), stamp);
+    }
+
+    /// A write through the surface at `canon` reached `spans`: the parked images (of other bases) whose memory meets them hold
+    /// stale bytes and cannot come back by `Restore`. The same mark `shadow_parked` makes for a buffer write or a recorded fill.
+    /// Parked images of the writer's own base are decided by `reshape_of` (the held image's `wrote`). Cost: nothing while no image is
+    /// parked, else one pass over the parked images per distinct write.
+    fn shadow_parked_by(&mut self, canon: u64, spans: &[(u64, u64)]) {
+        if self.parked.is_empty() || spans.is_empty() {
+            return;
+        }
+        for (b, list) in self.parked.iter_mut() {
+            if *b == canon {
+                continue;
+            }
+            for p in list.iter_mut() {
+                if p.e.range.is_some_and(|(pb, pl)| spans.iter().any(|&(a, e)| pb < e && a < pb.saturating_add(pl))) {
+                    p.shadowed = true;
+                }
+            }
         }
     }
 
@@ -292,7 +384,7 @@ impl NativeImages {
         let me = self.surfaces.get(&base)?;
         let mut cells: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut any = false;
-        for b in self.overlap.get(&base)? {
+        for b in self.overlap.get(&base).map(Vec::as_slice).unwrap_or_default() {
             let Some(p) = self.surfaces.get(b).filter(|p| self.wrote(*b, p)) else { continue };
             any = true;
             match self.reached_by_rows(*b, p) {
@@ -301,6 +393,20 @@ impl NativeImages {
                     Some(c) => cells.extend(c),
                     None => return Some(Marks::Whole),
                 },
+            }
+        }
+        // Bytes a skipped command would have written through an image of its own that the store never made (mem-0127): the homes table
+        // holds them as `Unknown`; an image made over them cannot say what they hold. Only what the table holds this frame.
+        if let Some((rb, rl)) = me.range {
+            for (a, b, h, _) in self.ledger.homes.pieces(rb, rb.saturating_add(rl)) {
+                if !matches!(h, Home::Unknown(_)) {
+                    continue;
+                }
+                any = true;
+                match me.cells_meeting(&[(a, b)]) {
+                    Some(c) => cells.extend(c),
+                    None => return Some(Marks::Whole),
+                }
             }
         }
         any.then_some(Marks::Cells(cells))
@@ -793,6 +899,122 @@ mod tests {
         s.mark_written_levels(a, 0, 0, (1, 1));
         assert!(!s.ledger.cover.contains_key(&(b, 0, 0)));
         assert!(s.ledger.cover.contains_key(&(b, 1, 0)), "a level the write did not reach keeps its cover");
+        done(s);
+    }
+
+    /// The homes table after a write: the pieces over `[lo, hi)`.
+    fn homes_over(s: &NativeImages, lo: u64, hi: u64) -> Vec<(u64, u64, Home, u64)> {
+        s.ledger.homes.pieces(lo, hi)
+    }
+
+    #[test]
+    fn a_write_puts_the_cells_it_reached_in_the_homes_table_in_the_order_of_the_writes() {
+        let (mut s, a, b) = pair();
+        let ea = s.surfaces[&a].cell_span(0, 1).unwrap();
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        let first = homes_over(&s, ea.0, ea.1);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].0, first[0].1, first[0].2), (ea.0, ea.1, Home::Cell { base: a, level: 0, layer: 1 }));
+        // The partner's layer 0 level 0 lies on the same bytes: its write is the newer home of them.
+        s.mark_written_levels(b, 0, 0, (0, 1));
+        let second = homes_over(&s, ea.0, ea.1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].2, Home::Cell { base: b, level: 0, layer: 0 });
+        assert!(second[0].3 > first[0].3, "later in the one write clock");
+        // A level the writes did not reach has no home.
+        let other = s.surfaces[&a].cell_span(1, 1).unwrap();
+        assert!(homes_over(&s, other.0, other.1).is_empty());
+        done(s);
+    }
+
+    #[test]
+    fn a_write_that_names_no_level_puts_the_whole_range_and_a_long_chain_puts_spans() {
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        let (lo, len) = s.surfaces[&A].range.unwrap();
+        s.alias_write_extent(A, None);
+        assert_eq!(homes_over(&s, 0, u64::MAX).iter().map(|p| (p.0, p.1, p.2)).collect::<Vec<_>>(), vec![(lo, lo + len, Home::Surface { base: A })]);
+        done(s);
+        // 4 levels of 100 layers is 400 cells, past the limit: one piece per layer span, not one per cell.
+        let mut t = NativeImages::new();
+        t.surf_insert(A, entry(A, chain(), 4, 100, Made::Texture));
+        t.mark_written_levels(A, 0, 3, (0, 100));
+        let got = homes_over(&t, 0, u64::MAX);
+        assert!(!got.is_empty() && got.len() <= 100, "{}", got.len());
+        assert!(got.iter().all(|p| p.2 == Home::Surface { base: A }));
+        done(t);
+    }
+
+    #[test]
+    fn a_write_through_a_surface_with_no_layout_has_no_span_to_put_and_is_counted() {
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        s.surfaces.get_mut(&A).unwrap().range = None;
+        s.mark_written_levels(A, 0, 0, (0, 1));
+        assert!(s.ledger.homes.is_empty());
+        assert_eq!(s.ledger.homes.unplaced, 1);
+        done(s);
+    }
+
+    #[test]
+    fn a_repeat_of_the_last_write_of_a_frame_puts_nothing_and_a_new_frame_reports_it_again() {
+        let (mut s, a, b) = pair();
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        let puts = s.ledger.homes.puts;
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(s.ledger.homes.puts, puts, "the same write again, nothing between: no new home");
+        assert_eq!(unproven(&s, b, 0, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        // The frame ends (`begin_frame` makes the ledger new), the partner is made again from the save (nothing marked on it), and
+        // the same surface is the first to write in the new frame: it is not a repeat, the partner is marked again (mem-0016).
+        s.ledger = WriteLedger::default();
+        s.surfaces.get_mut(&b).unwrap().alias_holes.clear();
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(unproven(&s, b, 0, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(s.ledger.homes.puts > 0);
+        done(s);
+    }
+
+    #[test]
+    fn a_write_through_another_surface_over_a_parked_image_stops_it_coming_back() {
+        let ask = family_of(&entry(A, chain(), 4, 1, Made::Texture));
+        let held = HeldShape { family: Family { width: 1024, ..ask }, stencil: false, wrote: false, recorded: false };
+        let read = AskedShape { family: ask, stencil: false, plane_of_held: false, write: false };
+        let (mut s, a, b) = pair();
+        let ss = chain().slice_size;
+        let far = A + 64 * ss;
+        for base in [b, far] {
+            s.parked.entry(base).or_default().push(Parked { e: entry(base, chain(), 4, 1, Made::Texture), rows: Rows::default(), shadowed: false });
+        }
+        let facts = |s: &NativeImages, base: u64| s.parked[&base].iter().map(|p| (family_of(&p.e), p.shadowed)).collect::<Vec<_>>();
+        assert_eq!(reshape_of(&held, &read, &facts(&s, b)), Reshape::Restore(0), "before any write the parked image is the memory's");
+        // The writer at A reaches the partner's bytes (its layer 1); the parked image at b lies on them. The one at `far` does not.
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert!(s.parked[&b][0].shadowed);
+        assert!(!s.parked[&far][0].shadowed, "a write elsewhere changes nothing");
+        assert_eq!(reshape_of(&held, &read, &facts(&s, b)), Reshape::Refuse);
+        assert_eq!(reshape_of(&held, &AskedShape { write: true, ..read }, &facts(&s, b)), Reshape::Replace(0));
+        assert_eq!(reshape_of(&held, &read, &facts(&s, far)), Reshape::Restore(0));
+        s.parked.clear();
+        done(s);
+    }
+
+    #[test]
+    fn an_image_made_over_bytes_a_skipped_writer_would_have_written_is_unproven_there_only() {
+        // The writer's image was never made in the store: only the skipped command's span is known (mem-0127).
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 2, Made::Texture));
+        assert_eq!(s.marks_at_creation(A), None, "nothing was skipped over it");
+        let c = s.surfaces[&A].cell_span(1, 1).unwrap();
+        s.homes_skipped_wrote(GuestRange { base: c.0, len: c.1 - c.0 });
+        assert_eq!(s.marks_at_creation(A), Some(Marks::Cells([(1, 1)].into_iter().collect())));
+        // A recorded buffer write after it makes the bytes the arena's again: nothing is taken.
+        s.homes_memory_written(GuestRange { base: c.0, len: c.1 - c.0 });
+        assert_eq!(s.marks_at_creation(A), None);
+        // A span beside the image names nothing of it.
+        let end = s.surfaces[&A].range.map(|(b, l)| b + l).unwrap();
+        s.homes_skipped_wrote(GuestRange { base: end, len: 0x1000 });
+        assert_eq!(s.marks_at_creation(A), None);
         done(s);
     }
 }

@@ -753,6 +753,11 @@ impl Reader {
             self.skips.note(name::COPY_DATA_PQ_EXE_STATUS);
             return;
         }
+        // PAL `ME_COPY_DATA_count_sel_enum` 1 (64 bits) with `ME_COPY_DATA_dst_sel_enum` 0 (a memory mapped register): no register-pair form is defined.
+        if wide && dst == 0 {
+            self.skips.note(name::COPY_DATA_WIDE_REGISTER);
+            return;
+        }
         if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
             self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
             return;
@@ -1215,6 +1220,8 @@ impl Reader {
         let index = a(1) as i32;
         let arg = addr64(a(3), a(4)) as i64;
         self.counts.flips += 1;
+        // The mode word (a(2)) is read by no one and no source defines its values: on record once per distinct value (a census note, no refusal).
+        self.skips.note_once(name::FLIP_MODE_UNREAD, a(2));
         let host = self.host.clone();
         // L4: the flip's picture is copied in the batch this flip closes (nothing without a live engine and a present worker).
         let ticket = match &self.live {

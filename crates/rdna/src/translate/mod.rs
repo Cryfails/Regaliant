@@ -5978,6 +5978,13 @@ fn translate_one(tr: &mut T, ins: &Inst) -> R<()> {
         Enc::Mimg => mem::image(tr, ins),
         Enc::Exp => mem::export(tr, ins),
         Enc::Ds => mem::ds(tr, ins),
+        // RDNA 2 ISA, section 13.8.1 (FLAT fields): "LDS: 0 = normal, 1 = transfer data between LDS and memory instead of VGPRs and memory". The
+        // translation moves the data to and from VGPRs, so the LDS form is a named refusal, never read as the plain access. One bit test per
+        // instruction at translation; nothing in the shader.
+        Enc::Global if crate::bits(ins.w0, 13, 1) != 0 => {
+            tr.warn(format!("{:#x}: {} with the LDS bit (data goes to LDS, not VGPRs) unsupported", ins.pc, ins.name().unwrap_or("global")));
+            Ok(())
+        }
         Enc::Global => mem::global(tr, ins),
         Enc::Flat | Enc::Scratch => {
             tr.warn(format!("{:#x}: {} unsupported", ins.pc, ins.name().unwrap_or("flat/scratch")));
@@ -8469,5 +8476,250 @@ mod tests {
         let Some(words) = crate::title_words("count_kernel") else { return };
         let code = crate::decode_program(&words).unwrap();
         assert!(lane0_elections(&code, &cs_spec([8, 8, 1])).is_empty());
+    }
+
+    // ---- Coverage round R3: translation rules of the global form, the cache-policy bits, the wave64 lane read and the layout refusals ----
+
+    fn r3_op(t: &[(u16, &str)], name: &str) -> u32 {
+        t.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("{name}")).0 as u32
+    }
+
+    /// Opcodes of one kind in a SPIR-V module (OpFunctionCall is 57: the refusal ring's one function is called at each site).
+    fn r3_count(spirv: &[u32], opcode: u32) -> usize {
+        let (mut i, mut n) = (5, 0);
+        while i < spirv.len() {
+            n += usize::from(spirv[i] & 0xFFFF == opcode);
+            i += ((spirv[i] >> 16) as usize).max(1);
+        }
+        n
+    }
+
+    /// `s_load_dwordx4 s[48:51], s[0:1], 0x8` and, when `known`, `v_mov_b32 v1, 0`, then `load` (a GLOBAL/FLAT/SCRATCH instruction of two words)
+    /// and s_endpgm: the translation of it as a compute stage of the plain layout (`bindless`, `addresses`: the fixed layout with the ring).
+    fn r3_translate_global(known: bool, load: [u32; 2], bindless: bool, addresses: bool) -> (Plan, R<Output>) {
+        let mut words = vec![0xf408_0c00, 0xfa00_0008];
+        if known {
+            words.push(0x7e00_0000 | 1 << 17 | r3_op(crate::tables::VOP1, "v_mov_b32") << 9 | 128);
+        }
+        words.extend_from_slice(&load);
+        words.push(0xbf81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.bindless = bindless;
+        spec.addresses = addresses;
+        spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Global { ResSpec::Global } else { ResSpec::Buffer { format: 0, dst_sel: 0xFAC } }).collect();
+        let out = translate(&code, &plan, &spec);
+        (plan, out)
+    }
+
+    /// Row isa-1166 (RDNA 2 ISA 13.8.1, Table 102, the FLAT fields): of a `global_load_dword v1, v1, s48 offset:12` every field the 9205 programs of the
+    /// game's files use is handled: SEG 2 with the SGPR base SADDR, the signed 12-bit OFFSET, and GLC, SLC and DLC (cache-policy bits: the loaded value
+    /// is the one the memory holds, so the module is the same with and without them; a global atomic's GLC returns the old value, see the MUBUF test
+    /// below). The other values are named refusals: LDS = 1 (the data goes to LDS), SADDR NULL or exec_hi (a 64-bit VGPR address: 0 programs in
+    /// 20,879), the ADDTID forms, SEG 0 (FLAT) and SEG 1 (SCRATCH): 0 programs. Per frame: no cost beyond the access itself (the bits are read at
+    /// translation).
+    #[test]
+    fn a_global_access_translates_by_its_fields_and_refuses_the_values_it_has_no_form_for() {
+        let plain = [0xdc30_800c, 0x0130_0001];
+        let ok = |load: [u32; 2]| {
+            let out = r3_translate_global(true, load, false, false).1.unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        let warns = |known: bool, load: [u32; 2], what: &str| {
+            let w = r3_translate_global(known, load, false, false).1.unwrap().warnings;
+            assert!(w.iter().any(|m| m.contains(what)), "{what}: {w:?}");
+        };
+        let base = ok(plain);
+        // DLC (bit 12), GLC (16) and SLC (17): the module does not change.
+        assert_eq!(ok([plain[0] | 1 << 12 | 1 << 16 | 1 << 17, plain[1]]), base);
+        // The signed OFFSET is a field of the access: -4 (0xffc) is another module.
+        assert_ne!(ok([plain[0] & !0xfff | 0xffc, plain[1]]), base);
+        // LDS = 1; the ADDTID form; SADDR NULL (0x7d: a 64-bit VGPR address); FLAT and SCRATCH.
+        warns(true, [plain[0] | 1 << 13, plain[1]], "LDS bit");
+        warns(true, [0xdc00_800c | r3_op(crate::tables::GLOBAL, "global_load_dword_addtid") << 18, plain[1]], "unsupported");
+        warns(true, [plain[0], 0x017d_0001], "64-bit VGPR address");
+        let flat = 0xdc00_000c | r3_op(crate::tables::FLAT, "flat_load_dword") << 18;
+        warns(true, [flat, 0x0600_0007], "unsupported");
+        let scratch = 0xdc00_4000 | r3_op(crate::tables::SCRATCH, "scratch_load_dword") << 18;
+        warns(true, [scratch, 0x0600_0007], "unsupported");
+    }
+
+    /// Row proof-0207 (MUBUF GLC, SLC, DLC): the cache-policy bits of a buffer load change no value (RDNA 2 ISA 13.7, MUBUF fields: GLC "globally
+    /// coherent (bypass L0 cache) or for atomics, return pre-op value to VGPR", SLC "system level coherent, used in conjunction with DLC to determine
+    /// L2 cache policies"), and coherence between waves of a Vulkan shader is made by barriers and the memory model, not by a cache bit: the load
+    /// module is the same with and without the three bits. The one value they carry is an atomic's GLC: with it the old value goes to the VGPR, without
+    /// it the instruction returns nothing, so the modules differ. Per frame: no cost (read at translation).
+    #[test]
+    fn the_cache_policy_bits_of_a_buffer_load_change_nothing_and_an_atomics_glc_returns_the_old_value() {
+        use crate::tables::MUBUF;
+        // s_mov_b32 s7, <word 3>; s_mov_b32 s6, 16; s_mov_b32 s4, 0; s_mov_b32 s5, 0; <mubuf>; s_waitcnt; s_endpgm.
+        let make = |name: &str, bits: u32| {
+            let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (r3_op(MUBUF, name) << 18) | (1 << 12) | bits, 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[4].base_name(), Some(name));
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        // GLC bit 14, DLC bit 15, SLC bit 17.
+        let bits = 1 << 14 | 1 << 15 | 1 << 17;
+        assert_eq!(make("buffer_load_dword", 0), make("buffer_load_dword", bits));
+        assert_eq!(make("buffer_load_dwordx4", 0), make("buffer_load_dwordx4", bits));
+        assert_ne!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 14));
+        // SLC and DLC alone leave an atomic as it is.
+        assert_eq!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 15 | 1 << 17));
+    }
+
+    /// Row proof-0099: a wave64 program's lane read (`v_readlane_b32` with a lane the code does not fix) in a pixel stage reads within the
+    /// 32-lane subgroup the card runs it in: Vulkan gives a subgroup operation only the invocations of the subgroup (spec, "Subgroups"; the subgroup
+    /// size is the device's), so a lane above 31 of a 64-lane wave is no invocation here, and the stage is refused by name
+    /// (`wave64 lane read within the 32-lane subgroup`). The same program in a wave32 stage reads its lane and says nothing. (The compute and the
+    /// subgroup-wave forms exchange through workgroup memory or are subgroup waves: `subgroup_waves`.)
+    #[test]
+    fn a_wave64_pixel_stage_refuses_a_lane_read_it_cannot_make_in_its_subgroup() {
+        // v_readlane_b32 s8, v0, s4; s_endpgm.
+        let words = [0xd500_0000 | r3_op(crate::tables::VOP3, "v_readlane_b32_e64") << 16 | 8, 0x100 | 4 << 9, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        assert_eq!(code[0].base_name(), Some("v_readlane_b32"));
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let run = |wave64: bool, stage: Stage| {
+            let mut spec = ps_spec(&[]);
+            spec.stage = stage;
+            spec.wave64 = wave64;
+            translate(&code, &plan, &spec).unwrap().warnings
+        };
+        let refused = |w: &[String]| w.iter().any(|m| m.contains("wave64 lane read within the 32-lane subgroup"));
+        assert!(refused(&run(true, Stage::Fragment)));
+        assert!(!refused(&run(false, Stage::Fragment)));
+    }
+
+    /// Rows proof-0197 and proof-0199: a GPU-resolved stage (`Spec::gpu_loads`, `gpu_res`) needs the device addresses (`Spec::addresses`) and reads a
+    /// buffer it does not write (a V#: not a global base, not an image); a batched pixel stage whose own input is the batch varying's location is
+    /// refused (the runtime prepares that pair unbatched). Each is a named `Err`, and the neighbouring value of each (addresses on, a read-only
+    /// buffer, another input location) is not refused.
+    #[test]
+    fn a_gpu_resolved_stage_and_a_batched_pixel_stage_are_refused_by_name_for_what_they_cannot_hold() {
+        let message = |r: R<Output>| r.err().unwrap_or_default();
+        let code = crate::decode_program(&[0xf408_0c00, 0xfa00_0008, 0x7e02_0280, 0xdc30_800c, 0x0130_0001, 0xbf81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Global]);
+        let mut spec = cs_spec([64, 1, 1]);
+        spec.gpu_loads = 1;
+        assert!(message(translate(&code, &plan, &spec)).contains("GPU-resolved chains need device addresses"));
+        // With the addresses, a resource that is not a read-only buffer (a global base) is refused.
+        spec.addresses = true;
+        spec.gpu_loads = 0;
+        spec.gpu_res = 1;
+        assert!(message(translate(&code, &plan, &spec)).contains("GPU-resolved resource 0 is not a read-only buffer"));
+        // A batched pixel stage that reads the batch varying's location (BATCH_VARYING) as its own input.
+        let ps = crate::decode_program(&[0xbf81_0000]).unwrap();
+        let ps_plan = crate::analysis::analyze(&ps, 2, 0);
+        let batched = |param: u32| {
+            let mut spec = ps_spec(&[(param as u8, false)]);
+            spec.batched = true;
+            message(translate(&ps, &ps_plan, &spec))
+        };
+        assert!(batched(BATCH_VARYING).contains("a batched pixel stage reads parameter"));
+        assert!(!batched(0).contains("a batched pixel stage reads parameter"));
+    }
+
+    /// Row proof-0198: the fixed layout (`Spec::bindless`) has no form for a batched translation or for a written buffer's marks (and, in
+    /// `the_fixed_layout_reads_the_sgpr_data_by_address_and_refuses_a_descriptor_buffer`, a buffer with no device address): each is the named
+    /// `layout_fixed_unsupported:<why>`, and the same stage of the plain layout is not refused.
+    #[test]
+    fn the_fixed_layout_refuses_a_batched_translation_and_marks_by_name() {
+        let code = crate::decode_program(&[0xBF81_0000]).unwrap();
+        let mut plan = crate::analysis::analyze(&code, 4, 0);
+        let mut fixed = cs_spec([64, 1, 1]);
+        fixed.bindless = true;
+        fixed.batched = true;
+        assert_eq!(translate(&code, &plan, &fixed).err().as_deref(), Some("layout_fixed_unsupported:batched"));
+        let mut plain = cs_spec([64, 1, 1]);
+        plain.batched = true;
+        assert!(!translate(&code, &plan, &plain).err().unwrap_or_default().contains("layout_fixed_unsupported"));
+        // A written buffer with write marks.
+        plan.resources.push(crate::analysis::Resource {
+            kind: ResKind::Buffer,
+            dwords: Vec::new(),
+            written: true,
+            read: false,
+            formatted: false,
+            atomic: false,
+            table: None,
+            extent: None,
+            proven_extent: None,
+            proven_index: 0,
+            proven_voffset: 0,
+            proven_soffset: 0,
+            scalar: false,
+        });
+        let mut marks = cs_spec([64, 1, 1]);
+        marks.bindless = true;
+        marks.write_marks = true;
+        assert_eq!(translate(&code, &plan, &marks).err().as_deref(), Some("layout_fixed_unsupported:marks"));
+    }
+
+    /// Row proof-0162 (and the fixed-layout rule behind it, `global_ring_of_form`): a global pointer whose accesses the analysis could not bound
+    /// (`unproven_global`) is read and written by address in the fixed layout with the refusal ring: each access is a call of the module's refusal
+    /// function for a lane outside the extent the CPU binds (`CODE_GLOBAL_OUT_OF_EXTENT`, compare and branch per access, one append for a lane that
+    /// fails). A pointer the code bounds (v1 = 0) has no ring; neither has the plain layout or a layout with no device addresses.
+    #[test]
+    fn an_unbounded_global_pointer_in_the_fixed_layout_names_a_lane_outside_its_extent() {
+        let load = [0xdc30_800c, 0x0130_0001];
+        let calls = |known: bool, bindless: bool, addresses: bool| {
+            let (plan, out) = r3_translate_global(known, load, bindless, addresses);
+            assert_eq!(unproven_global(&plan.resources[0]), !known);
+            assert_eq!(global_ring_of_form(&plan, &{ let mut s = cs_spec([64, 1, 1]); s.addresses = addresses; s }, bindless), !known && bindless && addresses);
+            out.map(|o| r3_count(&o.spirv, 57))
+        };
+        assert!(calls(false, true, true).unwrap() > 0, "a call at the unproven access");
+        assert_eq!(calls(true, true, true), Ok(0), "proven by the code: no ring");
+        assert_eq!(calls(false, false, false), Ok(0), "the plain layout has no ring");
+        // The fixed layout without device addresses has no form for a global base at all: the named refusal.
+        assert_eq!(calls(false, true, false), Err("layout_fixed_unsupported:buffer_descriptor".to_string()));
+    }
+
+    /// Rows proof-0160 and proof-0161: an image table (an `ImageTable` resource: `s_load_dwordx8` at a run-time offset) in the fixed layout names a
+    /// lane whose index is at or past `IMAGE_TABLE_LEN` (`CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE`: one compare and a branch per access) and a lane
+    /// whose entry holds the null slot (`CODE_IMAGE_TABLE_ENTRY`): the module has calls of the refusal function that the plain layout's has not.
+    #[test]
+    fn an_image_table_in_the_fixed_layout_names_an_index_past_the_table_and_an_empty_entry() {
+        use crate::tables::{MIMG, MUBUF, SOP2};
+        // s_and_b32 s2, s2, 3; s_lshl_b32 s2, s2, 5; s_load_dwordx8 s[8:15], s[0:1], s2; s_waitcnt; image_load v[4:7], v[0:2], s[8:15];
+        // buffer_store_dwordx4 v[4:7], v0, s[4:7]; s_endpgm.
+        let words = [
+            (0b10 << 30) | (r3_op(SOP2, "s_and_b32") << 23) | (2 << 16) | ((128 + 3) << 8) | 2,
+            (0b10 << 30) | (r3_op(SOP2, "s_lshl_b32") << 23) | (2 << 16) | ((128 + 5) << 8) | 2,
+            0xf40c_0200,
+            0x0400_0000,
+            0xbf8c_c07f,
+            (0x3C << 26) | (r3_op(MIMG, "image_load") << 18) | (0xF << 8) | (1 << 3),
+            4 << 8 | 2 << 16,
+            (0x38 << 26) | (r3_op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 1 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_opts(&code, 8, 0, false);
+        assert_eq!(plan.resources.iter().map(|r| r.kind).collect::<Vec<_>>(), vec![ResKind::Global, ResKind::ImageTable, ResKind::Buffer]);
+        let make = |bindless: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 8;
+            spec.bindless = bindless;
+            spec.addresses = bindless;
+            spec.resources = vec![ResSpec::Global, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            translate(&code, &plan, &spec)
+        };
+        let fixed = make(true).unwrap();
+        assert!(r3_count(&fixed.spirv, 57) >= 2, "an index site and an entry site: {}", r3_count(&fixed.spirv, 57));
+        // (The plain layout has no ring: its module, where it is made, has no call of the refusal function.)
+        if let Ok(plain) = make(false) {
+            assert_eq!(r3_count(&plain.spirv, 57), 0);
+        }
     }
 }

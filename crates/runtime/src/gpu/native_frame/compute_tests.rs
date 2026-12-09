@@ -521,19 +521,40 @@ fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by
 #[test]
 fn cs_a_direct_dispatch_is_recorded_with_its_user_data_start_and_wave_size() {
     let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
-    let mut r = regs();
-    r.set(Space::Sh, REG_START_X + 1, 5);
+    let r = regs();
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r), Verdict::Done);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], INITIATOR_W32), PROG, &r), Verdict::Done);
     let rec = c.recorded.lock();
-    // RSRC2 says 2 user dwords.
-    assert_eq!(rec[0], ([3, 2, 1], [0, 5, 0], vec![0xAAAA, 0xBBBB], 2, true));
+    // RSRC2 says 2 user dwords; COMPUTE_START is zero (a nonzero start is refused: `dispatch_start_offset_unproven`).
+    assert_eq!(rec[0], ([3, 2, 1], [0, 0, 0], vec![0xAAAA, 0xBBBB], 2, true));
     assert!(!rec[1].4, "CS_W32_EN set: not wave64");
     // The write is declared to the memory contract at the tick the recorder returned: only for the buffer it stores to.
     let mem = c.mem.lock();
     let w = &mem.writes;
     assert_eq!(w.len(), 2);
     assert_eq!(w[0], (0x50, Tick(7), GuestRange { base: 0x2000, len: 64 }));
+}
+
+#[test]
+fn cs_a_direct_dispatch_with_a_nonzero_start_is_refused_by_name_for_every_field_and_value() {
+    // Each of COMPUTE_START_X, Y and Z alone, a small and a full-width value, and all three at once: refused by name, nothing recorded,
+    // no write declared to the memory contract. The same packet with START zero is recorded (nothing else changed).
+    let cases: [[u32; 3]; 7] = [[1, 0, 0], [0, 5, 0], [0, 0, 7], [0xFFFF_FFFF, 0, 0], [0, 0xFFFF_FFFF, 0], [0, 0, 0xFFFF_FFFF], [2, 3, 4]];
+    for start in cases {
+        for initiator in [0, INITIATOR_W32, INITIATOR_USE_THREAD_DIMENSIONS] {
+            let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
+            let mut r = regs();
+            for k in 0..3 {
+                r.set(Space::Sh, REG_START_X + k, start[k as usize]);
+            }
+            assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], initiator), PROG, &r), Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN), "{start:?} {initiator:#x}");
+            assert!(c.recorded.lock().is_empty());
+            assert!(c.mem.lock().writes.is_empty());
+        }
+    }
+    let mut c = consumer(Some(program(vec![buffer(0, false), buffer(1, true)])), Box::new(Resolves), 0);
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &regs()), Verdict::Done);
+    assert_eq!(c.recorded.lock().len(), 1);
 }
 
 #[test]
@@ -1352,6 +1373,33 @@ mod seam_consumer {
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([2, 3, 1]));
         assert_eq!(t.dispatch(&direct_packet([0, 1, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
+    }
+
+    #[test]
+    fn a_direct_dispatch_with_a_nonzero_start_is_refused_by_name_and_launches_nothing() {
+        let p = hash_of(&READER);
+        // Every field alone, small and full-width values, all three together, and thread dimensions: refused, no launch recorded.
+        let cases: [[u32; 3]; 7] = [[1, 0, 0], [0, 5, 0], [0, 0, 7], [0xFFFF_FFFF, 0, 0], [0, 0xFFFF_FFFF, 0], [0, 0, 0xFFFF_FFFF], [2, 3, 4]];
+        for start in cases {
+            for initiator in [0, INITIATOR_USE_THREAD_DIMENSIONS] {
+                let mut t = rig(vec![]);
+                let mut r = regs_for(READER_AT, TABLE);
+                for k in 0..3 {
+                    r.set(Space::Sh, REG_START_X + k, start[k as usize]);
+                }
+                assert_eq!(t.dispatch(&direct_packet([4, 3, 1], initiator), p, &r), Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN), "{start:?}");
+                assert!(t.gpu.lock().runs.is_empty());
+            }
+        }
+        // Must change nothing: START zero launches as before, and an indirect dispatch with a start keeps its own refusal.
+        let mut t = rig(vec![]);
+        t.ring = 0x9000;
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
+        let indirect = DispatchPacket { groups: None, indirect: Some(GuestRange { base: ARGS, len: 12 }), initiator: 0, predicated: false };
+        let mut r = regs_for(READER_AT, TABLE);
+        r.set(Space::Sh, REG_START_X, 2);
+        assert_eq!(t.dispatch(&indirect, p, &r), Verdict::Skip(refusal::INDIRECT_DISPATCH_START_OFFSET));
     }
 
     #[test]

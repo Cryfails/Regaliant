@@ -186,8 +186,19 @@ pub mod refusal {
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0): Vulkan has no indirect form of vkCmdDispatchBase, so
     /// the launch cannot be made without reading the arguments (a translator workgroup-base contract is the part that clears it).
     pub const INDIRECT_DISPATCH_START_OFFSET: &str = "indirect_dispatch_start_offset";
+    /// A direct dispatch with a nonzero COMPUTE_START_X/Y/Z (sh 0xB810, 0xB814, 0xB818 in the Linux register header, which gives the
+    /// field and no more). No primary source in hand defines how START enters the thread-group id (whether the shader's
+    /// WorkgroupId / global invocation id carry it), so the dispatch is not launched by a guess. A launch needs both that definition
+    /// and compute shader objects made with `VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT` (VK_EXT_shader_object: "specifies that a
+    /// shader can be used with vkCmdDispatchBase"; the engine makes them without it). Not reached by any saved frame.
+    pub const DISPATCH_START_OFFSET_UNPROVEN: &str = "dispatch_start_offset_unproven";
     /// A SET_BASE the reader does not decode came since the last one that set the base this dispatch reads (`reader.rs`).
     pub const SET_BASE_UNKNOWN: &str = "set_base_unknown";
+}
+
+/// COMPUTE_START_X/Y/Z as the registers hold them (three words).
+fn start_of(regs: &Regs) -> [u32; 3] {
+    [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)]
 }
 
 /// How many entries an image table has, from its base's bytes (a V#'s range check, or the length the analysis proved for a
@@ -972,6 +983,11 @@ impl ComputeConsumer {
         if prog.bindings.iter().any(|b| b.kind == BindKind::Image) {
             return Err(Verdict::Skip(hole::IMAGE_CONTENTS_UNPROVEN));
         }
+        // One compare of three words per dispatch (`refusal::DISPATCH_START_OFFSET_UNPROVEN`); a direct launch only, an indirect one is
+        // the arguments' (this consumer reads them in `groups`).
+        if d.indirect.is_none() && start_of(regs) != [0, 0, 0] {
+            return Err(Verdict::Skip(refusal::DISPATCH_START_OFFSET_UNPROVEN));
+        }
         let groups = self.groups(d, local)?;
         let mut resolved = Vec::with_capacity(prog.bindings.len());
         for b in &prog.bindings {
@@ -982,7 +998,7 @@ impl ComputeConsumer {
             return Ok(());
         }
         let user_data: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
-        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        let start = start_of(regs);
         let tick = self
             .recorder
             .record(&Recording { at, program: &prog, id, user_data: &user_data, bindings: &resolved, groups, start })
@@ -2028,13 +2044,14 @@ impl SeamCompute {
         // The launch: direct groups, or the arguments. Arguments the device cannot use as they are (thread
         // dimensions, a start offset) are read as guest words: the CPU view, or what the walk read back of a
         // range a shader wrote.
-        let start = [regs.get(Space::Sh, REG_START_X), regs.get(Space::Sh, REG_START_X + 1), regs.get(Space::Sh, REG_START_X + 2)];
+        let start = start_of(regs);
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
         // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
         let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
         let mut groups = match (d.groups, d.indirect) {
+            (Some(_), None) if start != [0, 0, 0] => return Err(Why::new(refusal::DISPATCH_START_OFFSET_UNPROVEN)),
             (Some(g), None) => g,
             (None, Some(r)) => {
                 // An image's bytes the arguments lie in are put in the arena first (the args job reads them there).

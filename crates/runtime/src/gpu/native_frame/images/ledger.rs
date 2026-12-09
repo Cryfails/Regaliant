@@ -479,6 +479,18 @@ pub(super) fn reshape_of(held: &HeldShape, ask: &AskedShape, parked: &[(Family, 
     }
 }
 
+/// The name a read of memory a command wrote through another shape (`Reshape::Refuse`) is refused by. A native engine moves the bytes
+/// between the two images by the transfer `upload::transfer_between` decides (a direct copy, or a write back and a refill through the
+/// arena); a transfer Vulkan leaves undefined here is refused by its own name (`image_refill_depth_range`, `image_refill_depth_packing`),
+/// and where a transfer is decided but not yet made the read stays `surface_alias_mismatch` (R18 steps 2 to 4 make it). Cost: a few
+/// comparisons, once per refused read.
+pub(super) fn reshape_refusal(held: &Family, ask: &Family, caps: TransferCaps) -> &'static str {
+    match transfer_between(held, ask, caps) {
+        Transfer::Refuse(n) => n,
+        Transfer::Direct | Transfer::ViaArena => name::SURFACE_ALIAS,
+    }
+}
+
 /// Whether the held shape's latest writers ran (`HeldShape::recorded`): a recorded write or a native image, with no refused
 /// or skipped writer since (a recorded write clears the ledger's refused rows).
 pub(super) fn held_recorded(recorded_rows: bool, native_made: bool, refused_rows: bool) -> bool {
@@ -616,6 +628,13 @@ impl NativeImages {
         any_level(&self.ledger.attempted, base) || e.native_made || e.prior_shape_wrote
     }
 
+    /// What the device offers the transfers between images: the device's own report (Vulkan features and extensions it enabled), or the
+    /// report a test gave. `VK_EXT_depth_range_unrestricted` as the device enabled it; `VK_KHR_maintenance8` is not enabled, so a depth
+    /// cell is never copied to a colour cell directly (the buffer route is used). Cost: one field read.
+    pub(super) fn transfer_caps(&self) -> TransferCaps {
+        self.transfer_caps.unwrap_or_else(|| TransferCaps::of_device(crate::gpu::vk::ctx().direct.as_ref().is_some_and(|d| d.capabilities.depth_range_unrestricted)))
+    }
+
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.
     pub(super) fn reshape_facts(&self, base: u64) -> Option<(HeldShape, Vec<(Family, bool)>)> {
         let e = self.surfaces.get(&base)?;
@@ -661,9 +680,7 @@ impl NativeImages {
         let Some((held, parked)) = self.reshape_facts(base) else { return Ok(None) };
         match reshape_of(&held, ask, &parked) {
             Reshape::Keep => Ok(None),
-            Reshape::Refuse => {
-                Err(name::SURFACE_ALIAS)
-            }
+            Reshape::Refuse => Err(reshape_refusal(&held.family, &ask.family, self.transfer_caps())),
             Reshape::Restore(i) => {
                 let p = self.parked.get_mut(&base).map(|v| v.remove(i)).ok_or(name::SURFACE_ALIAS)?;
                 self.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());

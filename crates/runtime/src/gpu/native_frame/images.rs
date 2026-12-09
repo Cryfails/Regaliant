@@ -566,6 +566,9 @@ pub struct NativeImages {
     readers: std::cell::RefCell<Vec<(u64, u64)>>,
     /// This frame's syncs of image bytes into the arena (`guestsync`): images, layers, guest bytes written.
     syncs: [u64; 3],
+    /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
+    /// with a made-up device report.
+    transfer_caps: Option<TransferCaps>,
 }
 
 impl Default for NativeImages {
@@ -809,7 +812,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3], transfer_caps: None }
     }
 
 
@@ -1139,12 +1142,14 @@ impl ImageStore for NativeImages {
         }
         // A skipped draw's target write is the image's own write, not a buffer write over its memory.
         self.void_memory(r, !image);
+        self.homes_skipped_wrote(r);
     }
 
     fn memory_written(&mut self, r: GuestRange) {
         // A recorded write after a skipped one makes the bytes its own.
         self.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
+        self.homes_memory_written(r);
     }
 
     fn memory_write_unknown(&mut self) {
@@ -1426,7 +1431,8 @@ impl ImageStore for NativeImages {
             let Some((held, parked)) = self.reshape_facts(t.base) else { return Vec::new() };
             let ask = AskedShape { family: family_of_spec(&s), stencil: old::aspects(s.format).contains(vk::ImageAspectFlags::STENCIL), plane_of_held, write };
             return match reshape_of(&held, &ask, &parked) {
-                Reshape::Refuse | Reshape::Keep => vec![name::SURFACE_ALIAS],
+                Reshape::Refuse => vec![reshape_refusal(&held.family, &ask.family, self.transfer_caps())],
+                Reshape::Keep => vec![name::SURFACE_ALIAS],
                 _ => Vec::new(),
             };
         }

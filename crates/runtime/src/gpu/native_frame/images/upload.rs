@@ -450,7 +450,7 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
 }
 
 // ---------------------------------------------------------------------------------------------
-// Which transfer gives a stale cell the bytes of a newer home (R18 step 3; not called until the read path of `images.rs` asks it)
+// Which transfer gives a stale cell the bytes of a newer home (R18 step 3; asked by `ledger::reshape_refusal` where a read of another shape's bytes is refused, steps 2 to 4 make the transfer)
 // ---------------------------------------------------------------------------------------------
 
 /// The name a refill of a 32-bit float depth cell is refused by when the device lacks `VK_EXT_depth_range_unrestricted`: Vulkan,
@@ -467,6 +467,15 @@ pub(super) const IMAGE_REFILL_DEPTH_PACKING: &str = "image_refill_depth_packing"
 pub(super) struct TransferCaps {
     pub(super) maintenance8: bool,
     pub(super) depth_range_unrestricted: bool,
+}
+
+impl TransferCaps {
+    /// What a device that reports `depth_range_unrestricted` (`VK_EXT_depth_range_unrestricted` enabled) offers the transfers. Nothing is
+    /// keyed to a card, a vendor or a driver: only the report. `VK_KHR_maintenance8` is not enabled by the device, so it is not offered
+    /// (the fallback is the buffer route of `ViaArena`).
+    pub(super) fn of_device(depth_range_unrestricted: bool) -> TransferCaps {
+        TransferCaps { maintenance8: false, depth_range_unrestricted }
+    }
 }
 
 /// How the newest bytes of one cell reach another cell of the same guest span.

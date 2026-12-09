@@ -838,3 +838,36 @@ fn r5_a_2d_t_sharp_in_both_forms_is_refused_by_name() {
         assert_eq!(texture_spec_view(&good(), false, both, storage).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER, "storage {storage}");
     }
 }
+
+/// desc-0003 (BASE_ADDRESS 0), desc-0023, desc-0025, desc-0026 (w2 gap bits 13:12, 29:28, 30), desc-0044 (BC_SWIZZLE any nonzero value, 1..7),
+/// desc-0061, desc-0062, desc-0064 (w5 bits 23, 24, 26), desc-0069 (w6 bit 10, also with COMPRESSION_EN), desc-0070 (w6 bits 14:11).
+#[test]
+fn r5_each_gap_and_reserved_bit_refuses_by_its_own_name() {
+    assert_eq!(texture_spec(&with(0, 0)).unwrap_err(), name::TEXTURE_BASE);
+    let f = |i: usize, bit: u32| unread_field(&with(i, good()[i] | (1 << bit))).map(|x| x.0);
+    for b in [12, 13] {
+        assert_eq!(f(2, b), Some("width_hi_gap"), "w2 bit {b}");
+    }
+    for b in [28, 29] {
+        assert_eq!(f(2, b), Some("height_hi_gap"), "w2 bit {b}");
+    }
+    assert_eq!(f(2, 30), Some("w2_bit30"));
+    for v in 1..8u32 {
+        assert_eq!(unread_field(&with(3, good()[3] | (v << 25))).map(|x| x.0), Some("bc_swizzle"), "BC_SWIZZLE {v}");
+    }
+    for b in [23, 24, 26] {
+        assert_eq!(f(5, b), Some("w5_upper"), "w5 bit {b}");
+    }
+    // w6 bit 10 and 14:11, with and without the compression enable.
+    for dcc in [0, DCC_ENABLE] {
+        for b in 10..15 {
+            let mut w = good();
+            w[6] = dcc | (1 << b);
+            assert_eq!(unread_field(&w).map(|x| x.0), Some("w6"), "w6 bit {b} dcc {dcc:#x}");
+            assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_WORDS);
+        }
+    }
+    // Must change nothing: the bits the decode reads (the counter bank, perf_mod, LOD_HDW_CNT_EN) stay accepted.
+    assert!(texture_spec(&with(6, 0x3ff)).is_ok());
+    assert!(texture_spec(&with(5, (7 << 20) | (1 << 25))).is_ok());
+}

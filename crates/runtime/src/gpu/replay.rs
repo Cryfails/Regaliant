@@ -1280,6 +1280,10 @@ const GIMG_CAP: u64 = u64::MAX;
 struct GimgRead {
     images: Vec<super::native_frame::savefmt::SavedTexels>,
     refused: Vec<(&'static str, u64, String)>,
+    /// One entry a record of `images`: the `src` bits of a block-compressed record's levels (`Images::read_back_cached`).
+    srcs: Vec<Option<u64>>,
+    /// One entry a record of `images`: when the old core last changed its image (`Images::read_back_cached`, `plan_gimg`'s rule).
+    gens: Vec<crate::gpu::images::RecGen>,
     /// The surfaces the device held as plain guest memory at the hold (`Images::guest_backed`).
     backed: Vec<(u64, u64)>,
     /// The bases where the device held GPU-written contents (`Images::device_wrote_bases`); None: not read (no images at this hold).
@@ -1366,10 +1370,10 @@ fn make_homes_current(copy: &mut super::native_frame::save::StartCopy) -> (usize
 /// bytes, while the title is held; nothing in the frame path.
 fn read_gpu_images() -> GimgRead {
     let t0 = Instant::now();
-    let (images, refused) = crate::gpu::images::with(|im| im.read_back_cached(GIMG_CAP));
+    let (images, refused, srcs, gens) = crate::gpu::images::with(|im| im.read_back_cached(GIMG_CAP));
     let backed = crate::gpu::images::with(|im| im.guest_backed());
     let wrote = Some(crate::gpu::images::with(|im| im.device_wrote_bases()));
-    let out = GimgRead { images, refused, backed, wrote };
+    let out = GimgRead { images, refused, srcs, gens, backed, wrote };
     let bytes: u64 = out.images.iter().map(|i| i.data.len() as u64).sum();
     crate::info!("save: gpu images: {} read ({:.1} MiB), {} refused; {:.1} s", out.images.len(), bytes as f64 / (1 << 20) as f64, out.refused.len(), t0.elapsed().as_secs_f64());
     for (name, base, why) in &out.refused {
@@ -1385,21 +1389,207 @@ fn image_kind(name: &str) -> bool {
 
 /// What a frame's images come to: `keep`, the indices of the images read at its hold that the frame names (written to
 /// `gimg-<i>.bin`); `holes`, the frame's holes that stay holes; `gpu`, the names the images now cover (not holes: the device
-/// holds them and the file has the texels); `extra`, the holes of the images the frame names that the read could not give.
+/// holds them and the file has the texels); `extra`, the holes of the images the frame names that the read could not give;
+/// `notes`, why each of those is named (the levels a record lacks, the records the base does hold).
 ///
 /// A name of GPU contents at a base is covered when an image read at the hold lies at that base (a depth target's `target_depth`
-/// and a stencil `target_stencil`: the depth plane `R32_SFLOAT`/`R16_UNORM`, the stencil plane `R8_UINT`). A target's DCC or
-/// HTILE name is covered when its image is: the old core's image is plain, the metadata plane is no state of it, and a
-/// reader that makes the image from its texels needs no metadata (`images::NativeImages::target`, `dcc_saved`).
+/// and a stencil `target_stencil`: the depth plane `R32_SFLOAT`/`R16_UNORM`, the stencil plane `R8_UINT`). A texture's
+/// `gpu_image_contents` is covered only by a record of the reading T#'s own spec: the T#'s `VkFormat`, width and height, at least
+/// its layers (an array reader of fewer layers takes the first of a longer record) and at least `last_level + 1` levels (the image
+/// record rule). A base the T#s name that holds records of other shapes is `gpu_image_spec_not_held`, one whose record lacks levels
+/// is `gpu_image_levels_not_saved`, nothing at the base `gpu_image_not_captured` (or the read's own refusal there). A target's DCC
+/// or HTILE name is covered when its image is: the old core's image is plain, the metadata plane is no state of it, and a reader
+/// that makes the image from its texels needs no metadata (`images::NativeImages::target`, `dcc_saved`).
+///
+/// The writer rule for a base that holds records of several shapes (`replaced_records`): a record of a shape no reader (a T# of the
+/// frame) or target of the frame asks for is not saved when GPU work wrote the same memory through another shape after the old core
+/// last changed that record; `dropped` holds those records (indices into the read's images) and `notes` names each (`RECORD_REPLACED`).
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct GimgPlan {
+    pub dropped: Vec<usize>,
     pub keep: Vec<usize>,
     pub holes: Vec<(String, u64)>,
     pub gpu: Vec<(String, u64)>,
     pub extra: Vec<(String, u64)>,
+    pub notes: Vec<(String, u64, String)>,
 }
 
-pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], images: &[super::native_frame::savefmt::SavedTexels], also: &[(u64, i32)], refused: &[(&'static str, u64, String)]) -> GimgPlan {
+/// A record's shape: (base, `VkFormat`, width, height, layers, depth, levels).
+pub(super) type RecSpec = (u64, i32, u32, u32, u32, u32, u32);
+
+pub(super) fn rec_spec(t: &super::native_frame::savefmt::SavedTexels) -> RecSpec {
+    (t.base, t.vkformat, t.width, t.height, t.layers, t.depth, t.levels)
+}
+
+/// The note name of a record the save writer does not save (`replaced_records`).
+pub(super) const RECORD_REPLACED: &str = "gpu_image_record_replaced";
+/// The note name of a record the writer keeps because GPU work wrote the same memory through another shape and the old core's
+/// record does not say whether that write came after the record: no stamp for the write, or the two in one frame with no order
+/// that separates them (`replaced_records`).
+pub(super) const RECORD_ORDER_UNKNOWN: &str = "gpu_image_record_order_unknown";
+/// The note name of a record the writer keeps because a later write through another shape is known but its bytes are not known to
+/// contain the record's (`RecGen::span` of either is not known).
+pub(super) const RECORD_COVER_UNKNOWN: &str = "gpu_image_record_cover_unknown";
+
+/// Whether a write came after a record's last change, as the old core's stamps say (`replaced_records`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteAfter {
+    /// A later frame, or the same frame and a later command of the same lane.
+    Yes,
+    /// An earlier frame, or the same frame and an earlier command of the same lane: the record is the newer.
+    No,
+    /// No stamp for the write, or one frame and no order that separates the two.
+    Unknown,
+}
+
+fn write_after(rec: &super::images::RecGen, w: &super::images::RecGen) -> WriteAfter {
+    use super::images::order_lane;
+    if w.wrote == 0 {
+        WriteAfter::Unknown
+    } else if w.wrote > rec.last {
+        WriteAfter::Yes
+    } else if w.wrote < rec.last {
+        WriteAfter::No
+    } else if rec.made == w.wrote && rec.made_ord != 0 && w.wrote_ord != 0 && order_lane(rec.made_ord) == order_lane(w.wrote_ord) {
+        // (One frame: both changed in it, and the old core noted each command's place in the stream of one lane.)
+        if w.wrote_ord > rec.made_ord { WriteAfter::Yes } else { WriteAfter::No }
+    } else {
+        WriteAfter::Unknown
+    }
+}
+
+/// Whether a write through one shape wrote the bytes of a record at the same base: both guest spans are known (`RecGen::span`, from
+/// the T# that described the image exactly) and the writer's holds the record's (base to base plus size). `None`: not known.
+fn write_covers(rec: &super::images::RecGen, w: &super::images::RecGen) -> Option<bool> {
+    (rec.span != 0 && w.span != 0).then_some(w.span >= rec.span)
+}
+
+/// Whether a record of a T#'s own spec (`VkFormat`, width and height, at least its layers; a volume of its slices) is the image the
+/// T# reads: the image record rule, without the levels.
+fn rec_fits_key(r: &RecSpec, key: &super::images::ImageKey) -> bool {
+    r.1 == key.format.as_raw() && (r.2, r.3) == (key.width, key.height) && if key.ty3d { r.5 == key.layers && r.4 == 1 } else { r.4 >= key.layers && r.5 <= 1 }
+}
+
+/// The shape of the memory a record holds, as the engine tells shapes apart (`native_frame::images::Family`: format, size, volume
+/// depth, levels; the layers of an array are one shape). A record does not carry the swizzle mode.
+fn rec_shape(r: &RecSpec) -> (i32, u32, u32, u32, u32) {
+    (r.1, r.2, r.3, r.5.max(1), r.6)
+}
+
+fn rec_text(t: &super::native_frame::savefmt::SavedTexels) -> String {
+    format!("{}:{}x{}x{} l{} {} bytes", t.vkformat, t.width, t.height, t.layers.max(t.depth), t.levels, t.data.len())
+}
+
+/// The writer rule for a base that holds records of several shapes: the records of the read (`images`, with the old core's own
+/// generations `gens`, one a record) that the save does not keep, and the note for each: (index, base, text).
+///
+/// A record is asked for when a T# of the frame reads its shape (`rec_fits_key`) or a target of the frame at the base is of its plane
+/// (`holes`: `target_contents` any, `target_depth` a depth plane, `target_stencil` the stencil plane; a target's hole carries no
+/// shape). With no T# of the frame at the base no shape is asked: every record stays. A record that is not asked for is not saved
+/// when another record at the base of another shape (`rec_shape`: the engine's `Family` test, `reshape_of`) was written by GPU
+/// work (a draw or a storage binding: `RecGen::wrote`) in a later frame than anything the old core noted of the record (`RecGen::last`:
+/// made, uploaded, written, used), the writer's texels cover the record's, and the record holds no block-view parts: the memory
+/// holds the writer's bytes, the record is the old core's stale image. Frames order the two; the same frame, or no known write,
+/// proves nothing and the record stays. No byte of a record is looked at. Cost: once a saved frame, at its analysis, a pass over the
+/// records at the named bases.
+///
+/// Order within a frame (`write_after`): the old core stamps each change of an image with its frame and the command's order
+/// (`images::order_next`: one lane is one recording thread on one queue); a write of the record's own last frame comes after it when
+/// both orders are of one lane and the write's is the later. "Covers" is by guest bytes (`write_covers`: the writer's span holds
+/// the record's), not by the length of the saved data. What the stamps cannot settle is kept and named, never silently: a write with
+/// no stamp, or one the order does not separate from the record (`RECORD_ORDER_UNKNOWN`), and a later write whose bytes are not
+/// known to hold the record's (`RECORD_COVER_UNKNOWN`).
+#[derive(Default)]
+struct Replaced {
+    dropped: std::collections::BTreeMap<usize, (u64, String)>,
+    kept: Vec<(&'static str, u64, String)>,
+}
+
+fn replaced_records(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures: &[super::desc::Tsharp], images: &[super::native_frame::savefmt::SavedTexels], gens: &[super::images::RecGen], by_base: &std::collections::HashMap<u64, Vec<usize>>) -> Replaced {
+    use std::collections::HashMap;
+    let (r32, r16, r8) = (ash::vk::Format::R32_SFLOAT.as_raw(), ash::vk::Format::R16_UNORM.as_raw(), ash::vk::Format::R8_UINT.as_raw());
+    let mut kinds: HashMap<u64, Vec<&str>> = HashMap::new();
+    for (name, a) in holes {
+        if image_kind(name) && *a != 0 {
+            kinds.entry(*a).or_default().push(name.as_str());
+        } else if matches!(name.as_str(), "target_htile" | "target_dcc") {
+            if let Some(base) = meta_bases.iter().find(|m| m.0 == *a).map(|m| m.1) {
+                kinds.entry(base).or_default().push(if name == "target_htile" { "target_depth" } else { "target_contents" });
+            }
+        }
+    }
+    let mut out = Replaced::default();
+    for (base, ks) in &kinds {
+        let Some(at) = by_base.get(base).filter(|v| v.len() > 1) else { continue };
+        let keys: Vec<super::images::ImageKey> = textures.iter().filter(|t| t.base == *base).filter_map(super::images::Images::key_of).collect();
+        if keys.is_empty() {
+            continue;
+        }
+        for &r in at {
+            let (rec, rs) = (&images[r], rec_spec(&images[r]));
+            let asked = keys.iter().any(|key| rec_fits_key(&rs, key))
+                || ks.iter().any(|k| match *k {
+                    "target_contents" => true,
+                    "target_depth" => rec.vkformat == r32 || rec.vkformat == r16,
+                    "target_stencil" => rec.vkformat == r8,
+                    _ => false,
+                });
+            let Some(gr) = gens.get(r).filter(|_| !asked) else { continue };
+            if gr.parts {
+                continue;
+            }
+            // (The writers: GPU-written records of another shape at the base. Newest first by frame and command order.)
+            let mut ws: Vec<(usize, WriteAfter)> = at.iter().copied().filter(|&w| w != r && rec_shape(&rec_spec(&images[w])) != rec_shape(&rs)).filter_map(|w| gens.get(w).filter(|g| g.gpu_written).map(|g| (w, write_after(gr, g)))).collect();
+            ws.sort_by_key(|(w, _)| std::cmp::Reverse((gens[*w].wrote, gens[*w].wrote_ord)));
+            let mut cover_unknown = None;
+            let mut dropped_by = None;
+            for (w, _) in ws.iter().filter(|(_, a)| *a == WriteAfter::Yes) {
+                match write_covers(gr, &gens[*w]) {
+                    Some(true) => {
+                        dropped_by = Some(*w);
+                        break;
+                    }
+                    Some(false) => {}
+                    None => cover_unknown = cover_unknown.or(Some(*w)),
+                }
+            }
+            if let Some(w) = dropped_by {
+                out.dropped.insert(r, (*base, format!("{} not saved: replaced by the later write of {}", rec_text(rec), rec_text(&images[w]))));
+            } else if let Some((w, _)) = ws.iter().find(|(_, a)| *a == WriteAfter::Unknown) {
+                let g = &gens[*w];
+                let why = if g.wrote == 0 { "the write has no stamp" } else { "no command order separates the write from the record in their frame" };
+                out.kept.push((RECORD_ORDER_UNKNOWN, *base, format!("{} kept: {why} ({})", rec_text(rec), rec_text(&images[*w]))));
+            } else if let Some(w) = cover_unknown {
+                out.kept.push((RECORD_COVER_UNKNOWN, *base, format!("{} kept: the later write of {} is not known to hold its bytes", rec_text(rec), rec_text(&images[w]))));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the records at a T#'s base give it its image: Ok, or the hole name and note.
+fn tsharp_covered(tex: &super::desc::Tsharp, recs: &[RecSpec]) -> Result<(), (&'static str, String)> {
+    let Some(key) = super::images::Images::key_of(tex) else {
+        return Err(("gpu_image_spec_not_held", format!("the T# format {} has no VkFormat", tex.format)));
+    };
+    let want = key.format.as_raw();
+    let held = || recs.iter().map(|r| format!("{}:{}x{}x{}x{}l{}", r.1, r.2, r.3, r.4.max(r.5), r.4, r.6)).collect::<Vec<_>>().join(" ");
+    let same: Vec<&RecSpec> = recs.iter().filter(|r| r.1 == want && rec_fits_key(r, &key)).collect();
+    if recs.is_empty() {
+        return Err(("gpu_image_not_captured", "no record at the base".to_string()));
+    }
+    if same.is_empty() {
+        return Err(("gpu_image_spec_not_held", format!("the T# reads {want}:{}x{}x{} and the base holds {}", key.width, key.height, key.layers, held())));
+    }
+    let need = tex.last_level + 1;
+    if same.iter().any(|r| r.6 >= need) {
+        return Ok(());
+    }
+    let have = same.iter().map(|r| r.6).max().unwrap_or(0);
+    Err(("gpu_image_levels_not_saved", format!("levels {have}..={} of the T# ({}:{}x{}x{}) are not in the record ({have} levels)", need - 1, want, key.width, key.height, key.layers)))
+}
+
+pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], textures: &[super::desc::Tsharp], images: &[super::native_frame::savefmt::SavedTexels], gens: &[super::images::RecGen], also: &[RecSpec], refused: &[(&'static str, u64, String)]) -> GimgPlan {
     use std::collections::{BTreeSet, HashMap};
     let r32 = ash::vk::Format::R32_SFLOAT.as_raw();
     let r16 = ash::vk::Format::R16_UNORM.as_raw();
@@ -1409,14 +1599,30 @@ pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], imag
         by_base.entry(t.base).or_default().push(k);
     }
     // (`also`: the images of the save's first frame, which its `gimg-0.bin` holds: a base the device held then is covered too.)
-    let at = |base: u64, want: &dyn Fn(i32) -> bool| {
-        by_base.get(&base).is_some_and(|v| v.iter().any(|&k| want(images[k].vkformat))) || also.iter().any(|&(b, f)| b == base && want(f))
-    };
-    let covered = |name: &str, base: u64| -> bool {
+    let recs_at = |base: u64| -> Vec<RecSpec> { by_base.get(&base).into_iter().flatten().map(|&k| rec_spec(&images[k])).chain(also.iter().copied().filter(|r| r.0 == base)).collect() };
+    let at = |base: u64, want: &dyn Fn(i32) -> bool| recs_at(base).iter().any(|r| want(r.1));
+    let replaced = replaced_records(holes, meta_bases, textures, images, gens, &by_base);
+    let mut notes_for: HashMap<u64, (&'static str, String)> = HashMap::new();
+    let mut covered = |name: &str, base: u64| -> bool {
         base != 0
             && match name {
                 "target_depth" => at(base, &|f| f == r32 || f == r16),
                 "target_stencil" => at(base, &|f| f == r8),
+                "gpu_image_contents" => {
+                    let recs = recs_at(base);
+                    let texs: Vec<&super::desc::Tsharp> = textures.iter().filter(|t| t.base == base).collect();
+                    if texs.is_empty() {
+                        !recs.is_empty()
+                    } else {
+                        match texs.iter().map(|t| tsharp_covered(t, &recs)).find_map(|r| r.err()) {
+                            None => true,
+                            Some(why) => {
+                                notes_for.entry(base).or_insert(why);
+                                false
+                            }
+                        }
+                    }
+                }
                 _ => at(base, &|_| true),
             }
     };
@@ -1427,7 +1633,7 @@ pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], imag
         if image_kind(name) {
             if covered(name, *a) {
                 plan.gpu.push((name.clone(), *a));
-                keep.extend(by_base.get(a).into_iter().flatten().copied());
+                keep.extend(by_base.get(a).into_iter().flatten().copied().filter(|k| !replaced.dropped.contains_key(k)));
             } else {
                 plan.holes.push((name.clone(), *a));
                 if *a != 0 {
@@ -1445,12 +1651,22 @@ pub(super) fn plan_gimg(holes: &[(String, u64)], meta_bases: &[(u64, u64)], imag
     }
     let mut seen = BTreeSet::new();
     for base in uncovered {
-        let (n, _) = refused.iter().find(|r| r.1 == base).map(|r| (r.0, r.1)).unwrap_or(("gpu_image_not_captured", base));
+        // (The read's own refusal at the base first: a format or size it could not read; else the reader's own shape.)
+        let (n, why) = match refused.iter().find(|r| r.1 == base) {
+            Some(r) => (r.0, r.2.clone()),
+            None => notes_for.get(&base).cloned().unwrap_or(("gpu_image_not_captured", "no record at the base".to_string())),
+        };
         if seen.insert((n, base)) {
             plan.extra.push((n.to_string(), base));
+            plan.notes.push((n.to_string(), base, why));
         }
     }
     plan.keep = keep.into_iter().collect();
+    for (k, (base, why)) in replaced.dropped {
+        plan.dropped.push(k);
+        plan.notes.push((RECORD_REPLACED.to_string(), base, why));
+    }
+    plan.notes.extend(replaced.kept.into_iter().map(|(n, base, why)| (n.to_string(), base, why)));
     plan
 }
 
@@ -1681,7 +1897,11 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // contents: `gimg-0.bin` is written once all frames are known, with the first for the second (a reader starts a session from
     // frame 0's file alone, and a surface a later frame first reads was held by the device then).
     let mut first_read: Option<Vec<super::native_frame::savefmt::SavedTexels>> = None;
-    let mut first_bases: Vec<(u64, i32)> = Vec::new();
+    let mut first_bases: Vec<RecSpec> = Vec::new();
+    // The first frame's records the writer rule drops (`plan_gimg`: a shape nothing asks for, replaced by a later write): not in
+    // `gimg-0.bin` unless a later frame refers to them (`needed0`), and not a cover for a later frame's name.
+    let mut first_dropped: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut first_srcs: Vec<Option<u64>> = Vec::new();
     let mut named_bases: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     // Where each image stored so far lies (`savefmt::gimg_identity`: base, format, size, levels and the bytes' fnv): the frame whose
     // file holds it and the offset (`u64::MAX` for the first frame's file, written last). A frame stores an image only when no
@@ -1761,7 +1981,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 let mut extra: Vec<(String, u64)> = Vec::new();
                 // The GPU images read at this frame's hold (`read_gpu_images`): the frame keeps those it names (`plan_gimg`); what it
                 // names that no image covers stays a hole with the read's own refusal name.
-                let plan = plan_gimg(&a.holes, &a.meta_bases, &gimg.images, &first_bases, &gimg.refused);
+                let plan = plan_gimg(&a.holes, &a.meta_bases, &a.gpu_textures, &gimg.images, &gimg.gens, &first_bases, &gimg.refused);
                 for (n, ad) in &a.holes {
                     if *ad != 0 && (image_kind(n) || matches!(n.as_str(), "target_htile" | "target_dcc")) {
                         match a.meta_bases.iter().find(|m| m.0 == *ad) {
@@ -1796,7 +2016,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                             needed0.insert(*id);
                         }
                     }
-                    match savefmt::write_gimg_with(dir, i, &kept, &refs) {
+                    let kept_srcs: Vec<Option<u64>> = plan.keep.iter().map(|&k| gimg.srcs.get(k).copied().flatten()).collect();
+                    match savefmt::write_gimg_full(dir, i, &kept, &refs, &kept_srcs) {
                         Ok(m) => {
                             for r in m.recs.iter().filter(|r| r.from.is_none()) {
                                 stored.insert(r.identity(), (i as u32, r.offset));
@@ -1821,7 +2042,9 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                     }
                 };
                 if step == 1 {
-                    first_bases = gimg.images.iter().map(|t| (t.base, t.vkformat)).collect();
+                    first_dropped = plan.dropped.iter().copied().collect();
+                    first_bases = gimg.images.iter().enumerate().filter(|(k, _)| !first_dropped.contains(k)).map(|(_, t)| rec_spec(t)).collect();
+                    first_srcs = std::mem::take(&mut gimg.srcs);
                     first_read = Some(std::mem::take(&mut gimg.images));
                 }
                 extra.extend(plan.extra.iter().cloned());
@@ -1862,6 +2085,7 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 fm.cpuw = Some((cpuw.len() as u64, failed_takes));
                 fm.gimg = gimg_meta;
                 fm.gpu = gpu_named;
+                fm.notes = plan.notes.clone();
                 meta.frames.push(fm);
                 if let Err(e) = meta.write(dir) {
                     crate::warn!("save: meta.txt not written: {e}");
@@ -1897,9 +2121,15 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
     // names (a base a later frame names that frame 0 did not is read by the replay from this file at the session's start).
     if let (Some(imgs), Some((dir, _))) = (first_read, &target) {
         // (Also the images a later frame refers to: they are the same bytes, and the frame's name for them is the frame's own.)
-        let keep: Vec<_> = imgs.into_iter().zip(first_ids.iter()).filter(|(t, id)| named_bases.contains(&t.base) || needed0.contains(*id)).map(|(t, _)| t).collect();
+        let (keep, keep_srcs): (Vec<_>, Vec<_>) = imgs
+            .into_iter()
+            .zip(first_ids.iter())
+            .enumerate()
+            .filter(|(k, (t, id))| (named_bases.contains(&t.base) && !first_dropped.contains(k)) || needed0.contains(*id))
+            .map(|(k, (t, _))| (t, first_srcs.get(k).copied().flatten()))
+            .unzip();
         if !keep.is_empty() && !meta.frames.is_empty() {
-            match savefmt::write_gimg(dir, 0, &keep) {
+            match savefmt::write_gimg_full(dir, 0, &keep, &vec![None; keep.len()], &keep_srcs) {
                 Ok(m) => {
                     crate::info!("save: gimg-0.bin: {} gpu images ({:.1} MiB) named by any frame", keep.len(), m.bytes as f64 / (1 << 20) as f64);
                     // The later frames' references to this file get their offsets now.
@@ -1937,20 +2167,171 @@ mod plan_gimg_tests {
         let images = vec![tex(0x1000, Format::R8G8B8A8_UNORM), tex(0x1000, Format::R16G16B16A16_SFLOAT), tex(0x2000, Format::R32_SFLOAT), tex(0x2000, Format::R8_UINT)];
         let holes: Vec<(String, u64)> = [("target_contents", 0x1000), ("target_depth", 0x2000), ("target_stencil", 0x2000), ("target_depth", 0x3000), ("target_stencil", 0x1000), ("target_htile", 0x9000), ("target_dcc", 0x8000), ("texture_unmapped", 0x5000)]
             .iter().map(|(n, a)| (n.to_string(), *a)).collect();
-        let plan = plan_gimg(&holes, &[(0x9000, 0x2000), (0x8000, 0x1000)], &images, &[], &[]);
+        let plan = plan_gimg(&holes, &[(0x9000, 0x2000), (0x8000, 0x1000)], &[], &images, &[], &[], &[]);
         let names = |v: &[(String, u64)]| v.iter().map(|(n, a)| format!("{n} {a:x}")).collect::<Vec<_>>();
         // Both records at a base are kept; a depth name needs a depth format, a stencil name an R8_UINT record.
         assert_eq!(names(&plan.gpu), ["target_contents 1000", "target_depth 2000", "target_stencil 2000", "target_htile 9000", "target_dcc 8000"]);
         assert_eq!(plan.keep, vec![0, 1, 2, 3]);
         assert_eq!(names(&plan.holes), ["target_depth 3000", "target_stencil 1000", "texture_unmapped 5000"]);
         // An uncovered name is explained once per base: the read's refusal when there is one, else not captured.
-        let plan = plan_gimg(&holes, &[], &images, &[], &[("gpu_image_format_not_read_back", 0x3000, "BC1".into())]);
+        let plan = plan_gimg(&holes, &[], &[], &images, &[], &[], &[("gpu_image_format_not_read_back", 0x3000, "BC1".into())]);
         assert!(plan.extra.contains(&("gpu_image_format_not_read_back".to_string(), 0x3000)));
         assert!(plan.extra.contains(&("gpu_image_not_captured".to_string(), 0x1000)));
         // A base the first frame's read held covers the name in a later frame (the file of frame 0 has it).
-        let plan = plan_gimg(&holes, &[], &images, &[(0x3000, Format::R32_SFLOAT.as_raw())], &[]);
+        let plan = plan_gimg(&holes, &[], &[], &images, &[], &[(0x3000, Format::R32_SFLOAT.as_raw(), 4, 4, 1, 1, 1)], &[]);
         assert!(plan.gpu.contains(&("target_depth".to_string(), 0x3000)) && plan.keep == vec![0, 1, 2, 3], "{:?}", plan);
         // A meta name whose surface is not covered stays a hole.
         assert!(plan.holes.iter().any(|(n, a)| n == "target_htile" && *a == 0x9000));
+    }
+
+    fn reader(base: u64, f: Format, t_format: u16, w: u32, h: u32, last_level: u32) -> super::super::desc::Tsharp {
+        let mut t = super::super::desc::Tsharp::decode(&[0; 8]);
+        let _ = f;
+        t.base = base;
+        t.format = t_format;
+        t.width = w;
+        t.height = h;
+        t.last_level = last_level;
+        t.max_mip = last_level;
+        t.ty = 9;
+        t.depth = 1;
+        t
+    }
+
+    fn rec(base: u64, f: Format, w: u32, h: u32, levels: u32) -> SavedTexels {
+        SavedTexels { base, vkformat: f.as_raw(), width: w, height: h, layers: 1, depth: 1, levels, data: Vec::new() }
+    }
+
+    /// A base counts as covered only by a record of the reading T#'s own spec (the image record rule).
+    #[test]
+    fn a_texture_base_is_covered_only_by_a_record_of_the_readers_spec() {
+        let holes = vec![("gpu_image_contents".to_string(), 0x1000u64)];
+        // A 9-level uint4 record under a 12-level T#: the levels 9..11 are not saved, the note names them.
+        let images = vec![rec(0x1000, Format::R32G32B32A32_UINT, 512, 512, 9)];
+        let t = [reader(0x1000, Format::R32G32B32A32_UINT, 75, 512, 512, 11)];
+        let plan = plan_gimg(&holes, &[], &t, &images, &[], &[], &[]);
+        assert_eq!(plan.extra, vec![("gpu_image_levels_not_saved".to_string(), 0x1000)], "{plan:?}");
+        assert!(plan.notes[0].2.contains("9..=11"), "{:?}", plan.notes);
+        assert!(plan.gpu.is_empty() && plan.keep.is_empty() && plan.holes.len() == 1);
+        // The same record under a T# that reads only its levels is covered and kept.
+        let t = [reader(0x1000, Format::R32G32B32A32_UINT, 75, 512, 512, 8)];
+        let plan = plan_gimg(&holes, &[], &t, &images, &[], &[], &[]);
+        assert_eq!((plan.gpu.len(), plan.keep.clone(), plan.extra.len()), (1, vec![0], 0), "{plan:?}");
+        // A 256x256 record under a 1024x1024 T#: the shape differs, `gpu_image_spec_not_held` (the 4-2 case).
+        let images = vec![rec(0x1000, Format::R32G32B32A32_UINT, 256, 256, 9)];
+        let t = [reader(0x1000, Format::R32G32B32A32_UINT, 75, 1024, 1024, 0)];
+        let plan = plan_gimg(&holes, &[], &t, &images, &[], &[], &[]);
+        assert_eq!(plan.extra, vec![("gpu_image_spec_not_held".to_string(), 0x1000)], "{plan:?}");
+        // Another format at the base is the same: held, but not in the reader's format.
+        let t = [reader(0x1000, Format::R32G32B32A32_UINT, 20, 256, 256, 0)];
+        assert_eq!(plan_gimg(&holes, &[], &t, &images, &[], &[], &[]).extra, vec![("gpu_image_spec_not_held".to_string(), 0x1000)]);
+        // Nothing at the base is not captured; the read's own refusal wins.
+        let plan = plan_gimg(&holes, &[], &t, &[], &[], &[], &[]);
+        assert_eq!(plan.extra, vec![("gpu_image_not_captured".to_string(), 0x1000)]);
+        let plan = plan_gimg(&holes, &[], &t, &[], &[], &[], &[("gpu_image_format_not_read_back", 0x1000, "D24".into())]);
+        assert_eq!(plan.extra, vec![("gpu_image_format_not_read_back".to_string(), 0x1000)]);
+        // Two readers at a base need a record each: one unmet reader leaves the base a hole.
+        let images = vec![rec(0x1000, Format::R32G32B32A32_UINT, 256, 256, 9)];
+        let t = [reader(0x1000, Format::R32G32B32A32_UINT, 75, 256, 256, 0), reader(0x1000, Format::R32G32B32A32_UINT, 75, 128, 128, 0)];
+        assert_eq!(plan_gimg(&holes, &[], &t, &images, &[], &[], &[]).extra, vec![("gpu_image_spec_not_held".to_string(), 0x1000)]);
+        // A record of an earlier frame's file (`also`) counts with its own shape.
+        let t = [reader(0x1000, Format::R32G32B32A32_UINT, 75, 256, 256, 3)];
+        let plan = plan_gimg(&holes, &[], &t, &[], &[], &[(0x1000, Format::R32G32B32A32_UINT.as_raw(), 256, 256, 1, 1, 9)], &[]);
+        assert_eq!(plan.gpu.len(), 1, "{plan:?}");
+    }
+
+    fn sized(base: u64, w: u32, h: u32) -> SavedTexels {
+        SavedTexels { base, vkformat: Format::R16G16B16A16_SFLOAT.as_raw(), width: w, height: h, layers: 1, depth: 1, levels: 1, data: vec![0; (w * h * 8) as usize] }
+    }
+
+    /// The small record's guest bytes (64x64 at 8 bytes a texel) and the large one's.
+    const SMALL: u64 = 0x8000;
+    const LARGE: u64 = 0x20000;
+
+    fn rgen(gpu_written: bool, wrote: u64, last: u64) -> super::super::images::RecGen {
+        super::super::images::RecGen { gpu_written, parts: false, wrote, last, made: last, made_ord: 0, wrote_ord: 0, span: 0 }
+    }
+
+    fn rgen_s(gpu_written: bool, wrote: u64, last: u64, span: u64) -> super::super::images::RecGen {
+        super::super::images::RecGen { span, ..rgen(gpu_written, wrote, last) }
+    }
+
+    /// A command order of lane `lane` (the compute queue bit clear) at position `pos` (`images::order_next`).
+    fn ord(lane: u64, pos: u64) -> u64 {
+        (lane << 33) | pos
+    }
+
+    /// The writer rule: a base that holds a stale small record under a later large write keeps only the large one and names the
+    /// small one; two shapes that readers ask for are both kept; a single-shape base is unchanged.
+    #[test]
+    fn a_stale_record_under_a_later_write_of_another_shape_is_not_saved() {
+        let holes = vec![("gpu_image_contents".to_string(), 0x1000u64)];
+        let images = vec![sized(0x1000, 64, 64), sized(0x1000, 128, 128)];
+        let big = [reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)];
+        // The small record was last changed in frame 5; the large one was written in frame 9 and holds its bytes: the small one is replaced.
+        let gens = [rgen_s(false, 0, 5, SMALL), rgen_s(true, 9, 9, LARGE)];
+        let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
+        assert_eq!((plan.keep.clone(), plan.dropped.clone(), plan.gpu.len(), plan.extra.len()), (vec![1], vec![0], 1, 0), "{plan:?}");
+        assert_eq!(plan.notes.len(), 1, "{plan:?}");
+        let (name, base, text) = &plan.notes[0];
+        assert_eq!((name.as_str(), *base), (RECORD_REPLACED, 0x1000));
+        assert!(text.contains("64x64") && text.contains("32768 bytes") && text.contains("128x128") && text.contains(&Format::R16G16B16A16_SFLOAT.as_raw().to_string()), "{text}");
+        // A write nothing noted, and a write in the record's own last frame with no order between them: both stay, and each is named.
+        for gens in [[rgen_s(false, 0, 5, SMALL), rgen_s(true, 0, 9, LARGE)], [rgen_s(false, 0, 9, SMALL), rgen_s(true, 9, 9, LARGE)]] {
+            let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, 1), "{plan:?}");
+            assert_eq!((plan.notes[0].0.as_str(), plan.notes[0].1), (RECORD_ORDER_UNKNOWN, 0x1000), "{plan:?}");
+        }
+        // A record holding block-view parts, a writer GPU work did not write and a writer of an earlier frame prove nothing against
+        // the record and need no name: both stay.
+        for gens in [[super::super::images::RecGen { parts: true, ..rgen_s(false, 0, 5, SMALL) }, rgen_s(true, 9, 9, LARGE)], [rgen_s(false, 0, 5, SMALL), rgen_s(false, 9, 9, LARGE)], [rgen_s(false, 0, 9, SMALL), rgen_s(true, 5, 5, LARGE)]] {
+            let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, 0), "{plan:?}");
+        }
+        // A later write whose bytes are not known to hold the record's (no span known) stays and is named; one known not to stays.
+        for (spans, notes) in [((SMALL, 0), 1), ((0, LARGE), 1), ((LARGE, SMALL), 0)] {
+            let gens = [rgen_s(false, 0, 5, spans.0), rgen_s(true, 9, 9, spans.1)];
+            let plan = plan_gimg(&holes, &[], &big, &images, &gens, &[], &[]);
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, notes), "{plan:?}");
+            if notes == 1 {
+                assert_eq!(plan.notes[0].0, RECORD_COVER_UNKNOWN, "{plan:?}");
+            }
+        }
+        // The same frame, with the order noted: a later command of one lane replaces the record, an earlier one leaves it the newer,
+        // two lanes are not comparable and are named.
+        let same_frame = |rec_ord: u64, w_ord: u64| {
+            let gens = [super::super::images::RecGen { made_ord: rec_ord, ..rgen_s(false, 0, 9, SMALL) }, super::super::images::RecGen { wrote_ord: w_ord, ..rgen_s(true, 9, 9, LARGE) }];
+            plan_gimg(&holes, &[], &big, &images, &gens, &[], &[])
+        };
+        let plan = same_frame(ord(1, 3), ord(1, 5));
+        assert_eq!((plan.keep.clone(), plan.dropped.clone(), plan.notes[0].0.as_str()), (vec![1], vec![0], RECORD_REPLACED), "{plan:?}");
+        let plan = same_frame(ord(1, 5), ord(1, 3));
+        assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0, 1], 0, 0), "{plan:?}");
+        for plan in [same_frame(ord(1, 3), ord(2, 5)), same_frame(0, ord(1, 5)), same_frame(ord(1, 3), 0)] {
+            assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes[0].0.as_str()), (vec![0, 1], 0, RECORD_ORDER_UNKNOWN), "{plan:?}");
+        }
+        let small_writer = [rgen_s(true, 9, 9, SMALL), rgen_s(false, 0, 5, LARGE)];
+        let plan = plan_gimg(&holes, &[], &[reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)], &images, &small_writer, &[], &[]);
+        assert_eq!((plan.keep.clone(), plan.dropped.len()), (vec![0, 1], 0), "the small record's write is not over the large record: {plan:?}");
+        // No generations (an old read) or no T# at the base: nothing is dropped.
+        assert_eq!(plan_gimg(&holes, &[], &big, &images, &[], &[], &[]).keep, vec![0, 1]);
+        assert_eq!(plan_gimg(&holes, &[], &[], &images, &gens, &[], &[]).keep, vec![0, 1]);
+        // A target of the frame at the base asks for a colour record: both stay.
+        let holes_t = vec![("gpu_image_contents".to_string(), 0x1000u64), ("target_contents".to_string(), 0x1000u64)];
+        assert_eq!(plan_gimg(&holes_t, &[], &big, &images, &gens, &[], &[]).keep, vec![0, 1]);
+    }
+
+    #[test]
+    fn two_shapes_both_asked_for_are_both_kept_and_a_single_shape_base_is_unchanged() {
+        let holes = vec![("gpu_image_contents".to_string(), 0x1000u64)];
+        let images = vec![sized(0x1000, 64, 64), sized(0x1000, 128, 128)];
+        let gens = [rgen_s(false, 0, 5, SMALL), rgen_s(true, 9, 9, LARGE)];
+        let both = [reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 64, 64, 0), reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)];
+        let plan = plan_gimg(&holes, &[], &both, &images, &gens, &[], &[]);
+        assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len(), plan.gpu.len()), (vec![0, 1], 0, 0, 1), "{plan:?}");
+        // One shape at the base: the record is kept whatever its generations say.
+        let one = vec![sized(0x1000, 128, 128)];
+        let plan = plan_gimg(&holes, &[], &[reader(0x1000, Format::R16G16B16A16_SFLOAT, 71, 128, 128, 0)], &one, &[rgen(false, 0, 99)], &[], &[]);
+        assert_eq!((plan.keep.clone(), plan.dropped.len(), plan.notes.len()), (vec![0], 0, 0), "{plan:?}");
     }
 }

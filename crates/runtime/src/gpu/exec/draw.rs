@@ -3921,12 +3921,13 @@ impl Exec {
                     t.used.stamp(frame);
                 }
                 // (And the frames they were drawn into, `async_gfx`.)
+                let ord = crate::gpu::images::order_next(self.batch_c);
                 for t in f.colors.iter().flatten() {
-                    t.used.stamp_drawn(frame);
+                    t.used.stamp_drawn(frame, ord);
                 }
                 if f.z_write || f.s_write || f.clear_z || f.clear_s {
                     if let Some(d) = &f.depth {
-                        d.used.stamp_drawn(frame);
+                        d.used.stamp_drawn(frame, ord);
                     }
                 }
                 for k in 5..9 {
@@ -4261,12 +4262,13 @@ impl Exec {
                 });
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).
+                let ord = crate::gpu::images::order_next(self.batch_c);
                 for t in colors.iter().flatten() {
-                    t.used.stamp_drawn(frame);
+                    t.used.stamp_drawn(frame, ord);
                 }
                 if z_write || s_write || clear_z || clear_s {
                     if let Some(d) = &depth {
-                        d.used.stamp_drawn(frame);
+                        d.used.stamp_drawn(frame, ord);
                     }
                 }
                 let t_pipe = since(t0);

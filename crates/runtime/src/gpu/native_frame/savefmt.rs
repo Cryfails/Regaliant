@@ -1,4 +1,4 @@
-//! The saved-frame format NFSAVE2 (the contract between the save tool and the replay): a directory
+//! The saved-frame format NFSAVE3 (NFSAVE2 plus the image record rule, see below; the contract between the save tool and the replay): a directory
 //! holding a run of frames from one screen. NFSAVE1 (the same without `regs-<i>.bin`) is still read: its frames
 //! replay with empty registers and the named hole `regs_not_saved`.
 //!
@@ -29,6 +29,15 @@
 //!   are `max(1, w >> level)` and `max(1, h >> level)`). `meta.txt` names it: `frame.<i>.gimg=gimg-<i>.bin images=<n>
 //!   bytes=<total>` and, per image k, `gimg.<i>.<k>=base=<hex> vkformat=<i32> width= height= layers= levels= offset=
 //!   bytes= fnv=<hex16>` (`fnv`: FNV-1a 64 of the image's bytes). No line: nothing was read back.
+//! - NFSAVE3 (the image record rule): every image the game can write is a record in its own `VkFormat` with every level and layer
+//!   (`vkCmdCopyImageToBuffer` packing). A block-compressed record (BC1 to BC7, `VkFormat` 131 to 146) holds each level as
+//!   `ceil(w/4) x ceil(h/4)` blocks (Vulkan spec, "Buffer and Image Addressing"); its line carries `src=<own|chain|tail>,...`, one
+//!   word a level: where the writer took the level's blocks from (the image's own bytes, the GPU-written view of the whole chain,
+//!   the GPU-written view of the mip-tail block). `meta.txt` also carries `metab.<i>.<k>=<meta hex> <surface hex> dcc|htile`
+//!   (the metadata address a target binds and the surface it belongs to), `note.<i>.<k>=<name> <address hex> <text>` (why a
+//!   named hole is named, e.g. the levels a record lacks), `nonres` spans merged (union, sorted, disjoint) and, beside the frame,
+//!   `cpur-<i>.bin` (`frame.<i>.cpur=cpur-<i>.bin releases=<n> versions=<m>`): the CPU page versions a read after a wait release
+//!   sees (`encode_cpur`).
 //! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
@@ -40,7 +49,10 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT: &str = "NFSAVE2";
+pub const FORMAT: &str = "NFSAVE3";
+/// The format before the image record rule (`gimg` records of block-compressed images, `metab` lines, `cpur-<i>.bin`): still read,
+/// with its own loader rules (the uint-view route of `saved_block_fits`, the `gpu_image_contents` name a record's base gets).
+pub const FORMAT_V2: &str = "NFSAVE2";
 /// The earlier format: no `regs-<i>.bin`.
 pub const FORMAT_V1: &str = "NFSAVE1";
 /// Block size and alignment.
@@ -236,6 +248,128 @@ pub fn read_cpuv(dir: &Path, i: usize) -> Result<Vec<CpuVer>, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// CPU page versions seen after a wait release (`cpur-<i>.bin`, NFSAVE3)
+// ---------------------------------------------------------------------------------------------
+
+/// A wait of the frame's queues that released while the frame was recorded (`save::WaitRel`): the take made at its release
+/// (`interval`, `seq`) bounds what the CPU had written then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpurRel {
+    pub queue: u32,
+    pub nth: u32,
+    pub interval: u32,
+    pub seq: u32,
+    pub at: u64,
+    pub label: u64,
+    pub reference: u64,
+}
+
+/// What a read of submission `sub` after the wait release `rel` (a 1-based index into `CpurFile::rels`) sees of a page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpurVer {
+    pub page: u64,
+    pub sub: u32,
+    pub rel: u32,
+    /// Exactly `CPUV_PAGE` bytes.
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpurFile {
+    pub rels: Vec<CpurRel>,
+    pub vers: Vec<CpurVer>,
+}
+
+const CPUR_MAGIC: &[u8; 8] = b"NFCPUR1\0";
+const CPUR_REL: usize = 40;
+const CPUR_REC: usize = 16 + CPUV_PAGE;
+
+/// Encodes `cpur-<i>.bin`: the raw deflate of the magic, the counts (u32 releases, u32 versions), the releases (queue, nth,
+/// interval, seq u32; at, label, reference u64) and the versions (page u64, sub u32, rel u32, the page's bytes) sorted by
+/// (page, sub, rel).
+pub fn encode_cpur(f: &CpurFile) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(16 + f.rels.len() * CPUR_REL + f.vers.len() * CPUR_REC);
+    raw.extend_from_slice(CPUR_MAGIC);
+    raw.extend_from_slice(&(f.rels.len() as u32).to_le_bytes());
+    raw.extend_from_slice(&(f.vers.len() as u32).to_le_bytes());
+    for r in &f.rels {
+        for v in [r.queue, r.nth, r.interval, r.seq] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [r.at, r.label, r.reference] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for v in &f.vers {
+        raw.extend_from_slice(&v.page.to_le_bytes());
+        raw.extend_from_slice(&v.sub.to_le_bytes());
+        raw.extend_from_slice(&v.rel.to_le_bytes());
+        raw.extend_from_slice(&v.bytes);
+    }
+    miniz_oxide::deflate::compress_to_vec(&raw, 3)
+}
+
+/// Decodes `cpur-<i>.bin`. A cut file, a wrong magic or count, bytes after the last record, records out of order, a release
+/// index the file has no entry for and a page that is not `CPUV_PAGE` bytes are refused, never read as something else.
+pub fn decode_cpur(z: &[u8]) -> Result<CpurFile, String> {
+    let raw = miniz_oxide::inflate::decompress_to_vec(z).map_err(|e| format!("inflate: {e:?}"))?;
+    if raw.len() < 16 || &raw[..8] != CPUR_MAGIC {
+        return Err("cpur file: bad magic".into());
+    }
+    let (nr, nv) = (u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize, u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize);
+    if nr.checked_mul(CPUR_REL).zip(nv.checked_mul(CPUR_REC)).and_then(|(a, b)| a.checked_add(b)).and_then(|n| n.checked_add(16)) != Some(raw.len()) {
+        return Err("cpur file: the length does not match its counts".into());
+    }
+    let u32at = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let u64at = |o: usize| u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+    let rels: Vec<CpurRel> = (0..nr)
+        .map(|k| {
+            let o = 16 + k * CPUR_REL;
+            CpurRel { queue: u32at(o), nth: u32at(o + 4), interval: u32at(o + 8), seq: u32at(o + 12), at: u64at(o + 16), label: u64at(o + 24), reference: u64at(o + 32) }
+        })
+        .collect();
+    let mut vers: Vec<CpurVer> = Vec::with_capacity(nv);
+    for k in 0..nv {
+        let o = 16 + nr * CPUR_REL + k * CPUR_REC;
+        let v = CpurVer { page: u64at(o), sub: u32at(o + 8), rel: u32at(o + 12), bytes: raw[o + 16..o + CPUR_REC].to_vec() };
+        if v.rel == 0 || v.rel as usize > nr {
+            return Err(format!("cpur file: page {:x} names release {} of {nr}", v.page, v.rel));
+        }
+        if vers.last().is_some_and(|p| (p.page, p.sub, p.rel) >= (v.page, v.sub, v.rel)) {
+            return Err("cpur file: records are not sorted by (page, submission, release)".into());
+        }
+        vers.push(v);
+    }
+    Ok(CpurFile { rels, vers })
+}
+
+/// Writes `cpur-<i>.bin`.
+pub fn write_cpur(dir: &Path, i: usize, f: &CpurFile) -> std::io::Result<()> {
+    std::fs::write(dir.join(format!("cpur-{i}.bin")), encode_cpur(f))
+}
+
+/// Reads `cpur-<i>.bin`.
+pub fn read_cpur(dir: &Path, i: usize) -> Result<CpurFile, String> {
+    let path = dir.join(format!("cpur-{i}.bin"));
+    decode_cpur(&super::file_host::load::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The union of spans `[lo, hi)`: sorted, disjoint, touching spans joined (the same set of addresses). The save merges a frame's
+/// non-resident spans so a replay loads one line for each run of pages, not one for each page the walk saw.
+pub fn merge_spans(mut v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    v.retain(|s| s.0 < s.1);
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for s in v {
+        match out.last_mut() {
+            Some(l) if s.0 <= l.1 => l.1 = l.1.max(s.1),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // GPU image texels (`gimg-<i>.bin`, save tool v6)
 // ---------------------------------------------------------------------------------------------
 
@@ -267,30 +401,189 @@ pub fn level_extent3(width: u32, height: u32, level: u32, depth: u32) -> (u32, u
     (w, h, (depth.max(1) >> level.min(31)).max(1))
 }
 
+/// The block of a block-compressed `VkFormat` (BC1 to BC7, raw values 131 to 146): (block width, block height, bytes a block).
+///
+/// Vulkan spec, "Buffer and Image Addressing": for a block-compressed format a texel block is the addressable unit,
+/// `rowLength` and `imageHeight` count texels in whole blocks and a buffer holds `ceil(width / blockWidth)` blocks a row; the
+/// "Compatible Formats" table gives BC1 (RGB and RGBA) and BC4 as 64 bits a block and BC2, BC3, BC5, BC6H and BC7 as 128 bits.
+/// The values: BC1_RGB 131/132, BC1_RGBA 133/134, BC2 135/136, BC3 137/138, BC4 139/140, BC5 141/142, BC6H 143/144, BC7 145/146.
+pub fn block_of(vkformat: i32) -> Option<(u32, u32, u32)> {
+    match vkformat {
+        131..=134 | 139 | 140 => Some((4, 4, 8)),
+        135..=138 | 141..=146 => Some((4, 4, 16)),
+        _ => None,
+    }
+}
+
+/// A level's size in addressable units (texels, or blocks for a block-compressed format of block `bw` x `bh`), and the slice
+/// count of a 3D image of `depth` slices (`level_extent3`).
+pub fn level_units(width: u32, height: u32, level: u32, depth: u32, bw: u32, bh: u32) -> (u32, u32, u32) {
+    let (w, h, d) = level_extent3(width, height, level, depth);
+    (w.div_ceil(bw.max(1)), h.div_ceil(bh.max(1)), d)
+}
+
+/// Where a block-compressed level's blocks came from (`GimgRec::srcs`, two bits a level in the writer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelSrc {
+    /// The image's own bytes at the hold (the guest upload and every block copy already applied).
+    Own = 0,
+    /// A block copy pending at the hold from the GPU-written view of the whole chain.
+    Chain = 1,
+    /// Blocks of the GPU-written view of the mip-tail block, newer than the image's last upload.
+    Tail = 2,
+}
+
+/// The `src=` words of the levels in `bits` (two bits a level, `LevelSrc`).
+pub fn srcs_text(bits: u64, levels: u32) -> String {
+    (0..levels.min(32))
+        .map(|l| match (bits >> (2 * l)) & 3 {
+            0 => "own",
+            1 => "chain",
+            _ => "tail",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The levels of `text` (`own,chain,tail,...`) as bits; a word that is none of the three, or a count that is not `levels`, is an error.
+pub fn parse_srcs(text: &str, levels: u32) -> Result<u64, String> {
+    let words: Vec<&str> = text.split(',').collect();
+    if words.len() as u32 != levels || levels > 32 {
+        return Err(format!("src={text:?} does not name {levels} levels"));
+    }
+    let mut bits = 0u64;
+    for (l, w) in words.iter().enumerate() {
+        bits |= match *w {
+            "own" => 0,
+            "chain" => 1,
+            "tail" => 2,
+            _ => return Err(format!("src={text:?}: {w:?} is not own, chain or tail")),
+        } << (2 * l);
+    }
+    Ok(bits)
+}
+
 impl SavedTexels {
-    /// Texels of all levels and layers (the slices of every level of a 3D image).
-    fn texels(&self) -> u64 {
-        (0..self.levels).map(|l| level_extent3(self.width, self.height, l, self.depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64).sum::<u64>() * self.layers as u64
+    /// The block of the record's format (`block_of`): None for a format of single texels.
+    pub fn block(&self) -> Option<(u32, u32, u32)> {
+        block_of(self.vkformat)
     }
 
-    /// Bytes per texel the data holds (None: the data is not a whole number of texels, or empty).
+    fn unit(&self) -> (u32, u32) {
+        self.block().map_or((1, 1), |b| (b.0, b.1))
+    }
+
+    /// Units (texels, or blocks) of one layer of one level, every slice of it.
+    fn level_unit_count(&self, level: u32) -> u64 {
+        let (bw, bh) = self.unit();
+        let (w, h, d) = level_units(self.width, self.height, level, self.depth, bw, bh);
+        w as u64 * h as u64 * d as u64
+    }
+
+    /// Units of all levels and layers (the slices of every level of a 3D image).
+    fn texels(&self) -> u64 {
+        (0..self.levels).map(|l| self.level_unit_count(l)).sum::<u64>() * self.layers as u64
+    }
+
+    /// Bytes per unit the data holds (None: the data is not a whole number of units, or empty). A unit is a texel, or a block
+    /// for a block-compressed format, whose size is the format's own: the data must be exactly that many bytes.
     pub fn texel_bytes(&self) -> Option<u32> {
         let n = self.texels();
+        if let Some((_, _, bb)) = self.block() {
+            return (n > 0 && self.data.len() as u64 == n * bb as u64).then_some(bb);
+        }
         (n > 0 && !self.data.is_empty() && self.data.len() as u64 % n == 0).then(|| (self.data.len() as u64 / n) as u32)
     }
 
-    /// (byte offset, width, height) of one level of one layer. For a 3D image (`depth` > 1) the slices of the level follow
-    /// each other, z-major, tightly packed: the offset is the start of the level's slice 0 (layer 0 only).
+    /// Bytes of one layer of `level` (every slice of a 3D level).
+    pub fn level_len(&self, level: u32) -> Option<u64> {
+        Some(self.level_unit_count(level) * self.texel_bytes()? as u64)
+    }
+
+    /// (byte offset, width, height) of one level of one layer; width and height are the level's size in texels (a block-compressed
+    /// level's edge extent reaches the subresource edge: Vulkan spec, `VkBufferImageCopy`, `imageExtent`). For a 3D image
+    /// (`depth` > 1) the slices of the level follow each other, z-major, tightly packed: the offset is the start of the level's
+    /// slice 0 (layer 0 only).
     pub fn region(&self, level: u32, layer: u32) -> Option<(u64, u32, u32)> {
         if level >= self.levels || layer >= self.layers {
             return None;
         }
         let tb = self.texel_bytes()? as u64;
-        let at = |l: u32| level_extent(self.width, self.height, l);
-        let before: u64 = (0..level).map(|l| level_extent3(self.width, self.height, l, self.depth)).map(|(w, h, d)| w as u64 * h as u64 * d as u64 * tb * self.layers as u64).sum();
-        let (w, h) = at(level);
-        Some((before + layer as u64 * w as u64 * h as u64 * tb, w, h))
+        let before: u64 = (0..level).map(|l| self.level_unit_count(l) * tb * self.layers as u64).sum();
+        let (w, h) = level_extent(self.width, self.height, level);
+        Some((before + layer as u64 * self.level_unit_count(level) * tb, w, h))
     }
+}
+
+/// A tail-resident level of a block-compressed image's layout: (mip, x, y, width, height, partial): its position inside the tail
+/// block and its size in blocks, and whether its size in texels is not a whole number of blocks.
+pub type TailLevel = (u32, u32, u32, u32, u32, bool);
+
+/// The partial-block tail levels whose blocks the record takes from the GPU-written tail view: all of them when the view's write
+/// generation is newer than the image's last upload (`Image::upload_gen`), none otherwise (the image's own bytes stand). A pure
+/// write-generation rule: no position or size is computed here (the T#'s own layout gave them), no hardware math.
+pub fn partial_tail_levels(levels: &[TailLevel], tail_gen: u64, upload_gen: u64) -> Vec<TailLevel> {
+    if tail_gen > upload_gen {
+        levels.iter().copied().filter(|l| l.5).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Copies a `cols` x `rows` rectangle of `bb`-byte units from `src` (rows of `src_cols` units; the rectangle starts at unit
+/// (`sx`, `sy`)) into `dst` (rows of `dst_cols` units; starting at (`dx`, `dy`)). False, nothing copied, when either rectangle
+/// reaches outside its buffer: a splice never writes or reads past a record.
+#[allow(clippy::too_many_arguments)]
+pub fn splice_units(dst: &mut [u8], dst_cols: u32, dx: u32, dy: u32, src: &[u8], src_cols: u32, sx: u32, sy: u32, cols: u32, rows: u32, bb: u32) -> bool {
+    let (bb, cols64, rows64) = (bb as u64, cols as u64, rows as u64);
+    let fits = |len: usize, stride: u32, x: u32, y: u32| (x as u64 + cols64) <= stride as u64 && (y as u64 + rows64) * stride as u64 * bb <= len as u64;
+    if cols == 0 || rows == 0 || !fits(dst.len(), dst_cols, dx, dy) || !fits(src.len(), src_cols, sx, sy) {
+        return false;
+    }
+    let row_bytes = (cols64 * bb) as usize;
+    for r in 0..rows as u64 {
+        let d = (((dy as u64 + r) * dst_cols as u64 + dx as u64) * bb) as usize;
+        let s = (((sy as u64 + r) * src_cols as u64 + sx as u64) * bb) as usize;
+        dst[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+    }
+    true
+}
+
+/// One rectangle of blocks of a block-compressed record to take from a GPU-written view (`apply_block_edit`).
+#[derive(Clone, Copy, Debug)]
+pub struct BlockEdit<'a> {
+    pub level: u32,
+    pub layer: u32,
+    /// The source: rows of `src_cols` blocks, the rectangle at (`sx`, `sy`).
+    pub src: &'a [u8],
+    pub src_cols: u32,
+    pub sx: u32,
+    pub sy: u32,
+    /// The rectangle's size in blocks (clipped to the record's level).
+    pub cols: u32,
+    pub rows: u32,
+    pub from: LevelSrc,
+}
+
+/// Writes a block rectangle into level `edit.level`, layer `edit.layer` of a block-compressed record and marks the level in
+/// `srcs` (two bits a level). The pure byte splice the record builder is made of: the writer reads the views, this puts
+/// their blocks where the record's level holds them. Errors name what does not fit; nothing is half written.
+pub fn apply_block_edit(rec: &mut SavedTexels, srcs: &mut u64, edit: &BlockEdit) -> Result<(), String> {
+    let Some((_, _, bb)) = rec.block() else { return Err("not a block-compressed record".into()) };
+    let (off, _, _) = rec.region(edit.level, edit.layer).ok_or_else(|| format!("no level {} layer {}", edit.level, edit.layer))?;
+    let (bw, bh) = (rec.width.max(1), rec.height.max(1));
+    let (cols_l, rows_l, _) = level_units(bw, bh, edit.level, 1, 4, 4);
+    let (cols, rows) = (edit.cols.min(cols_l), edit.rows.min(rows_l));
+    let len = (cols_l as u64 * rows_l as u64 * bb as u64) as usize;
+    let at = off as usize;
+    let dst = rec.data.get_mut(at..at + len).ok_or("level outside the record")?;
+    if !splice_units(dst, cols_l, 0, 0, edit.src, edit.src_cols, edit.sx, edit.sy, cols, rows, bb) {
+        return Err(format!("level {} layer {}: the {}x{} blocks at ({}, {}) do not fit the source", edit.level, edit.layer, cols, rows, edit.sx, edit.sy));
+    }
+    if edit.level < 32 {
+        *srcs = (*srcs & !(3u64 << (2 * edit.level))) | ((edit.from as u64) << (2 * edit.level));
+    }
+    Ok(())
 }
 
 /// FNV-1a, 64 bits.
@@ -322,6 +615,9 @@ pub struct GimgRec {
     /// base, format, size and levels). None: the bytes are in this frame's own file. `offset` is always the place in the file
     /// that holds them.
     pub from: Option<u32>,
+    /// A block-compressed record's `src=` words (`LevelSrc`, two bits a level); None: the line has none (every record of a format
+    /// of single texels, and every NFSAVE2 line).
+    pub srcs: Option<u64>,
 }
 
 /// What `meta.txt` says of a frame's `gimg-<i>.bin`.
@@ -346,8 +642,8 @@ impl GimgRec {
             self.offset,
             self.bytes,
             self.fnv,
-            self.from.map_or(String::new(), |j| format!(" from={j}"))
-        )
+            self.from.map_or(String::new(), |j| format!(" from={j}")),
+        ) + &self.srcs.map_or(String::new(), |b| format!(" src={}", srcs_text(b, self.levels)))
     }
 
     fn parse(text: &str) -> Result<GimgRec, String> {
@@ -370,6 +666,10 @@ impl GimgRec {
             bytes: num("bytes")?,
             fnv: hex("fnv")?,
             from: if kv.contains_key("from") { Some(num("from")? as u32) } else { None },
+            srcs: match kv.get("src") {
+                Some(t) => Some(parse_srcs(t, num("levels")? as u32)?),
+                None => None,
+            },
         })
     }
 }
@@ -417,6 +717,11 @@ pub fn write_gimg(dir: &Path, i: usize, imgs: &[SavedTexels]) -> std::io::Result
 /// bytes at `offset` (the caller compared them), and the record says so (`from`). Records of images written here have the
 /// offset in this file. A frame stores an image only when its bytes changed, so a save stays small.
 pub fn write_gimg_with(dir: &Path, i: usize, imgs: &[SavedTexels], refs: &[Option<(u32, u64)>]) -> std::io::Result<GimgMeta> {
+    write_gimg_full(dir, i, imgs, refs, &[])
+}
+
+/// [`write_gimg_with`] where image `k` with `srcs[k] = Some(bits)` carries the `src=` words of its levels (`LevelSrc`).
+pub fn write_gimg_full(dir: &Path, i: usize, imgs: &[SavedTexels], refs: &[Option<(u32, u64)>], srcs: &[Option<u64>]) -> std::io::Result<GimgMeta> {
     let f = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(format!("gimg-{i}.bin")))?;
     let mut w = BufWriter::new(f);
     let mut recs = Vec::with_capacity(imgs.len());
@@ -442,6 +747,7 @@ pub fn write_gimg_with(dir: &Path, i: usize, imgs: &[SavedTexels], refs: &[Optio
             bytes: t.data.len() as u64,
             fnv: fnv1a64(&t.data),
             from,
+            srcs: srcs.get(k).copied().flatten(),
         });
     }
     w.flush()?;
@@ -504,7 +810,18 @@ pub fn read_gimg(dir: &Path, i: usize, meta: &GimgMeta) -> Result<Vec<SavedTexel
         super::file_host::load::block(r.bytes, ns, ns);
         let t = SavedTexels { base: r.base, vkformat: r.vkformat, width: r.width, height: r.height, layers: r.layers, depth: r.depth, levels: r.levels, data };
         if t.texel_bytes().is_none() {
-            return Err(format!("{}: image {k} ({:x}) holds {} bytes, not a whole number of texels of {}x{} x{} layers x{} levels", path.display(), r.base, r.bytes, r.width, r.height, r.layers, r.levels));
+            return Err(format!(
+                "{}: image {k} ({:x}) holds {} bytes, not {} (a whole number of {}) of {}x{} x{} layers x{} levels",
+                path.display(),
+                r.base,
+                r.bytes,
+                if t.block().is_some() { "the exact sum of its blocks" } else { "a whole number of texels" },
+                if t.block().is_some() { "blocks" } else { "texels" },
+                r.width,
+                r.height,
+                r.layers,
+                r.levels
+            ));
         }
         if fnv1a64(&t.data) != r.fnv {
             return Err(format!("{}: image {k} ({:x}) does not match its fnv", path.display(), r.base));
@@ -696,6 +1013,13 @@ pub struct FrameMeta {
     /// aperture the title set (`sceKernelSetPrtAperture`): non-resident pages. A GPU read of one returns zero; the frame's
     /// texture readers read them so. (`nonres.<i>.<k>=<start hex> <end hex>`.)
     pub nonres: Vec<(u64, u64)>,
+    /// The metadata a target binds and the surface it belongs to (`metab.<i>.<k>=<meta hex> <surface hex> dcc|htile`): what a
+    /// question such as "is DCC enabled where this surface is bound as a target" is answered from the save itself.
+    pub metab: Vec<(u64, u64, &'static str)>,
+    /// Why a named hole is named (`note.<i>.<k>=<name> <address hex> <text>`), e.g. the levels a record lacks.
+    pub notes: Vec<(String, u64, String)>,
+    /// The wait-release page versions written beside the frame (`cpur-<i>.bin`): (releases, versions). None: no file.
+    pub cpur: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -719,6 +1043,10 @@ impl Meta {
             if let Some(n) = f.cpuv {
                 s.push_str(&format!("frame.{i}.cpuv=cpuv-{i}.bin versions={n}\n"));
             }
+            if let Some((rels, vers)) = f.cpur {
+                s.push_str(&format!("frame.{i}.cpur=cpur-{i}.bin releases={rels} versions={vers}
+"));
+            }
             if let Some(g) = &f.gimg {
                 s.push_str(&format!("frame.{i}.gimg=gimg-{i}.bin images={} bytes={}\n", g.recs.len(), g.bytes));
                 for (k, r) in g.recs.iter().enumerate() {
@@ -730,6 +1058,12 @@ impl Meta {
             }
             for (k, (lo, hi)) in f.nonres.iter().enumerate() {
                 s.push_str(&format!("nonres.{i}.{k}={lo:x} {hi:x}\n"));
+            }
+            for (k, (meta, surface, kind)) in f.metab.iter().enumerate() {
+                s.push_str(&format!("metab.{i}.{k}={meta:x} {surface:x} {kind}\n"));
+            }
+            for (k, (name, a, text)) in f.notes.iter().enumerate() {
+                s.push_str(&format!("note.{i}.{k}={name} {a:x} {text}\n"));
             }
             // What the device holds at a base and the file has the texels of: not a hole, read back as the frame's marker.
             for (k, (name, a)) in f.gpu.iter().enumerate() {
@@ -756,8 +1090,8 @@ impl SaveReader {
     pub fn open(dir: &Path) -> Result<SaveReader, String> {
         let text = std::fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
         let meta: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        if !matches!(meta.get("format").map(String::as_str), Some(FORMAT | FORMAT_V1)) {
-            return Err("not an NFSAVE1 or NFSAVE2 save".into());
+        if !matches!(meta.get("format").map(String::as_str), Some(FORMAT | FORMAT_V2 | FORMAT_V1)) {
+            return Err("not an NFSAVE1, NFSAVE2 or NFSAVE3 save".into());
         }
         let raw = std::fs::read(dir.join("blocks.idx")).map_err(|e| format!("blocks.idx: {e}"))?;
         if raw.len() % IDX_BYTES != 0 {
@@ -858,7 +1192,7 @@ mod tests {
         let hb = s.add(0x20_0000, &b).unwrap();
         s.flush().unwrap();
         write_frame_blocks(&dir, 0, &[(0x10_0000, ha), (0x20_0000, hb)]).unwrap();
-        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![], gimg: None }] }.write(&dir).unwrap();
+        Meta { screen: "title".into(), exe: "dsport.exe".into(), frames: vec![FrameMeta { flip: 7, display: Some((1920, 1080, 0, 0x4_1000_0000)), holes: vec![("target_contents".into(), 0x4_1000_0000)], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![], gimg: None, ..Default::default() }] }.write(&dir).unwrap();
         let r = SaveReader::open(&dir).unwrap();
         assert_eq!(r.frames(), 1);
         assert_eq!(r.meta["screen"], "title");
@@ -896,7 +1230,7 @@ mod tests {
         std::fs::write(dir.join("cpuw-1.pages"), raw).unwrap();
         assert!(read_cpuw_pages(&dir, 1).is_err());
         // The meta line names the file, its count and the failed takes.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: c, cpuv: None, nonres: vec![], gimg: None };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: c, cpuv: None, nonres: vec![], gimg: None, ..Default::default() };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some((3, 0))), f(None)] }.render();
         assert!(text.contains("frame.0.cpuw=cpuw-0.pages pages=3 failed_takes=0\n"), "{text}");
         assert!(!text.contains("frame.1.cpuw"), "{text}");
@@ -918,7 +1252,7 @@ mod tests {
         write_cpuv(&dir, 3, &[]).unwrap();
         assert_eq!(read_cpuv(&dir, 3).unwrap(), Vec::<CpuVer>::new());
         // The meta line names the file and its count; a frame with none says nothing.
-        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: c, nonres: vec![], gimg: None };
+        let f = |c| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: c, nonres: vec![], gimg: None, ..Default::default() };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(3)), f(None)] }.render();
         assert!(text.contains("frame.0.cpuv=cpuv-0.bin versions=3
 "), "{text}");
@@ -970,7 +1304,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
         imgs.push(v.clone());
         let m = write_gimg(&dir, 0, &imgs).unwrap();
         assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
-        let f = FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![], gimg: Some(m.clone()) };
+        let f = FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![], gimg: Some(m.clone()), ..Default::default() };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f] }.render();
         assert!(text.contains("layers=1 depth=5 levels=1"), "{text}");
         assert!(!text.lines().filter(|l| l.starts_with("gimg.0.0=") || l.starts_with("gimg.0.1=")).any(|l| l.contains("depth=")), "a 2D line has no depth: {text}");
@@ -1006,7 +1340,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
         assert_eq!(m1.recs[1].offset, m0.recs[1].offset);
         assert_eq!(read_gimg(&dir, 1, &m1).unwrap(), changed);
         // The text carries `from=`, and a line without it reads as before.
-        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![(0x1000, 0x3000)], gimg: g };
+        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![(0x1000, 0x3000)], gimg: g, ..Default::default() };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(m0.clone())), f(Some(m1.clone()))] }.render();
         assert!(text.contains("fnv=") && text.lines().filter(|l| l.starts_with("gimg.1.") && l.contains(" from=0")).count() == 1, "{text}");
         assert!(text.contains("nonres.1.0=1000 3000\n"), "{text}");
@@ -1055,7 +1389,7 @@ frame.2.cpuv=cpuv-2.bin versions=3
         assert!(write_gimg(&dir, 0, &imgs).is_err());
         assert_eq!(read_gimg(&dir, 0, &m).unwrap(), imgs);
         // The meta text names the file, the count and the total, and one line per image; the reader follows it.
-        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![], gimg: g };
+        let f = |g| FrameMeta { flip: 1, display: None, holes: vec![], gpu: vec![], cpuw: None, cpuv: None, nonres: vec![], gimg: g, ..Default::default() };
         let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f(Some(m.clone())), f(None)] }.render();
         assert!(text.contains("frame.0.gimg=gimg-0.bin images=2 bytes=196\n"), "{text}");
         assert!(text.contains("gimg.0.1=base=400200000 vkformat=70 width=5 height=3 layers=1 levels=3 offset=160 bytes=36 fnv="), "{text}");
@@ -1172,6 +1506,174 @@ frame.2.cpuv=cpuv-2.bin versions=3
         // Never overwrites a save.
         assert!(BlockStore::create(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bc_rec(vkformat: i32, w: u32, h: u32, layers: u32, levels: u32) -> SavedTexels {
+        let (bw, bh, bb) = block_of(vkformat).unwrap();
+        let units: u64 = (0..levels).map(|l| level_units(w, h, l, 1, bw, bh)).map(|(a, b, d)| a as u64 * b as u64 * d as u64).sum::<u64>() * layers as u64;
+        SavedTexels { base: 0x4000_0000, vkformat, width: w, height: h, layers, depth: 1, levels, data: vec![0; (units * bb as u64) as usize] }
+    }
+
+    /// A block-compressed record holds each level as `ceil(w/4) x ceil(h/4)` blocks of the format's own size, and the byte sum is exact.
+    #[test]
+    fn a_block_compressed_record_is_counted_in_blocks_and_its_byte_sum_is_exact() {
+        // BC7 2048x2048, 12 levels: 512x512, 256x256, ..., 1x1 blocks (the last level's 4x4 texels, then 2x2 and 1x1, are one block each).
+        let r = bc_rec(145, 2048, 2048, 1, 12);
+        assert_eq!(r.data.len(), 349_527 * 16);
+        assert_eq!(r.data.len(), 5_592_432);
+        assert_eq!(r.texel_bytes(), Some(16));
+        assert_eq!(r.region(0, 0), Some((0, 2048, 2048)));
+        assert_eq!(r.region(1, 0), Some((512 * 512 * 16, 1024, 1024)));
+        assert_eq!(r.region(11, 0), Some((5_592_432 - 16, 1, 1)));
+        assert_eq!(r.level_len(0), Some(512 * 512 * 16));
+        // One byte more or less is not a record.
+        let mut cut = r.clone();
+        cut.data.pop();
+        assert_eq!(cut.texel_bytes(), None);
+        let mut long = r;
+        long.data.push(0);
+        assert_eq!(long.texel_bytes(), None);
+        // A BC1 level of 2x2 texels is one 8-byte block; its region extent is the 2x2 texels (the edge of the subresource).
+        let r = bc_rec(133, 2, 2, 1, 2);
+        assert_eq!((r.data.len(), r.texel_bytes()), (16, Some(8)));
+        assert_eq!((r.region(0, 0), r.region(1, 0), r.level_len(0)), (Some((0, 2, 2)), Some((8, 1, 1)), Some(8)));
+        // Layers follow each other inside a level, levels are major.
+        let r = bc_rec(139, 8, 8, 3, 2);
+        assert_eq!((r.region(0, 1), r.region(1, 0), r.region(1, 2)), (Some((32, 8, 8)), Some((96, 4, 4)), Some((112, 4, 4))));
+        assert_eq!((block_of(130), block_of(131), block_of(146), block_of(147)), (None, Some((4, 4, 8)), Some((4, 4, 16)), None));
+        // The record's lines carry `src=` words and read back; a wrong word or count is refused.
+        assert_eq!(parse_srcs(&srcs_text(0b10_01_00, 3), 3), Ok(0b10_01_00));
+        assert_eq!(srcs_text(0b10_01_00, 3), "own,chain,tail");
+        assert!(parse_srcs("own,chain", 3).is_err() && parse_srcs("own,chain,heap", 3).is_err());
+    }
+
+    #[test]
+    fn a_block_edit_splices_blocks_into_one_level_and_marks_its_source() {
+        let mut r = bc_rec(133, 8, 8, 1, 2);
+        let mut srcs = 0u64;
+        // A 2x2-block source (8 bytes a block) written into level 0 (2x2 blocks); level 1 is one block.
+        let src: Vec<u8> = (0..4u8).flat_map(|b| [b + 1; 8]).collect();
+        apply_block_edit(&mut r, &mut srcs, &BlockEdit { level: 0, layer: 0, src: &src, src_cols: 2, sx: 0, sy: 0, cols: 2, rows: 2, from: LevelSrc::Chain }).unwrap();
+        assert_eq!(&r.data[..32], &src[..]);
+        assert_eq!(srcs, 1);
+        // One block taken from the middle of a larger source (a tail block's view) into level 1.
+        let big: Vec<u8> = (0..16u8).flat_map(|b| [b + 10; 8]).collect();
+        apply_block_edit(&mut r, &mut srcs, &BlockEdit { level: 1, layer: 0, src: &big, src_cols: 4, sx: 2, sy: 1, cols: 1, rows: 1, from: LevelSrc::Tail }).unwrap();
+        assert_eq!(&r.data[32..40], &[16u8; 8]);
+        assert_eq!(srcs, 1 | (2 << 2));
+        assert_eq!(&r.data[..32], &src[..], "the other level is as it was");
+        // A rectangle past the source, a missing level and a record of single texels are refused, nothing written.
+        let before = r.data.clone();
+        assert!(apply_block_edit(&mut r, &mut srcs, &BlockEdit { level: 0, layer: 0, src: &big, src_cols: 4, sx: 3, sy: 0, cols: 2, rows: 1, from: LevelSrc::Tail }).is_err());
+        assert!(apply_block_edit(&mut r, &mut srcs, &BlockEdit { level: 5, layer: 0, src: &big, src_cols: 4, sx: 0, sy: 0, cols: 1, rows: 1, from: LevelSrc::Tail }).is_err());
+        assert_eq!(r.data, before);
+        let mut plain = SavedTexels { base: 1, vkformat: 37, width: 2, height: 2, layers: 1, depth: 1, levels: 1, data: vec![0; 16] };
+        assert!(apply_block_edit(&mut plain, &mut srcs, &BlockEdit { level: 0, layer: 0, src: &big, src_cols: 4, sx: 0, sy: 0, cols: 1, rows: 1, from: LevelSrc::Tail }).is_err());
+        assert!(!splice_units(&mut [0u8; 8], 1, 0, 0, &[0u8; 8], 1, 0, 0, 2, 1, 8), "a rectangle wider than its rows");
+    }
+
+    /// A block-compressed record through the file: the exact byte sum is checked, the `src=` words and the new lines read back.
+    #[test]
+    fn a_block_record_and_the_nfsave3_lines_round_trip() {
+        let dir = scratch("bcrec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut r = bc_rec(145, 16, 16, 1, 3);
+        r.data.iter_mut().enumerate().for_each(|(i, b)| *b = (i % 253) as u8);
+        let m = write_gimg_full(&dir, 0, &[r.clone()], &[None], &[Some(0b10_01_00)]).unwrap();
+        assert_eq!(read_gimg(&dir, 0, &m).unwrap(), vec![r.clone()]);
+        let f = FrameMeta {
+            flip: 1,
+            gimg: Some(m.clone()),
+            metab: vec![(0x9000, 0x1000, "dcc"), (0xa000, 0x2000, "htile")],
+            notes: vec![("gpu_image_levels_not_saved".into(), 0x1000, "levels 9..=11".into())],
+            nonres: merge_spans(vec![(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x3000), (0x8000, 0x9000), (0x8800, 0x8900)]),
+            cpur: Some((2, 5)),
+            ..Default::default()
+        };
+        let text = Meta { screen: "s".into(), exe: "e".into(), frames: vec![f.clone()] }.render();
+        assert!(text.starts_with("format=NFSAVE3\n"), "{text}");
+        assert!(text.contains("src=own,chain,tail\n") && text.contains("metab.0.1=a000 2000 htile\n") && text.contains("note.0.0=gpu_image_levels_not_saved 1000 levels 9..=11\n"), "{text}");
+        assert!(text.contains("nonres.0.0=1000 4000\n") && text.contains("nonres.0.1=8000 9000\n") && !text.contains("nonres.0.2"), "{text}");
+        assert!(text.contains("frame.0.cpur=cpur-0.bin releases=2 versions=5\n"), "{text}");
+        let kv: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(parse_gimg(0, &|k| kv.get(k).map(String::as_str)).unwrap(), Some(m.clone()));
+        // A record that is a byte short of its blocks is refused with the exact-sum message.
+        let path = dir.join("gimg-0.bin");
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        assert!(read_gimg(&dir, 0, &m).is_err());
+        std::fs::write(&path, &whole).unwrap();
+        let mut odd = m.clone();
+        odd.recs[0].bytes -= 1;
+        odd.recs[0].fnv = fnv1a64(&whole[..whole.len() - 1]);
+        assert!(read_gimg(&dir, 0, &odd).unwrap_err().contains("exact sum of its blocks"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wait_release_versions_round_trip_and_a_cut_file_is_refused() {
+        let f = CpurFile {
+            rels: vec![CpurRel { queue: 0, nth: 1, interval: 2, seq: 3, at: 0x4000, label: 0x5000, reference: 7 }, CpurRel { queue: 1, nth: 0, interval: 3, seq: 9, at: 0x4010, label: 0x5008, reference: 8 }],
+            vers: vec![
+                CpurVer { page: 0x1000, sub: 1, rel: 1, bytes: vec![1; CPUV_PAGE] },
+                CpurVer { page: 0x1000, sub: 2, rel: 2, bytes: vec![2; CPUV_PAGE] },
+                CpurVer { page: 0x3000, sub: 0, rel: 1, bytes: vec![3; CPUV_PAGE] },
+            ],
+        };
+        let z = encode_cpur(&f);
+        assert_eq!(decode_cpur(&z).unwrap(), f);
+        assert_eq!(decode_cpur(&encode_cpur(&CpurFile::default())).unwrap(), CpurFile::default());
+        // A cut deflate stream, a wrong magic, a count that does not fit, an unsorted pair and a release the file lacks are refused.
+        assert!(decode_cpur(&z[..z.len() / 2]).is_err());
+        let raw = miniz_oxide::inflate::decompress_to_vec(&z).unwrap();
+        let re = |b: &[u8]| miniz_oxide::deflate::compress_to_vec(b, 1);
+        assert!(decode_cpur(&re(&raw[..raw.len() - 1])).is_err());
+        let mut bad = raw.clone();
+        bad[0] = b'X';
+        assert!(decode_cpur(&re(&bad)).is_err());
+        let mut swapped = f.clone();
+        swapped.vers.swap(0, 1);
+        assert!(decode_cpur(&encode_cpur(&swapped)).is_err());
+        let mut nowait = f.clone();
+        nowait.vers[2].rel = 3;
+        assert!(decode_cpur(&encode_cpur(&nowait)).is_err());
+        let dir = scratch("cpur");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_cpur(&dir, 2, &f).unwrap();
+        assert_eq!(read_cpur(&dir, 2).unwrap(), f);
+        assert!(read_cpur(&dir, 3).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tail levels of partial blocks come from the GPU-written tail view only when it is newer than the image's last upload.
+    #[test]
+    fn partial_tail_levels_follow_the_write_generation_of_the_view_against_the_upload() {
+        // BC1 16x16, 5 levels: the last three (4x4, 2x2, 1x1 texels) sit in the tail block; 2x2 and 1x1 are partial blocks.
+        let levels: Vec<TailLevel> = vec![(2, 0, 0, 1, 1, false), (3, 1, 0, 1, 1, true), (4, 2, 0, 1, 1, true)];
+        let upload_first = partial_tail_levels(&levels, 9, 5);
+        assert_eq!(upload_first, vec![(3, 1, 0, 1, 1, true), (4, 2, 0, 1, 1, true)], "the view was written after the upload: taken");
+        assert!(partial_tail_levels(&levels, 5, 9).is_empty(), "the upload is newer: the image's own bytes stand");
+        assert!(partial_tail_levels(&levels, 7, 7).is_empty(), "the same generation is not newer");
+        // Applied to a record: the taken level carries `src=tail`, the others stay `own`.
+        let mut r = bc_rec(133, 16, 16, 1, 5);
+        let mut srcs = 0u64;
+        let tail_view: Vec<u8> = (0..8 * 4).map(|i| i as u8 + 1).collect();
+        for l in &upload_first {
+            apply_block_edit(&mut r, &mut srcs, &BlockEdit { level: l.0, layer: 0, src: &tail_view, src_cols: 4, sx: l.1, sy: l.2, cols: l.3, rows: l.4, from: LevelSrc::Tail }).unwrap();
+        }
+        assert_eq!(srcs_text(srcs, 5), "own,own,own,tail,tail");
+        let (o3, _, _) = r.region(3, 0).unwrap();
+        assert_eq!(&r.data[o3 as usize..o3 as usize + 8], &tail_view[8..16], "level 3's block is the tail view's block at (1, 0)");
+    }
+
+    #[test]
+    fn merged_spans_are_the_same_addresses_in_fewer_lines() {
+        assert_eq!(merge_spans(vec![(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x3000)]), vec![(0x1000, 0x4000)]);
+        assert_eq!(merge_spans(vec![(0x5000, 0x6000), (0x1000, 0x3000), (0x2000, 0x2800), (0x4000, 0x4000)]), vec![(0x1000, 0x3000), (0x5000, 0x6000)]);
+        assert_eq!(merge_spans(vec![]), vec![]);
+        // A run of 50 000 one-page spans is one line.
+        let pages: Vec<(u64, u64)> = (0..50_000u64).map(|p| (p * 0x1000, (p + 1) * 0x1000)).collect();
+        assert_eq!(merge_spans(pages), vec![(0, 50_000 * 0x1000)]);
     }
 
     impl SaveReader {

@@ -665,6 +665,10 @@ impl Reader {
             }
             // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
             // num_instances (the register is VGT_NUM_INSTANCES: the reader's instance count is set as NUM_INSTANCES sets it); another index is named.
+            // `PM4_PFP_SET_UCONFIG_REG_INDEX` ordinal2 (gfx9_plus_merged_f32_pfp_pm4_packets.h): reg_offset 15:0, reserved1 27:16, index 31:28. A bit set in
+            // reserved1 is a write this walk does not carry out: named with the field (dword 1 bits 27:16), nothing written, whatever the index.
+            // Cost: one mask test per SET_UCONFIG_REG_INDEX.
+            op::SET_UCONFIG_REG_INDEX if (p(0) >> 16) & 0xFFF != 0 => self.skips.note_detail(name::REG_INDEX_UNMODELLED, (p(0) >> 16) & 0xFFF),
             op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
                 0 | 2 => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
                 3 => {

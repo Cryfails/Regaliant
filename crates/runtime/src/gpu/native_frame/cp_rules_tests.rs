@@ -291,3 +291,49 @@ fn cp2_a_draw_before_any_num_instances_is_flagged_unset() {
     assert_eq!(flags_of(vec![], true), vec![true]);
     assert_eq!(flags_of(vec![pkt(op::NUM_INSTANCES, &[1]), draw()], false), vec![true, true]);
 }
+
+/// SET_UCONFIG_REG_INDEX (PAL `PM4_PFP_SET_UCONFIG_REG_INDEX` ordinal2: reg_offset 15:0, reserved1 27:16, index 31:28): every single bit 16..27, and the whole
+/// reserved range, names `reg_index_unmodelled` with the field (dword 1 bits 27:16) and writes nothing, for every index (a refused index 3 sets no NUM_INSTANCES).
+#[test]
+fn cp2_set_uconfig_reg_index_refuses_every_reserved_bit_and_writes_nothing() {
+    for index in [0u32, 2, 3] {
+        for bit in 16..28 {
+            let mut rig = Rig::new();
+            rig.run(&pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | 1 << bit | index << 28, 7]));
+            assert_eq!(rig.reader.reg(Space::Uc, 0x30), 0, "index {index} bit {bit}");
+            assert!(rig.only(&format!("reg_index_unmodelled:{}", 1u32 << (bit - 16))), "index {index} bit {bit}: {:?}", rig.names());
+            assert_eq!(rig.reader.state().num_instances, 1, "index {index} bit {bit}");
+        }
+        let mut all = Rig::new();
+        all.run(&pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | 0x0FFF_0000 | index << 28, 7]));
+        assert_eq!(all.reader.reg(Space::Uc, 0x30), 0);
+        assert!(all.only("reg_index_unmodelled:4095"));
+    }
+}
+
+/// Must change nothing: with the reserved range clear, index 0 and 2 write the register, index 3 with a value dword writes it and sets NUM_INSTANCES, every
+/// reg_offset the field holds writes its register, and every index above 3 (bits 31:28) is still named by its own value and writes nothing.
+#[test]
+fn cp2_set_uconfig_reg_index_with_clear_reserved_bits_behaves_as_before() {
+    for index in [0u32, 2, 3] {
+        for offset in [0u32, 1, 0x30, 0x7F, 0xFF] {
+            let mut ok = Rig::new();
+            ok.run(&pkt(op::SET_UCONFIG_REG_INDEX, &[offset | index << 28, 9, 10]));
+            assert_eq!(ok.reader.reg(Space::Uc, offset), 9, "index {index} offset {offset:#x}");
+            assert_eq!(ok.reader.reg(Space::Uc, offset + 1), 10);
+            assert!(ok.reader.skips.is_empty(), "{:?}", ok.names());
+        }
+    }
+    let mut three = Rig::new();
+    three.run(&pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | 3 << 28, 5]));
+    assert_eq!(three.reader.state().num_instances, 5);
+    assert_eq!(flags_of(vec![pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | 3 << 28, 5])], false), vec![true]);
+    // A refused index 3 (a reserved bit set) leaves a draw's NUM_INSTANCES unset.
+    assert_eq!(flags_of(vec![pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | 1 << 16 | 3 << 28, 5])], false), vec![false]);
+    for index in (1u32..16).filter(|i| !matches!(i, 2 | 3)) {
+        let mut rig = Rig::new();
+        rig.run(&pkt(op::SET_UCONFIG_REG_INDEX, &[0x30 | index << 28, 7]));
+        assert_eq!(rig.reader.reg(Space::Uc, 0x30), 0, "index {index}");
+        assert!(rig.only(&format!("reg_index_unmodelled:{index}")), "index {index}: {:?}", rig.names());
+    }
+}

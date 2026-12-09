@@ -1896,4 +1896,115 @@ mod tests {
         // v1 << 27: lanes up to 255 overflow 32 bits.
         assert_eq!(dispatch_copy(&s, &u, RSRC2, [4, 1, 1], [64, 1, 1], true, &none).unwrap_err(), why::WRAP);
     }
+    /// R16 (rows proof 127, desc 130): names the program refusals the other tests do not reach, each from a one-instruction change of a
+    /// proved copy. The name carries the instruction form after a colon (`why:form`). Cost: none per frame (a proof runs once per
+    /// distinct program).
+    #[test]
+    fn r16_the_program_refusals_not_reached_elsewhere_are_named() {
+        let end = [sopp("s_endpgm", 0)];
+        let wait = [sopp("s_waitcnt", 0)];
+        let ld = mubuf("buffer_load_format_x", 3, 1, 0, true, false, 0);
+        let st = mubuf("buffer_store_format_x", 3, 1, 4, true, false, 0);
+        let name = |p: &[u32]| prove(&insts(p), 12).unwrap_err();
+        // The unchanged copy is proved.
+        assert!(prove(&insts(&prog(&[&lane_index(), &ld, &wait, &st, &end])), 12).is_ok());
+        // A store of a form the proof has no rule for.
+        let p = prog(&[&lane_index(), &mubuf("buffer_store_byte", 3, 1, 4, true, false, 0), &end]);
+        assert_eq!(name(&p), "copy_proof_store_form:buffer_store_byte");
+        // A load or store address no expression gives (v9 is never written).
+        let p = prog(&[&lane_index(), &mubuf("buffer_load_format_x", 3, 9, 0, true, false, 0), &wait, &st, &end]);
+        assert!(name(&p).starts_with("copy_proof_load_address_unknown"), "{}", name(&p));
+        let p = prog(&[&lane_index(), &ld, &wait, &mubuf("buffer_store_format_x", 3, 9, 4, true, false, 0), &end]);
+        assert!(name(&p).starts_with("copy_proof_store_address_unknown"), "{}", name(&p));
+        // A descriptor that is not four unmodified user SGPRs (s16 is a system register at 12 user SGPRs).
+        let p = prog(&[&lane_index(), &mubuf("buffer_load_format_x", 3, 1, 16, true, false, 0), &wait, &st, &end]);
+        assert!(name(&p).starts_with("copy_proof_descriptor_not_user_data"), "{}", name(&p));
+        // A VOP3 with the clamp bit set is not the plain operation.
+        let mut a = lane_index();
+        a[0] |= 1 << 15;
+        let p = prog(&[&a, &ld, &wait, &st, &end]);
+        assert!(name(&p).starts_with("copy_proof_instruction_modifiers"), "{}", name(&p));
+        // A scalar buffer load from a base that is not a user descriptor.
+        let p = prog(&[&smem("s_buffer_load_dword", 13, 16, 0), &wait, &lane_index(), &ld, &wait, &st, &end]);
+        assert!(name(&p).starts_with("copy_proof_scalar_load_form"), "{}", name(&p));
+        // Work after the guard's branch target other than the exec restore.
+        let ldc = smem("s_buffer_load_dword", 13, 8, 0);
+        let body = prog(&[&ldc, &wait, &lane_index(), &[vopc("v_cmp_gt_u32", 13, 1)], &[sop1("s_and_saveexec_b32", 14, 106)], &[sopp("s_cbranch_execz", 5)], &ld, &wait, &st]);
+        let restore = [sop2("s_or_b32", 126, 126, 14)];
+        assert!(prove(&insts(&prog(&[&body, &restore, &end])), 12).is_ok());
+        let p = prog(&[&body, &restore, &[vop1("v_mov_b32", 9, 129)], &end]);
+        assert!(name(&p).starts_with("copy_proof_work_after_the_guard_ends"), "{}", name(&p));
+    }
+
+    /// R16 (rows proof 128, desc 130): the dispatch refusals of the descriptor and the launch the other tests do not reach. V# word 1 bit
+    /// 31 is SWIZZLE_ENABLE, bit 30 CACHE_SWIZZLE (Mesa `gfx10-rsrc.json` SQ_BUF_RSRC_WORD1), word 3 bit 23 ADD_TID_ENABLE (RDNA2 ISA 8.1.8
+    /// Table 37): any of them is `copy_descriptor_thread_id_or_swizzled_addressing`, in the source and in the destination descriptor.
+    /// Cost: none per frame beyond the dispatch's own proof (a few comparisons of the descriptor words).
+    #[test]
+    fn r16_the_dispatch_refuses_a_descriptor_or_launch_it_cannot_follow() {
+        let wait = [sopp("s_waitcnt", 0)];
+        let end = [sopp("s_endpgm", 0)];
+        let ld = mubuf("buffer_load_format_x", 3, 1, 0, true, false, 0);
+        let st = mubuf("buffer_store_format_x", 3, 1, 4, true, false, 0);
+        let s = prove(&insts(&prog(&[&lane_index(), &ld, &wait, &st, &end])), 12).unwrap();
+        let none = |_: u64| -> Result<u32, &'static str> { Err("x") };
+        let base = user(&[&vs(0x20_0000, 64), &vs(0x10_0000, 64), &[0; 4]]);
+        let go = |u: &[u32], g: [u32; 3]| dispatch_copy(&s, u, RSRC2, g, [64, 1, 1], true, &none);
+        assert_eq!(go(&base, [1, 1, 1]).unwrap().dst.len, 256);
+        assert_eq!(go(&base, [0, 1, 1]).unwrap_err(), why::EMPTY);
+        for d in [0usize, 4] {
+            for (word, bit) in [(1usize, 31u32), (1, 30), (3, 23)] {
+                let mut u = base.clone();
+                u[d + word] |= 1 << bit;
+                assert_eq!(go(&u, [1, 1, 1]).unwrap_err(), why::ADDRESSING, "descriptor {d} word {word} bit {bit}");
+            }
+        }
+        // The destination selects: component x from selector 5 (G) is a swizzled component.
+        let mut u = base.clone();
+        u[7] = 0x005 | (20 << 12);
+        assert_eq!(go(&u, [1, 1, 1]).unwrap_err(), why::SWIZZLE);
+        // A source stride that is not the element (a destination stride other than the element changes the store layout first).
+        let mut u = base.clone();
+        u[1] = (u[1] & 0xFFFF) | (8 << 16);
+        assert_eq!(go(&u, [1, 1, 1]).unwrap_err(), why::STRIDE);
+        // User data that ends before the destination descriptor.
+        assert_eq!(go(&base[..6], [1, 1, 1]).unwrap_err(), why::USER_SHORT);
+        // A destination past the forwarding bound (2^25 records of 4 B is 128 MiB).
+        let big = user(&[&vs(0x1000_0000, 1 << 25), &vs(0x2000_0000, 1 << 25), &[0; 4]]);
+        assert_eq!(go(&big, [1 << 19, 1, 1]).unwrap_err(), why::TOO_LARGE);
+        assert!(go(&big, [1 << 18, 1, 1]).is_ok(), "64 MiB is the bound itself");
+    }
+
+    /// R16 (row proof 128): a guard on a value that is not the lane's rank, a constant buffer with no bytes, and stores that overlap or
+    /// differ in layout.
+    #[test]
+    fn r16_a_guard_a_constant_buffer_and_stores_that_do_not_tile_the_element_are_named() {
+        let wait = [sopp("s_waitcnt", 0)];
+        let end = [sopp("s_endpgm", 0)];
+        let ldc = smem("s_buffer_load_dword", 13, 8, 0);
+        let ld = mubuf("buffer_load_dword", 2, 1, 0, true, false, 0);
+        let st = mubuf("buffer_store_dword", 2, 1, 4, true, false, 0);
+        let restore = [sop2("s_or_b32", 126, 126, 14)];
+        let guarded = |lane: &[u32]| prog(&[&ldc, &wait, &lane_index(), lane, &[vopc("v_cmp_gt_u32", 13, if lane.is_empty() { 1 } else { 3 })], &[sop1("s_and_saveexec_b32", 14, 106)], &[sopp("s_cbranch_execz", 5)], &ld, &wait, &st, &restore, &end]);
+        let u = |n: u32| user(&[&raw_vs(0x20_0000, 4, 4096), &raw_vs(0x10_0000, 4, 4096), &[0x1000, 4 << 16, n, 0x4dfac]]);
+        let mem = |a: u64| -> Result<u32, &'static str> { if a == 0x1000 { Ok(100) } else { Err("x") } };
+        // The guard on the lane index is a prefix: 100 elements.
+        let s = prove(&insts(&guarded(&[])), 12).unwrap();
+        assert_eq!(dispatch_copy(&s, &u(1), RSRC2, [2, 1, 1], [64, 1, 1], true, &mem).unwrap().dst.len, 400);
+        // The guard on twice the lane index is not the rank of a lane in the stored layout.
+        let s = prove(&insts(&guarded(&[vop2("v_lshlrev_b32", 3, 129, 1)])), 12).unwrap();
+        assert_eq!(dispatch_copy(&s, &u(1), RSRC2, [2, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::GUARD_RANK);
+        // The bound is read from a constant buffer of no records: RDNA2 ISA 8.1 Table 35, every access is out of range.
+        let s = prove(&insts(&guarded(&[])), 12).unwrap();
+        assert_eq!(dispatch_copy(&s, &u(0), RSRC2, [2, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::CONSTANT_BUFFER);
+        // Two stores to the same dword of the element leave no clean tiling; two stores whose lane steps differ are not one layout.
+        let two = mubuf("buffer_load_dwordx2", 2, 1, 0, true, false, 0);
+        let same = prog(&[&lane_index(), &two, &wait, &mubuf("buffer_store_dword", 2, 1, 4, true, false, 0), &mubuf("buffer_store_dword", 3, 1, 4, true, false, 0), &end]);
+        let s = prove(&insts(&same), 12).unwrap();
+        let v = user(&[&raw_vs(0x20_0000, 8, 4096), &raw_vs(0x10_0000, 4, 4096), &[0; 4]]);
+        assert_eq!(dispatch_copy(&s, &v, RSRC2, [1, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::STORES_GAP);
+        let doubled = prog(&[&lane_index(), &[vop2("v_lshlrev_b32", 5, 129, 1)], &two, &wait, &mubuf("buffer_store_dword", 2, 1, 4, true, false, 0), &mubuf("buffer_store_dword", 3, 5, 4, true, false, 0), &end]);
+        let s = prove(&insts(&doubled), 12).unwrap();
+        assert_eq!(dispatch_copy(&s, &v, RSRC2, [1, 1, 1], [64, 1, 1], true, &mem).unwrap_err(), why::STORES_DIFFER);
+    }
 }

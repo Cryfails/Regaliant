@@ -1,0 +1,264 @@
+//! What a new image is made with: the `VkImageCreateInfo` of a surface, the contents it starts with, and what a failed create is
+//! named, as pure functions of the plan and the device's offer (no device call here; `NativeImages::create_spec` is the one place
+//! that asks the device, and it passes the answers in). The tests (`tests/createinfo.rs`) pass made-up offers.
+//!
+//! No new behaviour: these are the decisions `create.rs` made inline, in the same order, with the same driver calls (one
+//! `vkGetPhysicalDeviceFormatProperties` per image, one `vkGetPhysicalDeviceImageFormatProperties` per (format, usage) pair that is cube
+//! compatible, the first time). Cost per frame: none (a handful of integer tests per image made, no allocation).
+//!
+//! Vulkan spec, VkImageCreateInfo valid usage (the rules the create info follows; `valid_usage_violation` is the checker the tests
+//! hold every create info to):
+//! - "If imageType is VK_IMAGE_TYPE_2D, extent.depth must be 1" and "If imageType is VK_IMAGE_TYPE_3D, arrayLayers must be 1".
+//! - "mipLevels must be less than or equal to floor(log2(max(extent.width, extent.height, extent.depth))) + 1".
+//! - "initialLayout must be VK_IMAGE_LAYOUT_UNDEFINED or VK_IMAGE_LAYOUT_PREINITIALIZED"; the images are made UNDEFINED.
+//! - "If samples is not VK_SAMPLE_COUNT_1_BIT": the engine makes one sample (MSAA is `texture_type_unmapped`, `tsharp.rs`).
+//! - VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT: "imageType must be VK_IMAGE_TYPE_2D, extent.width and extent.height must be equal,
+//!   arrayLayers must be greater than or equal to 6".
+//! - Usage and format features: an image of tiling OPTIMAL may be used as STORAGE only if the format's `optimalTilingFeatures`
+//!   contain `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`, and as COLOR_ATTACHMENT only if they contain
+//!   `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT` (`vkGetPhysicalDeviceFormatProperties`, `VkFormatProperties`).
+//! The engine's own rules on top (the game's code in `create.rs` as it was written): no COLOR_ATTACHMENT for a volume (a render target
+//! is a 2D image or a layer of one) or for a block-compressed format.
+
+use super::*;
+
+/// What a create asks, from the plan alone.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Request {
+    pub format: vk::Format,
+    /// A `TYPE_3D` image of `depth` slices.
+    pub volume: bool,
+    /// A cube T# made it.
+    pub cube: bool,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub levels: u32,
+    pub layers: u32,
+}
+
+impl Request {
+    pub(super) fn of(p: &Plan) -> Request {
+        Request { format: p.format, volume: p.volume, cube: p.cube, width: p.width, height: p.height, depth: p.depth, levels: p.levels, layers: p.layers }
+    }
+}
+
+/// What the device says of cube compatible 2D optimal images of one (format, usage): `maxExtent` (the smaller side),
+/// `maxArrayLayers`, `maxMipLevels` of `vkGetPhysicalDeviceImageFormatProperties` with `CUBE_COMPATIBLE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CubeLimits {
+    pub extent: u32,
+    pub layers: u32,
+    pub mips: u32,
+}
+
+impl CubeLimits {
+    /// Vulkan, `vkGetPhysicalDeviceImageFormatProperties`: the image is within `maxExtent`, `maxArrayLayers`, `maxMipLevels`
+    /// (VkImageCreateInfo valid usage: extent, arrayLayers and mipLevels must not exceed them for the flags used).
+    pub(super) fn fits(&self, width: u32, height: u32, layers: u32, levels: u32) -> bool {
+        width <= self.extent && height <= self.extent && layers <= self.layers && levels <= self.mips
+    }
+}
+
+/// The create info, as plain values (the `VkImageCreateInfo` is built from it by [`CreateSpec::info`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct CreateSpec {
+    pub flags: vk::ImageCreateFlags,
+    pub image_type: vk::ImageType,
+    pub format: vk::Format,
+    pub extent: vk::Extent3D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub samples: vk::SampleCountFlags,
+    pub tiling: vk::ImageTiling,
+    pub usage: vk::ImageUsageFlags,
+    pub initial_layout: vk::ImageLayout,
+    /// The image carries `CUBE_COMPATIBLE` (a CUBE view of it can be made).
+    pub cube_ok: bool,
+}
+
+impl CreateSpec {
+    pub(super) fn info(&self) -> vk::ImageCreateInfo<'static> {
+        vk::ImageCreateInfo::default()
+            .flags(self.flags)
+            .image_type(self.image_type)
+            .format(self.format)
+            .extent(self.extent)
+            .mip_levels(self.mip_levels)
+            .array_layers(self.array_layers)
+            .samples(self.samples)
+            .tiling(self.tiling)
+            .usage(self.usage)
+            .initial_layout(self.initial_layout)
+    }
+}
+
+/// Whether an image is made cube compatible by its shape: a cube T# made it, or it is a 2D image of at least six layers whose width
+/// and height are equal (see `cube_compatible`, `tsharp.rs`, for why every such array is made so).
+pub(super) fn cube_shape(cube: bool, volume: bool, depth: u32, layers: u32, width: u32, height: u32) -> bool {
+    cube || (!volume && depth == 1 && layers >= 6 && width == height)
+}
+
+/// The usage of an image of a format whose `optimalTilingFeatures` are `features`: always SAMPLED, TRANSFER_SRC, TRANSFER_DST (the
+/// engine reads, uploads, clears and copies every image); a depth or stencil format adds DEPTH_STENCIL_ATTACHMENT; a colour format
+/// adds STORAGE where the device offers `STORAGE_IMAGE` and COLOR_ATTACHMENT where it offers `COLOR_ATTACHMENT`, never for a
+/// block-compressed format; a volume never has COLOR_ATTACHMENT.
+pub(super) fn usage_by_features(features: vk::FormatFeatureFlags, format: vk::Format, volume: bool) -> vk::ImageUsageFlags {
+    let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+    if old::is_depth(format) {
+        u |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    } else {
+        if features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            u |= vk::ImageUsageFlags::STORAGE;
+        }
+        if features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(format) {
+            u |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+    }
+    if volume { u & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { u }
+}
+
+/// The create info of a request on a device that offers `features` for the format and, for a cube compatible shape, whatever
+/// `cube_limits(usage)` answers (asked only for such a shape, and only after the usage is known). A cube T# whose image the device
+/// cannot make cube compatible is refused by name (`image_cube_compatible_unsupported`); a square array that only could be read as a
+/// cube is made without the flag (a cube view of it is refused by the same name, `view_in`). One sample, OPTIMAL tiling and UNDEFINED
+/// initial layout for every format and shape.
+pub(super) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>) -> Result<CreateSpec, &'static str> {
+    let usage = usage_by_features(features, req.format, req.volume);
+    let cube_ok = cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height)
+        && cube_limits(usage).is_some_and(|l| l.fits(req.width, req.height, req.layers, req.levels));
+    if req.cube && !cube_ok {
+        return Err(name::IMAGE_CUBE_UNSUPPORTED);
+    }
+    Ok(CreateSpec {
+        flags: if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() },
+        image_type: if req.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D },
+        format: req.format,
+        extent: vk::Extent3D { width: req.width, height: req.height, depth: req.depth },
+        mip_levels: req.levels,
+        array_layers: req.layers,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        cube_ok,
+    })
+}
+
+/// The first Vulkan valid-usage rule (above) a create info breaks, as text; None when it breaks none. Not on the create path (the
+/// engine's plans are checked where they are decoded); the tests hold every spec `decide` makes to it.
+pub(super) fn valid_usage_violation(s: &CreateSpec) -> Option<&'static str> {
+    if s.extent.width == 0 || s.extent.height == 0 || s.extent.depth == 0 || s.mip_levels == 0 || s.array_layers == 0 {
+        return Some("an extent, mipLevels or arrayLayers is 0");
+    }
+    if s.image_type == vk::ImageType::TYPE_2D && s.extent.depth != 1 {
+        return Some("a 2D image's extent.depth is not 1");
+    }
+    if s.image_type == vk::ImageType::TYPE_3D && s.array_layers != 1 {
+        return Some("a 3D image's arrayLayers is not 1");
+    }
+    let longest = s.extent.width.max(s.extent.height).max(s.extent.depth);
+    if s.mip_levels > longest.ilog2() + 1 {
+        return Some("mipLevels is past floor(log2(max extent)) + 1");
+    }
+    if s.initial_layout != vk::ImageLayout::UNDEFINED && s.initial_layout != vk::ImageLayout::PREINITIALIZED {
+        return Some("initialLayout is neither UNDEFINED nor PREINITIALIZED");
+    }
+    if s.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) && (s.image_type != vk::ImageType::TYPE_2D || s.extent.width != s.extent.height || s.array_layers < 6) {
+        return Some("CUBE_COMPATIBLE needs a square 2D image of at least 6 layers");
+    }
+    if s.samples != vk::SampleCountFlags::TYPE_1 && (s.image_type != vk::ImageType::TYPE_2D || s.mip_levels != 1 || s.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE)) {
+        return Some("a multisampled image must be 2D, one level, not cube compatible");
+    }
+    None
+}
+
+/// Where a create can fail after the request was accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CreateStage {
+    /// `vkCreateImage` returned an error.
+    Image,
+    /// The memory for the image was not allocated: the driver refused, or the refusal window (`vk::gate_refuses`: video memory ran
+    /// out in the last 250 ms and the request is no smaller than the one that failed) refused with no driver call.
+    Memory,
+    /// `vkBindImageMemory` returned an error.
+    Bind,
+}
+
+/// The name a failed create is given: the same `image_create_failed` at every stage (the consumer that skips the command names the
+/// hole). The cube refusal is another name (`decide`), and happens before any stage.
+pub(super) fn failure_name(_stage: CreateStage) -> &'static str {
+    name::IMAGE_CREATE
+}
+
+/// The hole pattern a new image starts with under what is not proven.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum HolePattern {
+    /// A depth or stencil image: depth cleared to 0.5 and stencil to 0 (`images.rs`, "The hole pattern").
+    Depth { depth: f32, stencil: u32 },
+    /// A colour image: (1, 0, 1, 1) as floats.
+    ColorFloat,
+    /// A colour image of an integer format: (1, 0, 1, 1) as unsigned integers (a float clear value does not clear an integer format).
+    ColorInt,
+    /// A block-compressed colour image has no clear: its pattern is bytes, copied for the layers and levels that did not upload.
+    CompressedBytes,
+}
+
+impl HolePattern {
+    /// The clear value of a colour pattern (None for the others).
+    pub(super) fn color_value(&self) -> Option<vk::ClearColorValue> {
+        match self {
+            HolePattern::ColorFloat => Some(vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] }),
+            HolePattern::ColorInt => Some(vk::ClearColorValue { uint32: [1, 0, 1, 1] }),
+            _ => None,
+        }
+    }
+
+    /// Whether a clear command writes it (every pattern but the compressed one).
+    pub(super) fn is_clear(&self) -> bool {
+        !matches!(self, HolePattern::CompressedBytes)
+    }
+}
+
+/// What an image of `format` starts with: nothing under it (None: the upload covers every layer of every level that is read, and a
+/// stencil plane that is open is not) or the hole pattern under what the upload does not cover. `whole`: the upload covers every
+/// layer; `partial`: levels outside the view interval were not uploaded (no view reaches them); `stencil_open`: the stencil plane is a
+/// named hole (`target_stencil`). Never a zero stand-in: the only starts are the upload and the pattern. The pattern's holes are named
+/// where they come from (`start_hole`, the layout's refusal, `read_before_write`, the unproven layers `first_upload_range` names, the
+/// open stencil); the levels outside the view are the pattern with no name because no view reads them.
+pub(super) fn start_pattern(format: vk::Format, whole: bool, partial: bool, stencil_open: bool) -> Option<HolePattern> {
+    let depth = old::is_depth(format);
+    if depth && (!whole || partial || stencil_open) {
+        Some(HolePattern::Depth { depth: 0.5, stencil: 0 })
+    } else if !depth && (!whole || partial) {
+        Some(if is_compressed(format) {
+            HolePattern::CompressedBytes
+        } else if is_int(format) {
+            HolePattern::ColorInt
+        } else {
+            HolePattern::ColorFloat
+        })
+    } else {
+        None
+    }
+}
+
+impl NativeImages {
+    /// The create info of a plan on this device: the format's `optimalTilingFeatures` (one driver call) and, for a cube compatible shape
+    /// of a (format, usage) pair not asked before, the device's cube limits (one driver call, kept). Vulkan spec,
+    /// `vkGetPhysicalDeviceImageFormatProperties`: it returns `VK_ERROR_FORMAT_NOT_SUPPORTED` "if the combination of parameters is not
+    /// supported by the implementation for use in vkCreateImage", and its `maxExtent` and `maxArrayLayers` bound the image.
+    pub(super) fn create_spec(&mut self, req: &Request) -> Result<CreateSpec, &'static str> {
+        let c = ctx();
+        let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, req.format) }.optimal_tiling_features;
+        let (format, cache) = (req.format, &mut self.cube_limits);
+        decide(req, features, |usage| {
+            let l = *cache.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
+                unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE) }
+                    .ok()
+                    .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
+            });
+            l.map(|(extent, layers, mips)| CubeLimits { extent, layers, mips })
+        })
+    }
+}

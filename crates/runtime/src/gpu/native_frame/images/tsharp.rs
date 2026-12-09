@@ -586,7 +586,7 @@ pub(super) fn is_compressed(format: vk::Format) -> bool {
 /// light) as the layers of an array target, and then reads the same memory through a cube T#; the image is made before
 /// either use is known, so every square array of six layers or more is made so. The flag costs nothing per frame.
 pub(super) fn cube_compatible(p: &Plan) -> bool {
-    p.cube || (!p.volume && p.depth == 1 && p.layers >= 6 && p.width == p.height)
+    super::createinfo::cube_shape(p.cube, p.volume, p.depth, p.layers, p.width, p.height)
 }
 
 impl NativeImages {
@@ -651,38 +651,6 @@ impl NativeImages {
         self.sampler_states.insert((spec, border), sampler);
         self.samplers.insert((*s, compare, border), sampler);
         Ok(sampler)
-    }
-
-    /// Whether the device creates a 2D optimal-tiling image of `format` and `usage` with `CUBE_COMPATIBLE` at the plan's size and
-    /// layer count. Vulkan spec, `vkGetPhysicalDeviceImageFormatProperties`: it returns `VK_ERROR_FORMAT_NOT_SUPPORTED` "if the
-    /// combination of parameters is not supported by the implementation for use in vkCreateImage", and its `maxExtent` and
-    /// `maxArrayLayers` bound the image (VkImageCreateInfo valid usage: `extent.width` and `arrayLayers` must not exceed them
-    /// for the flags used). The answer is kept by format and usage: one driver call the first time a cube-compatible image of
-    /// the pair is made, none after.
-    pub(super) fn cube_supported(&mut self, format: vk::Format, usage: vk::ImageUsageFlags, p: &Plan) -> bool {
-        let c = ctx();
-        let limits = *self.cube_limits.entry((format.as_raw(), usage.as_raw())).or_insert_with(|| {
-            unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::CUBE_COMPATIBLE) }
-                .ok()
-                .map(|f| (f.max_extent.width.min(f.max_extent.height), f.max_array_layers, f.max_mip_levels))
-        });
-        limits.is_some_and(|(extent, layers, mips)| p.width <= extent && p.height <= extent && p.layers <= layers && p.levels <= mips)
-    }
-
-    pub(super) fn usage_of(format: vk::Format, depth: bool) -> vk::ImageUsageFlags {
-        let c = ctx();
-        let f = unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features;
-        let mut u = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        if depth {
-            return u | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        }
-        if f.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
-            u |= vk::ImageUsageFlags::STORAGE;
-        }
-        if f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(format) {
-            u |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-        }
-        u
     }
 
     pub(super) fn view(&mut self, base: u64, key: ViewKey) -> Result<vk::ImageView, &'static str> {

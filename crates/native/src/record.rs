@@ -1044,7 +1044,7 @@ impl<'a> Writer<'a> {
                 }
                 HandleKind::Sampled3dOr2d { class, depth, cube } => {
                     if let Some(t) = self.desc::<8>(h.resource, c) {
-                        out[at] = reg.image(&t, View { dim: if cube { ImageDim::Cube } else { ImageDim::D3 }, class, depth, storage: false, mips: false })?;
+                        out[at] = reg.image(&t, View { dim: if cube { ImageDim::CubeArray } else { ImageDim::D3 }, class, depth, storage: false, mips: false })?;
                         out[at + 1] = reg.image(&t, View { dim: ImageDim::D2, class, depth, storage: false, mips: false })?;
                         if self.spec.lod_stats {
                             out[(self.res_info + tl::RES_INFO_DWORDS * h.resource as u32) as usize] = lod_info(&t);

@@ -1814,6 +1814,19 @@ impl Exec {
         if regions.is_empty() {
             return Ok(());
         }
+        // (A depth image fed from guest memory, the runtime's `feed_from_cpu`: its regions, planned
+        // as a texture's, through its depth aspect.)
+        let deep: Vec<vk::BufferImageCopy>;
+        let regions = if img.aspect != vk::ImageAspectFlags::COLOR {
+            deep = regions.iter().map(|r| {
+                let mut r = *r;
+                r.image_subresource.aspect_mask = img.aspect;
+                r
+            }).collect();
+            &deep[..]
+        } else {
+            regions
+        };
         // (A sparse texture: the parts copied into bound first, those a copy covers only in part
         // zeroed first.)
         if img.sparse.is_some() {

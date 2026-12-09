@@ -731,6 +731,13 @@ pub struct Ready {
     bytes: Vec<u8>,
 }
 
+impl Ready {
+    /// The parts it copies in.
+    pub fn parts_len(&self) -> usize {
+        self.parts.len()
+    }
+}
+
 struct Batch {
     jobs: Vec<Job>,
     forget: Vec<(ImageKey, u64)>,

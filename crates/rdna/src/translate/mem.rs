@@ -2929,7 +2929,7 @@ fn image_alt(tr: &mut T, ins: &Inst, ri: usize) -> R<()> {
         let w3 = tr.sreg(ins.mimg_srsrc() as u32 + 3)?;
         let k28 = tr.u(28);
         let ty = e(tr.b.shift_right_logical(u, None, w3, k28))?;
-        let kt = tr.u(if main.dim == ImageDim::Cube { 11 } else { 10 });
+        let kt = tr.u(if matches!(main.dim, ImageDim::Cube | ImageDim::CubeArray) { 11 } else { 10 });
         let is3d = e(tr.b.i_equal(bt, None, ty, kt))?;
         let (merge, then_b, else_b) = (tr.b.id(), tr.b.id(), tr.b.id());
         ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;

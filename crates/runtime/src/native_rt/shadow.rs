@@ -3404,7 +3404,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
 }
 
 /// `exec::AB_SKIP_PROGS`'s programs: `DS_NATIVE_SKIP_PROGS=<hash>+<hash>` (a draw by its vertex
-/// stage's: every draw of that vertex program), by default the shadow pass's item draws and
+/// or its pixel stage's: every draw of that program), by default the shadow pass's item draws and
 /// their culls (NATIVE-DESIGN.md 10).
 fn skip_prog(st: &PreStage) -> bool {
     if super::exec::AB_SKIP_PROGS.load(std::sync::atomic::Ordering::Relaxed) != 1 {
@@ -3479,7 +3479,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                     ps.cmd_idx += 1;
                     if ps.list_on {
                         let stages = vec![pre_stage_list(ps, &regs, 2), pre_stage_list(ps, &regs, 1)];
-                        if skip_prog(&stages[0]) {
+                        if skip_prog(&stages[0]) || skip_prog(&stages[1]) {
                             pre_done(ps, idx);
                             continue;
                         }

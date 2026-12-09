@@ -2487,7 +2487,11 @@ impl Gpu {
             _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
         };
         let lod_bias = ((b(s[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0;
-        let cmp = match b(s[0], 12, 3) {
+        // (`DS_CMP_ALWAYS=1`, diagnosis, as main's: every comparison passes, so depth-compare
+        // samples read 1: no shadow from any shadow map.)
+        static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let always = *ALWAYS.get_or_init(|| std::env::var("DS_CMP_ALWAYS").ok().as_deref() == Some("1"));
+        let cmp = match if always { 7 } else { b(s[0], 12, 3) } {
             1 => vk::CompareOp::LESS,
             2 => vk::CompareOp::EQUAL,
             3 => vk::CompareOp::LESS_OR_EQUAL,

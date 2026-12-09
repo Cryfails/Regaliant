@@ -318,8 +318,11 @@ pub enum HandleKind {
     /// One sampled view of the dimension the host binds (1D as 2D), class
     /// and kind (`depth`: a depth/stencil view, for depth comparisons).
     Sampled { dim: ImageDim, class: NumClass, depth: bool },
-    /// An `ImageDim::D3OrD2` resource (`cube`: `ImageDim::CubeOr2D`): two indices, its 3D (cube)
-    /// view, then its 2D view (the module picks by the T#'s type).
+    /// An `ImageDim::D3OrD2` resource (`cube`: `ImageDim::CubeOr2D`): two indices, its 3D (cube
+    /// array) view, then its 2D view (the module picks by the T#'s type). (A cube as a cube array,
+    /// one cube or more: the hardware's face coordinate is the cube's index times 8 plus the
+    /// face. Declared and bound as one cube, the lights' cube patterns, 32 cubes in one T#, all
+    /// read the first cube's -Z face, NATIVE-FINDINGS.md 2026-12-09.)
     Sampled3dOr2d { class: NumClass, depth: bool, cube: bool },
     /// One storage view.
     Storage { dim: ImageDim, class: NumClass },
@@ -527,7 +530,7 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
     match h.kind {
         HandleKind::Sampled3dOr2d { depth: false, cube, .. } if dynamic(tr, i)? => declare_dynamic_3d(tr, i, h.at, cube)?,
         HandleKind::Sampled3dOr2d { class, depth, cube } => {
-            for (alt, dim) in [(false, if cube { ImageDim::Cube } else { ImageDim::D3 }), (true, ImageDim::D2)] {
+            for (alt, dim) in [(false, if cube { ImageDim::CubeArray } else { ImageDim::D3 }), (true, ImageDim::D2)] {
                 let img_ty = image_type(tr, dim, class, false);
                 let ph = placeholder(tr, img_ty, false, h.at + alt as u32)?;
                 let res = ImageRes { var: ph, img_ty, dim, class, storage: false, depth, mips: false };
@@ -606,7 +609,7 @@ fn declare_dynamic(tr: &mut T, i: usize, at: u32, dim: ImageDim, storage: bool, 
 fn declare_dynamic_3d(tr: &mut T, i: usize, at: u32, cube: bool) -> R<()> {
     let (mut v, mut a) = (Vec::with_capacity(3), Vec::with_capacity(3));
     for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
-        for (alt, dim) in [(false, if cube { ImageDim::Cube } else { ImageDim::D3 }), (true, ImageDim::D2)] {
+        for (alt, dim) in [(false, if cube { ImageDim::CubeArray } else { ImageDim::D3 }), (true, ImageDim::D2)] {
             let img_ty = image_type(tr, dim, class, false);
             let ph = placeholder(tr, img_ty, false, at + alt as u32)?;
             let res = ImageRes { var: ph, img_ty, dim, class, storage: false, depth: false, mips: false };

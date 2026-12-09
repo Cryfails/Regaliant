@@ -6806,7 +6806,7 @@ fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::tran
     }
 }
 
-/// `DS_NATIVE_TARGET_LOG=<hex base>+<hex base>` (diagnosis): draws into colour targets at those
+/// `DS_NATIVE_TARGET_LOG=<hex base>+<hex base>` (diagnosis): draws into colour or depth targets at those
 /// bases logged by kind (`Run::draw`).
 fn target_log_bases() -> &'static [u64] {
     static S: OnceLock<Vec<u64>> = OnceLock::new();
@@ -7502,6 +7502,25 @@ fn layers_reached(meta: u64, per: u64, layers: u32, b: u64, e: u64, fill: bool) 
         }
     }
     mask
+}
+
+/// `DS_NATIVE_META_LAYERS=0` (diagnosis, as before 2026-12-09): a surface's metadata keyed by the
+/// last draw's key alone. On: by the key with the most layers its draws named (`Front`'s
+/// registration in its draws), and a key of one layer read by layer as well (`meta_per`).
+fn meta_layers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_META_LAYERS").ok().as_deref() != Some("0"))
+}
+
+/// The metadata bytes a layer of depth surface `k` takes where its HTILE lays its layers out one
+/// after another (main's `meta_layer_bytes`), with `meta_layers_on` also for a key of one layer:
+/// a draw into the first slice of a layered surface names one layer (`draws`: a draw's key runs to
+/// the slice it draws).
+fn meta_per(k: &crate::gpu::images::ImageKey) -> Option<u64> {
+    if meta_layers_on() && k.layers <= 1 {
+        return crate::gpu::images::meta_layer_bytes(&crate::gpu::images::ImageKey { layers: 2, ..*k });
+    }
+    crate::gpu::images::meta_layer_bytes(k)
 }
 
 /// A draw stage the walk recorded (for the draw it belongs to).
@@ -10362,9 +10381,18 @@ impl Front {
             }
         }
         for s in plan.colors.iter().flatten().chain(plan.depth.as_ref().map(|(d, _)| d)) {
-            if s.meta != 0 && self.metas.insert(s.meta, (s.key, s.clear)).is_none_or(|old| old.0 != s.key) {
-                let per = crate::gpu::images::meta_layer_bytes(&s.key);
-                let n = if per.is_some() { s.key.layers.min(128) as u64 } else { 1 };
+            // (A layered depth surface is drawn a slice at a time, each draw's key naming the
+            // layers up to its slice (`draws`): the key kept is the one with the most layers its
+            // draws named, so that the title's clears of later layers' metadata are known. Keyed
+            // by the last draw's alone, the shadow atlas's layers past the slice drawn last were
+            // never cleared and kept every frame's shadow casters, NATIVE-FINDINGS.md 2026-12-09.)
+            let key = match self.metas.get(&s.meta) {
+                Some(&(old, _)) if meta_layers_on() && old.layers > s.key.layers && crate::gpu::images::ImageKey { layers: s.key.layers, ..old } == s.key => old,
+                _ => s.key,
+            };
+            if s.meta != 0 && self.metas.insert(s.meta, (key, s.clear)).is_none_or(|old| old.0 != key) {
+                let per = meta_per(&key);
+                let n = if per.is_some() { key.layers.min(128) as u64 } else { 1 };
                 for j in 0..n {
                     self.meta_blocks.insert((s.meta + j * per.unwrap_or(0)) >> 16);
                 }
@@ -10765,6 +10793,18 @@ impl Front {
         if self.metas.is_empty() || e <= b {
             return;
         }
+        // (The traced target's metadata: every write reaching it or the 128 layers' past it logged,
+        // whether it makes a clear or not.)
+        let t = trace_target().0;
+        if t != 0 {
+            if let Some((&m, &(k, _))) = self.metas.iter().find(|(_, (k, _))| k.base == t) {
+                let per = meta_per(&k).unwrap_or(0);
+                if b < m + per.max(64) * 128 && e > m && trace_target_on(self.flips) {
+                    let layer = if per > 0 { (b.max(m) - m) / per } else { 0 };
+                    crate::info!("native exec: trace target at flip {}: a write of [{b:#x}, {e:#x}) reaching its metadata {m:#x} (from layer {layer}, {per:#x} bytes a layer; the fill's value {known:?}, writer {writer:016x}), its key {}x{}x{}", self.flips, k.width, k.height, k.layers);
+                }
+            }
+        }
         // (Most writes reach no surface's metadata: the blocks holding any looked up first.)
         let (b0, b1) = (b >> 16, (e - 1) >> 16);
         if b1 - b0 < 64 && (b0..=b1).all(|k| !self.meta_blocks.contains(&k)) {
@@ -10773,7 +10813,7 @@ impl Front {
         let fill = known.is_some();
         let mut hits: Vec<(u64, crate::gpu::images::ImageKey, [u32; 2], u128)> = Vec::new();
         for (&m, &(k, c)) in self.metas.range(..b).rev().take(8) {
-            if let Some(per) = crate::gpu::images::meta_layer_bytes(&k) {
+            if let Some(per) = meta_per(&k) {
                 let mask = layers_reached(m, per, k.layers, b, e, fill);
                 if mask != 0 {
                     hits.push((m, k, c, mask));
@@ -10781,7 +10821,7 @@ impl Front {
             }
         }
         for (&m, &(k, c)) in self.metas.range(b..e) {
-            match crate::gpu::images::meta_layer_bytes(&k) {
+            match meta_per(&k) {
                 Some(per) => {
                     let mask = layers_reached(m, per, k.layers, b, e, fill);
                     if mask != 0 {
@@ -17796,10 +17836,11 @@ impl Run {
             return Ok(());
         }
         let mut runs: Vec<(u64, u32, u32)> = Vec::new();
-        match (c.layers, crate::gpu::images::meta_layer_bytes(&c.key)) {
+        match (c.layers, meta_per(&c.key)) {
             (0, _) | (_, None) => runs.push((c.meta, 0, ash::vk::REMAINING_ARRAY_LAYERS)),
             (mask, Some(per)) => {
-                let top = c.key.layers.min(128);
+                // (The image's own layers: the key's may be more than it holds, or fewer.)
+                let top = if meta_layers_on() { k.layers.min(128) } else { c.key.layers.min(128) };
                 let mut j = 0u32;
                 while j < top {
                     if mask >> j & 1 == 0 {
@@ -19268,15 +19309,15 @@ impl Run {
                     }
                 }
                 if let Some((s, st)) = &p.depth {
-                    t.push_str(&format!(" depth {:#x} {:?}{}", s.key.base, s.key.format, if *st { " stencil" } else { "" }));
+                    t.push_str(&format!(" depth {:#x} {:?} {}x{}x{} mip {} slice {}{}", s.key.base, s.key.format, s.key.width, s.key.height, s.key.layers, s.mip, s.slice, if *st { " stencil" } else { "" }));
                 }
                 format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}{t}")
             });
             // (`DS_NATIVE_TARGET_LOG=<base>+<base>` (diagnosis): each kind of draw into a colour
-            // target at those bases logged once, 400 at most: the target's key, level and layer,
-            // the executor's image it went to, the draw's programs.)
+            // or depth target at those bases logged once, 400 at most: the target's key, level and
+            // layer, the executor's image it went to, the draw's programs.)
             if !target_log_bases().is_empty() {
-                for s in p.colors.iter().flatten().filter(|s| target_log_bases().contains(&s.key.base)) {
+                for s in p.colors.iter().flatten().chain(p.depth.iter().map(|(s, _)| s)).filter(|s| target_log_bases().contains(&s.key.base)) {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     (s.key, s.mip, s.slice, vs, ps).hash(&mut h);

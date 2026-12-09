@@ -475,6 +475,14 @@ pub struct Reg {
     cur_raw: Option<[u32; 8]>,
     /// Native textures: the flips counted for the checks' turns.
     ntex_turn: usize,
+    /// Depth images the title also samples as textures, fed from guest memory
+    /// (`feed_from_cpu`): their first fill, then the parts the title's CPU writes, by the
+    /// textures' checks. Their own generations (`ntex_forgot` when given up).
+    cpu_fed: HashMap<ImageKey, super::tex::NTex>,
+    /// Depth images fed so far (filled at their making, put back with their content), and the
+    /// checks' parts copied into them.
+    cpu_fed_made: [u64; 2],
+    cpu_fed_parts: u64,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -1745,6 +1753,10 @@ impl Reg {
                         self.gpu_made.insert(gpu_mem(key));
                         self.drawn.insert(*key);
                         self.carried.insert(*key);
+                        // (Its content put back: fed again from here on, no fill.)
+                        if gpu && whole {
+                            self.feed_from_cpu(ex, key, false);
+                        }
                         return;
                     }
                     Err(e) => *self.why.entry(format!("page in: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1,
@@ -1777,6 +1789,9 @@ impl Reg {
                 crate::info!("native exec: the GPU's image {:#x} {}x{}x{} {:?}, given back, made again zeroed at flip {} ({} so far)", key.base, key.width, key.height, key.layers, key.format, self.now, self.lost_gpu_remade);
             }
             self.zeroed_unread.insert(*key, self.now);
+        }
+        if gpu && self.feed_from_cpu(ex, key, true) {
+            return;
         }
         let raw = if gpu { None } else { self.tex_raw(key) };
         // (A texture held without its top level, `tex_less`: its parts from its second level.)
@@ -1826,6 +1841,71 @@ impl Reg {
         }
     }
 
+    /// A depth image the title also samples as a texture (a sampled T# of its memory, its size, of
+    /// a colour format that reads it, `depth_view_format`, no more layers): fed from guest memory
+    /// as a texture is, the GPU's draws apart. On the PS5 the title's CPU writes land in the memory
+    /// the GPU draws into, and a texture of it reads both. With `fill`, made zeroed now: filled
+    /// whole first (no GPU image of its memory has drawn yet, or its content was lost), then the
+    /// parts the CPU writes copied in by the textures' checks (`tex_tick`), parts it does not
+    /// write never (the GPU's). Without, its content put back: only the checks. False when it is
+    /// not such an image, the feed is off (`DS_NATIVE_DEPTH_FEED=0`) or it failed.
+    /// (The local lights' shadow atlas, 1024x1024x80: shadow maps written by the CPU into layers
+    /// the GPU never draws (11 and up at window 2's spot), which the lights' lookups read beside
+    /// the drawn layers', the darker of the two taken. Made zeroed, those layers cast no shadow.
+    /// Window 2's spot is as bright with the feed as without, NATIVE-FINDINGS.md 2026-12-09.)
+    fn feed_from_cpu(&mut self, ex: &mut Exec, key: &ImageKey, fill: bool) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("DS_NATIVE_DEPTH_FEED").ok().as_deref() != Some("0")) {
+            return false;
+        }
+        if !crate::gpu::images::is_depth(key.format) || key.ty3d || key.levels > 1 {
+            return false;
+        }
+        let raw = self.ts_at(key.base).filter(|(st, _)| !st).map(|(_, (r, _))| *r).find(|r| {
+            let t = Tsharp::decode(r);
+            t.base == key.base && Images::key_of(&t).is_some_and(|k| k.width == key.width && k.height == key.height && !k.ty3d && k.layers <= key.layers && k.levels <= 1 && depth_view_format(key.format, k.format))
+        });
+        let Some(raw) = raw else { return false };
+        let plan = match super::tex::Plan::of(key, &Tsharp::decode(&raw)) {
+            Ok(p) => std::sync::Arc::new(p),
+            Err(e) => {
+                *self.why.entry(format!("depth feed: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+                return false;
+            }
+        };
+        let Some(region) = super::watch::watch(key.base, plan.size) else { return false };
+        let zeroed = if fill {
+            let Some(img) = self.images.get(key) else {
+                super::watch::unwatch(region);
+                return false;
+            };
+            let t_fill = std::time::Instant::now();
+            let r = super::tex::first_fill(ex, &img.n, key.base, &plan, region);
+            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Upload, t_fill, || format!("depth image {:#x} {}x{}x{} {:?} filled from guest memory at flip {}", key.base, key.width, key.height, key.layers, key.format, self.title_flip));
+            match r {
+                Ok(z) => z,
+                Err(e) => {
+                    super::watch::unwatch(region);
+                    *self.why.entry(format!("depth feed: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+                    return false;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if let Some(old) = self.cpu_fed.remove(key) {
+            super::watch::unwatch(old.region);
+            self.ntex_forgot.push((*key, old.generation));
+        }
+        self.cpu_fed_made[usize::from(!fill)] += 1;
+        let n = self.cpu_fed_made[0] + self.cpu_fed_made[1];
+        if n <= 20 || n.is_power_of_two() {
+            crate::info!("native exec: depth image {:#x} {}x{}x{} {:?} fed from guest memory at flip {} ({}; its T# {:?} {} layers; {n} so far)", key.base, key.width, key.height, key.layers, key.format, self.title_flip, if fill { "filled whole" } else { "its content put back, the checks only" }, Images::key_of(&Tsharp::decode(&raw)).map(|k| k.format), Images::key_of(&Tsharp::decode(&raw)).map_or(0, |k| k.layers));
+        }
+        self.cpu_fed.insert(*key, super::tex::NTex { raw, plan, region, generation: super::tex::next_gen(), zeroed: std::sync::Arc::new(zeroed) });
+        true
+    }
+
     /// Native textures: a registered T# of `key`'s memory to plan its fill by (the one being
     /// resolved first, else a sampled one of the same base, size and class of format).
     fn tex_raw(&self, key: &ImageKey) -> Option<[u32; 8]> {
@@ -1864,15 +1944,26 @@ impl Reg {
         }
     }
 
+    /// A fed depth image (`feed_from_cpu`) given up: no longer fed.
+    fn depth_forget(&mut self, k: &ImageKey) {
+        if let Some(n) = self.cpu_fed.remove(k) {
+            super::watch::unwatch(n.region);
+            self.ntex_forgot.push((*k, n.generation));
+        }
+    }
+
     /// Native textures, at a flip: the checking thread's changed parts copied in, then the next
     /// textures handed to it (`super::tex`): those bound in the last `RETEX_RECENT` title flips in
     /// turns of `DS_NATIVE_ALONE_RETEX_EVERY` (4), and at every flip the new ones (`retex_fresh`)
     /// and those the title's streaming completed a chunk of (`note_streamed`).
     fn tex_tick(&mut self, ex: &mut Exec) {
         for r in super::tex::take_ready() {
-            let (Some(n), Some(img)) = (self.ntex.get(&r.key), self.images.get(&r.key)) else { continue };
+            let (Some(n), Some(img)) = (self.ntex.get(&r.key).or_else(|| self.cpu_fed.get(&r.key)), self.images.get(&r.key)) else { continue };
             if n.generation != r.generation {
                 continue;
+            }
+            if self.cpu_fed.contains_key(&r.key) {
+                self.cpu_fed_parts += r.parts_len() as u64;
             }
             let t_apply = std::time::Instant::now();
             let applied = super::tex::apply(ex, &img.n, &n.plan, &r);
@@ -1898,6 +1989,7 @@ impl Reg {
         let jobs: Vec<super::tex::Job> = self
             .ntex
             .iter()
+            .chain(self.cpu_fed.iter())
             .enumerate()
             .filter_map(|(i, (k, n))| {
                 let img = images.get(k)?;
@@ -1933,6 +2025,7 @@ impl Reg {
         self.write_flips.remove(&k);
         self.shared_remove(&k);
         self.tex_forget(&k);
+        self.depth_forget(&k);
         if let Some(p) = img.n.pin {
             crate::gpu::images::native_pin_retired(p.0, p.1);
             self.stats.share_retired += 1;
@@ -2754,7 +2847,7 @@ impl Reg {
                 Some(format!("{:?} {:#x} {}x{}x{}{} {} levels {:.0} MiB {} {} (views {}: {})", d.format, k.base, d.width, d.height, d.layers, if d.ty3d { " 3d" } else if d.cube { " cube" } else { "" }, d.levels, mib(*b), if self.gpu_written(k) { "written" } else { "texture" }, if lu == 0 { "never used".to_string() } else { format!("used {} flips ago", now.saturating_sub(lu)) }, vu.len(), views.join(", ")))
             })
             .collect();
-        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB; put back under another key so far {}, made again zeroed beside one they did not fit {}; block-compressed images given their blocks as made {}, {} of them from there); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables), textures {tn} ({:.0} MiB; of it parts not mapped at their first fill, mips not streamed in then, {:.0} MiB in {zn}; sparse {pn}, {:.0} MiB bound of {:.0} MiB whole), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.paged_other, self.paged_unfit, self.fed_at_make[0] + self.fed_at_make[1], self.fed_at_make[1], self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], mib(tb), mib(zb), mib(pb), mib(pf), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
+        format!("{n} images, {:.0} MiB ({:.0} in slabs, {:.0} of their own, {:.0} over another device's; used in the last 2 flips {:.0} MiB, the last 8 {:.0}); written by the GPU {wn} ({:.0} MiB; of them holding content a later flip may read {kn}, {:.0} MiB ({} seen read so, {sn} written in fewer flips than {PER_FRAME_WRITES}, {:.0} MiB), never sampled {un}, {:.0} MiB; in system memory {} ({:.0} MiB; put back under another key so far {}, made again zeroed beside one they did not fit {}; block-compressed images given their blocks as made {}, {} of them from there); given back and made again zeroed so far {}, read before the GPU wrote them again {} directly and {} named in tables; depth images fed from guest memory {} (made so far {}, put back {}, parts the CPU wrote copied in since {})), textures {tn} ({:.0} MiB; of it parts not mapped at their first fill, mips not streamed in then, {:.0} MiB in {zn}; sparse {pn}, {:.0} MiB bound of {:.0} MiB whole), of them unused for {keep} flips {cn} ({:.0} MiB) and used only through tables of views {on} ({:.0} MiB); by format: {}; the largest: {}", mib(all), mib(slab), mib(own), mib(shared), mib(r2), mib(r8), mib(wb), mib(kb), self.carried.len(), mib(sb), mib(ub), self.paged.len(), mib(self.paged_bytes), self.paged_other, self.paged_unfit, self.fed_at_make[0] + self.fed_at_make[1], self.fed_at_make[1], self.lost_gpu_remade, self.zeroed_read[0], self.zeroed_read[1], self.cpu_fed.len(), self.cpu_fed_made[0], self.cpu_fed_made[1], self.cpu_fed_parts, mib(tb), mib(zb), mib(pb), mib(pf), mib(cb), mib(ob), fmts.join(", "), big.join("; "))
     }
 
     /// Under video memory's pressure, after `evict_unused`: one slab drained at a time. Images

@@ -456,6 +456,8 @@ struct Buf {
     format: u32,
     written: bool,
     state: String,
+    /// The V#'s four words as read (zero for a global pointer): the census counts RESOURCE_LEVEL from them.
+    words: [u32; 4],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -585,10 +587,10 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decod
         match r {
             Resolved::Buffer(v) => {
                 let bytes = v.extent();
-                f.buffers.push(Buf { index: i, kind: "V#", base: v.base, bytes, stride: v.stride, format: v.format as u32, written, state: state_of(v.base, bytes, gpu_holes) });
+                f.buffers.push(Buf { index: i, kind: "V#", base: v.base, bytes, stride: v.stride, format: v.format as u32, written, state: state_of(v.base, bytes, gpu_holes), words: v.raw });
             }
             Resolved::Global(base, n) => {
-                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes: n.unwrap_or(0), stride: 0, format: 0, written, state: state_of(*base, n.unwrap_or(0), gpu_holes) });
+                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes: n.unwrap_or(0), stride: 0, format: 0, written, state: state_of(*base, n.unwrap_or(0), gpu_holes), words: [0; 4] });
             }
             Resolved::Image(t) => f.textures.push(tex_of(i, t, written, gpu_holes)),
             Resolved::ImageTable(e) => {
@@ -948,6 +950,42 @@ fn short(a: u64) -> String {
     format!("{a:#x}")
 }
 
+/// The V# RESOURCE_LEVEL census (desc-0149): the count of V# uses by value of word 3 bit 24, by name, and every use of 1 with its command,
+/// stage, resource and words. The sources define 1 only (RDNA2 ISA Table 37 "Set to 1"; Mesa "must be 1"); 0 is accepted on the console's own
+/// evidence (owner G352) and labelled so, never "handled". A use is one V# a stage of a draw or dispatch read (`Resolved::Buffer`); a V# a
+/// shader wrote is resolved on the device and is not counted here. Test tool only: no cost on the frame path.
+fn vsharp_level_census(c: &Census) -> String {
+    let mut by: [(u64, BTreeSet<[u32; 4]>, BTreeSet<u64>); 2] = Default::default();
+    let mut ones = Vec::new();
+    let mut other_bits = 0u64;
+    for m in &c.cmds {
+        for st in &m.stages {
+            for b in st.buffers.iter().filter(|b| b.kind == "V#") {
+                let level = ((b.words[3] >> 24) & 1) as usize;
+                by[level].0 += 1;
+                by[level].1.insert(b.words);
+                by[level].2.insert(m.index);
+                if level == 1 {
+                    ones.push(format!("    use of 1: cmd #{} ({} {}) stage {} resource {} base {:#x} words {:08x} {:08x} {:08x} {:08x}", m.index, m.queue, m.form, st.name, b.index, b.base, b.words[0], b.words[1], b.words[2], b.words[3]));
+                }
+                if b.words[3] & crate::gpu::desc::V_UNMAPPED_WORD3 != 0 || b.words[3] >> 30 != 0 {
+                    other_bits += 1;
+                }
+            }
+        }
+    }
+    let mut s = String::from("V# RESOURCE_LEVEL census (desc-0149; word 3 bit 24; ISA Table 37 defines 1 only; value 0 accepted on console evidence, owner G352, never \"handled\")\n");
+    for (v, (uses, words, cmds)) in by.iter().enumerate() {
+        let _ = writeln!(s, "    vsharp_resource_level_{v}: {uses} uses in {} commands, {} distinct descriptors", cmds.len(), words.len());
+    }
+    for l in ones {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    let _ = writeln!(s, "    V# uses with TYPE or an unlisted bit set (buffer_type_not_buffer, buffer_words_unmapped): {other_bits}");
+    s
+}
+
 fn groups_text(head: &str, c: &Census, index: Option<&StoreIndex>) -> String {
     let mut s = head.to_string();
     // Programs (pairs) in order of first use, for graphics.
@@ -1103,6 +1141,7 @@ fn groups_text(head: &str, c: &Census, index: Option<&StoreIndex>) -> String {
     if !none.is_empty() {
         let _ = writeln!(s, "dispatches with COMPUTE_PGM zero or unset: {}", none.len());
     }
+    s.push_str(&vsharp_level_census(c));
     // Totals.
     let total = |k: &str| c.cmds.iter().filter(|m| m.kind == k).count();
     let _ = writeln!(s, "totals: draws {} (gfx {}), dispatches {} (gfx {}), indirect draws {}", c.cmds.iter().filter(|m| m.kind != "dispatch").count(), draws.len(), total("dispatch"), c.cmds.iter().filter(|m| m.kind == "dispatch" && m.queue == "gfx").count(), total("indirect"));

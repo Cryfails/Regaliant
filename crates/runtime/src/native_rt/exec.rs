@@ -1971,6 +1971,31 @@ static CLEAR_HELD_READS: AtomicU64 = AtomicU64::new(0);
 /// `gpu_private_watch`: the held clears' pages the CPU touched (any thread, ours too).
 static CLEAR_TOUCHED: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_WB_OWNERS=1` (the holds' census): the pages of the span (from `MARKS_BASE`, a bit each) the front read
+/// in the MiBs `clear_hold` watches or found read.
+fn front_read_pages() -> &'static [AtomicU64] {
+    static P: OnceLock<Vec<AtomicU64>> = OnceLock::new();
+    P.get_or_init(|| (0..(rdna::kernels::MARK_SPAN_BYTES >> 12).div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+}
+
+/// Whether the front read a page of [p0, p1) (page numbers) by `front_read_pages`.
+fn front_read_any(p0: u64, p1: u64) -> bool {
+    let v = front_read_pages();
+    let base = MARKS_BASE >> 12;
+    let mut p = p0.max(base);
+    while p < p1 {
+        let i = (p - base) as usize;
+        let (wi, bit) = (i / 64, i % 64);
+        let n = (64 - bit as u64).min(p1 - p);
+        let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << bit };
+        if v.get(wi).is_some_and(|w| w.load(Ordering::Relaxed) & m != 0) {
+            return true;
+        }
+        p += n;
+    }
+    false
+}
+
 /// `clear_hold`: guest [a, a + n) read by the front (`shadow::Guest`, `SnapMem`). A watched MiB's
 /// first read marks it read: never held again, and released at the next flip if held.
 #[inline]
@@ -1979,8 +2004,22 @@ pub(super) fn clear_watch_read(a: u64, n: u64) {
         return;
     }
     let (m0, m1) = ((a.max(MARKS_BASE) - MARKS_BASE) >> 20, ((a + n - 1 - MARKS_BASE) >> 20).min(32767));
+    let census = ::native::exec::wb_owners_on();
     for m in m0..=m1 {
         let (w, b) = ((m / 64) as usize, 1u64 << (m % 64));
+        if census && (CLEAR_WATCH[w].load(Ordering::Relaxed) | CLEAR_READ_MIBS[w].load(Ordering::Relaxed)) & b != 0 {
+            let mb = MARKS_BASE + (m << 20);
+            let (p0, p1) = (a.max(mb) >> 12, ((a + n - 1).min(mb + (1 << 20) - 1) >> 12) + 1);
+            let v = front_read_pages();
+            let base = MARKS_BASE >> 12;
+            for p in p0..p1 {
+                let i = (p - base) as usize;
+                let bit = 1u64 << (i % 64);
+                if v[i / 64].load(Ordering::Relaxed) & bit == 0 {
+                    v[i / 64].fetch_or(bit, Ordering::Relaxed);
+                }
+            }
+        }
         if CLEAR_WATCH[w].load(Ordering::Relaxed) & b == 0 {
             continue;
         }
@@ -3270,6 +3309,61 @@ static LOOK_BY_OWNER_PREV: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::
 static LOOK_HEAT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static LOOK_HEAT_PREV: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// `look_census_on`, the look thread's pages found written: in all, inside the ranges of the take
+/// it looked for, found written by an earlier look of the same flip, by a look of the flip before
+/// (and not since).
+/// Then, had the windows been 64 KiB or 128 KiB (the blocks of the run that the take's ranges
+/// meet): the pages found written in them and the runs of them, for each size.
+static LOOK_PAGES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static LOOK_PAGES_PREV: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// `look_census_on`: the pages a look found written (`found`, sorted) set against the
+/// take's ranges (sorted, joined) and each page's last flip found written (`last`).
+fn look_pages_note(run: &[(u64, u64)], found: &[u64], ranges: &[(u64, u64)], last: &mut HashMap<u64, u32>) {
+    let sh = look_shift();
+    let (w0, w1) = (run[0].0 << sh, (run[run.len() - 1].0 + 1) << sh);
+    let now = EXEC_FLIPS.load(Ordering::Relaxed) as u32 + 1;
+    for &p in found {
+        if p < w0 || p >= w1 {
+            continue;
+        }
+        LOOK_PAGES[0].fetch_add(1, Ordering::Relaxed);
+        let k = ranges.partition_point(|r| r.1 <= p);
+        if k < ranges.len() && ranges[k].0 <= p {
+            LOOK_PAGES[1].fetch_add(1, Ordering::Relaxed);
+        }
+        match last.insert(p, now) {
+            Some(f) if f == now => {
+                LOOK_PAGES[2].fetch_add(1, Ordering::Relaxed);
+            }
+            Some(f) if f + 1 == now => {
+                LOOK_PAGES[3].fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+    for (i, bs) in [(4usize, 16u64), (6, 32)] {
+        let (mut pages, mut runs, mut prev) = (0u64, 0u64, false);
+        let mut b = w0;
+        while b < w1 {
+            let e = (b + bs).min(w1);
+            let k = ranges.partition_point(|r| r.1 <= b);
+            let met = k < ranges.len() && ranges[k].0 < e;
+            if met {
+                pages += (found.partition_point(|&p| p < e) - found.partition_point(|&p| p < b)) as u64;
+                if !prev {
+                    runs += 1;
+                }
+            }
+            prev = met;
+            b = e;
+        }
+        LOOK_PAGES[i].fetch_add(pages, Ordering::Relaxed);
+        LOOK_PAGES[i + 1].fetch_add(runs, Ordering::Relaxed);
+    }
+}
+
+
 /// `look_census_on`'s line: the owners whose windows the look thread looked at most since the
 /// line before, a flip over `fl` flips.
 fn look_census_line(fl: f64) -> String {
@@ -3333,6 +3427,8 @@ fn look_thread(rx: std::sync::mpsc::Receiver<(Vec<(u64, u64)>, u64)>) {
     let mut wins: Vec<u64> = Vec::new();
     let mut run: Vec<(u64, u64)> = Vec::new();
     let mut found: Vec<u64> = Vec::new();
+    let census = look_census_on();
+    let mut plast: HashMap<u64, u32> = HashMap::new();
     while let Ok((ranges, stamp)) = rx.recv() {
         let t0 = Instant::now();
         LOOK_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -3370,6 +3466,9 @@ fn look_thread(rx: std::sync::mpsc::Receiver<(Vec<(u64, u64)>, u64)>) {
             let joins = claimed.is_some_and(|(win, _)| run.last().is_none_or(|&(lw, _)| lw + 1 == win) && run.len() < run_max);
             if !joins && !run.is_empty() {
                 look_run_ahead(l, &run, &mut found);
+                if census {
+                    look_pages_note(&run, &found, &ranges, &mut plast);
+                }
                 run.clear();
             }
             if let Some(cw) = claimed {
@@ -12397,6 +12496,12 @@ struct XStats {
     /// `DS_NATIVE_CLEAR_READS`: the flip of the last report.
     clear_reads_flip: u64,
     wbc_flips: u64,
+    /// `DS_NATIVE_WB_OWNERS=1`: the census flips' gathered pages by the first of `hold_flip`'s
+    /// rules that leaves them out (`Run::hold_why_note`).
+    hold_why: [u64; 15],
+    /// The same by the engine's owner, and for the gathers of 512 pages or more alone.
+    hold_why_own: HashMap<u8, [u64; 15]>,
+    hold_why_big: [u64; 15],
     /// `arm_census`: the most faults in one round (16 flips) since the last report.
     arm_fault_peak: u64,
     arm_late_pages: u64,
@@ -14089,6 +14194,15 @@ impl Run {
             if look_census_on() {
                 crate::info!("native exec: the look thread's windows by the engine's owner, a flip in the last {} flips: {}", fl as u64, look_census_line(fl));
             }
+            if look_census_on() {
+                let lp: Vec<f64> = (0..8)
+                    .map(|i| {
+                        let v = LOOK_PAGES[i].load(Ordering::Relaxed);
+                        v.saturating_sub(LOOK_PAGES_PREV[i].swap(v, Ordering::Relaxed)) as f64 / fl
+                    })
+                    .collect();
+                crate::info!("native exec: the look thread's pages found written, a flip in the last {} flips: {:.0}, {:.0} of them inside the ranges of the take it looked for, {:.0} found written by an earlier look of the same flip, {:.0} by a look of the flip before; had the windows been 64 KiB {:.0} pages in {:.0} looks, 128 KiB {:.0} in {:.0} (DS_NATIVE_LOOK_CENSUS)", fl as u64, lp[0], lp[1], lp[2], lp[3], lp[4], lp[5], lp[6], lp[7]);
+            }
             crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(24), per(22), per(23) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(25), per(26), per(27), per(29), per(32), per(30), per(31), per(28) / 1e6);
             {
                 let w = self.k.sync().ex.stats.barrier_why;
@@ -15595,6 +15709,94 @@ impl Run {
         }
     }
 
+    /// `DS_NATIVE_WB_OWNERS=1`: the pages a census flip's gathers stored (`pages`, addresses) by
+    /// the first of `hold_flip`'s rules that leaves them out of the holds (`XStats::hold_why`).
+    fn hold_why_note(&mut self, pages: &[(u64, bool)]) {
+        let f = self.flips;
+        // (The learned ranges' pages as `hold_flip` takes them, merged: any, and those it offers.)
+        let merge = |mut v: Vec<(u64, u64)>| {
+            v.sort_unstable();
+            let mut out: Vec<(u64, u64)> = Vec::new();
+            for (a, b) in v {
+                match out.last_mut() {
+                    Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                    _ => out.push((a, b)),
+                }
+            }
+            out
+        };
+        let span = |a: u64, n: u64| (((a + 4095) >> 12) << 12, ((a + n) >> 12) << 12);
+        let any = merge(self.hold_ranges.iter().map(|(&a, e)| span(a, e.0)).filter(|x| x.0 < x.1).collect());
+        let ok = merge(self.hold_ranges.iter().filter(|(_, e)| e.1 >= HOLD_LEARN_MIN && f.saturating_sub(e.2) <= 32 && self.clear_gpu_ids[e.3 as usize]).map(|(&a, e)| span(a, e.0)).filter(|x| x.0 < x.1).collect());
+        let inside = |v: &[(u64, u64)], pa: u64| {
+            let k = v.partition_point(|x| x.1 <= pa);
+            k < v.len() && v[k].0 <= pa
+        };
+        let (ca, cn) = crate::cullread::array_range();
+        let read = |m: u64| CLEAR_READ_MIBS[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0;
+        let bit = |v: &[u64], m: usize| v.get(m / 64).is_some_and(|w| w >> (m % 64) & 1 != 0);
+        let base = MARKS_BASE >> 12;
+        let l = looks();
+        for &(pa, big) in pages {
+            let pa = pa & !4095;
+            let own = crate::engine::owner(pa);
+            let why = 'w: {
+                if !self.clear_gpu_ids[own as usize] {
+                    break 'w 0;
+                }
+                if !inside(&any, pa) {
+                    break 'w 1;
+                }
+                if !inside(&ok, pa) {
+                    break 'w 2;
+                }
+                if pa < MARKS_BASE {
+                    break 'w 12;
+                }
+                let m = (pa - MARKS_BASE) >> 20;
+                if m >= 32768 || read(m) {
+                    break 'w if front_read_any(pa >> 12, (pa >> 12) + 1) {
+                        3
+                    } else if crate::hosted::armed(pa) {
+                        4
+                    } else {
+                        5
+                    };
+                }
+                if bit(&self.private_mibs, m as usize) {
+                    break 'w 6;
+                }
+                if ca != 0 && pa < ca + cn && ca < pa + 4096 {
+                    break 'w 7;
+                }
+                if title_watched(pa) {
+                    break 'w 8;
+                }
+                if ::native::exec::held_page(pa) {
+                    break 'w 9;
+                }
+                let i = ((pa >> 12) - base) as usize;
+                let (kw, kb) = (i / 64, i % 64);
+                if self.known.get(kw).is_none_or(|w| w >> kb & 1 == 0) || l.wdirty.get(kw).is_some_and(|w| w.load(Ordering::Relaxed) >> kb & 1 != 0) {
+                    break 'w 10;
+                }
+                if !crate::hosted::armed(pa) {
+                    break 'w 11;
+                }
+                match self.imports.as_ref().and_then(|im| im.covering_made(pa, 4096)) {
+                    Some((_, _, made)) if made.saturating_add(60) <= f => 14,
+                    Some(_) => 13,
+                    None => 12,
+                }
+            };
+            self.stats.hold_why[why] += 1;
+            self.stats.hold_why_own.entry(own).or_insert([0; 15])[why] += 1;
+            if big {
+                self.stats.hold_why_big[why] += 1;
+            }
+        }
+    }
+
     fn private_flip(&mut self) {
         let clears = clear_hold() > 0 && exact_wb();
         let mut turned = false;
@@ -16963,8 +17165,10 @@ impl Run {
                     }
                     self.k.sync().ex.wbc_on = census;
                     self.wbc_on = census;
+                    let mut gathered: Vec<(u64, bool)> = Vec::new();
                     let st = &mut self.stats;
                     self.k.sync().ex.wbc_drain(&mut |window, count, pages, tag| {
+                        gathered.extend(pages.iter().map(|&p| (window + 4096 * p as u64, count >= 512)));
                         let mut here: HashMap<u8, u64> = HashMap::new();
                         for &p in pages {
                             *here.entry(crate::engine::owner(window + 4096 * p as u64)).or_insert(0) += 1;
@@ -16988,6 +17192,9 @@ impl Run {
                         let top = here.iter().max_by_key(|e| *e.1).map_or(0, |e| *e.0);
                         st.wbc_sizes.push((count, top));
                     });
+                    if !gathered.is_empty() {
+                        self.hold_why_note(&gathered);
+                    }
                     if self.flips % 640 == 0 && self.stats.wbc_flips > 0 {
                         let names = crate::engine::names();
                         let nm = |o: u8| names.get(&o).cloned().unwrap_or_else(|| format!("owner {o}"));
@@ -17001,6 +17208,17 @@ impl Run {
                         let mid = z.iter().filter(|e| e.0 >= 512 && e.0 < 4096).count() as f64 / fl;
                         let small = z.iter().filter(|e| e.0 < 512).count() as f64 / fl;
                         crate::info!("native exec: the gathers' touched pages by engine allocator (DS_NATIVE_WB_OWNERS, {} census flips, 1 in 16): {:.0} pages a flip: {}; gathers a flip: {:.1} of 4,096 pages or more, {:.1} of 512-4,095, {:.1} smaller; the largest: {}", self.stats.wbc_flips, total / fl, o.iter().take(10).map(|(k, c)| format!("{} {:.0}", nm(*k), c / fl)).collect::<Vec<_>>().join(", "), big, mid, small, z.iter().take(12).map(|(c, k)| format!("{c} ({})", nm(*k))).collect::<Vec<_>>().join(", "));
+                        {
+                            let h = std::mem::take(&mut self.stats.hold_why);
+                            let r = |i: usize| h[i] as f64 / fl;
+                            let hb = std::mem::take(&mut self.stats.hold_why_big);
+                            let mut ho: Vec<(u8, [u64; 15])> = self.stats.hold_why_own.drain().collect();
+                            ho.sort_by_key(|e| std::cmp::Reverse(e.1.iter().sum::<u64>()));
+                            let v = |a: &[u64; 15]| a.iter().map(|&x| format!("{:.0}", x as f64 / fl)).collect::<Vec<_>>().join("/");
+                            let own: Vec<String> = ho.iter().take(6).map(|(o, a)| format!("{} {}", nm(*o), v(a))).collect();
+                            crate::info!("native exec: the same by the engine's owner (the rules in that order, a census flip): {}; the gathers of 512 pages or more alone: {}", own.join("; "), v(&hb));
+                            crate::info!("native exec: the gathers' touched pages a census flip by the first hold rule that leaves them out (DS_NATIVE_WB_OWNERS): owner not GPU-type {:.0}, in no learned range {:.0}, in a range learned too little or too long ago {:.0}, in a MiB the front read {:.0} (the front read the page {:.0}, not the page armed {:.0} and not armed {:.0}), a private MiB {:.0}, the culls' read array {:.0}, a block the title waits on {:.0}, held {:.0}, not known or written by the CPU since {:.0}, not armed {:.0}, not imported {:.0}, under an import younger than 60 flips {:.0}, offered {:.0}", r(0), r(1), r(2), r(3) + r(4) + r(5), r(3), r(4), r(5), r(6), r(7), r(8), r(9), r(10), r(11), r(12), r(13), r(14));
+                        }
                         self.stats.wbc_flips = 0;
                     }
                 }

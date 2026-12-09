@@ -640,13 +640,16 @@ struct Track {
     since: [Vec<(u64, u64)>; 3],
     draws: u64,
     disps: u64,
+    /// The context registers' origin (`Regs::wstat`) at the previous command and the draw count since which it has held.
+    wprev: Vec<u8>,
+    wsince: Vec<u64>,
 }
 
 impl Track {
     fn new(regs: &super::regs::Regs) -> Track {
         let prev = [regs.ctx.clone(), regs.sh.clone(), regs.uc.clone()];
         let since = [vec![(0, 0); regs.ctx.len()], vec![(0, 0); regs.sh.len()], vec![(0, 0); regs.uc.len()]];
-        Track { prev, since, draws: 0, disps: 0 }
+        Track { prev, since, draws: 0, disps: 0, wprev: regs.wstat.clone(), wsince: vec![0; regs.wstat.len()] }
     }
 }
 
@@ -684,6 +687,13 @@ struct Walk {
     st: StateScan,
     tracks: HashMap<u32, Track>,
     headers: HashSet<u64>,
+    /// Per context register: draws that saw it as (clear-state default, written, origin not known) (`Regs::wstat` 0, 1, 2).
+    relied: Vec<[u64; 3]>,
+    /// The command being walked (queue, title submission, packet number, packet address, opcode) and the program of the stage being read.
+    cur: (u32, u64, u64, u64, u32),
+    cur_code: Option<Arc<stagedecode::Code>>,
+    /// Buffer descriptors with RESOURCE_LEVEL (word 3 bit 24) set: one text block per use.
+    v1: Vec<String>,
 }
 
 fn stage_flags(r: &rdna::analysis::Resource) -> String {
@@ -739,6 +749,15 @@ impl Walk {
                 }
             }
         }
+        if tr.wprev != regs.wstat {
+            for i in 0..regs.wstat.len() {
+                if regs.wstat[i] != tr.wprev[i] {
+                    self.relied[i][tr.wprev[i] as usize] += tr.draws - tr.wsince[i];
+                    tr.wprev[i] = regs.wstat[i];
+                    tr.wsince[i] = tr.draws;
+                }
+            }
+        }
         if is_draw {
             tr.draws += 1;
         } else {
@@ -759,6 +778,9 @@ impl Walk {
             }
             for (s, i, v, d, c) in credits {
                 Self::credit(&mut self.st, s, i, v, d, c);
+            }
+            for i in 0..tr.wprev.len() {
+                self.relied[i][tr.wprev[i] as usize] += tr.draws - tr.wsince[i];
             }
         }
     }
@@ -781,6 +803,10 @@ impl Walk {
                     if v.raw == [0; 4] {
                         *self.st.not_read.entry((stage, "V#_all_zero_words".into())).or_insert(0) += 1;
                     } else {
+                        // SQ_BUF_RSRC_WORD3.RESOURCE_LEVEL bit 24 (Mesa gfx10-rsrc.json): the uses with it set are written out whole.
+                        if (v.raw[3] >> 24) & 1 == 1 {
+                            self.note_level1(stage, i, &flags, plan, &v.raw);
+                        }
                         *self.st.desc.entry((stage, "V#", flags, v.raw.to_vec())).or_insert(0) += 1;
                     }
                 }
@@ -830,7 +856,26 @@ impl Walk {
         }
     }
 
+    /// One V# use with RESOURCE_LEVEL set: where it is read (command), its words, and the program that reads it, disassembled
+    /// (`rdna::disasm`, the instructions as the stage decode decoded them).
+    fn note_level1(&mut self, stage: &str, index: usize, flags: &str, plan: &rdna::analysis::Plan, raw: &[u32; 4]) {
+        let (q, sub, seq, at, opc) = self.cur;
+        let mut t = String::new();
+        let _ = writeln!(t, "V1	{stage}	resource {index}	flags {flags}	words {:08x},{:08x},{:08x},{:08x}	queue {q:#x}	submit {sub}	packet_seq {seq}	packet_addr {at:#x}	opcode {opc:#x}", raw[0], raw[1], raw[2], raw[3]);
+        if let Some(r) = plan.resources.get(index) {
+            let _ = writeln!(t, "V1R	{:?}", r);
+        }
+        if let Some(code) = &self.cur_code {
+            let _ = writeln!(t, "V1P	program_hash {:#x}	words {}", code.hash, code.words.len());
+            for inst in &code.insts {
+                let _ = writeln!(t, "V1I	{}", rdna::disasm(inst));
+            }
+        }
+        self.v1.push(t);
+    }
+
     fn on_command(&mut self, c: &CommandCtx) {
+        self.cur = (c.queue, c.submit, c.seq, c.at, c.opcode);
         let is_dispatch = matches!(c.opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
         self.st.commands[is_dispatch as usize] += 1;
         self.track_regs(c.queue, c.regs, !is_dispatch);
@@ -852,6 +897,7 @@ impl Walk {
                 match self.stages.dispatch_stage(&clean.0, &STAGE_MEM) {
                     Ok(d) => {
                         self.st.stage_programs.insert(("cs", d.code.hash));
+                        self.cur_code = Some(d.code.clone());
                         self.note_resources("cs", &d.plan, &d.resources, &mut cmd_rl0, &mut cmd_aniso, &mut cmd_trunc);
                     }
                     Err(r) => *self.st.not_read.entry(("cs", format!("prepare_failed:{}", refusal_text(r)))).or_insert(0) += 1,
@@ -865,6 +911,7 @@ impl Walk {
                 match self.stages.vertex_stage(&clean.0, &STAGE_MEM, None) {
                     Ok(s) => {
                         self.st.stage_programs.insert(("es", s.code.hash));
+                        self.cur_code = Some(s.code.clone());
                         let plan = s.tr.plan.clone();
                         self.note_resources("es", &plan, &s.resources, &mut cmd_rl0, &mut cmd_aniso, &mut cmd_trunc);
                     }
@@ -878,6 +925,7 @@ impl Walk {
                 match self.stages.pixel_stage(&clean.0, &STAGE_MEM) {
                     Ok(Some(s)) => {
                         self.st.stage_programs.insert(("ps", s.code.hash));
+                        self.cur_code = Some(s.code.clone());
                         let plan = s.tr.plan.clone();
                         self.note_resources("ps", &plan, &s.resources, &mut cmd_rl0, &mut cmd_aniso, &mut cmd_trunc);
                     }
@@ -1038,6 +1086,19 @@ pub(super) fn packets_text(ps: &PacketScan, out: &mut String) {
     let _ = writeln!(out, "X\twords_after_chained_ib\t{}", ps.after_chain_words);
 }
 
+/// `CD byte_address draws_default draws_written draws_origin_not_known` for every context register a draw saw (`Regs::wstat`), and the
+/// RESOURCE_LEVEL V# uses (`V1` blocks).
+fn relied_text(w: &Walk, out: &mut String) {
+    for (i, r) in w.relied.iter().enumerate() {
+        if r.iter().any(|&n| n != 0) {
+            let _ = writeln!(out, "CD	{:#x}	{}	{}	{}", CTX_BASE + 4 * i as u32, r[0], r[1], r[2]);
+        }
+    }
+    for t in &w.v1 {
+        out.push_str(t);
+    }
+}
+
 fn state_text(st: &StateScan, out: &mut String) {
     for ((s, a, v), (d, c)) in &st.inforce {
         let _ = writeln!(out, "I\t{s}\t{a:#x}\t{v:#x}\t{d}\t{c}");
@@ -1103,7 +1164,7 @@ pub(super) fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
         let kind = p.split(' ').next().unwrap_or("map_problem");
         let _ = writeln!(out, "X\tmap_problem:{kind}\t1");
     }
-    let shared = Arc::new(Mutex::new(Walk { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), st: StateScan::default(), tracks: HashMap::new(), headers: HashSet::new() }));
+    let shared = Arc::new(Mutex::new(Walk { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), st: StateScan::default(), tracks: HashMap::new(), headers: HashSet::new(), relied: vec![[0; 3]; CTX_DWORDS], cur: (0, 0, 0, 0, 0), cur_code: None, v1: Vec::new() }));
     let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
@@ -1113,6 +1174,7 @@ pub(super) fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
     let mut walk = Arc::try_unwrap(shared).map_err(|_| "walk still shared".to_string())?.into_inner();
     walk.finish_regs();
     state_text(&walk.st, &mut out);
+    relied_text(&walk, &mut out);
     let _ = writeln!(out, "X\tconverted_waits_text\t{}", save.converted_waits_text().replace('\t', " "));
     Ok(out)
 }
@@ -1190,6 +1252,30 @@ mod tests {
         let before = ps.pair_tables + ps.pair_unmapped + ps.pair_stale + ps.pair_outside;
         ps.scan_buffer(&[hdr(op::LOAD_UCONFIG_REG, 3), 0x1000, 0, 4]);
         assert_eq!(ps.pair_tables + ps.pair_unmapped + ps.pair_stale + ps.pair_outside, before);
+    }
+
+    /// The origin of a context register (`Regs::wstat`): the clear-state default after a clear, written after any write, restored with a pop.
+    #[test]
+    fn clear_state_origin_follows_writes_and_pushes() {
+        use super::super::regs::{Regs, Space};
+        let mut r = Regs::new();
+        assert_eq!(r.wstat[5], 2, "never cleared, never written: origin not known");
+        r.clear_context();
+        assert_eq!((r.wstat[5], r.wstat[0x202]), (0, 0), "every register is a default after the clear, a non-zero one too");
+        r.set(Space::Ctx, 5, 9);
+        r.set(Space::Sh, 5, 9);
+        assert_eq!((r.wstat[5], r.wstat[6]), (1, 0), "a write marks its own register only");
+        r.set(Space::Ctx, 0x202, r.get(Space::Ctx, 0x202));
+        assert_eq!(r.wstat[0x202], 1, "a write of the default value is still a write");
+        let pushed = r.save_context();
+        r.clear_context();
+        assert_eq!(r.wstat[5], 0);
+        r.restore_context(pushed);
+        assert_eq!((r.wstat[5], r.wstat[0x202], r.wstat[6]), (1, 1, 0));
+        r.mark_written(Space::Ctx, 6);
+        assert_eq!(r.wstat[6], 1);
+        r.mark_written(Space::Uc, 7);
+        assert_eq!(r.wstat[7], 0);
     }
 
     #[test]

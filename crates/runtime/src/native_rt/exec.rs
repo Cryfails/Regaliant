@@ -1758,6 +1758,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "slowrec" => &AB_SLOW_REC,
         "slowwalk" => &AB_SLOW_WALK,
         "leanwalk" => &AB_LEAN_WALK,
+        "takeruns" => &AB_TAKE_RUNS,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
         "skiploads" => &AB_SKIP_LOADS,
@@ -1766,7 +1767,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3443,6 +3444,99 @@ pub static AB_LEAN_WALK: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 #[inline]
 pub(super) fn lean_walk() -> bool {
     ::native::exec::ab(&AB_LEAN_WALK, || std::env::var("DS_NATIVE_LEAN_WALK").ok().as_deref() != Some("0"))
+}
+
+/// `native set takeruns 0|1` (A/B; NATIVE-DESIGN.md 10 step 4 in the walk): a record's reads
+/// merged into page runs by the records' workers as they write it (`TakeRuns`), which have slack
+/// (slowed by 8.6 ms a flip they cost the frame 0.5, sr1 -181700), and the walk taking those runs
+/// instead of each range (~13 a command at window 2's spot, ~147,500 a flip, lw1 -182910).
+/// `DS_NATIVE_TAKE_RUNS=0` off.
+pub static AB_TAKE_RUNS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+#[inline]
+pub(super) fn take_runs_on() -> bool {
+    ::native::exec::ab(&AB_TAKE_RUNS, || std::env::var("DS_NATIVE_TAKE_RUNS").ok().as_deref() != Some("0"))
+}
+
+/// A record's reads as the walk takes them (`take_runs_on`): the page runs [first, end) they
+/// reach in the takes' window, each range joined to a run it meets (in the record, ~2.3 runs a
+/// record against ~13 ranges; the stretch's take sorts and merges them all, `flush_takes`); the
+/// read ranges outside it or empty (`rest`, each taken as before) and the GPU loads outside it
+/// (`gpu_rest`, warned of as before); the count of its written ranges (taken one by one by the
+/// walk, as before). Kept in the record, not allocated: sorted into boxes they cost the records'
+/// workers ~4 ms a flip at window 2's spot, the sort and the allocations most of it (tr1 -184443,
+/// pr1 -184950).
+#[derive(Default)]
+pub(super) struct TakeRuns {
+    pages: smallvec::SmallVec<[(u64, u64); 4]>,
+    rest: Box<[(u64, u64)]>,
+    gpu_rest: Box<[(u64, u32)]>,
+    writes: u32,
+}
+
+/// A record's `TakeRuns`, as the walk would take its reads one by one: its buffer ranges its
+/// program's plan reads, and for a compute, pixel or vertex stage (`kind` 0, 1, 2: those whose
+/// load words and GPU loads the walk takes) its loads' and GPU loads' ranges; a run member's own
+/// parts only (`dispatch_member`). Written by the records' workers with the record, else by the
+/// walk at its first use (`Front::runs_for`).
+pub(super) fn take_runs_of(prog: &Prog, kind: u8, pre: &super::shadow::PreRec) -> TakeRuns {
+    let srcs = &pre.srcs;
+    let member = pre.member.as_deref();
+    let mut pages: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+    let mut rest: smallvec::SmallVec<[(u64, u64); 2]> = smallvec::SmallVec::new();
+    let mut gpu_rest: smallvec::SmallVec<[(u64, u32); 2]> = smallvec::SmallVec::new();
+    let mut writes = 0u32;
+    // (The pages of [base, base + size), joined to a run they meet or touch, else a run of their
+    // own.)
+    let mut add = |base: u64, size: u64| {
+        let (a, b) = (base >> 12, ((base + size - 1) >> 12) + 1);
+        for p in pages.iter_mut() {
+            if a <= p.1 && p.0 <= b {
+                p.0 = p.0.min(a);
+                p.1 = p.1.max(b);
+                return;
+            }
+        }
+        pages.push((a, b));
+    };
+    for &(r, base, size) in &srcs.ranges {
+        if member.is_some_and(|m| !m.res.contains(&(r as u32))) {
+            continue;
+        }
+        if prog.plan.resources.get(r).is_some_and(|x| x.written) {
+            writes += 1;
+        } else if size > 0 && in_window(base, size.min(RANGE_CAP)) {
+            add(base, size.min(RANGE_CAP));
+        } else {
+            rest.push((base, size));
+        }
+    }
+    if matches!(kind, 0..=2) {
+        let (loads, gpu) = match member {
+            Some(m) => (&m.loads[..], &m.gpu[..]),
+            None => (&srcs.loads[..], &srcs.gpu[..]),
+        };
+        for &(_, a, n) in loads {
+            let (b, n) = (a & !3, 4 * n as u64);
+            if n > 0 && in_window(b, n) {
+                add(b, n.min(RANGE_CAP));
+            }
+        }
+        for &(a, n) in gpu {
+            let (b, len) = (a & !3, 4 * n as u64);
+            if n == 0 {
+                continue;
+            }
+            if in_window(b, len) {
+                add(b, len.min(RANGE_CAP));
+            } else {
+                gpu_rest.push((a, n));
+            }
+        }
+    }
+    let rest = if rest.is_empty() { Box::default() } else { rest.into_vec().into_boxed_slice() };
+    let gpu_rest = if gpu_rest.is_empty() { Box::default() } else { gpu_rest.into_vec().into_boxed_slice() };
+    TakeRuns { pages, rest, gpu_rest, writes }
 }
 
 /// `native set recpar 0|1`: the records written by two workers (`shadow::rec_par_on`, 2 as
@@ -8236,6 +8330,9 @@ struct FStats {
     /// `lean_walk`: commands' stage records whose reads were listed, and those met again in their
     /// stretch and not listed again (`rec_fresh`).
     rec_takes: [u64; 2],
+    /// `take_runs_on`: the records whose reads were taken by their runs, the runs met, and the
+    /// records whose runs the walk wrote itself (not the records' workers).
+    take_runs: [u64; 3],
     /// Every frame drawn: read ranges walked whole again for a changed sample.
     sample_walks: u64,
     unreadable: u64,
@@ -9246,6 +9343,49 @@ impl Front {
     /// that the mirror holds a copy of is not hashed again (static data:
     /// the compared frame, right after a sync, hashes every page it names,
     /// and the mirror's copy is that of its last upload either way).
+    /// `exec_takes`: the pages [first, end) listed for the stretch's take, once a stretch
+    /// (`take_dedupe`).
+    #[inline]
+    fn take_run(&mut self, first: u64, end: u64) {
+        let h = ((first ^ end.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+        if take_dedupe() && self.take_seen[h] == (first, end, self.take_gen) {
+            self.stats.take_ranges_again += 1;
+        } else {
+            self.take_seen[h] = (first, end, self.take_gen);
+            self.take_pages.push((first, end));
+            mark_touch(first << 12, end << 12);
+        }
+        self.stats.take_ranges += 1;
+    }
+
+    /// `take_runs_on`: a record's runs, made by the records' workers or here at its first use; None
+    /// where its reads are taken one by one (the switch off, the exact frame).
+    #[inline]
+    fn runs_for<'a>(&mut self, pre: &'a super::shadow::PreRec, prog: &Prog, kind: u8) -> Option<&'a TakeRuns> {
+        if !(take_runs_on() && exec_takes() && !self.exact) {
+            return None;
+        }
+        if pre.runs.get().is_none() {
+            self.stats.take_runs[2] += 1;
+        }
+        self.stats.take_runs[0] += 1;
+        Some(pre.runs.get_or_init(|| take_runs_of(prog, kind, pre)))
+    }
+
+    /// A record's reads taken by its runs (`TakeRuns`).
+    fn take_runs(&mut self, t: &TakeRuns, ups: &mut Vec<u64>) {
+        for &(a, b) in t.pages.iter() {
+            self.take_run(a, b);
+        }
+        for &(base, size) in t.rest.iter() {
+            self.take(base, size, false, 0, ups);
+        }
+        for &(a, n) in t.gpu_rest.iter() {
+            self.take_gpu_load(a, n, ups);
+        }
+        self.stats.take_runs[1] += t.pages.len() as u64;
+    }
+
     fn take(&mut self, base: u64, size: u64, write: bool, writer: u64, ups: &mut Vec<u64>) {
         // (`exec_takes`: the window's pages listed for the executor's take; written ranges noted.)
         if exec_takes() && size > 0 && in_window(base, size.min(RANGE_CAP)) {
@@ -9257,15 +9397,7 @@ impl Front {
             // (`take_dedupe`: a range met already in this stretch is listed there, and its pages
             // stamped touched there: stamped at every meeting, ~66,000 ranges a flip, 91% of them
             // met again, the walk's thread took ~24% longer a flip with the trim on, run -201812.)
-            let h = ((first ^ end.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
-            if take_dedupe() && self.take_seen[h] == (first, end, self.take_gen) {
-                self.stats.take_ranges_again += 1;
-            } else {
-                self.take_seen[h] = (first, end, self.take_gen);
-                self.take_pages.push((first, end));
-                mark_touch(first << 12, end << 12);
-            }
-            self.stats.take_ranges += 1;
+            self.take_run(first, end);
             return;
         }
         let key = (base, size);
@@ -9649,9 +9781,14 @@ impl Front {
         if let Some(m) = pre.member.as_deref() {
             // (`lean_walk`: a member record met again in this stretch lists its reads no more.)
             let fresh = self.rec_fresh_as(&pre, true);
+            // (`take_runs_on`: its own reads taken by its runs.)
+            let runs = self.runs_for(&pre, prog, 0);
             for &(r, base, size) in &pre.srcs.ranges {
                 if m.res.contains(&(r as u32)) {
                     let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
+                    if !write && runs.is_some() {
+                        continue;
+                    }
                     if write || fresh {
                         self.take(base, size, write, prog.hash, &mut ups);
                     }
@@ -9661,13 +9798,17 @@ impl Front {
                 }
             }
             if fresh {
-                for &(_, a, n) in &m.loads {
-                    if n > 0 && in_window(a & !3, 4 * n as u64) {
-                        self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                if let Some(t) = runs {
+                    self.take_runs(t, &mut ups);
+                } else {
+                    for &(_, a, n) in &m.loads {
+                        if n > 0 && in_window(a & !3, 4 * n as u64) {
+                            self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                        }
                     }
-                }
-                for &(a, n) in &m.gpu {
-                    self.take_gpu_load(a, n, &mut ups);
+                    for &(a, n) in &m.gpu {
+                        self.take_gpu_load(a, n, &mut ups);
+                    }
                 }
                 self.rec_taken_as(&pre, true);
             }
@@ -9976,8 +10117,13 @@ impl Front {
         let mut ins_unreadable = 0u64;
         // (`lean_walk`: its record met again in this stretch lists its reads no more.)
         let fresh = self.rec_fresh(&pre);
+        // (`take_runs_on`: its reads taken by its record's runs.)
+        let runs = self.runs_for(&pre, prog, 0);
         for &(r, base, size) in ranges {
             let write = prog.plan.resources.get(r).is_some_and(|x| x.written);
+            if !write && runs.is_some() {
+                continue;
+            }
             if write || fresh {
                 self.take(base, size, write, prog.hash, &mut ups);
             }
@@ -9990,6 +10136,9 @@ impl Front {
                 self.taint_range(*r.start(), *r.end() + 1, (false, prog.hash));
             }
         }
+        if let Some(t) = runs.filter(|_| fresh) {
+            self.take_runs(t, &mut ups);
+        }
         if let Groups::Indirect(a) = groups {
             self.take(a, 12, false, 0, &mut ups);
             if first_here {
@@ -10001,7 +10150,7 @@ impl Front {
         }
         // (`exec_takes`: the pages its record's load words come from, taken with its ranges, so
         // that the mirror holds the CPU's words beside the GPU's when they are copied from it.)
-        if exec_takes() && fresh {
+        if exec_takes() && fresh && runs.is_none() {
             for &(_, a, n) in &srcs.loads {
                 if n > 0 && in_window(a & !3, 4 * n as u64) {
                     self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
@@ -10010,8 +10159,10 @@ impl Front {
         }
         // (The loads the program reads on the GPU, from the mirror: their pages taken alike.)
         if fresh {
-            for &(a, n) in &srcs.gpu {
-                self.take_gpu_load(a, n, &mut ups);
+            if runs.is_none() {
+                for &(a, n) in &srcs.gpu {
+                    self.take_gpu_load(a, n, &mut ups);
+                }
             }
             self.rec_taken(&pre);
         }
@@ -10629,9 +10780,20 @@ impl Front {
         // (`lean_walk`: a stage whose record was taken already in this stretch lists none of its
         // reads again, `stage_fresh`.)
         let fresh = self.stage_fresh(&stages);
+        // (`take_runs_on`: a stage's reads taken by its record's runs, its written ranges one by
+        // one as before.)
+        let mut by_runs: [Option<&TakeRuns>; 4] = [None; 4];
+        for (i, s) in stages.iter().enumerate().take(4) {
+            by_runs[i] = self.runs_for(&s.pre, s.prog, s.kind);
+        }
+        let runs_of = |i: usize| if i < 4 { by_runs[i] } else { None };
         for (si, (s, &ranges)) in stages.iter().zip(&stage_ranges).enumerate() {
+            let runs = runs_of(si);
             for &(r, base, size) in ranges {
                 let write = s.prog.plan.resources.get(r).is_some_and(|x| x.written);
+                if !write && runs.is_some() {
+                    continue;
+                }
                 if write && alone() {
                     dwr.push((base, size));
                 }
@@ -10649,6 +10811,9 @@ impl Front {
                     let r = page_span(base, size);
                     self.rule.tainted.remove(*r.start(), *r.end() + 1);
                 }
+            }
+            if let Some(t) = runs.filter(|_| fresh[si.min(3)]) {
+                self.take_runs(t, &mut ups);
             }
         }
         if let Some((a, n)) = plan.indices {
@@ -10687,7 +10852,7 @@ impl Front {
         // (Draws' rule and copies timed too: until 2026-11-28 only dispatches' were, ~11 ms a
         // flip of the walk unaccounted at the main menu.)
         if exec_takes() {
-            for i in [vs, ps].into_iter().flatten().filter(|&i| fresh[i.min(3)]) {
+            for i in [vs, ps].into_iter().flatten().filter(|&i| fresh[i.min(3)] && runs_of(i).is_none()) {
                 for &(_, a, n) in &stages[i].sources().loads {
                     if n > 0 && in_window(a & !3, 4 * n as u64) {
                         self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
@@ -10696,7 +10861,7 @@ impl Front {
             }
         }
         // (The loads the programs read on the GPU, from the mirror: their pages taken alike.)
-        for s in [vs, ps].into_iter().flatten().filter(|&i| fresh[i.min(3)]) {
+        for s in [vs, ps].into_iter().flatten().filter(|&i| fresh[i.min(3)] && runs_of(i).is_none()) {
             for &(a, n) in &stages[s].sources().gpu {
                 self.take_gpu_load(a, n, &mut ups);
             }
@@ -10981,11 +11146,18 @@ impl Front {
         // indirect record.)
         let mut ups = Vec::new();
         if self.rec_fresh(&v.pre) {
-            for &(_, b, len) in &v.sources().ranges {
-                self.take(b, len, false, v.prog.hash, &mut ups);
-            }
-            for &(a, n) in &v.sources().gpu {
-                self.take_gpu_load(a, n, &mut ups);
+            // (`take_runs_on`: by its record's runs where it writes nothing: an item's ranges are
+            // all taken as reads here.)
+            match self.runs_for(&v.pre, v.prog, v.kind).filter(|t| t.writes == 0) {
+                Some(t) => self.take_runs(t, &mut ups),
+                None => {
+                    for &(_, b, len) in &v.sources().ranges {
+                        self.take(b, len, false, v.prog.hash, &mut ups);
+                    }
+                    for &(a, n) in &v.sources().gpu {
+                        self.take_gpu_load(a, n, &mut ups);
+                    }
+                }
             }
             self.rec_taken(&v.pre);
         }
@@ -11491,6 +11663,10 @@ impl Front {
         if self.flips % 1000 == 0 && self.stats.rec_takes[0] + self.stats.rec_takes[1] > 0 {
             let [n, again] = self.stats.rec_takes;
             crate::info!("native exec: the walk's stage records by walk flip {}: {} listed, {} met again in their stretch and not listed again ({:.1}%, lean_walk)", self.flips, n, again, 100.0 * again as f64 / (n + again).max(1) as f64);
+        }
+        if self.flips % 1000 == 0 && self.stats.take_runs[0] > 0 {
+            let [n, runs, here] = self.stats.take_runs;
+            crate::info!("native exec: the walk's records taken by their runs by walk flip {}: {} records, {} runs ({:.2} a record), {} runs written by the walk itself (take_runs)", self.flips, n, runs, runs as f64 / n.max(1) as f64, here);
         }
         if self.flips % 1000 == 0 && self.stats.take_ranges > 0 {
             crate::info!("native exec: the walk's take ranges by walk flip {}: {} met, {} of them met again in their stretch and not listed again ({:.1}%, DS_NATIVE_TAKE_DEDUPE)", self.flips, self.stats.take_ranges, self.stats.take_ranges_again, 100.0 * self.stats.take_ranges_again as f64 / self.stats.take_ranges as f64);

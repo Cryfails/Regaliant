@@ -178,8 +178,9 @@ fn word_value(w: u32) -> u32 {
 /// known to the mirror and not written by the CPU since its last copy there, under an import old
 /// enough to protect (the caller's checks): through the host (no-access; a page a fault disarmed
 /// meanwhile is refused), then their held bits set on the GPU in the queue's order, before any
-/// release of them can be submitted. Returns (held, refused by the host).
-pub fn hold_pages(cands: &[(u64, ash::vk::Buffer, u64)]) -> (u64, u64) {
+/// release of them can be submitted; `max` of them at most (the host's calls wait). Returns
+/// (held, refused by the host).
+pub fn hold_pages(cands: &[(u64, ash::vk::Buffer, u64)], max: usize) -> (u64, u64) {
     if !on() || cands.is_empty() {
         return (0, 0);
     }
@@ -191,6 +192,7 @@ pub fn hold_pages(cands: &[(u64, ash::vk::Buffer, u64)]) -> (u64, u64) {
     c.dedup_by_key(|e| e.0);
     add(0, cands.len() as u64);
     add(3, (cands.len() - c.len()) as u64);
+    c.truncate(max);
     // (Runs of neighbouring pages, `HOLD_RUNS` a request.)
     let mut runs: Vec<(u64, u64)> = Vec::new();
     for e in &c {

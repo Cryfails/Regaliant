@@ -1786,23 +1786,50 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
 /// every held page is released.
 pub static AB_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
+/// The pages held through the host in one round of `hold_flip` (every 16 flips) at most, and the
+/// armed candidates offered for them at most.
+const HOLD_ROUND_PAGES: usize = 2048;
+const HOLD_SCAN_PAGES: usize = 8192;
+
+/// Whether the holds learn the written ranges at flip `f`: two flips of every eight, both
+/// parities (ranges written every other flip seen too). Learned at every flip, the map's lookups
+/// cost the executor ~0.45 ms a flip at window 2's spot with every program's ranges (ha1 against
+/// ha2, 2026-12-09). A range is a candidate once seen at `HOLD_LEARN_MIN` of them, 64 flips'
+/// worth when written at every flip.
+fn hold_learn_flip(f: u64) -> bool {
+    f % 8 < 2
+}
+const HOLD_LEARN_MIN: u32 = 16;
+
+/// The hold rounds (`hold_flip`, every 16 flips): their count, the candidates' scan and the
+/// host's holding (ns), and the longest round (ns).
+static HOLD_ROUNDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// `AB_HOLD`'s state.
 fn hold_on() -> bool {
     ::native::exec::ab(&AB_HOLD, || std::env::var("DS_NATIVE_HOLD").ok().as_deref() != Some("0"))
 }
 
 /// Whether `hash`'s written ranges are learned for the held pages (`DS_NATIVE_HOLD_PROGS`, hex
-/// hashes joined by `+`; the culls of queue 0x28 by default, whose write-backs lie on the title's
-/// first wait, ~318 stable ranges of 1-550 KB a flip at window 2's spot): while the holds are on,
-/// and always when the list is set (its A/Bs: both arms learn).
+/// hashes joined by `+`, or `all`, the default since 2026-12-09: every program's; the culls of
+/// queue 0x28 alone before, `7378180a550a36aa+b4e65aa1682c5b9b`, whose write-backs lie on the
+/// title's first wait): while the holds are on, and always when the list is set (its A/Bs: both
+/// arms learn). At window 2's spot all of them took 1.16 ms a flip off the GPU against the culls'
+/// 0.55, and 0.47 ms off the executor (fewer takes' copies), NATIVE-FINDINGS.md 2026-12-09.
 fn hold_prog(hash: u64) -> bool {
-    static P: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
-    let (set, progs) = P.get_or_init(|| {
+    let (set, all, progs) = hold_progs();
+    (*set || hold_on()) && (*all || progs.contains(&hash))
+}
+
+/// `DS_NATIVE_HOLD_PROGS`: whether it is set, whether it is `all` (every program's and draw's
+/// written ranges in a GPU-type allocator's memory, `clear_learn`'s `gpu`), and its hashes.
+fn hold_progs() -> &'static (bool, bool, Vec<u64>) {
+    static P: OnceLock<(bool, bool, Vec<u64>)> = OnceLock::new();
+    P.get_or_init(|| {
         let v = std::env::var("DS_NATIVE_HOLD_PROGS").ok();
-        let list = v.clone().unwrap_or_else(|| "7378180a550a36aa+b4e65aa1682c5b9b".into());
-        (v.is_some(), list.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
-    });
-    (*set || hold_on()) && progs.contains(&hash)
+        let list = v.clone().unwrap_or_else(|| "all".into());
+        (v.is_some(), list.trim() == "all", list.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+    })
 }
 
 /// Whether the title reads the 64 KiB block of `a` through `alone_wait_writes` (`watch_block`).
@@ -1969,7 +1996,7 @@ pub(super) fn clear_watch_read(a: u64, n: u64) {
 /// `clear_hold`: a clear's written ranges noted by their first byte (the largest size, the flips
 /// they were cleared at, the last, their engine owner) and every MiB they touch watched for the
 /// front's reads.
-fn clear_learn(ranges: &mut HashMap<u64, (u64, u32, u64, u8)>, flips: u64, wb: &[(u64, u64)]) {
+fn clear_learn<S: std::hash::BuildHasher>(ranges: &mut HashMap<u64, (u64, u32, u64, u8), S>, flips: u64, wb: &[(u64, u64)], gpu: Option<&[bool; 256]>) {
     let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
     for &(a, n) in wb {
         let (a0, a1) = (a.max(MARKS_BASE), a.saturating_add(n).min(end));
@@ -1977,6 +2004,11 @@ fn clear_learn(ranges: &mut HashMap<u64, (u64, u32, u64, u8)>, flips: u64, wb: &
             continue;
         }
         let owner = crate::engine::owner(a0);
+        // (The holds' learning of every program's ranges: a GPU-type allocator's only, the rest
+        // never held, `hold_flip`.)
+        if gpu.is_some_and(|g| !g[owner as usize]) {
+            continue;
+        }
         let e = ranges.entry(a0).or_insert((a1 - a0, 0, u64::MAX, owner));
         if e.3 != owner {
             *e = (a1 - a0, 0, u64::MAX, owner);
@@ -12146,7 +12178,7 @@ struct Run {
     /// The held pages' (`native_rt::hold`): their programs' written ranges as `clear_ranges` holds
     /// the clears', whether the holds were on at the last `private_flip`, and whether the service
     /// was started (or found unable to start).
-    hold_ranges: HashMap<u64, (u64, u32, u64, u8)>,
+    hold_ranges: HashMap<u64, (u64, u32, u64, u8), std::hash::BuildHasherDefault<crate::gpu::fx::FxHasher>>,
     hold_was: bool,
     hold_tried: bool,
     clear_gpu_ids: [bool; 256],
@@ -15249,12 +15281,26 @@ impl Run {
         }
         let f = self.flips;
         if f % 608 == 0 {
-            crate::info!("native exec: held pages at flip {f}: {}", super::hold::stats_line());
+            let r: Vec<u64> = HOLD_ROUNDS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+            let ms = |ns: u64| ns as f64 / 1e6;
+            crate::info!(
+                "native exec: held pages at flip {f}: {}; {} hold rounds so far, their scan {:.2} ms and the host's holding {:.2} ms on average, the longest {:.2} ms; {} ranges learned now",
+                super::hold::stats_line(),
+                r[0],
+                ms(r[1] / r[0].max(1)),
+                ms(r[2] / r[0].max(1)),
+                ms(r[3]),
+                self.hold_ranges.len()
+            );
         }
-        self.hold_ranges.retain(|_, e| f.saturating_sub(e.2) <= 256);
-        if !(clears && self.clear_open) || f % 16 != 0 {
+        if f % 16 != 0 {
             return;
         }
+        self.hold_ranges.retain(|_, e| f.saturating_sub(e.2) <= 256);
+        if !(clears && self.clear_open) {
+            return;
+        }
+        let t0 = Instant::now();
         let Some(im) = self.imports.as_ref() else { return };
         let (ca, cn) = crate::cullread::array_range();
         let read = |m: u64| CLEAR_READ_MIBS[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0;
@@ -15264,8 +15310,13 @@ impl Run {
         let l = looks();
         let mut cands: Vec<(u64, ash::vk::Buffer, u64)> = Vec::new();
         let (mut young, mut unimported) = (0u64, 0u64);
-        for (&a, e) in &self.hold_ranges {
-            if e.1 < 64 || f.saturating_sub(e.2) > 32 || !self.clear_gpu_ids[e.3 as usize] {
+        // (At most `HOLD_ROUND_PAGES` held a round: the host protects ~1.7 us a page with the
+        // executor waiting, and 59,443 pages held at once at steady play's start took 103 ms, a
+        // 121 ms flip, run -110107. The rest in the next rounds, 16 flips apart. Up to
+        // `HOLD_SCAN_PAGES` armed ones offered, so that those the service turns away (faulted
+        // before) cannot fill a round.)
+        'ranges: for (&a, e) in &self.hold_ranges {
+            if e.1 < HOLD_LEARN_MIN || f.saturating_sub(e.2) > 32 || !self.clear_gpu_ids[e.3 as usize] {
                 continue;
             }
             for pg in ((a + 4095) >> 12)..((a + e.0).min(end) >> 12) {
@@ -15276,20 +15327,31 @@ impl Run {
                 }
                 let i = (pg - base) as usize;
                 let (kw, kb) = (i / 64, i % 64);
-                if self.known.get(kw).is_none_or(|w| w >> kb & 1 == 0) || l.wdirty.get(kw).is_some_and(|w| w.load(Ordering::Relaxed) >> kb & 1 != 0) {
+                if self.known.get(kw).is_none_or(|w| w >> kb & 1 == 0) || l.wdirty.get(kw).is_some_and(|w| w.load(Ordering::Relaxed) >> kb & 1 != 0) || !crate::hosted::armed(pa) {
                     continue;
                 }
                 match im.covering_made(pa, 4096) {
-                    Some((buf, off, made)) if made.saturating_add(60) <= f => cands.push((pa, buf, off)),
+                    Some((buf, off, made)) if made.saturating_add(60) <= f => {
+                        cands.push((pa, buf, off));
+                        if cands.len() >= HOLD_SCAN_PAGES {
+                            break 'ranges;
+                        }
+                    }
                     Some(_) => young += 1,
                     None => unimported += 1,
                 }
             }
         }
+        let t1 = Instant::now();
+        let (n, refused) = if cands.is_empty() { (0, 0) } else { super::hold::hold_pages(&cands, HOLD_ROUND_PAGES) };
+        let (scan, host) = ((t1 - t0).as_nanos() as u64, t1.elapsed().as_nanos() as u64);
+        HOLD_ROUNDS[0].fetch_add(1, Ordering::Relaxed);
+        HOLD_ROUNDS[1].fetch_add(scan, Ordering::Relaxed);
+        HOLD_ROUNDS[2].fetch_add(host, Ordering::Relaxed);
+        HOLD_ROUNDS[3].fetch_max(scan + host, Ordering::Relaxed);
         if cands.is_empty() {
             return;
         }
-        let (n, refused) = super::hold::hold_pages(&cands);
         static N: AtomicU64 = AtomicU64::new(0);
         if (n > 0 || refused > 0) && N.fetch_add(1, Ordering::Relaxed) < 40 {
             crate::info!("native exec: held pages at flip {f}: {} offered, {n} held, {refused} refused by the host ({young} more under imports younger than 60 flips, {unimported} not imported); {} held now", cands.len(), super::hold::held_now());
@@ -18525,10 +18587,10 @@ impl Run {
                 clear_mark(&d.wb);
             }
             if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
-                clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
+                clear_learn(&mut self.clear_ranges, self.flips, &d.wb, None);
             }
-            if clear_hold() > 0 && exact_wb() && hold_prog(d.prog.hash) {
-                clear_learn(&mut self.hold_ranges, self.flips, &d.wb);
+            if clear_hold() > 0 && hold_learn_flip(self.flips) && exact_wb() && hold_prog(d.prog.hash) {
+                clear_learn(&mut self.hold_ranges, self.flips, &d.wb, hold_progs().1.then_some(&self.clear_gpu_ids));
             }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
@@ -19022,10 +19084,10 @@ impl Run {
                 clear_mark(&d.wb);
             }
             if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
-                clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
+                clear_learn(&mut self.clear_ranges, self.flips, &d.wb, None);
             }
-            if clear_hold() > 0 && exact_wb() && hold_prog(d.prog.hash) {
-                clear_learn(&mut self.hold_ranges, self.flips, &d.wb);
+            if clear_hold() > 0 && hold_learn_flip(self.flips) && exact_wb() && hold_prog(d.prog.hash) {
+                clear_learn(&mut self.hold_ranges, self.flips, &d.wb, hold_progs().1.then_some(&self.clear_gpu_ids));
             }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
@@ -19379,6 +19441,9 @@ impl Run {
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
             wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.vs.0.hash, &d.wb);
+            if clear_hold() > 0 && hold_learn_flip(self.flips) && exact_wb() && hold_progs().1 && hold_prog(d.vs.0.hash) {
+                clear_learn(&mut self.hold_ranges, self.flips, &d.wb, Some(&self.clear_gpu_ids));
+            }
             let marked = self.gfx.get(&key).and_then(|x| x.as_ref()).is_some_and(|g| g.marked);
             let r = exact_split(&d.wb, marked);
             self.wb_pending.extend_from_slice(&r);
@@ -20416,7 +20481,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::new(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

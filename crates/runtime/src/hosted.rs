@@ -988,6 +988,17 @@ pub fn run_host() -> ! {
         eprintln!("dsport --host: CreateProcess: error {}", unsafe { GetLastError() });
         std::process::exit(2);
     }
+    // (The loop's 1 ms waits between debug events serve dsport's hold
+    // requests, `serve_holds`: at the system's 15.6 ms tick a request waited
+    // up to that, a round of the native holds 20-40 ms on the executor's
+    // thread, run -111216. A 1 ms resolution for this process, kept when
+    // power throttling would drop it.)
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE};
+        let state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, StateMask: 0 };
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state as *const _ as *const core::ffi::c_void, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32);
+        windows_sys::Win32::Media::timeBeginPeriod(1);
+    }
     // Threads that fault on a held page without being suspended: (thread,
     // page) posted once until the page is no longer held.
     let mut spinning: Vec<(u32, u64)> = Vec::new();

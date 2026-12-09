@@ -1,0 +1,617 @@
+//! The vertex-grouper, geometry-engine and input-assembly state a draw is made under (round R9 of the coverage list).
+//!
+//! The game's draws run the vertex stage as the one merged NGG stage (`stagedecode`: the ES program register) with the hardware
+//! generating the primitives (`PRIMGEN_PASSTHRU_EN`), then the pixel stage. Vulkan has no counterpart of the registers that
+//! choose and size the hardware stages in front of the rasterizer: AMD's own Vulkan driver (PAL, `gfx9GraphicsPipeline.cpp`,
+//! `gfx9Device.cpp`) takes `VGT_SHADER_STAGES_EN`, `VGT_GS_MODE`, `VGT_GS_ONCHIP_CNTL`, `VGT_TF_PARAM`, `VGT_LS_HS_CONFIG`,
+//! `VGT_GS_*ITEMSIZE`, `VGT_REUSE_OFF`, `VGT_DRAW_PAYLOAD_CNTL`, `VGT_STRMOUT_BUFFER_CONFIG`, `IA_MULTI_VGT_PARAM` from the
+//! compiled pipeline's own register list (`registers.HasEntry(...)`, `AbiRegisters::...`), sets `GE_STEREO_CNTL` to 0 (mono) and
+//! computes `GE_PC_ALLOC` from its own settings and the shader-engine count, and never takes any of them from the API's draw state.
+//! A native engine therefore decides, for each field of them, one of three things, and this file is that decision for every row
+//! of round R9:
+//!
+//! * **Acts**: the field changes what is drawn and the engine has the form for exactly the values listed (the stage fields of
+//!   `VGT_SHADER_STAGES_EN`, the primitive class of `VGT_GS_OUT_PRIM_TYPE`): any other value refuses by name.
+//! * **Zero**: the field is a feature switch, an index or stream-out state, a register the command processor itself writes while
+//!   it runs a draw packet, or a stage's configuration that no source defines: the saves never write it (it is 0 in every draw of
+//!   every save), no cited source gives a nonzero value a meaning the engine can draw, so a nonzero value refuses by name
+//!   (`vgt_state_unproven:<register>`). Zero is not "proved harmless" here: it is the value every saved draw carries.
+//! * **Any**: the field sizes or paces the hardware stage (an item size, a group size, a wave-launch limit, a parameter-cache
+//!   allocation, the deallocation distance, the tessellation distribution of a stage the gate keeps off): it has no Vulkan
+//!   counterpart and cannot change the pixels, so every value is accepted and nothing is read.
+//!
+//! Cost per draw: one compare of `VGT_SHADER_STAGES_EN` against a mask, one compare of the primitive class, and 55 context and 3
+//! uconfig register loads each ANDed with a mask and ORed into one accumulator (one load, one AND and one OR each, all from the
+//! register file already in cache: an estimate from the count, well under a microsecond a draw; not measured; no allocation, no
+//! GPU work). The name of the failing register is looked up only on a refusal.
+
+use super::super::regs::{Regs, Space};
+use super::super::targets::ctx;
+
+/// `VGT_SHADER_STAGES_EN` (context 0x28B54), the fields the engine has no form for. The values the saved draws carry are
+/// 0x02002000: `PRIMGEN_EN` (bit 13) and `PRIMGEN_PASSTHRU_EN` (bit 25), the other fields 0. Mesa `gfx103.json` names
+/// LS_EN {0 LS_STAGE_OFF, 1 LS_STAGE_ON, 2 CS_STAGE_ON}, HS_EN {0 HS_STAGE_OFF, 1 HS_STAGE_ON}, ES_EN {0 ES_STAGE_OFF, 1
+/// ES_STAGE_DS, 2 ES_STAGE_REAL}, GS_EN {0 GS_STAGE_OFF, 1 GS_STAGE_ON} and VS_EN {0 VS_STAGE_REAL, 1 VS_STAGE_DS, 2
+/// VS_STAGE_COPY_SHADER}; the engine's vertex stage is the merged NGG stage whose program is the ES program register, so a
+/// draw with a tessellation, geometry, export or copy-shader stage on, or with the hardware primitive generator off or not in
+/// passthrough, would run only the ES program and is refused.
+const STAGE_RULES: &[(u32, u32, &str)] = &[
+    (0x0000_0003, 0, "vgt_stage_unsupported:ls_en"),
+    (0x0000_0004, 0, "vgt_stage_unsupported:hs_en"),
+    (0x0000_0018, 0, "vgt_stage_unsupported:es_en"),
+    (0x0000_0020, 0, "vgt_stage_unsupported:gs_en"),
+    (0x0000_00C0, 0, "vgt_stage_unsupported:vs_en"),
+    (0x0000_0100, 0, "vgt_stage_unsupported:dynamic_hs"),
+    (0x0000_0200, 0, "vgt_stage_unsupported:dispatch_draw_en"),
+    (0x0000_1000, 0, "vgt_stage_unsupported:vs_wave_id_en"),
+    (0x0000_2000, 0x0000_2000, "vgt_stage_unsupported:primgen_off"),
+    (0x0000_4000, 0, "vgt_stage_unsupported:ordered_id_mode"),
+    (0x0018_0000, 0, "vgt_stage_unsupported:gs_fast_launch"),
+    (0x0100_0000, 0, "vgt_stage_unsupported:ngg_wave_id_en"),
+    (0x0200_0000, 0x0200_0000, "vgt_stage_unsupported:primgen_passthru_off"),
+    (0x0400_0000, 0, "vgt_stage_unsupported:primgen_passthru_no_msg"),
+];
+
+/// The bits of `STAGE_RULES` as one mask and the value they must have (for the one compare a draw makes).
+const STAGE_MASK: u32 = fold(0);
+const STAGE_OK: u32 = fold(1);
+
+const fn fold(which: usize) -> u32 {
+    let (mut i, mut v) = (0, 0);
+    while i < STAGE_RULES.len() {
+        v |= if which == 0 { STAGE_RULES[i].0 } else { STAGE_RULES[i].1 };
+        i += 1;
+    }
+    v
+}
+
+/// VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE (context 0x28A6C, bits 5:0): Mesa `gfx103.json` {0 POINTLIST, 1 LINESTRIP, 2 TRISTRIP, 3
+/// RECTLIST}. For a passthrough NGG draw the class of the primitive the hardware emits must be the class of the draw's
+/// primitive type (VGT_PRIMITIVE_TYPE, enum VGT_DI_PRIM_TYPE: 1 POINTLIST; 2 LINELIST and 3 LINESTRIP; 4 TRILIST, 5 TRIFAN, 6
+/// TRISTRIP): the saved draws carry 2 with 4 and 6, 3 with the rectangle list. A draw whose primitive type is another one
+/// (adjacency, patch, quad, polygon, line loop, rectangle) is refused by the primitive rule of `drawstate` and not asked here.
+pub const OUT_PRIM_DIFFERS: &str = "vgt_gs_out_prim_class_differs";
+
+/// What `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` must be for a primitive type the lane draws.
+fn out_prim_class(prim: u32) -> Option<u32> {
+    match prim {
+        1 => Some(0),
+        2 | 3 => Some(1),
+        4..=6 => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
+pub(super) fn gate(regs: &Regs) -> Result<(), &'static str> {
+    if ctx(regs, 0x28B54) & STAGE_MASK != STAGE_OK {
+        return Err(stage_name(ctx(regs, 0x28B54)));
+    }
+    if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
+        if ctx(regs, 0x28A6C) & 0x3F != class {
+            return Err(OUT_PRIM_DIFFERS);
+        }
+    }
+    let mut left = 0u32;
+    for &(a, m, _) in ZERO_CTX {
+        left |= ctx(regs, a) & m;
+    }
+    for &(a, m, _) in ZERO_UC {
+        left |= regs.get(Space::Uc, (a - 0x30000) / 4) & m;
+    }
+    if left != 0 {
+        return Err(zero_name(regs));
+    }
+    Ok(())
+}
+
+/// The first stage field of `VGT_SHADER_STAGES_EN` that is not what the engine draws.
+#[cold]
+fn stage_name(v: u32) -> &'static str {
+    STAGE_RULES.iter().find(|&&(m, ok, _)| v & m != ok).map_or("vgt_stage_unsupported", |r| r.2)
+}
+
+/// The first register of the zero tables that is not zero under its mask.
+#[cold]
+fn zero_name(regs: &Regs) -> &'static str {
+    ZERO_CTX
+        .iter()
+        .find(|&&(a, m, _)| ctx(regs, a) & m != 0)
+        .or_else(|| ZERO_UC.iter().find(|&&(a, m, _)| regs.get(Space::Uc, (a - 0x30000) / 4) & m != 0))
+        .map_or("vgt_state_unproven", |r| r.2)
+}
+
+/// VGT_DRAW_INITIATOR as a draw packet carries it (Mesa `gfx103.json`: SOURCE_SELECT bits 1:0 {0 DI_SRC_SEL_DMA, 1
+/// DI_SRC_SEL_IMMEDIATE, 2 DI_SRC_SEL_AUTO_INDEX, 3 DI_SRC_SEL_RESERVED}, MAJOR_MODE bits 3:2 {0 DI_MAJOR_MODE_0, 1
+/// DI_MAJOR_MODE_1}, SPRITE_EN_R6XX bit 4, NOT_EOP bit 5, USE_OPAQUE bit 6, REG_RT_INDEX bits 31:29; PAL
+/// `PM4_PFP_DRAW_INDEX_AUTO.draw_initiator`, `_OFFSET_2`, `_2`, `_INDIRECT`, `_MULTI`). The forms the engine issues are the
+/// plain ones the saved draws carry: `source` (2 AUTO_INDEX for DRAW_INDEX_AUTO and DRAW_INDIRECT*, 0 DMA for the indexed forms)
+/// with every other bit 0. The refusal names the first field that differs, in the order of the register: no source gives a
+/// meaning to a major mode other than 0, a sprite, an opaque (stream-out sized) draw or a render-target index in the initiator,
+/// or to its bits 7 to 28, and NOT_EOP only paces the end-of-pipe event, which the engine does not model (it refuses it as it
+/// always did). Exactly one value is accepted, as before; only the name is finer. Cost: five bit tests per draw.
+pub(super) fn initiator(v: u32, source: u32) -> Result<(), &'static str> {
+    if v == source {
+        return Ok(());
+    }
+    Err(initiator_name(v, source))
+}
+
+#[cold]
+fn initiator_name(v: u32, source: u32) -> &'static str {
+    if v & 3 != source {
+        "draw_initiator_unsupported:source_select"
+    } else if v & 0xC != 0 {
+        "draw_initiator_unsupported:major_mode"
+    } else if v & 0x10 != 0 {
+        "draw_initiator_unsupported:sprite_en"
+    } else if v & 0x20 != 0 {
+        "draw_initiator_unsupported:not_eop"
+    } else if v & 0x40 != 0 {
+        "draw_initiator_unsupported:use_opaque"
+    } else if v & 0xE000_0000 != 0 {
+        "draw_initiator_unsupported:reg_rt_index"
+    } else {
+        "draw_initiator_unsupported:reserved_bits"
+    }
+}
+
+/// The context registers (byte address, the bits of the Zero fields, refusal name) a draw must carry as 0. Mesa `gfx103.json` gives each
+/// its fields; the coverage list (round R9, rows ctx-235 to ctx-994) names every field.
+const ZERO_CTX: &[(u32, u32, &str)] = &[
+    (0x28400, 0xFFFFFFFF, "vgt_state_unproven:VGT_MAX_VTX_INDX"),
+    (0x28404, 0xFFFFFFFF, "vgt_state_unproven:VGT_MIN_VTX_INDX"),
+    (0x287E4, 0x0000FFFF, "vgt_state_unproven:VGT_DMA_BASE_HI"),
+    (0x287E8, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_BASE"),
+    (0x287F0, 0xE000007F, "vgt_state_unproven:VGT_DRAW_INITIATOR"),
+    (0x287F4, 0xFFFFFFFF, "vgt_state_unproven:VGT_IMMED_DATA"),
+    (0x287F8, 0x0FFFFFFF, "vgt_state_unproven:VGT_EVENT_ADDRESS_REG"),
+    (0x28A10, 0x00000007, "vgt_state_unproven:VGT_OUTPUT_PATH_CNTL"),
+    (0x28A14, 0x00000003, "vgt_state_unproven:VGT_HOS_CNTL"),
+    (0x28A18, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MAX_TESS_LEVEL"),
+    (0x28A1C, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MIN_TESS_LEVEL"),
+    (0x28A24, 0x0007C01F, "vgt_state_unproven:VGT_GROUP_PRIM_TYPE"),
+    (0x28A28, 0x0000000F, "vgt_state_unproven:VGT_GROUP_FIRST_DECR"),
+    (0x28A2C, 0x0000000F, "vgt_state_unproven:VGT_GROUP_DECR"),
+    (0x28A30, 0x00FFFF0F, "vgt_state_unproven:VGT_GROUP_VECT_CNTL"),
+    (0x28A34, 0x00FFFF0F, "vgt_state_unproven:VGT_GROUP_VECT_CNTL"),
+    (0x28A38, 0xFFFFFFFF, "vgt_state_unproven:VGT_GROUP_VECT_FMT_CNTL"),
+    (0x28A3C, 0xFFFFFFFF, "vgt_state_unproven:VGT_GROUP_VECT_FMT_CNTL"),
+    (0x28A40, 0x007FFFFF, "vgt_state_unproven:VGT_GS_MODE"),
+    (0x28A50, 0xFFFFFFFF, "vgt_state_unproven:VGT_ENHANCE"),
+    (0x28A6C, 0x8FFF3F00, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
+    (0x28A70, 0xFFFFFFFF, "vgt_state_unproven:IA_ENHANCE"),
+    (0x28A74, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_SIZE"),
+    (0x28A78, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_MAX_SIZE"),
+    (0x28A7C, 0x00007FFF, "vgt_state_unproven:VGT_DMA_INDEX_TYPE"),
+    (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
+    (0x28A88, 0xFFFFFFFF, "vgt_state_unproven:VGT_DMA_NUM_INSTANCES"),
+    (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
+    (0x28A90, 0x0FFFFC3F, "vgt_state_unproven:VGT_EVENT_INITIATOR"),
+    (0x28A94, 0x00000002, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"),
+    (0x28A98, 0x0000005A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
+    (0x28AA0, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
+    (0x28AA4, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
+    (0x28AB8, 0x00000001, "vgt_state_unproven:VGT_VTX_CNT_EN"),
+    (0x28AD0, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_SIZE"),
+    (0x28AD4, 0x000003FF, "vgt_state_unproven:VGT_STRMOUT_VTX_STRIDE"),
+    (0x28ADC, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_OFFSET"),
+    (0x28AE0, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_SIZE"),
+    (0x28AE4, 0x000003FF, "vgt_state_unproven:VGT_STRMOUT_VTX_STRIDE"),
+    (0x28AEC, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_OFFSET"),
+    (0x28AF0, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_SIZE"),
+    (0x28AF4, 0x000003FF, "vgt_state_unproven:VGT_STRMOUT_VTX_STRIDE"),
+    (0x28AFC, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_OFFSET"),
+    (0x28B00, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_SIZE"),
+    (0x28B04, 0x000003FF, "vgt_state_unproven:VGT_STRMOUT_VTX_STRIDE"),
+    (0x28B0C, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_OFFSET"),
+    (0x28B28, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_DRAW_OPAQUE_OFFSET"),
+    (0x28B2C, 0xFFFFFFFF, "vgt_state_unproven:VGT_STRMOUT_DRAW_OPAQUE_BUFFER_FILLED_SIZE"),
+    (0x28B30, 0x000001FF, "vgt_state_unproven:VGT_STRMOUT_DRAW_OPAQUE_VERTEX_STRIDE"),
+    (0x28B58, 0x000FFFFF, "vgt_state_unproven:VGT_LS_HS_CONFIG"),
+    (0x28B6C, 0x039FFFFF, "vgt_state_unproven:VGT_TF_PARAM"),
+    (0x28B74, 0xFFFFFFFF, "vgt_state_unproven:VGT_DISPATCH_DRAW_INDEX"),
+    (0x28B90, 0x800001FD, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"),
+    (0x28B98, 0x0000FFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG"),
+    (0x28B9C, 0x0FFFFC3F, "vgt_state_unproven:VGT_DMA_EVENT_INITIATOR"),
+];
+/// The uconfig registers of the same kind (`GE_MULTI_PRIM_IB_RESET_EN`, `GE_STEREO_CNTL`, `GE_USER_VGPR_EN`).
+const ZERO_UC: &[(u32, u32, &str)] = &[
+    (0x3092C, 0x00000003, "vgt_state_unproven:GE_MULTI_PRIM_IB_RESET_EN"),
+    (0x3097C, 0x0000017F, "vgt_state_unproven:GE_STEREO_CNTL"),
+    (0x30988, 0x00000007, "vgt_state_unproven:GE_USER_VGPR_EN"),
+];
+
+/// What the draw does with a field (see the module doc).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Class {
+    /// A rule of another file decides it (`drawstate`, `draw`): this file does not read it.
+    Acts,
+    /// Any value is accepted; nothing is read.
+    Any,
+    /// A nonzero value refuses by name.
+    Zero,
+    /// A `VGT_SHADER_STAGES_EN` field (`STAGE_RULES`).
+    Stage,
+    /// `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` against the primitive class.
+    OutPrim,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(r: &mut Regs, a: u32, v: u32) {
+        r.set(Space::Ctx, (a - 0x28000) / 4, v);
+    }
+
+    /// The registers every saved draw carries (m1-out cmdscan-pair regvals: the in-force values of the four 0e11cdec saves)
+    /// for the registers of this file, with the triangle-list primitive type.
+    fn saved() -> Regs {
+        let mut r = Regs::new();
+        r.set(Space::Uc, 0x242, 4);
+        for (a, v) in [(0x287FC, 0x40), (0x28A44, 0x1002_0040), (0x28A6C, 2), (0x28AAC, 4), (0x28B38, 0), (0x28B4C, 1), (0x28B50, 0x8810_1000), (0x28B54, 0x0200_2000)] {
+            set(&mut r, a, v);
+        }
+        for (a, v) in [(0x3090C, 1), (0x3096C, 0x8040), (0x3097C, 0), (0x30988, 0)] {
+            r.set(Space::Uc, (a - 0x30000) / 4, v);
+        }
+        r
+    }
+
+    fn put(r: &mut Regs, space: Space, a: u32, v: u32) {
+        match space {
+            Space::Ctx => set(r, a, v),
+            _ => {
+                r.set(Space::Uc, (a - 0x30000) / 4, v);
+            }
+        }
+    }
+
+    fn get(r: &Regs, space: Space, a: u32) -> u32 {
+        match space {
+            Space::Ctx => ctx(r, a),
+            _ => r.get(Space::Uc, (a - 0x30000) / 4),
+        }
+    }
+
+    fn mask(lo: u32, hi: u32) -> u32 {
+        (u32::MAX >> (31 - (hi - lo))) << lo
+    }
+
+    fn zero_name_of(space: Space, a: u32) -> &'static str {
+        let table = if space == Space::Ctx { ZERO_CTX } else { ZERO_UC };
+        table.iter().find(|e| e.0 == a).expect("a Zero row's register is in the table").2
+    }
+
+    #[test]
+    fn the_saved_registers_pass_and_the_gate_reads_nothing_else() {
+        // Must change nothing: the in-force values of every saved draw (triangle list, triangle strip, the rectangle list with
+        // its own out-primitive class) are accepted, with the index type register at either value the saves carry.
+        let mut r = saved();
+        assert_eq!(gate(&r), Ok(()));
+        r.set(Space::Uc, 0x242, 6);
+        assert_eq!(gate(&r), Ok(()));
+        r.set(Space::Uc, 0x242, 7);
+        set(&mut r, 0x28A6C, 3);
+        assert_eq!(gate(&r), Ok(()));
+        // The sizing fields of the saves at other values change nothing.
+        let mut other = saved();
+        for (a, v) in [(0x287FC, 0x3FF), (0x28A44, !0), (0x28AAC, 0x7FFF), (0x28B38, 0x7FF), (0x28B4C, 0x3_FFFF), (0x28B50, !0)] {
+            set(&mut other, a, v);
+        }
+        assert_eq!(gate(&other), Ok(()));
+    }
+
+    #[test]
+    fn every_row_of_the_round_is_exercised_by_its_value() {
+        let mut done = 0;
+        for &(row, space, addr, n, stride, lo, hi, class) in ROWS {
+            for k in 0..n {
+                let a = addr + k * stride;
+                let m = mask(lo, hi);
+                match class {
+                    Class::Acts => {}
+                    Class::Any => {
+                        // Every value of the field, the all-ones one included, and nothing else changes.
+                        for v in [0, 1 << lo, m, m & 0x5555_5555, m & 0xAAAA_AAAA] {
+                            let mut r = saved();
+                            let keep = get(&r, space, a) & !m;
+                            put(&mut r, space, a, keep | v);
+                            assert_eq!(gate(&r), Ok(()), "{row} at {a:#x} value {v:#x}");
+                        }
+                    }
+                    Class::Zero => {
+                        let name = zero_name_of(space, a);
+                        // 0 is the saved value; any other value, the lowest bit alone included, refuses by the register's name.
+                        let mut r = saved();
+                        let kept = get(&r, space, a) & !m;
+                        put(&mut r, space, a, kept);
+                        assert_eq!(gate(&r), Ok(()), "{row} at {a:#x} zero");
+                        for v in [1 << lo, m, 1 << hi] {
+                            let mut r = saved();
+                            let with = get(&r, space, a) | v;
+                            put(&mut r, space, a, with);
+                            assert_eq!(gate(&r), Err(name), "{row} at {a:#x} value {v:#x}");
+                        }
+                    }
+                    Class::Stage => {
+                        // The fields the engine has no form for refuse at each of their values but 0; the two the engine needs
+                        // (primgen, passthrough) refuse at 0 and pass at 1: `STAGE_RULES` carries the field's bits.
+                        let rule = STAGE_RULES.iter().find(|r| r.0 == m).unwrap_or_else(|| panic!("{row}: no stage rule for mask {m:#x}"));
+                        let base = saved();
+                        let at = |v: u32| {
+                            let mut r = base.clone();
+                            let kept = get(&base, space, a) & !m;
+                            put(&mut r, space, a, kept | v);
+                            r
+                        };
+                        if rule.1 == 0 {
+                            assert_eq!(gate(&at(0)), Ok(()), "{row}");
+                            for v in (1..=m >> lo).map(|x| x << lo) {
+                                assert_eq!(gate(&at(v)), Err(rule.2), "{row} value {v:#x}");
+                            }
+                        } else {
+                            assert_eq!(gate(&at(m)), Ok(()), "{row}");
+                            assert_eq!(gate(&at(0)), Err(rule.2), "{row}");
+                        }
+                    }
+                    Class::OutPrim => {
+                        // The class of the draw's primitive: points 0, lines 1, triangles 2; every other value refuses.
+                        for (prim, class) in [(1u32, 0u32), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2)] {
+                            for out in 0..=m {
+                                let mut r = saved();
+                                r.set(Space::Uc, 0x242, prim);
+                                set(&mut r, a, out);
+                                assert_eq!(gate(&r), if out == class { Ok(()) } else { Err(OUT_PRIM_DIFFERS) }, "{row} prim {prim} out {out}");
+                            }
+                        }
+                    }
+                }
+                done += 1;
+            }
+        }
+        assert!(done >= 203, "the round's rows: {done}");
+    }
+
+    #[test]
+    fn the_zero_tables_hold_only_registers_the_saves_never_write() {
+        // No register of the zero tables is one the saved draws write: its saved value is 0 (checked by `saved` passing), and no two
+        // tables name one register twice.
+        let mut seen = std::collections::BTreeSet::new();
+        for e in ZERO_CTX.iter().chain(ZERO_UC) {
+            assert!(seen.insert(e.0), "{:#x} twice", e.0);
+            assert_ne!(e.1, 0);
+        }
+        assert_eq!(gate(&saved()), Ok(()));
+    }
+
+    #[test]
+    fn a_draw_initiator_is_the_one_plain_value_and_a_refusal_names_the_field() {
+        assert_eq!(initiator(2, 2), Ok(()));
+        assert_eq!(initiator(0, 0), Ok(()));
+        // SOURCE_SELECT: each value other than the form's own (IMMEDIATE, RESERVED, and the other of DMA / AUTO_INDEX).
+        for (v, src) in [(1, 0), (3, 0), (2, 0), (0, 2), (1, 2), (3, 2)] {
+            assert_eq!(initiator(v, src), Err("draw_initiator_unsupported:source_select"), "{v} {src}");
+        }
+        assert_eq!(initiator(2 | 4, 2), Err("draw_initiator_unsupported:major_mode"));
+        assert_eq!(initiator(2 | 8, 2), Err("draw_initiator_unsupported:major_mode"));
+        assert_eq!(initiator(2 | 0x10, 2), Err("draw_initiator_unsupported:sprite_en"));
+        assert_eq!(initiator(0x20, 0), Err("draw_initiator_unsupported:not_eop"));
+        assert_eq!(initiator(2 | 0x40, 2), Err("draw_initiator_unsupported:use_opaque"));
+        for rt in 1..8u32 {
+            assert_eq!(initiator(2 | rt << 29, 2), Err("draw_initiator_unsupported:reg_rt_index"));
+        }
+        assert_eq!(initiator(2 | 0x80, 2), Err("draw_initiator_unsupported:reserved_bits"));
+        assert_eq!(initiator(2 | 1 << 28, 2), Err("draw_initiator_unsupported:reserved_bits"));
+    }
+}
+
+/// Every ctx and sh row of round R9 (the row id of the coverage list, the register, instances, the field's bits, what the draw does with it).
+#[cfg(test)]
+const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
+    ("ctx-238", Space::Ctx, 0x2840C, 1, 0x0, 0, 31, Class::Acts),
+    ("ctx-443", Space::Ctx, 0x28780, 8, 0x4, 0, 4, Class::Acts),
+    ("ctx-444", Space::Ctx, 0x28780, 8, 0x4, 5, 7, Class::Acts),
+    ("ctx-445", Space::Ctx, 0x28780, 8, 0x4, 8, 12, Class::Acts),
+    ("ctx-446", Space::Ctx, 0x28780, 8, 0x4, 16, 20, Class::Acts),
+    ("ctx-447", Space::Ctx, 0x28780, 8, 0x4, 21, 23, Class::Acts),
+    ("ctx-448", Space::Ctx, 0x28780, 8, 0x4, 24, 28, Class::Acts),
+    ("ctx-468", Space::Ctx, 0x287FC, 1, 0x0, 0, 9, Class::Any),
+    ("ctx-695", Space::Ctx, 0x28A44, 1, 0x0, 0, 10, Class::Any),
+    ("ctx-696", Space::Ctx, 0x28A44, 1, 0x0, 11, 21, Class::Any),
+    ("ctx-697", Space::Ctx, 0x28A44, 1, 0x0, 22, 31, Class::Any),
+    ("ctx-733", Space::Ctx, 0x28A6C, 1, 0x0, 0, 5, Class::OutPrim),
+    ("ctx-734", Space::Ctx, 0x28A6C, 1, 0x0, 8, 13, Class::Zero),
+    ("ctx-735", Space::Ctx, 0x28A6C, 1, 0x0, 16, 21, Class::Zero),
+    ("ctx-736", Space::Ctx, 0x28A6C, 1, 0x0, 22, 27, Class::Zero),
+    ("ctx-737", Space::Ctx, 0x28A6C, 1, 0x0, 31, 31, Class::Zero),
+    ("ctx-772", Space::Ctx, 0x28AAC, 1, 0x0, 0, 14, Class::Any),
+    ("ctx-804", Space::Ctx, 0x28B38, 1, 0x0, 0, 10, Class::Any),
+    ("ctx-805", Space::Ctx, 0x28B4C, 1, 0x0, 0, 8, Class::Any),
+    ("ctx-806", Space::Ctx, 0x28B4C, 1, 0x0, 9, 17, Class::Any),
+    ("ctx-807", Space::Ctx, 0x28B50, 1, 0x0, 0, 7, Class::Any),
+    ("ctx-808", Space::Ctx, 0x28B50, 1, 0x0, 8, 15, Class::Any),
+    ("ctx-809", Space::Ctx, 0x28B50, 1, 0x0, 16, 23, Class::Any),
+    ("ctx-810", Space::Ctx, 0x28B50, 1, 0x0, 24, 28, Class::Any),
+    ("ctx-811", Space::Ctx, 0x28B50, 1, 0x0, 29, 31, Class::Any),
+    ("ctx-812", Space::Ctx, 0x28B54, 1, 0x0, 0, 1, Class::Stage),
+    ("ctx-813", Space::Ctx, 0x28B54, 1, 0x0, 2, 2, Class::Stage),
+    ("ctx-814", Space::Ctx, 0x28B54, 1, 0x0, 3, 4, Class::Stage),
+    ("ctx-815", Space::Ctx, 0x28B54, 1, 0x0, 5, 5, Class::Stage),
+    ("ctx-816", Space::Ctx, 0x28B54, 1, 0x0, 6, 7, Class::Stage),
+    ("ctx-817", Space::Ctx, 0x28B54, 1, 0x0, 8, 8, Class::Stage),
+    ("ctx-818", Space::Ctx, 0x28B54, 1, 0x0, 9, 9, Class::Stage),
+    ("ctx-819", Space::Ctx, 0x28B54, 1, 0x0, 10, 10, Class::Any),
+    ("ctx-820", Space::Ctx, 0x28B54, 1, 0x0, 11, 11, Class::Any),
+    ("ctx-821", Space::Ctx, 0x28B54, 1, 0x0, 12, 12, Class::Stage),
+    ("ctx-822", Space::Ctx, 0x28B54, 1, 0x0, 13, 13, Class::Stage),
+    ("ctx-823", Space::Ctx, 0x28B54, 1, 0x0, 14, 14, Class::Stage),
+    ("ctx-824", Space::Ctx, 0x28B54, 1, 0x0, 15, 18, Class::Any),
+    ("ctx-825", Space::Ctx, 0x28B54, 1, 0x0, 19, 20, Class::Stage),
+    ("ctx-826", Space::Ctx, 0x28B54, 1, 0x0, 21, 21, Class::Any),
+    ("ctx-828", Space::Ctx, 0x28B54, 1, 0x0, 23, 23, Class::Any),
+    ("ctx-829", Space::Ctx, 0x28B54, 1, 0x0, 24, 24, Class::Stage),
+    ("ctx-830", Space::Ctx, 0x28B54, 1, 0x0, 25, 25, Class::Stage),
+    ("ctx-831", Space::Ctx, 0x28B54, 1, 0x0, 26, 26, Class::Stage),
+    ("ctx-863", Space::Ctx, 0x28B90, 1, 0x0, 0, 0, Class::Zero),
+    ("ctx-864", Space::Ctx, 0x28B90, 1, 0x0, 2, 8, Class::Zero),
+    ("ctx-865", Space::Ctx, 0x28B90, 1, 0x0, 31, 31, Class::Zero),
+    ("sh-613", Space::Uc, 0x30908, 1, 0x0, 0, 5, Class::Acts),
+    ("sh-614", Space::Uc, 0x3090C, 1, 0x0, 14, 14, Class::Any),
+    ("sh-615", Space::Uc, 0x3090C, 1, 0x0, 0, 1, Class::Acts),
+    ("sh-645", Space::Uc, 0x3096C, 1, 0x0, 18, 18, Class::Any),
+    ("sh-646", Space::Uc, 0x3096C, 1, 0x0, 19, 19, Class::Any),
+    ("sh-647", Space::Uc, 0x3096C, 1, 0x0, 0, 8, Class::Any),
+    ("sh-648", Space::Uc, 0x3096C, 1, 0x0, 9, 17, Class::Any),
+    ("sh-652", Space::Uc, 0x3097C, 1, 0x0, 8, 8, Class::Zero),
+    ("sh-653", Space::Uc, 0x3097C, 1, 0x0, 0, 2, Class::Zero),
+    ("sh-654", Space::Uc, 0x3097C, 1, 0x0, 3, 6, Class::Zero),
+    ("sh-658", Space::Uc, 0x30988, 1, 0x0, 0, 0, Class::Zero),
+    ("sh-659", Space::Uc, 0x30988, 1, 0x0, 1, 1, Class::Zero),
+    ("sh-660", Space::Uc, 0x30988, 1, 0x0, 2, 2, Class::Zero),
+    ("ctx-235", Space::Ctx, 0x28400, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-236", Space::Ctx, 0x28404, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-237", Space::Ctx, 0x28408, 1, 0x0, 0, 31, Class::Acts),
+    ("ctx-458", Space::Ctx, 0x287E4, 1, 0x0, 0, 15, Class::Zero),
+    ("ctx-459", Space::Ctx, 0x287E8, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-460", Space::Ctx, 0x287F0, 1, 0x0, 0, 1, Class::Zero),
+    ("ctx-461", Space::Ctx, 0x287F0, 1, 0x0, 2, 3, Class::Zero),
+    ("ctx-462", Space::Ctx, 0x287F0, 1, 0x0, 4, 4, Class::Zero),
+    ("ctx-463", Space::Ctx, 0x287F0, 1, 0x0, 5, 5, Class::Zero),
+    ("ctx-464", Space::Ctx, 0x287F0, 1, 0x0, 6, 6, Class::Zero),
+    ("ctx-465", Space::Ctx, 0x287F0, 1, 0x0, 29, 31, Class::Zero),
+    ("ctx-466", Space::Ctx, 0x287F4, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-467", Space::Ctx, 0x287F8, 1, 0x0, 0, 27, Class::Zero),
+    ("ctx-655", Space::Ctx, 0x28A10, 1, 0x0, 0, 2, Class::Zero),
+    ("ctx-656", Space::Ctx, 0x28A14, 1, 0x0, 0, 1, Class::Zero),
+    ("ctx-657", Space::Ctx, 0x28A18, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-658", Space::Ctx, 0x28A1C, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-659", Space::Ctx, 0x28A20, 1, 0x0, 0, 7, Class::Any),
+    ("ctx-660", Space::Ctx, 0x28A24, 1, 0x0, 0, 4, Class::Zero),
+    ("ctx-661", Space::Ctx, 0x28A24, 1, 0x0, 14, 14, Class::Zero),
+    ("ctx-662", Space::Ctx, 0x28A24, 1, 0x0, 15, 15, Class::Zero),
+    ("ctx-663", Space::Ctx, 0x28A24, 1, 0x0, 16, 18, Class::Zero),
+    ("ctx-664", Space::Ctx, 0x28A28, 1, 0x0, 0, 3, Class::Zero),
+    ("ctx-665", Space::Ctx, 0x28A2C, 1, 0x0, 0, 3, Class::Zero),
+    ("ctx-666", Space::Ctx, 0x28A30, 2, 0x4, 0, 0, Class::Zero),
+    ("ctx-667", Space::Ctx, 0x28A30, 2, 0x4, 1, 1, Class::Zero),
+    ("ctx-668", Space::Ctx, 0x28A30, 2, 0x4, 2, 2, Class::Zero),
+    ("ctx-669", Space::Ctx, 0x28A30, 2, 0x4, 3, 3, Class::Zero),
+    ("ctx-670", Space::Ctx, 0x28A30, 2, 0x4, 8, 15, Class::Zero),
+    ("ctx-671", Space::Ctx, 0x28A30, 2, 0x4, 16, 23, Class::Zero),
+    ("ctx-672", Space::Ctx, 0x28A38, 2, 0x4, 0, 3, Class::Zero),
+    ("ctx-673", Space::Ctx, 0x28A38, 2, 0x4, 4, 7, Class::Zero),
+    ("ctx-674", Space::Ctx, 0x28A38, 2, 0x4, 8, 11, Class::Zero),
+    ("ctx-675", Space::Ctx, 0x28A38, 2, 0x4, 12, 15, Class::Zero),
+    ("ctx-676", Space::Ctx, 0x28A38, 2, 0x4, 16, 19, Class::Zero),
+    ("ctx-677", Space::Ctx, 0x28A38, 2, 0x4, 20, 23, Class::Zero),
+    ("ctx-678", Space::Ctx, 0x28A38, 2, 0x4, 24, 27, Class::Zero),
+    ("ctx-679", Space::Ctx, 0x28A38, 2, 0x4, 28, 31, Class::Zero),
+    ("ctx-680", Space::Ctx, 0x28A40, 1, 0x0, 0, 2, Class::Zero),
+    ("ctx-681", Space::Ctx, 0x28A40, 1, 0x0, 3, 3, Class::Zero),
+    ("ctx-682", Space::Ctx, 0x28A40, 1, 0x0, 4, 5, Class::Zero),
+    ("ctx-683", Space::Ctx, 0x28A40, 1, 0x0, 6, 10, Class::Zero),
+    ("ctx-684", Space::Ctx, 0x28A40, 1, 0x0, 11, 11, Class::Zero),
+    ("ctx-685", Space::Ctx, 0x28A40, 1, 0x0, 12, 12, Class::Zero),
+    ("ctx-686", Space::Ctx, 0x28A40, 1, 0x0, 13, 13, Class::Zero),
+    ("ctx-687", Space::Ctx, 0x28A40, 1, 0x0, 14, 14, Class::Zero),
+    ("ctx-688", Space::Ctx, 0x28A40, 1, 0x0, 15, 15, Class::Zero),
+    ("ctx-689", Space::Ctx, 0x28A40, 1, 0x0, 16, 16, Class::Zero),
+    ("ctx-690", Space::Ctx, 0x28A40, 1, 0x0, 17, 17, Class::Zero),
+    ("ctx-691", Space::Ctx, 0x28A40, 1, 0x0, 18, 18, Class::Zero),
+    ("ctx-692", Space::Ctx, 0x28A40, 1, 0x0, 19, 19, Class::Zero),
+    ("ctx-693", Space::Ctx, 0x28A40, 1, 0x0, 20, 20, Class::Zero),
+    ("ctx-694", Space::Ctx, 0x28A40, 1, 0x0, 21, 22, Class::Zero),
+    ("ctx-728", Space::Ctx, 0x28A50, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-729", Space::Ctx, 0x28A54, 1, 0x0, 0, 10, Class::Any),
+    ("ctx-730", Space::Ctx, 0x28A58, 1, 0x0, 0, 10, Class::Any),
+    ("ctx-731", Space::Ctx, 0x28A5C, 1, 0x0, 0, 3, Class::Any),
+    ("ctx-732", Space::Ctx, 0x28A60, 3, 0x4, 0, 14, Class::Any),
+    ("ctx-738", Space::Ctx, 0x28A70, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-739", Space::Ctx, 0x28A74, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-740", Space::Ctx, 0x28A78, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-741", Space::Ctx, 0x28A7C, 1, 0x0, 0, 1, Class::Zero),
+    ("ctx-742", Space::Ctx, 0x28A7C, 1, 0x0, 2, 3, Class::Zero),
+    ("ctx-743", Space::Ctx, 0x28A7C, 1, 0x0, 4, 5, Class::Zero),
+    ("ctx-744", Space::Ctx, 0x28A7C, 1, 0x0, 6, 7, Class::Zero),
+    ("ctx-745", Space::Ctx, 0x28A7C, 1, 0x0, 8, 8, Class::Zero),
+    ("ctx-746", Space::Ctx, 0x28A7C, 1, 0x0, 9, 9, Class::Zero),
+    ("ctx-747", Space::Ctx, 0x28A7C, 1, 0x0, 10, 10, Class::Zero),
+    ("ctx-748", Space::Ctx, 0x28A7C, 1, 0x0, 11, 13, Class::Zero),
+    ("ctx-749", Space::Ctx, 0x28A7C, 1, 0x0, 14, 14, Class::Zero),
+    ("ctx-751", Space::Ctx, 0x28A84, 1, 0x0, 0, 0, Class::Zero),
+    ("ctx-752", Space::Ctx, 0x28A84, 1, 0x0, 1, 1, Class::Zero),
+    ("ctx-753", Space::Ctx, 0x28A84, 1, 0x0, 2, 2, Class::Zero),
+    ("ctx-754", Space::Ctx, 0x28A88, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-755", Space::Ctx, 0x28A8C, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-756", Space::Ctx, 0x28A90, 1, 0x0, 0, 5, Class::Zero),
+    ("ctx-757", Space::Ctx, 0x28A90, 1, 0x0, 10, 26, Class::Zero),
+    ("ctx-758", Space::Ctx, 0x28A90, 1, 0x0, 27, 27, Class::Zero),
+    ("ctx-760", Space::Ctx, 0x28A94, 1, 0x0, 1, 1, Class::Zero),
+    ("ctx-761", Space::Ctx, 0x28A98, 1, 0x0, 1, 1, Class::Zero),
+    ("ctx-762", Space::Ctx, 0x28A98, 1, 0x0, 3, 3, Class::Zero),
+    ("ctx-763", Space::Ctx, 0x28A98, 1, 0x0, 4, 4, Class::Zero),
+    ("ctx-764", Space::Ctx, 0x28A98, 1, 0x0, 6, 6, Class::Zero),
+    ("ctx-765", Space::Ctx, 0x28AA0, 2, 0x4, 0, 31, Class::Zero),
+    ("ctx-766", Space::Ctx, 0x28AA8, 1, 0x0, 0, 15, Class::Any),
+    ("ctx-767", Space::Ctx, 0x28AA8, 1, 0x0, 16, 16, Class::Any),
+    ("ctx-768", Space::Ctx, 0x28AA8, 1, 0x0, 17, 17, Class::Any),
+    ("ctx-769", Space::Ctx, 0x28AA8, 1, 0x0, 18, 18, Class::Any),
+    ("ctx-770", Space::Ctx, 0x28AA8, 1, 0x0, 19, 19, Class::Any),
+    ("ctx-771", Space::Ctx, 0x28AA8, 1, 0x0, 20, 20, Class::Any),
+    ("ctx-773", Space::Ctx, 0x28AB0, 1, 0x0, 0, 14, Class::Any),
+    ("ctx-774", Space::Ctx, 0x28AB4, 1, 0x0, 0, 0, Class::Any),
+    ("ctx-775", Space::Ctx, 0x28AB8, 1, 0x0, 0, 0, Class::Zero),
+    ("ctx-798", Space::Ctx, 0x28AD0, 4, 0x10, 0, 31, Class::Zero),
+    ("ctx-799", Space::Ctx, 0x28AD4, 4, 0x10, 0, 9, Class::Zero),
+    ("ctx-800", Space::Ctx, 0x28ADC, 4, 0x10, 0, 31, Class::Zero),
+    ("ctx-801", Space::Ctx, 0x28B28, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-802", Space::Ctx, 0x28B2C, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-803", Space::Ctx, 0x28B30, 1, 0x0, 0, 8, Class::Zero),
+    ("ctx-832", Space::Ctx, 0x28B58, 1, 0x0, 0, 7, Class::Zero),
+    ("ctx-833", Space::Ctx, 0x28B58, 1, 0x0, 8, 13, Class::Zero),
+    ("ctx-834", Space::Ctx, 0x28B58, 1, 0x0, 14, 19, Class::Zero),
+    ("ctx-835", Space::Ctx, 0x28B5C, 1, 0x0, 0, 14, Class::Any),
+    ("ctx-836", Space::Ctx, 0x28B60, 3, 0x4, 0, 14, Class::Any),
+    ("ctx-837", Space::Ctx, 0x28B6C, 1, 0x0, 0, 1, Class::Zero),
+    ("ctx-838", Space::Ctx, 0x28B6C, 1, 0x0, 2, 4, Class::Zero),
+    ("ctx-839", Space::Ctx, 0x28B6C, 1, 0x0, 5, 7, Class::Zero),
+    ("ctx-840", Space::Ctx, 0x28B6C, 1, 0x0, 8, 8, Class::Zero),
+    ("ctx-841", Space::Ctx, 0x28B6C, 1, 0x0, 9, 9, Class::Zero),
+    ("ctx-842", Space::Ctx, 0x28B6C, 1, 0x0, 10, 13, Class::Zero),
+    ("ctx-843", Space::Ctx, 0x28B6C, 1, 0x0, 14, 14, Class::Zero),
+    ("ctx-844", Space::Ctx, 0x28B6C, 1, 0x0, 15, 16, Class::Zero),
+    ("ctx-845", Space::Ctx, 0x28B6C, 1, 0x0, 17, 18, Class::Zero),
+    ("ctx-846", Space::Ctx, 0x28B6C, 1, 0x0, 19, 19, Class::Zero),
+    ("ctx-847", Space::Ctx, 0x28B6C, 1, 0x0, 20, 20, Class::Zero),
+    ("ctx-848", Space::Ctx, 0x28B6C, 1, 0x0, 23, 25, Class::Zero),
+    ("ctx-855", Space::Ctx, 0x28B74, 1, 0x0, 0, 31, Class::Zero),
+    ("ctx-874", Space::Ctx, 0x28B98, 1, 0x0, 0, 3, Class::Zero),
+    ("ctx-875", Space::Ctx, 0x28B98, 1, 0x0, 4, 7, Class::Zero),
+    ("ctx-876", Space::Ctx, 0x28B98, 1, 0x0, 8, 11, Class::Zero),
+    ("ctx-877", Space::Ctx, 0x28B98, 1, 0x0, 12, 15, Class::Zero),
+    ("ctx-878", Space::Ctx, 0x28B9C, 1, 0x0, 0, 5, Class::Zero),
+    ("ctx-879", Space::Ctx, 0x28B9C, 1, 0x0, 10, 26, Class::Zero),
+    ("ctx-880", Space::Ctx, 0x28B9C, 1, 0x0, 27, 27, Class::Zero),
+    ("ctx-993", Space::Ctx, 0x28C58, 1, 0x0, 0, 7, Class::Any),
+    ("ctx-994", Space::Ctx, 0x28C5C, 1, 0x0, 0, 6, Class::Any),
+    ("sh-619", Space::Uc, 0x3092C, 1, 0x0, 1, 1, Class::Zero),
+    ("sh-620", Space::Uc, 0x3092C, 1, 0x0, 0, 0, Class::Zero),
+    ("sh-623", Space::Uc, 0x30938, 1, 0x0, 0, 15, Class::Any),
+    ("sh-624", Space::Uc, 0x3093C, 1, 0x0, 0, 9, Class::Any),
+    ("sh-625", Space::Uc, 0x3093C, 1, 0x0, 10, 11, Class::Any),
+    ("sh-634", Space::Uc, 0x30960, 1, 0x0, 22, 22, Class::Any),
+    ("sh-635", Space::Uc, 0x30960, 1, 0x0, 21, 21, Class::Any),
+    ("sh-636", Space::Uc, 0x30960, 1, 0x0, 23, 23, Class::Any),
+    ("sh-637", Space::Uc, 0x30960, 1, 0x0, 18, 18, Class::Any),
+    ("sh-638", Space::Uc, 0x30960, 1, 0x0, 16, 16, Class::Any),
+    ("sh-639", Space::Uc, 0x30960, 1, 0x0, 0, 15, Class::Any),
+    ("sh-640", Space::Uc, 0x30960, 1, 0x0, 19, 19, Class::Any),
+    ("sh-641", Space::Uc, 0x30960, 1, 0x0, 17, 17, Class::Any),
+    ("sh-642", Space::Uc, 0x30960, 1, 0x0, 20, 20, Class::Any),
+    ("sh-655", Space::Uc, 0x30980, 1, 0x0, 1, 10, Class::Any),
+    ("sh-656", Space::Uc, 0x30980, 1, 0x0, 0, 0, Class::Any),
+    ("sh-657", Space::Uc, 0x30984, 1, 0x0, 0, 7, Class::Any),
+];

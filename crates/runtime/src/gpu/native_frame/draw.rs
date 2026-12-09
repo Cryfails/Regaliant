@@ -3186,9 +3186,7 @@ impl DrawLane {
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
-        if initiator != 0 {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         if c.index_base % width != 0 {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
@@ -3214,9 +3212,7 @@ impl DrawLane {
     fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
-        if initiator != 0 {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
         if base % width != 0 {
@@ -3253,9 +3249,7 @@ impl DrawLane {
         let p = |i: usize| c.payload[i];
         // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
         let initiator = if multi { p(8) } else { p(3) };
-        if initiator != if indexed { 0 } else { 2 } {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, if indexed { 0 } else { 2 })?;
         // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
         // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
         // is: `check_indirect`).
@@ -3425,9 +3419,13 @@ impl DrawLane {
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
+        // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
+        vgt::gate(c.regs)?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+                // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
+                vgt::initiator(c.payload.get(1).copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?, 2)?;
                 (vertices != 0).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
@@ -5162,6 +5160,7 @@ impl DrawLane {
 }
 
 pub mod reads;
+mod vgt;
 mod survey;
 #[cfg(test)]
 mod tests;

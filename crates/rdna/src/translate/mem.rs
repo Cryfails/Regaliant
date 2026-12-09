@@ -5094,104 +5094,87 @@ pub fn ring_name_function(tr: &mut T) -> R<Word> {
                 let k = tr.u(c);
                 e(tr.b.i_equal(bt, None, code, k))
             };
-            // A resource's extent.
             let c27 = is(tr, rg::CODE_GLOBAL_OUT_OF_EXTENT)?;
             let c28 = is(tr, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT)?;
             let res = e(tr.b.logical_or(bt, None, c27, c28))?;
-            tr.guarded(res, &mut |tr| {
-                let kbits = tr.u(rg::GATE_RES_BITS);
-                let low = e(tr.b.u_less_than(bt, None, extra, kbits))?;
-                tr.guarded(low, &mut |tr| {
-                    let (k5, k31) = (tr.u(5), tr.u(31));
-                    let wi = e(tr.b.shift_right_logical(u, None, extra, k5))?;
-                    let w = word_at(tr, wi)?;
-                    let sh = e(tr.b.bitwise_and(u, None, extra, k31))?;
-                    let bit = e(tr.b.shift_left_logical(u, None, one, sh))?;
-                    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
-                    tr.guarded(el, &mut |tr| {
-                        let old = e(tr.b.atomic_or(u, None, w, scope, sem, bit))?;
-                        let had = e(tr.b.bitwise_and(u, None, old, bit))?;
-                        let fresh = e(tr.b.i_equal(bt, None, had, zero))?;
-                        tr.guarded(fresh, &mut |tr| name(tr))
-                    })
-                })?;
-                let high = e(tr.b.logical_not(bt, None, low))?;
-                tr.guarded(high, &mut |tr| {
-                    let w = word(tr, rg::GATE_RES_AT)?;
-                    value_gate(tr, w, extra)
-                })
-            })?;
-            // The index past the table: key `addr`.
             let c2 = is(tr, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE)?;
-            tr.guarded(c2, &mut |tr| {
-                let w = word(tr, rg::GATE_INDEX_AT)?;
-                value_gate(tr, w, addr)
-            })?;
-            // The layer count: key `extra`.
             let c40 = is(tr, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE)?;
-            tr.guarded(c40, &mut |tr| {
-                let w = word(tr, rg::GATE_LAYERS_AT)?;
-                value_gate(tr, w, extra)
-            })?;
-            // An image table entry: key `extra`.
             let c3 = is(tr, rg::CODE_IMAGE_TABLE_ENTRY)?;
-            tr.guarded(c3, &mut |tr| {
-                let kmask = tr.u(rg::GATE_MASK_BITS);
-                let low = e(tr.b.u_less_than(bt, None, extra, kmask))?;
-                tr.guarded(low, &mut |tr| {
-                    let (k31, k32) = (tr.u(31), tr.u(32));
-                    let sh = e(tr.b.bitwise_and(u, None, extra, k31))?;
-                    let bit = e(tr.b.shift_left_logical(u, None, one, sh))?;
-                    let in_lo = e(tr.b.u_less_than(bt, None, extra, k32))?;
-                    let lo_bit = e(tr.b.select(u, None, in_lo, bit, zero))?;
-                    let hi_bit = e(tr.b.select(u, None, in_lo, zero, bit))?;
-                    let mlo = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_bit, None))?;
-                    let mhi = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_bit, None))?;
-                    let (w_lo, w_hi) = (word(tr, rg::GATE_MASK_AT)?, word(tr, rg::GATE_MASK_AT + 1)?);
-                    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
-                    tr.guarded(el, &mut |tr| {
-                        let old_lo = e(tr.b.atomic_or(u, None, w_lo, scope, sem, mlo))?;
-                        let old_hi = e(tr.b.atomic_or(u, None, w_hi, scope, sem, mhi))?;
-                        let nlo = e(tr.b.not(u, None, old_lo))?;
-                        let nhi = e(tr.b.not(u, None, old_hi))?;
-                        let new_lo = e(tr.b.bitwise_and(u, None, mlo, nlo))?;
-                        let new_hi = e(tr.b.bitwise_and(u, None, mhi, nhi))?;
-                        let any = e(tr.b.bitwise_or(u, None, new_lo, new_hi))?;
-                        let fresh = e(tr.b.i_not_equal(bt, None, any, zero))?;
-                        tr.guarded(fresh, &mut |tr| {
-                            let (lo64, hi64) = (e(tr.b.u_convert(u64t, None, new_lo))?, e(tr.b.u_convert(u64t, None, new_hi))?);
-                            let k32w = tr.u(32);
-                            let hi64 = e(tr.b.shift_left_logical(u64t, None, hi64, k32w))?;
-                            let both = e(tr.b.bitwise_or(u64t, None, lo64, hi64))?;
-                            ok(tr.b.store(mask_v, both, None, []))?;
-                            let two = tr.u(2);
-                            ok(tr.b.store(want_v, two, None, []))
-                        })
+            // The key is `extra` (the resource, the entry, the layer count), but the index past the table's is `addr`.
+            let a1 = e(tr.b.logical_or(bt, None, res, c2))?;
+            let a2 = e(tr.b.logical_or(bt, None, c40, c3))?;
+            let known = e(tr.b.logical_or(bt, None, a1, a2))?;
+            let key = e(tr.b.select(u, None, c2, addr, extra))?;
+            // A resource of 0 to 63 or an entry of 0 to 63: one bit in the two words of its kind (a resource's 0 and 1, an entry's 2 and 3).
+            let kbits = tr.u(rg::GATE_RES_BITS);
+            let small = e(tr.b.u_less_than(bt, None, extra, kbits))?;
+            let bit_kind = e(tr.b.logical_or(bt, None, res, c3))?;
+            let bits = e(tr.b.logical_and(bt, None, bit_kind, small))?;
+            tr.guarded(bits, &mut |tr| {
+                let (k31, k32) = (tr.u(31), tr.u(32));
+                let sh = e(tr.b.bitwise_and(u, None, extra, k31))?;
+                let bit = e(tr.b.shift_left_logical(u, None, one, sh))?;
+                let in_lo = e(tr.b.u_less_than(bt, None, extra, k32))?;
+                let lo_bit = e(tr.b.select(u, None, in_lo, bit, zero))?;
+                let hi_bit = e(tr.b.select(u, None, in_lo, zero, bit))?;
+                let mlo = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, lo_bit, None))?;
+                let mhi = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::Reduce, hi_bit, None))?;
+                let at = tr.u(rg::GATE_MASK_AT);
+                let base = e(tr.b.select(u, None, res, zero, at))?;
+                let w_lo = word_at(tr, base)?;
+                let b1 = e(tr.b.i_add(u, None, base, one))?;
+                let w_hi = word_at(tr, b1)?;
+                let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+                tr.guarded(el, &mut |tr| {
+                    let old_lo = e(tr.b.atomic_or(u, None, w_lo, scope, sem, mlo))?;
+                    let old_hi = e(tr.b.atomic_or(u, None, w_hi, scope, sem, mhi))?;
+                    let nlo = e(tr.b.not(u, None, old_lo))?;
+                    let nhi = e(tr.b.not(u, None, old_hi))?;
+                    let new_lo = e(tr.b.bitwise_and(u, None, mlo, nlo))?;
+                    let new_hi = e(tr.b.bitwise_and(u, None, mhi, nhi))?;
+                    let any = e(tr.b.bitwise_or(u, None, new_lo, new_hi))?;
+                    let fresh = e(tr.b.i_not_equal(bt, None, any, zero))?;
+                    tr.guarded(fresh, &mut |tr| {
+                        // A resource's extent: this lane names it (its own address). An entry: the bits no lane named before, in one entry.
+                        let (lo64, hi64) = (e(tr.b.u_convert(u64t, None, new_lo))?, e(tr.b.u_convert(u64t, None, new_hi))?);
+                        let k32w = tr.u(32);
+                        let hi64 = e(tr.b.shift_left_logical(u64t, None, hi64, k32w))?;
+                        let both = e(tr.b.bitwise_or(u64t, None, lo64, hi64))?;
+                        ok(tr.b.store(mask_v, both, None, []))?;
+                        let two = tr.u(2);
+                        let how = e(tr.b.select(u, None, res, one, two))?;
+                        ok(tr.b.store(want_v, how, None, []))
                     })
-                })?;
-                let high = e(tr.b.logical_not(bt, None, low))?;
-                tr.guarded(high, &mut |tr| {
-                    let w = word(tr, rg::GATE_ENTRY_AT)?;
-                    value_gate(tr, w, extra)
                 })
+            })?;
+            // Any other key (a resource or an entry of 64 or more, the index past the table, the layer count): one value in its own word.
+            let not_small = e(tr.b.logical_not(bt, None, bits))?;
+            let value = e(tr.b.logical_and(bt, None, known, not_small))?;
+            tr.guarded(value, &mut |tr| {
+                let (at_res, at_entry, at_index, at_layers) = (tr.u(rg::GATE_RES_AT), tr.u(rg::GATE_ENTRY_AT), tr.u(rg::GATE_INDEX_AT), tr.u(rg::GATE_LAYERS_AT));
+                let wi = e(tr.b.select(u, None, c3, at_entry, at_res))?;
+                let wi = e(tr.b.select(u, None, c40, at_layers, wi))?;
+                let wi = e(tr.b.select(u, None, c2, at_index, wi))?;
+                let w = word_at(tr, wi)?;
+                value_gate(tr, w, key)
             })?;
             // A code with no gate: every lane names it.
-            let a = e(tr.b.logical_or(bt, None, res, c2))?;
-            let b = e(tr.b.logical_or(bt, None, c40, c3))?;
-            let known = e(tr.b.logical_or(bt, None, a, b))?;
             let other = e(tr.b.logical_not(bt, None, known))?;
             tr.guarded(other, &mut |tr| name(tr))
         })?;
-        // The one append, by the lanes the gate let through.
+        // The one append, by the lanes the gate let through: the refusal itself (1) or the entry mask (2).
         let wv = e(tr.b.load(u, None, want_v, None, []))?;
-        let plain = e(tr.b.i_equal(bt, None, wv, one))?;
-        tr.guarded(plain, &mut |tr| ring_append(tr, ring, seq, queue, code, addr, extra, None))?;
-        let two = tr.u(2);
-        let masked = e(tr.b.i_equal(bt, None, wv, two))?;
-        tr.guarded(masked, &mut |tr| {
+        let named = e(tr.b.i_not_equal(bt, None, wv, zero))?;
+        tr.guarded(named, &mut |tr| {
+            let two = tr.u(2);
+            let masked = e(tr.b.i_equal(bt, None, wv, two))?;
             let both = e(tr.b.load(u64t, None, mask_v, None, []))?;
+            let own = e(tr.b.u_convert(u64t, None, extra))?;
+            let wide = e(tr.b.select(u64t, None, masked, both, own))?;
             let mask_code = tr.u(rg::CODE_IMAGE_TABLE_ENTRY_MASK);
-            ring_append(tr, ring, seq, queue, mask_code, zero, zero, Some(both))
+            let code_out = e(tr.b.select(u, None, masked, mask_code, code))?;
+            let addr_out = e(tr.b.select(u, None, masked, zero, addr))?;
+            ring_append(tr, ring, seq, queue, code_out, addr_out, extra, Some(wide))
         })
     };
     if fragment {

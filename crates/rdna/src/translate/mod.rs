@@ -7151,7 +7151,7 @@ mod tests {
         let ring = make(true);
         assert_eq!(count(&ring, 54), 2, "the program's function and the refusal function");
         assert!(count(&ring, 57) > 0, "a call at each site");
-        assert_eq!(count(&ring, 241), 3, "one OR for a resource's bit, two for the entry mask");
+        assert_eq!(count(&ring, 241), 2, "two ORs for the bits of a resource or an entry (the lanes' bits combined)");
         assert!(count(&ring, 333) > 0, "elected lanes");
         assert_eq!((count(&ring, 225), count(&ring, 246)), (0, 0), "no barrier, no loop in the module");
     }

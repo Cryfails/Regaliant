@@ -5,7 +5,7 @@
 use super::compute::{GuestRange, Verdict, refusal};
 use super::resolve::{Chain, Op, Src};
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, BufRef, Recorder, Unrun, hole};
+use super::issue::seam::{Arena, BookRef, BufRef, Recorder, hole};
 use rdna::analysis::{Prov, Ptr};
 
 /// Why a dispatch is skipped: the verdict's name, the hole's name, and the address the hole is about.
@@ -15,11 +15,13 @@ pub(super) struct Why {
     pub(super) detail: Option<u32>,
     pub(super) hole: String,
     pub(super) addr: Option<u64>,
+    /// The levels and layers of the image the reader read (`Hole::span`).
+    pub(super) span: Option<super::issue::seam::Span>,
 }
 
 impl Why {
     pub(super) fn new(name: &'static str) -> Why {
-        Why { verdict: name, detail: None, hole: name.to_string(), addr: None }
+        Why { verdict: name, detail: None, hole: name.to_string(), addr: None, span: None }
     }
 
     pub(super) fn at(name: &'static str, addr: u64) -> Why {
@@ -27,7 +29,7 @@ impl Why {
     }
 
     pub(super) fn named(verdict: &'static str, hole: impl Into<String>, addr: u64) -> Why {
-        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr) }
+        Why { verdict, detail: None, hole: hole.into(), addr: Some(addr), span: None }
     }
 
     pub(super) fn verdict(&self) -> Verdict {
@@ -55,7 +57,7 @@ pub(super) struct Guest<'a> {
     /// What dispatches wrote this frame (the CPU view has not been given it).
     pub(super) stale: &'a RangeSet,
     /// What the walk skipped: a word a skipped command may have written is not the save's.
-    pub(super) unrun: Option<&'a Unrun>,
+    pub(super) unrun: Option<BookRef<'a>>,
     /// Whether an unknown writer counts (a dispatch about to run: yes; naming what a skipped one would have written:
     /// no, so that its own cause shows and one unknown does not make every later one).
     pub(super) blanket: bool,
@@ -212,6 +214,11 @@ impl Guest<'_> {
     /// memory the walk holds (`Arena::forwarded`) is the CPU's.
     pub(super) fn gpu_written(&self, addr: u64, len: u64) -> bool {
         self.gpu_written_raw(addr, len) && !self.arena.forwarded(GuestRange { base: addr, len })
+    }
+
+    /// `DS_HEAP_PROBE` (research): whether a shader of the frame wrote the dword (`word_via` would not read it from the arena).
+    pub(super) fn gpu_written_raw_probe(&self, addr: u64) -> bool {
+        self.gpu_written_raw(addr, 4)
     }
 
     fn gpu_written_raw(&self, addr: u64, len: u64) -> bool {

@@ -139,6 +139,12 @@ pub struct Ctx {
     pub maintenance5: bool,
 }
 
+/// Whether the device is made with the shader-object features: for a tool, for the live native frame or for the old
+/// native_pass store's route, each on its own.
+pub(crate) fn direct_boot(tool: bool, live_frame: bool, old_route: bool) -> bool {
+    tool || live_frame || old_route
+}
+
 /// The pipeline store keeps the driver's pipeline binaries (VK_KHR_pipeline_binary,
 /// `gpu::pcache`) where the device has them (since 2026-11-08; `DS_PIPELINE_BINARIES=0`: cache
 /// data only); read when the device is made. Binaries hold the compiled code themselves; the
@@ -400,6 +406,9 @@ pub fn try_ctx() -> Option<&'static Ctx> {
     CTX.get()
 }
 
+/// Error messages the validation layer reported (`DS_VK_VALIDATION=1`): a device test checks it did not grow.
+pub static VALIDATION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 unsafe extern "system" fn debug_cb(
     sev: vk::DebugUtilsMessageSeverityFlagsEXT,
     _ty: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -412,6 +421,7 @@ unsafe extern "system" fn debug_cb(
     let what = CREATING.with(|c| c.borrow().clone());
     let msg = if what.is_empty() { msg.into_owned() } else { format!("{msg} [while creating {what}]") };
     if sev.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::error!("vulkan: {msg}");
     } else {
         crate::warn!("vulkan: {msg}");
@@ -1249,7 +1259,9 @@ fn init_inner() -> Result<(), String> {
         // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
-        let store_off = if tool {
+        // (A native boot has no old pipeline store: no identity, no binaries mode, no pipeline binaries, `native_frame::boot`.)
+        let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
+        let store_off = if tool || native_boot {
             None
         } else {
             crate::gpu::pcache::set_identity(&device_name, &cache_id);
@@ -1258,7 +1270,7 @@ fn init_inner() -> Result<(), String> {
         if let Some(why) = &store_off {
             crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");
         }
-        let want_pbins = !tool && pipeline_binaries();
+        let want_pbins = !tool && !native_boot && pipeline_binaries();
         let pbins = want_pbins && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
         if want_pbins && store_off.is_none() && !pbins {
             crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");
@@ -1275,7 +1287,11 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot());
+        // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
+        // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
+        let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
+        let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
+        let direct_boot = direct_boot(tool, live_frame, old_route);
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
@@ -1425,6 +1441,9 @@ fn init_inner() -> Result<(), String> {
             }
         }
         let direct = if direct_boot { direct::Enable::finish(direct_features, &instance, pdev, &device) } else { None };
+        if live_frame && direct.is_none() {
+            crate::warn!("native_frame live: VK_EXT_shader_object (or its shaderObject feature) is not offered by this card: the live consumers are refused");
+        }
         let mut ctx = Ctx {
             direct,
             pbin,
@@ -1498,7 +1517,7 @@ fn init_inner() -> Result<(), String> {
                 ctx.limits.max_memory_allocation_count
             );
         }
-        if direct_boot && !tool {
+        if old_route {
             use super::native_pass::direct::store::{ready, startup::NativeStore};
             let started = ready::begin();
             let native = if ready::prepare(&ctx) {
@@ -2460,6 +2479,19 @@ impl Ctx {
     /// buffer (VK_EXT_external_memory_host): the GPU reads and writes it in place.
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        self.import_host_mode(ptr, size, usage, false)
+    }
+
+    /// [`Ctx::import_host`] for work whose results the game's CPU reads in place (native frame, live): the import is only
+    /// of a host-visible, host-coherent memory type, so a GPU write is visible to the CPU once the batch that made it is
+    /// done (Vulkan 1.3, "Host Write Ordering Guarantees" and "Memory Domains": host-coherent memory needs no
+    /// vkInvalidateMappedMemoryRanges, and a memory barrier to the HOST stage makes the write available). A type that is
+    /// not coherent is refused as `import_not_coherent` and the buffer is not created.
+    pub fn import_host_coherent(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+        self.import_host_mode(ptr, size, usage, true)
+    }
+
+    fn import_host_mode(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags, coherent_only: bool) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
@@ -2475,13 +2507,11 @@ impl Ctx {
             let req = self.device.get_buffer_memory_requirements(buf);
             let bits = req.memory_type_bits & props.memory_type_bits;
             let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty = self
-                .memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED)
-                .or_else(|| self.memory_type(bits, hv))
-                .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()));
+            let ty = self.memory_type(bits, hv | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| self.memory_type(bits, hv));
+            let ty = if coherent_only { ty } else { ty.or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty())) };
             let Some(ty) = ty else {
                 self.device.destroy_buffer(buf, None);
-                return Err(format!("no memory type for imported host memory (bits {bits:#x})"));
+                return Err(if coherent_only { "import_not_coherent".to_string() } else { format!("no memory type for imported host memory (bits {bits:#x})") });
             };
             if self.sim_host_fails(ty, size) {
                 self.device.destroy_buffer(buf, None);

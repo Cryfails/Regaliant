@@ -1181,27 +1181,63 @@ pub(crate) fn load_programs(store: &Path) -> Result<(Vec<Lowered>, Census), Stri
     load_programs_at(paths)
 }
 
+/// Where `load_programs_at` spent its time: microseconds summed over its threads, and the pass's own wall clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecordPhases {
+    /// `ComputeProgram::read`: the record file read and decoded.
+    pub read_us: u128,
+    /// The record's key spec, the capture and the lowering again (decode, lane scan, analysis, translation: `lower_with`).
+    pub lower_us: u128,
+    /// The check that the lowering equals the record.
+    pub compare_us: u128,
+    /// The wall clock of the threaded pass, and the threads it ran on.
+    pub wall_us: u128,
+    pub threads: usize,
+}
+
 /// `load_programs` over the record files named (the shared store's entries).
 pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Census), String> {
+    load_programs_timed(paths, super::startup::load_threads()).map(|(loaded, census, _)| (loaded, census))
+}
+
+/// `load_programs_at` on `threads` threads, with where the time went (the live store line prints it).
+pub(crate) fn load_programs_timed(paths: Vec<PathBuf>, threads: usize) -> Result<(Vec<Lowered>, Census, RecordPhases), String> {
     let mut loaded = Vec::new();
     let mut census = Census::default();
     let paths: Vec<PathBuf> = paths.into_iter().take(MAX_COMPUTE_PROGRAMS + 1).collect();
-    // Each record is lowered again on its own thread (the lowering is a pure function of the record); the outcomes are folded in
-    // path order, so the store is what a serial load made.
-    let outcomes = super::wholetool::parallel(&paths, super::startup::load_threads(), |path| (|| -> Result<Lowered, Refusal> {
-        let program = ComputeProgram::read(path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
-        let capture = ComputeCapture {
-            header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
-            modifier: program.modifier, from_registers: program.from_registers,
-        };
-        let spec = program.cs.key_spec().map_err(Refusal::new)?;
-        let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
-        if again.program != program {
-            return Err(Refusal::new("compute_record_differs"));
-        }
-        Ok(again)
-    })());
-    for outcome in outcomes {
+    let mut phases = RecordPhases { threads: threads.max(1), ..Default::default() };
+    let wall = std::time::Instant::now();
+    // Each record is read and lowered again on the load threads (the live boot's 769 programs took 53 s one after the other,
+    // before the first flip); the outcomes are merged here in path order, so the result is what a single thread would make.
+    let outcomes = super::wholetool::parallel(&paths, threads, |path| {
+        let mut us = [0u128; 3];
+        let t = std::time::Instant::now();
+        let outcome = (|| -> Result<Lowered, Refusal> {
+            let program = ComputeProgram::read(path).map_err(|e| Refusal::with("compute_record_unreadable", e))?;
+            us[0] = t.elapsed().as_micros();
+            let t = std::time::Instant::now();
+            let capture = ComputeCapture {
+                header: program.cs.header.clone(), code: program.cs.code.clone(), code_hash: program.cs.code_hash,
+                modifier: program.modifier, from_registers: program.from_registers,
+            };
+            let spec = program.cs.key_spec().map_err(Refusal::new)?;
+            let again = lower_with(&capture, spec.wave64, Some(&spec.resources), spec.bindless, spec.addresses, true)?;
+            us[1] = t.elapsed().as_micros();
+            let t = std::time::Instant::now();
+            let same = again.program == program;
+            us[2] = t.elapsed().as_micros();
+            if !same {
+                return Err(Refusal::new("compute_record_differs"));
+            }
+            Ok(again)
+        })();
+        (outcome, us)
+    });
+    phases.wall_us = wall.elapsed().as_micros();
+    for (outcome, us) in outcomes {
+        phases.read_us += us[0];
+        phases.lower_us += us[1];
+        phases.compare_us += us[2];
         if loaded.len() == MAX_COMPUTE_PROGRAMS {
             census.note(&Err(Refusal::new("compute_bound")));
             break;
@@ -1215,7 +1251,7 @@ pub(crate) fn load_programs_at(paths: Vec<PathBuf>) -> Result<(Vec<Lowered>, Cen
             Err(refusal) => census.note(&Err(refusal)),
         }
     }
-    Ok((loaded, census))
+    Ok((loaded, census, phases))
 }
 
 /// `load_programs`, indexed by the registered content hash and the wave size (no device objects yet).

@@ -357,7 +357,7 @@ impl NativeImages {
         let hi = lo.saturating_add(len);
         let n = self.readers.borrow().iter().filter(|&&(a, b)| a > lo && a < hi && b > lo).count();
         if n > 0 {
-            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32) });
+            io.holes.hole(Hole { name: name::IMAGE_GUEST_READ_BEFORE_REGISTERED.to_string(), addr: base, at: None, area: Some(Area { surface: base, x: 0, y: 0, w: e.width, h: e.height }), detail: Some(n.min(u32::MAX as usize) as u32), span: None });
         }
     }
 

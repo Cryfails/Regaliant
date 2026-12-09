@@ -217,22 +217,69 @@ fn words_as_bytes(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
 }
 
+/// The `.dri` bytes (`reuse::dri`) of a program's compute stage: everything `create` gives `vkCreateShadersEXT` except the SPIR-V,
+/// decided as `create` decides it (the one fixed layout of a bindless program, else the program's own set; 32-lane full subgroups
+/// of a whole-subgroup group). None when `create` would refuse the program (it then fails as before, by name) or the device cannot
+/// be stated (no key, nothing reused).
+fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>> {
+    if program.sgpr_pc || program.regs().is_err() {
+        return None;
+    }
+    let whole = whole_subgroups(program);
+    if whole && !c.compute_full32 {
+        return None;
+    }
+    let full = whole && c.compute_full32;
+    let bindless = program.cs.key_spec().is_ok_and(|s| s.bindless);
+    let sets = if bindless {
+        vec![super::reuse::SetShape::table()]
+    } else {
+        vec![super::reuse::SetShape {
+            flags: program.flags,
+            bindings: program.bindings.iter().map(|b| (b.slot, b.kind as i32, b.count, b.stages, None)).collect(),
+        }]
+    };
+    let push: &[vk::PushConstantRange] = if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] };
+    super::reuse::dri(c, &super::reuse::StageInput {
+        stage: vk::ShaderStageFlags::COMPUTE.as_raw(), next_stage: 0, full,
+        subgroup: (full || c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE)).then_some(32), sets: &sets, push,
+    })
+}
+
 /// Saves `lowered`'s driver binary under the card's folder and proves it by reading it back and having the
-/// driver create the object from it. Returns the microseconds the first creation took.
+/// driver create the object from it. Returns the microseconds the first creation took. With a reuse source
+/// (`reuse`) a stage whose driver input and SPIR-V an old store holds takes its payload from there instead of the driver's compile.
 pub(super) fn make_binary(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, lowered: &Lowered) -> Result<u128, Refusal> {
     let program = &lowered.program;
-    let start = Instant::now();
+    let spirv = words_as_bytes(&lowered.spirv);
+    let input = driver_input(c, program);
     let span = super::timer::begin();
-    let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, words_as_bytes(&lowered.spirv))?;
-    let create_us = start.elapsed().as_micros();
-    span.end(super::timer::Phase::CmpDriver);
-    let span = super::timer::begin();
-    let binary = binary_of(c, d, object.shader);
-    span.end_more(super::timer::Phase::CmpDriver);
-    destroy(c, d, object);
-    let binary = binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?;
+    let reused = super::reuse::source().zip(input.as_deref()).and_then(|(source, dri)| source.payload(dri, spirv));
+    span.end(super::timer::Phase::Reused);
+    super::timer::note_payloads(true, reused.is_some(), 1);
+    let (binary, create_us) = match reused {
+        Some(binary) => (binary, 0),
+        None => {
+            let start = Instant::now();
+            let span = super::timer::begin();
+            let object = create(c, d, program, vk::ShaderCodeTypeEXT::SPIRV, spirv)?;
+            let create_us = start.elapsed().as_micros();
+            span.end(super::timer::Phase::CmpDriver);
+            let span = super::timer::begin();
+            let binary = binary_of(c, d, object.shader);
+            span.end_more(super::timer::Phase::CmpDriver);
+            destroy(c, d, object);
+            (binary.map_err(|e| Refusal::with(refusal::BINARY, format!("{e:?}")))?, create_us)
+        }
+    };
     let path = folder.binary_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
     std::fs::create_dir_all(&folder.dir).map_err(|e| Refusal::with(refusal::BINARY, e.to_string()))?;
+    // The driver's input and the SPIR-V beside the binary, in every build (full or with reuse): what a later build reuses by.
+    if let Some(dri) = &input {
+        let spv = folder.module_path(program.id(), "cs").map_err(|e| Refusal::with(refusal::BINARY, e))?;
+        folder.write_dri(program.id(), "cs", dri).map_err(|e| Refusal::with(refusal::BINARY, format!("dri: {e}")))?;
+        super::atomic_write(&spv, spirv).map_err(|e| Refusal::with(refusal::BINARY, format!("spv: {e}")))?;
+    }
     write_binary(&path, &folder.identity, header(c, program), program.id(), &lowered.recipe, &binary)
         .map_err(|e| Refusal::with(refusal::BINARY, e))?;
     let span = super::timer::begin();

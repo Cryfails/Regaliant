@@ -225,6 +225,36 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     })
 }
 
+/// The set layouts a program's stages are created against, as their create infos state them (`reuse::SetShape`): the bindless
+/// table's, or the program's own (built from the same bindings `create_layout` gives the driver).
+fn set_shapes(program: &Program) -> Vec<super::reuse::SetShape> {
+    if program.bindless() {
+        return vec![super::reuse::SetShape::table()];
+    }
+    vec![super::reuse::SetShape {
+        flags: program.flags,
+        bindings: program.bindings.iter().map(|b| (b.slot, b.kind as i32, b.count, b.stages, None)).collect(),
+    }]
+}
+
+/// The `.dri` bytes (`reuse::dri`) of a program's vertex stage and of its pixel stage: everything `create_objects` gives
+/// `vkCreateShadersEXT` for them except the SPIR-V. None when the device cannot be stated (no key, nothing reused). The
+/// stage fields are `headers`', the layouts and push ranges are those of `create_layout`.
+pub(super) fn driver_inputs(c: &runtime_vk::Ctx, program: &Program, headers: Headers) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let sets = set_shapes(program);
+    let push: &[vk::PushConstantRange] = if program.bindless() { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) };
+    let one = |head: BinaryHeader| super::reuse::dri(c, &super::reuse::StageInput {
+        stage: head.stage, next_stage: head.next_stage, full: false,
+        subgroup: (head.subgroup_size != 0).then_some(head.subgroup_size), sets: &sets, push,
+    });
+    let vs = one(headers.vs)?;
+    let fs = match headers.fs {
+        Some(head) => Some(one(head)?),
+        None => None,
+    };
+    Some((vs, fs))
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass::direct) struct Headers {
     pub vs: BinaryHeader,

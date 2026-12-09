@@ -18,10 +18,24 @@ pub(super) enum Phase {
     CmpDriver,
     /// A compute program made again from its stored binary (the proof the binary loads): driver time of the build's own check.
     CmpVerify,
+    /// A graphics pair's reused binaries made once from the binaries alone (the same proof, for the stages a build did not compile).
+    GfxVerify,
+    /// The driver step a reuse hit took instead of a compile: the lookup and the reading of the old files (`reuse`).
+    Reused,
 }
 
-const PHASES: usize = 5;
-const NAMES: [&str; PHASES] = ["gfx_translate", "gfx_driver", "cmp_translate", "cmp_driver", "cmp_verify"];
+const PHASES: usize = 7;
+const NAMES: [&str; PHASES] = ["gfx_translate", "gfx_driver", "cmp_translate", "cmp_driver", "cmp_verify", "gfx_verify", "reused"];
+
+/// Stage payloads a reuse hit supplied and stage payloads the driver compiled, graphics then compute (the two columns of the
+/// timer line's `driver_hits` and `driver_misses`).
+static HITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static MISSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Notes `n` stage payloads of a build: reused (`hit`) or compiled. `compute` picks the column.
+pub(super) fn note_payloads(compute: bool, hit: bool, n: u64) {
+    (if hit { &HITS } else { &MISSES })[usize::from(compute)].fetch_add(n, Relaxed);
+}
 
 struct Total {
     runs: AtomicU64,
@@ -107,14 +121,21 @@ pub(super) fn fields(gfx_entries: u64, cmp_entries: u64) -> String {
         let (runs, wall, cpu) = (t.runs.load(Relaxed), t.wall_ns.load(Relaxed) as f64 / 1e9, t.cycles.load(Relaxed) as f64 / hz);
         spans += runs;
         out.push_str(&format!("{name}=[runs={runs} wall_s={wall:.3} cpu_s={cpu:.3}] "));
-        // The graphics and compute translation and driver totals: the verify step is driver time too.
-        let at = usize::from(i >= 2);
+        // The graphics and compute translation and driver totals: the verify step is driver time too. The reused step is its own
+        // column (what a hit costs in place of a compile), and in neither sum.
+        let at = match i {
+            0 | 1 | 5 => 0,
+            2 | 3 | 4 => 1,
+            _ => continue,
+        };
         if name.ends_with("translate") {
             sums[at].0 += wall;
         } else {
             sums[at].1 += wall;
         }
     }
+    let (h, m) = ([HITS[0].load(Relaxed), HITS[1].load(Relaxed)], [MISSES[0].load(Relaxed), MISSES[1].load(Relaxed)]);
+    out.push_str(&format!("driver_hits=[gfx={} cmp={}] driver_misses=[gfx={} cmp={}] ", h[0], h[1], m[0], m[1]));
     out.push_str(&format!("gfx_entries={gfx_entries} cmp_entries={cmp_entries} gfx_wall_s=[translate={:.3} driver={:.3}] cmp_wall_s=[translate={:.3} driver={:.3}] ",
         sums[0].0, sums[0].1, sums[1].0, sums[1].1));
     out.push_str(&format!("span_cost_ns={:.0} spans={spans}", span_cost_ns(2000)));

@@ -298,11 +298,11 @@ fn parse_args(native_tool: bool) -> Config {
     let mut prepare_deadline = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
-        if native_tool && !matches!(a.as_str(), "--native-objects" | "--headless" | "--no-host" | "--root" | "--cache") {
+        if native_tool && !matches!(a.as_str(), "--native-objects" | "--headless" | "--no-host" | "--root" | "--cache" | "--reuse-from") {
             native_objects = Some(Err(format!("unexpected native-objects argument {a}")));
             break;
         }
-        if native_tool && matches!(a.as_str(), "--root" | "--cache")
+        if native_tool && matches!(a.as_str(), "--root" | "--cache" | "--reuse-from")
             && args.peek().is_none_or(|value| value.is_empty() || value.starts_with("--"))
         {
             native_objects = Some(Err(format!("{a} needs a directory")));
@@ -364,6 +364,14 @@ fn parse_args(native_tool: bool) -> Config {
                 let request = gpu::native_pass::direct::store::tool::Request::parse(&mut args);
                 native_objects = Some(if native_objects.is_some() { Err("--native-objects was given twice".into()) } else { request });
                 if native_objects.as_ref().is_some_and(Result::is_err) {
+                    break;
+                }
+            }
+            "--reuse-from" => {
+                // Build-time reuse of an old store's driver binaries (`store::reuse`); the shared and whole builds read it.
+                let root = args.next().expect("--reuse-from needs a store folder");
+                if let Err(e) = gpu::native_pass::direct::store::reuse::set_flag(root.into()) {
+                    native_objects = Some(Err(e));
                     break;
                 }
             }

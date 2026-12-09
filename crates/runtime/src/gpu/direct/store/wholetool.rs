@@ -1181,6 +1181,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     let c = runtime_vk::ctx();
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let identity = Identity::query(c);
+    super::reuse::install(c, &identity, &root, true)?;
     let cap = pair_cap();
     let heaps_before = c.heap_report();
     let set = load_set(game)?;

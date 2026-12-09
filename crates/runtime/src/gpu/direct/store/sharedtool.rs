@@ -55,6 +55,7 @@ fn deterministic(lines: &[String]) -> bool {
 pub(super) fn run(c: &runtime_vk::Ctx, d: &Device, identity: &Identity, input: &Path, root: &Path, name: &str) -> Result<(), String> {
     let root = shared::check_location(root)?;
     tool::set_bindless_records(shared::is_bindless_root(&root));
+    super::reuse::install(c, identity, &root, false)?;
     let start = Instant::now();
     let shared = SharedRoot::open(&root, identity, true)?;
     let mut list = KeyList::read(&root, name)?;
@@ -284,14 +285,19 @@ fn keyed_programs(manifest: &Manifest, extra: &Manifest) -> usize {
     ids.len()
 }
 
+/// Threads the per-save build compiles its compute programs on: `DS_SHARED_COMPUTE_THREADS`, else 1 (one at a time, as before).
+fn compute_threads() -> usize {
+    std::env::var("DS_SHARED_COMPUTE_THREADS").ok().and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or(1)
+}
+
 /// The input's compute shapes: each lowered program is keyed by its own id (a content id), built into a stage
 /// and committed like a graphics entry. A shape the lowering refuses has no program and no key: counted by name.
 fn compute_entries(
     c: &runtime_vk::Ctx, d: &Device, shared: &SharedRoot, input: &Path, list: &mut KeyList, tally: &mut Tally,
 ) -> Result<(), String> {
-    use super::computevk;
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = std::collections::BTreeSet::new();
+    let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
     for shape in super::compute::read_shapes(input)? {
         let lowered = match super::timer::time(super::timer::Phase::CmpTranslate, || shape.lower()) {
             Ok(lowered) => lowered,
@@ -319,32 +325,21 @@ fn compute_entries(
             tally.have += 1;
             continue;
         }
-        let stage = shared.new_stage(k)?;
-        let folder = Folder { dir: stage.clone(), identity: shared.identity().to_owned() };
-        let built = lowered.program.encode()
-            .and_then(|record| atomic_write(&stage.join(format!("{k:016x}.a7cp")), &record).map_err(|e| e.to_string()))
-            .map_err(|e| e.to_string());
-        let built = match built {
-            Ok(()) => computevk::make_binary(c, d, &folder, &lowered).map(|_| ()).map_err(|r| format!("{} {}", r.name, r.detail)),
-            Err(e) => Err(e),
-        };
-        match built {
-            Ok(()) => match shared::publish_entry(shared, k, &stage, Kind::Compute) {
-                Ok(Added::New) => tally.added += 1,
-                Ok(Added::Already) => tally.have += 1,
-                Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
-                Err(e) => {
-                    eprintln!("A7 SHARED_ERROR compute key={k:016x} {e}");
-                    tally.errors += 1;
-                    list.compute.remove(&k);
-                }
-            },
-            Err(why) => {
-                // A driver or layout failure is not stored: the key is not listed, and the next build tries again.
-                let _ = fs::remove_dir_all(&stage);
-                eprintln!("A7 SHARED_ERROR compute key={k:016x} {why}");
+        todo.push((k, lowered));
+    }
+    // One path for the per-save tool and the whole tool (`publish_compute`), on `compute_threads` threads (the driver creates the
+    // objects side by side, as the whole tool's build does). A driver or layout failure is not stored: the key is not listed, and the
+    // next build tries again.
+    let results = super::wholetool::parallel(&todo, compute_threads(), |(k, lowered)| publish_compute(c, d, shared, *k, lowered));
+    for ((k, _), result) in todo.iter().zip(results) {
+        match result {
+            Ok(Added::New) => tally.added += 1,
+            Ok(Added::Already) => tally.have += 1,
+            Err(e) if e == shared::STORE_KEY_CONFLICT => tally.conflicts += 1,
+            Err(e) => {
+                eprintln!("A7 SHARED_ERROR compute key={k:016x} {e}");
                 tally.errors += 1;
-                list.compute.remove(&k);
+                list.compute.remove(k);
             }
         }
     }

@@ -1215,6 +1215,12 @@ pub trait ImageStore {
     fn census_names(&self) -> Vec<(&'static str, u64)> {
         Vec::new()
     }
+    /// A draw or dispatch is about to run the shader object `handle` (a module whose f32 denormals the device decides: its program's flag
+    /// `denorm32_left`); the census tool counts each module once per frame (`float_denorm32_device_choice`). Nothing by default and unless the
+    /// census tool asked.
+    fn note_float_module(&mut self, handle: u64) {
+        let _ = handle;
+    }
     /// A draw that would have written the surface at `base` was refused or skipped: nothing of it was recorded, so
     /// a later read of the surface is of contents the frame's writer did not produce (named `read_before_write`).
     fn refused_write(&mut self, base: u64) {
@@ -1436,6 +1442,9 @@ pub struct GraphicsProgram {
     pub compare_samplers: Vec<(GfxStage, u32, u32)>,
     /// The pixel stage was built with the early depth and stencil tests (the game's own DEPTH_BEFORE_SHADER bit).
     pub ps_early_tests: bool,
+    /// Whether the vertex and the pixel module leave their f32 denormals to the device (`spirv_code::denorm32_left`): the draw tells the image
+    /// store the modules it ran by their handles, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
+    pub denorm32_left: [bool; 2],
     /// The set layout is a push layout (its descriptors fit the least `maxPushDescriptors`): the draw pushes them. Else
     /// an ordinary set is allocated for the draw and bound.
     pub push: bool,

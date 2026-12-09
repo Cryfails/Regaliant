@@ -421,6 +421,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         storage_images: Vec::new(),
         compare_samplers: Vec::new(),
         ps_early_tests: false,
+        denorm32_left: [false; 2],
         push: true,
         mrt: [None; 8],
         objects: None,

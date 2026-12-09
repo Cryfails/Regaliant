@@ -53,7 +53,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{image_uses, is_compare_sample};
+pub use envelope::{Fetch, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
 pub use sheet::hook as sheet_hook;
 
 // ---------------------------------------------------------------------------------------------
@@ -1554,6 +1554,11 @@ struct WriteLedger {
     removals: BTreeMap<u64, Vec<String>>,
     /// With `log_on`: the reads (`unproven_contents`) of a base that named its contents unproven, by base, with the rows they met.
     checks: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
+    /// With `log_on`: the reads of an image made with the zero under a non-resident span that `prt_nonresident_value_unproven` refused,
+    /// by the image's format (`vk::Format` raw value).
+    prt_refused: BTreeMap<i32, u32>,
+    /// With `log_on`: the T# and S# fields of the reads of each image (by base), the levels they asked (`LevelReach`); first 64 per base.
+    read_fields: std::cell::RefCell<BTreeMap<u64, Vec<String>>>,
     /// With `log_on`: every image (by base) whose contents a read named unproven this frame: (name) -> (reads, first command, the commands, first 40).
     named_by_image: std::cell::RefCell<BTreeMap<u64, (&'static str, u32, Vec<u64>)>>,
     /// With `log_on` (`--compare-gimg`): the images (guest bases) each command read through a texture, by command key.
@@ -1636,7 +1641,7 @@ impl WriteLedger {
 
     /// Replay test tool (`--dump-image`), off otherwise: a read of `base` (levels `lo..=hi`, `layers`) that was named unproven by
     /// `res` (the name, the level, and whether a refused writer is the reason), with the rows, the holes and the image's own facts.
-    fn log_check(&self, image: u64, base: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool, res: Option<(&'static str, u32, bool)>) {
+    fn log_check(&self, image: u64, base: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, shared: usize, incomplete: bool, res: Option<(&'static str, u32, bool)>) {
         let Some((name, level, refused)) = res else { return };
         if !self.log_on {
             return;
@@ -1656,7 +1661,7 @@ impl WriteLedger {
         let mut m = self.checks.borrow_mut();
         let v = m.entry(image).or_default();
         // Only a read whose answer or rows differ from the one before it (the same state named again adds nothing).
-        let what = format!("read of {base:#x} levels {lo}..{hi} layers ({},{}) named {name} at level {level} (refused writer {refused}); recorded rows [{}] refused rows [{}] created_holes {created_holes} incomplete {incomplete} named {} attempted {}", layers.0, layers.1, rows(rec), rows(refu), self.named.contains(&base), any_level(&self.attempted, image));
+        let what = format!("read of {base:#x} levels {lo}..{hi} layers ({},{}) named {name} at level {level} (refused writer {refused}); recorded rows [{}] refused rows [{}] created_holes {created_holes} overlapped cells {shared} incomplete {incomplete} named {} attempted {}", layers.0, layers.1, rows(rec), rows(refu), self.named.contains(&base), any_level(&self.attempted, image));
         if v.len() < 64 && !v.last().is_some_and(|l| l.ends_with(&what)) {
             v.push(format!("{c}: {what}"));
         }
@@ -1723,22 +1728,28 @@ impl WriteLedger {
         self.unproven_of(base, base, lo, hi, layers, created_holes, incomplete)
     }
 
+    /// [`WriteLedger::unproven`] with the cells of an overlap (`Entry::shared`).
+    fn unproven_cells(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, shared: &BTreeSet<(u32, u32)>, incomplete: bool) -> Option<(&'static str, u32)> {
+        self.unproven_of_why(base, base, lo, hi, layers, created_holes, shared, incomplete).map(|(n, l, _)| (n, l))
+    }
+
     /// [`WriteLedger::unproven`] for a read through `key` of the surface at `base` (a depth image's stencil plane is named
     /// once of its own, by [`WriteLedger::read_needs_name_of`]).
     #[allow(clippy::too_many_arguments)]
     fn unproven_of(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32)> {
-        self.unproven_of_why(base, key, lo, hi, layers, created_holes, incomplete).map(|(n, l, _)| (n, l))
+        self.unproven_of_why(base, key, lo, hi, layers, created_holes, &BTreeSet::new(), incomplete).map(|(n, l, _)| (n, l))
     }
 
     /// [`WriteLedger::unproven_of`] with whether the first unproven (level, layer) is so because a writer of it was refused
     /// or skipped.
-    fn unproven_of_why(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, incomplete: bool) -> Option<(&'static str, u32, bool)> {
+    #[allow(clippy::too_many_arguments)]
+    fn unproven_of_why(&self, base: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32), created_holes: bool, shared: &BTreeSet<(u32, u32)>, incomplete: bool) -> Option<(&'static str, u32, bool)> {
         let named = self.named.contains(&key);
         (lo..=hi.max(lo)).find_map(|l| {
             layer_span(layers).find_map(|y| {
                 let k = (base, l, y);
                 let refused = self.refused.contains(&k);
-                unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes, incomplete).map(|n| (n, l, refused))
+                unproven_name(self.recorded.contains(&k) && !refused, refused, named, created_holes || shared.contains(&(l, y)), incomplete).map(|n| (n, l, refused))
             })
         })
     }
@@ -1789,6 +1800,10 @@ struct Entry {
     native_made: bool,
     /// It was made with holes named: what the contents cover is unknown.
     created_holes: bool,
+    /// The (level, layer) cells of a texture whose guest bytes another surface's write overlapped (`unprove_shared`), when the
+    /// layout sizes every level (`NativeLayout::level_bytes`): only those cells are unproven by the overlap; the rest keep what
+    /// the save or a recorded write proves. A surface whose levels cannot be sized sets `created_holes` instead.
+    shared: BTreeSet<(u32, u32)>,
     /// A preceding shape wrote the backing bytes before this image was created.
     prior_shape_wrote: bool,
     /// A block of its range differs in the save from the one it was filled from.
@@ -2618,7 +2633,9 @@ impl NativeImages {
             self.unprove(base);
         } else if !self.ledger.is_recorded(base) && self.overlap.get(&base).is_some_and(|ps| ps.iter().any(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))) {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them.
-            self.unprove_shared(base);
+            let writers: Vec<u64> = self.overlap.get(&base).map(|ps| ps.iter().copied().filter(|b| self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e))).collect()).unwrap_or_default();
+            let cells = self.shared_cells(base, &writers);
+            self.unprove_shared(base, cells);
         }
         self.early_readers_named(io, base);
         Ok(())
@@ -2685,7 +2702,7 @@ impl NativeImages {
                 _ => Layer::Gpu,
             })
             .collect();
-        let facts = TouchFacts { same_spec, native_made: e.native_made, saved_gpu: e.saved_gpu, layers: &layers, created_holes: e.created_holes, stale: e.stale, incomplete: e.incomplete };
+        let facts = TouchFacts { same_spec, native_made: e.native_made, saved_gpu: e.saved_gpu, layers: &layers, created_holes: e.created_holes || !e.shared.is_empty(), stale: e.stale, incomplete: e.incomplete };
         let verdict = if refilled { Touch::Replace } else { first_touch(&facts) };
         let slot = match verdict {
             Touch::Keep => 0,
@@ -3082,6 +3099,7 @@ impl NativeImages {
                 native_made: false,
                 cube_ok,
                 created_holes,
+                shared: BTreeSet::new(),
                 prior_shape_wrote: false,
                 stale: false,
                 incomplete: carry_dirty,
@@ -3140,25 +3158,33 @@ impl NativeImages {
             if !self.surfaces.contains_key(&b) {
                 continue;
             }
-            let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
+            // Only the (level, layer) cells whose guest bytes meet the writer's lose their record; None: the layout does not size them all.
+            let cells = self.shared_cells(b, &[base]);
+            let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).filter(|k| cells.as_ref().is_none_or(|c| c.contains(&(k.1, k.2)))).copied().collect();
             if self.ledger.log_on && (!rows.is_empty() || self.surfaces.get(&b).is_some_and(|e| !e.created_holes)) {
-                self.ledger.log_removal(b, format!("alias_write by a write of {base:#x} (overlapping surface) dropped {} recorded rows and marked the image created_holes", rows.len()));
+                self.ledger.log_removal(b, format!("alias_write by a write of {base:#x} (overlapping surface) dropped {} recorded rows and marked {} created_holes", rows.len(), cells.as_ref().map_or("the image".to_string(), |c| format!("{} cells", c.len()))));
             }
             for k in rows {
                 self.ledger.recorded.remove(&k);
             }
-            self.unprove_shared(b);
+            self.unprove_shared(b, cells);
         }
     }
 
     /// The image at `base` shares bytes another surface's write changed: its contents are unproven (a read of it is
     /// `image_contents_unproven`) until a write of its own is recorded. It is not a same-base shape change, so its own
     /// base's reshape rule still sees the image as it was.
-    fn unprove_shared(&mut self, base: u64) {
+    ///
+    /// `cells`: the (level, layer) cells whose guest bytes meet the written bytes (`shared_cells`), the only ones unproven; None: the
+    /// whole image (a layout that does not size every level, or a target, whose start holes name the whole image).
+    fn unprove_shared(&mut self, base: u64, cells: Option<BTreeSet<(u32, u32)>>) {
         let mut pushed = false;
         if let Some(e) = self.surfaces.get_mut(&base) {
-            e.created_holes = true;
-            if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
+            match &cells {
+                Some(c) => e.shared.extend(c.iter().copied()),
+                None => e.created_holes = true,
+            }
+            if cells.is_none() && e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
                 e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
                 pushed = true;
             }
@@ -3166,8 +3192,42 @@ impl NativeImages {
         if self.ledger.log_on {
             let m = self.surfaces.get(&base).map(|e| e.made);
             let partners: Vec<String> = self.overlap.get(&base).map(|ps| ps.iter().map(|b| format!("{b:#x}(wrote {})", self.surfaces.get(b).is_some_and(|e| self.wrote(*b, e)))).collect()).unwrap_or_default();
-            self.ledger.log_removal(base, format!("unprove_shared: made {m:?} pending image_contents_unproven added {pushed}; created_holes now true; overlap partners {partners:?}"));
+            let what = cells.as_ref().map_or("created_holes now true (whole image)".to_string(), |c| format!("cells (level, layer) now unproven {c:?}"));
+            self.ledger.log_removal(base, format!("unprove_shared: made {m:?} pending image_contents_unproven added {pushed}; {what}; overlap partners {partners:?}"));
         }
+    }
+
+    /// The (level, layer) cells of the texture at `base` whose guest bytes meet the guest range of any of the surfaces at `writers` (a
+    /// write by one of them changes bytes inside its range, so the cells that meet none keep what they held). The cell's bytes are the
+    /// engine's own guest layout of the image (`NativeLayout::level_bytes` at `base` + layer * slice size). None when the engine cannot size
+    /// them all: not a texture (a target's start holes name the whole image), a layout it refused or a thick volume, an image with no
+    /// range or slice size, or a writer with no range; the caller then marks the whole image. Cost: once per overlapping write, a pass
+    /// over the image's levels and layers.
+    fn shared_cells(&self, base: u64, writers: &[u64]) -> Option<BTreeSet<(u32, u32)>> {
+        let e = self.surfaces.get(&base)?;
+        if e.made != Made::Texture || e.range.is_none() {
+            return None;
+        }
+        let (layout, slice) = (e.layout.as_ref().ok()?, e.slice?);
+        if slice != layout.slice_size {
+            return None;
+        }
+        let mut written: Vec<(u64, u64)> = Vec::new();
+        for w in writers {
+            let (b, l) = self.surfaces.get(w)?.range?;
+            written.push((b, b.saturating_add(l)));
+        }
+        let mut cells = BTreeSet::new();
+        for level in 0..e.levels {
+            let (off, len) = layout.level_bytes(level)?;
+            for layer in 0..e.layers {
+                let lo = base + u64::from(layer) * slice + off;
+                if written.iter().any(|&(wl, wh)| wl < lo + len && lo < wh) {
+                    cells.insert((level, layer));
+                }
+            }
+        }
+        Some(cells)
     }
 
     /// Whether the guest range holds bytes a recorded command wrote and every one of those bytes was written again by a skipped
@@ -3706,6 +3766,7 @@ impl NativeImages {
                     new.stencil_absorbed = false;
                 }
                 new.created_holes |= old.created_holes;
+                new.shared.extend(old.shared.iter().copied());
                 new.native_made |= old.native_made;
                 new.prior_shape_wrote |= old.prior_shape_wrote;
                 new.stale |= old.stale;
@@ -3853,6 +3914,7 @@ impl NativeImages {
             // The copy overwrote every texel of the plane: what the colour image holds, and what is unproven of it, is what the
             // depth image held (the clear that made the image is not its contents).
             new.created_holes = old_entry.created_holes;
+            new.shared = old_entry.shared.clone();
             new.native_made |= old_entry.native_made;
             new.prior_shape_wrote |= old_entry.prior_shape_wrote;
             new.stale = old_entry.stale;
@@ -4043,6 +4105,7 @@ impl NativeImages {
             }
         }
         new.created_holes |= old.created_holes;
+        new.shared.extend(old.shared.iter().copied());
         new.native_made = old.native_made;
         new.stale = old.stale;
         new.incomplete = old.incomplete;
@@ -4228,11 +4291,13 @@ impl NativeImages {
                 // The clear wrote every byte of the image: what another shape's writer left under it is gone.
                 e.pending.retain(|n| n != hole::IMAGE_CONTENTS_UNPROVEN);
                 e.created_holes = !e.pending.is_empty();
+                e.shared.clear();
                 e.incomplete = false;
                 self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), (0, e.layers));
             }
             Some(layers) => {
                 e.created_holes = !e.pending.is_empty();
+                e.shared.retain(|c| !layer_span(layers).contains(&c.1));
                 self.ledger.record_levels(base, 0, e.levels.saturating_sub(1), layers);
             }
             None => {}
@@ -4431,6 +4496,10 @@ impl NativeImages {
             }
             // The image was made with the zero under a non-resident span of its memory: only a use proven to read that zero may fetch it.
             if self.prt_zero_filled.contains(&t.base) && (write || !uses.prt_zero_ok() || !prt_view_ok(&s.swizzle)) {
+                if self.ledger.log_on {
+                    // Replay test tool: the refused reads by the image's format.
+                    *self.ledger.prt_refused.entry(e.format.as_raw()).or_default() += 1;
+                }
                 return Err(name::PRT_NONRESIDENT_VALUE_UNPROVEN);
             }
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
@@ -4824,6 +4893,7 @@ impl ImageStore for NativeImages {
                     e.filled = (0, e.levels.saturating_sub(1));
                     e.pending.clear();
                     e.created_holes = false;
+                    e.shared.clear();
                     e.incomplete = false;
                     let (levels, layers) = (e.levels, e.layers);
                     self.ledger.record_levels(base, 0, levels.saturating_sub(1), (0, layers));
@@ -4908,6 +4978,19 @@ impl ImageStore for NativeImages {
         self.ledger.cmd = seq;
     }
 
+    fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
+        if !self.ledger.log_on {
+            return;
+        }
+        let c = if self.ledger.cmd == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(self.ledger.cmd) };
+        let mut m = self.ledger.read_fields.borrow_mut();
+        let v = m.entry(self.canon(base)).or_default();
+        let line = format!("{c}: read of {base:#x}: {}", line());
+        if v.len() < 64 && !v.last().is_some_and(|l| l.ends_with(&line[line.find(':').map_or(0, |i| i + 1)..])) {
+            v.push(line);
+        }
+    }
+
     fn dump_facts(&self, base: u64, level: u32, layer: u32) -> Option<DumpFacts> {
         let e = self.surfaces.get(&base)?;
         let key = (base, level, layer);
@@ -4920,7 +5003,7 @@ impl ImageStore for NativeImages {
             levels: e.levels,
             layers: e.layers,
             volume_depth: if e.volume { e.depth } else { 0 },
-            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.created_holes, e.incomplete).map(|(n, _, refused)| (n, refused)),
+            unproven: self.ledger.unproven_of_why(base, base, level, level, (layer, 1), e.created_holes, &e.shared, e.incomplete).map(|(n, _, refused)| (n, refused)),
             writers: self.ledger.writers.get(&key).map(|w| w.iter().copied().collect()).unwrap_or_default(),
             refused_writer: self.ledger.refused.contains(&key),
             first_refused: self.ledger.first_refused.get(&key).copied(),
@@ -4928,6 +5011,8 @@ impl ImageStore for NativeImages {
             removals: self.ledger.removals.get(&base).cloned().unwrap_or_default(),
             checks: self.ledger.checks.borrow().get(&base).cloned().unwrap_or_default(),
             named_by_image: self.ledger.named_by_image.borrow().iter().map(|(b, (n, c, v))| (*b, n.to_string(), *c, v.clone())).collect(),
+            read_fields: self.ledger.read_fields.borrow().get(&base).cloned().unwrap_or_default(),
+            prt_refused: self.ledger.prt_refused.iter().map(|(f, n)| (format!("{:?}{}", vk::Format::from_raw(*f), if is_compressed(vk::Format::from_raw(*f)) { " (block-compressed)" } else { "" }), *n)).collect(),
             start_holes: e.pending.clone(),
         })
     }
@@ -4958,17 +5043,17 @@ impl ImageStore for NativeImages {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
         if self.ledger.log_on {
-            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete);
-            self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.incomplete, r);
+            let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, &e.shared, e.incomplete);
+            self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.shared.len(), e.incomplete, r);
         }
-        self.ledger.unproven_of(image, base, lo, hi, layers, e.created_holes, e.incomplete)
+        self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, &e.shared, e.incomplete).map(|(n, l, _)| (n, l))
     }
 
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         let image = self.canon(base);
         let e = self.surfaces.get(&image)?;
-        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, e.incomplete);
-        self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.incomplete, r);
+        let r = self.ledger.unproven_of_why(image, base, lo, hi, layers, e.created_holes, &e.shared, e.incomplete);
+        self.ledger.log_check(image, base, lo, hi, layers, e.created_holes, e.shared.len(), e.incomplete, r);
         r
     }
 

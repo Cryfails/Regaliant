@@ -288,10 +288,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.

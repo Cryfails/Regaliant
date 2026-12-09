@@ -515,6 +515,7 @@ impl StageIo {
         compare_pairs.dedup();
         let mut image_uses = form_uses(super::images::image_uses(insts, &tr.plan), &tr.spec.resources, &tr.plan);
         prt_zero_uses(insts, &tr.plan, &resources, &mut image_uses);
+        level_reach_uses(insts, &tr.plan, &resources, &mut image_uses);
         let store_form = super::stagedecode::store_form_bindless(&tr.spec);
         StageIo {
             code_hash,
@@ -1989,7 +1990,7 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
 /// Whether a table entry's T# reads what a skipped command may have written (a replay only: the draw's own check for an
 /// `Image` item, `check_unrun_reads`, but a table entry that fails it is the null slot, not a refusal of the draw). A
 /// dispatch's table entries ask the same.
-pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8]) -> Option<&'static str> {
+pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, images: &dyn super::issue::seam::ImageStore, t: &[u32; 8], reach: super::issue::seam::LevelReach) -> Option<&'static str> {
     if !unrun.is_replay() {
         return None;
     }
@@ -1998,7 +1999,8 @@ pub(super) fn table_entry_unproven(unrun: &super::issue::seam::UnrunBook<'_>, im
     }
     // Level by level over the view, as `check_unrun_reads` asks for an `Image` item.
     let d = Tsharp::decode(t);
-    images.unproven_contents(d.base, d.base_level, d.last_level, super::images::texture_layers(t)).map(|(name, _level)| name)
+    let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+    images.unproven_contents(d.base, lo, hi, super::images::texture_layers(t)).map(|(name, _level)| name)
 }
 
 /// The layout a sampled view of a draw is bound in, and the key purpose of its slot: the layout the draw's declared use leaves
@@ -2171,6 +2173,22 @@ fn prt_zero_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &
             PrtFetch::Proven => slot.prt_proven = true,
             PrtFetch::Unproven => slot.prt_unproven = true,
         }
+    }
+}
+
+/// The mip levels each image resource's fetches can reach (`ImageUses::reach`), from the stage's instructions and the S# words it
+/// resolved: the one level rule of every read (`LevelReach`). A sampling instruction (`image_sample*`, compare or not) through a sampler
+/// that decodes reaches the levels Vulkan's level selection gives the sampler object made from that S# (`rres_sampler::lod_interval` and
+/// its mip filter); a gather reaches the base level; `image_get_resinfo` and `image_get_lod` fetch no texel; every other use (a load, a
+/// store, an atomic, a sampling instruction whose sampler the stage cannot read or does not decode, an unnamed opcode) keeps the whole
+/// view. Cost: one pass over the stage's image instructions when the stage is built, nothing per draw.
+fn level_reach_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[Resolved], uses: &mut [ImageUses]) {
+    let sampler = |s: usize| match resources.get(s) {
+        Some(Resolved::Sampler(w)) => Some(*w),
+        _ => None,
+    };
+    for (slot, f) in uses.iter_mut().zip(super::images::fetches(insts, plan)) {
+        slot.reach = super::images::reach_of_fetches(&f, sampler);
     }
 }
 
@@ -2719,7 +2737,22 @@ fn unrun_findings(cx: &Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &I
                         }
                         // The image's own contents, level by level over the view: nothing that ran wrote them and the save does
                         // not prove them.
-                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, d.base_level, d.last_level, super::images::texture_layers(&t)) {
+                        // Only the levels a fetch through the stage's samplers can reach (`LevelReach`).
+                        let res = match *item { Item::Image { res, .. } | Item::ImageTable { res, .. } => res, _ => unreachable!() };
+                        let reach = io.image_uses_of(res).reach;
+                        let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+                        cx.images.log_read(d.base, &|| {
+                            let mut smps: Vec<[u32; 4]> = Vec::new();
+                            for u in io.sample_uses.iter().filter(|u| u.0 == res) {
+                                if let Some(Resolved::Sampler(w)) = io.resources.get(u.1) {
+                                    if !smps.contains(w) {
+                                        smps.push(*w);
+                                    }
+                                }
+                            }
+                            super::images::describe_read(&d, reach, (lo, hi), &smps)
+                        });
+                        if let Some((name, _level, refused)) = cx.images.unproven_contents_why(d.base, lo, hi, super::images::texture_layers(&t)) {
                             found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
                         }
                         // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
@@ -4055,7 +4088,7 @@ impl DrawLane {
                                 failed.push((k as u32, "unusable_in_prepare".to_string(), 0));
                                 continue;
                             };
-                            if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                            if let Some(name) = table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, io.image_uses_of(res).reach) {
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);

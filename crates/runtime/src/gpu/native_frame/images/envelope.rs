@@ -3,7 +3,7 @@
 //! This file once held the measured envelope of a T# with the resource level bit (word 2 bit 31) clear. That gate is
 //! gone: the bit has no Vulkan meaning (see `UNMAPPED` in `images.rs`), so no T# is refused for it.
 
-use crate::gpu::native_frame::issue::seam::ImageUses;
+use crate::gpu::native_frame::issue::seam::{ImageUses, LevelReach};
 
 /// One bit per instruction form (`ImageUses::forms`); `F_UNLISTED` and `F_OTHER` mark a form with no bit of its own.
 pub const F_SAMPLE: u16 = 1;
@@ -72,6 +72,78 @@ pub fn image_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Imag
         *slot = slot.merge(kind);
     }
     out
+}
+
+/// One texel fetch of an image resource, by what decides the levels it can reach (`LevelReach`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    /// A sampling instruction (`image_sample*`, compare or not) through the sampler resource.
+    Sample(usize),
+    /// A gather (`image_gather4*`): the view's base level.
+    Gather,
+    /// Anything else (a load, a store, an atomic, a sampling instruction with no sampler, an unnamed opcode): the whole view.
+    Whole,
+}
+
+/// The texel fetches of every image resource of a program, by resource index (`image_get_resinfo` and `image_get_lod` fetch no texel).
+pub fn fetches(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Vec<Fetch>> {
+    let mut out: Vec<Vec<Fetch>> = vec![Vec::new(); plan.resources.len()];
+    for i in insts {
+        let Some(&(img, smp)) = plan.inst_res.get(&i.pc) else { continue };
+        let Some(slot) = out.get_mut(img) else { continue };
+        let f = match i.name() {
+            Some("image_get_resinfo" | "image_get_lod") => continue,
+            Some(n) if n.starts_with("image_gather4") => Fetch::Gather,
+            Some(n) if n.starts_with("image_sample") => smp.map_or(Fetch::Whole, Fetch::Sample),
+            _ => Fetch::Whole,
+        };
+        if !slot.contains(&f) {
+            slot.push(f);
+        }
+    }
+    out
+}
+
+/// The levels the fetches of one image resource can reach (`LevelReach`); `sampler` gives the S# words of a sampler resource when the
+/// stage resolved them. A sampling fetch whose S# decodes (`rres_sampler::decode`, the engine's own sampler object) reaches
+/// `LevelReach::of_sampler` over `rres_sampler::lod_interval`, linear when the mip filter is; a sampler that is unresolved or does not
+/// decode keeps the whole view. No fetch at all: not known (the whole view). Pure.
+pub fn reach_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u32; 4]>) -> LevelReach {
+    use crate::gpu::native_pass::rres_sampler as rs;
+    // (The caps only bound what a sampler may ask of the device; the decode's own refusals are the sampler's, a draw that makes it
+    // is refused there.)
+    let caps = rs::SamplerCaps { mirror_once: true, max_lod_bias: f32::MAX, max_anisotropy: 16.0, anisotropy: true, non_seamless: true };
+    fetches.iter().fold(LevelReach::default(), |acc, f| {
+        acc.merge_use(match *f {
+            Fetch::Gather => LevelReach::GATHER,
+            Fetch::Whole => LevelReach::WHOLE,
+            Fetch::Sample(s) => match sampler(s).and_then(|w| rs::decode(w, false, caps).ok()) {
+                Some(spec) => {
+                    let (lo, hi) = rs::lod_interval(&spec);
+                    LevelReach::of_sampler(lo, hi, spec.mip == rs::Mip::Linear)
+                }
+                None => LevelReach::WHOLE,
+            },
+        })
+    })
+}
+
+/// Replay test tool (`--dump-image`): the S# fields that decide the levels a fetch reaches, read straight from the words (RDNA2 / Mesa
+/// `gfx10-rsrc.json` `SQ_IMG_SAMP_WORD1` MIN_LOD [0, 11] and MAX_LOD [12, 23], `SQ_IMG_SAMP_WORD2` LOD_BIAS [0, 13] and MIP_FILTER [26, 27];
+/// the LODs 4.8 unsigned and the bias 6.8 signed fixed point).
+pub fn describe_sampler(w: [u32; 4]) -> String {
+    let bias = (((w[2] & 0x3fff) << 18) as i32) >> 18;
+    format!("S# {:08x} {:08x} {:08x} {:08x}: min_lod {} ({}/256) max_lod {} ({}/256) mip_filter {} lod_bias {} ({}/256)", w[0], w[1], w[2], w[3], f64::from(w[1] & 0xfff) / 256.0, w[1] & 0xfff, f64::from((w[1] >> 12) & 0xfff) / 256.0, (w[1] >> 12) & 0xfff, (w[2] >> 26) & 3, f64::from(bias) / 256.0, bias)
+}
+
+/// Replay test tool (`--dump-image`): a read's T# fields that decide its levels, with the reach the stage's fetches gave.
+pub fn describe_read(t: &crate::gpu::desc::Tsharp, reach: LevelReach, levels: (u32, u32), samplers: &[[u32; 4]]) -> String {
+    let mut s = format!("T# base_level {} last_level {} min_lod {}/256; reach {reach:?} -> levels {}..{}", t.base_level, t.last_level, t.min_lod, levels.0, levels.1);
+    for w in samplers {
+        s.push_str("; ");
+        s.push_str(&describe_sampler(*w));
+    }
+    s
 }
 
 /// Whether an image instruction samples with depth comparison, as the translation reads it (`rdna` `translate/mem.rs`

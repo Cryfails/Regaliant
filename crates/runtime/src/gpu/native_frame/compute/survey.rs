@@ -132,7 +132,7 @@ impl SeamCompute {
         }
         let Some(prog) = prog else {
             out.push(Reason::unknown("store_slots"));
-            self.survey_resources(at, regs, cx, plan, &analysed.image_uses, None, user_sgprs, code_base, out);
+            self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, None, user_sgprs, code_base, out);
             return;
         };
         let same = plan.resources.len() == prog.bindings.len()
@@ -172,7 +172,7 @@ impl SeamCompute {
         } else {
             out.push(Reason::unknown("store_slots"));
         }
-        self.survey_resources(at, regs, cx, plan, &analysed.image_uses, slots.as_ref(), user_sgprs, code_base, out);
+        self.survey_resources(at, regs, cx, plan, &analysed.image_uses, &analysed.fetches, slots.as_ref(), user_sgprs, code_base, out);
     }
 
     /// The descriptors the program names and what each resolves to: words read as the walk reads them (the words a skipped
@@ -180,7 +180,7 @@ impl SeamCompute {
     /// buffer's place, the image's and sampler's decode, and what the dispatch reads that nothing that ran proved.
     #[allow(clippy::too_many_arguments)]
     fn survey_resources(
-        &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], slots: Option<&ComputeSlots>,
+        &mut self, at: &At, regs: &Regs, cx: &mut Ctx<'_>, plan: &Plan, image_uses: &[crate::gpu::native_frame::issue::seam::ImageUses], fetches: &[Vec<crate::gpu::native_frame::images::Fetch>], slots: Option<&ComputeSlots>,
         user_sgprs: u32, code_base: u64, out: &mut Vec<Reason>,
     ) {
         let replay = cx.unrun.is_replay();
@@ -266,7 +266,7 @@ impl SeamCompute {
                     }
                 }
                 ResKind::Image => {
-                    let uses = image_uses.get(i).copied().unwrap_or_default();
+                    let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
                     survey_image(cx, &w, res.written, res.read, uses, slot.map(|s| s.spec), out);
                     // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
                     if slot.is_some_and(|s| s.mips) {
@@ -296,7 +296,7 @@ impl SeamCompute {
                         Err(super::refusal::IMAGE_TABLE_EXTENT) if res.dwords.len() == 2 => {}
                         Err(n) => out.push(Reason::own(n)),
                         Ok(n) => {
-                            let uses = image_uses.get(i).copied().unwrap_or_default();
+                            let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
                             for k in 0..n {
                                 let mut tw = [0u32; 8];
                                 let mut readable = true;
@@ -389,7 +389,7 @@ fn survey_image(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: cra
         if bytes.is_some_and(|r| cx.unrun.covers_memory(r)) {
             out.push(Reason::with(hole::READ_BEFORE_WRITE, true, crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes)));
         }
-        let (lo, hi) = if written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+        let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
         if read {
             if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, crate::gpu::native_frame::images::texture_layers(w)) {
                 out.push(Reason::with(name, refused, if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() }));

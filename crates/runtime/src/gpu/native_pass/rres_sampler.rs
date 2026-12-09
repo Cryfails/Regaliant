@@ -391,6 +391,13 @@ pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, 
     })
 }
 
+/// The LOD interval (1/256) the Vulkan sampler of `spec` clamps level selection to (`create_info`'s `minLod` and `maxLod`): the S#
+/// `MIN_LOD` and `MAX_LOD`, or with mip filter none the `min + 0.25` recipe. One source for the sampler object and for the levels a
+/// fetch through it can reach (`LevelReach::of_sampler`). Cost: two integer reads.
+pub(in crate::gpu) fn lod_interval(spec: &SamplerSpec) -> (u32, u32) {
+    (spec.min_lod, if spec.mip == Mip::None { spec.min_lod + 64 } else { spec.max_lod })
+}
+
 /// The Vulkan create info of a spec. A function of the spec alone: no PC anisotropy, no upscale bias, no compare
 /// override. Mip filter none keeps the Vulkan `max_lod = min_lod + 0.25` recipe (the PC way, INFERRED).
 ///
@@ -404,8 +411,8 @@ pub(in crate::gpu) fn create_info(spec: &SamplerSpec) -> vk::SamplerCreateInfo<'
         Addr::ClampBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
     };
     let filter = |linear: bool| if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-    let min_lod = spec.min_lod as f32 / 256.0;
-    let max_lod = if spec.mip == Mip::None { min_lod + 0.25 } else { spec.max_lod as f32 / 256.0 };
+    let (min_lod, max_lod) = lod_interval(spec);
+    let (min_lod, max_lod) = (min_lod as f32 / 256.0, max_lod as f32 / 256.0);
     vk::SamplerCreateInfo::default()
         .flags(if spec.non_seamless_cube { vk::SamplerCreateFlags::from_raw(0x4) } else { vk::SamplerCreateFlags::empty() })
         .mag_filter(filter(spec.mag_linear))

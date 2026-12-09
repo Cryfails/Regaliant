@@ -389,6 +389,24 @@ fn shift_ceil(v: u32, s: u32) -> u32 {
 }
 
 impl NativeLayout {
+    /// The bytes (offset within an array slice, length) mip `level` occupies in guest memory, from this layout's own rule: a tiled
+    /// mip fills its padded pitch and height; the mips in the mip tail share the one block at the start of the slice; a linear surface
+    /// is its one level. None for a level the layout does not size (a level past the chain, a thick 3D volume). Cost: a few integer
+    /// operations.
+    pub fn level_bytes(&self, level: u32) -> Option<(u64, u64)> {
+        if self.thick.is_some() {
+            return None;
+        }
+        let m = self.mips.get(level as usize)?;
+        if m.tail.is_some() {
+            return Some((0, 1u64 << self.block_log2));
+        }
+        if self.linear {
+            return Some((m.offset, self.slice_size));
+        }
+        Some((m.offset, (m.pitch as u64 * m.padded_height as u64) << self.elem_log2))
+    }
+
     /// The layout of `desc` under the pipe input, or the refusal by name.
     ///
     /// Refuses `detile_tail_rule_unproven` (256 B modes with several mips) and
@@ -1349,6 +1367,29 @@ mod tests {
 
     /// Every lifted (mode, element) case: the native address equals the game's own record terms
     /// over several 64 KiB blocks in x and in y (in-block offset and block index).
+    /// `level_bytes` sizes every level of a mip chain inside the slice: the levels outside the tail do not overlap each other or
+    /// the tail block at the start of the slice, the tail levels are that block, and a chain of one level is the whole slice.
+    #[test]
+    fn level_bytes_are_the_guest_bytes_of_each_level_of_the_slice() {
+        let &(_, sw, el, ..) = GAME_RECORDS.first().unwrap();
+        let l = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1920, 1080, 6)).unwrap();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (i, m) in l.mips.iter().enumerate() {
+            let (off, len) = l.level_bytes(i as u32).unwrap();
+            assert!(off + len <= l.slice_size, "level {i} lies inside the slice");
+            if m.tail.is_some() {
+                assert_eq!((off, len), (0, 1u64 << l.block_log2), "a tail level is the tail block");
+            } else {
+                spans.push((off, off + len));
+            }
+        }
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "levels outside the tail do not overlap: {spans:?}");
+        assert!(l.level_bytes(l.mips.len() as u32).is_none(), "a level past the chain has no size");
+        let one = NativeLayout::for_game(&desc(sw, FMT_BY_LOG2[el as usize], 1920, 1080, 1)).unwrap();
+        assert_eq!(one.level_bytes(0), Some((0, one.slice_size)));
+    }
+
     #[test]
     fn lifted_game_cases_match_the_game_record_terms_over_several_blocks() {
         let mut checked = 0u64;

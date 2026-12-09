@@ -886,6 +886,95 @@ pub struct ImageUses {
     /// Some use of the resource is not that fetch (a load, a store, an atomic, a compare, a sampler with the bit clear or one the stage
     /// cannot read, TFE or LWE set): what a non-resident texel gives it is not defined by a source the port holds.
     pub prt_unproven: bool,
+    /// The mip levels a fetch of the resource can reach, from its instructions and the S# each samples with
+    /// ([`LevelReach`]); not known (the whole view) when the stage says nothing.
+    pub reach: LevelReach,
+}
+
+/// The mip levels a read of an image resource can reach, as offsets above the T#'s base level (the unproven-contents check
+/// asks only those levels, `LevelReach::levels`). The rule is Vulkan's level selection for the sampler object the engine makes
+/// from the S# (`rres_sampler::create_info`) and the view it makes from the T#, applied to every fetch of the resource:
+///
+/// * Vulkan, Sampling, "LOD Operation" (`textures.adoc`): the sampled LOD is clamped, "lambda = lod_max when lambda' > lod_max;
+///   lambda' when lod_min <= lambda' <= lod_max; lod_min when lambda' < lod_min", with "lod_min = max(sampler.lod_min,
+///   shaderOp.lod_min)" and "lod_max = maxLod (from sampler descriptor)": so whatever the coordinates, derivatives, bias, explicit
+///   Lod (`image_sample_l`, `_lz`) or clamp operand say, lambda lies in the sampler's `minLod..maxLod` (the S# MIN_LOD and MAX_LOD,
+///   4.8 unsigned fixed point: PAL `gfx9Device.cpp` `CreateSamplerSrds`, `Math::FloatToUFixed(pInfo->minLod, 4, 8)`; Mesa
+///   `gfx10-rsrc.json` `SQ_IMG_SAMP_WORD1` MIN_LOD bits [0, 11], MAX_LOD bits [12, 23]).
+/// * "Image Level(s) Selection": `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)`; with mipmapMode NEAREST the
+///   level is `nearest(d')`, "ceil(d' + 0.5) - 1 (preferred)" or "floor(d' + 0.5) (alternative)"; with LINEAR the levels are
+///   "d_hi = floor(d_l)" and "d_lo = min(d_hi + 1, level_base + q)", weighted by the fraction "delta = d_l - d_hi" (a whole LOD
+///   weighs the second level 0). The view's minLod is the T# MIN_LOD (`images::view_min_lod`).
+/// * "Texel Gathering": "SPIR-V instructions with Gather in the name return a vector derived from 4 texels in the base level of
+///   the image view".
+///
+/// A fetch with no sampler (a load, a store, an atomic) or a sampler the stage cannot read keeps the whole view (`whole`).
+/// Offsets are in whole levels (a LOD is at most 15.996), so a byte each. Merging two resources' reach is the union; an operand
+/// with no reach makes the merge whole.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LevelReach {
+    /// At least one fetch with bounds was recorded.
+    pub known: bool,
+    /// Some fetch has no bound: the whole view.
+    pub whole: bool,
+    /// Some fetch is a gather (the base level, whatever the LOD range says).
+    pub gather: bool,
+    pub lo: u8,
+    pub hi: u8,
+}
+
+impl LevelReach {
+    pub const WHOLE: LevelReach = LevelReach { known: true, whole: true, gather: false, lo: 0, hi: 0 };
+    /// A gather reads the view's base level only.
+    pub const GATHER: LevelReach = LevelReach { known: true, whole: false, gather: true, lo: 0, hi: 0 };
+
+    /// The reach of a fetch through a sampler whose Vulkan object clamps LOD to `min_lod..=max_lod` (1/256, `rres_sampler::lod_interval`)
+    /// and whose `mipmapMode` is `linear` (`SamplerMipmapMode::LINEAR`). Nearest takes the lowest level the preferred rounding gives
+    /// (`ceil(x + 0.5) - 1`) and the highest the alternative gives (`floor(x + 0.5)`); linear takes `floor` and `ceil` (a whole LOD gives
+    /// no second level: its weight is 0).
+    pub fn of_sampler(min_lod: u32, max_lod: u32, linear: bool) -> LevelReach {
+        let (lo, hi) = if linear { (min_lod / 256, max_lod.div_ceil(256)) } else { ((min_lod + 127) / 256, (max_lod + 128) / 256) };
+        LevelReach { known: true, whole: false, gather: false, lo: lo.min(255) as u8, hi: hi.max(lo).min(255) as u8 }
+    }
+
+    /// The union of two fetches of one resource (an operand with no reach adds nothing).
+    pub fn merge_use(self, o: LevelReach) -> LevelReach {
+        if !self.known {
+            return o;
+        }
+        if !o.known {
+            return self;
+        }
+        self.merge(o)
+    }
+
+    pub fn merge(self, o: LevelReach) -> LevelReach {
+        if !self.known {
+            return if o.known { LevelReach { whole: true, ..o } } else { o };
+        }
+        if !o.known {
+            return LevelReach { whole: true, ..self };
+        }
+        LevelReach { known: true, whole: self.whole || o.whole, gather: self.gather || o.gather, lo: self.lo.min(o.lo), hi: self.hi.max(o.hi) }
+    }
+
+    /// The levels (first, last) of a T# whose view is `base..=last` with MIN_LOD `view_min_lod` (1/256) that a read can reach; the view's
+    /// own levels when the reach is not known or whole. The view's minimum LOD raises both ends (`d' = max(..., minLod_imageView)`),
+    /// except under a gather (the spec leaves a gather of a view whose minLod is above the base level a poison value; the base is kept).
+    /// Cost: a few integer operations per texture per draw.
+    pub fn levels(&self, base: u32, last: u32, view_min_lod: u32) -> (u32, u32) {
+        if !self.known || self.whole || last < base {
+            return (base, last);
+        }
+        let (mut lo, mut hi) = (base.saturating_add(u32::from(self.lo)).min(last), base.saturating_add(u32::from(self.hi)).min(last));
+        if view_min_lod != 0 {
+            if !self.gather {
+                lo = lo.max((view_min_lod / 256).min(last));
+            }
+            hi = hi.max(view_min_lod.div_ceil(256).min(last));
+        }
+        (lo, hi.max(lo))
+    }
 }
 
 impl ImageUses {
@@ -907,6 +996,7 @@ impl ImageUses {
             compared: self.compared || o.compared,
             prt_proven: self.prt_proven || o.prt_proven,
             prt_unproven: self.prt_unproven || o.prt_unproven,
+            reach: self.reach.merge(o.reach),
         }
     }
 }
@@ -941,6 +1031,10 @@ pub struct DumpFacts {
     pub checks: Vec<String>,
     /// Every image whose contents a read named unproven this frame: (base, first name, reads, the first commands).
     pub named_by_image: Vec<(u64, String, u32, Vec<u64>)>,
+    /// The T# and S# fields of the reads of the image and the levels they asked (`LevelReach`), the command first.
+    pub read_fields: Vec<String>,
+    /// Reads refused as `prt_nonresident_value_unproven` this frame, by the format of the image: (format, count).
+    pub prt_refused: Vec<(String, u32)>,
     /// The frame-start holes the image was built with and has not named yet.
     pub start_holes: Vec<String>,
 }
@@ -1162,6 +1256,11 @@ pub trait ImageStore {
     /// skipped (a cascade: it goes away when that command runs) and not because of the save. Report only.
     fn unproven_contents_why(&self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(&'static str, u32, bool)> {
         self.unproven_contents(base, lo, hi, layers).map(|(n, l)| (n, l, false))
+    }
+    /// Replay test tool (`--dump-image`): notes the T# and S# fields of a read of `base` and the levels it asked, `line` made only when the dump
+    /// is on. Nothing by default.
+    fn log_read(&self, base: u64, line: &dyn Fn() -> String) {
+        let _ = (base, line);
     }
     /// Replay test tool (`--dump-image`): the command (`At::seq`, `Unrun::NO_CMD` for none) the walk is at, so the store
     /// can name which commands wrote a level. Nothing by default.
@@ -1433,6 +1532,47 @@ pub trait DispatchConsumer {
 // ---------------------------------------------------------------------------------------------
 // Test fakes
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod reach_tests {
+    use super::LevelReach;
+
+    /// Vulkan level selection (`textures.adoc`, "Image Level(s) Selection"): nearest takes `nearest(d')`, linear `floor` and the next level
+    /// unless the fraction is zero; the view clamps both ends to its levels.
+    #[test]
+    fn the_levels_a_sampler_reaches_follow_vulkans_level_selection() {
+        // A sampler clamped to LOD 0 reaches the base level only, with either mip mode (a whole LOD gives the second linear level no weight).
+        for linear in [false, true] {
+            let r = LevelReach::of_sampler(0, 0, linear);
+            assert_eq!(r.levels(0, 5, 0), (0, 0), "linear {linear}");
+            assert_eq!(r.levels(2, 5, 0), (2, 2), "linear {linear}: from the view's base");
+        }
+        // Mip filter none is `min + 0.25` (nearest): level 0 still.
+        assert_eq!(LevelReach::of_sampler(0, 64, false).levels(0, 5, 0), (0, 0));
+        // 0.5 rounds to level 0 (preferred) or 1 (alternative): the alternative's is kept as the top; 0.51 is level 1.
+        assert_eq!(LevelReach::of_sampler(0, 128, false).levels(0, 5, 0), (0, 1));
+        assert_eq!(LevelReach::of_sampler(131, 131, false).levels(0, 5, 0), (1, 1));
+        // Linear between 0 and 1.25 reaches levels 0, 1 and 2; the full range (0 to 15.996) reaches the whole view.
+        assert_eq!(LevelReach::of_sampler(0, 320, true).levels(0, 5, 0), (0, 2));
+        assert_eq!(LevelReach::of_sampler(0, 4095, true).levels(0, 5, 0), (0, 5));
+        // Past the view's last level.
+        assert_eq!(LevelReach::of_sampler(1024, 1536, true).levels(0, 2, 0), (2, 2));
+        // The view's minimum LOD raises both ends; a gather keeps the base level.
+        assert_eq!(LevelReach::of_sampler(0, 4095, true).levels(0, 5, 512), (2, 5));
+        assert_eq!(LevelReach::of_sampler(0, 0, true).levels(0, 5, 512), (2, 2));
+        assert_eq!(LevelReach::GATHER.levels(1, 5, 1024), (1, 4));
+        // Not known, or a fetch with no sampler: the whole view.
+        assert_eq!(LevelReach::default().levels(1, 4, 0), (1, 4));
+        assert_eq!(LevelReach::WHOLE.levels(1, 4, 0), (1, 4));
+        let m = LevelReach::of_sampler(0, 0, true).merge_use(LevelReach::WHOLE);
+        assert_eq!(m.levels(1, 4, 0), (1, 4));
+        // Union of two samplers of one resource; an operand with no reach makes a merge of resources whole.
+        let u = LevelReach::of_sampler(0, 0, true).merge_use(LevelReach::of_sampler(256, 512, true));
+        assert_eq!(u.levels(0, 5, 0), (0, 2));
+        assert_eq!(LevelReach::of_sampler(0, 0, true).merge(LevelReach::default()).levels(0, 5, 0), (0, 5));
+        assert_eq!(LevelReach::default().merge(LevelReach::default()), LevelReach::default());
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod fakes {

@@ -220,7 +220,7 @@ impl NativeImages {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.created_holes, e.incomplete) {
+        if let Some((n, _)) = self.ledger.unproven_cells(base, 0, e.levels.saturating_sub(1), (layer, 1), e.created_holes, &e.shared, e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
@@ -617,6 +617,7 @@ mod tests {
             touched: 0,
             native_made: false,
             created_holes: false,
+            shared: Default::default(),
             prior_shape_wrote: false,
             stale: false,
             incomplete: false,

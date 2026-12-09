@@ -411,3 +411,88 @@ impl Guest<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A guest memory of dwords, addressed by byte from 0.
+    struct Words(Vec<u32>);
+
+    impl Arena for Words {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> {
+            Err(hole::ARENA_GAP)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            if r.base + r.len > 4 * self.0.len() as u64 {
+                return Err(hole::ARENA_GAP);
+            }
+            for (k, b) in out.iter_mut().enumerate() {
+                let at = r.base as usize + k;
+                *b = self.0[at / 4].to_le_bytes()[at % 4];
+            }
+            Ok(())
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> {
+            None
+        }
+    }
+
+    fn guest(arena: &dyn Arena) -> Guest<'_> {
+        Guest { arena, stale: &Default::default(), unrun: None, blanket: false, log: None, sub: None, lax: None }
+    }
+
+    /// The words of a V# (base `base`, stride `stride`, `hi` the word 1 bits 31:30: CACHE_SWIZZLE and SWIZZLE_ENABLE).
+    fn vsharp(base: u64, stride: u32, hi: u32) -> [u32; 4] {
+        [base as u32, (base >> 32) as u32 & 0xffff | stride << 16 | hi, 64, 0xFAC]
+    }
+
+    fn refused(w: Result<impl std::fmt::Debug, Why>, value: u64) {
+        let why = w.expect_err("a pointer with bits 63:48 set is no address");
+        assert_eq!((why.verdict, why.addr), ("pointer_bits_63_48_undefined", Some(value)), "{why:?}");
+    }
+
+    /// Rows proof-0187 and proof-0210 (the refusal `pointer_bits_63_48_undefined`, RDNA2 ISA 8.1 "Scalar Memory Addressing": `ADDR = SGPR[base] +
+    /// inst_offset + ...` and no word on bits 63:48 of the 64-bit pair): a V# where the program expects a pointer lies in bits 63:48 with its
+    /// stride (61:48) and its swizzle bits (62, 63), through every way the walk reads a pointer: the user-data pair, a pair stored in memory, the
+    /// two halves of a descriptor's table pointer.
+    #[test]
+    fn a_v_sharp_where_a_pointer_is_expected_is_refused_by_name_whatever_its_bits_63_to_48() {
+        let mut mem = vec![0u32; 256];
+        let g_ok = 0x1234_5600u64;
+        // The pair a V# of stride 0 and no swizzle bits is, is a valid pointer by its value: the refusal is of the value, never a guess of what the
+        // pair "is".
+        let plain = vsharp(g_ok, 0, 0);
+        // Memory at 0x100: the V# whose bits 63:48 are set by the stride; 0x110: one with CACHE_SWIZZLE; 0x120: SWIZZLE_ENABLE; 0x130: the plain one.
+        for (at, w) in [(0x100usize, vsharp(g_ok, 16, 0)), (0x110, vsharp(g_ok, 0, 1 << 30)), (0x120, vsharp(g_ok, 0, 1 << 31)), (0x130, plain)] {
+            mem[at / 4..at / 4 + 4].copy_from_slice(&w);
+        }
+        let arena = Words(mem);
+        let g = guest(&arena);
+        for (name, w) in [("stride", vsharp(g_ok, 16, 0)), ("stride 0x3fff", vsharp(g_ok, 0x3fff, 0)), ("cache swizzle", vsharp(g_ok, 0, 1 << 30)), ("swizzle enable", vsharp(g_ok, 0, 1 << 31)), ("all", vsharp(g_ok, 0x3fff, 3 << 30))] {
+            let value = u64::from(w[0]) | u64::from(w[1]) << 32;
+            assert!(value >> 48 != 0, "{name}");
+            // The user-data pair (a V# in user data that the program reads through).
+            refused(g.chain_ptr(&Ptr::User(0), &w, 0), value);
+            refused(g.ptr_addr(&Ptr::User(0), &w, 0), value);
+            // The halves of a table pointer, both known.
+            refused(g.pair_addr(&[Prov::Const(w[0]), Prov::Const(w[1])], &[], 0), value);
+            refused(g.pair_addr(&[Prov::User(0), Prov::User(1)], &w, 0), value);
+        }
+        // A pair stored in memory: the pointer is the first two dwords of the V# there.
+        for (at, stride, hi) in [(0x100u32, 16u32, 0u32), (0x110, 0, 1 << 30), (0x120, 0, 1 << 31)] {
+            let w = vsharp(g_ok, stride, hi);
+            let value = u64::from(w[0]) | u64::from(w[1]) << 32;
+            let user = [at, 0];
+            refused(g.chain_ptr(&Ptr::Mem(Box::new(Ptr::User(0)), 0), &user, 0), value);
+            refused(g.prov(&Prov::Mem(Ptr::Mem(Box::new(Ptr::User(0)), 0), 8), &user, 0), value);
+        }
+        // The plain pair is read: the same walk, a value with bits 63:48 clear.
+        let user = [0x130u32, 0];
+        match g.chain_ptr(&Ptr::Mem(Box::new(Ptr::User(0)), 0), &user, 0).expect("bits 63:48 are clear") {
+            Addr::Known(a) => assert_eq!(a, g_ok),
+            Addr::Gpu(_) => panic!("known"),
+        }
+        assert_eq!(g.ptr_addr(&Ptr::User(0), &[plain[0], plain[1]], 0).unwrap(), g_ok);
+    }
+}

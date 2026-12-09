@@ -932,6 +932,74 @@ pub fn clear_hit(a: u64, n: u64) -> Option<u64> {
     (p0..=p1).find(|&p| CLEAR_PAGES[(p / 64) as usize].load(Relaxed) >> (p % 64) & 1 != 0)
 }
 
+/// The runtime's held pages (`native_rt::hold`, NATIVE-DESIGN.md 7l): a bit a page of the
+/// written-bit map's span from `HELD_BASE` (0 while none is held), set while the page's GPU stores
+/// set no marks (its bit in the map's held region) and its guest memory is no-access through the
+/// host, its newest words only in the mirror. Copies of guest memory over such a page are stale:
+/// the uploads into the mirror pass over it (`held_pieces`), counted in `HELD_SKIPPED` (bytes).
+pub static HELD_BITS: [std::sync::atomic::AtomicU64; 131072] = [const { std::sync::atomic::AtomicU64::new(0) }; 131072];
+pub static HELD_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static HELD_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether guest [a, a + n) touches a page of `HELD_BITS`.
+#[inline]
+pub fn held_any(a: u64, n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = HELD_BASE.load(Relaxed);
+    if base == 0 || n == 0 || a.saturating_add(n) <= base {
+        return false;
+    }
+    let (p0, p1) = ((a.max(base) - base) >> 12, ((a + n - 1 - base) >> 12).min(8_388_607));
+    if p0 > p1 {
+        return false;
+    }
+    (p0 / 64..=p1 / 64).any(|w| {
+        let mut bits = HELD_BITS[w as usize].load(Relaxed);
+        if w == p0 / 64 {
+            bits &= !0u64 << (p0 % 64);
+        }
+        if w == p1 / 64 {
+            bits &= !0u64 >> (63 - p1 % 64);
+        }
+        bits != 0
+    })
+}
+
+/// Whether guest page `a` (any address in it) is held.
+#[inline]
+pub fn held_page(a: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = HELD_BASE.load(Relaxed);
+    if base == 0 || a < base {
+        return false;
+    }
+    let p = (a - base) >> 12;
+    p < 8_388_608 && HELD_BITS[(p / 64) as usize].load(Relaxed) >> (p % 64) & 1 != 0
+}
+
+/// The pieces of guest [a, a + n) outside held pages, in order, each given to `f` (start, end);
+/// the bytes left out counted in `HELD_SKIPPED`.
+pub fn held_pieces(a: u64, n: u64, mut f: impl FnMut(u64, u64)) {
+    let end = a + n;
+    let mut lo = a;
+    let mut p = a & !4095;
+    while p < end {
+        let q = (p + 4096).min(end);
+        if held_page(p) {
+            let from = p.max(a);
+            if from > lo {
+                f(lo, from);
+            }
+            HELD_SKIPPED.fetch_add(q - from, std::sync::atomic::Ordering::Relaxed);
+            lo = q;
+        }
+        p += 4096;
+    }
+    if end > lo {
+        f(lo, end);
+    }
+}
+
 /// Whether guest [a, a + n) touches a MiB of `PRIVATE_MIBS`.
 #[inline]
 pub fn private_hit(a: u64, n: u64) -> bool {
@@ -1617,6 +1685,106 @@ pub(crate) struct GfxCache {
     pub(crate) stencil: Option<(bool, [(vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp, u32, u32, u32); 2])>,
     pub(crate) bias: Option<Option<[u32; 3]>>,
     pub(crate) blend: Option<[u32; 4]>,
+}
+
+/// The releases of held pages (the runtime's `native_rt::hold`, NATIVE-DESIGN.md 7l): its own
+/// command pool, command buffers and fences, submitted on the executor's queue under `QUEUE_LOCK`,
+/// so a release depends on neither the executor's thread nor the faulting one. In the queue's
+/// order, what the work submitted before it stored in a held page is in the mirror when its copy
+/// runs, and the work submitted after it finds the page's held bit as it left it.
+pub struct Releaser {
+    device: ash::Device,
+    queue: vk::Queue,
+    _pool: vk::CommandPool,
+    /// Command buffers and their fences, used in turn, and whether each is in flight (a hold's
+    /// words are not waited for).
+    slots: Vec<(vk::CommandBuffer, vk::Fence, bool)>,
+    next: usize,
+    mirror: vk::Buffer,
+    mirror_base: u64,
+    marks: vk::Buffer,
+    /// Submissions, and the longest wait for one (ns).
+    pub runs: u64,
+    pub wait_max_ns: u64,
+}
+
+impl Releaser {
+    /// Waits for `f` (10 s at most), then resets it: the wait (ns).
+    fn wait_fence(&mut self, f: vk::Fence) -> Result<u64, String> {
+        let t = Instant::now();
+        loop {
+            match unsafe { self.device.wait_for_fences(&[f], true, 100_000_000) } {
+                Ok(()) => break,
+                Err(vk::Result::TIMEOUT) if t.elapsed() < Duration::from_secs(10) => {}
+                Err(e) => return Err(format!("waiting for a release's submission: {e:?} after {:.1} s", t.elapsed().as_secs_f64())),
+            }
+        }
+        vkr(unsafe { self.device.reset_fences(&[f]) }, "a release's fence reset")?;
+        let ns = t.elapsed().as_nanos() as u64;
+        self.wait_max_ns = self.wait_max_ns.max(ns);
+        Ok(ns)
+    }
+
+    /// The written-bit map's held region's `words` set ((word, value): a bit a page, 32 pages a
+    /// word), then `copies` ((guest address, bytes, import buffer, offset in it)) made from the
+    /// mirror into guest memory through the imports, after all the work submitted before; with
+    /// `wait`, until the GPU has done them (the wait in ns, else 0).
+    pub fn run(&mut self, words: &[(u32, u32)], copies: &[(u64, u64, vk::Buffer, u64)], wait: bool) -> Result<u64, String> {
+        if words.is_empty() && copies.is_empty() {
+            return Ok(0);
+        }
+        let i = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        if self.slots[i].2 {
+            let f = self.slots[i].1;
+            self.wait_fence(f)?;
+            self.slots[i].2 = false;
+        }
+        let (cb, fence, _) = self.slots[i];
+        let d = self.device.clone();
+        unsafe {
+            vkr(d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()), "a release's command buffer reset")?;
+            vkr(d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)), "a release's command buffer")?;
+            // (After every command submitted before: their stores in the mirror.)
+            let before = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[before], &[], &[]);
+            for &(w, v) in words {
+                if w < rdna::kernels::MARK_HELD_WORDS {
+                    d.cmd_fill_buffer(cb, self.marks, (rdna::kernels::MARK_HELD_AT as u64 + w as u64) * 4, 4, v);
+                }
+            }
+            let mut k = 0;
+            while k < copies.len() {
+                let dst = copies[k].2;
+                let mut regions: Vec<vk::BufferCopy> = Vec::new();
+                while k < copies.len() && copies[k].2 == dst {
+                    let (g, n, _, off) = copies[k];
+                    match regions.last_mut() {
+                        Some(r) if r.src_offset + r.size == g - self.mirror_base && r.dst_offset + r.size == off => r.size += n,
+                        _ => regions.push(vk::BufferCopy { src_offset: g - self.mirror_base, dst_offset: off, size: n }),
+                    }
+                    k += 1;
+                }
+                d.cmd_copy_buffer(cb, self.mirror, dst, &regions);
+            }
+            // (Before every command submitted after, and the host's reads of what it copied.)
+            let after = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ);
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[after], &[], &[]);
+            vkr(d.end_command_buffer(cb), "a release's command buffer end")?;
+            let cbs = [cb];
+            let si = vk::SubmitInfo::default().command_buffers(&cbs);
+            let _q = crate::gpu::queue_lock();
+            vkr(d.queue_submit(self.queue, &[si], fence), "a release's submission")?;
+        }
+        self.slots[i].2 = true;
+        self.runs += 1;
+        if !wait {
+            return Ok(0);
+        }
+        let ns = self.wait_fence(fence)?;
+        self.slots[i].2 = false;
+        Ok(ns)
+    }
 }
 
 pub struct Exec {
@@ -3028,6 +3196,21 @@ impl Exec {
         Ok(())
     }
 
+    /// A `Releaser` for the runtime's held pages: on this executor's queue and family, its mirror
+    /// and lane 0's written-bit map (the holds are off with the lanes).
+    pub fn releaser(&self) -> Result<Releaser, String> {
+        let marks = self.wmarks.as_ref().map(|m| m.buffer).ok_or("no written-bit map")?;
+        let d = &self.gpu.device;
+        let pool = vkr(unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "the releases' command pool")?;
+        let cbs = vkr(unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(4)) }, "the releases' command buffers")?;
+        let mut slots = Vec::new();
+        for cb in cbs {
+            let f = vkr(unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }, "a release's fence")?;
+            slots.push((cb, f, false));
+        }
+        Ok(Releaser { device: d.clone(), queue: self.gpu.queue, _pool: pool, slots, next: 0, mirror: self.mirror.buffer, mirror_base: self.mirror.base, marks, runs: 0, wait_max_ns: 0 })
+    }
+
     /// `DS_NATIVE_GPU_PRIVATE`: words [first, first + n) of the written-bit map's held region (C5,
     /// `MARK_HELD_AT`: a bit a page of the span) set to `value` after the work before it, the work
     /// after it ordered after the fill. Lane 0's map only (the lanes are off).
@@ -4022,6 +4205,19 @@ impl Exec {
     /// # Safety
     /// Each source must be readable for its bytes for the call.
     unsafe fn upload_from(&mut self, site: &'static std::panic::Location<'static>, items: &[(u64, *const u8, usize)], mut patch: Option<&mut dyn FnMut(u64, &mut [u8])>) -> Result<(), String> {
+        // (Held pages passed over: their newest words are the mirror's, guest memory's stale and
+        // no-access.)
+        let split: Vec<(u64, *const u8, usize)>;
+        let items = if HELD_BASE.load(std::sync::atomic::Ordering::Relaxed) != 0 && items.iter().any(|&(g, _, n)| held_any(g, n as u64)) {
+            let mut v = Vec::with_capacity(items.len() + 4);
+            for &(g, src, n) in items {
+                held_pieces(g, n as u64, |a, b| v.push((a, unsafe { src.add((a - g) as usize) }, (b - a) as usize)));
+            }
+            split = v;
+            &split[..]
+        } else {
+            items
+        };
         // (One copy command for them all, pieces next to each other in both the staging ring and
         // the mirror merged: a snapshot's pages, ~6,400 a flip at the main menu, were a command
         // each.)
@@ -4075,6 +4271,21 @@ impl Exec {
         if copies.is_empty() {
             return Ok(());
         }
+        // (Held pages passed over, as `upload_from`.)
+        let split: Vec<(vk::Buffer, u64, u64, u64)>;
+        let copies = if HELD_BASE.load(std::sync::atomic::Ordering::Relaxed) != 0 && copies.iter().any(|&(_, _, g, n)| held_any(g, n)) {
+            let mut v = Vec::with_capacity(copies.len() + 4);
+            for &(b, so, g, n) in copies {
+                held_pieces(g, n, |a, e| v.push((b, so + (a - g), a, e - a)));
+            }
+            split = v;
+            if split.is_empty() {
+                return Ok(());
+            }
+            &split[..]
+        } else {
+            copies
+        };
         for &(_, _, g, n) in copies {
             self.mirror.claim(&self.gpu, g, n)?;
             if private_hit(g, n) {
@@ -4474,6 +4685,21 @@ impl Exec {
         if runs.is_empty() {
             return Ok(());
         }
+        // (Held pages passed over, as `upload_from`.)
+        let split: Vec<(u64, u64)>;
+        let runs = if HELD_BASE.load(std::sync::atomic::Ordering::Relaxed) != 0 && runs.iter().any(|&(g, n)| held_any(g, n)) {
+            let mut v = Vec::with_capacity(runs.len() + 4);
+            for &(g, n) in runs {
+                held_pieces(g, n, |a, e| v.push((a, e - a)));
+            }
+            split = v;
+            if split.is_empty() {
+                return Ok(());
+            }
+            &split[..]
+        } else {
+            runs
+        };
         for &(g, n) in runs {
             if g & 3 != 0 || n & 3 != 0 || n == 0 || !self.mirror.contains(g, n) {
                 return Err(format!("a zero fill of {n} bytes at {g:#x}"));

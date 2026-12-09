@@ -127,6 +127,7 @@ fn free_one(imp: &HostImporter, FreeJob(b, r, log): FreeJob) {
         }
         f.push_back(l);
     }
+    super::hold::import_freed(b.buffer);
     imp.free(b);
     if let Some(r) = r {
         let mut g = GRAVES.lock();
@@ -504,6 +505,12 @@ impl Imports {
         (n > 0 && addr + n <= *e).then(|| (b.buffer, addr - s))
     }
 
+    /// `covering`, with the executor flip its import was installed at (`u64::MAX` unknown).
+    pub fn covering_made(&self, addr: u64, n: u64) -> Option<(ash::vk::Buffer, u64, u64)> {
+        let (&s, (e, b)) = self.live.range(..=addr).next_back()?;
+        (n > 0 && addr + n <= *e).then(|| (b.buffer, addr - s, self.made_at.get(&s).map_or(u64::MAX, |m| m.0)))
+    }
+
     /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
     /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
     /// New imports' table entries wait to be written (`entries`).
@@ -526,6 +533,10 @@ impl Imports {
     pub fn release(&mut self, starts: &[u64], submitted: u64, flip: u64) -> u64 {
         let mut bytes = 0;
         for &s in starts {
+            // (Its held pages released while it lives: `hold::release_import`.)
+            if let Some(&(e, _)) = self.live.get(&s) {
+                super::hold::release_import(s, e);
+            }
             if let Some((e, b)) = self.live.remove(&s) {
                 LIVE_BYTES.fetch_sub(e - s, Ordering::Relaxed);
                 self.made_at.remove(&s);
@@ -660,6 +671,11 @@ impl Imports {
             // (The imports never overlap: back from the last one starting before `end`.)
             let hits: Vec<u64> = self.live.range(..end).rev().take_while(|(_, (e, _))| *e > a).map(|(&s, _)| s).collect();
             for s in hits {
+                // (The whole import leaves, its pages outside the change too: its held pages
+                // released while it lives, `hold::release_import`.)
+                if let Some(&(e, _)) = self.live.get(&s) {
+                    super::hold::release_import(s, e);
+                }
                 if let Some((e, b)) = self.live.remove(&s) {
                     LIVE_BYTES.fetch_sub(e - s, Ordering::Relaxed);
                     self.made_at.remove(&s);

@@ -28,6 +28,9 @@ impl Drop for HostWrite {
 /// before and after the write (the guard's drop).
 pub fn host_write(base: u64, len: u64) -> HostWrite {
     if crate::native_rt::own() {
+        // (Held pages released first, their newest words put back: a kernel write fails on a
+        // no-access page, and the write may cover a page in part.)
+        crate::native_rt::hold::release_sync(base, len);
         crate::native_rt::ww::host_written(base, len);
         crate::native_rt::ww::zero_clear(base, len, crate::native_rt::ww::ZC_HOST);
         crate::native_rt::watch::host_write(base, len);
@@ -41,6 +44,9 @@ pub fn host_write(base: u64, len: u64) -> HostWrite {
 /// `REMAP_*`).
 pub fn remapped(base: u64, len: u64, op: u8) {
     if crate::native_rt::own() {
+        // (Held pages released first, through their imports while those still live: a commit or
+        // a protection change resets their protection, a decommit drops them.)
+        crate::native_rt::hold::release_sync(base, len);
         crate::native_rt::ww::host_written(base, len);
         // (A commit's fresh pages are marked zero once committed, `mem::host_commit`.)
         if op != REMAP_PROTECT {

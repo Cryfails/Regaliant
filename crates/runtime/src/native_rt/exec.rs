@@ -1771,13 +1771,50 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "skiptakes" => &AB_SKIP_TAKES,
         "nolock" => &AB_NOLOCK,
         "depthcmp" => &AB_DEPTHCMP,
-        _ => return Err(format!("no switch {name} (stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp)")),
+        "hold" => &AB_HOLD,
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
     crate::info!("native exec: switch {name} {}", if on { "on" } else { "off" });
     Ok(())
 }
+
+/// `native set hold 0|1`: the held pages (`native_rt::hold`, NATIVE-DESIGN.md 7l), the pages of
+/// the culls' written ranges (`hold_prog`) held through the host and released at the CPU's first
+/// access (on by default since 2026-12-09, `DS_NATIVE_HOLD=0` off from the boot). Turned off,
+/// every held page is released.
+pub static AB_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `AB_HOLD`'s state.
+fn hold_on() -> bool {
+    ::native::exec::ab(&AB_HOLD, || std::env::var("DS_NATIVE_HOLD").ok().as_deref() != Some("0"))
+}
+
+/// Whether `hash`'s written ranges are learned for the held pages (`DS_NATIVE_HOLD_PROGS`, hex
+/// hashes joined by `+`; the culls of queue 0x28 by default, whose write-backs lie on the title's
+/// first wait, ~318 stable ranges of 1-550 KB a flip at window 2's spot): while the holds are on,
+/// and always when the list is set (its A/Bs: both arms learn).
+fn hold_prog(hash: u64) -> bool {
+    static P: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
+    let (set, progs) = P.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_HOLD_PROGS").ok();
+        let list = v.clone().unwrap_or_else(|| "7378180a550a36aa+b4e65aa1682c5b9b".into());
+        (v.is_some(), list.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+    });
+    (*set || hold_on()) && progs.contains(&hash)
+}
+
+/// Whether the title reads the 64 KiB block of `a` through `alone_wait_writes` (`watch_block`).
+fn title_watched(a: u64) -> bool {
+    match (a >> 16).checked_sub(SPAN_BASE >> 16) {
+        Some(k) if (k as usize) < 64 * WATCHED_WORDS => WATCHED_BITS[k as usize / 64].load(Ordering::Relaxed) >> (k % 64) & 1 != 0,
+        _ => ALONE_WATCHED.lock().contains(&(a >> 16)),
+    }
+}
+
+/// The held pages' counts at the last A/B phase's end (`native_rt::hold::counts`).
+static HOLD_AT_PHASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Switch changes so far (`set_switch`): each ends an A/B phase (`Run::ab_phase`).
 static SWITCH_GEN: AtomicU64 = AtomicU64::new(0);
@@ -4495,7 +4532,8 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
         // it took 1-3.6 s a gather at the boot's and the level's start, NATIVE-FINDINGS.md
         // 2026-12-04 morning), main's caches invalidated once for the page's written span after
         // its stores.)
-        let ok = crate::gpu::cp::valid(base, 4096);
+        // (A held page's words are the mirror's, put back at its release.)
+        let ok = !::native::exec::held_page(base) && crate::gpu::cp::valid(base, 4096);
         if ok {
             own_store(base, 4096);
         }
@@ -5038,6 +5076,19 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                 if base != 0 {
                                     for (off, a, n) in list {
                                         let src = (base as u64 + off) as *const u32;
+                                        // (Held pages passed over: the mirror holds their newest
+                                        // words, put back at their release.)
+                                        if ::native::exec::held_any(a, n) {
+                                            let mut pieces: Vec<(u64, u64)> = Vec::new();
+                                            ::native::exec::held_pieces(a, n, |x, y| pieces.push((x, y)));
+                                            for (x, y) in pieces {
+                                                let k0 = ((x - a) / 4) as usize;
+                                                let words: Vec<u32> = (0..(y - x) / 4).map(|k| unsafe { std::ptr::read_volatile(src.add(k0 + k as usize)) }).collect();
+                                                super::ww::zero_clear(x, y - x, super::ww::ZC_GUEST);
+                                                crate::gpu::cp::native_guest_write(x, &words);
+                                            }
+                                            continue;
+                                        }
                                         let words: Vec<u32> = (0..n / 4).map(|k| unsafe { std::ptr::read_volatile(src.add(k as usize)) }).collect();
                                         if wb_turn_on() {
                                             wb_turn_count(0, a, &words);
@@ -6745,6 +6796,18 @@ pub(crate) fn note_cs_object(addr: u64, local: [u32; 3], rsrc2: u32) {
 
 /// A dispatch's shape for the look-ahead (`Prebuild::seen_shapes`): its program with its wave
 /// size, group size and RSRC2, the parts of its pipeline's key read without its records.
+/// Whether a compute group fits the GPU (1,024 threads, 1,024 x 1,024 x 64 at most, as on the
+/// PS5's): a larger one is a misread of ours, its dispatch refused (`dispatch`), noted where it
+/// is decoded (`shadow::group_note`). Built and run, such a pipeline hung the GPU: the device lost
+/// at the next flip without a fault report (2026-12-08 run -170409: [1, 32160, 20] for a program
+/// the title made as [1, 1, 1]; 2026-12-09 -101946: [64, 132, 1] for one made as [64, 1, 1]).
+pub(super) fn group_ok(local: [u32; 3]) -> bool {
+    local[0] <= 1024 && local[1] <= 1024 && local[2] <= 64 && local[0] as u64 * local[1] as u64 * local[2] as u64 <= 1024
+}
+
+/// Dispatches refused for a group out of range (`group_ok`).
+pub(super) static GROUPS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
 fn cs_shape(pid: u64, wave64: bool, local: [u32; 3], rsrc2: u32) -> u64 {
     let s = (local[0] as u64) | (local[1] as u64) << 11 | (local[2] as u64) << 22 | (wave64 as u64) << 33;
     mix64(pid ^ mix64(s ^ (rsrc2 as u64).rotate_left(34)))
@@ -9414,6 +9477,11 @@ impl Front {
         if !self.active() {
             return;
         }
+        // (A group the GPU cannot run: refused, `group_ok`.)
+        if !group_ok(local) {
+            GROUPS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let groups = if initiator & (1 << 5) != 0 { thread_groups(prog.hash, groups, local, initiator) } else { groups };
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
         let tm = Tick::now();
@@ -12075,6 +12143,12 @@ struct Run {
     /// draws at the last flip, the flips of steady play (500 draws or more, light ones in it
     /// counted apart) and whether the holds were on at the last flip.
     clear_ranges: HashMap<u64, (u64, u32, u64, u8)>,
+    /// The held pages' (`native_rt::hold`): their programs' written ranges as `clear_ranges` holds
+    /// the clears', whether the holds were on at the last `private_flip`, and whether the service
+    /// was started (or found unable to start).
+    hold_ranges: HashMap<u64, (u64, u32, u64, u8)>,
+    hold_was: bool,
+    hold_tried: bool,
     clear_gpu_ids: [bool; 256],
     clear_reads_seen: u64,
     clear_draws_at: u64,
@@ -13897,7 +13971,7 @@ impl Run {
                 let cut = (self.flips + 1 - keep) as u32;
                 let idle = |s: u64, e: u64| {
                     let (a, b) = (s.max(SPAN_BASE), e.min(SPAN_END));
-                    b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| u.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut))
+                    b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| u.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut)) && !super::hold::any_in(s, e)
                 };
                 let starts = self.imports.as_ref().map(|im| im.idle(self.flips - keep, idle)).unwrap_or_default();
                 if !starts.is_empty() {
@@ -14324,6 +14398,9 @@ impl Run {
         }
         let tk2 = Tick::now();
         self.stats.take_parts[1] += tk2 - tk1;
+        // (Held pages are left out: their newest words are the mirror's, guest memory's stale and
+        // no-access, `native_rt::hold`.)
+        let held = ::native::exec::HELD_BASE.load(Ordering::Acquire) == MARKS_BASE;
         for &(p0, p1) in &ranges {
             if p0 < base || p1 > base + 64 * words as u64 || p1 <= p0 {
                 continue;
@@ -14336,6 +14413,9 @@ impl Run {
                 let n = (64 - bit as u64).min(p1 - p);
                 let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << bit };
                 let mut want = (l.wdirty[wi].load(Ordering::Acquire) | !self.known[wi]) & m;
+                if held {
+                    want &= !::native::exec::HELD_BITS[wi].load(Ordering::Acquire);
+                }
                 while want != 0 {
                     let b = want.trailing_zeros() as u64;
                     pages.push(base + (wi as u64) * 64 + b);
@@ -15129,6 +15209,93 @@ impl Run {
     /// MiB left those allocators: its unmarked words were theirs). A census line every 608 flips.
     /// `clear_hold`: the clears' MiBs held with them, and at the flip after a read of a held one or
     /// a change of steady play.
+    /// The held pages' policy (`native_rt::hold`, NATIVE-DESIGN.md 7l), from `private_flip`: the
+    /// service started once; while the holds are on, the pages of the culls' written ranges
+    /// (`hold_prog`) under the clears' hold's rules held (in steady play, ranges written at 64
+    /// flips or more and at one of the last 32, a GPU-type allocator's, not in a MiB the front
+    /// read or a block the title reads, not the cull counts' array's), each known to the mirror
+    /// and not written since its copy, under an import 60 flips old or more (protecting a new
+    /// import's pages lost main's device), armed (the hold's own check); turned off, all released.
+    fn hold_flip(&mut self, hold_on: bool, clears: bool) {
+        if !hold_on {
+            if super::hold::held_now() > 0 {
+                let n = super::hold::release_all();
+                crate::info!("native exec: held pages: the holds turned off at flip {}: {n} released; {}", self.flips, super::hold::stats_line());
+            }
+            return;
+        }
+        if !super::hold::on() {
+            if self.hold_tried {
+                return;
+            }
+            self.hold_tried = true;
+            if self.ex.lanes_active() || !crate::hosted::on() || self.imports.is_none() {
+                crate::info!("native exec: held pages: not started (lanes {}, hosted {}, imports {})", self.ex.lanes_active(), crate::hosted::on(), self.imports.is_some());
+                return;
+            }
+            match self.ex.releaser() {
+                Ok(r) => {
+                    let ok = super::hold::start(r, MARKS_BASE);
+                    crate::info!("native exec: held pages: the release service {} at flip {}", if ok { "started" } else { "not started" }, self.flips);
+                    if !ok {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    crate::warn!("native exec: held pages: no releases ({e}): none held");
+                    return;
+                }
+            }
+        }
+        let f = self.flips;
+        if f % 608 == 0 {
+            crate::info!("native exec: held pages at flip {f}: {}", super::hold::stats_line());
+        }
+        self.hold_ranges.retain(|_, e| f.saturating_sub(e.2) <= 256);
+        if !(clears && self.clear_open) || f % 16 != 0 {
+            return;
+        }
+        let Some(im) = self.imports.as_ref() else { return };
+        let (ca, cn) = crate::cullread::array_range();
+        let read = |m: u64| CLEAR_READ_MIBS[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0;
+        let bit = |v: &[u64], m: usize| v.get(m / 64).is_some_and(|w| w >> (m % 64) & 1 != 0);
+        let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
+        let base = MARKS_BASE >> 12;
+        let l = looks();
+        let mut cands: Vec<(u64, ash::vk::Buffer, u64)> = Vec::new();
+        let (mut young, mut unimported) = (0u64, 0u64);
+        for (&a, e) in &self.hold_ranges {
+            if e.1 < 64 || f.saturating_sub(e.2) > 32 || !self.clear_gpu_ids[e.3 as usize] {
+                continue;
+            }
+            for pg in ((a + 4095) >> 12)..((a + e.0).min(end) >> 12) {
+                let pa = pg << 12;
+                let m = (pa - MARKS_BASE) >> 20;
+                if m >= 32768 || read(m) || bit(&self.private_mibs, m as usize) || (ca != 0 && pa < ca + cn && ca < pa + 4096) || title_watched(pa) || ::native::exec::held_page(pa) {
+                    continue;
+                }
+                let i = (pg - base) as usize;
+                let (kw, kb) = (i / 64, i % 64);
+                if self.known.get(kw).is_none_or(|w| w >> kb & 1 == 0) || l.wdirty.get(kw).is_some_and(|w| w.load(Ordering::Relaxed) >> kb & 1 != 0) {
+                    continue;
+                }
+                match im.covering_made(pa, 4096) {
+                    Some((buf, off, made)) if made.saturating_add(60) <= f => cands.push((pa, buf, off)),
+                    Some(_) => young += 1,
+                    None => unimported += 1,
+                }
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        let (n, refused) = super::hold::hold_pages(&cands);
+        static N: AtomicU64 = AtomicU64::new(0);
+        if (n > 0 || refused > 0) && N.fetch_add(1, Ordering::Relaxed) < 40 {
+            crate::info!("native exec: held pages at flip {f}: {} offered, {n} held, {refused} refused by the host ({young} more under imports younger than 60 flips, {unimported} not imported); {} held now", cands.len(), super::hold::held_now());
+        }
+    }
+
     fn private_flip(&mut self) {
         let clears = clear_hold() > 0 && exact_wb();
         let mut turned = false;
@@ -15149,6 +15316,11 @@ impl Run {
             let open = self.clear_play >= clear_hold();
             turned = open != self.clear_open;
             self.clear_open = open;
+        }
+        let hold_on = hold_on();
+        if hold_on != self.hold_was {
+            self.hold_was = hold_on;
+            turned = true;
         }
         let reads = CLEAR_HELD_READS.load(Ordering::Relaxed);
         if !(gpu_private_on() || clears) || !exact_wb() || (self.flips % 16 != 0 && reads == self.clear_reads_seen && !turned) {
@@ -15277,6 +15449,7 @@ impl Run {
                 crate::info!("native exec: GPU-private memory (DS_NATIVE_GPU_PRIVATE {:?}) at flip {}: {set} MiB held, {cleared} released in {} runs; {held} MiB held now, {clear_held} of them for the title's buffer clears (DS_NATIVE_CLEAR_HOLD)", gpu_private_names(), self.flips, runs.len());
             }
         }
+        self.hold_flip(hold_on, clears);
         if gpu_private_watch() && self.flips % 256 == 0 {
             if self.private_armed.len() != n / 64 {
                 self.private_armed = vec![0; n / 64];
@@ -15661,7 +15834,7 @@ impl Run {
                     (pg, dma)
                 }
             };
-            dma || (pg && (!bytes || s.bytes_written(a, a + 4 * n.max(1) as u64)))
+            dma || (pg && (!bytes || s.bytes_written(a, a + 4 * n.max(1) as u64))) || ::native::exec::held_any(a, 4 * n.max(1) as u64)
         };
         if !mirror_loads() || !loads.iter().any(|&(_, a, n)| n > 0 && dirty(self, a & !3, n)) {
             return (Vec::new(), None);
@@ -16269,7 +16442,8 @@ impl Run {
                 let gs: Vec<u64> = gs
                     .into_iter()
                     .filter(|&g| {
-                        let busy = self.gpu_busy(g, per);
+                        let p0 = (SPAN_BASE >> 12) + g * per;
+                        let busy = self.gpu_busy(g, per) || super::hold::any_in(p0 << 12, (p0 + per) << 12);
                         if busy {
                             self.stats.mirror_kept_gpu += 1;
                         }
@@ -16351,6 +16525,8 @@ impl Run {
                         now.saturating_sub(BOUNDS_AT_PHASE[k].swap(now, Ordering::Relaxed))
                     };
                     let (lo, ta, nk, dc) = (bound(0, &LOADS_SKIPPED), bound(1, &TAKES_SKIPPED), bound(2, &NOLOCK_DISPATCHES), bound(3, &DEPTHCMP_COMMANDS));
+                    let hc = super::hold::counts();
+                    let hd: Vec<u64> = (0..4).map(|k| hc[k].saturating_sub(HOLD_AT_PHASE[k].swap(hc[k], Ordering::Relaxed))).collect();
                     if f0 > 0 {
                         let mut more = String::new();
                         if dropped > 0 {
@@ -16367,6 +16543,9 @@ impl Run {
                         }
                         if dc > 0 {
                             more += &format!(", {:.1} commands a flip comparing depth on the sampler (depthcmp)", dc as f64 / n as f64);
+                        }
+                        if super::hold::on() {
+                            more += &format!(", {} pages held at its end, {} releases in it ({} pages for faults, {} faults waiting {:.2} ms in all)", super::hold::held_now(), hd[0], hd[1], hd[2], hd[3] as f64 / 1e6);
                         }
                         crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
@@ -17473,6 +17652,9 @@ impl Run {
         let new = std::mem::take(&mut *CS_NEW.lock());
         let part = self.ex.gpu.partitioned;
         for (addr, local, rsrc2, flip) in new {
+            if !group_ok(local) {
+                continue;
+            }
             let Some((prog, forms)) = self.code_progs.get(&addr).map(|(p, f)| (*p, f.clone())) else { continue };
             if self.prebuild.is_none() {
                 self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
@@ -18345,6 +18527,9 @@ impl Run {
             if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
                 clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
             }
+            if clear_hold() > 0 && exact_wb() && hold_prog(d.prog.hash) {
+                clear_learn(&mut self.hold_ranges, self.flips, &d.wb);
+            }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
@@ -18838,6 +19023,9 @@ impl Run {
             }
             if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
                 clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
+            }
+            if clear_hold() > 0 && exact_wb() && hold_prog(d.prog.hash) {
+                clear_learn(&mut self.hold_ranges, self.flips, &d.wb);
             }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
@@ -20228,7 +20416,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::new(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

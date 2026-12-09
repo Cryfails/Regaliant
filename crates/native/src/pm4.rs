@@ -145,13 +145,31 @@ pub struct Regs {
     /// alone stays right while both stay the same.
     pub id: u64,
     pub ctx_ver: u64,
+    /// The last packet that set a compute group register (COMPUTE_NUM_THREAD_X/Y/Z), for a group
+    /// out of the GPU's range (`GroupSrc`).
+    pub group_src: GroupSrc,
+}
+
+/// The packet that set a compute group register last: its op, its dword index in its buffer, the
+/// register-pair table it loaded them from (0: none), its pair count or payload length, its
+/// first payload words, and the group registers' pairs as it read them. A dispatch of more than
+/// 1,024 threads a group (more than the PS5's GPU runs) lost the device twice (2026-12-08 run
+/// -170409, 2026-12-09 -101946): this names where its registers came from.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GroupSrc {
+    pub op: u32,
+    pub at: usize,
+    pub table: u64,
+    pub n: u32,
+    pub words: [u32; 6],
+    pub pairs: [(u32, u32); 3],
 }
 
 static REGS_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Default for Regs {
     fn default() -> Regs {
-        Regs { sh: vec![0; 0x400], ctx: vec![0; 0x400], uconfig: vec![0; 0x1000], id: REGS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ctx_ver: 0 }
+        Regs { sh: vec![0; 0x400], ctx: vec![0; 0x400], uconfig: vec![0; 0x1000], id: REGS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ctx_ver: 0, group_src: GroupSrc::default() }
     }
 }
 
@@ -300,6 +318,13 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
     Ok(match p.op {
         op::SET_SH_REG | op::SET_SH_REG_INDEX => {
             set_regs(regs, Space::Sh)?;
+            let base = arg(0)? & 0xFFFF;
+            if base <= 0x209 && base + (w.len() as u32 - 1) > 0x207 {
+                let mut words = [0u32; 6];
+                let k = w.len().min(6);
+                words[..k].copy_from_slice(&w[..k]);
+                regs.group_src = GroupSrc { op: p.op, at: p.at, table: 0, n: w.len() as u32, words, pairs: [(0, 0); 3] };
+            }
             None
         }
         op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => {
@@ -338,11 +363,25 @@ pub fn apply(p: &Packet, regs: &mut Regs, ds: &mut DrawState, read: &mut dyn FnM
             if n > 0 && !read(a, pairs) {
                 return Err(format!("{:#x} at {}: register pairs at {a:#x} ({n}) not readable", p.op, p.at));
             }
+            let mut group: Option<GroupSrc> = None;
             for k in 0..n {
                 regs.set(space, pairs[2 * k] & 0xFFFF, pairs[2 * k + 1]);
                 if space == Space::Uconfig && pairs[2 * k] & 0xFFFF == VGT_INDEX_TYPE {
                     ds.index_type = pairs[2 * k + 1];
                 }
+                let r = pairs[2 * k] & 0xFFFF;
+                if space == Space::Sh && (0x207..=0x209).contains(&r) {
+                    let g = group.get_or_insert_with(|| {
+                        let mut words = [0u32; 6];
+                        let m = w.len().min(6);
+                        words[..m].copy_from_slice(&w[..m]);
+                        GroupSrc { op: p.op, at: p.at, table: a, n: n as u32, words, pairs: [(0, 0); 3] }
+                    });
+                    g.pairs[(r - 0x207) as usize] = (pairs[2 * k], pairs[2 * k + 1]);
+                }
+            }
+            if let Some(g) = group {
+                regs.group_src = g;
             }
             None
         }

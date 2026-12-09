@@ -701,6 +701,36 @@ fn dispatch_local(regs: &Regs) -> [u32; 3] {
     [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1))
 }
 
+/// A dispatch's group out of the GPU's range (`exec::group_ok`): noted, the first 16, with the
+/// packet that set its group registers last and the table it loaded them from as guest memory
+/// holds it now (`pm4::GroupSrc`); the executor refuses the dispatch.
+fn group_note(regs: &Regs, prog: Option<u64>, local: [u32; 3], site: &str) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let g = regs.group_src;
+    let code = (regs.get(Space::Sh, 0x20C) as u64) << 8 | (regs.get(Space::Sh, 0x20D) as u64 & 0xFF) << 40;
+    let table_now = if g.table != 0 {
+        let mut now = [0u32; 16];
+        let k = (2 * g.n as usize).min(16);
+        if Guest.read(g.table, &mut now[..k]) { format!("{:x?}", &now[..k]) } else { "not readable".to_string() }
+    } else {
+        "none".to_string()
+    };
+    crate::warn!(
+        "native exec: a dispatch of {} (code {code:#x}) with a group of {local:?}, more than the GPU runs, met by the {site}: refused; its group registers set last by op {:#x} at dword {} ({} words or pairs, payload {:x?}; the group's pairs as read {:x?}; their table {:#x} holds now {table_now}); RSRC2 {:#x}",
+        prog.map_or("a program".to_string(), |h| format!("program {h:016x}")),
+        g.op,
+        g.at,
+        g.n,
+        g.words,
+        g.pairs,
+        g.table,
+        regs.get(Space::Sh, 0x213)
+    );
+}
+
 /// `DS_NATIVE_WALK_LIST=0`: the walk decodes every submission itself, takes the records the
 /// pre-walk wrote command by command and makes each draw's plan, as before 2026-11-30 night.
 /// Otherwise the records' pre-walk hands the walk each submission as a list of decoded commands
@@ -1873,6 +1903,12 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                 super::images::views_used(used);
             }
             let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone(), run: 0, member: None });
+            if kind == 0 && matches!(cmd, Some(Command::Dispatch { .. } | Command::DispatchIndirect { .. })) {
+                let l = dispatch_local(regs);
+                if !super::exec::group_ok(l) {
+                    group_note(regs, Some(prog.hash), l, "walk");
+                }
+            }
             match (kind, &r, cmd) {
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Direct(*groups), *initiator),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Indirect(*a), *initiator),
@@ -2347,7 +2383,7 @@ fn branch_note(st: &mut State, regs: &Regs, ds: &DrawState, at: u64, a: &[u32]) 
             "unreadable".to_string()
         } else {
             let words: &[u32] = unsafe { std::slice::from_raw_parts(b as *const u32, n as usize) };
-            let mut r = Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver };
+            let mut r = Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver, group_src: regs.group_src };
             let mut d = *ds;
             let (mut disp, mut draws, mut calls, mut other) = (0u32, 0u32, 0u32, 0u32);
             let mut progs: Vec<String> = Vec::new();
@@ -3483,7 +3519,11 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                             Command::DispatchIndirect { addr, initiator } => (::native::exec::Groups::Indirect(addr), initiator),
                             _ => unreachable!(),
                         };
-                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local: dispatch_local(&regs), rsrc2: regs.get(Space::Sh, 0x213) });
+                        let local = dispatch_local(&regs);
+                        if !super::exec::group_ok(local) {
+                            group_note(&regs, None, local, "pre-walk");
+                        }
+                        ps.list.push(PreCmd::Dispatch { stage, groups, initiator, local, rsrc2: regs.get(Space::Sh, 0x213) });
                         if ps.list.len() >= PRE_CHUNK {
                             pre_send(ps, false);
                         }
@@ -3502,7 +3542,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                             continue;
                         }
                         if stages.iter().any(|s| matches!(s, PreStage::Raw { .. })) {
-                            let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver });
+                            let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver, group_src: regs.group_src });
                             ps.list.push(PreCmd::DrawRaw { stages, regs: copy, ds, cmd: c });
                         } else {
                             // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and

@@ -28,6 +28,7 @@ pub mod tex;
 pub mod prep;
 pub mod libprep;
 pub mod watch;
+pub mod hold;
 
 /// Native runs on its own (NATIVE-DESIGN.md 7o; the user's direction of 2026-12-04 night): alone
 /// mode drawing every frame with its own textures (`tex::on`), so from the game's commands to the

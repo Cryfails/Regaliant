@@ -1085,9 +1085,8 @@ pub const MAX_ASKS: usize = 16;
 pub const READ_BACK_MAX: u64 = 1 << 20;
 /// The words of the SGPR block a uniform binding holds (`translate::SGPR_UBO_MAX_DWORDS`).
 const SGPR_BLOCK_MAX: u32 = tr::SGPR_UBO_MAX_DWORDS;
-/// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned).
-const SGPR_RING_BYTES: u64 = 16 << 20;
-const SGPR_ALIGN: u64 = 256;
+// The per-frame ring the SGPR blocks are copied into (one block per dispatch, 256-byte aligned): `sgprring.rs`.
+use super::sgprring::{SGPR_RING_BYTES, SGPR_WINDOW_BYTES};
 /// The loop watchdog's scratch buffer: one slot of `WATCHDOG_SLOT_BYTES` for each dispatch of a program with a loop
 /// (the translation's record is `WATCHDOG_DWORDS` dwords at the start of its slot; the slot's offset is aligned to
 /// what a storage-buffer offset may be, at most 256 bytes by the Vulkan limits).
@@ -3401,6 +3400,10 @@ impl VkGpu {
         }
         // Addressable and a storage buffer: the descriptor check (`resolve.rs`) zeroes words of a block through its address.
         let c = crate::gpu::vk::ctx();
+        // A device that cannot bind the block window is stopped by name here, once, never given a clipped window.
+        if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_refusal()) {
+            return Err(name);
+        }
         let (buffer, memory, _) = c
             .device_buffer_addressed(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
             .map_err(|_| refusal::SGPR_RING_FULL)?;
@@ -3447,10 +3450,7 @@ impl CsGpu for VkGpu {
     fn upload(&mut self, cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let buffer = self.ring()?;
         let bytes = words.len() as u64 * 4;
-        let at = self.at.next_multiple_of(SGPR_ALIGN);
-        if at + bytes > SGPR_RING_BYTES || bytes > 65536 {
-            return Err(refusal::SGPR_RING_FULL);
-        }
+        let at = super::sgprring::place(self.at, bytes, SGPR_RING_BYTES, Some(SGPR_WINDOW_BYTES))?;
         let c = crate::gpu::vk::ctx();
         unsafe {
             let data = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
@@ -3581,16 +3581,16 @@ impl CsGpu for VkGpu {
     fn upload_resolved(&mut self, _cb: vk::CommandBuffer, words: &[u32]) -> Result<(vk::Buffer, u64), &'static str> {
         let c = crate::gpu::vk::ctx();
         if self.host_ring.is_none() {
+            if let Some(name) = crate::gpu::offer::current().and_then(|o| o.sgpr_window_refusal()) {
+                return Err(name);
+            }
             // Addressable (the kernel writes the block through its address), uniform and storage like the device ring.
             let (b, m, p) = c.host_buffer(SGPR_RING_BYTES, vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|_| refusal::SGPR_RING_FULL)?;
             self.host_ring = Some((b, m, HostMap(p)));
         }
         let (buffer, _, map) = self.host_ring.as_ref().expect("made above");
         let bytes = words.len() as u64 * 4;
-        let at = self.host_at.next_multiple_of(SGPR_ALIGN);
-        if at + bytes > SGPR_RING_BYTES {
-            return Err(refusal::SGPR_RING_FULL);
-        }
+        let at = super::sgprring::place(self.host_at, bytes, SGPR_RING_BYTES, None)?;
         // SAFETY: `[at, at + bytes)` is inside the mapping (checked above) and no earlier block of the frame overlaps it.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), map.0.add(at as usize), bytes as usize) };
         self.host_at = at + bytes;

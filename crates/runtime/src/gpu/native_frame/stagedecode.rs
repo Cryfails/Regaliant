@@ -248,7 +248,6 @@ pub struct DeviceFacts {
     pub bary_gs: bool,
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
-    pub max_push: u32,
 }
 
 impl DeviceFacts {
@@ -262,7 +261,6 @@ impl DeviceFacts {
                 bary_gs: c.bary_gs,
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
-                max_push: c.max_push,
             },
             None => DeviceFacts::default(),
         }
@@ -449,10 +447,16 @@ impl NativeStage {
     }
 }
 
-/// Whether the descriptors of these stages fit a push layout: the engine's switch and the device's limit
-/// (`maxPushDescriptors`, VkPhysicalDevicePushDescriptorPropertiesKHR).
+/// Whether the descriptors of these stages fit a push layout: the engine's switch and the one push rule
+/// (`setpool::push_layout`: at most the 32 `maxPushDescriptors` that VK_KHR_push_descriptor guarantees, the same rule the
+/// compute store applies, and no device value: a layout stored on one device is the layout on every device).
 pub fn push_fits(outs: &[&Output]) -> bool {
-    OPTIONS.push_descriptors && outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>() <= DeviceFacts::of_device().max_push
+    push_fits_total(outs.iter().map(|o| layout::descriptor_total(o, false)).sum::<u32>())
+}
+
+/// [`push_fits`] over the stages' descriptor total.
+pub(crate) fn push_fits_total(total: u32) -> bool {
+    OPTIONS.push_descriptors && super::setpool::push_layout(total)
 }
 
 /// The image resources (a bit each) that depth-comparison sampling instructions use: only for them does the

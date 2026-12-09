@@ -493,3 +493,44 @@ fn optional_features_blend_and_stage_stores_follow_the_report() {
     assert_eq!(offer(Report::nothing()).stage_stores_refusal(false, true, true), Some("stage_stores_not_offered"));
     assert_eq!(offer(Report::nothing()).stage_stores_refusal(false, false, true), None);
 }
+
+/// maxUniformBufferRange against the SGPR block window (64 KiB): a device below it stops compute by name (`Offer::sgpr_window_refusal`,
+/// made when the ring is made), at every value around the edge; the start itself (`lacks`) is not stopped by it.
+#[test]
+fn a_made_up_report_of_16384_uniform_range_stops_compute_by_name() {
+    assert_eq!(SGPR_WINDOW_BYTES, 65536);
+    for (range, stops) in [(0, true), (16384, true), (32768, true), (65535, true), (65536, false), (65537, false), (1 << 27, false), (u32::MAX, false)] {
+        let mut r = Report::everything();
+        r.limits.max_uniform_buffer_range = range;
+        let o = offer(r);
+        assert_eq!(o.sgpr_window_refusal(), stops.then_some("uniform_range_below_sgpr_window"), "{range}");
+        assert!(o.lacks().is_empty(), "{range}: the start is not stopped by the window");
+    }
+    // The smallest report Vulkan allows (the limits table's minimum, 16384) stops compute; both reference devices bind the window.
+    assert_eq!(offer(Report::nothing()).report.limits.max_uniform_buffer_range, 16384);
+    assert_eq!(offer(Report::nothing()).sgpr_window_refusal(), Some(UNIFORM_RANGE_BELOW_SGPR_WINDOW));
+    assert_eq!(UNIFORM_RANGE_BELOW_SGPR_WINDOW, "uniform_range_below_sgpr_window");
+    // Must change nothing: a device that offers the window has no refusal.
+    for r in [Report::everything(), device_a(), device_b()] {
+        assert_eq!(offer(r).sgpr_window_refusal(), None);
+    }
+}
+
+/// maxPushDescriptors: the store's push layout relies on the extension's minimum of 32 only. A device that reports at least 32
+/// (32 and 256 here) is not stopped; one below it is stopped by name; where the extension is not offered the extension's own name
+/// is the stop and the limit adds none.
+#[test]
+fn a_device_reporting_fewer_than_32_push_descriptors_is_stopped_by_name() {
+    for (max, below) in [(0, true), (1, true), (31, true), (32, false), (33, false), (256, false)] {
+        let mut r = Report::everything();
+        r.limits.max_push_descriptors = max;
+        let o = offer(r);
+        assert_eq!(o.push_descriptors_below_guarantee(), below, "{max}");
+        assert_eq!(o.lacks(), if below { vec!["maxPushDescriptors of 32"] } else { Vec::<&str>::new() }, "{max}");
+    }
+    let lacks = offer(Report::nothing()).lacks();
+    assert!(lacks.contains(&"VK_KHR_push_descriptor") && !lacks.contains(&"maxPushDescriptors of 32"), "{lacks:?}");
+    for r in [device_a(), device_b()] {
+        assert!(offer(r).lacks().is_empty());
+    }
+}

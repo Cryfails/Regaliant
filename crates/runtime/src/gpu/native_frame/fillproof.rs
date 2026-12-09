@@ -356,4 +356,60 @@ mod tests {
         }
         assert_eq!(go(&v, RSRC2, [16, 1, 1], [64, 1, 1], true), why::FLOAT_WORD);
     }
+    /// R16 (rows proof 123, 126): the program and launch refusals the other tests do not reach. V# word 1 bit 31 is SWIZZLE_ENABLE and
+    /// bit 30 CACHE_SWIZZLE (Mesa `gfx10-rsrc.json` SQ_BUF_RSRC_WORD1), word 3 bit 23 ADD_TID_ENABLE and bits 29:28 OOB_SELECT (RDNA2 ISA
+    /// 8.1 Tables 35 and 37; `Vsharp::decode`). Cost: none per frame beyond the dispatch's own checks (a few comparisons of the descriptor words).
+    #[test]
+    fn r16_every_other_refusal_of_the_fill_proof_is_named() {
+        // Program: an op with no rule, a modifier, a second store, a store form with no rule, a descriptor that is not user data.
+        let mut w = kernel(6);
+        w.insert(0, op(VOP1, "v_not_b32") << 9 | 0x7E00_0000);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), UNLISTED);
+        let mut w = lshl_add(4, 8, 128 + 6, 256);
+        w[0] |= 1 << 15;
+        for k in 0..4 {
+            w.extend(vop1_mov(k, 4 + k));
+        }
+        w.extend(store("buffer_store_format_xyzw", 4, 0, 0));
+        w.push(ENDPGM);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), MODIFIERS);
+        let mut w = kernel(6);
+        w.pop();
+        w.extend(store("buffer_store_format_xyzw", 4, 0, 0));
+        w.push(ENDPGM);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), ONE_STORE);
+        let mut w = lshl_add(4, 8, 128 + 6, 256);
+        for k in 0..4 {
+            w.extend(vop1_mov(k, 4 + k));
+        }
+        w.extend(store("buffer_store_format_d16_x", 4, 0, 0));
+        w.push(ENDPGM);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), STORE_FORM);
+        let mut w = lshl_add(4, 8, 128 + 6, 256);
+        for k in 0..4 {
+            w.extend(vop1_mov(k, 4 + k));
+        }
+        w.extend(store("buffer_store_format_xyzw", 4, 0, 8));
+        w.push(ENDPGM);
+        assert_eq!(prove(&insts(&w), 8).unwrap_err(), STORE_DESC);
+        // Launch and descriptor.
+        let s = prove(&insts(&kernel(6)), 8).unwrap();
+        let u = user(vsharp(0x10_0000_0000), [0; 4]);
+        let go = |u: &[u32], g: [u32; 3]| dispatch_fill(&s, u, RSRC2, g, [64, 1, 1], true).unwrap_err();
+        assert_eq!(go(&u[..6], [16, 1, 1]), why::USER_SHORT);
+        let mut v = u.clone();
+        v[3] = 0xFAC | (1 << 12) | (1 << 28);
+        assert_eq!(go(&v, [16, 1, 1]), why::FORMAT, "an 8-bit component is not a 32-bit word");
+        for (word, bit) in [(1usize, 31u32), (1, 30), (3, 23)] {
+            let mut v = u.clone();
+            v[word] |= 1 << bit;
+            assert_eq!(go(&v, [16, 1, 1]), why::ADDRESSING, "word {word} bit {bit}");
+        }
+        for sel in [2u32, 3] {
+            let mut v = u.clone();
+            v[3] = (v[3] & !(3 << 28)) | (sel << 28);
+            assert_eq!(go(&v, [16, 1, 1]), why::UNCHECKED, "OOB_SELECT {sel}");
+        }
+        assert_eq!(go(&u, [0, 1, 1]), why::EMPTY);
+    }
 }

@@ -89,6 +89,7 @@ def main():
     saves_all = set()
     frames_of = collections.defaultdict(list)
 
+    held = []                                                 # in-force lines, filtered below once every file of a save is read
     files = sorted(f for f in os.listdir(a.raw) if f.endswith(".tsv"))
     for fn in files:
         tag = fn[:-4]
@@ -111,8 +112,7 @@ def main():
                 e = by_addr[(p[1], p[2], int(p[3], 16))]
                 e[0] += int(p[4]); e[1].add(save)
             elif t == "I":
-                e = inforce[(int(p[1]), int(p[2], 16), int(p[3], 16))]
-                e[0] += int(p[4]); e[1] += int(p[5]); e[2].add(save)
+                held.append((save, int(p[1]), int(p[2], 16), int(p[3], 16), int(p[4]), int(p[5])))
             elif t == "IO":
                 e = inforce_over[(int(p[1]), int(p[2], 16))]
                 e[0] += int(p[3]); e[1] += int(p[4]); e[2].add(save)
@@ -157,6 +157,19 @@ def main():
 
     # packets.tsv
     names = {0x1000: "HEADER"}
+    # In-force values. The frame-start register file the reader starts from is the old core's whole file, zero where
+    # nothing set a register, so a value of 0 in force proves nothing by itself: a zero is credited only when a SET packet of
+    # the same save wrote that register to 0 (what CLEAR_STATE leaves in a register is not stated by a primary source here, so a
+    # zero it implies is not credited). A non-zero value in force was set by a packet of this or an earlier frame (the seed) or is
+    # one of the game's own Agc register defaults that CLEAR_STATE loads.
+    zero_written = set((save, sp, ad) for (sp, ad, v), (n, sv_) in regw.items() if v == 0 for save in sv_)
+    dropped_zero = 0
+    for save, sp, ad, v, d, c in held:
+        if v == 0 and (save, sp, ad) not in zero_written:
+            dropped_zero += d + c
+            continue
+        e = inforce[(sp, ad, v)]
+        e[0] += d; e[1] += c; e[2].add(save)
     rows = []
     for (o, f, v), (n, s) in sorted(packets.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2]).zfill(12))):
         rows.append(("0x%X" % o, names.get(o, ""), f, v, n, sv(s)))
@@ -286,6 +299,7 @@ def main():
     lines += ["", "Map problems (blocks the save could not give): " + (", ".join("%s x%d" % kv for kv in sorted(probs.items())) or "none"), ""]
     lines += ["Field layouts: registers public/mesa-registers/gfx103.json (%d register types), descriptors public/mesa-rsrc/gfx10-rsrc.json. Packet fields: PAL pm4 headers, quoted in the tool's FIELDS table." % len(regtypes), ""]
     lines += ["Not read or not decided:",
+              "- A register value of 0 in force counts only when a SET packet of the same save wrote that register to 0, ; the old core's frame-start register file is zero where nothing set a register, so a seeded zero proves nothing (%d command-register credits dropped for that)." % dropped_zero,
               "- Packet scan reads buffers as saved: a packet a COND_EXEC would skip, or one behind a REWIND, is counted as written; words after a chained indirect buffer are not read (counted above).",
               "- Register values loaded by LOAD_*_REG packets (title layout: pairs in memory) are counted only through the in-force table (value in force at draws and dispatches), not as writes.",
               "- A resolved descriptor whose words are all zero is listed under not_read as `*_all_zero_words`: the stage decode places an all-zero descriptor for one a shader of the frame wrote (gpu-written, not resolvable on CPU) and a real all-zero descriptor is the same words.",

@@ -4319,16 +4319,15 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let add_tid = k.mask(at_, 1)?;
             let ob = k.shr(w3, 28)?;
             let oob = k.mask(ob, 3)?;
-            let sw = k.shr(w1, 30)?;
+            // SWIZZLE_ENABLE is word 1 bit 31 (RDNA2 ISA 8.1.8, Table 37); bit 30, CACHE_SWIZZLE, "Optionally, swizzle texture cache TC L0 cache
+            // banks" (the same table): a cache-bank choice that changes no address and no data, so it is read and not used.
+            let sw = k.shr(w1, 31)?;
             let z = k.c(0);
             let one = k.c(1);
             let r_tid = k.ne(add_tid, z)?;
             let r_sw = k.ne(sw, z)?;
-            let raw = k.eq(oob, c3)?;
             let strided = k.ne(stride, z)?;
-            let r_raw = k.and(raw, strided)?;
             let refused = k.or(r_tid, r_sw)?;
-            let refused = k.or(refused, r_raw)?;
             k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
             // The spec the stored program was made for (the raw form is (0, 0)).
             let formatted = k.mask(flags, 1)?;
@@ -4366,8 +4365,12 @@ fn build_desc_resolve() -> Rr<Vec<u32>> {
             let st64 = k.b.u_convert(k.u64t, None, stride)?;
             let nr64 = k.b.u_convert(k.u64t, None, w2)?;
             let prod = k.b.i_mul(k.u64t, None, nr64, st64)?;
+            // NumRecords is in bytes when the stride is 0 or the surface is not swizzled (ISA Table 33; a swizzled one is refused above), so
+            // under OOB_SELECT 3 (raw: `offset + payload > NumRecords`, Table 35) it is bytes whatever the stride (`Vsharp::extent`).
             let zs = k.eq(stride, z)?;
-            let extent = k.b.select(k.u64t, None, zs, nr64, prod)?;
+            let raw = k.eq(oob, c3)?;
+            let bytes = k.or(zs, raw)?;
+            let extent = k.b.select(k.u64t, None, bytes, nr64, prod)?;
             let le1 = k.b.u_less_than_equal(k.bool_, None, oob, one)?;
             let lim_on = k.and(le1, strided)?;
             let none = k.c(u32::MAX);

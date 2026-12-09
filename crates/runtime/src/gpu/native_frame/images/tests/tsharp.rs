@@ -646,3 +646,234 @@ fn the_zero_texel_is_exact_only_for_an_uncompressed_four_component_format_and_a_
     assert!(prt_view_ok(&m(C::A, C::ZERO, C::B, C::R)), "a selector of zero or of an image component keeps the zero");
     assert!(!prt_view_ok(&m(C::R, C::G, C::B, C::ONE)), "a constant one is 1 whatever the memory holds");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Round R5 (coverage rows desc-*, fmt-*, tex-*, mem-*, proof-* of the T# decode): each test names the rows it exercises.
+// ---------------------------------------------------------------------------------------------
+
+/// A T# of the base word `w` with FORMAT (w1 bits 28:20) set to `id`.
+fn with_format(id: u32) -> [u32; 8] {
+    with(1, (good()[1] & !(0x1ff << 20)) | (id << 20))
+}
+
+/// desc-0158 (T# w2 bit 31 RESOURCE_LEVEL = 0): the census counts it by name, per frame, and nothing is refused for it. Both values
+/// of the bit decode the same; the counts are kept only when the census tool asked (`census_counts_on`), and restart each frame.
+#[test]
+fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
+    census_counts_on();
+    let mut s = NativeImages::new();
+    let (one, zero) = (good(), with_level(good(), 0));
+    assert_eq!(one[2] >> 31, 1);
+    assert_eq!(zero[2] >> 31, 0);
+    let named = |s: &NativeImages| s.census_names().into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(named(&s)[name::NOTED_T_RESOURCE_LEVEL_0], 0);
+    for w in [one, zero, zero, one, zero] {
+        assert!(s.survey_texture(&w, false, ImageUses::default()).is_empty(), "no refusal for either value of the bit");
+    }
+    // A refused T# is still a use of the T#: counted, and its own refusal is named as before.
+    assert_eq!(s.survey_texture(&with_level(with(6, 1 << 12), 0), false, ImageUses::default()), vec![name::TEXTURE_WORDS]);
+    let n = named(&s);
+    assert_eq!((n[name::NOTED_T_RESOURCE_LEVEL_0], n[name::NOTED_T_USES]), (4, 6));
+    // All of them were met outside a command (no `set_command` yet): one distinct command number, and the frame's text lists the commands.
+    assert_eq!(n[name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS], 1);
+    assert!(s.fill_notes().iter().any(|l| l.starts_with("t_resource_level_0 commands")));
+    s.set_command(77);
+    assert!(s.survey_texture(&zero, false, ImageUses::default()).is_empty());
+    assert_eq!(named(&s)[name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS], 2);
+    // The decode is the same for both values (what the title's pictures rest on): `resource_level_bit_does_not_change_the_decode`.
+    let (a, b) = (texture_spec(&one).unwrap(), texture_spec(&zero).unwrap());
+    assert_eq!((a.format, a.dim, a.levels, a.layers, a.t.width, a.t.height), (b.format, b.dim, b.levels, b.layers, b.t.width, b.t.height));
+}
+
+/// fmt-0002..fmt-0321 sampled and storage rows with `texture_format_unmapped`, tex-0002..tex-0159 file format codes, desc-0009 (id 0) and
+/// desc-0020 (the 9-bit ids neither Mesa's GFX10_FORMAT nor ISA Table 47 define): an id with no Vulkan format here is refused by name for a
+/// sampled view and for a storage view, never given a stand-in format.
+#[test]
+fn r5_a_format_id_without_a_vulkan_format_is_refused_by_name_for_sampled_and_storage_views() {
+    // The ids the rows name (102 ids; the storage rows add the sRGB and block formats, which refuse at the device: `image_create_failed`).
+    const NAMED: [u32; 102] = [
+        0, 3, 4, 9, 10, 16, 17, 25, 26, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 55, 58, 59, 67, 68, 72, 73, 74, 131, 134, 135,
+        136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 265, 266,
+        267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292,
+    ];
+    let undefined = (78..=127).chain([155]).chain(183..=264).chain(293..=511);
+    let mut n = 0;
+    for id in NAMED.iter().copied().chain(undefined) {
+        n += 1;
+        assert!(crate::gpu::images::vk_format(id as u16).is_none(), "format {id} has a Vulkan format");
+        let w = with_format(id);
+        assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_FORMAT, "sampled, format {id}");
+        let store = ImageUses { store: true, forms: envelope::F_STORE, ..Default::default() };
+        assert_eq!(texture_spec_view(&w, false, store, true).unwrap_err(), name::TEXTURE_FORMAT, "storage, format {id}");
+    }
+    assert_eq!(n, 102 + 352);
+    // Must change nothing: the formats the game uses still map (the title's T#s of `TITLE_ASSETS` decode to their Vulkan formats).
+    assert_eq!(texture_spec(&with_format(56)).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+    assert!(texture_spec(&with_format(169)).is_ok());
+}
+
+/// desc-0021 (w1 bit 29, above the FORMAT field), fmt-0416 (the same bit), desc-0029 (DST_SEL values 2 and 3 in any of the four selects).
+#[test]
+fn r5_format_bit_29_and_undefined_dst_sel_values_are_refused_by_name() {
+    let w = with(1, good()[1] | (1 << 29));
+    assert_eq!(unread_field(&w).map(|f| f.0), Some("format_bit29"));
+    assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_WORDS);
+    for pos in 0..4 {
+        for v in [2u32, 3] {
+            let dst = (good()[3] & !(0x7 << (3 * pos))) | (v << (3 * pos));
+            assert_eq!(texture_spec(&with(3, dst)).unwrap_err(), name::TEXTURE_DST_SEL, "select {pos} = {v}");
+        }
+        // The values the ISA defines (0 zero, 1 one, 4..7 X Y Z W) map in the same place.
+        for v in [0u32, 1, 4, 5, 6, 7] {
+            let dst = (good()[3] & !(0x7 << (3 * pos))) | (v << (3 * pos));
+            assert!(texture_spec(&with(3, dst)).is_ok(), "select {pos} = {v}");
+        }
+    }
+}
+
+/// desc-0031 (BASE_LEVEL > LAST_LEVEL, LAST_LEVEL >= the resource's levels, a chain longer than the size allows), mem-0122, proof-0171.
+#[test]
+fn r5_a_mip_range_outside_the_chain_is_refused_by_name() {
+    let r = |base: u32, last: u32, max_mip: u32| {
+        let mut w = good();
+        w[3] = (w[3] & !(0xff << 12)) | (base << 12) | (last << 16);
+        w[5] = max_mip << 4;
+        texture_spec(&w)
+    };
+    // 64 x 32: the size allows 7 levels.
+    assert!(r(0, 6, 6).is_ok() && r(2, 4, 6).is_ok() && r(3, 3, 0).is_ok());
+    assert_eq!(r(3, 2, 6).unwrap_err(), name::TEXTURE_MIPS, "base above last");
+    assert_eq!(r(0, 3, 1).unwrap_err(), name::TEXTURE_MIPS, "last at or past the resource's levels");
+    assert_eq!(r(0, 6, 7).unwrap_err(), name::TEXTURE_MIPS, "a chain of 8 levels in 64 texels");
+    assert_eq!(r(0, 7, 0).unwrap_err(), name::TEXTURE_MIPS, "no MAX_MIP: the view's last level is the chain, and 8 is too long");
+}
+
+/// desc-0032, desc-0049, mem-0069, mem-0073, mem-0076: T# types 8 (1D), 12 (1D array), 14 (2D MSAA) and 15 (2D MSAA array), whatever
+/// LAST_LEVEL holds (it is log2 of the sample count in an MSAA T#), are refused by name before the field is read; nothing is made for them.
+#[test]
+fn r5_one_d_and_msaa_types_are_refused_by_name_whatever_the_last_level_holds() {
+    for ty in [8u32, 12, 14, 15] {
+        for last in 0..16u32 {
+            let w = with(3, (good()[3] & !(0xf << 28) & !(0xf << 16)) | (ty << 28) | (last << 16));
+            assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_TYPE, "type {ty} last {last}");
+        }
+    }
+    // Must change nothing: types 9, 10, 11 and 13 are still the 2D, 3D, cube and 2D-array views.
+    for (ty, dim) in [(9u32, Dim::D2), (13, Dim::D2Array)] {
+        let mut w = with(3, (good()[3] & !(0xf << 28)) | (ty << 28));
+        w[4] = 1;
+        assert_eq!(texture_spec(&w).unwrap().dim, dim);
+    }
+}
+
+/// desc-0042, desc-0048, a 3D T# is a volume only in the 64 KiB S mode (9), one level, base level 0, no block format.
+#[test]
+fn r5_a_3d_t_sharp_is_refused_by_name_unless_it_is_the_modelled_volume() {
+    let vol = volume_of(0x1000_0000, (8, 8, 8), 56);
+    assert_eq!(texture_spec(&vol).unwrap().dim, Dim::D3);
+    for mode in (0..32u32).filter(|m| *m != 9) {
+        let mut w = vol;
+        w[3] = (w[3] & !(0x1f << 20)) | (mode << 20);
+        assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_3D_MODE, "mode {mode}");
+    }
+    let mut mips = vol;
+    mips[5] = 1 << 4;
+    assert_eq!(texture_spec(&mips).unwrap_err(), name::TEXTURE_3D_MIPS, "MAX_MIP 1");
+    let mut base = vol;
+    base[3] |= 1 << 12;
+    base[3] |= 1 << 16;
+    assert_eq!(texture_spec(&base).unwrap_err(), name::TEXTURE_3D_MIPS, "BASE_LEVEL 1");
+    let mut last = vol;
+    last[3] |= 1 << 16;
+    assert_eq!(texture_spec(&last).unwrap_err(), name::TEXTURE_3D_MIPS, "LAST_LEVEL 1");
+    assert_eq!(texture_spec(&volume_of(0x1000_0000, (8, 8, 8), 169)).unwrap_err(), name::TEXTURE_3D_MIPS, "block format");
+}
+
+/// desc-0052, 0053, 0055, 0057, 0059, 0065, 0066: every bit of the T# gaps and unread fields refuses by the field's name (w4 bit 13
+/// PITCH_MSB, w4 bits 15:14 and 31:29, w5 bits 3:0 ARRAY_PITCH, w5 bits 19:8 MIN_LOD_WARN, w5 bits 30:27, w5 bit 31 BIG_PAGE).
+/// desc-0072: w6 bits 31:15 and w7 refuse while COMPRESSION_EN is clear. desc-0077: with COMPRESSION_EN set the DCC fields of w6 bits
+/// 23:15 and all of w7 are read (the ISA's Table 45 names them), and w6 bits 14:10 refuse either way.
+#[test]
+fn r5_every_unread_t_sharp_bit_refuses_by_the_name_of_its_field() {
+    let n = |i: usize, bit: u32| unread_field(&with(i, 1 << bit)).map(|f| f.0);
+    assert_eq!(n(4, 13), Some("w4_gap"));
+    for b in [14, 15] {
+        assert_eq!(n(4, b), Some("w4_gap"), "w4 bit {b}");
+    }
+    for b in 29..32 {
+        assert_eq!(n(4, b), Some("w4_upper"), "w4 bit {b}");
+    }
+    for b in 0..4 {
+        assert_eq!(n(5, b), Some("array_pitch"), "w5 bit {b}");
+    }
+    for b in (8..20).chain(27..32) {
+        assert_eq!(n(5, b), Some("w5_upper"), "w5 bit {b}");
+        assert_eq!(texture_spec(&with(5, 1 << b)).unwrap_err(), name::TEXTURE_WORDS);
+    }
+    // Without COMPRESSION_EN: w6 bits 10..=31 (21 is the enable itself) and every bit of w7.
+    for b in (10..32).filter(|b| *b != 21) {
+        assert_eq!(n(6, b), Some("w6"), "w6 bit {b}");
+    }
+    for b in 0..32 {
+        assert_eq!(n(7, b), Some("w7"), "w7 bit {b}");
+    }
+    // With COMPRESSION_EN: bits 31:15 of w6 and all of w7 are the DCC fields and are read; w6 bits 14:10 still refuse.
+    let dcc = |i: usize, bit: u32| {
+        let mut w = good();
+        w[6] = DCC_ENABLE;
+        w[i] |= 1 << bit;
+        unread_field(&w).map(|f| f.0)
+    };
+    for b in (15..32).filter(|b| *b != 21) {
+        assert_eq!(dcc(6, b), None, "w6 bit {b} with compression");
+    }
+    for b in 0..32 {
+        assert_eq!(dcc(7, b), None, "w7 bit {b} with compression");
+    }
+    for b in 10..15 {
+        assert_eq!(dcc(6, b), Some("w6"), "w6 bit {b} with compression");
+    }
+}
+
+/// proof-0168, mem-0124, desc: a 2D T# read in the plain and the array form by one draw is refused by name
+/// (`a_2d_t_sharp_read_as_a_2d_array_is_a_one_layer_array` is the other half: each form alone maps).
+#[test]
+fn r5_a_2d_t_sharp_in_both_forms_is_refused_by_name() {
+    let both = ImageUses { sample: true, array_form: true, plain_form: true, ..Default::default() };
+    for storage in [false, true] {
+        assert_eq!(texture_spec_view(&good(), false, both, storage).unwrap_err(), name::IMAGE_VIEW_FORMS_DIFFER, "storage {storage}");
+    }
+}
+
+/// desc-0003 (BASE_ADDRESS 0), desc-0023, desc-0025, desc-0026 (w2 gap bits 13:12, 29:28, 30), desc-0044 (BC_SWIZZLE any nonzero value, 1..7),
+/// desc-0061, desc-0062, desc-0064 (w5 bits 23, 24, 26), desc-0069 (w6 bit 10, also with COMPRESSION_EN), desc-0070 (w6 bits 14:11).
+#[test]
+fn r5_each_gap_and_reserved_bit_refuses_by_its_own_name() {
+    assert_eq!(texture_spec(&with(0, 0)).unwrap_err(), name::TEXTURE_BASE);
+    let f = |i: usize, bit: u32| unread_field(&with(i, good()[i] | (1 << bit))).map(|x| x.0);
+    for b in [12, 13] {
+        assert_eq!(f(2, b), Some("width_hi_gap"), "w2 bit {b}");
+    }
+    for b in [28, 29] {
+        assert_eq!(f(2, b), Some("height_hi_gap"), "w2 bit {b}");
+    }
+    assert_eq!(f(2, 30), Some("w2_bit30"));
+    for v in 1..8u32 {
+        assert_eq!(unread_field(&with(3, good()[3] | (v << 25))).map(|x| x.0), Some("bc_swizzle"), "BC_SWIZZLE {v}");
+    }
+    for b in [23, 24, 26] {
+        assert_eq!(f(5, b), Some("w5_upper"), "w5 bit {b}");
+    }
+    // w6 bit 10 and 14:11, with and without the compression enable.
+    for dcc in [0, DCC_ENABLE] {
+        for b in 10..15 {
+            let mut w = good();
+            w[6] = dcc | (1 << b);
+            assert_eq!(unread_field(&w).map(|x| x.0), Some("w6"), "w6 bit {b} dcc {dcc:#x}");
+            assert_eq!(texture_spec(&w).unwrap_err(), name::TEXTURE_WORDS);
+        }
+    }
+    // Must change nothing: the bits the decode reads (the counter bank, perf_mod, LOD_HDW_CNT_EN) stay accepted.
+    assert!(texture_spec(&with(6, 0x3ff)).is_ok());
+    assert!(texture_spec(&with(5, (7 << 20) | (1 << 25))).is_ok());
+}

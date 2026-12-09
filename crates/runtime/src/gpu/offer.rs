@@ -52,7 +52,7 @@ features! {
     // extension features (false where the extension is not offered)
     maximal_reconvergence, subgroup_uniform_control_flow, shader_object, extended_dynamic_state, extended_dynamic_state2,
     eds3_polygon_mode, eds3_rasterization_samples, eds3_sample_mask, eds3_alpha_to_coverage_enable, eds3_color_blend_enable,
-    eds3_color_blend_equation, eds3_color_write_mask, vertex_input_dynamic_state,
+    eds3_color_blend_equation, eds3_color_write_mask, vertex_input_dynamic_state, fragment_shader_barycentric,
 }
 
 /// The limits and properties the engine reads (VkPhysicalDeviceLimits, Vulkan11 and Vulkan13 properties).
@@ -77,6 +77,9 @@ pub struct Limits {
     pub subgroup_size: u32,
     pub subgroup_supported_stages: vk::ShaderStageFlags,
     pub subgroup_supported_operations: vk::SubgroupFeatureFlags,
+    /// `subgroupQuadOperationsInAllStages` (`VkPhysicalDeviceSubgroupProperties::quadOperationsInAllStages`): whether quad group
+    /// operations are available in all stages, or restricted to fragment and compute.
+    pub subgroup_quad_operations_in_all_stages: bool,
     /// VkPhysicalDeviceVulkan13Properties: the sizes a pipeline can require and the stages it can require one for.
     pub min_subgroup_size: u32,
     pub max_subgroup_size: u32,
@@ -157,6 +160,7 @@ impl Report {
                     | vk::SubgroupFeatureFlags::CLUSTERED
                     | vk::SubgroupFeatureFlags::QUAD
                     | vk::SubgroupFeatureFlags::from_raw(SUBGROUP_PARTITIONED_NV),
+                subgroup_quad_operations_in_all_stages: true,
                 min_subgroup_size: 32,
                 max_subgroup_size: 32,
                 required_subgroup_size_stages: stages,
@@ -197,6 +201,7 @@ impl Report {
                 subgroup_size: 0,
                 subgroup_supported_stages: vk::ShaderStageFlags::empty(),
                 subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
+                subgroup_quad_operations_in_all_stages: false,
                 min_subgroup_size: 0,
                 max_subgroup_size: 0,
                 required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
@@ -253,6 +258,7 @@ impl Report {
             let mut eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
             let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
             let mut vid = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
+            let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
             if has("VK_KHR_shader_maximal_reconvergence") {
                 f2 = f2.push_next(&mut mr);
@@ -274,6 +280,9 @@ impl Report {
             }
             if has("VK_EXT_vertex_input_dynamic_state") {
                 f2 = f2.push_next(&mut vid);
+            }
+            if has("VK_KHR_fragment_shader_barycentric") {
+                f2 = f2.push_next(&mut bary);
             }
             instance.get_physical_device_features2(pdev, &mut f2);
             let b = |x: vk::Bool32| x != 0;
@@ -334,6 +343,7 @@ impl Report {
                 eds3_color_blend_equation: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_color_blend_equation),
                 eds3_color_write_mask: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_color_write_mask),
                 vertex_input_dynamic_state: has("VK_EXT_vertex_input_dynamic_state") && b(vid.vertex_input_dynamic_state),
+                fragment_shader_barycentric: has("VK_KHR_fragment_shader_barycentric") && b(bary.fragment_shader_barycentric),
             };
             let limits = Limits {
                 max_image_dimension_2d: l.max_image_dimension2_d,
@@ -354,6 +364,7 @@ impl Report {
                 subgroup_size: p11.subgroup_size,
                 subgroup_supported_stages: p11.subgroup_supported_stages,
                 subgroup_supported_operations: p11.subgroup_supported_operations,
+                subgroup_quad_operations_in_all_stages: b(p11.subgroup_quad_operations_in_all_stages),
                 min_subgroup_size: p13.min_subgroup_size,
                 max_subgroup_size: p13.max_subgroup_size,
                 required_subgroup_size_stages: p13.required_subgroup_size_stages,
@@ -397,17 +408,43 @@ impl std::fmt::Display for Missing {
 
 type Rule = (u32, &'static str, fn(&Report) -> bool);
 
-/// The device feature or extension each SPIR-V capability the engine's modules declare needs, from the Vulkan specification's
-/// "Vulkan Environment for SPIR-V" appendix, Capabilities (docs.vulkan.org/spec/latest/appendices/spirvenv.html): ClipDistance is
-/// `VkPhysicalDeviceFeatures::shaderClipDistance`, Geometry `geometryShader`, DrawParameters `shaderDrawParameters`, Int64
-/// `shaderInt64`, Int8 `shaderInt8`, StorageBuffer8BitAccess `storageBuffer8BitAccess`, ImageGatherExtended
-/// `shaderImageGatherExtended`, StorageImageRead/WriteWithoutFormat `shaderStorageImageRead/WriteWithoutFormat` (or Vulkan 1.3),
-/// SampledCubeArray and ImageCubeArray `imageCubeArray`, PhysicalStorageBufferAddresses `bufferDeviceAddress`,
-/// RuntimeDescriptorArray `runtimeDescriptorArray`, SampledImageArrayNonUniformIndexing, StorageImageArrayNonUniformIndexing,
-/// UniformTexelBufferArrayNonUniformIndexing and StorageTexelBufferArrayNonUniformIndexing their `shader...ArrayNonUniformIndexing`
-/// features, StorageImageArrayDynamicIndexing `shaderStorageImageArrayDynamicIndexing`, StencilExportEXT the extension
-/// VK_EXT_shader_stencil_export; Sampled1D, Image1D, SampledBuffer, ImageBuffer and ImageQuery are Vulkan 1.0. A capability not in
-/// this table needs no device fact the engine reads (the subgroup ones are in [`SUBGROUP_RULES`]).
+/// The device fact each SPIR-V capability the engine's modules declare needs. Primary source: the Vulkan specification's
+/// "Vulkan Environment for SPIR-V" appendix, Capabilities, whose table is generated from the `spirvcapabilities` entries of the
+/// Vulkan registry (`vk.xml`; the table's rows read here are quoted below by their `enable` entries, checked against the registry
+/// text, not a summary). The appendix says: "The application must not use any of these capabilities in SPIR-V passed to
+/// vkCreateShaderModule unless one of the following conditions is met for the VkDevice specified in the device parameter of
+/// vkCreateShaderModule: The corresponding field in the table is blank. Any corresponding Vulkan feature is enabled. Any
+/// corresponding Vulkan extension is enabled. Any corresponding Vulkan property is supported. The corresponding core version is
+/// supported (as returned by VkPhysicalDeviceProperties::apiVersion)." Each row below reads the feature the table names; the
+/// rows (registry `enable` entries):
+///
+/// - ClipDistance: VkPhysicalDeviceFeatures::shaderClipDistance. Geometry: geometryShader. Int64: shaderInt64.
+///   ImageGatherExtended: shaderImageGatherExtended. SampledCubeArray and ImageCubeArray: imageCubeArray.
+///   StorageImageArrayDynamicIndexing: shaderStorageImageArrayDynamicIndexing (all VkPhysicalDeviceFeatures).
+/// - Int8: VkPhysicalDeviceVulkan12Features::shaderInt8. StorageBuffer8BitAccess: storageBuffer8BitAccess.
+///   RuntimeDescriptorArray: runtimeDescriptorArray. SampledImageArrayNonUniformIndexing,
+///   StorageImageArrayNonUniformIndexing, UniformTexelBufferArrayNonUniformIndexing and
+///   StorageTexelBufferArrayNonUniformIndexing: their shader...ArrayNonUniformIndexing features (all Vulkan12Features).
+///   PhysicalStorageBufferAddresses: Vulkan12Features::bufferDeviceAddress.
+/// - DrawParameters: VkPhysicalDeviceVulkan11Features::shaderDrawParameters.
+/// - StorageImageReadWithoutFormat / StorageImageWriteWithoutFormat: VkPhysicalDeviceFeatures::
+///   shaderStorageImageReadWithoutFormat / shaderStorageImageWriteWithoutFormat, or the core version VK_VERSION_1_3 (the table's
+///   second entry; the use of the capability on a format is then bounded by that format's own features, checked where the image
+///   is bound, never here).
+/// - FragmentBarycentricKHR: VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR::fragmentShaderBarycentric (the extension
+///   being listed is not enough: the feature must be on).
+/// - StencilExportEXT: the extension VK_EXT_shader_stencil_export (no feature).
+/// - Sampled1D, Image1D, SampledBuffer, ImageBuffer, ImageQuery: the core version VK_VERSION_1_0.
+///
+/// Routes the table also lists and the report does not read stay refusals, never accepted: for DrawParameters the extension
+/// VK_KHR_shader_draw_parameters; for StorageImage*WithoutFormat the extension VK_KHR_format_feature_flags2; for
+/// PhysicalStorageBufferAddresses VkPhysicalDeviceBufferDeviceAddressFeaturesEXT::bufferDeviceAddress (VK_EXT_buffer_device_address);
+/// for FragmentBarycentricKHR the NV feature struct (VK_NV_fragment_shader_barycentric). The device is created without them.
+/// A capability the table lists that the engine's modules never declare has no row (Float16, Int16, Float64,
+/// SampleRateShading, MultiViewport, ...); one the table does not list at all must not be declared (the appendix: "The
+/// application must not pass a SPIR-V module containing any of the following to vkCreateShaderModule: any OpCapability not
+/// listed above, an unsupported capability, or a capability which corresponds to a Vulkan feature or extension which has not
+/// been enabled").
 const RULES: &[Rule] = &[
     (C::ClipDistance as u32, "ClipDistance", |r| r.features.shader_clip_distance),
     (C::Geometry as u32, "Geometry", |r| r.features.geometry_shader),
@@ -416,8 +453,8 @@ const RULES: &[Rule] = &[
     (C::Int8 as u32, "Int8", |r| r.features.shader_int8),
     (C::StorageBuffer8BitAccess as u32, "StorageBuffer8BitAccess", |r| r.features.storage_buffer8_bit_access),
     (C::ImageGatherExtended as u32, "ImageGatherExtended", |r| r.features.shader_image_gather_extended),
-    (C::StorageImageReadWithoutFormat as u32, "StorageImageReadWithoutFormat", |r| r.features.shader_storage_image_read_without_format),
-    (C::StorageImageWriteWithoutFormat as u32, "StorageImageWriteWithoutFormat", |r| r.features.shader_storage_image_write_without_format),
+    (C::StorageImageReadWithoutFormat as u32, "StorageImageReadWithoutFormat", |r| r.features.shader_storage_image_read_without_format || api_at_least(r, 1, 3)),
+    (C::StorageImageWriteWithoutFormat as u32, "StorageImageWriteWithoutFormat", |r| r.features.shader_storage_image_write_without_format || api_at_least(r, 1, 3)),
     (C::SampledCubeArray as u32, "SampledCubeArray", |r| r.features.image_cube_array),
     (C::ImageCubeArray as u32, "ImageCubeArray", |r| r.features.image_cube_array),
     (C::PhysicalStorageBufferAddresses as u32, "PhysicalStorageBufferAddresses", |r| r.features.buffer_device_address),
@@ -428,14 +465,30 @@ const RULES: &[Rule] = &[
     (C::StorageTexelBufferArrayNonUniformIndexing as u32, "StorageTexelBufferArrayNonUniformIndexing", |r| r.features.shader_storage_texel_buffer_array_non_uniform_indexing),
     (C::StorageImageArrayDynamicIndexing as u32, "StorageImageArrayDynamicIndexing", |r| r.features.shader_storage_image_array_dynamic_indexing),
     (C::StencilExportEXT as u32, "StencilExportEXT", |r| has_ext(r, "VK_EXT_shader_stencil_export")),
-    (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| has_ext(r, "VK_KHR_fragment_shader_barycentric")),
+    (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| r.features.fragment_shader_barycentric),
 ];
 
-/// The subgroup operation each GroupNonUniform capability needs (Vulkan specification, same appendix: GroupNonUniform
-/// `VK_SUBGROUP_FEATURE_BASIC_BIT`, Vote `VOTE`, Ballot `BALLOT`, Arithmetic `ARITHMETIC`, Shuffle `SHUFFLE`, ShuffleRelative
-/// `SHUFFLE_RELATIVE`, Clustered `CLUSTERED`, Quad `QUAD`; the partitioned one is VK_NV_shader_subgroup_partitioned's
-/// `VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV`), and the operations are offered only in the stages
-/// `VkPhysicalDeviceSubgroupProperties::supportedStages` lists.
+/// Whether the device's `apiVersion` is `major.minor` or later ("The corresponding core version is supported (as returned by
+/// VkPhysicalDeviceProperties::apiVersion)"; the variant and patch parts do not enter).
+fn api_at_least(r: &Report, major: u32, minor: u32) -> bool {
+    (vk::api_version_major(r.api_version), vk::api_version_minor(r.api_version)) >= (major, minor)
+}
+
+/// The subgroup operation each GroupNonUniform capability needs. Primary source: the same appendix table (registry `enable`
+/// entries): GroupNonUniform, GroupNonUniformVote, GroupNonUniformBallot, GroupNonUniformArithmetic, GroupNonUniformShuffle,
+/// GroupNonUniformShuffleRelative, GroupNonUniformClustered and GroupNonUniformQuad each need "VkPhysicalDeviceVulkan11Properties
+/// subgroupSupportedOperations" to hold VK_SUBGROUP_FEATURE_BASIC_BIT, VOTE, BALLOT, ARITHMETIC, SHUFFLE, SHUFFLE_RELATIVE,
+/// CLUSTERED and QUAD (the core version VK_VERSION_1_1). GroupNonUniformPartitionedEXT lists two routes: the feature
+/// VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT::shaderSubgroupPartitioned (VK_EXT_shader_subgroup_partitioned, not read:
+/// a refusal) and subgroupSupportedOperations holding VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV (VK_NV_shader_subgroup_partitioned),
+/// the one read here.
+///
+/// Where the operations may be used, from the specification's runtime SPIR-V valid usage: "Group operations with subgroup scope
+/// must not be used if the shader stage is not in subgroupSupportedStages" (VUID-RuntimeSpirv-None-06343; the property: "a
+/// bitfield of VkShaderStageFlagBits describing the shader stages that group operations with subgroup scope are supported in"),
+/// and "If subgroupQuadOperationsInAllStages is VK_FALSE, then quad subgroup operations must not be used except for in fragment
+/// and compute stages" (VUID-RuntimeSpirv-None-06342). The capability declared stands for the use of its operations: a module
+/// that declares one is held to the stage rules of its entry point.
 const SUBGROUP_RULES: &[(u32, &str, u32)] = &[
     (C::GroupNonUniform as u32, "GroupNonUniform", vk::SubgroupFeatureFlags::BASIC.as_raw()),
     (C::GroupNonUniformVote as u32, "GroupNonUniformVote", vk::SubgroupFeatureFlags::VOTE.as_raw()),
@@ -558,8 +611,15 @@ impl Offer {
     /// What a swapchain for the frame blit needs and the surface or its format does not offer, by name: the swapchain images are
     /// blitted into (`TRANSFER_DST`) and drawn on (`COLOR_ATTACHMENT`), so the surface's `supportedUsageFlags` must hold both;
     /// the composite alpha is OPAQUE, so `supportedCompositeAlpha` must hold it; the blit's destination format must have
-    /// `BLIT_DST` in its optimal tiling features. FIFO is not asked about: Vulkan requires every surface to support it
-    /// (VkPresentModeKHR: `VK_PRESENT_MODE_FIFO_KHR` is the only present mode required to be supported).
+    /// `BLIT_DST` in its optimal tiling features. FIFO is not asked about. Primary source, Vulkan specification, Window System
+    /// Integration, VkPresentModeKHR: "VK_PRESENT_MODE_FIFO_KHR specifies that the presentation engine waits for the next
+    /// vertical blanking period to update the current image ... This is the only value of presentMode that is required to be
+    /// supported." The usage and alpha tests read the surface's own capabilities, which hold for the mode the swapchain is made
+    /// with (VkSurfaceCapabilitiesKHR::supportedUsageFlags: "a bitmask of VkImageUsageFlagBits representing the ways the
+    /// application can use the presentable images of a swapchain created with VkPresentModeKHR set to
+    /// VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR or VK_PRESENT_MODE_FIFO_RELAXED_KHR
+    /// for the surface on the specified device. VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT must be included in the set"), so the mode
+    /// the swapchain takes (immediate or mailbox where listed, else FIFO) needs no second test.
     pub fn surface_lacks(usage: vk::ImageUsageFlags, composite: vk::CompositeAlphaFlagsKHR, format_features: vk::FormatFeatureFlags) -> Vec<&'static str> {
         [
             ("swapchain image usage TRANSFER_DST", usage.contains(vk::ImageUsageFlags::TRANSFER_DST)),
@@ -706,6 +766,13 @@ impl Offer {
                     return Some(Missing { name: Missing::SUBGROUP_OPERATION, what });
                 }
                 if stage.is_some_and(|s| !r.limits.subgroup_supported_stages.contains(s)) {
+                    return Some(Missing { name: Missing::SUBGROUP_STAGE, what });
+                }
+                // Quad operations: fragment and compute only, unless the device says all stages (VUID-RuntimeSpirv-None-06342).
+                if cap == C::GroupNonUniformQuad as u32
+                    && !r.limits.subgroup_quad_operations_in_all_stages
+                    && stage.is_some_and(|s| s != vk::ShaderStageFlags::FRAGMENT && s != vk::ShaderStageFlags::COMPUTE)
+                {
                     return Some(Missing { name: Missing::SUBGROUP_STAGE, what });
                 }
             }

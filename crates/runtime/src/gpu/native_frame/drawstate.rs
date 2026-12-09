@@ -1255,6 +1255,9 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Free, Need::Always, "ctx-0965", "PA_SC_BINNER_CNTL_0.FPOVS_PER_BATCH", 0x28C44, 1, 0x0, 19, 8),
     f!(Kind::Free, Need::Always, "ctx-0966", "PA_SC_BINNER_CNTL_0.OPTIMAL_BIN_SELECTION", 0x28C44, 1, 0x0, 27, 1),
     f!(Kind::Free, Need::Always, "ctx-0967", "PA_SC_BINNER_CNTL_0.FLUSH_ON_BINNING_TRANSITION", 0x28C44, 1, 0x0, 28, 1),
+    // BIN_MAPPING_MODE (bits 30:29): NONE 0 and RTA_INDEX 1 are binning by render target index (scheduling, taken); POPS 2 and the
+    // undefined 3 have bit 30 set and are refused: primitive ordered pixel shading has no Vulkan state here.
+    f!(Kind::Is(0), Need::Always, "ctx-0968", "PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE", 0x28C44, 1, 0x0, 30, 1),
     // PA_SC_BINNER_CNTL_1
     f!(Kind::Free, Need::Always, "ctx-0969", "PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT", 0x28C48, 1, 0x0, 0, 16),
     f!(Kind::Free, Need::Always, "ctx-0970", "PA_SC_BINNER_CNTL_1.MAX_PRIM_PER_BATCH", 0x28C48, 1, 0x0, 16, 16),

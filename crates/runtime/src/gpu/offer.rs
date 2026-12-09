@@ -1,0 +1,806 @@
+//! `DeviceOffer`: what the device reports, read once at device creation, and every decision the engine takes from it (owner G372,
+//! G375 b).
+//!
+//! The engine runs one translation and one set of rules on every device. A device fact enters only as what the device offers: its
+//! reported Vulkan features, extensions, properties and limits ([`Report`]). Nothing here reads, and no decision may read, a vendor
+//! id, a device id, a device name, a driver id or a driver version, or one program's hash (the name in [`Report::name`] is for the
+//! log line only). Every use of a fact has a named fallback or a named stop, and a test on a made-up report (`offer_tests.rs`).
+//!
+//! The translation modes (maximal reconvergence, float modes) are not here: the card-check round adds `modes()` on top of this
+//! report once the float-mode lane has merged.
+//!
+//! Cost: [`Report::query`] runs once at device creation (a few Vulkan queries). [`current`] is one `OnceLock` read. The module check
+//! ([`Offer::module_missing`]) reads the header of a SPIR-V module (a few dozen words) once per translation or shader object
+//! creation, never per draw or dispatch. The state checks ([`Offer::viewport_refusal`], [`Offer::sample_count_offered`]) are a few
+//! integer compares per draw.
+
+use ash::vk;
+use rspirv::spirv::Capability as C;
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+macro_rules! features {
+    ($($(#[$doc:meta])* $f:ident),* $(,)?) => {
+        /// Device features by their Vulkan names (snake case): the core 1.0 features, the 1.1, 1.2 and 1.3 feature structures and
+        /// the extension features the engine reads. A feature of an extension the device does not offer is false.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct Features { $($(#[$doc])* pub $f: bool,)* }
+        impl Features {
+            /// Every feature offered (`true`) or none (`false`): the made-up reports of the tests.
+            #[cfg(test)]
+            pub const fn all(v: bool) -> Self { Self { $($f: v,)* } }
+        }
+    };
+}
+
+features! {
+    // VkPhysicalDeviceFeatures
+    geometry_shader, independent_blend, dual_src_blend, logic_op, fill_mode_non_solid, depth_clamp, depth_bias_clamp, depth_bounds,
+    alpha_to_one, wide_lines, sampler_anisotropy, texture_compression_bc, image_cube_array, shader_int64, shader_clip_distance,
+    shader_image_gather_extended, shader_storage_image_read_without_format, shader_storage_image_write_without_format,
+    vertex_pipeline_stores_and_atomics, fragment_stores_and_atomics, multi_draw_indirect, sample_rate_shading, robust_buffer_access,
+    shader_storage_image_array_dynamic_indexing,
+    // VkPhysicalDeviceVulkan11Features
+    shader_draw_parameters,
+    // VkPhysicalDeviceVulkan12Features
+    timeline_semaphore, scalar_block_layout, shader_float16, shader_int8, storage_buffer8_bit_access,
+    uniform_and_storage_buffer8_bit_access, buffer_device_address, shader_sampled_image_array_non_uniform_indexing,
+    shader_storage_image_array_non_uniform_indexing, shader_uniform_texel_buffer_array_non_uniform_indexing,
+    shader_storage_texel_buffer_array_non_uniform_indexing, runtime_descriptor_array,
+    // VkPhysicalDeviceVulkan13Features
+    dynamic_rendering, synchronization2, maintenance4, pipeline_creation_cache_control, subgroup_size_control, compute_full_subgroups,
+    // extension features (false where the extension is not offered)
+    maximal_reconvergence, subgroup_uniform_control_flow, shader_object, extended_dynamic_state, extended_dynamic_state2,
+    eds3_polygon_mode, eds3_rasterization_samples, eds3_sample_mask, eds3_alpha_to_coverage_enable, eds3_color_blend_enable,
+    eds3_color_blend_equation, eds3_color_write_mask, vertex_input_dynamic_state,
+}
+
+/// The limits and properties the engine reads (VkPhysicalDeviceLimits, Vulkan11 and Vulkan13 properties).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Limits {
+    pub max_image_dimension_2d: u32,
+    pub max_image_dimension_3d: u32,
+    pub max_image_dimension_cube: u32,
+    pub max_image_array_layers: u32,
+    pub max_push_constants_size: u32,
+    pub max_compute_shared_memory_size: u32,
+    pub max_compute_work_group_invocations: u32,
+    pub max_compute_work_group_size: [u32; 3],
+    pub max_viewport_dimensions: [u32; 2],
+    pub viewport_bounds_range: [f32; 2],
+    pub max_clip_distances: u32,
+    pub max_sample_mask_words: u32,
+    pub framebuffer_color_sample_counts: vk::SampleCountFlags,
+    pub framebuffer_depth_sample_counts: vk::SampleCountFlags,
+    pub sampled_image_color_sample_counts: vk::SampleCountFlags,
+    /// VkPhysicalDeviceSubgroupProperties (Vulkan 1.1): the size, the stages and the operations subgroup operations are offered in.
+    pub subgroup_size: u32,
+    pub subgroup_supported_stages: vk::ShaderStageFlags,
+    pub subgroup_supported_operations: vk::SubgroupFeatureFlags,
+    /// VkPhysicalDeviceVulkan13Properties: the sizes a pipeline can require and the stages it can require one for.
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+    pub required_subgroup_size_stages: vk::ShaderStageFlags,
+}
+
+/// What a device reports: plain data, read from Vulkan once ([`Report::query`]) or made up (the tests). Nothing in it decides by
+/// identity; `name` is the log line's.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    /// The device's name, for the log line only: no decision reads it.
+    pub name: String,
+    pub api_version: u32,
+    pub device_type: vk::PhysicalDeviceType,
+    /// A queue family with graphics and compute.
+    pub graphics_compute_queue: bool,
+    pub extensions: BTreeSet<String>,
+    pub features: Features,
+    pub limits: Limits,
+    /// VkPhysicalDevicePipelineCacheUUID and, where VK_EXT_shader_object is offered, its shaderBinaryUUID: what a stored cache or
+    /// binary is valid for (Vulkan's own cache header rule).
+    pub pipeline_cache_uuid: [u8; 16],
+    pub shader_binary_uuid: Option<[u8; 16]>,
+    /// VK_MSFT_layered_driver's `underlyingAPI` (raw; 0 is none): None where the extension is not offered.
+    pub layered_underlying_api: Option<i32>,
+}
+
+/// VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV (0x100, the Vulkan registry); the `ash` this port builds with has no constant for it.
+const SUBGROUP_PARTITIONED_NV: u32 = 0x100;
+
+fn has_ext(r: &Report, name: &str) -> bool {
+    r.extensions.contains(name)
+}
+
+impl Report {
+    /// A made-up report of a device that offers everything the engine reads, with generous limits (tests).
+    #[cfg(test)]
+    pub fn everything() -> Self {
+        let all_samples = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4 | vk::SampleCountFlags::TYPE_8;
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::GEOMETRY | vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE;
+        Self {
+            name: "everything".into(),
+            api_version: vk::API_VERSION_1_3,
+            device_type: vk::PhysicalDeviceType::DISCRETE_GPU,
+            graphics_compute_queue: true,
+            extensions: [
+                "VK_KHR_swapchain", "VK_KHR_push_descriptor", "VK_EXT_shader_object", "VK_EXT_shader_stencil_export", "VK_NV_shader_subgroup_partitioned",
+                "VK_KHR_shader_maximal_reconvergence", "VK_KHR_shader_subgroup_uniform_control_flow", "VK_KHR_fragment_shader_barycentric",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            features: Features::all(true),
+            limits: Limits {
+                max_image_dimension_2d: 32768,
+                max_image_dimension_3d: 16384,
+                max_image_dimension_cube: 32768,
+                max_image_array_layers: 2048,
+                max_push_constants_size: 256,
+                max_compute_shared_memory_size: 49152,
+                max_compute_work_group_invocations: 1024,
+                max_compute_work_group_size: [1024, 1024, 64],
+                max_viewport_dimensions: [32768, 32768],
+                viewport_bounds_range: [-65536.0, 65536.0],
+                max_clip_distances: 8,
+                max_sample_mask_words: 1,
+                framebuffer_color_sample_counts: all_samples,
+                framebuffer_depth_sample_counts: all_samples,
+                sampled_image_color_sample_counts: all_samples,
+                subgroup_size: 32,
+                subgroup_supported_stages: stages,
+                subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
+                    | vk::SubgroupFeatureFlags::VOTE
+                    | vk::SubgroupFeatureFlags::ARITHMETIC
+                    | vk::SubgroupFeatureFlags::BALLOT
+                    | vk::SubgroupFeatureFlags::SHUFFLE
+                    | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
+                    | vk::SubgroupFeatureFlags::CLUSTERED
+                    | vk::SubgroupFeatureFlags::QUAD
+                    | vk::SubgroupFeatureFlags::from_raw(SUBGROUP_PARTITIONED_NV),
+                min_subgroup_size: 32,
+                max_subgroup_size: 32,
+                required_subgroup_size_stages: stages,
+            },
+            pipeline_cache_uuid: [0xaa; 16],
+            shader_binary_uuid: Some([0xaa; 16]),
+            layered_underlying_api: None,
+        }
+    }
+
+    /// A made-up report of a device that offers nothing beyond what the Vulkan 1.0 API guarantees: no extension, no optional
+    /// feature, the smallest limits Vulkan allows (tests).
+    #[cfg(test)]
+    pub fn nothing() -> Self {
+        Self {
+            name: "nothing".into(),
+            api_version: vk::API_VERSION_1_0,
+            device_type: vk::PhysicalDeviceType::OTHER,
+            graphics_compute_queue: true,
+            extensions: BTreeSet::new(),
+            features: Features::all(false),
+            limits: Limits {
+                max_image_dimension_2d: 4096,
+                max_image_dimension_3d: 256,
+                max_image_dimension_cube: 4096,
+                max_image_array_layers: 256,
+                max_push_constants_size: 128,
+                max_compute_shared_memory_size: 16384,
+                max_compute_work_group_invocations: 128,
+                max_compute_work_group_size: [128, 128, 64],
+                max_viewport_dimensions: [4096, 4096],
+                viewport_bounds_range: [-8192.0, 8191.0],
+                max_clip_distances: 0,
+                max_sample_mask_words: 1,
+                framebuffer_color_sample_counts: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
+                framebuffer_depth_sample_counts: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
+                sampled_image_color_sample_counts: vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
+                subgroup_size: 0,
+                subgroup_supported_stages: vk::ShaderStageFlags::empty(),
+                subgroup_supported_operations: vk::SubgroupFeatureFlags::empty(),
+                min_subgroup_size: 0,
+                max_subgroup_size: 0,
+                required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+            },
+            pipeline_cache_uuid: [0; 16],
+            shader_binary_uuid: None,
+            layered_underlying_api: None,
+        }
+    }
+
+    /// Reads the report of `pdev` from Vulkan: properties, features, extensions and queue families. Once per device at device
+    /// creation (the pick reads every device's).
+    pub fn query(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> Self {
+        // SAFETY: `instance` and `pdev` are live handles of one instance; every query below writes only the structures it chains.
+        unsafe {
+            let props = instance.get_physical_device_properties(pdev);
+            let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+            let extensions: BTreeSet<String> = instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
+                .collect();
+            let has = |n: &str| extensions.contains(n);
+            let graphics_compute_queue = instance
+                .get_physical_device_queue_family_properties(pdev)
+                .iter()
+                .any(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
+
+            // Properties.
+            let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
+            let mut layered = vk::PhysicalDeviceLayeredDriverPropertiesMSFT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
+            if has("VK_EXT_shader_object") {
+                p2 = p2.push_next(&mut object);
+            }
+            if has("VK_MSFT_layered_driver") {
+                p2 = p2.push_next(&mut layered);
+            }
+            instance.get_physical_device_properties2(pdev, &mut p2);
+            let l = props.limits;
+
+            // Features.
+            let core = instance.get_physical_device_features(pdev);
+            let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+            let mut ucf = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default();
+            let mut so = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
+            let mut eds1 = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+            let mut eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+            let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+            let mut vid = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+            if has("VK_KHR_shader_maximal_reconvergence") {
+                f2 = f2.push_next(&mut mr);
+            }
+            if has("VK_KHR_shader_subgroup_uniform_control_flow") {
+                f2 = f2.push_next(&mut ucf);
+            }
+            if has("VK_EXT_shader_object") {
+                f2 = f2.push_next(&mut so);
+            }
+            if has("VK_EXT_extended_dynamic_state") {
+                f2 = f2.push_next(&mut eds1);
+            }
+            if has("VK_EXT_extended_dynamic_state2") {
+                f2 = f2.push_next(&mut eds2);
+            }
+            if has("VK_EXT_extended_dynamic_state3") {
+                f2 = f2.push_next(&mut eds3);
+            }
+            if has("VK_EXT_vertex_input_dynamic_state") {
+                f2 = f2.push_next(&mut vid);
+            }
+            instance.get_physical_device_features2(pdev, &mut f2);
+            let b = |x: vk::Bool32| x != 0;
+            let features = Features {
+                geometry_shader: b(core.geometry_shader),
+                independent_blend: b(core.independent_blend),
+                dual_src_blend: b(core.dual_src_blend),
+                logic_op: b(core.logic_op),
+                fill_mode_non_solid: b(core.fill_mode_non_solid),
+                depth_clamp: b(core.depth_clamp),
+                depth_bias_clamp: b(core.depth_bias_clamp),
+                depth_bounds: b(core.depth_bounds),
+                alpha_to_one: b(core.alpha_to_one),
+                wide_lines: b(core.wide_lines),
+                sampler_anisotropy: b(core.sampler_anisotropy),
+                texture_compression_bc: b(core.texture_compression_bc),
+                image_cube_array: b(core.image_cube_array),
+                shader_int64: b(core.shader_int64),
+                shader_clip_distance: b(core.shader_clip_distance),
+                shader_image_gather_extended: b(core.shader_image_gather_extended),
+                shader_storage_image_read_without_format: b(core.shader_storage_image_read_without_format),
+                shader_storage_image_write_without_format: b(core.shader_storage_image_write_without_format),
+                vertex_pipeline_stores_and_atomics: b(core.vertex_pipeline_stores_and_atomics),
+                fragment_stores_and_atomics: b(core.fragment_stores_and_atomics),
+                multi_draw_indirect: b(core.multi_draw_indirect),
+                sample_rate_shading: b(core.sample_rate_shading),
+                robust_buffer_access: b(core.robust_buffer_access),
+                shader_storage_image_array_dynamic_indexing: b(core.shader_storage_image_array_dynamic_indexing),
+                shader_draw_parameters: b(f11.shader_draw_parameters),
+                timeline_semaphore: b(f12.timeline_semaphore),
+                scalar_block_layout: b(f12.scalar_block_layout),
+                shader_float16: b(f12.shader_float16),
+                shader_int8: b(f12.shader_int8),
+                storage_buffer8_bit_access: b(f12.storage_buffer8_bit_access),
+                uniform_and_storage_buffer8_bit_access: b(f12.uniform_and_storage_buffer8_bit_access),
+                buffer_device_address: b(f12.buffer_device_address),
+                shader_sampled_image_array_non_uniform_indexing: b(f12.shader_sampled_image_array_non_uniform_indexing),
+                shader_storage_image_array_non_uniform_indexing: b(f12.shader_storage_image_array_non_uniform_indexing),
+                shader_uniform_texel_buffer_array_non_uniform_indexing: b(f12.shader_uniform_texel_buffer_array_non_uniform_indexing),
+                shader_storage_texel_buffer_array_non_uniform_indexing: b(f12.shader_storage_texel_buffer_array_non_uniform_indexing),
+                runtime_descriptor_array: b(f12.runtime_descriptor_array),
+                dynamic_rendering: b(f13.dynamic_rendering),
+                synchronization2: b(f13.synchronization2),
+                maintenance4: b(f13.maintenance4),
+                pipeline_creation_cache_control: b(f13.pipeline_creation_cache_control),
+                subgroup_size_control: b(f13.subgroup_size_control),
+                compute_full_subgroups: b(f13.compute_full_subgroups),
+                maximal_reconvergence: has("VK_KHR_shader_maximal_reconvergence") && b(mr.shader_maximal_reconvergence),
+                subgroup_uniform_control_flow: has("VK_KHR_shader_subgroup_uniform_control_flow") && b(ucf.shader_subgroup_uniform_control_flow),
+                shader_object: has("VK_EXT_shader_object") && b(so.shader_object),
+                extended_dynamic_state: has("VK_EXT_extended_dynamic_state") && b(eds1.extended_dynamic_state),
+                extended_dynamic_state2: has("VK_EXT_extended_dynamic_state2") && b(eds2.extended_dynamic_state2),
+                eds3_polygon_mode: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_polygon_mode),
+                eds3_rasterization_samples: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_rasterization_samples),
+                eds3_sample_mask: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_sample_mask),
+                eds3_alpha_to_coverage_enable: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_alpha_to_coverage_enable),
+                eds3_color_blend_enable: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_color_blend_enable),
+                eds3_color_blend_equation: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_color_blend_equation),
+                eds3_color_write_mask: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_color_write_mask),
+                vertex_input_dynamic_state: has("VK_EXT_vertex_input_dynamic_state") && b(vid.vertex_input_dynamic_state),
+            };
+            let limits = Limits {
+                max_image_dimension_2d: l.max_image_dimension2_d,
+                max_image_dimension_3d: l.max_image_dimension3_d,
+                max_image_dimension_cube: l.max_image_dimension_cube,
+                max_image_array_layers: l.max_image_array_layers,
+                max_push_constants_size: l.max_push_constants_size,
+                max_compute_shared_memory_size: l.max_compute_shared_memory_size,
+                max_compute_work_group_invocations: l.max_compute_work_group_invocations,
+                max_compute_work_group_size: l.max_compute_work_group_size,
+                max_viewport_dimensions: l.max_viewport_dimensions,
+                viewport_bounds_range: l.viewport_bounds_range,
+                max_clip_distances: l.max_clip_distances,
+                max_sample_mask_words: l.max_sample_mask_words,
+                framebuffer_color_sample_counts: l.framebuffer_color_sample_counts,
+                framebuffer_depth_sample_counts: l.framebuffer_depth_sample_counts,
+                sampled_image_color_sample_counts: l.sampled_image_color_sample_counts,
+                subgroup_size: p11.subgroup_size,
+                subgroup_supported_stages: p11.subgroup_supported_stages,
+                subgroup_supported_operations: p11.subgroup_supported_operations,
+                min_subgroup_size: p13.min_subgroup_size,
+                max_subgroup_size: p13.max_subgroup_size,
+                required_subgroup_size_stages: p13.required_subgroup_size_stages,
+            };
+            let shader_binary_uuid = has("VK_EXT_shader_object").then_some(object.shader_binary_uuid);
+            let layered_underlying_api = has("VK_MSFT_layered_driver").then_some(layered.underlying_api.as_raw());
+            Report {
+                name,
+                api_version: props.api_version,
+                device_type: props.device_type,
+                graphics_compute_queue,
+                extensions,
+                features,
+                limits,
+                pipeline_cache_uuid: props.pipeline_cache_uuid,
+                shader_binary_uuid,
+                layered_underlying_api,
+            }
+        }
+    }
+}
+
+/// A SPIR-V module the device does not offer something for: a stable refusal `name` and what is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub name: &'static str,
+    pub what: &'static str,
+}
+
+impl Missing {
+    pub const CAPABILITY: &'static str = "capability_not_offered";
+    pub const SUBGROUP_OPERATION: &'static str = "subgroup_operation_not_offered";
+    pub const SUBGROUP_STAGE: &'static str = "subgroup_stage_not_offered";
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name, self.what)
+    }
+}
+
+type Rule = (u32, &'static str, fn(&Report) -> bool);
+
+/// The device feature or extension each SPIR-V capability the engine's modules declare needs, from the Vulkan specification's
+/// "Vulkan Environment for SPIR-V" appendix, Capabilities (docs.vulkan.org/spec/latest/appendices/spirvenv.html): ClipDistance is
+/// `VkPhysicalDeviceFeatures::shaderClipDistance`, Geometry `geometryShader`, DrawParameters `shaderDrawParameters`, Int64
+/// `shaderInt64`, Int8 `shaderInt8`, StorageBuffer8BitAccess `storageBuffer8BitAccess`, ImageGatherExtended
+/// `shaderImageGatherExtended`, StorageImageRead/WriteWithoutFormat `shaderStorageImageRead/WriteWithoutFormat` (or Vulkan 1.3),
+/// SampledCubeArray and ImageCubeArray `imageCubeArray`, PhysicalStorageBufferAddresses `bufferDeviceAddress`,
+/// RuntimeDescriptorArray `runtimeDescriptorArray`, SampledImageArrayNonUniformIndexing, StorageImageArrayNonUniformIndexing,
+/// UniformTexelBufferArrayNonUniformIndexing and StorageTexelBufferArrayNonUniformIndexing their `shader...ArrayNonUniformIndexing`
+/// features, StorageImageArrayDynamicIndexing `shaderStorageImageArrayDynamicIndexing`, StencilExportEXT the extension
+/// VK_EXT_shader_stencil_export; Sampled1D, Image1D, SampledBuffer, ImageBuffer and ImageQuery are Vulkan 1.0. A capability not in
+/// this table needs no device fact the engine reads (the subgroup ones are in [`SUBGROUP_RULES`]).
+const RULES: &[Rule] = &[
+    (C::ClipDistance as u32, "ClipDistance", |r| r.features.shader_clip_distance),
+    (C::Geometry as u32, "Geometry", |r| r.features.geometry_shader),
+    (C::DrawParameters as u32, "DrawParameters", |r| r.features.shader_draw_parameters),
+    (C::Int64 as u32, "Int64", |r| r.features.shader_int64),
+    (C::Int8 as u32, "Int8", |r| r.features.shader_int8),
+    (C::StorageBuffer8BitAccess as u32, "StorageBuffer8BitAccess", |r| r.features.storage_buffer8_bit_access),
+    (C::ImageGatherExtended as u32, "ImageGatherExtended", |r| r.features.shader_image_gather_extended),
+    (C::StorageImageReadWithoutFormat as u32, "StorageImageReadWithoutFormat", |r| r.features.shader_storage_image_read_without_format),
+    (C::StorageImageWriteWithoutFormat as u32, "StorageImageWriteWithoutFormat", |r| r.features.shader_storage_image_write_without_format),
+    (C::SampledCubeArray as u32, "SampledCubeArray", |r| r.features.image_cube_array),
+    (C::ImageCubeArray as u32, "ImageCubeArray", |r| r.features.image_cube_array),
+    (C::PhysicalStorageBufferAddresses as u32, "PhysicalStorageBufferAddresses", |r| r.features.buffer_device_address),
+    (C::RuntimeDescriptorArray as u32, "RuntimeDescriptorArray", |r| r.features.runtime_descriptor_array),
+    (C::SampledImageArrayNonUniformIndexing as u32, "SampledImageArrayNonUniformIndexing", |r| r.features.shader_sampled_image_array_non_uniform_indexing),
+    (C::StorageImageArrayNonUniformIndexing as u32, "StorageImageArrayNonUniformIndexing", |r| r.features.shader_storage_image_array_non_uniform_indexing),
+    (C::UniformTexelBufferArrayNonUniformIndexing as u32, "UniformTexelBufferArrayNonUniformIndexing", |r| r.features.shader_uniform_texel_buffer_array_non_uniform_indexing),
+    (C::StorageTexelBufferArrayNonUniformIndexing as u32, "StorageTexelBufferArrayNonUniformIndexing", |r| r.features.shader_storage_texel_buffer_array_non_uniform_indexing),
+    (C::StorageImageArrayDynamicIndexing as u32, "StorageImageArrayDynamicIndexing", |r| r.features.shader_storage_image_array_dynamic_indexing),
+    (C::StencilExportEXT as u32, "StencilExportEXT", |r| has_ext(r, "VK_EXT_shader_stencil_export")),
+    (C::FragmentBarycentricKHR as u32, "FragmentBarycentricKHR", |r| has_ext(r, "VK_KHR_fragment_shader_barycentric")),
+];
+
+/// The subgroup operation each GroupNonUniform capability needs (Vulkan specification, same appendix: GroupNonUniform
+/// `VK_SUBGROUP_FEATURE_BASIC_BIT`, Vote `VOTE`, Ballot `BALLOT`, Arithmetic `ARITHMETIC`, Shuffle `SHUFFLE`, ShuffleRelative
+/// `SHUFFLE_RELATIVE`, Clustered `CLUSTERED`, Quad `QUAD`; the partitioned one is VK_NV_shader_subgroup_partitioned's
+/// `VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV`), and the operations are offered only in the stages
+/// `VkPhysicalDeviceSubgroupProperties::supportedStages` lists.
+const SUBGROUP_RULES: &[(u32, &str, u32)] = &[
+    (C::GroupNonUniform as u32, "GroupNonUniform", vk::SubgroupFeatureFlags::BASIC.as_raw()),
+    (C::GroupNonUniformVote as u32, "GroupNonUniformVote", vk::SubgroupFeatureFlags::VOTE.as_raw()),
+    (C::GroupNonUniformBallot as u32, "GroupNonUniformBallot", vk::SubgroupFeatureFlags::BALLOT.as_raw()),
+    (C::GroupNonUniformArithmetic as u32, "GroupNonUniformArithmetic", vk::SubgroupFeatureFlags::ARITHMETIC.as_raw()),
+    (C::GroupNonUniformShuffle as u32, "GroupNonUniformShuffle", vk::SubgroupFeatureFlags::SHUFFLE.as_raw()),
+    (C::GroupNonUniformShuffleRelative as u32, "GroupNonUniformShuffleRelative", vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE.as_raw()),
+    (C::GroupNonUniformClustered as u32, "GroupNonUniformClustered", vk::SubgroupFeatureFlags::CLUSTERED.as_raw()),
+    (C::GroupNonUniformQuad as u32, "GroupNonUniformQuad", vk::SubgroupFeatureFlags::QUAD.as_raw()),
+    (C::GroupNonUniformPartitionedEXT as u32, "GroupNonUniformPartitioned", SUBGROUP_PARTITIONED_NV),
+];
+
+/// The shader stage of a SPIR-V `OpEntryPoint` execution model (SPIR-V specification, Execution Model).
+fn stage_of(model: u32) -> Option<vk::ShaderStageFlags> {
+    use rspirv::spirv::ExecutionModel as M;
+    Some(match model {
+        m if m == M::Vertex as u32 => vk::ShaderStageFlags::VERTEX,
+        m if m == M::TessellationControl as u32 => vk::ShaderStageFlags::TESSELLATION_CONTROL,
+        m if m == M::TessellationEvaluation as u32 => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
+        m if m == M::Geometry as u32 => vk::ShaderStageFlags::GEOMETRY,
+        m if m == M::Fragment as u32 => vk::ShaderStageFlags::FRAGMENT,
+        m if m == M::GLCompute as u32 => vk::ShaderStageFlags::COMPUTE,
+        _ => return None,
+    })
+}
+
+/// What the device offers: a [`Report`] and the decisions read from it.
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub report: Report,
+}
+
+/// The compute limits a program is held to: the engine's own (`ceiling`) or the device's, whichever is smaller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeLimits {
+    pub invocations: u64,
+    pub size: [u64; 3],
+    pub shared_bytes: u64,
+}
+
+static OFFER: OnceLock<Offer> = OnceLock::new();
+
+/// Records the device's offer (device creation; the first call wins).
+pub fn set(offer: Offer) -> &'static Offer {
+    let _ = OFFER.set(offer);
+    OFFER.get().expect("set above")
+}
+
+/// The device's offer, once the device exists. None before it (unit tests that build no device: their callers keep the engine's own
+/// ceilings and check nothing about a device).
+pub fn current() -> Option<&'static Offer> {
+    OFFER.get()
+}
+
+impl Offer {
+    pub fn from_report(report: Report) -> Self {
+        Self { report }
+    }
+
+    /// What the engine cannot run without, by name; empty when the device offers all of it. Each name is a stop: the pick takes a
+    /// device with none missing first, and a device chosen with something missing ends the start with these names (never the
+    /// driver's own text). The items are the ones the engine enables or declares unconditionally: every translated module declares
+    /// Int64, the storage image formats without a format, ImageGatherExtended and the cube array capabilities; the engine's kernels
+    /// declare Int8 and 8-bit storage; the device is created with timeline semaphores, scalar block layout, the 1.3 features
+    /// (dynamic rendering, synchronization2, maintenance4, pipeline creation cache control) and robust buffer access.
+    pub fn lacks(&self) -> Vec<&'static str> {
+        let r = &self.report;
+        let f = &r.features;
+        let mut out = Vec::new();
+        if vk::api_version_major(r.api_version) == 1 && vk::api_version_minor(r.api_version) < 3 {
+            out.push("Vulkan 1.3");
+        }
+        if !r.graphics_compute_queue {
+            out.push("a graphics and compute queue");
+        }
+        for (name, ok) in [
+            ("VK_KHR_swapchain", has_ext(r, "VK_KHR_swapchain")),
+            ("VK_KHR_push_descriptor", has_ext(r, "VK_KHR_push_descriptor")),
+            ("timelineSemaphore", f.timeline_semaphore),
+            ("scalarBlockLayout", f.scalar_block_layout),
+            ("shaderInt8", f.shader_int8),
+            ("storageBuffer8BitAccess", f.storage_buffer8_bit_access),
+            ("uniformAndStorageBuffer8BitAccess", f.uniform_and_storage_buffer8_bit_access),
+            ("dynamicRendering", f.dynamic_rendering),
+            ("synchronization2", f.synchronization2),
+            ("maintenance4", f.maintenance4),
+            ("pipelineCreationCacheControl", f.pipeline_creation_cache_control),
+            ("robustBufferAccess", f.robust_buffer_access),
+            ("shaderInt64", f.shader_int64),
+            ("shaderImageGatherExtended", f.shader_image_gather_extended),
+            ("shaderStorageImageReadWithoutFormat", f.shader_storage_image_read_without_format),
+            ("shaderStorageImageWriteWithoutFormat", f.shader_storage_image_write_without_format),
+            ("imageCubeArray", f.image_cube_array),
+            // The bindless form's fixed push range (`native_frame::bindless::PUSH_BYTES`); Vulkan guarantees 128.
+            ("maxPushConstantsSize of 48 bytes", r.limits.max_push_constants_size >= 48),
+        ] {
+            if !ok {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    /// What the instance must offer (the surface extensions the window needs), by name, from the instance's extension names.
+    pub fn instance_lacks<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'static str> {
+        let have: BTreeSet<&str> = names.into_iter().collect();
+        ["VK_KHR_surface", "VK_KHR_win32_surface"].into_iter().filter(|n| !have.contains(n)).collect()
+    }
+
+    /// What a swapchain for the frame blit needs and the surface or its format does not offer, by name: the swapchain images are
+    /// blitted into (`TRANSFER_DST`) and drawn on (`COLOR_ATTACHMENT`), so the surface's `supportedUsageFlags` must hold both;
+    /// the composite alpha is OPAQUE, so `supportedCompositeAlpha` must hold it; the blit's destination format must have
+    /// `BLIT_DST` in its optimal tiling features. FIFO is not asked about: Vulkan requires every surface to support it
+    /// (VkPresentModeKHR: `VK_PRESENT_MODE_FIFO_KHR` is the only present mode required to be supported).
+    pub fn surface_lacks(usage: vk::ImageUsageFlags, composite: vk::CompositeAlphaFlagsKHR, format_features: vk::FormatFeatureFlags) -> Vec<&'static str> {
+        [
+            ("swapchain image usage TRANSFER_DST", usage.contains(vk::ImageUsageFlags::TRANSFER_DST)),
+            ("swapchain image usage COLOR_ATTACHMENT", usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)),
+            ("composite alpha OPAQUE", composite.contains(vk::CompositeAlphaFlagsKHR::OPAQUE)),
+            ("BLIT_DST on the swapchain format", format_features.contains(vk::FormatFeatureFlags::BLIT_DST)),
+        ]
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(n, _)| n)
+        .collect()
+    }
+
+    /// Whether a format's optimal tiling features let a colour attachment of it blend (`COLOR_ATTACHMENT_BLEND`): blending is only
+    /// defined for the formats whose features say so (Vulkan, Fragment Operations, Blending).
+    pub fn blend_offered(features: vk::FormatFeatureFlags) -> bool {
+        features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
+    }
+
+    /// The refusal of an image of a format whose optimal tiling `features` do not hold a usage it is asked for: `SAMPLED` needs
+    /// `SAMPLED_IMAGE`, `STORAGE` needs `STORAGE_IMAGE`, `COLOR_ATTACHMENT` needs `COLOR_ATTACHMENT`, `DEPTH_STENCIL_ATTACHMENT`
+    /// needs `DEPTH_STENCIL_ATTACHMENT` (Vulkan, valid usage of `VkImageCreateInfo::usage`).
+    pub fn image_usage_refusal(usage: vk::ImageUsageFlags, features: vk::FormatFeatureFlags) -> Option<&'static str> {
+        use vk::FormatFeatureFlags as F;
+        use vk::ImageUsageFlags as U;
+        [(U::SAMPLED, F::SAMPLED_IMAGE), (U::STORAGE, F::STORAGE_IMAGE), (U::COLOR_ATTACHMENT, F::COLOR_ATTACHMENT), (U::DEPTH_STENCIL_ATTACHMENT, F::DEPTH_STENCIL_ATTACHMENT)]
+            .into_iter()
+            .any(|(u, f)| usage.contains(u) && !features.contains(f))
+            .then_some("image_format_usage_not_offered")
+    }
+
+    /// What the native shader-object device (`direct`) needs and the device does not offer: the commands it records on every draw
+    /// need the extended dynamic state bits and the vertex input state. None missing: the native device may be made. Some missing:
+    /// the native device is off by these names (the old path stays).
+    pub fn direct_missing(&self) -> Vec<&'static str> {
+        let f = &self.report.features;
+        [
+            ("shaderObject", f.shader_object),
+            ("extendedDynamicState", f.extended_dynamic_state),
+            ("extendedDynamicState2", f.extended_dynamic_state2),
+            ("extendedDynamicState3PolygonMode", f.eds3_polygon_mode),
+            ("extendedDynamicState3RasterizationSamples", f.eds3_rasterization_samples),
+            ("extendedDynamicState3SampleMask", f.eds3_sample_mask),
+            ("extendedDynamicState3AlphaToCoverageEnable", f.eds3_alpha_to_coverage_enable),
+            ("extendedDynamicState3ColorBlendEnable", f.eds3_color_blend_enable),
+            ("extendedDynamicState3ColorBlendEquation", f.eds3_color_blend_equation),
+            ("extendedDynamicState3ColorWriteMask", f.eds3_color_write_mask),
+            ("vertexInputDynamicState", f.vertex_input_dynamic_state),
+        ]
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(n, _)| n)
+        .collect()
+    }
+
+    /// Whether the device reports itself as a layer over another API (VK_MSFT_layered_driver, `underlyingAPI` not NONE).
+    pub fn layered(&self) -> bool {
+        self.report.layered_underlying_api.is_some_and(|api| api != 0)
+    }
+
+    /// The pick's rank by kind: discrete, integrated, virtual, anything else (Vulkan's `VkPhysicalDeviceType`).
+    pub fn kind_rank(&self) -> i32 {
+        match self.report.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+            _ => 0,
+        }
+    }
+
+    /// What a stored cache or binary is valid for: the device's pipeline cache UUID and shader binary UUID (Vulkan's own validity
+    /// rule for them), never its name or driver version.
+    pub fn cache_identity(&self) -> String {
+        let hex = |u: &[u8; 16]| u.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let sb = self.report.shader_binary_uuid.as_ref().map_or_else(|| "none".to_string(), hex);
+        format!("pipelineCacheUUID {} shaderBinaryUUID {sb}", hex(&self.report.pipeline_cache_uuid))
+    }
+
+    /// The compute limits a program is held to: `ceiling_invocations` and `ceiling_shared_bytes` are the engine's own, the device
+    /// can only lower them (`maxComputeWorkGroupInvocations`, `maxComputeWorkGroupSize`, `maxComputeSharedMemorySize`).
+    pub fn compute_limits(&self, ceiling_invocations: u64, ceiling_shared_bytes: u64) -> ComputeLimits {
+        let l = &self.report.limits;
+        ComputeLimits {
+            invocations: ceiling_invocations.min(u64::from(l.max_compute_work_group_invocations)),
+            size: l.max_compute_work_group_size.map(u64::from),
+            shared_bytes: ceiling_shared_bytes.min(u64::from(l.max_compute_shared_memory_size)),
+        }
+    }
+
+    /// Whether a compute workgroup of `local` invocations and `shared_bytes` of workgroup memory is within the device's limits
+    /// (`ceiling_*` as in [`Offer::compute_limits`]): the invocation total, each dimension, and the memory.
+    pub fn workgroup_fits(&self, local: [u32; 3], ceiling_invocations: u64, shared_bytes: u64, ceiling_shared_bytes: u64) -> Result<(), &'static str> {
+        let lim = self.compute_limits(ceiling_invocations, ceiling_shared_bytes);
+        let total = u64::from(local[0]) * u64::from(local[1]) * u64::from(local[2]);
+        if total == 0 || total > lim.invocations || local.iter().zip(lim.size).any(|(&n, max)| u64::from(n) > max) {
+            return Err("workgroup_over_limit");
+        }
+        if shared_bytes > lim.shared_bytes {
+            return Err("lds_over_limit");
+        }
+        Ok(())
+    }
+
+    /// The first thing a SPIR-V module declares that the device does not offer, from the module's own header: its capabilities (each
+    /// against [`RULES`], the subgroup ones against [`SUBGROUP_RULES`] and the stage of its entry point). None: the module's
+    /// declarations are all offered (or the words are not a module header, which the driver then refuses by itself).
+    pub fn module_missing(&self, words: &[u32]) -> Option<Missing> {
+        if words.len() < 5 || words[0] != 0x0723_0203 {
+            return None;
+        }
+        let r = &self.report;
+        let mut caps: [u32; 64] = [0; 64];
+        let mut n = 0;
+        let mut stage = None;
+        let mut i = 5;
+        while i < words.len() {
+            let (wc, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            match op {
+                // OpCapability
+                17 if wc >= 2 && n < caps.len() => {
+                    caps[n] = words[i + 1];
+                    n += 1;
+                }
+                // OpEntryPoint: the declarations of capabilities are all before it.
+                15 => {
+                    stage = stage_of(words[i + 1]);
+                    break;
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+        for &cap in &caps[..n] {
+            if let Some((_, what, ok)) = RULES.iter().find(|(c, _, _)| *c == cap) {
+                if !ok(r) {
+                    return Some(Missing { name: Missing::CAPABILITY, what });
+                }
+            }
+            if let Some((_, what, bit)) = SUBGROUP_RULES.iter().find(|(c, _, _)| *c == cap) {
+                if r.limits.subgroup_supported_operations.as_raw() & bit == 0 {
+                    return Some(Missing { name: Missing::SUBGROUP_OPERATION, what });
+                }
+                if stage.is_some_and(|s| !r.limits.subgroup_supported_stages.contains(s)) {
+                    return Some(Missing { name: Missing::SUBGROUP_STAGE, what });
+                }
+            }
+        }
+        None
+    }
+
+    /// A vertex or pixel stage that writes a buffer or an image needs `vertexPipelineStoresAndAtomics` or `fragmentStoresAndAtomics`
+    /// (Vulkan valid usage of stores in those stages); the refusal's name, or None. Once per translation.
+    pub fn stage_stores_refusal(&self, vertex: bool, fragment: bool, writes: bool) -> Option<&'static str> {
+        let f = &self.report.features;
+        ((vertex && writes && !f.vertex_pipeline_stores_and_atomics) || (fragment && writes && !f.fragment_stores_and_atomics)).then_some("stage_stores_not_offered")
+    }
+
+    /// [`Offer::module_missing`] over a module's bytes (little-endian words; only the header part is read).
+    pub fn module_missing_bytes(&self, bytes: &[u8]) -> Option<Missing> {
+        let head: Vec<u32> = bytes[..bytes.len().min(16384)].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        self.module_missing(&head)
+    }
+
+    /// A viewport (`x`, `y`, `width`, `height`) the device cannot take, by Vulkan's valid usage of `vkCmdSetViewport`: the size
+    /// within `maxViewportDimensions`, the corners within `viewportBoundsRange`. Called for every draw: a few compares.
+    pub fn viewport_refusal(&self, vp: [f32; 4]) -> Option<&'static str> {
+        let l = &self.report.limits;
+        let [x, y, w, h] = vp;
+        let (lo, hi) = (l.viewport_bounds_range[0], l.viewport_bounds_range[1]);
+        // (A negative height flips the viewport, VK_KHR_maintenance1: its extent is the absolute value.)
+        if w > l.max_viewport_dimensions[0] as f32 || h.abs() > l.max_viewport_dimensions[1] as f32 || x < lo || x + w > hi || y.min(y + h) < lo || y.max(y + h) > hi {
+            return Some("viewport_over_limit");
+        }
+        None
+    }
+
+    /// Whether the device offers `samples` (one power of two) for a colour or a depth attachment
+    /// (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`). Called for every draw: two bit tests.
+    pub fn sample_count_offered(&self, samples: vk::SampleCountFlags) -> bool {
+        let l = &self.report.limits;
+        (l.framebuffer_color_sample_counts | l.framebuffer_depth_sample_counts).contains(samples)
+    }
+
+    /// Whether the device creates an image of `extent`/`layers` for `dim`: the dimension limits (`maxImageDimension2D`, `3D`, `Cube`,
+    /// `maxImageArrayLayers`). `cube` is a cube-compatible 2D image.
+    pub fn image_extent_fits(&self, dim: vk::ImageType, cube: bool, extent: [u32; 3], layers: u32) -> bool {
+        let l = &self.report.limits;
+        if layers > l.max_image_array_layers {
+            return false;
+        }
+        match dim {
+            vk::ImageType::TYPE_3D => extent.iter().all(|&e| e <= l.max_image_dimension_3d),
+            vk::ImageType::TYPE_2D => {
+                let max = if cube { l.max_image_dimension_cube } else { l.max_image_dimension_2d };
+                extent[0] <= max && extent[1] <= max
+            }
+            _ => extent[0] <= l.max_image_dimension_2d,
+        }
+    }
+}
+
+/// The device pick's decision: the index into the list the "Vulkan devices:" line prints, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picked {
+    pub index: usize,
+    pub why: String,
+}
+
+/// Picks a device from the offers of every device Vulkan lists (in its order). `explicit` is an index into that same list
+/// (`DS_VK_DEVICE=<index>`): taken when it names a device with a graphics and compute queue, whatever else it lacks (the start then
+/// stops by name, [`Offer::lacks`]); an index outside the list or without the queue falls to the rule, and says so.
+/// The rule: among the devices that lack nothing, a device that is not layered ([`Offer::layered`]) before a layered one, then
+/// discrete, integrated, virtual, other (`VkPhysicalDeviceType`); among equals the last discrete one, else the first. None
+/// complete: the last discrete one with a graphics and compute queue, else the first with one (the start then stops by name).
+/// Err: no device has the queue.
+pub fn pick(offers: &[Offer], explicit: Option<usize>) -> Result<Picked, String> {
+    let mut note = String::new();
+    if let Some(i) = explicit {
+        match offers.get(i) {
+            Some(o) if o.report.graphics_compute_queue => return Ok(Picked { index: i, why: format!("DS_VK_DEVICE={i}") }),
+            Some(_) => note = format!("DS_VK_DEVICE={i} has no graphics and compute queue; "),
+            None => note = format!("DS_VK_DEVICE={i} is not one of the {} listed devices; ", offers.len()),
+        }
+    }
+    let mut best: Option<(usize, i32)> = None;
+    let mut fallback: Option<usize> = None;
+    for (i, o) in offers.iter().enumerate() {
+        if !o.report.graphics_compute_queue {
+            continue;
+        }
+        let discrete = o.report.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+        if fallback.is_none() || discrete {
+            fallback = Some(i);
+        }
+        if o.lacks().is_empty() {
+            let rank = if o.layered() { 0 } else { 10 } + o.kind_rank();
+            if best.is_none_or(|(_, b)| rank > b || (rank == b && discrete)) {
+                best = Some((i, rank));
+            }
+        }
+    }
+    match (best, fallback) {
+        (Some((index, rank)), _) => Ok(Picked { index, why: format!("{note}the rule: rank {rank} (not layered {}, kind {})", !offers[index].layered(), offers[index].kind_rank()) }),
+        (None, Some(index)) => Ok(Picked { index, why: format!("{note}no device lacks nothing: the last discrete one, else the first") }),
+        (None, None) => Err("no Vulkan device with graphics+compute".into()),
+    }
+}
+
+#[cfg(test)]
+#[path = "offer_tests.rs"]
+mod offer_tests;

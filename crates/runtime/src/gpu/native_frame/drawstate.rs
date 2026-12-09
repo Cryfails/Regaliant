@@ -67,6 +67,8 @@ pub mod refusal {
     pub const LOGIC_OP_BLEND: &str = "logic_op_with_blend";
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
     pub const BLEND_INTEGER: &str = "blend_integer_target";
+    /// A blend on a colour format whose features do not say it can blend (`blendable`: COLOR_ATTACHMENT_BLEND), read from the device.
+    pub const BLEND_FORMAT: &str = "blend_format_not_offered";
     /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
     /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
     /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
@@ -738,6 +740,31 @@ pub fn logic_op(rop3: u32) -> Result<Option<vk::LogicOp>, &'static str> {
 pub fn takes_logic_op(format: vk::Format) -> bool {
     let n = format!("{format:?}");
     !(n.contains("FLOAT") || n.contains("SRGB"))
+}
+
+/// Whether the device lets a colour attachment of `format` blend (`COLOR_ATTACHMENT_BLEND` in its optimal tiling features,
+/// `offer::Offer::blend_offered`). One driver query per format, kept: a draw's blended slot reads one atomic.
+pub fn blendable(format: vk::Format) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    // 0 not asked, 1 offered, 2 not offered; the formats of the core list (raw values below 512).
+    static ASKED: [AtomicU8; 512] = [const { AtomicU8::new(0) }; 512];
+    // (No device yet, as in a unit test that draws nothing: nothing to ask, nothing refused.)
+    let Some(c) = crate::gpu::vk::try_ctx() else { return true };
+    let ask = || {
+        crate::gpu::offer::Offer::blend_offered(unsafe { c.instance.get_physical_device_format_properties(c.pdev, format) }.optimal_tiling_features)
+    };
+    match usize::try_from(format.as_raw()).ok().and_then(|i| ASKED.get(i)) {
+        Some(slot) => match slot.load(Relaxed) {
+            1 => true,
+            2 => false,
+            _ => {
+                let offered = ask();
+                slot.store(if offered { 1 } else { 2 }, Relaxed);
+                offered
+            }
+        },
+        None => ask(),
+    }
 }
 
 /// Whether a colour format is an integer one (`UINT` or `SINT`): blending is not defined for it.

@@ -573,6 +573,15 @@ fn init_inner() -> Result<(), String> {
         let layers: Vec<*const c_char> = if validation { vec![validation_name.as_ptr()] } else { vec![] };
         let mut exts = vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
         let inst_exts = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
+        // (The window's surface extensions are pushed above and the engine cannot present without them: a loader that lacks one ends
+        // the start by name, not by vkCreateInstance's text.)
+        {
+            let names: Vec<String> = inst_exts.iter().map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned()).collect();
+            let lacks = crate::gpu::offer::Offer::instance_lacks(names.iter().map(String::as_str));
+            if !lacks.is_empty() {
+                return Err(format!("the Vulkan loader lacks {}", lacks.join(", ")));
+            }
+        }
         let inst_has = |n: &CStr| inst_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         // Display modes and HDR (`present`): surface queries with chained structures (exclusive
         // fullscreen needs them) and the HDR10 color spaces, where the loader offers them.
@@ -612,76 +621,53 @@ fn init_inner() -> Result<(), String> {
                 .pfn_user_callback(Some(debug_cb));
             let _ = du.create_debug_utils_messenger(&mci, None);
         }
-        // Pick a device the port can use: Vulkan 1.3, a graphics+compute queue and the extensions
-        // it always enables; a native driver before a translation layer's device (Microsoft's
-        // D3D12 one, installed with Windows' compatibility pack, lists every card again, without
-        // push descriptors), then by kind: discrete, integrated, virtual, the CPU's; among
-        // equals the last discrete one, else the first (the old rule; a CPU driver such as
-        // lavapipe passes every check, the second review of 2026-11-25). (Until 2026-11-25 the
-        // last discrete device was taken whatever it offered: a player's RTX 3060 Ti failed with
-        // "vkCreateDevice: Extension specified does not exist", likely such a device.) None
-        // usable: the old rule, and its error.
+        // Pick a device (`offer::pick`, decided only by what each device reports): one that lacks nothing the engine needs
+        // (`Offer::lacks`: Vulkan 1.3, the queue, the extensions and features it always enables or declares) before one that lacks
+        // something; a native driver before a layered one (VK_MSFT_layered_driver's `underlyingAPI`, where the device reports the
+        // extension: a layer such as Microsoft's D3D12 one lists every card again, without push descriptors), then by kind: discrete,
+        // integrated, virtual, the CPU's; among equals the last discrete one, else the first (the old rule; a CPU driver such as
+        // lavapipe passes every check, the second review of 2026-11-25). `DS_VK_DEVICE=<index>` takes the device at that index of the
+        // printed "Vulkan devices:" list instead. A chosen device that lacks something ends the start by those names.
         let pdevs = instance.enumerate_physical_devices().map_err(|e| format!("enumerate devices: {e}"))?;
-        let mut chosen: Option<(vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
-        let mut chosen_rank = i32::MIN;
-        let mut fallback: Option<(vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
+        let mut offers = Vec::new();
         let mut seen = Vec::new();
-        for &pd in &pdevs {
-            let props = instance.get_physical_device_properties(pd);
-            let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+        for (index, &pd) in pdevs.iter().enumerate() {
+            let offer = crate::gpu::offer::Offer::from_report(crate::gpu::offer::Report::query(&instance, pd));
+            // (The driver's name is for this line only: nothing decides by it.)
             let mut dp = vk::PhysicalDeviceDriverProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut dp);
             instance.get_physical_device_properties2(pd, &mut p2);
             let driver = CStr::from_ptr(dp.driver_name.as_ptr()).to_string_lossy().into_owned();
-            let layered = matches!(dp.driver_id, vk::DriverId::MESA_DOZEN | vk::DriverId::MESA_VENUS | vk::DriverId::MOLTENVK);
-            let qfs = instance.get_physical_device_queue_family_properties(pd);
-            let qf = qfs.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
-            let exts = instance.enumerate_device_extension_properties(pd).unwrap_or_default();
-            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
-            let mut lacks: Vec<String> = Vec::new();
-            if vk::api_version_major(props.api_version) == 1 && vk::api_version_minor(props.api_version) < 3 {
-                lacks.push(format!("Vulkan 1.3 (it offers 1.{})", vk::api_version_minor(props.api_version)));
-            }
-            if qf.is_none() {
-                lacks.push("a graphics and compute queue".into());
-            }
-            for n in [ash::khr::swapchain::NAME, ash::khr::push_descriptor::NAME] {
-                if !has(n) {
-                    lacks.push(n.to_string_lossy().into_owned());
-                }
-            }
-            let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+            let lacks = offer.lacks();
             seen.push(format!(
-                "{name} ({:?}, driver {driver}{}{})",
-                props.device_type,
-                if layered { ", a translation layer" } else { "" },
+                "[{index}] {} ({:?}, driver {driver}{}{})",
+                offer.report.name,
+                offer.report.device_type,
+                if offer.layered() { ", a layer over another API" } else { "" },
                 if lacks.is_empty() { String::new() } else { format!("; lacks {}", lacks.join(", ")) }
             ));
-            if let Some(qf) = qf {
-                if fallback.is_none() || discrete {
-                    fallback = Some((pd, qf as u32, props));
-                }
-                if lacks.is_empty() {
-                    let kind = match props.device_type {
-                        vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                        vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
-                        vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-                        _ => 0,
-                    };
-                    let rank = if layered { 0 } else { 10 } + kind;
-                    if rank > chosen_rank || (rank == chosen_rank && discrete) {
-                        chosen_rank = rank;
-                        chosen = Some((pd, qf as u32, props));
-                    }
-                }
-            }
+            offers.push(offer);
         }
         // (Every card Vulkan lists, for a player's report: a laptop with two graphics chips.)
         crate::info!(
-            "Vulkan devices: {} (taken: a usable one, a native driver before a translation layer, then discrete, integrated, virtual, the CPU's, among equals the last discrete one, else the first; none usable: the last discrete one, else the first)",
+            "Vulkan devices: {} (taken: DS_VK_DEVICE=<index> if set, else a device that lacks nothing, a native one before a layered one, then discrete, integrated, virtual, the CPU's, among equals the last discrete one, else the first; none lacking nothing: the last discrete one, else the first)",
             seen.join(", ")
         );
-        let (pdev, qf, props) = chosen.or(fallback).ok_or("no Vulkan device with graphics+compute")?;
+        let explicit = std::env::var("DS_VK_DEVICE").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        let picked = crate::gpu::offer::pick(&offers, explicit)?;
+        let pdev = pdevs[picked.index];
+        let offer: &'static crate::gpu::offer::Offer = crate::gpu::offer::set(offers.swap_remove(picked.index));
+        crate::info!("Vulkan device taken: index {} ({}): {}", picked.index, offer.report.name, picked.why);
+        let lacks = offer.lacks();
+        if !lacks.is_empty() {
+            return Err(format!("the Vulkan device {} ({}) lacks what the engine needs: {} (DS_VK_DEVICE=<index> takes another of the listed devices)", picked.index, offer.report.name, lacks.join(", ")));
+        }
+        let qf = instance
+            .get_physical_device_queue_family_properties(pdev)
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .ok_or("no Vulkan device with graphics+compute")? as u32;
+        let props = instance.get_physical_device_properties(pdev);
         let device_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
         // (The design decides the translation's subgroup modes: `shaders::plain_modes`.)
         let checked = modes_checked_on(props.vendor_id, props.device_id);
@@ -697,7 +683,7 @@ fn init_inner() -> Result<(), String> {
                 crate::hostload::set_adapter_luid(idp.device_luid);
             }
             // (NVIDIA's NVML names the same card by this id: the overlay's GPU figures.)
-            crate::perfhud::set_device(props.vendor_id, idp.device_uuid);
+            crate::perfhud::set_device(idp.device_uuid);
         }
         crate::info!(
             "Vulkan device ids: PCI {:04x}:{:04x}; the translation's subgroup modes {} (DS_PLAIN_MODES=1 or 0 overrides)",
@@ -1159,6 +1145,14 @@ fn init_inner() -> Result<(), String> {
             .texture_compression_bc(core.texture_compression_bc != 0)
             .image_cube_array(core.image_cube_array != 0)
             .shader_int64(core.shader_int64 != 0)
+            // Enabled where the device offers them (the engine's use: the vertex stage's one form declares ClipDistance for the two
+            // Z clip planes; the direct device records depth bounds, alpha to one and line widths other than 1 when a draw asks,
+            // `direct::device::Capabilities`); a draw or module that needs one the device does not offer is refused by name
+            // (`state_feature_disabled`, `Offer::module_missing`).
+            .shader_clip_distance(offer.report.features.shader_clip_distance)
+            .depth_bounds(offer.report.features.depth_bounds)
+            .alpha_to_one(offer.report.features.alpha_to_one)
+            .wide_lines(offer.report.features.wide_lines)
             .shader_storage_image_write_without_format(core.shader_storage_image_write_without_format != 0)
             .shader_storage_image_read_without_format(core.shader_storage_image_read_without_format != 0)
             .vertex_pipeline_stores_and_atomics(core.vertex_pipeline_stores_and_atomics != 0)
@@ -1226,7 +1220,8 @@ fn init_inner() -> Result<(), String> {
             .descriptor_binding_update_unused_while_pending(bindless_ok)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(true)
+            // (No translated module or kernel declares Float16: enabled where offered, never required; the upscalers ask for it by name.)
+            .shader_float16(offer.report.features.shader_float16)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
             .shader_int8(true);
@@ -1245,15 +1240,16 @@ fn init_inner() -> Result<(), String> {
         // Pipeline binaries (`pipeline_binaries`): VK_KHR_maintenance5 (for
         // the capture flag) and VK_KHR_pipeline_binary with its feature.
         let has_m5 = instance.enumerate_device_extension_properties(pdev).unwrap_or_default().iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::maintenance5::NAME);
-        // (The store's mode file may turn them off for this card and driver: its driver refused
+        // (The store's mode file may turn them off for this device's shader binary and pipeline cache ids: its driver refused
         // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
         let tool = direct::tool_enabled();
         let store_off = if tool {
             None
         } else {
-            crate::gpu::pcache::set_identity(&device_name, &cache_id);
-            crate::gpu::pcache::binaries_off_for(&device_name, &cache_id)
+            let binary_id = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
+            crate::gpu::pcache::set_identity(&binary_id, &cache_id);
+            crate::gpu::pcache::binaries_off_for(&binary_id, &cache_id)
         };
         if let Some(why) = &store_off {
             crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");

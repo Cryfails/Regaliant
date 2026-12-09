@@ -55,7 +55,7 @@ const ENCS: [Enc; 20] = [
 ];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Stg {
+pub(super) enum Stg {
     Cs,
     Ps,
     Vs,
@@ -63,7 +63,7 @@ enum Stg {
 }
 
 impl Stg {
-    fn of(kind: u32) -> Self {
+    pub(super) fn of(kind: u32) -> Self {
         match kind {
             BUNDLE_COMPUTE => Self::Cs,
             BUNDLE_PIXEL => Self::Ps,
@@ -72,7 +72,7 @@ impl Stg {
         }
     }
 
-    fn tag(self) -> String {
+    pub(super) fn tag(self) -> String {
         match self {
             Self::Cs => "cs".into(),
             Self::Ps => "ps".into(),
@@ -83,7 +83,7 @@ impl Stg {
 }
 
 /// What a program is to the scan.
-enum Unit {
+pub(super) enum Unit {
     /// A graphics stage the whole-game store tool accepts (`Stage::from_raw`).
     Gfx(Arc<Stage>),
     /// A compute program the store tool accepts (`wholeset::compute_capture`).
@@ -94,17 +94,17 @@ enum Unit {
     Other { code: Vec<u32> },
 }
 
-struct Prog {
-    id: String,
-    stage: Stg,
-    unit: Unit,
+pub(super) struct Prog {
+    pub(super) id: String,
+    pub(super) stage: Stg,
+    pub(super) unit: Unit,
 }
 
 /// What the files hold: counts as the whole-game store tool takes them, and the distinct programs.
-struct Enumerated {
+pub(super) struct Enumerated {
     files: u32,
     by_stage: BTreeMap<u32, u32>,
-    progs: Vec<Prog>,
+    pub(super) progs: Vec<Prog>,
     distinct_gfx: u32,
     distinct_compute: u32,
     refused: BTreeMap<String, u32>,
@@ -127,7 +127,7 @@ fn raw_key(raw: &RawStage) -> u64 {
 /// The files' programs exactly as the whole-game store tool reads them (`wholeset::scan_raw`, the same bundles, the same
 /// parsers), each distinct one once: a graphics stage by its registered content hash, a compute program by its record id, a
 /// program the tool refuses by the hash of its bytes.
-fn enumerate(game: &Path) -> Result<Enumerated, String> {
+pub(super) fn enumerate(game: &Path) -> Result<Enumerated, String> {
     let mut e = Enumerated { files: 0, by_stage: BTreeMap::new(), progs: Vec::new(), distinct_gfx: 0, distinct_compute: 0, refused: BTreeMap::new() };
     let mut seen_bytes: BTreeSet<u64> = BTreeSet::new();
     let mut seen_id: BTreeSet<(u32, u64)> = BTreeSet::new();

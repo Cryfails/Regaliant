@@ -14,6 +14,8 @@ use rdna::translate::{Spec, Stage};
 pub(crate) mod compute;
 #[cfg(test)]
 mod covscan;
+#[cfg(test)]
+mod covscan3;
 pub(crate) mod computevk;
 pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;

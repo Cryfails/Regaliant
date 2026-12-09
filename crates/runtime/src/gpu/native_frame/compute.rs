@@ -3421,13 +3421,13 @@ impl Drop for VkGpu {
         let held = [self.ring.take(), self.watchdog.take(), self.host_ring.take().map(|(b, m, _)| (b, m)), self.zero.take().map(|(b, m, _)| (b, m))];
         #[cfg(not(feature = "loop-watchdog"))]
         let held = [self.ring.take(), self.host_ring.take().map(|(b, m, _)| (b, m)), self.zero.take().map(|(b, m, _)| (b, m))];
-        for (b, m) in held.into_iter().flatten() {
-            let c = crate::gpu::vk::ctx();
-            unsafe {
-                c.device.destroy_buffer(b, None);
-                c.device.free_memory(m, None);
-            }
-        }
+        // The device must be idle before any destroy (Vulkan, vkDestroyBuffer valid usage; `compute/teardown.rs`); the `sets` and
+        // `resolver` fields drop after this body, so this one wait covers them too.
+        let c = crate::gpu::vk::ctx();
+        teardown::teardown(|| c.wait_idle(), held, |b, m| unsafe {
+            c.device.destroy_buffer(b, None);
+            c.device.free_memory(m, None);
+        });
     }
 }
 
@@ -3763,3 +3763,4 @@ fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word
 }
 
 mod survey;
+mod teardown;

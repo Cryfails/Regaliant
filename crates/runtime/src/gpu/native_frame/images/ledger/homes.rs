@@ -201,6 +201,34 @@ mod tests {
         assert!(!h.is_repeat(key), "any other put forgets it");
     }
 
+    /// Needs nothing but the CPU: `cargo test ... the_homes_path_costs -- --ignored --nocapture`. What the walk pays per write in the table
+    /// (a debug build at opt-level 0 here: an upper bound, read the order of magnitude): 20 thousand buffer-sized puts over a table that
+    /// already holds 2 thousand image cells, and 20 thousand repeats of one image write.
+    #[test]
+    #[ignore]
+    fn the_homes_path_costs() {
+        use std::time::Instant;
+        let mut h = WriteHomes::default();
+        for i in 0..2000u64 {
+            h.put(0x1_0000_0000 + i * 0x4000, 0x1_0000_0000 + i * 0x4000 + 0x3000, Home::Cell { base: 0x1_0000_0000, level: (i % 8) as u32, layer: (i / 8) as u32 }, i + 1);
+        }
+        let t = Instant::now();
+        for i in 0..20_000u64 {
+            let a = 0x1_0000_0000 + (i * 0x9e37) % 0x800_0000;
+            h.put(a, a + 0x100 + (i % 7) * 0x1000, Home::Arena, 3000 + i);
+        }
+        let per_put = t.elapsed().as_nanos() as f64 / 20_000.0;
+        let key = (0x1_0000_0000u64, None);
+        h.set_last(key);
+        let t = Instant::now();
+        let mut n = 0u32;
+        for _ in 0..20_000 {
+            n += u32::from(h.is_repeat(key));
+        }
+        let per_repeat = t.elapsed().as_nanos() as f64 / 20_000.0;
+        println!("homes: {per_put:.0} ns per buffer-write put (table {} pieces), {per_repeat:.1} ns per repeat test ({n})", h.map.len());
+    }
+
     #[test]
     fn empty_and_reversed_spans_put_nothing() {
         let mut h = WriteHomes::default();

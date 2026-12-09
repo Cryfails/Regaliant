@@ -1461,7 +1461,7 @@ mod tests {
         // No record on disk, or none for a folder: named, never read as valid.
         let identity = super::super::vulkan::Identity {
             device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27, vendor: 1, device: 2, driver_version: 3, driver_id: 4,
-            driver_info: "driver".into(), pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
+            driver_info: "driver".into(), pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
         };
         assert_eq!(trusted_record(Path::new("no-such-store-root-for-the-test"), &identity), Err("complete_set_missing"));
     }

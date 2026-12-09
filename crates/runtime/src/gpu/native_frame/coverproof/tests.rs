@@ -376,7 +376,8 @@ fn the_ngg_prologue_sets_exec_from_the_wave_info_and_the_position_follows() {
         sop2("s_lshl_b32", 106, 107, k(12)),
         sop2("s_or_b32", 124, 0, 106),
         sopp("s_nop", 0),
-        sopp("s_sendmsg", 0),
+        // sendmsg(MSG_GS_ALLOC_REQ): message 9 (RDNA 2 ISA 12.5.1), the one message the NGG stage may send here.
+        sopp("s_sendmsg", 9),
         sop2("s_sub_i32", 106, k(64), 107),
         sop2("s_lshr_b64", 126, 193, 106),
         exp(20, [0, 255, 255, 255]),

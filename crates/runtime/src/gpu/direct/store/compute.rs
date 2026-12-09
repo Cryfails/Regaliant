@@ -41,6 +41,8 @@ const MAX_PROGRAM_BYTES: usize = 8 * (MAX_CODE_WORDS + MAX_HEADER_BYTES) + 16 * 
 pub(crate) const REG_PGM_LO: u32 = 0x20C;
 pub(crate) const REG_NUM_THREAD_X: u32 = 0x207;
 pub(crate) const REG_RSRC2: u32 = 0x213;
+/// COMPUTE_PGM_RSRC1 (Mesa gfx103 byte offset 0xB848, the register before COMPUTE_PGM_RSRC2 0xB84C): the program's float mode.
+pub(crate) const REG_RSRC1: u32 = 0x212;
 /// RSRC2 bits: USER_SGPR count 1..5, TGID_X/Y/Z_EN 7..9, TG_SIZE_EN 10, TIDIG_COMP_CNT 11..12, LDS_SIZE 15..23.
 const RSRC2_USER_SGPRS: (u32, u32) = (1, 0x1F);
 const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
@@ -150,12 +152,12 @@ impl ComputeCapture {
 
     /// The capture of a program with no shader object, from the registers its dispatches ran with: the
     /// 0x1e fixed bytes all zero (no stage facts), then the SH pairs the lowering reads (the program
-    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC2). The caller proves
+    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC1, RSRC2). The caller proves
     /// the dispatches agree; the modifier is absent.
-    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
+    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc1: u32, rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
         let mut header = vec![0u8; 0x1e];
         let pairs = [(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, num_thread[0]), (REG_NUM_THREAD_X + 1, num_thread[1]),
-            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC2, rsrc2)];
+            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC1, rsrc1), (REG_RSRC2, rsrc2)];
         header[0x1c] = pairs.len() as u8;
         for (reg, value) in pairs {
             header.extend_from_slice(&reg.to_le_bytes());
@@ -229,6 +231,7 @@ impl ComputeCapture {
 /// `unwrap_or(1)` read them leniently: `hle/libs/agc.rs`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ComputeRegs {
+    pub rsrc1: u32,
     pub rsrc2: u32,
     pub num_thread: [u32; 3],
 }
@@ -264,7 +267,17 @@ impl ComputeRegs {
             Ok(value)
         };
         let num_thread = [one(REG_NUM_THREAD_X)?, one(REG_NUM_THREAD_X + 1)?, one(REG_NUM_THREAD_X + 2)?];
-        Ok(Self { rsrc2: one(REG_RSRC2)?, num_thread })
+        // COMPUTE_PGM_RSRC1 holds the program's float mode: a header without it refuses by name (`float_mode_header_missing`).
+        let rsrc1 = match one(REG_RSRC1) {
+            Err(r) if r.name == refusal::HEADER_REG_MISSING => return Err(Refusal::with(rdna::translate::floatmode::refusal::HEADER_MISSING, format!("{REG_RSRC1:#x}"))),
+            other => other?,
+        };
+        Ok(Self { rsrc1, rsrc2: one(REG_RSRC2)?, num_thread })
+    }
+
+    /// The program's float mode (RSRC1's FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL).
+    pub(crate) fn float_mode(&self) -> rdna::translate::floatmode::FloatMode {
+        rdna::translate::floatmode::FloatMode::from_rsrc1(Stage::Compute, self.rsrc1)
     }
 
     pub(crate) fn user_sgprs(&self) -> u32 {
@@ -345,6 +358,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         out_semantics: Vec::new(),
         lane_identity: true,
         vertex_input_limit: None,
+        float_mode: Some(regs.float_mode()),
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -444,6 +458,17 @@ pub(super) fn normalized(text: &str) -> String {
     }
     flush(&mut word, &mut out);
     out.chars().take(60).collect()
+}
+
+/// Whether the translation's first binding is the program's SGPR block in a form the store reads: the uniform buffer, or (the fixed
+/// layout of the bindless form) the data read by its device address as push constants, no uniform buffer. Anything else, or no
+/// binding, is `sgpr_block_not_uniform`.
+fn sgpr_block_is_read_as_the_store_reads_it(first: Option<BindingKind>, bindless: bool) -> bool {
+    match first {
+        Some(BindingKind::SgprUniform) => true,
+        Some(BindingKind::SgprData) => bindless,
+        _ => false,
+    }
 }
 
 /// The default specs of the resources a program needs no descriptor facts for: plain buffers (no
@@ -588,11 +613,8 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
             return Err(Refusal::with(refusal::BINDING_UNSUPPORTED, name));
         }
     }
-    match translated.out.bindings.first().map(|b| b.kind) {
-        Some(BindingKind::SgprUniform) => {}
-        // The fixed layout: the block is read by its device address (push constants), no uniform buffer.
-        Some(BindingKind::SgprData) if spec.bindless => {}
-        _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
+    if !sgpr_block_is_read_as_the_store_reads_it(translated.out.bindings.first().map(|b| b.kind), spec.bindless) {
+        return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM));
     }
     // Push descriptors while every descriptor of the set (array elements counted) fits the least `maxPushDescriptors` a
     // device may report (VK_KHR_push_descriptor: the limit's minimum is 32), so one stored program serves every device;
@@ -1338,7 +1360,7 @@ mod tests {
 
     pub(super) fn regs(rsrc2: u32, local: [u32; 3]) -> Vec<(u32, u32)> {
         vec![(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, local[0]), (REG_NUM_THREAD_X + 1, local[1]),
-            (REG_NUM_THREAD_X + 2, local[2]), (REG_RSRC2, rsrc2)]
+            (REG_NUM_THREAD_X + 2, local[2]), (REG_RSRC1, 0x402c_0000), (REG_RSRC2, rsrc2)]
     }
 
     /// RSRC2 for `users` user SGPRs, TGID x enabled, `lds` 128-dword units.
@@ -1363,7 +1385,9 @@ mod tests {
             let mut pairs = full.clone();
             pairs.remove(i);
             let err = ComputeCapture::new(header(&pairs), &[END], 0).err().unwrap();
-            assert_eq!((err.name.as_str(), err.detail.as_str()), (refusal::HEADER_REG_MISSING, format!("{reg:#x}").as_str()));
+            // (RSRC1 is the program's float mode: its absence has its own name.)
+            let name = if *reg == REG_RSRC1 { rdna::translate::floatmode::refusal::HEADER_MISSING } else { refusal::HEADER_REG_MISSING };
+            assert_eq!((err.name.as_str(), err.detail.as_str()), (name, format!("{reg:#x}").as_str()));
         }
         let mut twice = full.clone();
         twice.push((REG_RSRC2, 0));
@@ -1405,6 +1429,16 @@ mod tests {
         assert_eq!(ok(rsrc2(2, 0) | RSRC2_TG_SIZE_EN, [64, 1, 1]), refusal::TG_SIZE_SGPR);
         assert_eq!(ok(rsrc2(2, 96), [64, 1, 1]), "");
         assert_eq!(ok(rsrc2(2, 97), [64, 1, 1]), refusal::LDS_OVER_LIMIT);
+    }
+
+    /// Row proof-0132, the code bound: a program of `MAX_CODE_WORDS` words is captured and one word more is `compute_code_too_large`
+    /// (s_nop is one word, so the program's extent is its length).
+    #[test]
+    fn code_past_the_word_limit_is_refused_by_name_and_code_at_it_is_not() {
+        const NOP: u32 = 0xbf80_0000;
+        let capture = |words: usize| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), &vec![NOP; words], 0);
+        assert_eq!(capture(MAX_CODE_WORDS).ok().map(|c| c.code.len()), Some(MAX_CODE_WORDS));
+        assert_eq!(capture(MAX_CODE_WORDS + 1).err().map(|r| r.name), Some(refusal::CODE_TOO_LARGE.to_string()));
     }
 
     #[test]
@@ -1755,7 +1789,7 @@ mod tests {
 
     #[test]
     fn a_program_without_a_shader_object_is_built_from_its_dispatch_registers_and_says_so() {
-        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x90, [64, 1, 1]).unwrap();
+        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x402c_0000, 0x90, [64, 1, 1]).unwrap();
         assert!(cap.from_registers);
         assert_eq!(cap.modifier, 0);
         assert_eq!(cap.code_hash, hash_words(&EBOOT_CODE));
@@ -2181,5 +2215,35 @@ mod tests {
         // Lowered again from its record, it is the same program.
         let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
         assert_eq!(again.program, l.program);
+    }
+
+    /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.
+    #[test]
+    fn a_translator_warning_a_missing_spec_and_a_block_that_is_not_the_sgpr_block_each_refuse_by_their_own_name() {
+        use crate::gpu::lane_probe::asm;
+        // proof-0136: s_getreg_b32 reads a hardware register the translation does not model and warns ("returns 0"); a compute
+        // translation with a warning is refused by name, and the same program without that instruction lowers.
+        let with = |code: &[u32]| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), code, 0).unwrap();
+        let mut warns = asm::sopk("s_getreg_b32", 0, 1);
+        warns.push(END);
+        let refused = lower(&with(&warns), true, None).err().expect("a warning refuses");
+        assert_eq!(refused.name, refusal::TRANSLATOR_WARNING);
+        assert!(refused.detail.contains("s_getreg_b32"), "{}", refused.detail);
+        assert_eq!(name(lower(&with(&[END]), true, None)), "");
+        // proof-0133: a resource the plan needs descriptor facts for (an image) has no default spec: without the dispatch's own
+        // specs it is refused by name and the index of the resource.
+        let cap = ComputeCapture::new(title_header(), &TITLE_CODE, 1).unwrap();
+        let unknown = lower(&cap, true, None).err().expect("images have no default spec");
+        assert_eq!(unknown.name, refusal::RESOURCE_SPEC_UNKNOWN);
+        // proof-0135: the first binding is the SGPR block as a uniform buffer in either form, as push-constant data only in the
+        // bindless form (the fixed layout), and anything else, or none, is not the block.
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprUniform), false));
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprUniform), true));
+        assert!(!sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprData), false));
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprData), true));
+        for other in [BindingKind::Buffer(0), BindingKind::Image(0), BindingKind::Sampler(0), BindingKind::ImageArray(0)] {
+            assert!(!sgpr_block_is_read_as_the_store_reads_it(Some(other), true) && !sgpr_block_is_read_as_the_store_reads_it(Some(other), false));
+        }
+        assert!(!sgpr_block_is_read_as_the_store_reads_it(None, true));
     }
 }

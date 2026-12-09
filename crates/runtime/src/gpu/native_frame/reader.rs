@@ -629,15 +629,45 @@ impl Reader {
                 }
             }
             op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range(Space::Sh, p(0) & 0xFFFF, n, p),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            // PAL `PM4_ME_SET_SH_REG` / `PM4_MEC_SET_SH_REG` ordinal2: reg_offset 15:0, vmid_shift 27:23 (compute engine), index 31:28 (1 insert_vmid,
+            // 3 apply_kmd_cu_and_mask: the value is changed by the driver's CU mask or a VMID): any of those bits set is a write this walk does not
+            // carry out, named with the field above bit 22.
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => {
+                if p(0) >> 23 != 0 {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, p(0) >> 23);
+                } else {
+                    self.set_range(Space::Sh, p(0) & 0xFFFF, n, p)
+                }
+            }
+            op::SET_UCONFIG_REG => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            // PAL `PFP_SET_UCONFIG_REG_INDEX_index_enum`: 0 default, 2 index_type (the register VGT_INDEX_TYPE, written like INDEX_TYPE), 3
+            // num_instances (the register is VGT_NUM_INSTANCES: the reader's instance count is set as NUM_INSTANCES sets it); another index is named.
+            op::SET_UCONFIG_REG_INDEX => match p(0) >> 28 {
+                0 | 2 => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+                3 => {
+                    self.set_range(Space::Uc, p(0) & 0xFFFF, n, p);
+                    if n >= 2 {
+                        self.num_instances = p(1).max(1);
+                    }
+                }
+                other => self.skips.note_detail(name::REG_INDEX_UNMODELLED, other),
+            },
             op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
             op::SET_SH_REG_OFFSET => self.skips.note(name::SET_SH_REG_OFFSET),
             op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
             op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
             op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
-            op::CLEAR_STATE => self.regs.clear_context(),
-            op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
+            // PAL `PFP_CLEAR_STATE_cmd_enum`: 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state (the same four operations as the
+            // private CONTEXT_STATE packet); the field is bits 3:0 of the one payload dword. Another value is named, nothing is done.
+            op::CLEAR_STATE => self.context_state(p(0) & 0xF, name::CLEAR_STATE_CMD_UNKNOWN),
+            op::PFP_SYNC_ME => {}
+            // PAL `PM4_ME_CONTEXT_CONTROL`: dword 1 the load enables, dword 2 the shadow enables (what the CP loads and saves across a context switch
+            // with a shadow area). All zero is a packet that does nothing; any bit set asks for a load or shadow of register state that is not modelled.
+            op::CONTEXT_CONTROL => {
+                if p(0) != 0 || (n > 1 && p(1) != 0) {
+                    self.skips.note(name::CONTEXT_CONTROL_BITS_UNMODELLED);
+                }
+            }
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
             op::ACQUIRE_MEM => self.counts.events += 1,
             op::EVENT_WRITE => {
@@ -646,12 +676,24 @@ impl Reader {
                 // ordinal2 `event_type : 6`, `reserved1 : 2`, `event_index : 4`).
                 let first = p(0);
                 let event = first & 0x3F;
+                let index = (first >> 8) & 0xF;
+                let mut named = true;
                 if occlusion_event(event) {
                     self.skips.note_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
                 } else if event == EVENT_SAMPLE_PIPELINESTAT {
                     self.skips.note(name::PIPELINE_STAT_EVENT_UNMODELLED);
                 } else if streamout_stat_event(event) {
                     self.skips.note_detail(name::STREAMOUT_STAT_EVENT_UNMODELLED, event);
+                } else {
+                    named = false;
+                }
+                // The packet's layout is defined only for the indices of PAL `ME_EVENT_WRITE_event_index_enum`: 0 (other) and 4
+                // (cs_vs_ps_partial_flush) carry no address (ordinal3 and ordinal4 are defined for indices 1 to 3 only), so such an event
+                // writes nothing to memory; the event type is a flush, sync, trace or counter control of the GPU itself, which a native
+                // engine does with its own barriers. Any other index with a type that has no rule for it (5 to 7, 12 to 15, GFX11 8 to 11, or
+                // 1 to 3 with a type that does not carry that form) is named. Cost: two compares per EVENT_WRITE.
+                if !named && index != 0 && index != 4 && event_address_index(event) != Some(index) {
+                    self.skips.note_detail(name::EVENT_INDEX_UNMODELLED, index);
                 }
                 // One rule for every event type that carries an address (`event_address_index`): with its index and fewer than 3
                 // payload dwords the address words are missing; with a high dword past bit 47 the address is not one the engine reads.
@@ -744,6 +786,17 @@ impl Reader {
                 let a = addr64(p(0) & !3, p(1));
                 let c = p(2);
                 let size = c & 0xF_FFFF;
+                // PAL `PM4_PFP_INDIRECT_BUFFER` ordinal4: ib_size 19:0, chain 20, pre_ena 21, vmid 27:24, cache_policy 29:28 (a cache hint, all
+                // four values defined), pre_resume 30. pre_ena only enables a preemption the walk never does. A nonzero vmid is another address
+                // space and pre_resume a buffer resumed after a preemption: neither is carried out, the buffer is named and not followed.
+                if (c >> 24) & 0xF != 0 {
+                    self.skips.note_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 1);
+                    return Flow::Next;
+                }
+                if c & (1 << 30) != 0 {
+                    self.skips.note_detail(name::INDIRECT_BUFFER_FIELD_UNMODELLED, 2);
+                    return Flow::Next;
+                }
                 if c & (1 << 20) != 0 {
                     return Flow::Chain(a, size);
                 }
@@ -956,6 +1009,10 @@ impl Reader {
         if space == Space::Sh && crate::heapprobe::on() {
             crate::heapprobe::note_sh(first, n.saturating_sub(1) as u32, self.cur_packet);
         }
+        // One compare per packet: an index past the register file is named (the writes inside it are still done).
+        if first as u64 + n.saturating_sub(1) > self.regs.array_mut(space).len() as u64 {
+            self.skips.note_detail(name::REG_BEYOND_FILE, 1);
+        }
         for i in 1..n {
             self.regs.set(space, first + (i - 1) as u32, p(i));
         }
@@ -997,6 +1054,23 @@ impl Reader {
         }
     }
 
+    /// The four context-state operations (0 clear, 1 push, 2 pop, 3 push then clear) of CLEAR_STATE and of the private CONTEXT_STATE packet.
+    fn context_state(&mut self, cmd: u32, unknown: &'static str) {
+        match cmd {
+            0 => self.regs.clear_context(),
+            1 => self.ctx_stack.push(self.regs.save_context()),
+            2 => match self.ctx_stack.pop() {
+                Some(c) => self.regs.restore_context(c),
+                None => self.skips.note(name::CONTEXT_POP_EMPTY),
+            },
+            3 => {
+                self.ctx_stack.push(self.regs.save_context());
+                self.regs.clear_context();
+            }
+            other => self.skips.note_detail(unknown, other),
+        }
+    }
+
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         match operation {
@@ -1009,19 +1083,7 @@ impl Reader {
                     self.skips.note(name::LOD_STATS_NOT_WRITTEN);
                 }
             }
-            pop::CONTEXT_STATE => match a(0) {
-                0 => self.regs.clear_context(),
-                1 => self.ctx_stack.push(self.regs.save_context()),
-                2 => match self.ctx_stack.pop() {
-                    Some(c) => self.regs.restore_context(c),
-                    None => self.skips.note(name::CONTEXT_POP_EMPTY),
-                },
-                3 => {
-                    self.ctx_stack.push(self.regs.save_context());
-                    self.regs.clear_context();
-                }
-                other => self.skips.note_detail(name::CONTEXT_OP_UNKNOWN, other),
-            },
+            pop::CONTEXT_STATE => self.context_state(a(0), name::CONTEXT_OP_UNKNOWN),
             pop::ACB_RESET => self.regs.clear_sh(),
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 if operation == pop::PUSH_MARKER {
@@ -1053,6 +1115,8 @@ impl Reader {
                 self.note_unrun_writer();
                 self.counts.draws += 1;
                 self.counts.draw_multi_instanced += 1;
+                // The title's own packet (`sceAgcDcbDrawIndexMultiInstanced`: count, index address, ids address, instances): no consumer draws it.
+                self.skips.note(name::DRAW_MULTI_INSTANCED_UNMODELLED);
             }
             other => self.skips.note_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
         }

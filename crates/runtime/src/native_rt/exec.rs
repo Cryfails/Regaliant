@@ -1755,6 +1755,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "arm" => &AB_ARM,
         "armcpu" => &AB_ARM_CPU,
         "slowexec" => &AB_SLOW_EXEC,
+        "listchunk" => &AB_LIST_CHUNK,
         "slowrec" => &AB_SLOW_REC,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
@@ -1834,6 +1835,26 @@ fn title_watched(a: u64) -> bool {
 
 /// The held pages' counts at the last A/B phase's end (`native_rt::hold::counts`).
 static HOLD_AT_PHASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `DS_NATIVE_LIST_CHUNK_US=<us>` (alone mode, the lister on its own thread; a retry of
+/// NATIVE-TRIED.md's entry of 2026-12-09 with short phases): the work the lister recorded since
+/// the last submission handed to the GPU when the GPU has run dry (lane 0's timeline at its last
+/// submission) and the lister has been recording at least that long, checked at each of its
+/// batches' ends (`Lister::after_batch`), so the GPU starts on a long submission's first parts
+/// (queue 0x50's chain) while the order side records the rest. `native set listchunk 0|1`
+/// (`AB_LIST_CHUNK`; on, 250 us unless the variable says otherwise).
+pub static AB_LIST_CHUNK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+/// The lister's submissions made by `list_chunk_us` so far.
+static LIST_CHUNKS: AtomicU64 = AtomicU64::new(0);
+fn list_chunk_us() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    let v = *V.get_or_init(|| if alone() { std::env::var("DS_NATIVE_LIST_CHUNK_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0) } else { 0 });
+    if !::native::exec::ab(&AB_LIST_CHUNK, || v > 0) {
+        return 0;
+    }
+    if v > 0 { v } else { 250 }
+}
+/// The lister's early submissions (`LIST_CHUNKS`) at the last A/B phase's start.
+static CHUNKS_AT_PHASE: AtomicU64 = AtomicU64::new(0);
 /// The order side's waits for the look thread's looks (`look_waits`, `look_wait_ns`) at the last
 /// A/B phase's start.
 static LOOK_AT_PHASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -12385,6 +12406,9 @@ struct Run {
 struct Lister {
     /// The order side's count of ops that end a streak of small dispatches (`link::Ctx`).
     breaks: u64,
+    /// `list_chunk_us`: when a batch's end first found work recorded since the last submission,
+    /// and the executor's submissions then (a submission since starts the time again).
+    chunk_t: Option<(Instant, u64)>,
     /// Its counters (`LStats`).
     stats: LStats,
     /// The order side's flip, queue and op count at the item it runs (`Item`).
@@ -13583,7 +13607,7 @@ impl Run {
             if look_census_on() {
                 crate::info!("native exec: the look thread's windows by the engine's owner, a flip in the last {} flips: {}", fl as u64, look_census_line(fl));
             }
-            crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(25), per(23), per(24) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(26), per(27), per(28), per(30), per(33), per(31), per(32), per(29) / 1e6);
+            crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(24), per(22), per(23) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(25), per(26), per(27), per(29), per(32), per(30), per(31), per(28) / 1e6);
             {
                 let w = self.k.sync().ex.stats.barrier_why;
                 let all = self.k.sync().ex.stats.full_barriers.max(1) as f64;
@@ -16409,6 +16433,8 @@ impl Run {
                     let hd: Vec<u64> = (0..4).map(|k| hc[k].saturating_sub(HOLD_AT_PHASE[k].swap(hc[k], Ordering::Relaxed))).collect();
                     let lw = [self.stats.look_waits, self.stats.look_wait_ns];
                     let lwd: Vec<u64> = (0..2).map(|k| lw[k].saturating_sub(LOOK_AT_PHASE[k].swap(lw[k], Ordering::Relaxed))).collect();
+                    let lc = LIST_CHUNKS.load(Ordering::Relaxed);
+                    let lcd = lc.saturating_sub(CHUNKS_AT_PHASE.swap(lc, Ordering::Relaxed));
                     if f0 > 0 {
                         let mut more = String::new();
                         if dropped > 0 {
@@ -16431,6 +16457,9 @@ impl Run {
                         }
                         if look_thread_on() {
                             more += &format!(", the order side waiting {:.1} times a flip for looks under way on the look thread ({:.2} ms a flip)", lwd[0] as f64 / n as f64, lwd[1] as f64 / 1e6 / n as f64);
+                        }
+                        if lcd > 0 {
+                            more += &format!(", the lister's work handed to the GPU early {:.1} times a flip (DS_NATIVE_LIST_CHUNK_US)", lcd as f64 / n as f64);
                         }
                         crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.k.sync().ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
@@ -18040,6 +18069,27 @@ impl Lister {
     fn after_batch(&mut self) {
         LX_GPU_NS.store(self.ex.stats.gpu_busy_ns, Ordering::Relaxed);
         LX_WAIT_NS.store(self.ex.stats.wait_ns, Ordering::Relaxed);
+        // (`list_chunk_us`: the work recorded since the last submission handed to the GPU once it
+        // has been recorded that long and the GPU has run dry, here on the lister's thread with
+        // no wait for the order side. A new command buffer begins with a full barrier, binds
+        // again and closes what was open (`end_pass`), as at a submission's end.)
+        let cu = list_chunk_us();
+        if cu == 0 || !self.ex.recording() {
+            self.chunk_t = None;
+            return;
+        }
+        let (now, subs) = (Instant::now(), self.ex.lane_submitted(0));
+        match self.chunk_t {
+            Some((t0, s0)) if s0 == subs => {
+                if now.duration_since(t0) >= Duration::from_micros(cu) && self.ex.ran_dry() {
+                    let r = self.ex.flush();
+                    self.ok(r);
+                    self.chunk_t = None;
+                    LIST_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            _ => self.chunk_t = Some((now, subs)),
+        }
     }
 
     /// A CP write (RELEASE_MEM, WRITE_DATA, `Op::Write`) after the work before it: as a buffer
@@ -20980,7 +21030,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
+    let mut r = Run { list_rep: [0; 6], flushed_at: 0, pre_seen: (HashSet::new(), HashSet::new(), (u64::MAX, u64::MAX), u64::MAX), alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, chunk_t: None, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

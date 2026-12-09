@@ -584,6 +584,7 @@ impl Rig {
             dispatch_indirect_base: 0,
             bases_unknown: self.bases_unknown,
             num_instances: instances,
+            num_instances_set: true,
             predicated,
         };
         let io = Io { arena: &self.arena, rec: &mut self.rec, holes: &mut self.holes };
@@ -1207,6 +1208,42 @@ fn hw_bounds_ends_an_unchecked_buffer_where_its_checks_did() {
     let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
     // bias 0x10: range (0x10 + 64) = 80, exact = (0x10 & !3) + 64 = 80.
     assert!(desc.contains("range: 80"), "{desc}");
+}
+
+/// A draw on a queue whose NUM_INSTANCES was never set (`CommandCtx::num_instances_set` false) is refused by name before it plans or prepares anything and
+/// records nothing; the same draw with it set is drawn.
+#[test]
+fn a_draw_on_a_queue_whose_num_instances_was_never_set_is_refused_by_name_and_draws_nothing() {
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let regs = regs_with(0x10d0980000);
+    for opcode in [op::DRAW_INDEX_AUTO, op::DRAW_INDEX_2, op::DRAW_INDEX_OFFSET_2, op::DRAW_INDIRECT, op::DRAW_INDEX_INDIRECT] {
+        let at = At { queue: 0, submit: 1, packet: 0x2000, seq: r.seq };
+        let c = CommandCtx {
+            queue: at.queue,
+            submit: at.submit,
+            seq: at.seq,
+            opcode,
+            at: 0x2000,
+            payload: &[3, 2],
+            regs: &regs,
+            index_base: 0,
+            index_count: 0,
+            draw_indirect_base: 0,
+            dispatch_indirect_base: 0,
+            bases_unknown: 0,
+            num_instances: 1,
+            num_instances_set: false,
+            predicated: false,
+        };
+        let io = Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes };
+        let mut cx = Ctx::replay(io, &mut r.imgs, &r.store, &mut r.unrun);
+        let verdict = r.lane.draw(&at, &c, &mut cx);
+        assert_eq!(verdict, Verdict::Skip(refusal::NUM_INSTANCES_UNSET), "{opcode:#x}");
+    }
+    assert_eq!(count(&r.take(), "draw cb"), 0, "nothing drawn");
+    // Must change nothing: with the flag set the same draw is drawn.
+    assert_eq!(r.auto(&regs), Verdict::Done);
 }
 
 #[test]

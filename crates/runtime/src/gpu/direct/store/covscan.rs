@@ -27,7 +27,21 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
+
+/// CPU time by call over all threads (nanoseconds), for the run's summary: the entry, the code shapes (which include the next
+/// two), the fetched-bits proof, the storage-mip proof, `facts_of`, the cross-lane scan and the compute lowering.
+const PHASES: [&str; 7] = ["entry", "code_shapes(incl fetched_bits, storage_mips)", "fetched_bits", "storage_mips", "facts_of", "lanes_scan", "lower"];
+static PHASE_NS: [AtomicU64; 7] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static DONE: AtomicUsize = AtomicUsize::new(0);
+
+fn timed<T>(phase: usize, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let r = f();
+    PHASE_NS[phase].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    r
+}
 
 /// The whole-game store tool's counts for the game's files at the time the lane was made (`WHOLE_FILES`,
 /// `WHOLE_PROGRAMS_BY_STAGE`): the scan reports them beside its own and says whether they match.
@@ -336,7 +350,7 @@ fn slot_rows(insts: &[Inst], plan: &Plan, user_sgprs: u16, user_base: u16, tag: 
                     out.shape(tag, "image:dim_not_named");
                 }
             }
-            match analysis::fetched_bits(insts, user_sgprs, user_base, &plan.inst_res, i) {
+            match timed(2, || analysis::fetched_bits(insts, user_sgprs, user_base, &plan.inst_res, i)) {
                 Err(name) => out.shape(tag, format!("image:fetch_bits:{name}")),
                 Ok(b) => {
                     out.shape(tag, "image:fetch_bits:ok");
@@ -349,7 +363,7 @@ fn slot_rows(insts: &[Inst], plan: &Plan, user_sgprs: u16, user_base: u16, tag: 
                 }
             }
             if r.written && r.kind == ResKind::Image {
-                match crate::gpu::native_frame::mipproof::written_levels(insts, plan, i) {
+                match timed(3, || crate::gpu::native_frame::mipproof::written_levels(insts, plan, i)) {
                     Err(name) => out.shape(tag, format!("image:storage_mips:{name}")),
                     Ok(_) => out.shape(tag, "image:storage_mips:ok"),
                 }
@@ -394,12 +408,12 @@ fn analyze_inner(p: &Prog, tag: &str, out: &mut Out) {
     match &p.unit {
         Unit::Gfx(stage) => {
             let user_base = if p.stage == Stg::Vs { 8 } else { 0 };
-            let entry = Entry::of(stage.clone());
+            let entry = timed(0, || Entry::of(stage.clone()));
             match entry.refusal() {
                 Some(name) => out.shape(tag, format!("entry:{name}")),
                 None => out.shape(tag, "entry:ok"),
             }
-            code_shapes(&stage.code, stage.view.user_sgprs, user_base, None, tag, out);
+            timed(1, || code_shapes(&stage.code, stage.view.user_sgprs, user_base, None, tag, out));
             facts_shapes(&entry.facts, tag, out);
         }
         Unit::Compute(cap) => {
@@ -410,15 +424,15 @@ fn analyze_inner(p: &Prog, tag: &str, out: &mut Out) {
             let wave64 = wholetool::compute_wave64(cap);
             let user = regs.user_sgprs() as u16;
             let seeds = regs.seeds();
-            let insts = code_shapes(&cap.code, user, 0, Some(&seeds), tag, out);
-            let facts = wholeset::facts_of(&cap.code, user, 0);
+            let insts = timed(1, || code_shapes(&cap.code, user, 0, Some(&seeds), tag, out));
+            let facts = timed(4, || wholeset::facts_of(&cap.code, user, 0));
             facts_shapes(&facts, tag, out);
             if let Some(insts) = insts {
                 let threads: u64 = regs.num_thread.iter().map(|&n| u64::from(n)).product();
                 if threads == 0 || regs.num_thread.iter().any(|&n| n >> 16 != 0) {
                     out.shape(tag, "lanes:not_scanned:group_size_not_whole");
                 } else {
-                    let found = super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4);
+                    let found = timed(5, || super::lanes::scan(&insts, wave64, threads, u64::from(regs.lds_dwords()) * 4));
                     if !found.all.is_empty() {
                         out.shape(tag, "lanes:cross_lane_forms");
                     }
@@ -444,7 +458,7 @@ fn analyze_inner(p: &Prog, tag: &str, out: &mut Out) {
             match specs {
                 Err(name) => out.shape(tag, format!("lower:not_run:{name}")),
                 Ok(_) if std::env::var("DS_COVSCAN_LOWER").is_ok_and(|v| v == "0") => {}
-                Ok(specs) => match super::compute::lower(cap, wave64, Some(&specs)) {
+                Ok(specs) => match timed(6, || super::compute::lower(cap, wave64, Some(&specs))) {
                     Ok(_) => out.shape(tag, "lower:ok"),
                     Err(r) => {
                         out.shape(tag, format!("lower:refused:{}", r.name));
@@ -480,6 +494,10 @@ fn analyze(p: &Prog) -> Out {
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| analyze_inner(p, &tag, &mut out)));
     if done.is_err() {
         out.shape(&tag, "panic:analysis");
+    }
+    let n = DONE.fetch_add(1, Ordering::Relaxed) + 1;
+    if n % 2000 == 0 {
+        eprintln!("covscan: {n} programs done");
     }
     out
 }
@@ -543,7 +561,12 @@ fn run(game: &Path, out_dir: &Path) -> Result<String, String> {
     // The store tool's own counts first: the same files and parsers (the progress line the dry run prints).
     let set = wholetool::load_set(game)?;
     let t_set = t0.elapsed().as_secs_f64();
-    let e = enumerate(game)?;
+    let mut e = enumerate(game)?;
+    // `DS_COVSCAN_STRIDE=n` takes every nth distinct program: a timing sample, never the counted run.
+    let stride: usize = std::env::var("DS_COVSCAN_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    if stride > 1 {
+        e.progs = e.progs.into_iter().enumerate().filter(|(i, _)| i % stride == 0).map(|(_, p)| p).collect();
+    }
     let t_enum = t0.elapsed().as_secs_f64();
     let outs = wholetool::parallel(&e.progs, wholetool::threads(), analyze);
     let t_scan = t0.elapsed().as_secs_f64();
@@ -623,6 +646,8 @@ fn run(game: &Path, out_dir: &Path) -> Result<String, String> {
     let _ = writeln!(s, "- resource slots: {slot_total}, ambiguous: {slot_ambiguous} (a descriptor whose dwords come from more than one root, an unknown dword, or a table entry picked at run time); by stage and kind (slots, ambiguous): [{}]",
         slot_by.iter().map(|(k, (n, a))| format!("{k}={n}/{a}")).collect::<Vec<_>>().join(", "));
     let _ = writeln!(s, "- opcodes the decoder's tables name: {}; used by at least one program: {}; unused: {unused}; used but unnamed by the tables: {unnamed}", defined_ops().len(), defined_ops().len() - unused);
+    let _ = writeln!(s, "- sample: {}", if stride > 1 { format!("EVERY {stride}th program (a timing sample, not the full scan)") } else { "none, every distinct program".to_string() });
+    let _ = writeln!(s, "- CPU seconds by call, all threads: [{}]", PHASES.iter().zip(&PHASE_NS).map(|(n, t)| format!("{n}={:.1}", t.load(Ordering::Relaxed) as f64 / 1e9)).collect::<Vec<_>>().join(", "));
     let _ = writeln!(s, "- compute lowering ran: {}", if std::env::var("DS_COVSCAN_LOWER").is_ok_and(|v| v == "0") { "no (DS_COVSCAN_LOWER=0)" } else { "yes" });
     let _ = writeln!(s, "\n## Top shapes by programs\n");
     for (name, (n, _)) in shape_rows.iter().take(30) {

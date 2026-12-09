@@ -869,6 +869,15 @@ pub struct Spec {
     /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
     /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
     pub lane_identity: bool,
+    /// Pixel stage: the program's export of a stencil value (the Z export's stencil channel, `FragStencilRefEXT`) is left out of the
+    /// module: no `StencilExportEXT` capability, no `SPV_EXT_shader_stencil_export` extension, no output and no `StencilRefReplacingEXT`.
+    /// The runtime sets it for a draw that exports the stencil (DB_SHADER_CONTROL bits 1 and 2) but does not consume the exported value:
+    /// the stencil is not tested or the test and operations never read a reference value. Vulkan (VK_EXT_shader_stencil_export,
+    /// FragStencilRefEXT): the exported value "will be used as the stencil reference value used in stencil testing", so with no stencil
+    /// test reading a reference it has no effect. The early-fragment-test decision still treats the export as present (`T::stencil_dropped`).
+    /// False: the export is declared as the program writes it (the old core's translations, tests). Part of the spec's words and hash only
+    /// when set.
+    pub stencil_dropped: bool,
     /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
     /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
     /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
@@ -1056,6 +1065,9 @@ impl std::hash::Hash for Spec {
         }
         if self.lane_identity {
             0x4C41_4944u32.hash(state);
+        }
+        if self.stencil_dropped {
+            0x5354_4452u32.hash(state);
         }
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
@@ -2141,6 +2153,8 @@ pub(crate) struct T<'a> {
     pub out_depth: Option<Word>,
     /// The fragment's stencil reference (`FragStencilRefEXT`) and sample mask (`SampleMask`) outputs: an export to the Z target.
     pub out_stencil: Option<Word>,
+    /// The program has a stencil export that `Spec::stencil_dropped` left out of the module (the early-fragment-test decision takes it as present).
+    pub stencil_dropped: bool,
     pub out_smask: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
@@ -4124,6 +4138,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         clip_var: None,
         out_depth: None,
         out_stencil: None,
+        stencil_dropped: false,
         out_smask: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
@@ -5020,7 +5035,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             }
             if tr.out_depth.is_some() {
                 tr.b.execution_mode(func, ExecutionMode::DepthReplacing, []);
-            } else if tr.out_stencil.is_none() && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
+            } else if tr.out_stencil.is_none() && !tr.stencil_dropped && (spec.early_tests || (spec.early_ok && !writes_memory(code))) {
                 tr.b.execution_mode(func, ExecutionMode::EarlyFragmentTests, []);
             }
         }
@@ -6276,6 +6291,7 @@ impl Spec {
             clip_planes,
             out_semantics,
             lane_identity,
+            stencil_dropped,
             vertex_input_limit,
             float_mode,
         } = self;
@@ -6316,6 +6332,7 @@ impl Spec {
             *bindless,
             *clip_planes,
             *lane_identity,
+            *stencil_dropped,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -6613,6 +6630,7 @@ impl Spec {
             clip_planes: f(34),
             out_semantics,
             lane_identity: f(35),
+            stencil_dropped: f(36),
             vertex_input_limit,
             float_mode,
         })
@@ -7248,6 +7266,7 @@ mod tests {
             clip_planes: false,
             out_semantics: Vec::new(),
             lane_identity: false,
+            stencil_dropped: false,
             vertex_input_limit: None,
             float_mode: None,
         }
@@ -8599,6 +8618,108 @@ mod tests {
         assert!(w.iter().any(|x| x.contains("mrtz alpha export")), "{w:?}");
         let (_, _, _, _, w) = run(0x1, true);
         assert!(w.iter().any(|x| x.contains("mrtz compressed export with EN")), "{w:?}");
+    }
+
+    /// `Spec::stencil_dropped`: the Z export's stencil channel is left out of the module (no `StencilExportEXT` capability, no
+    /// `SPV_EXT_shader_stencil_export` extension, no `FragStencilRefEXT` output, no `StencilRefReplacingEXT` mode) for every form of the
+    /// export (plain and compressed, alone and with the depth and the mask), and the depth and the mask stay. The early-fragment-test
+    /// decision is the same with the bit on and off (the export counts as present). A program with no stencil export is the same module
+    /// with the bit on and off, and the bit is part of the spec's words and hash only when set.
+    #[test]
+    fn a_dropped_stencil_export_leaves_no_declaration_and_changes_nothing_else() {
+        const STENCIL_REF_REPLACING: u32 = 5027;
+        const EARLY_FRAGMENT_TESTS: u32 = 9;
+        const DEPTH_REPLACING: u32 = 12;
+        let z_export = |en: u32, compr: bool, drop: bool, early: bool, early_ok: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = ps_spec(&[]);
+            spec.stencil_dropped = drop;
+            spec.early_tests = early;
+            spec.early_ok = early_ok;
+            let out = translate(&code, &plan, &spec).unwrap();
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let builtin = |b: spirv::BuiltIn| m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == b))).count();
+            let cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::StencilExportEXT))));
+            let ext = m.extensions.iter().any(|i| matches!(i.operands.first(), Some(rspirv::dr::Operand::LiteralString(n)) if n == "SPV_EXT_shader_stencil_export"));
+            let modes = execution_modes(&out.spirv);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            (out.spirv.clone(), builtin(spirv::BuiltIn::FragStencilRefEXT), builtin(spirv::BuiltIn::FragDepth), builtin(spirv::BuiltIn::SampleMask), cap, ext, modes)
+        };
+        // Every form of the export that carries a stencil: plain with each channel combination, and compressed (stencil in X, mask in Y).
+        for (en, compr, depth, mask) in [(0x2, false, 0, 0), (0x3, false, 1, 0), (0x6, false, 0, 1), (0x7, false, 1, 1), (0x3, true, 0, 0), (0xF, true, 0, 1)] {
+            let (kept, k_stencil, k_depth, k_mask, k_cap, k_ext, k_modes) = z_export(en, compr, false, false, false);
+            assert_eq!((k_stencil, k_depth, k_mask, k_cap, k_ext), (1, depth, mask, true, true), "kept EN {en:#x} compr {compr}");
+            assert!(k_modes.contains(&STENCIL_REF_REPLACING));
+            let (dropped, d_stencil, d_depth, d_mask, d_cap, d_ext, d_modes) = z_export(en, compr, true, false, false);
+            assert_eq!((d_stencil, d_depth, d_mask, d_cap, d_ext), (0, depth, mask, false, false), "dropped EN {en:#x} compr {compr}");
+            assert!(!d_modes.contains(&STENCIL_REF_REPLACING), "{d_modes:?}");
+            assert_eq!(d_modes.contains(&DEPTH_REPLACING), depth == 1);
+            assert_ne!(kept, dropped, "the module differs: EN {en:#x} compr {compr}");
+            // The early-fragment-test decision is the one it was: a program with a stencil export never declares the mode, whatever the
+            // bit and the state say, and the other modes are the kept ones less StencilRefReplacing.
+            for (early, early_ok) in [(true, false), (false, true), (true, true)] {
+                let (_, _, _, _, _, _, k) = z_export(en, compr, false, early, early_ok);
+                let (_, _, _, _, _, _, d) = z_export(en, compr, true, early, early_ok);
+                assert!(!k.contains(&EARLY_FRAGMENT_TESTS) && !d.contains(&EARLY_FRAGMENT_TESTS), "EN {en:#x} compr {compr} early {early} ok {early_ok}");
+                assert_eq!(d, k.iter().copied().filter(|&m| m != STENCIL_REF_REPLACING).collect::<Vec<_>>());
+            }
+        }
+        // A program with no stencil channel (depth only, mask only, a compressed export with only the mask) is the same module either way.
+        for (en, compr) in [(0x1, false), (0x4, false), (0x5, false), (0xC, true)] {
+            for (early, early_ok) in [(false, false), (true, false), (false, true)] {
+                let kept = z_export(en, compr, false, early, early_ok);
+                let dropped = z_export(en, compr, true, early, early_ok);
+                assert_eq!(kept, dropped, "EN {en:#x} compr {compr}");
+                assert!(!kept.4 && !kept.5 && kept.1 == 0);
+            }
+        }
+        // A program with no Z export (a colour export) is the same module either way, and still declares the early tests when asked.
+        let words = [
+            0xc8160702, 0xc8220700, 0xc82e0701, 0xc85a0802, 0xc8280200, 0xc8290201, 0xc8260c02, 0xc8320c00, 0xf800180f, 0x160b0805, 0xbf810000,
+        ];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut spec = ps_spec(&[(0, false), (1, true), (1, true), (2, true)]);
+        spec.early_tests = true;
+        let kept = translate(&code, &plan, &spec).unwrap();
+        spec.stencil_dropped = true;
+        let dropped = translate(&code, &plan, &spec).unwrap();
+        assert_eq!(kept.spirv, dropped.spirv);
+        assert!(execution_modes(&dropped.spirv).contains(&EARLY_FRAGMENT_TESTS));
+    }
+
+    /// `Spec::stencil_dropped` is part of the words and of the hash only when set: a spec with it clear has the words and the hash it
+    /// always had, and the words read back with it set.
+    #[test]
+    fn the_dropped_stencil_bit_is_part_of_the_key_only_when_set() {
+        use std::hash::{Hash, Hasher};
+        let hash = |s: &Spec| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let off = ps_spec(&[(0, false)]);
+        let mut on = off.clone();
+        on.stencil_dropped = true;
+        assert_ne!(off, on);
+        assert_ne!(off.to_words(), on.to_words());
+        assert_ne!(hash(&off), hash(&on));
+        assert_eq!(Spec::from_words(&on.to_words()).as_ref(), Some(&on));
+        assert_eq!(Spec::from_words(&off.to_words()).as_ref(), Some(&off));
+        // Only the flag mask differs; bit 36 is a bit of its own (the 36 flags before it keep their places).
+        let (a, b): (Vec<String>, Vec<String>) = (off.to_words().split(' ').map(String::from).collect(), on.to_words().split(' ').map(String::from).collect());
+        assert_eq!(a.len(), b.len());
+        let differing: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert_eq!(differing, vec![6]);
+        let (ma, mb) = (u64::from_str_radix(&a[6], 16).unwrap(), u64::from_str_radix(&b[6], 16).unwrap());
+        assert_eq!(ma ^ mb, 1 << 36);
+        // The hash of a spec with it clear is the one before the field existed: it adds no word (the same spec twice, and a clone).
+        assert_eq!(hash(&off), hash(&off.clone()));
     }
 
     /// The colour outputs (Location, Index, component type) of a pixel stage that exports slots 0, 1 and 2, under `mrt`: a form

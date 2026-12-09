@@ -7,6 +7,7 @@
 //! family's queue when the device has one, else to the main VkQueue. Several game queues share a VkQueue; their
 //! timelines stay separate. A VkQueue's lock is taken only around vkQueueSubmit2.
 
+use super::family::{self, FALLBACK_NAME};
 use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
@@ -66,19 +67,16 @@ impl VkBackend {
             }
             pools.push(ring);
         }
-        crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue" });
+        crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
         Ok(VkBackend { ctx, sems, pools })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
-        slot != 0 && ctx.compute.is_some()
+        family::on_compute(slot, ctx.compute.as_ref().map(|c| c.family))
     }
 
     fn family(ctx: &Ctx, slot: usize) -> u32 {
-        match (&ctx.compute, Self::on_compute(ctx, slot)) {
-            (Some(c), true) => c.family,
-            _ => ctx.queue_family,
-        }
+        family::family_for(slot, ctx.queue_family, ctx.compute.as_ref().map(|c| c.family))
     }
 }
 

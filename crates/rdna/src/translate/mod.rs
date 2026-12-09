@@ -1821,6 +1821,7 @@ pub fn sgpr_data_dwords(plan: &Plan) -> u32 {
 
 pub(crate) struct Types {
     pub bool_: Word,
+    pub void: Word,
     pub u32: Word,
     pub i32: Word,
     pub f32: Word,
@@ -1909,9 +1910,13 @@ pub(crate) struct T<'a> {
     /// The member of the push constant block holding the command's gate block address (`ring::PUSH_GATE`); none in the layouts that have
     /// no gate (every lane then appends, as the ring's contract had it before the claim).
     pub ring_gate: Option<u32>,
-    /// The refusal gates' function variables (`mem::gated_append`): what this lane does at a site (0 nothing, 1 append, 2 append the entry
-    /// mask) and the entry mask it appends. Made at the function's start when the translation carries the refusal ring.
-    pub ring_want: Option<(Word, Word)>,
+    /// What the refusal ring's sites pass their call (`mem::ring_load_push`, read once in the entry block): the command's sequence number, its
+    /// queue (0 where the layout has none), the ring's address and the gate block's address (0: none).
+    pub ring_vals: Option<(Word, Word, Word, Word)>,
+    /// The module's one refusal function (`mem::ring_name_function`), made before the program's own function when the translation carries the ring.
+    pub ring_fn: Option<Word>,
+    /// The refusal function uses subgroup operations: the capabilities are declared after the check of the program's own cross-lane code.
+    pub ring_caps: bool,
     /// The member of the push constant block holding the command's queue (the fixed layout's pad word), written to a HOLE's `detail`.
     pub ring_queue: Option<u32>,
     pub table_offsets: HashMap<u32, Word>,
@@ -3822,6 +3827,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     let v4i = b.type_vector(i32t, 4);
     let t = Types {
         bool_,
+        void,
         u32: u32t,
         i32: i32t,
         f32: f32t,
@@ -3944,7 +3950,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_plan: None,
         raw_fn: None,
         ring_gate: None,
-        ring_want: None,
+        ring_vals: None,
+        ring_fn: None,
+        ring_caps: false,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
         texel: HashMap::default(),
@@ -4330,6 +4338,10 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if tr.spec.addresses && tr.spec.bindless && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         tr.raw_fn = Some(mem::raw_load_function(&mut tr)?);
     }
+    // The refusal ring's one function (a program with sites calls it from each).
+    if ring_writes {
+        tr.ring_fn = Some(mem::ring_name_function(&mut tr)?);
+    }
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4354,14 +4366,6 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let z = tr.u(0);
         tr.sregs = (0..128).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
         tr.vregs = (0..256).map(|_| tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z))).collect();
-    }
-    if ring_writes {
-        let z = tr.u(0);
-        let z64 = tr.u64c(0);
-        let fn_u64 = tr.b.type_pointer(None, StorageClass::Function, tr.t.u64);
-        let want = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(z));
-        let mask = tr.b.variable(fn_u64, None, StorageClass::Function, Some(z64));
-        tr.ring_want = Some((want, mask));
     }
     tr.scc = tr.b.variable(tr.t.fn_bool, None, StorageClass::Function, None);
     tr.pc_var = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, None);
@@ -4658,6 +4662,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         let pt = tr.b.type_pointer(None, StorageClass::PushConstant, st);
         tr.ring_push = Some((tr.global_var(pt, StorageClass::PushConstant), 0, 1));
     }
+    if tr.ring_push.is_some() && tr.ring_fn.is_some() {
+        mem::ring_load_push(&mut tr)?;
+    }
     // Initial state: all registers defined (zero), this lane active.
     let f = tr.bool_c(false);
     tr.set_scc(f)?;
@@ -4829,6 +4836,13 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
             "lane identity: a group of {} threads is not a whole number of 32-lane subgroups, and Vulkan does not say which invocations its partial subgroup holds: subgroup operations here are not proven",
             spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product::<u64>()
         ));
+    }
+    // The refusal function's subgroup operations (an elected lane, a broadcast, an OR over the lanes that name a refusal together) are correct
+    // for any set of lanes, so a partial subgroup does not make them unproven: declared after the check above, which is of the program's own.
+    if tr.ring_caps {
+        tr.b.capability(spirv::Capability::GroupNonUniform);
+        tr.b.capability(spirv::Capability::GroupNonUniformBallot);
+        tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
     }
     let spirv = tr.b.module().assemble();
     let param_mask = tr.out_params.keys().filter(|&&p| p < 32).fold(0u32, |m, &p| m | 1 << p);
@@ -7106,8 +7120,8 @@ mod tests {
         }
     }
 
-    /// A bindless translation with the refusal ring (a V# that checks no offset) names a refusal through the gate: subgroup operations and an
-    /// atomic OR at the site, no function call, no loop and no barrier; the plain layout has no ring.
+    /// A bindless translation with the refusal ring (a V# that checks no offset) names a refusal through the gate: a call of the module's one
+    /// refusal function at each site, which holds the subgroup operations and the atomics, no loop and no barrier; the plain layout has no ring.
     #[test]
     fn the_refusal_ring_shader_gates_before_it_names() {
         let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
@@ -7131,10 +7145,15 @@ mod tests {
             }
             n
         };
-        assert_eq!((count(&make(false), 241), count(&make(false), 333)), (0, 0));
+        assert_eq!((count(&make(false), 57), count(&make(false), 241), count(&make(false), 333)), (0, 0, 0));
+        // The gate is one function of the module (OpFunction is opcode 54): its one atomic OR for a resource's bit and two for the entry mask,
+        // elected lanes, and no loop or barrier; each site is a call.
         let ring = make(true);
-        assert!(count(&ring, 241) > 0 && count(&ring, 333) > 0, "the site's gate: an atomic OR by one elected lane");
-        assert_eq!((count(&ring, 57), count(&ring, 225), count(&ring, 246)), (0, 0, 0), "no call, no barrier, no loop in the module");
+        assert_eq!(count(&ring, 54), 2, "the program's function and the refusal function");
+        assert!(count(&ring, 57) > 0, "a call at each site");
+        assert_eq!(count(&ring, 241), 3, "one OR for a resource's bit, two for the entry mask");
+        assert!(count(&ring, 333) > 0, "elected lanes");
+        assert_eq!((count(&ring, 225), count(&ring, 246)), (0, 0), "no barrier, no loop in the module");
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks
@@ -7885,7 +7904,8 @@ mod tests {
         };
         let translated = |code: &[Inst], plan: &Plan, bindless: bool| translated_as(code, plan, bindless, ImageDim::D2Array);
         const IMAGE_QUERY_SIZE_LOD: u32 = 103;
-        const ATOMIC_I_ADD: u32 = 234;
+        // (A refusal site is a call of the module's refusal function: OpFunctionCall, opcode 57.)
+        const ATOMIC_I_ADD: u32 = 57;
         // As the game has it, the slice is an interpolated attribute: not proven, and a form the translation checks.
         let (code, plan, facts) = facts_of(&words);
         assert_eq!(facts[&0].dims.iter().copied().collect::<Vec<_>>(), vec![5]);
@@ -7957,7 +7977,8 @@ mod tests {
             n
         };
         const IMAGE_QUERY_SIZE: u32 = 104;
-        const ATOMIC_I_ADD: u32 = 234;
+        // (A refusal site is a call of the module's refusal function: OpFunctionCall, opcode 57.)
+        const ATOMIC_I_ADD: u32 = 57;
         let (code, plan) = program("image_store", false);
         let f = &mimg_facts(&code, &plan)[&0];
         assert!(plan.resources[0].written && f.slice_unproven && !f.slice_unguarded, "{f:?}");

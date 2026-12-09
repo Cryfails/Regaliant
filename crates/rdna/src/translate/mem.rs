@@ -4941,31 +4941,34 @@ fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)
     Ok((slot, class))
 }
 
-/// Names a refusal in the GPU refusal ring (`super::ring`) once for each distinct refusal of a command, not once for each lane that hit it: the
-/// site's lanes go through the command's gate block (`super::ring::GATE_WORDS`, its address in the push constants) before they append, so a
-/// draw whose every lane selects an empty table entry takes one slot, not a slot a lane. The ring's address, the command's sequence number
-/// and queue and the gate block's address come from the push constants. `res` is the plan's resource when the refusal is a resource's extent
-/// (`CODE_GLOBAL_OUT_OF_EXTENT`, `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`: a constant of the site); the other codes' key is a value the lane holds
-/// (the entry, the raw index or the layer count). A pixel stage's lane that is a helper invocation names nothing: its stores and atomics have no
-/// effect on memory (Vulkan, "Helper Invocations"), and a non-helper lane of the same refusal names it.
-///
-/// Cost for a lane that names nothing: none. For one that does, per site, on a tangle (the lanes of a subgroup that are here together): a
-/// bit gate is one elect and one atomic OR; an entry of 0 to 63 two subgroup ORs, an elect and two atomic ORs; any other value gate one
-/// broadcast, a compare, an elect and one compare-exchange for the lanes of the first value (one more for each lane of any other value);
-/// the append (an atomic add on the ring's count) only when the key is new. No loop, no call, no barrier.
+/// Names a refusal in the GPU refusal ring (`super::ring`) once for each distinct refusal of a command, not once for each lane that hit it: a
+/// call of the module's one refusal function (`ring_name_function`, defined once before the program's own function and called by every
+/// site, so a program with many sites does not carry the gate once for each; the driver compiles it once). The call carries the command's
+/// sequence number, queue, the ring's and the gate block's addresses (read from the push constants once, at the function's start,
+/// `ring_load_push`), the code, and the site's two values: `addr` the lane's own address and `extra` the key (the entry, the resource, the
+/// layer count; for an out-of-range index `addr` is the key). A site costs a call and its argument words; a lane that names nothing costs
+/// nothing.
 fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
-    ring_hole_of(tr, code, addr, extra, None)
+    let (seq, queue, ring, gate) = tr.ring_vals.ok_or("the refusal ring's push constants were not read")?;
+    let f = tr.ring_fn.ok_or("a refusal's call without the module's refusal function")?;
+    let code = tr.u(code);
+    let void = tr.t.void;
+    e(tr.b.function_call(void, None, f, [seq, queue, ring, gate, code, addr, extra]))?;
+    Ok(())
 }
 
 /// `ring_hole` of a resource's extent refusal (`CODE_GLOBAL_OUT_OF_EXTENT` or `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`): `addr` is the lane's byte
 /// offset, the key the plan's resource `r`.
 fn ring_hole_res(tr: &mut T, code: u32, addr: Word, r: usize) -> R<()> {
     let rc = tr.u(r as u32);
-    ring_hole_of(tr, code, addr, rc, Some(r as u32))
+    ring_hole(tr, code, addr, rc)
 }
 
-fn ring_hole_of(tr: &mut T, code: u32, addr: Word, extra: Word, res: Option<u32>) -> R<()> {
-    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+/// Reads the push constants the refusal ring's sites share, once, in the function's entry block (which dominates every site): the command's
+/// sequence number, its queue (0 in a layout with none), the ring's address and the gate block's address (0: none, so every lane names its
+/// refusal).
+pub fn ring_load_push(tr: &mut T) -> R<()> {
+    let (u, u64t) = (tr.t.u32, tr.t.u64);
     let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
     let pq = tr.b.type_pointer(None, StorageClass::PushConstant, u64t);
@@ -4977,9 +4980,9 @@ fn ring_hole_of(tr: &mut T, code: u32, addr: Word, extra: Word, res: Option<u32>
         Some(m) => {
             let im = tr.u(m);
             let pq32 = e(tr.b.access_chain(pu, None, var, [im]))?;
-            Some(e(tr.b.load(u, None, pq32, None, []))?)
+            e(tr.b.load(u, None, pq32, None, []))?
         }
-        None => None,
+        None => tr.u(0),
     };
     let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;
     let ring = e(tr.b.load(u64t, None, pa, None, []))?;
@@ -4987,126 +4990,152 @@ fn ring_hole_of(tr: &mut T, code: u32, addr: Word, extra: Word, res: Option<u32>
         Some(m) => {
             let im = tr.u(m);
             let pg = e(tr.b.access_chain(pq, None, var, [im]))?;
-            Some(e(tr.b.load(u64t, None, pg, None, []))?)
+            e(tr.b.load(u64t, None, pg, None, []))?
         }
-        None => None,
+        None => tr.u64c(0),
     };
-    // Vulkan, "Helper Invocations": "Stores and atomics performed by helper invocations must not have any effect on memory, and values
-    // returned by atomic instructions in helper invocations are undefined." So a pixel stage names its refusals from its non-helper lanes
-    // only: the lane a gate elects must not be a helper, whose atomic and append would do nothing.
-    if tr.spec.stage == Stage::Fragment {
-        let hv = match tr.helper_var {
-            Some(v) => v,
-            None => {
-                let v = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
-                tr.helper_var = Some(v);
-                v
-            }
-        };
-        let h = e(tr.b.load(bt, None, hv, None, []))?;
-        let nh = e(tr.b.logical_not(bt, None, h))?;
-        return tr.guarded(nh, &mut |tr| gated_append(tr, ring, seq, queue, gate, code, addr, extra, res));
-    }
-    gated_append(tr, ring, seq, queue, gate, code, addr, extra, res)
+    tr.ring_vals = Some((seq, queue, ring, gate));
+    Ok(())
 }
 
-/// The gate of one refusal (see `ring_hole`): `gate` is the command's block address from the push constants (None: the layout has none;
-/// 0: the command has none, because the host's block capacity was used up; every lane then appends, as before gates, and the ring's
-/// overflow is named as always). The gate only decides which lanes append (`Translator::ring_want`: a function variable of each lane,
-/// 1 append this refusal, 2 append the entry mask in `ring_mask`), so each site carries one append, not one for each arm of the gate.
-#[allow(clippy::too_many_arguments)]
-fn gated_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, gate: Option<Word>, code: u32, addr: Word, extra: Word, res: Option<u32>) -> R<()> {
+/// The module's one refusal function (see `ring_hole`): `(seq, queue, ring, gate, code, addr, extra)`. The lanes that reach it name a refusal;
+/// it lets through the first lane of each key and appends its entry (`ring_append`), the rest name nothing:
+/// * `gate` is the command's gate block address (`super::ring::GATE_WORDS`; the pixel stage's follows the vertex stage's); 0 means the command has
+///   none (the host's capacity ran out, or the layout has none), and every lane then appends, as the ring's contract had it before gates.
+/// * A gate only turns away a refusal whose exact key is held already by a lane that appended it, so no refusal is lost, whatever its value; a
+///   key a one-value word has no room for is appended by every tangle that names it, and the reader folds the repeats.
+/// * A resource's extent (`CODE_GLOBAL_OUT_OF_EXTENT`, `CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT`, key `extra`): one bit for each resource 0 to 63, one
+///   elected lane and one atomic OR for the tangle; a resource of 64 or more, one value.
+/// * An image table entry (`CODE_IMAGE_TABLE_ENTRY`, key `extra`): 0 to 63 one bit in two words, the tangle's bits combined by subgroup OR, one
+///   elected lane's two atomic ORs, one entry for the bits no lane had named (`CODE_IMAGE_TABLE_ENTRY_MASK`); 64 or more, one value.
+/// * The index past the table (key `addr`) and the layer count (key `extra`): one value each. A value gate keeps the key plus one in its word
+///   (0: none yet), one compare-exchange from 0 by the elected lane of the tangle's first value (a lane of any other value goes alone); a lane
+///   skips only when it finds its own key there, so the one value whose key wraps to 0 (`u32::MAX`) is named by every tangle.
+/// * Vulkan, "Helper Invocations": "Stores and atomics performed by helper invocations must not have any effect on memory, and values returned
+///   by atomic instructions in helper invocations are undefined." So a pixel stage's helper lanes name nothing (the lane a gate elects must not
+///   be one): a non-helper lane of the same refusal names it.
+/// No loop, no barrier. The subgroup operations are the translator's own already (`GroupNonUniform*`; the capabilities are declared after
+/// the check of the program's own cross-lane code, which these do not touch: a tangle of any lanes is correct).
+pub fn ring_name_function(tr: &mut T) -> R<Word> {
     use super::ring as rg;
-    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
-    let Some(base) = gate else {
-        return ring_append(tr, ring, seq, queue, code, addr, extra, None);
-    };
-    let (want_v, mask_v) = tr.ring_want.ok_or("a refusal's gate without its variables")?;
+    let (u, u64t, bt, void) = (tr.t.u32, tr.t.u64, tr.t.bool_, tr.t.void);
+    let fn_ty = tr.b.type_function(void, [u, u, u64t, u64t, u, u, u]);
+    let f = e(tr.b.begin_function(void, None, spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let seq = e(tr.b.function_parameter(u))?;
+    let queue = e(tr.b.function_parameter(u))?;
+    let ring = e(tr.b.function_parameter(u64t))?;
+    let gate = e(tr.b.function_parameter(u64t))?;
+    let code = e(tr.b.function_parameter(u))?;
+    let addr = e(tr.b.function_parameter(u))?;
+    let extra = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
     let zero = tr.u(0);
     let one = tr.u(1);
-    ok(tr.b.store(want_v, zero, None, []))?;
     let zero64 = tr.u64c(0);
-    let has = e(tr.b.i_not_equal(bt, None, base, zero64))?;
-    let bare = e(tr.b.logical_not(bt, None, has))?;
-    tr.guarded(bare, &mut |tr| ok(tr.b.store(want_v, one, None, [])))?;
+    // What this lane does after the gate: 0 nothing, 1 append the refusal, 2 append the entry mask (`mask_v`).
+    let want_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
+    let fn_u64 = tr.b.type_pointer(None, StorageClass::Function, u64t);
+    let mask_v = tr.b.variable(fn_u64, None, StorageClass::Function, Some(zero64));
+    tr.ring_caps = true;
     let stage_at = if tr.spec.stage == Stage::Fragment { u64::from(rg::GATE_BYTES) } else { 0 };
-    tr.b.capability(spirv::Capability::GroupNonUniform);
-    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
-    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
-    let mask_site = res.is_none() && code == rg::CODE_IMAGE_TABLE_ENTRY;
-    tr.guarded(has, &mut |tr| {
+    let fragment = tr.spec.stage == Stage::Fragment;
+    let body = |tr: &mut T| -> R<()> {
         let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
-        let blk = if stage_at == 0 {
-            base
-        } else {
-            let k = tr.u64c(stage_at);
-            e(tr.b.i_add(u64t, None, base, k))?
-        };
-        let word = |tr: &mut T, k: u32| -> R<Word> {
-            let kk = tr.u64c(4 * u64::from(k));
-            let a = e(tr.b.i_add(u64t, None, blk, kk))?;
-            e(tr.b.convert_u_to_ptr(p32, None, a))
-        };
         let sg = tr.u(spirv::Scope::Subgroup as u32);
         let scope = tr.u(spirv::Scope::Device as u32);
         let sem = tr.u(0);
         let zero = tr.u(0);
         let one = tr.u(1);
-        // This lane names the refusal (after the gate: only the lanes that set it).
-        let want = |tr: &mut T| -> R<()> { ok(tr.b.store(want_v, one, None, [])) };
-        // A gate of one value: `v` plus one is kept in `w` by the first lane that names it; a lane that finds its own key there names nothing,
-        // any other lane names the refusal (a name too many, never one too few). The lanes of the first lane's value are one tangle's
-        // one elected lane; a lane of any other value goes alone.
-        let value_gate = |tr: &mut T, w: Word, v: Word| -> R<()> {
-            let try_key = |tr: &mut T, v: Word| -> R<()> {
-                let one = tr.u(1);
-                let key = e(tr.b.i_add(u, None, v, one))?;
-                let old = e(tr.b.atomic_compare_exchange(u, None, w, scope, sem, sem, key, zero))?;
-                // A lane skips only when the word holds its own key (set by a lane that named it): a word of 0 holds none, so the one
-                // value whose key wraps to 0 (`u32::MAX`) is named by every tangle, never skipped.
-                let known = e(tr.b.i_equal(bt, None, old, key))?;
-                let held = e(tr.b.i_not_equal(bt, None, old, zero))?;
-                let skip = e(tr.b.logical_and(bt, None, known, held))?;
-                let fresh = e(tr.b.logical_not(bt, None, skip))?;
-                tr.guarded(fresh, &mut |tr| want(tr))
+        let has = e(tr.b.i_not_equal(bt, None, gate, zero64))?;
+        let bare = e(tr.b.logical_not(bt, None, has))?;
+        tr.guarded(bare, &mut |tr| ok(tr.b.store(want_v, one, None, [])))?;
+        tr.guarded(has, &mut |tr| {
+            let blk = if stage_at == 0 {
+                gate
+            } else {
+                let k = tr.u64c(stage_at);
+                e(tr.b.i_add(u64t, None, gate, k))?
             };
-            let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, v))?;
-            let same = e(tr.b.i_equal(bt, None, v, first))?;
-            tr.guarded(same, &mut |tr| {
-                let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
-                tr.guarded(el, &mut |tr| try_key(tr, first))
-            })?;
-            let other = e(tr.b.logical_not(bt, None, same))?;
-            tr.guarded(other, &mut |tr| try_key(tr, v))
-        };
-        match (code, res) {
-            // A resource's extent: one bit for each resource of 0 to 63, one lane for the tangle (a site has one resource).
-            (_, Some(r)) if r < rg::GATE_RES_BITS => {
-                let w = word(tr, r / 32)?;
-                let bit = tr.u(1 << (r % 32));
-                let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
-                tr.guarded(el, &mut |tr| {
-                    let old = e(tr.b.atomic_or(u, None, w, scope, sem, bit))?;
-                    let had = e(tr.b.bitwise_and(u, None, old, bit))?;
-                    let fresh = e(tr.b.i_equal(bt, None, had, zero))?;
-                    tr.guarded(fresh, &mut |tr| want(tr))
+            // The word `k` of the block (`k` an id of a 32-bit value).
+            let word_at = |tr: &mut T, k: Word| -> R<Word> {
+                let k64 = e(tr.b.u_convert(u64t, None, k))?;
+                let two = tr.u(2);
+                let off = e(tr.b.shift_left_logical(u64t, None, k64, two))?;
+                let a = e(tr.b.i_add(u64t, None, blk, off))?;
+                e(tr.b.convert_u_to_ptr(p32, None, a))
+            };
+            let word = |tr: &mut T, k: u32| -> R<Word> {
+                let kk = tr.u(k);
+                word_at(tr, kk)
+            };
+            let name = |tr: &mut T| -> R<()> { ok(tr.b.store(want_v, one, None, [])) };
+            // A gate of one value in word `w`: the key is `v` plus one.
+            let value_gate = |tr: &mut T, w: Word, v: Word| -> R<()> {
+                let try_key = |tr: &mut T, v: Word| -> R<()> {
+                    let one = tr.u(1);
+                    let key = e(tr.b.i_add(u, None, v, one))?;
+                    let old = e(tr.b.atomic_compare_exchange(u, None, w, scope, sem, sem, key, zero))?;
+                    let known = e(tr.b.i_equal(bt, None, old, key))?;
+                    let held = e(tr.b.i_not_equal(bt, None, old, zero))?;
+                    let skip = e(tr.b.logical_and(bt, None, known, held))?;
+                    let fresh = e(tr.b.logical_not(bt, None, skip))?;
+                    tr.guarded(fresh, &mut |tr| name(tr))
+                };
+                let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, v))?;
+                let same = e(tr.b.i_equal(bt, None, v, first))?;
+                tr.guarded(same, &mut |tr| {
+                    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+                    tr.guarded(el, &mut |tr| try_key(tr, first))
+                })?;
+                let other = e(tr.b.logical_not(bt, None, same))?;
+                tr.guarded(other, &mut |tr| try_key(tr, v))
+            };
+            let is = |tr: &mut T, c: u32| -> R<Word> {
+                let k = tr.u(c);
+                e(tr.b.i_equal(bt, None, code, k))
+            };
+            // A resource's extent.
+            let c27 = is(tr, rg::CODE_GLOBAL_OUT_OF_EXTENT)?;
+            let c28 = is(tr, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT)?;
+            let res = e(tr.b.logical_or(bt, None, c27, c28))?;
+            tr.guarded(res, &mut |tr| {
+                let kbits = tr.u(rg::GATE_RES_BITS);
+                let low = e(tr.b.u_less_than(bt, None, extra, kbits))?;
+                tr.guarded(low, &mut |tr| {
+                    let (k5, k31) = (tr.u(5), tr.u(31));
+                    let wi = e(tr.b.shift_right_logical(u, None, extra, k5))?;
+                    let w = word_at(tr, wi)?;
+                    let sh = e(tr.b.bitwise_and(u, None, extra, k31))?;
+                    let bit = e(tr.b.shift_left_logical(u, None, one, sh))?;
+                    let el = e(tr.b.group_non_uniform_elect(bt, None, sg))?;
+                    tr.guarded(el, &mut |tr| {
+                        let old = e(tr.b.atomic_or(u, None, w, scope, sem, bit))?;
+                        let had = e(tr.b.bitwise_and(u, None, old, bit))?;
+                        let fresh = e(tr.b.i_equal(bt, None, had, zero))?;
+                        tr.guarded(fresh, &mut |tr| name(tr))
+                    })
+                })?;
+                let high = e(tr.b.logical_not(bt, None, low))?;
+                tr.guarded(high, &mut |tr| {
+                    let w = word(tr, rg::GATE_RES_AT)?;
+                    value_gate(tr, w, extra)
                 })
-            }
-            (_, Some(_)) => {
-                let w = word(tr, rg::GATE_RES_AT)?;
-                value_gate(tr, w, extra)
-            }
-            (rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, None) => {
+            })?;
+            // The index past the table: key `addr`.
+            let c2 = is(tr, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE)?;
+            tr.guarded(c2, &mut |tr| {
                 let w = word(tr, rg::GATE_INDEX_AT)?;
                 value_gate(tr, w, addr)
-            }
-            (rg::CODE_IMAGE_SLICE_OUT_OF_RANGE, None) => {
+            })?;
+            // The layer count: key `extra`.
+            let c40 = is(tr, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE)?;
+            tr.guarded(c40, &mut |tr| {
                 let w = word(tr, rg::GATE_LAYERS_AT)?;
                 value_gate(tr, w, extra)
-            }
-            (rg::CODE_IMAGE_TABLE_ENTRY, None) => {
-                // An entry of 0 to 63: one bit in two words; the tangle's lanes combine their bits, and one lane names the bits no lane named
-                // before in one entry (`CODE_IMAGE_TABLE_ENTRY_MASK`, appended after the gate).
+            })?;
+            // An image table entry: key `extra`.
+            let c3 = is(tr, rg::CODE_IMAGE_TABLE_ENTRY)?;
+            tr.guarded(c3, &mut |tr| {
                 let kmask = tr.u(rg::GATE_MASK_BITS);
                 let low = e(tr.b.u_less_than(bt, None, extra, kmask))?;
                 tr.guarded(low, &mut |tr| {
@@ -5140,36 +5169,55 @@ fn gated_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, gate: Op
                         })
                     })
                 })?;
-                // An entry of 64 or more: one value.
                 let high = e(tr.b.logical_not(bt, None, low))?;
                 tr.guarded(high, &mut |tr| {
                     let w = word(tr, rg::GATE_ENTRY_AT)?;
                     value_gate(tr, w, extra)
                 })
-            }
-            // No gate for the code: every lane names it.
-            _ => want(tr),
-        }
-    })?;
-    // The one append of the site, by the lanes the gate let through.
-    let wv = e(tr.b.load(u, None, want_v, None, []))?;
-    let one = tr.u(1);
-    let plain = e(tr.b.i_equal(bt, None, wv, one))?;
-    tr.guarded(plain, &mut |tr| ring_append(tr, ring, seq, queue, code, addr, extra, None))?;
-    if mask_site {
+            })?;
+            // A code with no gate: every lane names it.
+            let a = e(tr.b.logical_or(bt, None, res, c2))?;
+            let b = e(tr.b.logical_or(bt, None, c40, c3))?;
+            let known = e(tr.b.logical_or(bt, None, a, b))?;
+            let other = e(tr.b.logical_not(bt, None, known))?;
+            tr.guarded(other, &mut |tr| name(tr))
+        })?;
+        // The one append, by the lanes the gate let through.
+        let wv = e(tr.b.load(u, None, want_v, None, []))?;
+        let plain = e(tr.b.i_equal(bt, None, wv, one))?;
+        tr.guarded(plain, &mut |tr| ring_append(tr, ring, seq, queue, code, addr, extra, None))?;
         let two = tr.u(2);
         let masked = e(tr.b.i_equal(bt, None, wv, two))?;
         tr.guarded(masked, &mut |tr| {
             let both = e(tr.b.load(u64t, None, mask_v, None, []))?;
-            ring_append(tr, ring, seq, queue, rg::CODE_IMAGE_TABLE_ENTRY_MASK, zero, zero, Some(both))
-        })?;
+            let mask_code = tr.u(rg::CODE_IMAGE_TABLE_ENTRY_MASK);
+            ring_append(tr, ring, seq, queue, mask_code, zero, zero, Some(both))
+        })
+    };
+    if fragment {
+        let hv = match tr.helper_var {
+            Some(v) => v,
+            None => {
+                let v = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
+                tr.helper_var = Some(v);
+                v
+            }
+        };
+        let h = e(tr.b.load(bt, None, hv, None, []))?;
+        let nh = e(tr.b.logical_not(bt, None, h))?;
+        tr.guarded(nh, &mut |tr| body(tr))?;
+    } else {
+        body(tr)?;
     }
-    Ok(())
+    ok(tr.b.ret())?;
+    ok(tr.b.end_function())?;
+    Ok(f)
 }
+
 
 /// The append of `ring_hole`: the slot, the overflow word (the first sequence number that found the ring full, plus one: the reader
 /// names it) and the entry. `wide`: the entry's `extra` as 64 bits (the entry mask), where `extra` holds 32.
-fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word, wide: Option<Word>) -> R<()> {
+fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Word, code: Word, addr: Word, extra: Word, wide: Option<Word>) -> R<()> {
     use super::ring as rg;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
@@ -5210,9 +5258,8 @@ fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32
             let a = e(tr.b.i_add(u64t, None, entry, k))?;
             e(tr.b.convert_u_to_ptr(ptr_ty, None, a))
         };
-        let code_c = tr.u(code);
-        let zero = tr.u(0);
-        let detail = queue.unwrap_or(zero);
+        let code_c = code;
+        let detail = queue;
         let hole = tr.u(rg::KIND_HOLE);
         let addr64 = e(tr.b.u_convert(u64t, None, addr))?;
         let extra64 = match wide {

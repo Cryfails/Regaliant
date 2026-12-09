@@ -12219,18 +12219,12 @@ struct Run {
     /// The executor's order of traced dispatches and draws into the traced
     /// depth surface in the checked frame: (sequence, queue, what).
     order: Vec<(u64, u32, String)>,
-    /// Draws into the traced depth surface run in the checked frame, and the
-    /// bisection's [low, high, limit, found] (`depth_bisect_on`).
-    depth_draws: u64,
-    /// The stencil probe ran (`DS_NATIVE_EXEC_STENCIL_PROBE`).
-    probed: bool,
-    bisect: [u64; 4],
+    /// The lister: each command's resolution and listing, the Vulkan side, the images' registry
+    /// and the pipelines (NATIVE-DESIGN.md 10, the executor's second stage).
+    l: Lister,
     seq: u64,
     cur_queue: u32,
-    ex: Exec,
     queues: BTreeMap<u32, VecDeque<Op>>,
-    /// `miss_ahead`: per queue, the arrival order (`seqs`) of the last op it scanned.
-    miss_scanned: BTreeMap<u32, u64>,
     /// Dword addresses: the values the executor's CP writes gave them.
     labels: crate::gpu::fx::Map<u64, u32>,
     /// Dword addresses: the queues whose CP writes (run or pending) target
@@ -12239,6 +12233,66 @@ struct Run {
     /// Addresses whose waits a forced pass let through once: guest memory
     /// may satisfy them too from then on.
     guest_too: HashSet<u64>,
+    /// The ops run so far (`run_op`) and the item run whose dispatch ran last (`dispatch_member`).
+    op_n: u64,
+    blocked: HashMap<u32, Instant>,
+    flips: u64,
+    /// Flips received (in submissions, run or not).
+    flips_in: u64,
+    /// Labels a wait passed on guest memory after the later flip, no other
+    /// queue writing them: the title's CPU's; their waits pass on guest
+    /// memory at once from then on (the rings of labels recur).
+    cpu_labels: HashSet<u64>,
+    /// The flip at which the executor's device was lost: its work dropped
+    /// from then on and every check says so (before, the loss was only
+    /// counted and the checks read as frames never drained).
+    lost: Option<u64>,
+    /// Every frame drawn: each queue's wait snapshot in force (`snap_apply`).
+    cur_snap: HashMap<u32, usize>,
+    /// Holds (syncs and checks) answered.
+    holds: u64,
+    /// The totals at the last time report (`report_time`).
+    last_rep: Option<TimeRep>,
+    /// The joined draws' counts at the last report (`Exec::draw_items`): multi-draws, those drawn
+    /// one at a time, their draws, their records, their guard passes gathering records.
+    items_rep: [u64; 5],
+    /// Every frame drawn: the timeline value of each frame's last submission, the oldest first
+    /// (`FRAMES_IN_FLIGHT`).
+    frame_values: VecDeque<u64>,
+    /// A wait for its work timed out (its checkpoints reported once).
+    timed_out: bool,
+    /// The watched address's last dwords and the lines logged (`watch`).
+    watch_last: Option<[u8; 12]>,
+    /// Label dwords the executor's CP writes set since the last check: a
+    /// label's value from before passes a wait only as the walk saw it.
+    fresh: crate::gpu::fx::Set<u64>,
+    watch_lines: u64,
+    /// Each queue's last passed wait, how it passed (the guard's line).
+    last_wait: HashMap<u32, WaitHow>,
+    /// Queued CP writes by dword address: (walk sequence, queue) (`passes`).
+    pending_writes: crate::gpu::fx::Map<u64, BTreeSet<(u64, u32)>>,
+    stats: XStats,
+    /// `drain_guest`'s cause for its log (`drain_cause`): the site (1 a take's pages, 2 a
+    /// snapshot's spans, 3 an upload), the pages asking, of them GPU-written since the last drain,
+    /// of those with GPU results not yet in guest memory, DMA-written, the first GPU-written one's
+    /// allocator.
+    drain_note: Option<[u64; 6]>,
+}
+
+/// The executor's lister (NATIVE-DESIGN.md 10, the executor's second stage): the state of each
+/// command's resolution and listing (image classes, variants, pipelines, images, views and
+/// targets, the rings' placing, the recording and the submissions). The order thread (`Run`)
+/// reaches it through items and calls.
+struct Lister {
+    /// Draws into the traced depth surface run in the checked frame, and the
+    /// bisection's [low, high, limit, found] (`depth_bisect_on`).
+    depth_draws: u64,
+    /// The stencil probe ran (`DS_NATIVE_EXEC_STENCIL_PROBE`).
+    probed: bool,
+    bisect: [u64; 4],
+    ex: Exec,
+    /// `miss_ahead`: per queue, the arrival order (`seqs`) of the last op it scanned.
+    miss_scanned: BTreeMap<u32, u64>,
     pipes: crate::gpu::fx::Map<PipeKey, Option<Pipe>>,
     /// Programs seen in streaks of small direct dispatches (`STREAK_BATCH`), by their pipelines'
     /// key: their small dispatches go through a batched pipeline and join runs (`Exec::dispatch`).
@@ -12270,25 +12324,11 @@ struct Run {
     prev_draw: bool,
     /// The buffers shared records are placed in (`RecRef::into_vec_in`): a draw's two stages.
     rec_bufs: [Vec<u32>; 2],
-    /// The ops run so far (`run_op`) and the item run whose dispatch ran last (`dispatch_member`).
-    op_n: u64,
     member_tpl: Option<MemberTpl>,
     /// Records the executor is done with (`RecRef::into_vec_in`), sent to be dropped on a thread
     /// of their own (`grave_flush`); `DS_NATIVE_GRAVE=0`: dropped here.
     grave: Vec<std::sync::Arc<super::shadow::PreRec>>,
     grave_tx: Option<std::sync::mpsc::Sender<Vec<std::sync::Arc<super::shadow::PreRec>>>>,
-    blocked: HashMap<u32, Instant>,
-    flips: u64,
-    /// Flips received (in submissions, run or not).
-    flips_in: u64,
-    /// Labels a wait passed on guest memory after the later flip, no other
-    /// queue writing them: the title's CPU's; their waits pass on guest
-    /// memory at once from then on (the rings of labels recur).
-    cpu_labels: HashSet<u64>,
-    /// The flip at which the executor's device was lost: its work dropped
-    /// from then on and every check says so (before, the loss was only
-    /// counted and the checks read as frames never drained).
-    lost: Option<u64>,
     /// The native picture (`present`): 0 not yet decided, 1 shared slots, 2 through host memory, 3
     /// none (native on its own without a presenter of its own).
     share_form: u8,
@@ -12300,43 +12340,13 @@ struct Run {
     share_skipped: u64,
     /// Diagnosis: shared pictures still to read back after a sync or check (`present_flip`).
     sample_after: u32,
-    /// Every frame drawn: each queue's wait snapshot in force (`snap_apply`).
-    cur_snap: HashMap<u32, usize>,
-    /// Holds (syncs and checks) answered.
-    holds: u64,
-    /// The totals at the last time report (`report_time`).
-    last_rep: Option<TimeRep>,
-    /// The joined draws' counts at the last report (`Exec::draw_items`): multi-draws, those drawn
-    /// one at a time, their draws, their records, their guard passes gathering records.
-    items_rep: [u64; 5],
     /// Every frame drawn: the decisions of image fills and fast clears by (what, writer)
     /// (`predict`), and the probes that check them.
     fill_decisions: HashMap<(crate::gpu::images::ImageKey, u64), bool>,
     clear_decisions: HashMap<(u64, u64), Option<u32>>,
     probe_checks: Vec<ProbeCheck>,
-    /// Every frame drawn: the timeline value of each frame's last submission, the oldest first
-    /// (`FRAMES_IN_FLIGHT`).
-    frame_values: VecDeque<u64>,
-    /// A wait for its work timed out (its checkpoints reported once).
-    timed_out: bool,
-    /// The watched address's last dwords and the lines logged (`watch`).
-    watch_last: Option<[u8; 12]>,
-    /// Label dwords the executor's CP writes set since the last check: a
-    /// label's value from before passes a wait only as the walk saw it.
-    fresh: crate::gpu::fx::Set<u64>,
-    watch_lines: u64,
-    /// Each queue's last passed wait, how it passed (the guard's line).
-    last_wait: HashMap<u32, WaitHow>,
     /// The image classes' vectors kept between commands: a draw's two stages', a dispatch's.
     cls_bufs: [Vec<(usize, rdna::translate::NumClass)>; 3],
-    /// Queued CP writes by dword address: (walk sequence, queue) (`passes`).
-    pending_writes: crate::gpu::fx::Map<u64, BTreeSet<(u64, u32)>>,
-    stats: XStats,
-    /// `drain_guest`'s cause for its log (`drain_cause`): the site (1 a take's pages, 2 a
-    /// snapshot's spans, 3 an upload), the pages asking, of them GPU-written since the last drain,
-    /// of those with GPU results not yet in guest memory, DMA-written, the first GPU-written one's
-    /// allocator.
-    drain_note: Option<[u64; 6]>,
 }
 
 impl Run {
@@ -12364,7 +12374,7 @@ impl Run {
         let mut ops = Vec::with_capacity(s.ops.len());
         for o in s.ops {
             match o {
-                Op::Views(v, smp) => self.img.register(v, smp),
+                Op::Views(v, smp) => self.l.img.register(v, smp),
                 o => ops.push(o),
             }
         }
@@ -12385,7 +12395,7 @@ impl Run {
                         continue;
                     }
                     let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id) ^ if d.item_of.is_empty() { 0 } else { ITEMS_PAIR });
-                    if let Some(p) = self.prebuild.as_mut() {
+                    if let Some(p) = self.l.prebuild.as_mut() {
                         if p.last_pair == pair {
                             continue;
                         }
@@ -12399,23 +12409,23 @@ impl Run {
                     // (Step 2: the pair's general form started first, its variant after it in the
                     // background, `general_on`.)
                     let general = self.gfx_general_of(d, &vclasses, &pclasses).map(|(gk, gv, gp)| (gk, self.gfx_specs(d, &gv, &gp)));
-                    if self.prebuild.is_none() {
-                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                    if self.l.prebuild.is_none() {
+                        self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
                     }
-                    let pb = self.prebuild.as_mut().unwrap();
+                    let pb = self.l.prebuild.as_mut().unwrap();
                     pb.seen_pairs.insert(pair);
                     pb.last_pair = pair;
                     let (first, first_specs, later) = match general {
                         Some((gk, gs)) => (gk, gs, Some((key, (vspec, pspec)))),
                         None => (key, (vspec, pspec), None),
                     };
-                    if !self.gfx.contains_key(&first) && pb.begin(PreKey::Gfx(first), 0) {
+                    if !self.l.gfx.contains_key(&first) && pb.begin(PreKey::Gfx(first), 0) {
                         let job = GfxJob { vs: d.vs.0, vspec: first_specs.0, ps: d.ps.as_ref().map(|x| x.0).zip(first_specs.1), desc: d.plan.desc };
                         let _ = pb.tx.send((PreKey::Gfx(first), PreJob::Gfx(Box::new(job))));
                         self.stats.gfx_prebuilds += 1;
                     }
                     if let Some((k, (vs, ps))) = later {
-                        if !self.gfx.contains_key(&k) && pb.begin(PreKey::Gfx(k), 3) {
+                        if !self.l.gfx.contains_key(&k) && pb.begin(PreKey::Gfx(k), 3) {
                             let job = GfxJob { vs: d.vs.0, vspec: vs, ps: d.ps.as_ref().map(|x| x.0).zip(ps), desc: d.plan.desc };
                             let _ = pb.tx_prep.send((PreKey::Gfx(k), PreJob::Gfx(Box::new(job))));
                         }
@@ -12428,7 +12438,7 @@ impl Run {
                     // their second shape compiled on the executor's thread when first met, 166 and
                     // 284 ms, runs -032732 and -044452.)
                     let shape = cs_shape(pid, d.wave64, d.local, d.rsrc2);
-                    if let Some(p) = self.prebuild.as_mut() {
+                    if let Some(p) = self.l.prebuild.as_mut() {
                         if p.last_shape == shape {
                             continue;
                         }
@@ -12442,7 +12452,7 @@ impl Run {
                     self.depth_entries(d.prog, d.rec.words(), &mut classes);
                     let pkey = (pid, d.wave64, d.local, d.rsrc2, class_key(&classes));
                     {
-                        let e = self.code_progs.entry(d.rec.code()).or_insert_with(|| (d.prog, Vec::new()));
+                        let e = self.l.code_progs.entry(d.rec.code()).or_insert_with(|| (d.prog, Vec::new()));
                         if e.0.id != pid {
                             *e = (d.prog, Vec::new());
                         }
@@ -12451,17 +12461,17 @@ impl Run {
                         }
                     }
                     let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
-                    let batched = small && runs_on() && self.batchable.contains(&pkey);
+                    let batched = small && runs_on() && self.l.batchable.contains(&pkey);
                     let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
                     let spec = self.pipe_spec(d, &classes, batched);
                     // (Step 2: the program's general form started first, its variant after it in the
                     // background, `general_on`.)
                     let gclasses = general_of(d.prog, &classes);
                     let general = (general_on() && gclasses != classes).then(|| ((pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched), self.pipe_spec(d, &gclasses, batched)));
-                    if self.prebuild.is_none() {
-                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                    if self.l.prebuild.is_none() {
+                        self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
                     }
-                    let pb = self.prebuild.as_mut().unwrap();
+                    let pb = self.l.prebuild.as_mut().unwrap();
                     // (A program met before in another shape: its new one noted, the first 40, with
                     // the shapes of the title's objects for its code and when they were made.)
                     if !pb.seen.insert(pid) {
@@ -12476,16 +12486,16 @@ impl Run {
                     pb.last_shape = shape;
                     match general {
                         Some((gkey, gspec)) => {
-                            if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
+                            if !self.l.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
                                 let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(d.prog, gspec)));
                                 self.stats.prebuilds += 1;
                             }
-                            if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
+                            if !self.l.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
                                 let _ = pb.tx_prep.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
                             }
                         }
                         None => {
-                            if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
+                            if !self.l.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
                                 let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
                                 self.stats.prebuilds += 1;
                             }
@@ -12702,7 +12712,7 @@ impl Run {
                         let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
                         self.stats.forced_points += 1;
                     }
-                    let _ = self.ex.flush();
+                    let _ = self.l.ex.flush();
                     // (A label a shader of the executor's work wrote stays in its mirror: read back
                     // once the GPU is idle and written to guest memory, where main's write-backs
                     // would have put it.)
@@ -12742,7 +12752,7 @@ impl Run {
                         let n = if wide { 8 } else { 4 };
                         let mut b = [0u8; 8];
                         let t_read = Instant::now();
-                        let read = self.ex.read(addr, &mut b[..n]);
+                        let read = self.l.ex.read(addr, &mut b[..n]);
                         self.stats.mirror_reads += 1;
                         self.stats.t_mirror += t_read.elapsed();
                         if read.is_ok() {
@@ -12832,41 +12842,41 @@ impl Run {
         if continuous() && !alone() && self.holds < if hold_checks() { 4 } else { 2 } {
             return;
         }
-        if self.share_form == 3 {
+        if self.l.share_form == 3 {
             return;
         }
-        if self.share_form == 0 {
+        if self.l.share_form == 0 {
             // (Decided at the first flip of a buffer the executor has drawn: its first flip after
             // the sync was of the other one, which it had not, and the host form stayed.)
-            if self.img.display_image(a).is_none() {
+            if self.l.img.display_image(a).is_none() {
                 return;
             }
-            self.share_form = 2;
+            self.l.share_form = 2;
             let why = if super::own() { String::new() } else { super::present::shared_why_not() };
             if super::own() {
                 // (Native on its own: its own presenter, NATIVE-DESIGN.md 7o. Without one the
                 // window shows nothing: the host form's pictures need main's presenter.)
-                let (w, h, f) = self.img.display_image(a).map(|i| (i.desc.width, i.desc.height, i.desc.format)).unwrap_or_default();
+                let (w, h, f) = self.l.img.display_image(a).map(|i| (i.desc.width, i.desc.height, i.desc.format)).unwrap_or_default();
                 match self.own_open(w, h, f) {
-                    Ok(()) => self.share_form = 1,
+                    Ok(()) => self.l.share_form = 1,
                     Err(e) => {
                         crate::error!("native present: no presenter of its own ({e}): the window shows nothing");
-                        self.share_form = 3;
+                        self.l.share_form = 3;
                         return;
                     }
                 }
             } else if !why.is_empty() {
                 crate::info!("native present: pictures through host memory ({why})");
-            } else if let Some(img) = self.img.display_image(a) {
+            } else if let Some(img) = self.l.img.display_image(a) {
                 {
                     let (w, h, f) = (img.desc.width, img.desc.height, img.desc.format);
-                    match self.ex.share_open(w, h, f) {
+                    match self.l.ex.share_open(w, h, f) {
                         Ok(handles) => {
                             let hs: Vec<(isize, u64)> = handles.iter().map(|h| (h.handle, h.size)).collect();
-                            match super::present::import(self.ex.gpu.device_uuid, w, h, f, &hs) {
+                            match super::present::import(self.l.ex.gpu.device_uuid, w, h, f, &hs) {
                                 Ok(()) => {
-                                    self.share_form = 1;
-                                    let (d, t) = self.ex.timeline_probe();
+                                    self.l.share_form = 1;
+                                    let (d, t) = self.l.ex.timeline_probe();
                                     super::present::set_probe(d, t);
                                 }
                                 Err(e) => crate::warn!("native present: the shared slots not imported ({e}): pictures through host memory"),
@@ -12877,8 +12887,8 @@ impl Run {
                 }
             }
         }
-        if self.share_form == 2 {
-            if let Some((width, height, bgra)) = self.img.picture_at(&mut self.ex, a) {
+        if self.l.share_form == 2 {
+            if let Some((width, height, bgra)) = self.l.img.picture_at(&mut self.l.ex, a) {
                 super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Host(bgra) });
             }
             return;
@@ -12886,7 +12896,7 @@ impl Run {
         // (A shot: this picture read back as well.)
         if let Some((path, half)) = super::present::take_shot() {
             let t = Instant::now();
-            match self.img.picture_at(&mut self.ex, a) {
+            match self.l.img.picture_at(&mut self.l.ex, a) {
                 Some((width, height, bgra)) => super::present::write_shot(path, width, height, &bgra, half),
                 None => super::present::shot_dropped(),
             }
@@ -12895,55 +12905,55 @@ impl Run {
         // (A slot is free once the window is done with its picture or a newer one: those are
         // taken only once their copies are done, so its own copy is.)
         let consumed = super::present::consumed();
-        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.share_slots[s] <= consumed);
+        let free = (0..::native::exec::SHARE_SLOTS).find(|&s| self.l.share_slots[s] <= consumed);
         let Some(slot) = free else {
-            self.share_skipped += 1;
+            self.l.share_skipped += 1;
             return;
         };
         // (`DS_NATIVE_PRESENT_WAIT=1`, diagnosis: the executor's work done before each copy, as
         // the host form's readback made it.)
         if present_wait() {
-            let _ = self.ex.wait_idle();
+            let _ = self.l.ex.wait_idle();
         }
-        let Some(img) = self.img.display_image(a) else { return };
+        let Some(img) = self.l.img.display_image(a) else { return };
         // (Native on its own: the pictures' size or format changed, the slots made again.)
         let want = (img.desc.width, img.desc.height, img.desc.format);
-        if super::own() && self.ex.share_desc() != Some(want) {
+        if super::own() && self.l.ex.share_desc() != Some(want) {
             crate::info!("native present: the pictures now {}x{} {:?}: the slots made again", want.0, want.1, want.2);
             super::present::own_retire();
-            if let Err(e) = self.ex.share_close() {
+            if let Err(e) = self.l.ex.share_close() {
                 crate::error!("native present: the slots not closed ({e})");
                 return;
             }
             if let Err(e) = self.own_open(want.0, want.1, want.2) {
                 crate::error!("native present: the slots not made again ({e}): the window keeps its last picture");
-                self.share_form = 3;
+                self.l.share_form = 3;
                 return;
             }
         }
-        let Some(img) = self.img.display_image(a) else { return };
-        match self.ex.share_copy(img, slot) {
+        let Some(img) = self.l.img.display_image(a) else { return };
+        match self.l.ex.share_copy(img, slot) {
             Ok(v) => {
-                self.share_n += 1;
-                self.share_slots[slot] = self.share_n;
-                if let Some((width, height, _)) = self.ex.share_desc() {
-                    super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Slot { slot, n: self.share_n, ready: v } });
+                self.l.share_n += 1;
+                self.l.share_slots[slot] = self.l.share_n;
+                if let Some((width, height, _)) = self.l.ex.share_desc() {
+                    super::present::publish(super::present::Picture { addr: a, tag, width, height, px: super::present::Pixels::Slot { slot, n: self.l.share_n, ready: v } });
                 }
                 // (Diagnosis: the first six, every 30th and the four after each sync or check read
                 // back too: their buffer's content.)
-                let after = self.sample_after > 0;
-                self.sample_after = self.sample_after.saturating_sub(1);
-                if (present_samples() && (self.share_n <= 6 || self.share_n % 600 == 0)) || after {
-                    let at = self.img.at_base(a);
-                    if let Some((_, _, bgra)) = self.img.picture_at(&mut self.ex, a) {
+                let after = self.l.sample_after > 0;
+                self.l.sample_after = self.l.sample_after.saturating_sub(1);
+                if (present_samples() && (self.l.share_n <= 6 || self.l.share_n % 600 == 0)) || after {
+                    let at = self.l.img.at_base(a);
+                    if let Some((_, _, bgra)) = self.l.img.picture_at(&mut self.l.ex, a) {
                         let (mean, dev) = super::present::stats(&bgra);
-                        crate::info!("native present: shared picture {} (flip {} of the executor's, buffer {a:#x}{}): mean {mean:.1}/255, deviation {dev:.1}{}; images there: {at}", self.share_n, self.flips, if after { ", after a sync or check" } else { "" }, if dev < 2.0 { " (flat)" } else { "" });
+                        crate::info!("native present: shared picture {} (flip {} of the executor's, buffer {a:#x}{}): mean {mean:.1}/255, deviation {dev:.1}{}; images there: {at}", self.l.share_n, self.flips, if after { ", after a sync or check" } else { "" }, if dev < 2.0 { " (flat)" } else { "" });
                     }
                 }
             }
             Err(e) => {
                 crate::warn!("native present: a shared copy failed ({e}): pictures through host memory from here");
-                self.share_form = 2;
+                self.l.share_form = 2;
             }
         }
     }
@@ -12954,14 +12964,14 @@ impl Run {
         if w == 0 || h == 0 {
             return Err("no picture".into());
         }
-        let slots = self.ex.share_open_local(w, h, f)?;
-        let (d, t) = self.ex.timeline_probe();
+        let slots = self.l.ex.share_open_local(w, h, f)?;
+        let (d, t) = self.l.ex.timeline_probe();
         super::present::set_probe(d, t);
-        if let Err(e) = super::present::attach_own(&self.ex.gpu, t, slots, w, h, f, self.share_n + 1) {
-            let _ = self.ex.share_close();
+        if let Err(e) = super::present::attach_own(&self.l.ex.gpu, t, slots, w, h, f, self.l.share_n + 1) {
+            let _ = self.l.ex.share_close();
             return Err(e);
         }
-        self.share_slots = [0; ::native::exec::SHARE_SLOTS];
+        self.l.share_slots = [0; ::native::exec::SHARE_SLOTS];
         Ok(())
     }
 
@@ -13116,7 +13126,7 @@ impl Run {
                 if self.stats.late_logged < 300 {
                     if let Some(s) = SNAPS.lock().get(&k).filter(|s| s.late) {
                         self.stats.late_logged += 1;
-                        crate::info!("native exec: a snapshot taken late applied at title flip {} (the executor's {}): label {:#x} func {} reference {:#x} mask {:#x}, at the walk {:x?}, guest now {:x?}, {:.1} ms after the walk made it", self.img.title_flip, self.flips, s.addr, s.func, s.reference, s.mask, s.walk_value, guest_value(s.addr, s.wide), s.created.elapsed().as_secs_f64() * 1e3);
+                        crate::info!("native exec: a snapshot taken late applied at title flip {} (the executor's {}): label {:#x} func {} reference {:#x} mask {:#x}, at the walk {:x?}, guest now {:x?}, {:.1} ms after the walk made it", self.l.img.title_flip, self.flips, s.addr, s.func, s.reference, s.mask, s.walk_value, guest_value(s.addr, s.wide), s.created.elapsed().as_secs_f64() * 1e3);
                     }
                 }
                 if fliplog && t0.elapsed() >= Duration::from_millis(20) {
@@ -13153,7 +13163,7 @@ impl Run {
                         }
                     }
                     if !parts.is_empty() {
-                        let _ = self.ex.upload_many(&parts);
+                        let _ = self.l.ex.upload_many(&parts);
                     }
                 }
                 match items {
@@ -13187,12 +13197,12 @@ impl Run {
                                     mark_import_use(a, a + n, self.flips);
                                 }
                                 self.copies_after_gathers(&copies);
-                                let _ = self.ex.copy_imports(&copies);
+                                let _ = self.l.ex.copy_imports(&copies);
                                 self.stats.snap_import_pages += copies.len() as u64;
                             }
                             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
                             if !refs.is_empty() {
-                                let _ = self.ex.upload_many(&refs);
+                                let _ = self.l.ex.upload_many(&refs);
                             }
                         }
                     }
@@ -13318,7 +13328,7 @@ impl Run {
             return Vec::new();
         }
         self.stats.gl_cmds += 1;
-        if self.stats.gl_cmds % every != 0 || self.probe_checks.len() > 600 {
+        if self.stats.gl_cmds % every != 0 || self.l.probe_checks.len() > 600 {
             return Vec::new();
         }
         self.stats.gl_sampled += 1;
@@ -13387,7 +13397,7 @@ impl Run {
                 slots.push((usize::MAX, n as usize));
                 continue;
             }
-            match self.ex.probe(a, n) {
+            match self.l.ex.probe(a, n) {
                 Ok((slot, v)) => {
                     slots.push((slot, n as usize));
                     after = after.max(v);
@@ -13395,7 +13405,7 @@ impl Run {
                 Err(_) => {
                     for &(s, _) in &slots {
                         if s != usize::MAX {
-                            self.ex.probe_release(s);
+                            self.l.ex.probe_release(s);
                         }
                     }
                     self.stats.probes_skipped += 1;
@@ -13403,26 +13413,26 @@ impl Run {
                 }
             }
         }
-        self.probe_checks.push(ProbeCheck { what, slots, after });
+        self.l.probe_checks.push(ProbeCheck { what, slots, after });
     }
 
     /// Every frame drawn, at a flip: the predictions whose probes are done checked; a wrong one
     /// counted, logged and made right for the next time.
     fn poll_probes(&mut self) {
-        if self.probe_checks.is_empty() {
+        if self.l.probe_checks.is_empty() {
             return;
         }
-        let checks = std::mem::take(&mut self.probe_checks);
+        let checks = std::mem::take(&mut self.l.probe_checks);
         let mut keep = Vec::new();
         for c in checks {
-            if !self.ex.done(c.after) {
+            if !self.l.ex.done(c.after) {
                 keep.push(c);
                 continue;
             }
-            let bytes: Vec<Option<Vec<u8>>> = c.slots.iter().map(|&(s, n)| (s != usize::MAX).then(|| self.ex.probe_bytes(s, n))).collect();
+            let bytes: Vec<Option<Vec<u8>>> = c.slots.iter().map(|&(s, n)| (s != usize::MAX).then(|| self.l.ex.probe_bytes(s, n))).collect();
             for &(s, _) in &c.slots {
                 if s != usize::MAX {
-                    self.ex.probe_release(s);
+                    self.l.ex.probe_release(s);
                 }
             }
             self.stats.probes_checked += 1;
@@ -13434,7 +13444,7 @@ impl Run {
                         if self.stats.mispredicts <= 8 {
                             crate::info!("native exec: an image fill predicted wrongly at flip {}: {:#x} {}x{}x{} {:?} written by {:016x} {} (predicted {})", self.flips, dk.0.base, dk.0.width, dk.0.height, dk.0.layers, dk.0.format, dk.1, if zero { "zero" } else { "not zero" }, if predicted { "zero" } else { "not zero" });
                         }
-                        self.fill_decisions.insert(dk, zero);
+                        self.l.fill_decisions.insert(dk, zero);
                     }
                 }
                 ProbeWhat::Clear(dk, predicted) => {
@@ -13447,7 +13457,7 @@ impl Run {
                         if self.stats.mispredicts <= 8 {
                             crate::info!("native exec: a fast clear predicted wrongly at flip {}: metadata {:#x} written by {:016x}: {actual:x?} (predicted {predicted:x?})", self.flips, dk.0, dk.1);
                         }
-                        self.clear_decisions.insert(dk, actual);
+                        self.l.clear_decisions.insert(dk, actual);
                     }
                 }
                 ProbeWhat::GpuLoad(prog, a, want, flip, state) => {
@@ -13480,7 +13490,7 @@ impl Run {
                 }
             }
         }
-        self.probe_checks = keep;
+        self.l.probe_checks = keep;
     }
 
     /// Every frame drawn: the executor's time since its last report, a flip: by kind of op, the
@@ -13498,10 +13508,10 @@ impl Run {
     }
 
     fn mirror_trim(&mut self, keep: u64) {
-        if self.ex.mirror.base != SPAN_BASE || self.ex.mirror.page != 1 << TOUCH_SHIFT {
+        if self.l.ex.mirror.base != SPAN_BASE || self.l.ex.mirror.page != 1 << TOUCH_SHIFT {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
-                crate::info!("native exec: the mirror's pages are not given back: its base {:#x} and page {} bytes are not the walk's ({:#x}, {})", self.ex.mirror.base, self.ex.mirror.page, SPAN_BASE, 1u64 << TOUCH_SHIFT);
+                crate::info!("native exec: the mirror's pages are not given back: its base {:#x} and page {} bytes are not the walk's ({:#x}, {})", self.l.ex.mirror.base, self.l.ex.mirror.page, SPAN_BASE, 1u64 << TOUCH_SHIFT);
             }
             return;
         }
@@ -13512,6 +13522,7 @@ impl Run {
         let t = touch_map();
         let per = 1u64 << (TOUCH_SHIFT - 12);
         let cold: Vec<u64> = self
+            .l
             .ex
             .mirror
             .bound_pages()
@@ -13529,15 +13540,15 @@ impl Run {
     }
 
     fn report_time(&mut self) {
-        if self.ex.stats.mdi_draws > 0 {
-            let s = &self.ex.stats;
+        if self.l.ex.stats.mdi_draws > 0 {
+            let s = &self.l.ex.stats;
             crate::info!("native exec: multi-draw census so far: {} draws, {} could join the one before them (same instance, pipeline, set, state); {} indirect, {} of them of the same shape too, {} with their records end to end", s.mdi_draws, s.mdi_joins, s.mdi_indirect, s.mdi_ind_joins, s.mdi_contig);
         }
         if prog_census() {
             crate::info!("native exec: the walk's commands by program (DS_NATIVE_PROG_CENSUS) {}", prog_census_line(self.flips));
         }
         let st = &self.stats;
-        let x = self.ex.stats;
+        let x = self.l.ex.stats;
         let ls = |i: usize| LOOK_STATS[i].load(Ordering::Relaxed);
         let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, sub_jw: x.submit_job_wait_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes, st.look_waits, st.look_wait_ns, st.waits_floor, ls(0), ls(2), ls(1), ls(3), ls(7), ls(4), ls(6), ls(5)] };
         if let Some(p) = self.last_rep {
@@ -13578,8 +13589,8 @@ impl Run {
                 CP_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6,
                 SNAP_PAGES_COPIED.load(Ordering::Relaxed),
                 SNAP_PAGES_SAME.load(Ordering::Relaxed),
-                self.img.stats.refresh_us as f64 / 1e3,
-                self.img.stats.retex_skipped,
+                self.l.img.stats.refresh_us as f64 / 1e3,
+                self.l.img.stats.retex_skipped,
                 ms(cur.idle, p.idle),
                 ms(cur.blocked, p.blocked),
                 cur.wait_ns.saturating_sub(p.wait_ns) as f64 / 1e6 / fl,
@@ -13604,8 +13615,8 @@ impl Run {
                 self.stats.probes_checked,
                 self.stats.mispredicts,
                 self.stats.probes_skipped,
-                self.share_n,
-                self.share_skipped,
+                self.l.share_n,
+                self.l.share_skipped,
                 super::present::consumed(),
                 {
                     let mut v: Vec<(&String, &u64)> = self.stats.errors_by.iter().collect();
@@ -13639,14 +13650,14 @@ impl Run {
             }
             crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(25), per(23), per(24) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(26), per(27), per(28), per(30), per(33), per(31), per(32), per(29) / 1e6);
             {
-                let w = self.ex.stats.barrier_why;
-                let all = self.ex.stats.full_barriers.max(1) as f64;
-                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.ex.stats.stretches, self.ex.stats.stretch_dispatches, self.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
-                if self.ex.stats.lane_changes > 0 {
-                    crate::info!("native exec: lanes: {} changes of lane so far, {} waits across them ({} of them copies after the other lane's gathers), {} joins", self.ex.stats.lane_changes, self.ex.stats.lane_waits, self.stats.lane_gath_waits, self.ex.stats.joins);
+                let w = self.l.ex.stats.barrier_why;
+                let all = self.l.ex.stats.full_barriers.max(1) as f64;
+                crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", self.l.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, self.l.ex.stats.stretches, self.l.ex.stats.stretch_dispatches, self.l.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", "));
+                if self.l.ex.stats.lane_changes > 0 {
+                    crate::info!("native exec: lanes: {} changes of lane so far, {} waits across them ({} of them copies after the other lane's gathers), {} joins", self.l.ex.stats.lane_changes, self.l.ex.stats.lane_waits, self.stats.lane_gath_waits, self.l.ex.stats.joins);
                 }
-                if self.ex.stats.markers > 0 {
-                    crate::info!("native exec: labels' dwords written as buffer markers so far {} (DS_NATIVE_LABEL_MARKERS)", self.ex.stats.markers);
+                if self.l.ex.stats.markers > 0 {
+                    crate::info!("native exec: labels' dwords written as buffer markers so far {} (DS_NATIVE_LABEL_MARKERS)", self.l.ex.stats.markers);
                 }
                 let sites = ::native::exec::barrier_sites();
                 if !sites.is_empty() {
@@ -13672,14 +13683,14 @@ impl Run {
                 }
             }
             if shares_textures() {
-                crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
+                crate::info!("native exec: its own images (not over main's memory): {}", self.l.img.private_report());
             }
-            crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", self.ex.stats.images_zeroed, self.ex.stats.levels_clamped, self.ex.stats.past_chain);
-            if self.img.stats.past_limits > 0 || self.img.stats.malformed > 0 || self.img.stats.past_alloc > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
-                crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}, for T#s past their allocation's end {}; images the records left out, their programs' flags off, {}", self.img.stats.past_limits, self.img.stats.malformed, self.img.stats.past_alloc, super::shadow::GUARDED.load(Ordering::Relaxed));
+            crate::info!("native exec: images made zeroed {} so far; made with fewer levels than their T#s name (their extent's chain) {}, uploads and stores past that chain left out {}", self.l.ex.stats.images_zeroed, self.l.ex.stats.levels_clamped, self.l.ex.stats.past_chain);
+            if self.l.img.stats.past_limits > 0 || self.l.img.stats.malformed > 0 || self.l.img.stats.past_alloc > 0 || super::shadow::GUARDED.load(Ordering::Relaxed) > 0 {
+                crate::info!("native exec: views made dummies for images past the device's limits so far {}, for T#s whose first layer lies past their last {}, for T#s past their allocation's end {}; images the records left out, their programs' flags off, {}", self.l.img.stats.past_limits, self.l.img.stats.malformed, self.l.img.stats.past_alloc, super::shadow::GUARDED.load(Ordering::Relaxed));
             }
             if shares_textures() {
-                let st = &self.img.stats;
+                let st = &self.l.img.stats;
                 crate::info!("native exec: images over main's memory so far: {} made ({} of them promoted), {} given up ({} for the executor's writes, {} main dropped or moved), {} images superseded", st.shared, st.promoted, st.share_retired, st.unshared, st.share_dropped, st.superseded);
             }
             if own_ww() {
@@ -13694,8 +13705,8 @@ impl Run {
                     let mut n = [0u64; 6];
                     // (The pages never touched by their engine allocator, MiB.)
                     let mut never = [0u64; 256];
-                    if self.ex.mirror.base == SPAN_BASE && self.ex.mirror.page == 1 << TOUCH_SHIFT {
-                        for g in self.ex.mirror.bound_pages() {
+                    if self.l.ex.mirror.base == SPAN_BASE && self.l.ex.mirror.page == 1 << TOUCH_SHIFT {
+                        for g in self.l.ex.mirror.bound_pages() {
                             let last = t.get(g as usize).map_or(0, |e| e.load(Ordering::Relaxed)) as u64;
                             let i = if last == 0 { 5 } else if last + 2 >= now { 0 } else if last + 8 >= now { 1 } else if last + 30 >= now { 2 } else if last + 120 >= now { 3 } else { 4 };
                             n[i] += 1;
@@ -13711,7 +13722,7 @@ impl Run {
                     let nv = nv.iter().take(6).map(|&(k, c)| format!("{} {}", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), m(c))).collect::<Vec<_>>().join(", ");
                     format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
-                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.ex.mirror.pages * self.ex.mirror.page) >> 20, self.ex.mirror.held_bytes() >> 20, self.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.ex.stats.mirror_moved_pages, self.ex.stats.mirror_blocks_freed, self.ex.stats.binds_after_work, self.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), self.ex.stats.marks_zeroed >> 20);
+                crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (self.l.ex.mirror.pages * self.l.ex.mirror.page) >> 20, self.l.ex.mirror.held_bytes() >> 20, self.l.ex.mirror.holes() >> 20, self.stats.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, self.l.ex.stats.mirror_moved_pages, self.l.ex.stats.mirror_blocks_freed, self.l.ex.stats.binds_after_work, self.l.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), self.l.ex.stats.marks_zeroed >> 20);
             }
         }
         self.last_rep = Some(cur);
@@ -13757,11 +13768,11 @@ impl Run {
         // works on a large submission's first part while the rest is recorded.)
         let cu = chunk_us();
         if cu > 0 {
-            if !self.ex.recording() {
+            if !self.l.ex.recording() {
                 self.chunk_t = None;
             } else if let Some(c) = self.chunk_t {
                 if c.elapsed() >= Duration::from_micros(cu) {
-                    let _ = self.ex.flush();
+                    let _ = self.l.ex.flush();
                     self.chunk_t = None;
                     self.stats.chunk_flushes += 1;
                 }
@@ -13813,7 +13824,7 @@ impl Run {
         unsafe { windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut cyc) };
         // SAFETY: reads the time-stamp counter.
         let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-        let x = ExecSample { cyc, tsc, at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns: self.ex.stats.gpu_busy_ns, wait_ns: self.ex.stats.wait_ns, cs: [st.cs_inline_n, st.cs_waits], cs_t: [st.cs_inline, st.prebuild_wait], gfx: [st.gfx_pipes.saturating_sub(st.gfx_prebuilt), st.gfx_waits], gfx_t: [st.gfx_inline, st.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)], dparts: st.draw_parts, xparts: [st.t_place, st.t_views, st.t_record] };
+        let x = ExecSample { cyc, tsc, at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns: self.l.ex.stats.gpu_busy_ns, wait_ns: self.l.ex.stats.wait_ns, cs: [st.cs_inline_n, st.cs_waits], cs_t: [st.cs_inline, st.prebuild_wait], gfx: [st.gfx_pipes.saturating_sub(st.gfx_prebuilt), st.gfx_waits], gfx_t: [st.gfx_inline, st.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)], dparts: st.draw_parts, xparts: [st.t_place, st.t_views, st.t_record] };
         *LIVE.lock() = Some(x);
     }
 
@@ -13873,7 +13884,7 @@ impl Run {
             use crate::hle::libs::videoout;
             let mut r = videoout::reserve_flip(handle, index, arg, tag);
             if r == Err(videoout::ERR_FLIP_QUEUE_FULL) {
-                self.ex.flush()?;
+                self.l.ex.flush()?;
                 let tq = Instant::now();
                 while r == Err(videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() && !GUEST_SAW_LOST.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_micros(500));
@@ -13916,8 +13927,8 @@ impl Run {
                 // after the work so far, read once the GPU passed it.)
                 let measured = if ::native::compile::lod_stats_on() {
                     let slot = crate::gpu::lodstats::take_slot();
-                    match self.ex.lod_stats_copy(slot as u64, reset) {
-                        Ok(()) => Some((slot, self.ex.lod_stats_slot(slot as u64))),
+                    match self.l.ex.lod_stats_copy(slot as u64, reset) {
+                        Ok(()) => Some((slot, self.l.ex.lod_stats_slot(slot as u64))),
                         Err(e) => {
                             crate::gpu::lodstats::release_slot(slot);
                             crate::warn!("native exec: alone mode: the LOD statistics not copied: {e}");
@@ -13953,7 +13964,7 @@ impl Run {
                     }
                 }
             }
-            wbs = self.ex.wb_copy_many(&merged)?;
+            wbs = self.l.ex.wb_copy_many(&merged)?;
         }
         if let Some(e) = extra {
             acts.push(e);
@@ -14007,8 +14018,8 @@ impl Run {
                 };
                 let starts = self.imports.as_ref().map(|im| im.idle(self.flips - keep, idle)).unwrap_or_default();
                 if !starts.is_empty() {
-                    let _ = self.ex.flush();
-                    let (_, _, v) = self.ex.timeline_info();
+                    let _ = self.l.ex.flush();
+                    let (_, _, v) = self.l.ex.timeline_info();
                     let flips = self.flips;
                     if let Some(im) = self.imports.as_mut() {
                         let b = im.release(&starts, v, flips);
@@ -14023,10 +14034,10 @@ impl Run {
         // (Imports asked for or dropped since: made or dropped before the gather reads the table.)
         if let Some(im) = self.imports.as_mut() {
             if super::imports::pending() || im.has_graves() || im.has_entries() {
-                let _ = self.ex.flush();
-                let (dev, sem, v) = self.ex.timeline_info();
+                let _ = self.l.ex.flush();
+                let (dev, sem, v) = self.l.ex.timeline_info();
                 let passed = unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
-                im.service(&self.ex.gpu, v, passed, self.flips);
+                im.service(&self.l.ex.gpu, v, passed, self.flips);
             }
         }
         // (Exact write-backs: the dwords the work since the last gather stored, gathered after it
@@ -14041,7 +14052,7 @@ impl Run {
             let d = std::mem::take(&mut self.dirty_gather);
             gathered_bytes = Some(std::mem::take(&mut self.wb_bytes));
             gathered_seq = self.pend.next_set();
-            if self.ex.lanes_active() {
+            if self.l.ex.lanes_active() {
                 gath_by_lane = Some(std::mem::take(&mut self.dirty_by_lane));
             }
             // (`DS_NATIVE_ALONE_TELL_MAIN=1`, diagnosis: told to main's write tracking. On by default it
@@ -14073,22 +14084,22 @@ impl Run {
             if self.stats.wbc_idx.0 != self.flips {
                 self.stats.wbc_idx = (self.flips, 0);
             }
-            self.ex.wbc_tag = (self.flips << 32) | (point_kind << 24) | ((self.cur_queue as u64 & 0xffff) << 8) | (self.stats.wbc_idx.1 & 0xff);
+            self.l.ex.wbc_tag = (self.flips << 32) | (point_kind << 24) | ((self.cur_queue as u64 & 0xffff) << 8) | (self.stats.wbc_idx.1 & 0xff);
             self.stats.wbc_idx.1 += 1;
         }
         if point_kind == 1 {
             PROBE_ARMED.store(true, Ordering::Relaxed);
         } else if gathered && probe_spin() > 0 && PROBE_ARMED.swap(false, Ordering::Relaxed) {
-            self.ex.spin(probe_spin())?;
+            self.l.ex.spin(probe_spin())?;
         }
-        let gathers = if gathered { self.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
+        let gathers = if gathered { self.l.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
         if acts.is_empty() && wbs.is_empty() && !gathered {
             return Ok(());
         }
-        self.ex.flush()?;
-        let (dev, sem, v) = self.ex.timeline_info();
+        self.l.ex.flush()?;
+        let (dev, sem, v) = self.l.ex.timeline_info();
         if let Some(by) = gath_by_lane.filter(|b| !b[0].is_empty() || !b[1].is_empty()) {
-            self.gath_lanes.push_back((v, by, [self.ex.lane_submitted(0), self.ex.lane_submitted(1)]));
+            self.gath_lanes.push_back((v, by, [self.l.ex.lane_submitted(0), self.l.ex.lane_submitted(1)]));
         }
         if let Some(p) = gathered_pages.filter(|p| !p.is_empty()) {
             for (&a, &b) in &p.0 {
@@ -14113,9 +14124,9 @@ impl Run {
             }
         }
         if !wbs.is_empty() {
-            self.ex.wb_assign(v);
+            self.l.ex.wb_assign(v);
             static WB_REP: parking_lot::Mutex<Option<(Instant, u64, u64, u64, u64, u64)>> = parking_lot::Mutex::new(None);
-            let st = self.ex.stats;
+            let st = self.l.ex.stats;
             let mut rep = WB_REP.lock();
             let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             if t.elapsed() >= Duration::from_secs(10) {
@@ -14124,7 +14135,7 @@ impl Run {
                 *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
             }
             drop(rep);
-            let (base, rel) = self.ex.wb_info();
+            let (base, rel) = self.l.ex.wb_info();
             static WB_LOGGED: AtomicU64 = AtomicU64::new(0);
             if WB_LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
                 crate::info!("native exec: alone mode: {} ranges ({} bytes) written back after timeline value {v}", wbs.len(), wbs.iter().map(|e| e.2).sum::<u64>());
@@ -14139,10 +14150,10 @@ impl Run {
             let mut t = EXACT_REP.lock();
             if t.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                 *t = Some(Instant::now());
-                crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
+                crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.l.ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
-                    let direct = self.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, self.ex.stats.import_copies, self.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
+                    let direct = self.l.ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
+                    crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, self.l.ex.stats.import_copies, self.l.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked);
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
@@ -14183,7 +14194,7 @@ impl Run {
         while self.gath_lanes.front().is_some_and(|e| e.0 <= done) {
             self.gath_lanes.pop_front();
         }
-        let other = 1 - self.ex.cur_lane();
+        let other = 1 - self.l.ex.cur_lane();
         let mut need = 0u64;
         for (_, by, lv) in &self.gath_lanes {
             if lv[other] > need && copies.iter().any(|&(_, _, a, n)| by[other].overlaps(a >> 12, (a + n + PAGE - 1) >> 12)) {
@@ -14192,7 +14203,7 @@ impl Run {
         }
         if need > 0 {
             self.stats.lane_gath_waits += 1;
-            if let Err(e) = self.ex.lane_wait(other, need) {
+            if let Err(e) = self.l.ex.lane_wait(other, need) {
                 crate::warn!("native exec: lanes: a copy's wait for the other lane's gather: {e}");
             }
         }
@@ -14207,7 +14218,7 @@ impl Run {
     /// the GPU and from here, its four parts' ns, its looks, the drains and their ns, the bytes
     /// through the ring, the imports' copies and the uploads, the ring waits and the GPU waits' ns.
     fn up_counts(&self) -> [u64; 15] {
-        let (st, x) = (&self.stats, &self.ex.stats);
+        let (st, x) = (&self.stats, &self.l.ex.stats);
         let ns = |d: Duration| d.as_nanos() as u64;
         [st.take_gpu_pages, st.take_cpu_pages, ns(st.take_parts[0]), ns(st.take_parts[1]), ns(st.take_parts[2]), ns(st.take_parts[3]), st.take_looks, st.sync_drains, ns(st.t_sync), x.ring_copied_bytes, x.import_bytes, x.upload_bytes, x.ring_waits, x.wait_ns, st.take_zero_pages]
     }
@@ -14248,8 +14259,8 @@ impl Run {
         let base = MARKS_BASE >> 12;
         // (Lanes: pages the other lane's takes copied into the mirror, read from here: this lane's
         // work from here after those copies, NATIVE-DESIGN.md 7m step d.)
-        if self.ex.lanes_active() && !self.win_copy.is_empty() {
-            let here = self.ex.cur_lane() as u8;
+        if self.l.ex.lanes_active() && !self.win_copy.is_empty() {
+            let here = self.l.ex.cur_lane() as u8;
             let mut need = 0u64;
             for &(p0, p1) in &ranges {
                 for w in (p0 >> 4)..=(p1.max(p0 + 1) - 1) >> 4 {
@@ -14261,7 +14272,7 @@ impl Run {
                 }
             }
             if need > 0 {
-                self.ex.lane_wait(1 - self.ex.cur_lane(), need)?;
+                self.l.ex.lane_wait(1 - self.l.ex.cur_lane(), need)?;
             }
         }
         // (A window's last look counts when it came after the walk listed this command and after
@@ -14488,8 +14499,8 @@ impl Run {
         pages.sort_unstable();
         pages.dedup();
         // (Lanes: this take's copies, recorded on this lane now, by window: `win_copy`.)
-        if self.ex.lanes_active() {
-            let (l, v) = (self.ex.cur_lane() as u8, self.ex.lane_next_value(self.ex.cur_lane()));
+        if self.l.ex.lanes_active() {
+            let (l, v) = (self.l.ex.cur_lane() as u8, self.l.ex.lane_next_value(self.l.ex.cur_lane()));
             let mut last = u64::MAX;
             for &p in &pages {
                 if p >> 4 != last {
@@ -14585,7 +14596,7 @@ impl Run {
                 mark_import_use(a, a + n, self.flips);
             }
             self.copies_after_gathers(&copies);
-            self.ex.copy_imports(&copies)?;
+            self.l.ex.copy_imports(&copies)?;
             if between {
                 self.hold_late_imports(&copies);
             }
@@ -14597,10 +14608,10 @@ impl Run {
                 }
                 if !again.is_empty() {
                     // (After the copies, in the GPU's order.)
-                    self.ex.order_why(0);
+                    self.l.ex.order_why(0);
                     for (x, v) in again {
                         if in_span(x, 4) {
-                            self.ex.write(x, &[v])?;
+                            self.l.ex.write(x, &[v])?;
                         }
                     }
                     self.stats.label_overlays += 1;
@@ -14696,11 +14707,11 @@ impl Run {
             }
             tparts[2] = tz0.elapsed();
             if !zeros.is_empty() {
-                let (tz1, b0) = (Instant::now(), self.ex.mirror.pages);
-                self.ex.zero_runs(&zeros)?;
+                let (tz1, b0) = (Instant::now(), self.l.ex.mirror.pages);
+                self.l.ex.zero_runs(&zeros)?;
                 tparts[3] = tz1.elapsed();
                 tcounts[0] = zeros.iter().map(|r| r.1 / PAGE).sum::<u64>();
-                tcounts[1] = self.ex.mirror.pages.saturating_sub(b0);
+                tcounts[1] = self.l.ex.mirror.pages.saturating_sub(b0);
                 self.stats.take_zero_pages += zeros.iter().map(|r| r.1 / PAGE).sum::<u64>();
                 if label_overlay() && !self.pending_labels.is_empty() {
                     let done = GUEST_V_DONE.load(Ordering::Acquire);
@@ -14710,10 +14721,10 @@ impl Run {
                     }
                     if !again.is_empty() {
                         // (After the fills, in the GPU's order.)
-                        self.ex.order_why(0);
+                        self.l.ex.order_why(0);
                         for (x, v) in again {
                             if in_span(x, 4) {
-                                self.ex.write(x, &[v])?;
+                                self.l.ex.write(x, &[v])?;
                             }
                         }
                         self.stats.label_overlays += 1;
@@ -14775,11 +14786,11 @@ impl Run {
             let big = taken >= 2048;
             let (pf0, tc) = if big { (page_faults(), Some(Instant::now())) } else { (0, None) };
             // SAFETY: each run's pages were found readable host memory at their guest addresses.
-            let (tu0, b1) = (Instant::now(), self.ex.mirror.pages);
-            unsafe { self.ex.upload_guest(&runs, &mut patch)? };
+            let (tu0, b1) = (Instant::now(), self.l.ex.mirror.pages);
+            unsafe { self.l.ex.upload_guest(&runs, &mut patch)? };
             tparts[4] = tu0.elapsed();
             tcounts[2] = taken;
-            tcounts[3] = self.ex.mirror.pages.saturating_sub(b1);
+            tcounts[3] = self.l.ex.mirror.pages.saturating_sub(b1);
             self.stats.label_overlays += overlays;
             if let Some(tc) = tc.filter(|t| t.elapsed() >= Duration::from_millis(20)) {
                 let el = tc.elapsed();
@@ -14819,19 +14830,19 @@ impl Run {
         if bases.is_empty() || self.flips % if self.stats.chan_bad { 1 } else { 10 } != 0 {
             return;
         }
-        let mut keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| bases.contains(&k.base) && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).map(|k| self.img.resolved(k)).collect();
+        let mut keys: Vec<crate::gpu::images::ImageKey> = self.l.img.images.keys().filter(|k| bases.contains(&k.base) && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).map(|k| self.l.img.resolved(k)).collect();
         keys.sort_by_key(|k| (k.base, k.width, k.height, k.layers, k.levels));
         keys.dedup();
         let mut parts = Vec::new();
         let mut bad = false;
         for k in keys {
-            let Some(img) = self.img.images.get(&k) else { continue };
+            let Some(img) = self.l.img.images.get(&k) else { continue };
             let n = &img.n;
             let len = ::native::exec::Exec::level_bytes(n, 0, 1, 8);
             if len > (64 << 20) {
                 continue;
             }
-            let Ok(b) = self.ex.read_level(n, 0, 0, 1, len) else { continue };
+            let Ok(b) = self.l.ex.read_level(n, 0, 0, 1, len) else { continue };
             let (mut mx, mut sum, mut cnt, mut nonfinite) = ([f32::MIN; 3], [0f64; 3], 0u64, 0u64);
             for t in b.chunks_exact(8) {
                 let c: [f32; 3] = [0, 1, 2].map(|i| half_f32(u16::from_le_bytes([t[2 * i], t[2 * i + 1]])));
@@ -14872,7 +14883,7 @@ impl Run {
         }
         for &(_, a, n) in gpu {
             let mut b = vec![0u8; 4 * n as usize];
-            let m: Vec<u32> = if self.ex.read(a, &mut b).is_ok() { b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() } else { Vec::new() };
+            let m: Vec<u32> = if self.l.ex.read(a, &mut b).is_ok() { b.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() } else { Vec::new() };
             let g: Vec<u32> = if readable(a, 4 * n as u64) { (0..n as u64).map(|k| unsafe { std::ptr::read_volatile((a + 4 * k) as *const u32) }).collect() } else { Vec::new() };
             parts.push(format!("mirror {a:#x}+{n}: {} | guest now: {}", hexf(&m), hexf(&g)));
         }
@@ -15261,11 +15272,11 @@ impl Run {
                 return;
             }
             self.hold_tried = true;
-            if self.ex.lanes_active() || !crate::hosted::on() || self.imports.is_none() {
-                crate::info!("native exec: held pages: not started (lanes {}, hosted {}, imports {})", self.ex.lanes_active(), crate::hosted::on(), self.imports.is_some());
+            if self.l.ex.lanes_active() || !crate::hosted::on() || self.imports.is_none() {
+                crate::info!("native exec: held pages: not started (lanes {}, hosted {}, imports {})", self.l.ex.lanes_active(), crate::hosted::on(), self.imports.is_some());
                 return;
             }
-            match self.ex.releaser() {
+            match self.l.ex.releaser() {
                 Ok(r) => {
                     let ok = super::hold::start(r, MARKS_BASE);
                     crate::info!("native exec: held pages: the release service {} at flip {}", if ok { "started" } else { "not started" }, self.flips);
@@ -15489,7 +15500,7 @@ impl Run {
         let (mut set, mut cleared) = (0usize, 0usize);
         for &(m0, m1, on) in &runs {
             // (A MiB is 256 pages: 8 words of the held region.)
-            if let Err(err) = self.ex.held_fill((m0 * 8) as u32, ((m1 - m0) * 8) as u32, if on { u32::MAX } else { 0 }) {
+            if let Err(err) = self.l.ex.held_fill((m0 * 8) as u32, ((m1 - m0) * 8) as u32, if on { u32::MAX } else { 0 }) {
                 crate::warn!("native exec: GPU-private memory: the held region not written: {err}");
                 return;
             }
@@ -15969,7 +15980,7 @@ impl Run {
             }
             let (p0, n) = (check[i].0, (j - i) as u64);
             let mut mine = vec![0u8; (n * PAGE) as usize];
-            if self.ex.read(p0 << 12, &mut mine).is_err() {
+            if self.l.ex.read(p0 << 12, &mut mine).is_err() {
                 i = j;
                 continue;
             }
@@ -16054,12 +16065,12 @@ impl Run {
         let t = Instant::now();
         let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
         let _ = self.guest_point(empty, None, true);
-        let _ = self.ex.flush();
+        let _ = self.l.ex.flush();
         let want = LAST_SENT_V.load(Ordering::Acquire);
         let done0 = GUEST_V_DONE.load(Ordering::Acquire);
         // (When the GPU passed the last value, and the guest thread's time over effects meanwhile:
         // which of the two a long drain waits for.)
-        let (dev, sem, _) = self.ex.timeline_info();
+        let (dev, sem, _) = self.l.ex.timeline_info();
         let gpu_now = || unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
         let a0 = GUEST_APPLY_NS.load(Ordering::Relaxed);
         let mut gpu_at: Option<Duration> = None;
@@ -16113,15 +16124,15 @@ impl Run {
             return;
         }
         self.lost = Some(self.flips);
-        crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report(), host_heap(), device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
-        let addrs: Vec<u64> = self.ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).collect();
-        let m = &self.ex.mirror;
+        crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.l.ex.gpu.fault_report(), self.l.ex.mirror.address, self.l.ex.mirror.address + self.l.ex.mirror.size, self.l.ex.mirror.base, self.l.ex.checkpoint_report(), host_heap(), device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
+        let addrs: Vec<u64> = self.l.ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).collect();
+        let m = &self.l.ex.mirror;
         let in_mirror: Vec<String> = addrs.iter().filter(|&&a| a >= m.address && a < m.address + m.size).map(|&a| {
             let g = m.base + (a - m.address);
             format!("{a:#x} at guest {g:#x} (its page bound now: {})", m.is_bound(g))
         }).collect();
         crate::error!("native exec: the faulting addresses in the mirror: {}", if in_mirror.is_empty() { "none".to_string() } else { in_mirror.join("; ") });
-        crate::error!("native exec: the work in flight when the device was lost: {}", self.ex.in_flight_report());
+        crate::error!("native exec: the work in flight when the device was lost: {}", self.l.ex.in_flight_report());
         // (Alone mode: whether a faulting address lies in an import, live, dropped or freed: the
         // losses at the title's remaps wrote past the mirror, NATIVE-FINDINGS.md.)
         if let Some(im) = self.imports.as_ref() {
@@ -16130,7 +16141,7 @@ impl Run {
         }
         // (What the driver had bound at each faulting address and what it unbound there lately,
         // as it reported them: `native::addrbook`.)
-        if self.ex.gpu.book_on() {
+        if self.l.ex.gpu.book_on() {
             let w: Vec<String> = addrs.iter().map(|&a| ::native::addrbook::which(a)).collect();
             crate::error!("native exec: the faulting addresses against the device's address bindings ({}): {}", ::native::addrbook::census(), if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
         }
@@ -16146,11 +16157,11 @@ impl Run {
         if self.lost.is_none() && crate::gpu::exec::DEVICE_LOST.load(Ordering::Relaxed) {
             self.report_lost(q, "lost as main's code saw it");
         }
-        self.ex.gq = q;
+        self.l.ex.gq = q;
         // (`DS_NATIVE_LANES=1`: the title's compute queues' ops recorded for the compute-family queue,
         // the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m; serial for now.)
         if lanes_on() {
-            if let Err(e) = self.ex.set_lane(lane_of(q)) {
+            if let Err(e) = self.l.ex.set_lane(lane_of(q)) {
                 crate::warn!("native exec: lanes: {e}");
             }
         }
@@ -16186,10 +16197,10 @@ impl Run {
         }
         // (A streak of a program's small dispatches ends at any other op but takes, `streak`.)
         if !matches!(o, Op::Take(..) | Op::Dispatch(_)) {
-            self.streak.1 = 0;
+            self.l.streak.1 = 0;
         }
         let tk = Tick::now();
-        let before = (self.stats.pipes + self.stats.gfx_pipes, self.img.stats.now_fills + self.img.stats.refills, self.ex.stats.binds, self.ex.stats.wait_ns, self.stats.t_frame_wait);
+        let before = (self.stats.pipes + self.stats.gfx_pipes, self.l.img.stats.now_fills + self.l.img.stats.refills, self.l.ex.stats.binds, self.l.ex.stats.wait_ns, self.stats.t_frame_wait);
         // (An upload or a take: its ranges and bytes, and the counts it moves, for the log of a
         // long one, `up_counts`: 186 ms of uploads in one hitch frame, one take of 116 ms, run
         // -055551, with no wait for the GPU in it.)
@@ -16204,8 +16215,8 @@ impl Run {
             Op::Take(ranges, at) => self.take_op(ranges, at),
             Op::Upload(mut v) => {
                 // (Lanes: these pages written into the mirror on this lane now, `win_copy`.)
-                if self.ex.lanes_active() {
-                    let (l, nv) = (self.ex.cur_lane() as u8, self.ex.lane_next_value(self.ex.cur_lane()));
+                if self.l.ex.lanes_active() {
+                    let (l, nv) = (self.l.ex.cur_lane() as u8, self.l.ex.lane_next_value(self.l.ex.cur_lane()));
                     for (a, b) in &v {
                         for w in (a >> 16)..=((a + (b.len() as u64).max(1) - 1) >> 16) {
                             self.win_copy.insert(w, (l, nv));
@@ -16246,7 +16257,7 @@ impl Run {
                             mark_import_use(a, a + n, self.flips);
                         }
                         self.copies_after_gathers(&copies);
-                        gpu_r = self.ex.copy_imports(&copies);
+                        gpu_r = self.l.ex.copy_imports(&copies);
                         if between && gpu_r.is_ok() {
                             self.hold_late_imports(&copies);
                         }
@@ -16280,7 +16291,7 @@ impl Run {
                 } else {
                     let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
                     let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
-                    let r = self.ex.upload_many(&items);
+                    let r = self.l.ex.upload_many(&items);
                     QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
                     gpu_r.and(r)
                 }
@@ -16310,7 +16321,7 @@ impl Run {
                 r
             }
             Op::Write { addr, data, wd } => {
-                self.ex.gsync(0, addr);
+                self.l.ex.gsync(0, addr);
                 let lw = label_watch();
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
@@ -16318,11 +16329,11 @@ impl Run {
                 // (RELEASE_MEM and WRITE_DATA write after the work before them: as buffer markers,
                 // `label_markers`, or after a full barrier.)
                 let lm = label_markers();
-                let mark = lm >= 1 && self.ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.ex.full_pending()));
+                let mark = lm >= 1 && self.l.ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.l.ex.full_pending()));
                 if !mark {
-                    self.ex.order_why(0);
+                    self.l.ex.order_why(0);
                 }
-                let due = self.ex.submitted() + 1;
+                let due = self.l.ex.submitted() + 1;
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
                     self.fresh.insert(addr + 4 * k as u64);
@@ -16340,13 +16351,13 @@ impl Run {
                     if wb_bytes_kept() {
                         self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
                     }
-                    if self.ex.lanes_active() {
-                        self.dirty_by_lane[self.ex.cur_lane()].add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
+                    if self.l.ex.lanes_active() {
+                        self.dirty_by_lane[self.l.ex.cur_lane()].add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                     }
                 }
                 // (Lanes: the label's release by this lane and its next value, `label_rel`.)
-                if self.ex.lanes_active() && !data.is_empty() {
-                    let (l, v) = (self.ex.cur_lane(), self.ex.lane_next_value(self.ex.cur_lane()));
+                if self.l.ex.lanes_active() && !data.is_empty() {
+                    let (l, v) = (self.l.ex.cur_lane(), self.l.ex.lane_next_value(self.l.ex.cur_lane()));
                     for k in 0..data.len() as u64 {
                         self.label_rel.insert(addr + 4 * k, (l as u8, v));
                     }
@@ -16364,24 +16375,24 @@ impl Run {
                 }
                 if in_span(addr, 4 * data.len() as u64) {
                     if mark {
-                        self.ex.write_marker(addr, &data)
+                        self.l.ex.write_marker(addr, &data)
                     } else {
-                        self.ex.write(addr, &data)
+                        self.l.ex.write(addr, &data)
                     }
                 } else {
                     Ok(())
                 }
             }
             Op::Fill { addr, bytes, value } => {
-                self.ex.order_why(1);
+                self.l.ex.order_why(1);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                 }
-                self.ex.fill(addr, bytes, value)
+                self.l.ex.fill(addr, bytes, value)
             }
             Op::Copy { src, dst, bytes } => {
-                self.ex.order_why(2);
+                self.l.ex.order_why(2);
                 if alone() && alone_wb_on() {
                     self.wb_pending.push((dst, bytes));
                 }
@@ -16389,17 +16400,17 @@ impl Run {
                     self.gpu_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                 }
-                self.ex.copy(src, dst, bytes)
+                self.l.ex.copy(src, dst, bytes)
             }
             // (A passed wait: what follows comes after its producer's work.)
             Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
-                self.ex.gsync(1, addr);
+                self.l.ex.gsync(1, addr);
                 // (Lanes: a label the other lane released last: this lane's work from here after
                 // that release, NATIVE-DESIGN.md 7m step d.)
-                if self.ex.lanes_active() {
+                if self.l.ex.lanes_active() {
                     if let Some(&(l, v)) = self.label_rel.get(&addr) {
-                        if l as usize != self.ex.cur_lane() {
-                            if let Err(e) = self.ex.lane_wait(l as usize, v) {
+                        if l as usize != self.l.ex.cur_lane() {
+                            if let Err(e) = self.l.ex.lane_wait(l as usize, v) {
                                 crate::warn!("native exec: lanes: a wait across them: {e}");
                             }
                         }
@@ -16439,7 +16450,7 @@ impl Run {
                 if addr == label_watch() && label_line() {
                     crate::info!("native exec: label {addr:#x} at flip {}: queue {q:#x} passes its wait (function {func}, reference {reference:#x}, mask {mask:#x}): the walk's value {walk:x?}, the executor's own {:x?} (fresh {}), guest memory's {:x?}", self.flips, self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide));
                 }
-                self.ex.order_why(3);
+                self.l.ex.order_why(3);
                 // (The takes' floor raised only for a wait the CPU may have released after the walk:
                 // one met by its label's value at the walk, or by the executor's own write of it,
                 // brings no CPU writes the commands after it could read beyond those before their
@@ -16459,7 +16470,7 @@ impl Run {
                 Ok(())
             }
             Op::Barrier => {
-                self.ex.order_why(4);
+                self.l.ex.order_why(4);
                 Ok(())
             }
             Op::Draw(d) => {
@@ -16512,7 +16523,7 @@ impl Run {
                         !busy
                     })
                     .collect();
-                let n = self.ex.mirror_release(&gs);
+                let n = self.l.ex.mirror_release(&gs);
                 let base = MARKS_BASE >> 12;
                 for &g in &gs {
                     let p0 = (SPAN_BASE >> 12) + g * per;
@@ -16536,8 +16547,8 @@ impl Run {
                 // (Each flip: the submissions the GPU finished since the last that took over 50 ms
                 // of its own time, logged with what they held: an arrival's flip took 0.8 s on the
                 // GPU and the boot's first movie 0.7-1 s at times, `SubWhat`.)
-                self.ex.flip_now = self.flips;
-                for (own, span, w) in self.ex.take_heavy() {
+                self.l.ex.flip_now = self.flips;
+                for (own, span, w) in self.l.ex.take_heavy() {
                     if own >= 50_000_000 && HEAVY_SAID.fetch_add(1, Ordering::Relaxed) < 300 {
                         crate::info!("native exec: a heavy submission by executor flip {}: {:.1} ms of the GPU's own ({:.1} ms from its start to its end), {w}", self.flips, own as f64 / 1e6, span as f64 / 1e6);
                     }
@@ -16547,7 +16558,7 @@ impl Run {
                 // and the title's reads of GPU results went on without them, 2026-12-04 early.)
                 {
                     static GAP: parking_lot::Mutex<Option<(Instant, [Duration; 16], Duration, Duration, [u64; 4])>> = parking_lot::Mutex::new(None);
-                    let xs = [self.ex.stats.gpu_busy_ns, self.ex.stats.wait_ns, self.ex.stats.submit_thread_ns, self.ex.stats.submit_job_wait_ns];
+                    let xs = [self.l.ex.stats.gpu_busy_ns, self.l.ex.stats.wait_ns, self.l.ex.stats.submit_thread_ns, self.l.ex.stats.submit_job_wait_ns];
                     let mut g = GAP.lock();
                     if let Some((t0, k0, b0, i0, x0)) = g.as_ref() {
                         let d = tf0 - *t0;
@@ -16609,9 +16620,9 @@ impl Run {
                         if super::hold::on() {
                             more += &format!(", {} pages held at its end, {} releases in it ({} pages for faults, {} faults waiting {:.2} ms in all)", super::hold::held_now(), hd[0], hd[1], hd[2], hd[3] as f64 / 1e6);
                         }
-                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
+                        crate::info!("native exec: A/B phase ended at flip {}: {} flips, the GPU busy {:.2} ms a flip, the executor busy {:.2} ms a flip, the records' thread busy {:.2} ms a flip{more}", self.flips, n, (self.l.ex.stats.gpu_busy_ns - gpu0) as f64 / 1e6 / n as f64, (self.stats.busy - busy0).as_secs_f64() * 1e3 / n as f64, rec.saturating_sub(rec0) as f64 / 1e6 / n as f64);
                     }
-                    self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy, rec);
+                    self.ab_phase = (g, self.flips, self.l.ex.stats.gpu_busy_ns, self.stats.busy, rec);
                 }
                 // (The arms and the private pages timed apart: flip ops of 50-90 ms at loads and
                 // arrivals had their time in neither named part, 2026-12-05.)
@@ -16645,9 +16656,9 @@ impl Run {
                     if census {
                         self.stats.wbc_flips += 1;
                     }
-                    self.ex.wbc_on = census;
+                    self.l.ex.wbc_on = census;
                     let st = &mut self.stats;
-                    self.ex.wbc_drain(&mut |window, count, pages, tag| {
+                    self.l.ex.wbc_drain(&mut |window, count, pages, tag| {
                         let mut here: HashMap<u8, u64> = HashMap::new();
                         for &p in pages {
                             *here.entry(crate::engine::owner(window + 4096 * p as u64)).or_insert(0) += 1;
@@ -16735,11 +16746,11 @@ impl Run {
                 }
                 let gp = gpu_profile_flip();
                 if gp != 0 && self.flips + 1 == gp {
-                    if let Err(e) = self.ex.gprof_begin() {
+                    if let Err(e) = self.l.ex.gprof_begin() {
                         crate::warn!("native exec: the GPU profile not begun: {e}");
                     }
                 } else if gp != 0 && self.flips + 1 > gp && self.flips + 1 < gp + gprof_flips() {
-                    self.ex.gsync(2, self.flips + 1);
+                    self.l.ex.gsync(2, self.flips + 1);
                 } else if gp != 0 && self.flips + 1 == gp + gprof_flips() {
                     self.gpu_profile_report();
                 }
@@ -16748,12 +16759,12 @@ impl Run {
                 // main's renderer: each picture done later than the one before, the window up to
                 // 15 flips behind main's, and 1 flip in 3 with a picture for want of free slots.)
                 if continuous() {
-                    let _ = self.ex.flush();
-                    self.frame_values.push_back(self.ex.submitted());
+                    let _ = self.l.ex.flush();
+                    self.frame_values.push_back(self.l.ex.submitted());
                     while self.frame_values.len() > FRAMES_IN_FLIGHT {
                         let v = self.frame_values.pop_front().unwrap();
                         let t = Instant::now();
-                        let _ = self.ex.wait_value(v);
+                        let _ = self.l.ex.wait_value(v);
                         self.stats.t_frame_wait += t.elapsed();
                         tp[0] += t.elapsed();
                     }
@@ -16766,7 +16777,7 @@ impl Run {
                 static PCACHE_SAVED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
                 let due = continuous() && (self.flips >= self.stats.last_pipe_flip + 120 || PCACHE_SAVED.lock().is_none_or(|t| t.elapsed() >= Duration::from_secs(30)));
                 let tc = Instant::now();
-                let saved = due && self.ex.gpu.save_pipeline_cache_async();
+                let saved = due && self.l.ex.gpu.save_pipeline_cache_async();
                 tp[7] += tc.elapsed();
                 if saved {
                     *PCACHE_SAVED.lock() = Some(Instant::now());
@@ -16778,14 +16789,14 @@ impl Run {
                     // (The textures' last uses in flips. Counted by time too (60 a second), under
                     // memory pressure at the load's ~1-3 flips a second every texture looked unused
                     // between two frames: ~20 GiB given back and filled again, run -173719.)
-                    self.img.views_collect(&mut self.ex);
-                    self.img.census_flip(self.ex.images.sparse_unready, self.ex.stats.sparse_made);
-                    self.img.now = self.flips;
+                    self.l.img.views_collect(&mut self.l.ex);
+                    self.l.img.census_flip(self.l.ex.images.sparse_unready, self.l.ex.stats.sparse_made);
+                    self.l.img.now = self.flips;
                     self.grave_flush();
                     // (The title's flip this one is, the numbering the comparison and the traces'
                     // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
                     // (Alone mode, no comparison: the flips carry no tag, the executor's own count.)
-                    self.img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
+                    self.l.img.title_flip = if tag == 0 && alone() { self.flips } else { tag };
                     if WATCH_FROM_REQ.swap(false, Ordering::Relaxed) {
                         let at = if alone() { self.flips + 1 } else { tag + 1 };
                         super::images::WATCH_FROM.store(at, Ordering::Relaxed);
@@ -16809,13 +16820,13 @@ impl Run {
                         let mut details: Vec<String> = Vec::new();
                         let mut partial_total = 0u64;
                         for &b in nan_watch() {
-                            let key = self.img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied();
+                            let key = self.l.img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied();
                             let mut nan = u64::MAX;
                             let mut detail = "-".to_string();
                             if let Some(k) = key {
                                 let depth = if k.ty3d { k.layers.max(1) as u64 } else { k.layers.max(1) as u64 };
                                 let len = k.width as u64 * k.height as u64 * depth * 8;
-                                if let Ok(b) = self.ex.read_level(&self.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
+                                if let Ok(b) = self.l.ex.read_level(&self.l.img.images[&k].n, 0, 0, if k.ty3d { 1 } else { k.layers.max(1) }, len) {
                                     let (mut n, mut inf, mut huge) = (0u64, 0u64, 0u64);
                                     // (Texels NaN in some of their channels but not all: the native's own,
                                     // main's NaN in these volumes being all four channels, run -031509; red
@@ -16884,11 +16895,11 @@ impl Run {
                             if cleared == 0 {
                                 super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
                             }
-                            crate::info!("native exec: NaN watch: hot texels at flip {wat} (title flip {}): {:x?} cleared (clear {} of 5 at most), the watch at every flip for 12 flips ({})", self.img.title_flip, nan_watch_clear(), cleared + 1, details.join("; "));
+                            crate::info!("native exec: NaN watch: hot texels at flip {wat} (title flip {}): {:x?} cleared (clear {} of 5 at most), the watch at every flip for 12 flips ({})", self.l.img.title_flip, nan_watch_clear(), cleared + 1, details.join("; "));
                         } else if nan_watch_hot() < 27 && total > 0 && nan_watch_clear().is_empty() && !HOT_SEEN.swap(true, Ordering::Relaxed) {
                             FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
                             super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
-                            crate::info!("native exec: NaN watch: the first hot texels at flip {} (title flip {}): the next frame's images dumped, the traces from the next flip ({})", if alone() { self.flips } else { tag }, self.img.title_flip, details.join("; "));
+                            crate::info!("native exec: NaN watch: the first hot texels at flip {} (title flip {}): the next frame's images dumped, the traces from the next flip ({})", if alone() { self.flips } else { tag }, self.l.img.title_flip, details.join("; "));
                         }
                         self.stats.nan_hist.push_back(total);
                         while self.stats.nan_hist.len() > 30 {
@@ -16909,10 +16920,10 @@ impl Run {
                     }
                     let (wb, wf) = depth_watch();
                     if wb != 0 && tag >= wf {
-                        let key = self.img.images.keys().find(|k| k.base == wb && crate::gpu::images::is_depth(k.format)).copied();
+                        let key = self.l.img.images.keys().find(|k| k.base == wb && crate::gpu::images::is_depth(k.format)).copied();
                         if let Some(k) = key {
                             let (w, h) = (k.width as u64, k.height as u64);
-                            let r = self.ex.read_level(&self.img.images[&k].n, 0, 0, 1, w * h * 4);
+                            let r = self.l.ex.read_level(&self.l.img.images[&k].n, 0, 0, 1, w * h * 4);
                             if let (Ok(b), Some(dir)) = (r, crate::run_dir()) {
                                 let n = (b.len() / 4).max(1);
                                 let (mut z, mut o, mut sum) = (0u64, 0u64, 0f64);
@@ -16947,7 +16958,7 @@ impl Run {
                     // (Under video memory's pressure no image slab made ahead, the spares freed:
                     // 256 MiB a memory type no image used.)
                     if super::tex::on() {
-                        self.ex.images.set_ahead(!pressed);
+                        self.l.ex.images.set_ahead(!pressed);
                     }
                     let (every, keep) = if pressed { (15, 30) } else { (120, 300) };
                     // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
@@ -16956,36 +16967,36 @@ impl Run {
                     if self.flips >= self.stats.last_evict + every && (!roomy || evict_keep().is_some()) {
                         self.stats.last_evict = self.flips;
                         let te = Instant::now();
-                        let (n, b) = self.img.evict_unused(&mut self.ex, keep, if pressed { usize::MAX } else { 256 });
+                        let (n, b) = self.l.img.evict_unused(&mut self.l.ex, keep, if pressed { usize::MAX } else { 256 });
                         tp[1] += te.elapsed();
                         self.stats.evict_rounds += 1;
-                        if n > 0 && self.img.stats.evicted <= 20_000 && (self.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
-                            let st = &self.img.stats;
+                        if n > 0 && self.l.img.stats.evicted <= 20_000 && (self.l.img.stats.evicted == n || self.stats.evict_rounds % 10 == 0) {
+                            let st = &self.l.img.stats;
                             crate::info!("native exec: {n} textures unused for {keep} flips given back at flip {} ({} MiB; {} so far, {} MiB; made again after a give-back {} within 60 flips, {} within 300, {} within 1,800, {} later, {} MiB)", self.flips, b >> 20, st.evicted, st.evicted_bytes >> 20, st.remade_after[0], st.remade_after[1], st.remade_after[2], st.remade_after[3], st.remade_bytes >> 20);
                         }
                         // (Under video memory's pressure one slab drained at a time while the slabs'
                         // holes are large, at most 64 MiB and 64 images a round: `Reg::evict_slabs`.)
                         if pressed && super::tex::on() {
                             let te = Instant::now();
-                            let (sn, sb) = self.img.evict_slabs(&mut self.ex, keep, 64 << 20, 64);
+                            let (sn, sb) = self.l.img.evict_slabs(&mut self.l.ex, keep, 64 << 20, 64);
                             tp[1] += te.elapsed();
-                            if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.img.stats.slab_drained == sn) {
-                                let st = &self.img.stats;
-                                crate::info!("native exec: {sn} images given back draining a slab at flip {} ({} MiB; {} so far; slabs drained {}, given up {}; the slabs {} MiB, {} MiB of it given out)", self.flips, sb >> 20, st.slab_drained, st.slabs_draining, st.drain_gaveup, self.ex.images.slab_bytes >> 20, self.ex.images.slab_used() >> 20);
+                            if sn > 0 && (self.stats.evict_rounds % 10 == 0 || self.l.img.stats.slab_drained == sn) {
+                                let st = &self.l.img.stats;
+                                crate::info!("native exec: {sn} images given back draining a slab at flip {} ({} MiB; {} so far; slabs drained {}, given up {}; the slabs {} MiB, {} MiB of it given out)", self.flips, sb >> 20, st.slab_drained, st.slabs_draining, st.drain_gaveup, self.l.ex.images.slab_bytes >> 20, self.l.ex.images.slab_used() >> 20);
                             }
                         }
                     }
                     if image_census_on() && self.flips >= self.stats.last_image_census + 400 {
                         self.stats.last_image_census = self.flips;
-                        crate::info!("native exec: the images by kind at flip {}: {}", self.flips, self.img.census_line(30));
+                        crate::info!("native exec: the images by kind at flip {}: {}", self.flips, self.l.img.census_line(30));
                         // (The mirror's pages inside the images' guest spans, held twice: MiB by
                         // the image's kind (a texture, the GPU's) and by the walk's last touch of
                         // the page, in its last 2 flips, 120, longer, never.)
-                        if self.ex.mirror.base == SPAN_BASE && self.ex.mirror.page == 1 << TOUCH_SHIFT {
+                        if self.l.ex.mirror.base == SPAN_BASE && self.l.ex.mirror.page == 1 << TOUCH_SHIFT {
                             // (Each kind's spans merged, sorted by start: a page's overlap found by
                             // a binary search.)
                             let mut merged: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
-                            let mut sp = self.img.guest_spans();
+                            let mut sp = self.l.img.guest_spans();
                             sp.sort_unstable();
                             for (a, b, w) in sp {
                                 let v = &mut merged[w as usize];
@@ -16998,7 +17009,7 @@ impl Run {
                             let now = WALK_FLIP.load(Ordering::Relaxed) + 1;
                             let mut by = [[0u64; 4]; 2];
                             let pb = 1u64 << TOUCH_SHIFT;
-                            for g in self.ex.mirror.bound_pages() {
+                            for g in self.l.ex.mirror.bound_pages() {
                                 let (a, b) = (SPAN_BASE + g * pb, SPAN_BASE + (g + 1) * pb);
                                 for (w, v) in merged.iter().enumerate() {
                                     let i = v.partition_point(|e| e.1 <= a);
@@ -17012,11 +17023,11 @@ impl Run {
                             let m = |v: &[u64; 4]| v.iter().map(|x| (x >> 20).to_string()).collect::<Vec<_>>().join("/");
                             crate::info!("native exec: the mirror's pages inside the images' guest spans at flip {}: textures' {} MiB, the GPU's images' {} MiB (by the walk's last touch in its last 2 flips, 120, longer, never)", self.flips, m(&by[0]), m(&by[1]));
                         }
-                        let st = &self.ex.stats;
-                        let why: Vec<String> = self.ex.sparse_why.iter().map(|(w, n)| format!("{w}: {n}")).collect();
+                        let st = &self.l.ex.stats;
+                        let why: Vec<String> = self.l.ex.sparse_why.iter().map(|(w, n)| format!("{w}: {n}")).collect();
                         let bt: Vec<u64> = ::native::exec::BIND_TIMES.iter().map(|a| a.load(Ordering::Relaxed)).collect();
                         let ms = |ns: u64| ns as f64 / 1e6;
-                        crate::info!("native exec: sparse textures at flip {}: made {}, made whole instead {} ({}), made whole later for the GPU's writes {}, parts bound {}, submissions with their binds {}, held without their top level {} ({} MiB of top levels, {} views of the top level alone given the second); the executor's time making them {:.0} ms (created {:.0}, their requirements {:.0}, their ranges placed {:.0}; the longest {:.1}); the submission thread's binds {} in {:.0} ms (the longest {:.1} ms), {} with textures' in {:.0} ms", self.flips, st.sparse_made, st.sparse_refused, why.join("; "), st.sparse_resident, st.sparse_parts, st.texture_binds, self.ex.images.top_left_made, self.ex.images.top_left_bytes >> 20, ::native::exec::TOP_ALONE_VIEWS.load(Ordering::Relaxed), ms(st.sparse_ns[0] + st.sparse_ns[1] + st.sparse_ns[2]), ms(st.sparse_ns[0]), ms(st.sparse_ns[1]), ms(st.sparse_ns[2]), ms(st.sparse_ns[3]), bt[0], ms(bt[1]), ms(bt[2]), bt[3], ms(bt[4]));
+                        crate::info!("native exec: sparse textures at flip {}: made {}, made whole instead {} ({}), made whole later for the GPU's writes {}, parts bound {}, submissions with their binds {}, held without their top level {} ({} MiB of top levels, {} views of the top level alone given the second); the executor's time making them {:.0} ms (created {:.0}, their requirements {:.0}, their ranges placed {:.0}; the longest {:.1}); the submission thread's binds {} in {:.0} ms (the longest {:.1} ms), {} with textures' in {:.0} ms", self.flips, st.sparse_made, st.sparse_refused, why.join("; "), st.sparse_resident, st.sparse_parts, st.texture_binds, self.l.ex.images.top_left_made, self.l.ex.images.top_left_bytes >> 20, ::native::exec::TOP_ALONE_VIEWS.load(Ordering::Relaxed), ms(st.sparse_ns[0] + st.sparse_ns[1] + st.sparse_ns[2]), ms(st.sparse_ns[0]), ms(st.sparse_ns[1]), ms(st.sparse_ns[2]), ms(st.sparse_ns[3]), bt[0], ms(bt[1]), ms(bt[2]), bt[3], ms(bt[4]));
                     }
                     // (Every frame drawn: the mirror's pages the walk has not touched for long
                     // proposed for giving back: 30 flips under memory pressure, as the images',
@@ -17032,8 +17043,8 @@ impl Run {
                             // (Under video memory's pressure the emptiest blocks emptied too, their
                             // pages moved on the GPU, `DS_NATIVE_MIRROR_COMPACT=0` not: while more
                             // than two blocks' worth of slots is free.)
-                            if mirror_compact_on() && VRAM_PRESSURE.load(Ordering::Relaxed) && self.ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK {
-                                match self.ex.mirror_compact(2) {
+                            if mirror_compact_on() && VRAM_PRESSURE.load(Ordering::Relaxed) && self.l.ex.mirror.holes() >= 2 * ::native::gpu::MIRROR_BLOCK {
+                                match self.l.ex.mirror_compact(2) {
                                     Ok((n, _)) if n > 0 => self.stats.mirror_compact_rounds += 1,
                                     Ok(_) => {}
                                     Err(e) => crate::warn!("native exec: the mirror's compaction: {e}"),
@@ -17042,47 +17053,47 @@ impl Run {
                             tp[2] += tm.elapsed();
                         }
                     }
-                    EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
-                    EXEC_SHARED_BYTES.store(self.ex.images.shared_bytes, Ordering::Relaxed);
-                    EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
-                    EXEC_MARKS_BOUND.store(self.ex.mirror.marks.as_ref().map_or(u64::MAX, |m| m.bytes), Ordering::Relaxed);
-                    let (blocks, nimp, imp) = self.ex.images.census();
-                    crate::gpu::vk::IMPORTED_TWICE.store(self.ex.images.imports_local, Ordering::Relaxed);
+                    EXEC_IMAGE_BYTES.store(self.l.ex.images.bytes, Ordering::Relaxed);
+                    EXEC_SHARED_BYTES.store(self.l.ex.images.shared_bytes, Ordering::Relaxed);
+                    EXEC_MIRROR_HELD.store(self.l.ex.mirror.held_bytes(), Ordering::Relaxed);
+                    EXEC_MARKS_BOUND.store(self.l.ex.mirror.marks.as_ref().map_or(u64::MAX, |m| m.bytes), Ordering::Relaxed);
+                    let (blocks, nimp, imp) = self.l.ex.images.census();
+                    crate::gpu::vk::IMPORTED_TWICE.store(self.l.ex.images.imports_local, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[0].store(blocks, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[1].store(nimp as u64, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
-                    EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.own_freed), Ordering::Relaxed);
-                    let sc = self.ex.images.slab_counts;
-                    let slab_used = self.ex.images.slab_used();
-                    EXEC_SLAB_FREE.store(self.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
-                    EXEC_SYS_SLABS[0].store(self.ex.images.sys_slab_bytes, Ordering::Relaxed);
-                    EXEC_SYS_SLABS[1].store(self.ex.images.sys_slab_used(), Ordering::Relaxed);
-                    for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.ex.stats.levels_clamped, self.ex.stats.past_chain, self.ex.images.ahead_now(), self.ex.images.ahead_freed].into_iter().enumerate() {
+                    EXEC_IMG_CENSUS[3].store(self.l.ex.images.dedicated.saturating_sub(self.l.ex.images.own_freed), Ordering::Relaxed);
+                    let sc = self.l.ex.images.slab_counts;
+                    let slab_used = self.l.ex.images.slab_used();
+                    EXEC_SLAB_FREE.store(self.l.ex.images.slab_bytes.saturating_sub(slab_used), Ordering::Relaxed);
+                    EXEC_SYS_SLABS[0].store(self.l.ex.images.sys_slab_bytes, Ordering::Relaxed);
+                    EXEC_SYS_SLABS[1].store(self.l.ex.images.sys_slab_used(), Ordering::Relaxed);
+                    for (i, v) in [slab_used, sc[0], sc[1], sc[2], self.l.ex.stats.levels_clamped, self.l.ex.stats.past_chain, self.l.ex.images.ahead_now(), self.l.ex.images.ahead_freed].into_iter().enumerate() {
                         EXEC_SLABS[i].store(v, Ordering::Relaxed);
                     }
-                    for (i, v) in self.ex.images.slab_why.into_iter().enumerate() {
+                    for (i, v) in self.l.ex.images.slab_why.into_iter().enumerate() {
                         EXEC_SLABS[8 + i].store(v, Ordering::Relaxed);
                     }
-                    for n in std::mem::take(&mut self.ex.images.slab_notes) {
+                    for n in std::mem::take(&mut self.l.ex.images.slab_notes) {
                         crate::info!("native exec: {n} (flip {})", self.flips);
                     }
-                    let pa = &self.ex.images.pages;
+                    let pa = &self.l.ex.images.pages;
                     for (i, v) in [pa.bytes, pa.used, pa.waited, pa.own].into_iter().enumerate() {
                         EXEC_PAGES[i].store(v, Ordering::Relaxed);
                     }
-                    EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
+                    EXEC_MIRROR_BYTES.store(self.l.ex.mirror.pages * self.l.ex.mirror.page, Ordering::Relaxed);
                     // (Video memory's peak named as it rises, 128 MiB at a time: what holds it then.)
                     if let Some((now, peak)) = ::native::gpu::mem_report_vram() {
                         if peak >= self.stats.vram_peak_said + (128 << 20) {
                             self.stats.vram_peak_said = peak;
                             let (bl, ..) = ::native::gpu::buffer_census();
-                            crate::info!("native exec: video memory's peak {} MiB at flip {} (now {} MiB): the images {} MiB (their slabs {} MiB, {} MiB of it free), the mirror's blocks {} MiB ({} MiB of pages), buffers {} MiB; {}", peak >> 20, self.flips, now >> 20, self.ex.images.bytes >> 20, self.ex.images.slab_bytes >> 20, self.ex.images.slab_bytes.saturating_sub(self.ex.images.slab_used()) >> 20, self.ex.mirror.held_bytes() >> 20, (self.ex.mirror.pages * self.ex.mirror.page) >> 20, bl >> 20, ::native::gpu::mem_report_line().unwrap_or_default());
+                            crate::info!("native exec: video memory's peak {} MiB at flip {} (now {} MiB): the images {} MiB (their slabs {} MiB, {} MiB of it free), the mirror's blocks {} MiB ({} MiB of pages), buffers {} MiB; {}", peak >> 20, self.flips, now >> 20, self.l.ex.images.bytes >> 20, self.l.ex.images.slab_bytes >> 20, self.l.ex.images.slab_bytes.saturating_sub(self.l.ex.images.slab_used()) >> 20, self.l.ex.mirror.held_bytes() >> 20, (self.l.ex.mirror.pages * self.l.ex.mirror.page) >> 20, bl >> 20, ::native::gpu::mem_report_line().unwrap_or_default());
                         }
                     }
                     if self.flips % 300 == 0 {
                         let mut by = [0u64; 256];
-                        let (mb, mp) = (self.ex.mirror.base, self.ex.mirror.page);
-                        for p in self.ex.mirror.bound_pages() {
+                        let (mb, mp) = (self.l.ex.mirror.base, self.l.ex.mirror.page);
+                        for p in self.l.ex.mirror.bound_pages() {
                             by[crate::engine::owner(mb + p * mp) as usize] += mp;
                         }
                         for (k, b) in by.iter().enumerate() {
@@ -17090,9 +17101,9 @@ impl Run {
                         }
                         // (The rings' bytes in flight at most since the last line, for their sizes:
                         // NATIVE-DESIGN.md 11.)
-                        let pk = std::mem::take(&mut self.ex.stats.ring_peaks);
+                        let pk = std::mem::take(&mut self.l.ex.stats.ring_peaks);
                         let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
-                        crate::info!("native exec: the rings' bytes in flight at most in the last 300 flips: the records' {:.1} of {} MiB, staging {:.1} of {} MiB, the guard's {:.1} of {} MiB ({} laps of the guard's so far, {} waits for a ring's room)", mib(pk[0]), ::native::exec::ring_bytes() >> 20, mib(pk[1]), ::native::exec::staging_bytes() >> 20, mib(pk[2]), ::native::exec::guard_bytes() >> 20, self.ex.stats.guard_laps, self.ex.stats.ring_waits);
+                        crate::info!("native exec: the rings' bytes in flight at most in the last 300 flips: the records' {:.1} of {} MiB, staging {:.1} of {} MiB, the guard's {:.1} of {} MiB ({} laps of the guard's so far, {} waits for a ring's room)", mib(pk[0]), ::native::exec::ring_bytes() >> 20, mib(pk[1]), ::native::exec::staging_bytes() >> 20, mib(pk[2]), ::native::exec::guard_bytes() >> 20, self.l.ex.stats.guard_laps, self.l.ex.stats.ring_waits);
                     }
                 }
                 let mark = WINDOW_MARK_EXEC.lock().take();
@@ -17129,11 +17140,11 @@ impl Run {
                     if self.stats.miss_scans > 0 {
                         crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {} (by a dynamic form {} and {}); dispatches made alone while their batched pipeline was made: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx, self.stats.dyn_uses[0], self.stats.dyn_uses[1], self.stats.batch_later);
                     }
-                    if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
+                    if let Some(pb) = self.l.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
                         crate::info!("native prep: of {} kept variants started ({} once the title made their programs; {} compute and {} graphics ones held, their programs not made), {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first; {} of the background's raised to normal priority while the executor waited for them", self.stats.prep_started, self.stats.prep_made, pb.prep_cs.values().map(Vec::len).sum::<usize>(), pb.prep_gfx.values().map(Vec::len).sum::<usize>(), pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready), pb.raised);
                     }
-                    let is = &self.img.stats;
+                    let is = &self.l.img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
                     if super::tex::on() {
                         crate::info!("native exec: {}", super::tex::line());
@@ -17143,28 +17154,28 @@ impl Run {
                     }
                     let (h, m, u, hm, mm, mv) = ::native::exec::trcache::stats();
                     crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept, {mv} files of the first form moved into the packs");
-                    if let Some(s) = &self.ex.gpu.store {
+                    if let Some(s) = &self.l.ex.gpu.store {
                         for n in s.take_notes() {
                             crate::info!("native exec: {n}");
                         }
                         crate::info!("native exec: {}", s.status());
                     }
-                    if let Some(l) = &self.ex.gpu.gfx_libs {
+                    if let Some(l) = &self.l.ex.gpu.gfx_libs {
                         for n in l.take_notes() {
                             crate::info!("native exec: {n}");
                         }
-                        crate::info!("native exec: {}; their sets {}", l.status(), if ::native::exec::shared_sets_on() { format!("{} shared", self.ex.shared_sets()) } else { "one a pipeline".to_string() });
+                        crate::info!("native exec: {}; their sets {}", l.status(), if ::native::exec::shared_sets_on() { format!("{} shared", self.l.ex.shared_sets()) } else { "one a pipeline".to_string() });
                         // (The driver's pipeline memory by whose pipelines hold it: the libraries,
                         // the draws' linked and whole pipelines, the dispatches'.)
                         use ash::vk::Handle;
                         let h = l.handles();
-                        let linked: Vec<u64> = self.gfx.values().flatten().filter(|g| g.shared).map(|g| g.pipeline.as_raw()).collect();
-                        let whole: Vec<u64> = self.gfx.values().flatten().filter(|g| !g.shared).map(|g| g.pipeline.as_raw()).collect();
+                        let linked: Vec<u64> = self.l.gfx.values().flatten().filter(|g| g.shared).map(|g| g.pipeline.as_raw()).collect();
+                        let whole: Vec<u64> = self.l.gfx.values().flatten().filter(|g| !g.shared).map(|g| g.pipeline.as_raw()).collect();
                         // (The dispatches' pipelines, their general forms apart.)
                         let (mut comp, mut general) = (Vec::new(), Vec::new());
-                        for (k, p) in self.pipes.iter() {
+                        for (k, p) in self.l.pipes.iter() {
                             let Some(p) = p else { continue };
-                            if self.prebuild.as_ref().is_some_and(|pb| pb.general_keys.contains(k)) { general.push(p.pipeline.as_raw()) } else { comp.push(p.pipeline.as_raw()) }
+                            if self.l.prebuild.as_ref().is_some_and(|pb| pb.general_keys.contains(k)) { general.push(p.pipeline.as_raw()) } else { comp.push(p.pipeline.as_raw()) }
                         }
                         // (Built ahead and not taken yet: the look-ahead's and the preparation's,
                         // the dispatches' split by whether the look-ahead has met their program in
@@ -17172,7 +17183,7 @@ impl Run {
                         // not made.)
                         let (mut ahead_cs, mut ahead_met, mut ahead_made, mut ahead_gfx, mut prep_left) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
                         let mut unmet = HashSet::new();
-                        if let Some(pb) = self.prebuild.as_ref() {
+                        if let Some(pb) = self.l.prebuild.as_ref() {
                             for (k, o) in pb.done.0.lock().iter() {
                                 match (k, o) {
                                     (PreKey::Cs(ck), PreOut::Cs(Ok(b))) if pb.seen.contains(&ck.0) => ahead_met.push(b.pipeline.as_raw()),
@@ -17214,19 +17225,19 @@ impl Run {
                 if continuous() {
                     doing("a flip: images not yet filled");
                     let ti = Instant::now();
-                    self.img.fill_pending(&mut self.ex);
+                    self.l.img.fill_pending(&mut self.l.ex);
                     tp[3] += ti.elapsed();
                     doing("a flip: the textures' changes");
                     let ti = Instant::now();
-                    self.img.refresh_changed(&mut self.ex);
+                    self.l.img.refresh_changed(&mut self.l.ex);
                     tp[4] += ti.elapsed();
                     doing("a flip: blocks the GPU compressed");
                     let ti = Instant::now();
-                    if let Err(e) = self.img.feed_blocks(&mut self.ex) {
+                    if let Err(e) = self.l.img.feed_blocks(&mut self.l.ex) {
                         crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
                     }
                     tp[5] += ti.elapsed();
-                    self.img.frame_dump_tick(&mut self.ex, self.flips);
+                    self.l.img.frame_dump_tick(&mut self.l.ex, self.flips);
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
                     for (a, n) in cmps {
                         self.cmp_mirror(a, n, None);
@@ -17277,7 +17288,7 @@ impl Run {
                 Ok(())
             }
             Op::Views(v, smp) => {
-                self.img.register(v, smp);
+                self.l.img.register(v, smp);
                 Ok(())
             }
             Op::End => {
@@ -17297,11 +17308,11 @@ impl Run {
                     };
                     let _ = self.guest_with(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, Some(GuestDone::SubEnd(q, n)));
                 }
-                self.ex.flush()
+                self.l.ex.flush()
             }
             Op::Guest(g) => self.guest(*g),
         };
-        self.prev_draw = is_draw;
+        self.l.prev_draw = is_draw;
         let took = tk.elapsed();
         self.stats.t_kinds[ok] += took;
         let n = self.stats.t_queue_n;
@@ -17340,9 +17351,9 @@ impl Run {
                     OP_KINDS[ok],
                     took.as_secs_f64() * 1e3,
                     self.stats.pipes + self.stats.gfx_pipes - before.0,
-                    self.img.stats.now_fills + self.img.stats.refills - before.1,
-                    self.ex.stats.binds - before.2,
-                    (self.ex.stats.wait_ns - before.3) as f64 / 1e6,
+                    self.l.img.stats.now_fills + self.l.img.stats.refills - before.1,
+                    self.l.ex.stats.binds - before.2,
+                    (self.l.ex.stats.wait_ns - before.3) as f64 / 1e6,
                     (self.stats.t_frame_wait - before.4).as_secs_f64() * 1e3
                 );
             }
@@ -17373,16 +17384,16 @@ impl Run {
         // (A diagnostic: each program looked at once every 300 flips. For every draw it was a
         // registry lookup and a decode a handle, run -033612.)
         let epoch = self.flips / 300;
-        if self.null_checked.get(&prog.hash) == Some(&epoch) {
+        if self.l.null_checked.get(&prog.hash) == Some(&epoch) {
             return;
         }
-        self.null_checked.insert(prog.hash, epoch);
+        self.l.null_checked.insert(prog.hash, epoch);
         for h in &prog.layout.handles {
             if matches!(h.kind, H::Sampler | H::Table { .. }) {
                 continue;
             }
             let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
-            let Some((raw, _)) = rec.get(h.at as usize).and_then(|&i| self.img.registered(i, storage)) else { continue };
+            let Some((raw, _)) = rec.get(h.at as usize).and_then(|&i| self.l.img.registered(i, storage)) else { continue };
             let t = crate::gpu::desc::Tsharp::decode(&raw);
             if crate::gpu::images::Images::key_of(&t).is_none() {
                 self.stats.null_reported.insert(prog.hash);
@@ -17421,7 +17432,7 @@ impl Run {
             self.stats.tsharp_checked += 1;
             // (A T# of no known format at the walk: how the work runs it, the first few logged.)
             let storage0 = kind == 1 || kind == 2;
-            if let Some((walk, _)) = rec.words().get(at as usize).and_then(|&i| self.img.registered(i, storage0)) {
+            if let Some((walk, _)) = rec.words().get(at as usize).and_then(|&i| self.l.img.registered(i, storage0)) {
                 if crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&walk)).is_none() {
                     self.stats.tsharp_bad_walk += 1;
                     if self.stats.tsharp_bad_walk <= 12 {
@@ -17453,7 +17464,7 @@ impl Run {
             for k in 0..if kind == 3 { 2 } else { 1 } {
                 let i = at as usize + k;
                 let Some(&idx) = rec.words().get(i) else { continue };
-                let Some((walk, view)) = self.img.registered(idx, storage) else { continue };
+                let Some((walk, view)) = self.l.img.registered(idx, storage) else { continue };
                 if ::native::record::image_identity(&walk) == ::native::record::image_identity(&now) {
                     self.stats.tsharp_same += 1;
                     continue;
@@ -17480,7 +17491,7 @@ impl Run {
             for k in 0..if kind == 3 { 2 } else { 1 } {
                 let i = at as usize + k;
                 let Some(&idx) = rec.words().get(i) else { continue };
-                let Some((walk_raw, view)) = self.img.registered(idx, storage) else { continue };
+                let Some((walk_raw, view)) = self.l.img.registered(idx, storage) else { continue };
                 if walk_raw == now || ::native::record::image_identity(&walk_raw) == ::native::record::image_identity(&now) {
                     self.stats.tsharp_same += 1;
                     continue;
@@ -17505,7 +17516,7 @@ impl Run {
         };
         let mut v = view;
         v.class = super::images::natural_class(key.format);
-        match self.img.local_index(now, v) {
+        match self.l.img.local_index(now, v) {
             Some(n) => {
                 rec.words_mut()[i] = n;
                 self.stats.tsharp_redone += 1;
@@ -17540,7 +17551,7 @@ impl Run {
     /// census, `note_pipe_inline`): `seen`, whether the look-ahead met its program or pair of
     /// stages (`unit`) before; after `Prebuild::take`.
     fn unbegun_why(&self, seen: bool, unit: &str) -> String {
-        let Some(p) = self.prebuild.as_ref() else { return "not begun ahead: no workers".to_string() };
+        let Some(p) = self.l.prebuild.as_ref() else { return "not begun ahead: no workers".to_string() };
         if let Some((queued, by)) = p.unbegun {
             return format!("queued {:.0} ms before its use by {}, not yet begun by a worker", queued.as_secs_f64() * 1e3, BEGUN_BY[by as usize % BEGUN_BY.len()]);
         }
@@ -17558,7 +17569,7 @@ impl Run {
         if !miss_ahead_on() || !prebuild_on() || !alone() {
             return;
         }
-        if self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k)) {
+        if self.l.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k)) {
             return;
         }
         self.miss_ahead();
@@ -17579,11 +17590,11 @@ impl Run {
         let mut marks: Vec<(u32, u64)> = Vec::new();
         {
             // (Begun by a worker, or queued already.)
-            let claimed: HashSet<PreKey> = self.prebuild.as_ref().map(|p| p.claimed.lock().iter().chain(&p.front).chain(&p.back).copied().collect()).unwrap_or_default();
+            let claimed: HashSet<PreKey> = self.l.prebuild.as_ref().map(|p| p.claimed.lock().iter().chain(&p.front).chain(&p.back).copied().collect()).unwrap_or_default();
             let mut mine: HashSet<PreKey> = HashSet::new();
             for (&q, ops) in &self.queues {
                 let seqs = self.seqs.get(&q);
-                let from = self.miss_scanned.get(&q).copied();
+                let from = self.l.miss_scanned.get(&q).copied();
                 let mut last = None;
                 for (i, o) in ops.iter().enumerate() {
                     let seq = seqs.and_then(|s| s.get(i)).copied();
@@ -17605,19 +17616,19 @@ impl Run {
                             // background, `general_on`.)
                             if let Some((gkey, gv, gp)) = self.gfx_general_of(d, &vclasses, &pclasses) {
                                 let gk = PreKey::Gfx(gkey);
-                                if !self.gfx.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
+                                if !self.l.gfx.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
                                     let (vspec, pspec) = self.gfx_specs(d, &gv, &gp);
                                     jobs.push((seq.unwrap_or(u64::MAX), gk, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
                                 }
                                 let k = PreKey::Gfx(key);
-                                if !self.gfx.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
+                                if !self.l.gfx.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
                                     let (vspec, pspec) = self.gfx_specs(d, &vclasses, &pclasses);
                                     background.push((k, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
                                 }
                                 continue;
                             }
                             let k = PreKey::Gfx(key);
-                            if self.gfx.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
+                            if self.l.gfx.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
                                 continue;
                             }
                             let (vspec, pspec) = self.gfx_specs(d, &vclasses, &pclasses);
@@ -17629,7 +17640,7 @@ impl Run {
                             self.depth_entries(d.prog, d.rec.words(), &mut classes);
                             let pkey = (d.prog.id, d.wave64, d.local, d.rsrc2, class_key(&classes));
                             let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
-                            let batched = small && runs_on() && self.batchable.contains(&pkey);
+                            let batched = small && runs_on() && self.l.batchable.contains(&pkey);
                             let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
                             // (Step 2: the general form at the queued work's pace, its variant in the
                             // background, `general_on`.)
@@ -17637,19 +17648,19 @@ impl Run {
                             if general_on() && gclasses != classes {
                                 let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
                                 let gk = PreKey::Cs(gkey);
-                                if !self.pipes.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
+                                if !self.l.pipes.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
                                     let gspec = self.pipe_spec(d, &gclasses, batched);
                                     jobs.push((seq.unwrap_or(u64::MAX), gk, PreJob::Cs(d.prog, gspec)));
                                 }
                                 let k = PreKey::Cs(key);
-                                if !self.pipes.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
+                                if !self.l.pipes.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
                                     let spec = self.pipe_spec(d, &classes, batched);
                                     background.push((k, PreJob::Cs(d.prog, spec)));
                                 }
                                 continue;
                             }
                             let k = PreKey::Cs(key);
-                            if self.pipes.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
+                            if self.l.pipes.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
                                 continue;
                             }
                             let spec = self.pipe_spec(d, &classes, batched);
@@ -17664,16 +17675,16 @@ impl Run {
             }
         }
         for (q, l) in marks {
-            self.miss_scanned.insert(q, l);
+            self.l.miss_scanned.insert(q, l);
         }
         self.stats.miss_scans += 1;
         if !jobs.is_empty() || !background.is_empty() {
             // (The nearest first: the workers take their jobs in the order sent.)
             jobs.sort_by_key(|j| j.0);
-            if self.prebuild.is_none() {
-                self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+            if self.l.prebuild.is_none() {
+                self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
             }
-            if let Some(pb) = self.prebuild.as_mut() {
+            if let Some(pb) = self.l.prebuild.as_mut() {
                 for (_, k, job) in jobs {
                     if pb.begin(k, 1) {
                         let _ = pb.tx.send((k, job));
@@ -17691,7 +17702,7 @@ impl Run {
     }
 
     fn pipe_spec(&self, d: &Disp, classes: &[(usize, rdna::translate::NumClass)], batched: bool) -> rdna::translate::Spec {
-        let mut spec = cs_spec(d.prog, d.wave64, d.local, d.rsrc2, classes, batched, self.ex.gpu.partitioned);
+        let mut spec = cs_spec(d.prog, d.wave64, d.local, d.rsrc2, classes, batched, self.l.ex.gpu.partitioned);
         // (`DS_NATIVE_EXEC_PROBE=<hash>:<pc>:<register>[:s]`: that program's stores carry the
         // register's value after the instruction at pc, an SGPR with `:s`: the translator's
         // probe, integer targets taking its raw bits. No preparation then, `start_prep`.)
@@ -17712,16 +17723,16 @@ impl Run {
     fn start_new_shapes(&mut self) {
         CS_NEW_ANY.store(false, Ordering::Release);
         let new = std::mem::take(&mut *CS_NEW.lock());
-        let part = self.ex.gpu.partitioned;
+        let part = self.l.ex.gpu.partitioned;
         for (addr, local, rsrc2, flip) in new {
             if !group_ok(local) {
                 continue;
             }
-            let Some((prog, forms)) = self.code_progs.get(&addr).map(|(p, f)| (*p, f.clone())) else { continue };
-            if self.prebuild.is_none() {
-                self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+            let Some((prog, forms)) = self.l.code_progs.get(&addr).map(|(p, f)| (*p, f.clone())) else { continue };
+            if self.l.prebuild.is_none() {
+                self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
             }
-            let Some(pb) = self.prebuild.as_mut() else { return };
+            let Some(pb) = self.l.prebuild.as_mut() else { return };
             let mut begun = 0u64;
             for (wave64, classes) in forms {
                 if pb.seen_shapes.contains(&cs_shape(prog.id, wave64, local, rsrc2)) {
@@ -17731,15 +17742,15 @@ impl Run {
                 let gclasses = general_of(prog, &classes);
                 if general_on() && gclasses != classes {
                     let gkey = (prog.id, wave64, local, rsrc2, class_key(&gclasses), false);
-                    if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
+                    if !self.l.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
                         let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &gclasses, false, part))));
                         begun += 1;
                     }
-                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
+                    if !self.l.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
                         let _ = pb.tx_prep.send((PreKey::Cs(key), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &classes, false, part))));
                         begun += 1;
                     }
-                } else if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
+                } else if !self.l.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
                     let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(prog, cs_spec(prog, wave64, local, rsrc2, &classes, false, part))));
                     begun += 1;
                 }
@@ -17760,10 +17771,10 @@ impl Run {
         if vars.is_empty() {
             return;
         }
-        if self.prebuild.is_none() {
-            self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+        if self.l.prebuild.is_none() {
+            self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
         }
-        let part = self.ex.gpu.partitioned;
+        let part = self.l.ex.gpu.partitioned;
         // (The kept compute variants of programs the last run made: the next form's start,
         // NATIVE-DESIGN.md 11.)
         let last = super::prep::last_made_cs();
@@ -17775,7 +17786,7 @@ impl Run {
         let hold = prep_last_on() && !last.is_empty();
         let last_gfx = super::prep::last_made_gfx();
         let hold_gfx = prep_last_gfx_on() && !last_gfx.is_empty();
-        let Some(pb) = self.prebuild.as_mut() else { return };
+        let Some(pb) = self.l.prebuild.as_mut() else { return };
         let (mut nc, mut ng, mut held, mut held_gfx) = (0u64, 0u64, 0u64, 0u64);
         for v in vars {
             let key = match &v {
@@ -17819,8 +17830,8 @@ impl Run {
     fn start_made(&mut self) {
         let ids = super::shadow::take_made_cs();
         let gids = super::shadow::take_made_gfx();
-        let part = self.ex.gpu.partitioned;
-        let Some(pb) = self.prebuild.as_mut() else { return };
+        let part = self.l.ex.gpu.partitioned;
+        let Some(pb) = self.l.prebuild.as_mut() else { return };
         let mut n = 0u64;
         if !pb.prep_gfx.is_empty() {
             let last = super::prep::last_made_gfx();
@@ -17834,7 +17845,7 @@ impl Run {
                         continue;
                     }
                     let h = gfx_key_hash(&(class_key(vclasses), class_key(pclasses), *vs, *ps, *desc, ps_state.clone(), *vs_wave64, *base_instance, *batched));
-                    if self.gfx.contains_key(&h) {
+                    if self.l.gfx.contains_key(&h) {
                         continue;
                     }
                     let key = PreKey::Gfx(h);
@@ -17857,7 +17868,7 @@ impl Run {
             for v in vs {
                 let super::prep::Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = &v else { continue };
                 let pk = (*prog, *wave64, *local, *rsrc2, class_key(classes), *batched);
-                if self.pipes.contains_key(&pk) {
+                if self.l.pipes.contains_key(&pk) {
                     continue;
                 }
                 let key = PreKey::Cs(pk);
@@ -17932,21 +17943,21 @@ impl Run {
     /// A draw's stages' specs for its graphics pipeline (`draw`; the look-ahead's, `take`).
     fn gfx_specs(&self, d: &DrawOp, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)]) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
         let p = &d.plan;
-        gfx_specs_of(d.vs.0, d.ps.as_ref().map(|x| x.0), vclasses, pclasses, &p.ps, p.vs_wave64, p.base_instance, self.batched(d), self.ex.gpu.partitioned)
+        gfx_specs_of(d.vs.0, d.ps.as_ref().map(|x| x.0), vclasses, pclasses, &p.ps, p.vs_wave64, p.base_instance, self.batched(d), self.l.ex.gpu.partitioned)
     }
 
     /// Whether a draw op's draws read their records from a table (`Front::join_items`): joined
     /// with user words of their own, on a device that reads `DrawIndex` (else drawn one at a time,
     /// `draw`).
     fn batched(&self, d: &DrawOp) -> bool {
-        !d.item_of.is_empty() && self.ex.gpu.draw_params
+        !d.item_of.is_empty() && self.l.ex.gpu.draw_params
     }
 
     /// `stage_classes` into the kept vectors (`Run::cls_bufs`), given back by the draw: made and
     /// freed a draw before.
     #[allow(clippy::type_complexity)]
     fn stage_classes_kept(&mut self, d: &DrawOp) -> (Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>) {
-        let (mut vclasses, mut pclasses) = (std::mem::take(&mut self.cls_bufs[0]), std::mem::take(&mut self.cls_bufs[1]));
+        let (mut vclasses, mut pclasses) = (std::mem::take(&mut self.l.cls_bufs[0]), std::mem::take(&mut self.l.cls_bufs[1]));
         self.image_classes_into(&d.vs.0.layout, d.vs.2.words(), &mut vclasses);
         variant_entries(d.vs.0, d.vs.1, d.vs.2.words(), &d.vs.2.srcs().formats, d.vs.2.srcs().lod_counted, &mut vclasses);
         let mut dc = self.depth_entries(d.vs.0, d.vs.2.words(), &mut vclasses);
@@ -17981,11 +17992,11 @@ impl Run {
     /// The records gathered (`grave`) sent to the grave's thread (made at the first), which drops
     /// them there; where it cannot be made, here.
     fn grave_flush(&mut self) {
-        if self.grave.is_empty() {
+        if self.l.grave.is_empty() {
             return;
         }
-        let batch = std::mem::replace(&mut self.grave, Vec::with_capacity(GRAVE_BATCH));
-        if self.grave_tx.is_none() {
+        let batch = std::mem::replace(&mut self.l.grave, Vec::with_capacity(GRAVE_BATCH));
+        if self.l.grave_tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<Vec<std::sync::Arc<super::shadow::PreRec>>>();
             let made = std::thread::Builder::new().name("native-grave".into()).spawn(move || {
                 crate::thread::pin_native();
@@ -17996,9 +18007,9 @@ impl Run {
             if made.is_err() {
                 return;
             }
-            self.grave_tx = Some(tx);
+            self.l.grave_tx = Some(tx);
         }
-        if let Some(tx) = &self.grave_tx {
+        if let Some(tx) = &self.l.grave_tx {
             let _ = tx.send(batch);
         }
     }
@@ -18017,9 +18028,9 @@ impl Run {
         out.extend(layout.handles.iter().filter_map(|h| {
                 let idx = |k: usize| rec.get(h.at as usize + k).copied().unwrap_or(0);
                 let c = match h.kind {
-                    H::Sampled { .. } | H::Sampled3dOr2d { .. } => self.img.view_class(idx(0), false),
-                    H::Storage { .. } | H::StorageMips { .. } => self.img.view_class(idx(0), true),
-                    H::Table { .. } => (0..::native::record::TABLE_LEN as usize).find_map(|k| self.img.view_class(idx(k), false)),
+                    H::Sampled { .. } | H::Sampled3dOr2d { .. } => self.l.img.view_class(idx(0), false),
+                    H::Storage { .. } | H::StorageMips { .. } => self.l.img.view_class(idx(0), true),
+                    H::Table { .. } => (0..::native::record::TABLE_LEN as usize).find_map(|k| self.l.img.view_class(idx(k), false)),
                     H::Sampler => None,
                 }?;
                 Some((h.resource, c))
@@ -18037,7 +18048,7 @@ impl Run {
         }
         let mut any = false;
         for h in &prog.layout.handles {
-            if matches!(h.kind, H::Sampled { dim: D::D1 | D::D1Array | D::D2 | D::D2Array, depth: false, .. }) && h.resource < 64 && prog.cmp_images >> h.resource & 1 != 0 && rec.get(h.at as usize).is_some_and(|&i| self.img.view_is_depth(i)) {
+            if matches!(h.kind, H::Sampled { dim: D::D1 | D::D1Array | D::D2 | D::D2Array, depth: false, .. }) && h.resource < 64 && prog.cmp_images >> h.resource & 1 != 0 && rec.get(h.at as usize).is_some_and(|&i| self.l.img.view_is_depth(i)) {
                 classes.push((DEPTH_TAG | h.resource, rdna::translate::NumClass::Float));
                 any = true;
             } else if prog.cmp_images >> h.resource.min(63) & 1 != 0 && crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) >= *CMP_LOG.get_or_init(|| std::env::var("DS_NATIVE_CMP_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX)) {
@@ -18057,9 +18068,9 @@ impl Run {
             return;
         }
         let i = rec.get(h.at as usize).copied().unwrap_or(0);
-        let (k, made) = self.img.view_owner(i);
-        let here = k.map(|k| self.img.at_base(k.base)).unwrap_or_default();
-        let (at, by) = k.map(|k| self.img.gpu_writes(&k)).unwrap_or_default();
+        let (k, made) = self.l.img.view_owner(i);
+        let here = k.map(|k| self.l.img.at_base(k.base)).unwrap_or_default();
+        let (at, by) = k.map(|k| self.l.img.gpu_writes(&k)).unwrap_or_default();
         crate::info!("native exec: compare of {:016x} resource {} ({:?}) at view {i} without a depth variant at flip {}: its image {:?} (made {made}; the GPU's last write at executor flip {at:?} of {}, by {by:016x?}); at its base: {here}", prog.hash, h.resource, h.kind, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), k, self.flips);
     }
 
@@ -18068,11 +18079,11 @@ impl Run {
     /// memory now (`DS_NATIVE_EXEC_WATCH`).
     fn watch(&mut self, wa: u64, q: u32, what: &str) {
         let from = *WATCH_FROM.get_or_init(|| std::env::var("DS_NATIVE_EXEC_WATCH_FROM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-        if self.watch_lines >= 400 || crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) < from || !self.ex.mirror.contains(wa & !3, 12) {
+        if self.watch_lines >= 400 || crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) < from || !self.l.ex.mirror.contains(wa & !3, 12) {
             return;
         }
         let mut b = [0u8; 12];
-        if self.ex.read(wa & !3, &mut b).is_err() || self.watch_last == Some(b) {
+        if self.l.ex.read(wa & !3, &mut b).is_err() || self.watch_last == Some(b) {
             return;
         }
         self.watch_lines += 1;
@@ -18095,8 +18106,8 @@ impl Run {
     /// gives a colour (main's `dcc_clear_color`). A layered depth surface's
     /// runs of layers are cleared alone, each by its own first block.
     fn fast_clear(&mut self, c: FastClearOp) -> Result<(), String> {
-        let k = self.img.resolved(&c.key);
-        if !self.img.images.contains_key(&k) {
+        let k = self.l.img.resolved(&c.key);
+        if !self.l.img.images.contains_key(&k) {
             self.stats.fc_no_image += 1;
             return Ok(());
         }
@@ -18129,7 +18140,7 @@ impl Run {
                         continue;
                     }
                     let dk = (meta, c.writer);
-                    let got = match (predict(), self.clear_decisions.get(&dk).copied()) {
+                    let got = match (predict(), self.l.clear_decisions.get(&dk).copied()) {
                         (true, Some(w)) => {
                             self.stats.clear_predicted += 1;
                             self.check_later(ProbeWhat::Clear(dk, w), &[(meta, 64)]);
@@ -18137,14 +18148,14 @@ impl Run {
                         }
                         _ => {
                             let mut buf = [0u8; 64];
-                            if self.ex.read(meta, &mut buf).is_err() {
+                            if self.l.ex.read(meta, &mut buf).is_err() {
                                 self.stats.fc_unread += 1;
                                 continue;
                             }
                             let words: Vec<u32> = buf.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
                             let w = crate::gpu::images::uniform_word(&words);
                             if predict() {
-                                self.clear_decisions.insert(dk, w);
+                                self.l.clear_decisions.insert(dk, w);
                             }
                             w
                         }
@@ -18158,7 +18169,7 @@ impl Run {
                     }
                 }
             };
-            let img = &self.img.images[&k].n;
+            let img = &self.l.img.images[&k].n;
             // (Over main's memory: main's own clear writes it.)
             if img.shared {
                 continue;
@@ -18171,13 +18182,13 @@ impl Run {
                     self.stats.fc_other += 1;
                     continue;
                 }
-                self.ex.clear_image(img, Some((f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)), None, first, count)?;
+                self.l.ex.clear_image(img, Some((f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)), None, first, count)?;
                 if trace_fills() {
                     self.order.push((self.seq, self.cur_queue, format!("a fast clear of {:#x} {:?}: depth {} stencil {:#x}", k.base, k.format, f32::from_bits(c.clear[0]), c.clear[1] & 0xFF)));
                 }
             } else {
                 match crate::gpu::exec::dcc_clear_color(v & 0xFF, k.format, c.clear) {
-                    Ok(Some(color)) => self.ex.clear_image(img, None, Some(color), first, count)?,
+                    Ok(Some(color)) => self.l.ex.clear_image(img, None, Some(color), first, count)?,
                     Ok(None) => continue,
                     Err(_) => {
                         self.stats.fc_other += 1;
@@ -18213,7 +18224,7 @@ impl Run {
         match main {
             Some(s) => Some(s),
             None => {
-                let own = self.img.own_span(k);
+                let own = self.l.img.own_span(k);
                 if own.is_some() {
                     self.stats.fill_own_span += 1;
                 }
@@ -18224,12 +18235,12 @@ impl Run {
 
     fn image_fill_color(&mut self, base: u64, len: u64, c: FillElement, writer: u64) -> Result<(), String> {
         let end = base.saturating_add(len);
-        let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
+        let keys: Vec<crate::gpu::images::ImageKey> = self.l.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
         // (The traced image's base inside the fill's range: the executor's images found there.)
         let t = trace_target().0;
         if t != 0 && base <= t && t < end && trace_target_on(self.flips) {
             let found: Vec<String> = keys.iter().map(|k| format!("{:#x} {}x{}x{} {:?}{}", k.base, k.width, k.height, k.layers, k.format, if k.ty3d { " 3D" } else { "" })).collect();
-            let near: Vec<String> = self.img.images.keys().filter(|k| k.base <= t && t < k.base + 0x0200_0000).map(|k| format!("{:#x} {}x{}x{} {:?}", k.base, k.width, k.height, k.layers, k.format)).collect();
+            let near: Vec<String> = self.l.img.images.keys().filter(|k| k.base <= t && t < k.base + 0x0200_0000).map(|k| format!("{:#x} {}x{}x{} {:?}", k.base, k.width, k.height, k.layers, k.format)).collect();
             crate::info!("native exec: trace target at flip {}: a fill op by {writer:016x} of [{base:#x}, +{len:#x}) runs: the executor's images based in it: [{}]; images starting at most 32 MiB before the target: [{}]", self.flips, found.join(", "), near.join(", "));
         }
         for k in keys {
@@ -18246,7 +18257,7 @@ impl Run {
                 }
                 continue;
             }
-            let k = match self.img.writable_texels(&mut self.ex, &k) {
+            let k = match self.l.img.writable_texels(&mut self.l.ex, &k) {
                 Ok(k) => k,
                 Err(e) => {
                     if traced {
@@ -18265,10 +18276,10 @@ impl Run {
                 // (An element every `stride` bytes, a texel each: the texels the image's swizzle
                 // puts at its offsets written alone. The title resets HBAO's history so, (1, 1)
                 // every 256 bytes: one texel an 8x4 tile.)
-                match self.img.strided_texels(&k, base, c.stride, c.size as usize, unit) {
+                match self.l.img.strided_texels(&k, base, c.stride, c.size as usize, unit) {
                     Some(list) if !list.is_empty() => {
-                        let Some(img) = self.img.images.get(&k) else { continue };
-                        self.ex.store_texels(&img.n, &list[..], &c.bytes[..c.size as usize])?;
+                        let Some(img) = self.l.img.images.get(&k) else { continue };
+                        self.l.ex.store_texels(&img.n, &list[..], &c.bytes[..c.size as usize])?;
                         self.stats.fill_strided += 1;
                         static NS: AtomicU64 = AtomicU64::new(0);
                         if NS.fetch_add(1, Ordering::Relaxed) < 20 {
@@ -18282,7 +18293,7 @@ impl Run {
                 }
                 continue;
             };
-            let Some(img) = self.img.images.get(&k) else { continue };
+            let Some(img) = self.l.img.images.get(&k) else { continue };
             let zero = texel.iter().all(|&b| b == 0);
             let value = if zero && !crate::gpu::images::is_depth(k.format) { Some(TexelClear::Color(ash::vk::ClearColorValue { uint32: [0; 4] })) } else { texel_clear(k.format, &texel) };
             let Some(value) = value else {
@@ -18291,8 +18302,8 @@ impl Run {
                 continue;
             };
             match value {
-                TexelClear::Depth(d) => self.ex.clear_image(&img.n, Some((d, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
-                TexelClear::Color(v) => self.ex.clear_image(&img.n, None, Some(v), 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                TexelClear::Depth(d) => self.l.ex.clear_image(&img.n, Some((d, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
+                TexelClear::Color(v) => self.l.ex.clear_image(&img.n, None, Some(v), 0, ash::vk::REMAINING_ARRAY_LAYERS)?,
             }
             self.stats.fill_clears += 1;
             if !zero {
@@ -18325,7 +18336,7 @@ impl Run {
         while at < end {
             let len = PIECE.min(end - at).next_multiple_of(PAGE);
             let b = &mut buf[..len as usize];
-            if !self.ex.mirror.contains(at, len) || !readable(at, len) || self.ex.read(at, b).is_err() {
+            if !self.l.ex.mirror.contains(at, len) || !readable(at, len) || self.l.ex.read(at, b).is_err() {
                 unread += len / PAGE;
                 at += len;
                 if let Some(o) = out.as_mut() {
@@ -18366,7 +18377,7 @@ impl Run {
             },
             _ => String::new(),
         };
-        crate::info!("native exec: cmpmirror [{a0:#x}, {end:#x}) at flip {} (title flip {}): {pages} pages compared, {unlike} unlike ({words} dwords) in {} runs, {unread} pages not read; the runs: {}; the first pages: {}{dumped}", self.flips, self.img.title_flip, runs.len(), shown.join(", "), first.join("; "));
+        crate::info!("native exec: cmpmirror [{a0:#x}, {end:#x}) at flip {} (title flip {}): {pages} pages compared, {unlike} unlike ({words} dwords) in {} runs, {unread} pages not read; the runs: {}; the first pages: {}{dumped}", self.flips, self.l.img.title_flip, runs.len(), shown.join(", "), first.join("; "));
     }
 
     fn cond_log_tick(&mut self) {
@@ -18374,14 +18385,14 @@ impl Run {
         if every == 0 {
             return;
         }
-        let seen = std::mem::take(&mut self.cond_seen);
+        let seen = std::mem::take(&mut self.l.cond_seen);
         let mut list: Vec<(u64, (u32, u32))> = seen.into_iter().collect();
         list.sort();
         let mut lines: Vec<String> = Vec::new();
         let mut odd = false;
         for (a, (nd, ng)) in &list {
             let mut b = [0u8; 4];
-            let mirror = if self.ex.mirror.contains(*a, 4) { self.ex.read(*a, &mut b).ok().map(|_| u32::from_le_bytes(b)) } else { None };
+            let mirror = if self.l.ex.mirror.contains(*a, 4) { self.l.ex.read(*a, &mut b).ok().map(|_| u32::from_le_bytes(b)) } else { None };
             let guest = if readable(*a & !0xFFF, PAGE) { Some(unsafe { std::ptr::read_volatile(*a as *const u32) }) } else { None };
             if mirror == Some(0) && guest.is_some_and(|g| g != 0) || mirror.is_none() {
                 odd = true;
@@ -18398,7 +18409,7 @@ impl Run {
 
     fn image_fill(&mut self, base: u64, len: u64, value: Option<u32>, writer: u64) -> Result<(), String> {
         let end = base.saturating_add(len);
-        let keys: Vec<crate::gpu::images::ImageKey> = self.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
+        let keys: Vec<crate::gpu::images::ImageKey> = self.l.img.images.keys().filter(|k| k.base >= base && k.base < end).copied().collect();
         for k in keys {
             let span = self.image_span(&k);
             let Some(span) = span else {
@@ -18421,7 +18432,7 @@ impl Run {
                 None => {
                     let probes = [k.base, k.base + span / 2, k.base + span.saturating_sub(256)].map(|a| (a & !3, 256u64));
                     let dk = (k, writer);
-                    match (predict(), self.fill_decisions.get(&dk).copied()) {
+                    match (predict(), self.l.fill_decisions.get(&dk).copied()) {
                         (true, Some(z)) => {
                             self.stats.fill_predicted += 1;
                             self.check_later(ProbeWhat::Fill(dk, z), &probes);
@@ -18431,13 +18442,13 @@ impl Run {
                             let mut all = true;
                             for (at, n) in probes {
                                 let mut buf = [0u8; 256];
-                                if !in_span(at, n) || self.ex.read(at, &mut buf).is_err() || buf.iter().any(|&x| x != 0) {
+                                if !in_span(at, n) || self.l.ex.read(at, &mut buf).is_err() || buf.iter().any(|&x| x != 0) {
                                     all = false;
                                     break;
                                 }
                             }
                             if predict() {
-                                self.fill_decisions.insert(dk, all);
+                                self.l.fill_decisions.insert(dk, all);
                             }
                             all
                         }
@@ -18448,7 +18459,7 @@ impl Run {
                 self.stats.fill_not_zero += 1;
                 continue;
             }
-            let img = &self.img.images[&k].n;
+            let img = &self.l.img.images[&k].n;
             // (Over main's memory: main's own fill writes it.)
             if img.shared {
                 if traced {
@@ -18460,9 +18471,9 @@ impl Run {
                 crate::info!("native exec: trace target at flip {}: a zero fill by {writer:016x} of [{base:#x}, +{len:#x}) clears {}x{}x{} {:?}", self.flips, k.width, k.height, k.layers, k.format);
             }
             if crate::gpu::images::is_depth(k.format) {
-                self.ex.clear_image(img, Some((0.0, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+                self.l.ex.clear_image(img, Some((0.0, 0)), None, 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
             } else {
-                self.ex.clear_image(img, None, Some(ash::vk::ClearColorValue { uint32: [0; 4] }), 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
+                self.l.ex.clear_image(img, None, Some(ash::vk::ClearColorValue { uint32: [0; 4] }), 0, ash::vk::REMAINING_ARRAY_LAYERS)?;
             }
             self.stats.fill_clears += 1;
             if trace_fills() {
@@ -18480,12 +18491,12 @@ impl Run {
     #[inline(never)]
     fn dispatch_member(&mut self, mut d: Disp) -> Result<Result<(), String>, Disp> {
         let run = d.rec.pre.run;
-        let after = self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n + 1 == self.op_n && t.queue == self.cur_queue);
+        let after = self.l.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n + 1 == self.op_n && t.queue == self.cur_queue);
         // (Right after its first: its words as placed are the executor's last, taken now whatever
         // follows, so that a member run whole keeps its run.)
-        if after && self.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
-            let placed = self.rec_bufs[0].clone();
-            if let Some(t) = self.member_tpl.as_mut() {
+        if after && self.l.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
+            let placed = self.l.rec_bufs[0].clone();
+            if let Some(t) = self.l.member_tpl.as_mut() {
                 t.placed = Some(placed);
             }
         }
@@ -18493,7 +18504,7 @@ impl Run {
         if !ok {
             return Err(d);
         }
-        let (key, pkey) = match self.member_tpl.as_ref() {
+        let (key, pkey) = match self.l.member_tpl.as_ref() {
             Some(t) => (t.key, t.pkey),
             None => return Err(d),
         };
@@ -18503,9 +18514,9 @@ impl Run {
         // both). Before, a run whose first was large ran every member alone: one program's ~1,000
         // dispatches of 1-64 groups a flip, ~10 us each in the GPU profile of -103037.)
         let key = match d.groups {
-            Groups::Direct(g) if !key.5 && g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL && members_batched_on() && runs_on() && alone() && runs_for(d.prog.hash) && self.batchable.contains(&pkey) => {
+            Groups::Direct(g) if !key.5 && g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL && members_batched_on() && runs_on() && alone() && runs_for(d.prog.hash) && self.l.batchable.contains(&pkey) => {
                 let b = (key.0, key.1, key.2, key.3, key.4, true);
-                if self.pipes.get(&b).is_some_and(|p| p.is_some()) {
+                if self.l.pipes.get(&b).is_some_and(|p| p.is_some()) {
                     MEMBERS_BATCHED.fetch_add(1, Ordering::Relaxed);
                     b
                 } else {
@@ -18514,18 +18525,18 @@ impl Run {
             }
             _ => key,
         };
-        if !self.pipes.get(&key).is_some_and(|p| p.is_some()) {
+        if !self.l.pipes.get(&key).is_some_and(|p| p.is_some()) {
             return Err(d);
         }
         let pre = d.rec.pre.clone();
         let Some(m) = pre.member.as_deref() else { return Err(d) };
-        let mut rec = std::mem::take(&mut self.rec_bufs[0]);
+        let mut rec = std::mem::take(&mut self.l.rec_bufs[0]);
         {
-            let placed: &[u32] = self.member_tpl.as_ref().and_then(|t| t.placed.as_deref()).unwrap_or(&[]);
+            let placed: &[u32] = self.l.member_tpl.as_ref().and_then(|t| t.placed.as_deref()).unwrap_or(&[]);
             let words = d.rec.words();
             let fits = placed.len() == words.len() && m.words.iter().all(|&(a, b)| a <= b && b as usize <= words.len()) && d.rec.srcs().loads.iter().all(|&(at, _, n)| (at + n) as usize <= words.len());
             if !fits {
-                self.rec_bufs[0] = rec;
+                self.l.rec_bufs[0] = rec;
                 return Err(d);
             }
             rec.clear();
@@ -18539,8 +18550,8 @@ impl Run {
             }
         }
         if !m.res.is_empty() {
-            if let Err(e) = self.ex.place_res(d.w, &d.prog.plan, &mut rec, &m.res) {
-                self.rec_bufs[0] = rec;
+            if let Err(e) = self.l.ex.place_res(d.w, &d.prog.plan, &mut rec, &m.res) {
+                self.l.rec_bufs[0] = rec;
                 return Ok(Err(e));
             }
         }
@@ -18549,7 +18560,7 @@ impl Run {
                 self.redo_tsharps(d.w, &mut d.rec, d.snap);
             }
             let mut full = d.rec.words().to_vec();
-            if self.ex.place(d.w, &d.prog.plan, &mut full).is_ok() && full.len() == rec.len() {
+            if self.l.ex.place(d.w, &d.prog.plan, &mut full).is_ok() && full.len() == rec.len() {
                 let differ: Vec<usize> = (0..rec.len()).filter(|&i| rec[i] != full[i]).collect();
                 if differ.is_empty() {
                     ITEM_RUNS_X[2].fetch_add(1, Ordering::Relaxed);
@@ -18564,25 +18575,25 @@ impl Run {
                 }
             }
         }
-        if self.streak.0 == pkey {
-            self.streak.1 += 1;
+        if self.l.streak.0 == pkey {
+            self.l.streak.1 += 1;
         } else {
-            self.streak = (pkey, 1);
+            self.l.streak = (pkey, 1);
         }
-        let Some(pipe) = self.pipes.get(&key).and_then(|p| p.as_ref()) else {
-            self.rec_bufs[0] = rec;
+        let Some(pipe) = self.l.pipes.get(&key).and_then(|p| p.as_ref()) else {
+            self.l.rec_bufs[0] = rec;
             return Err(d);
         };
-        self.ex.when = None;
+        self.l.ex.when = None;
         {
             let (h, q, g) = (d.prog.hash, self.cur_queue, d.groups);
-            self.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
+            self.l.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
         }
-        self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
+        self.l.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
         // (Its own written ranges, `shadow::item_runs_written`: noted as the full path notes a
         // dispatch's, then its run's with them.)
         if alone() && !d.wb.is_empty() {
-            wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
+            wbc_note(&mut self.stats, self.l.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
             if d.prog.hash == CS_MEMSET32 && ::native::exec::clear_reads_on() {
                 clear_mark(&d.wb);
             }
@@ -18592,7 +18603,7 @@ impl Run {
             if clear_hold() > 0 && hold_learn_flip(self.flips) && exact_wb() && hold_prog(d.prog.hash) {
                 clear_learn(&mut self.hold_ranges, self.flips, &d.wb, hold_progs().1.then_some(&self.clear_gpu_ids));
             }
-            self.img.note_buffer_stores(&d.wb, d.prog.hash);
+            self.l.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
@@ -18603,36 +18614,36 @@ impl Run {
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
-                    if self.ex.lanes_active() {
-                        self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    if self.l.ex.lanes_active() {
+                        self.dirty_by_lane[self.l.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
                     }
                 }
             }
         }
         // (Copied into the executor's list, which keeps its room: the op's are inline.)
-        self.ex.disp_writes.clear();
-        self.ex.disp_writes.extend_from_slice(&d.wb);
-        if let Some(t) = self.member_tpl.as_ref() {
-            self.ex.disp_writes.extend_from_slice(&t.wb);
+        self.l.ex.disp_writes.clear();
+        self.l.ex.disp_writes.extend_from_slice(&d.wb);
+        if let Some(t) = self.l.member_tpl.as_ref() {
+            self.l.ex.disp_writes.extend_from_slice(&t.wb);
         }
-        self.ex.label_next(d.prog.hash);
-        let r = self.ex.dispatch(pipe, &rec, d.groups);
-        self.ex.disp_writes.clear();
-        self.ex.checkpoint(d.prog.hash, false);
-        self.img.probe_after(&mut self.ex);
+        self.l.ex.label_next(d.prog.hash);
+        let r = self.l.ex.dispatch(pipe, &rec, d.groups);
+        self.l.ex.disp_writes.clear();
+        self.l.ex.checkpoint(d.prog.hash, false);
+        self.l.img.probe_after(&mut self.l.ex);
         if !d.prog.layout.handles.is_empty() {
-            self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+            self.l.img.trace_after(&mut self.l.ex, &d.prog.layout, &rec, d.prog.hash);
         }
-        self.ex.rec_loads[0].clear();
-        self.rec_bufs[0] = rec;
-        if let Some(t) = self.member_tpl.as_mut() {
+        self.l.ex.rec_loads[0].clear();
+        self.l.rec_bufs[0] = rec;
+        if let Some(t) = self.l.member_tpl.as_mut() {
             t.op_n = self.op_n;
         }
         drop(pre);
         let Disp { rec: RecRef { pre, .. }, .. } = d;
         if grave_on() {
-            self.grave.push(pre);
-            if self.grave.len() >= GRAVE_BATCH {
+            self.l.grave.push(pre);
+            if self.l.grave.len() >= GRAVE_BATCH {
                 self.grave_flush();
             }
         }
@@ -18651,8 +18662,8 @@ impl Run {
         }
         if e.contains("DEVICE_LOST") {
             self.report_lost(q, &e);
-        } else if e.contains("TIMEOUT") && self.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
-            crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.ex.checkpoint_report());
+        } else if e.contains("TIMEOUT") && self.l.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
+            crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.l.ex.checkpoint_report());
         } else if self.stats.errors <= 8 {
             crate::error!("native exec: queue {q:#x}: {e}");
         }
@@ -18684,7 +18695,7 @@ impl Run {
         let mut regions = Vec::new();
         for (a, e) in merged {
             let mut b = vec![0u8; (e - a) as usize];
-            if let Err(x) = self.ex.read(a, &mut b) {
+            if let Err(x) = self.l.ex.read(a, &mut b) {
                 crate::info!("native replay: program {h:016x} left out: its range at {a:#x} not read: {x}");
                 return None;
             }
@@ -18694,7 +18705,7 @@ impl Run {
             Groups::Direct(g) => g,
             Groups::Indirect(a) => {
                 let mut b = [0u8; 12];
-                if let Err(x) = self.ex.read(a, &mut b) {
+                if let Err(x) = self.l.ex.read(a, &mut b) {
                     crate::info!("native replay: program {h:016x} left out: its group count at {a:#x} not read: {x}");
                     return None;
                 }
@@ -18703,7 +18714,7 @@ impl Run {
         };
         let cond = d.cond.and_then(|a| {
             let mut b = [0u8; 4];
-            self.ex.read(a & !3, &mut b).ok().map(|_| u32::from_le_bytes(b))
+            self.l.ex.read(a & !3, &mut b).ok().map(|_| u32::from_le_bytes(b))
         });
         let pages = super::shadow::record_pages(d.w, d.rec.user(), d.rec.code());
         Some(ReplayBefore { regions, groups, pages, cond, user: d.rec.user().to_vec(), code: d.rec.code(), spec, record: d.rec.words().to_vec(), ranges })
@@ -18716,7 +18727,7 @@ impl Run {
         let mut after = Vec::new();
         for (a, v) in &b.regions {
             let mut x = vec![0u8; v.len()];
-            if let Err(e) = self.ex.read(*a, &mut x) {
+            if let Err(e) = self.l.ex.read(*a, &mut x) {
                 crate::info!("native replay: program {h:016x}: its range at {a:#x} not read after: {e}");
                 return;
             }
@@ -18800,23 +18811,23 @@ impl Run {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < trace_read_cap() {
+        if trace_read() && super::images::traced(d.prog.hash) && self.l.img.title_flip >= super::images::trace_from() && self.stats.read_traces < trace_read_cap() {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             let mut parts: Vec<String> = Vec::new();
             for (r, base, size) in ranges {
                 let n = size.min(32) as usize & !3;
-                if n == 0 || !self.ex.mirror.contains(base, n as u64) {
+                if n == 0 || !self.l.ex.mirror.contains(base, n as u64) {
                     continue;
                 }
                 let mut b = vec![0u8; n];
-                if self.ex.read(base, &mut b).is_ok() {
+                if self.l.ex.read(base, &mut b).is_ok() {
                     let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
                     // (The whole range, up to 1 MiB: its NaN floats in the mirror, and its dwords
                     // unlike guest memory's now, the first of them.)
                     let all = (size.min(1 << 20) as usize) & !3;
                     let mut whole = vec![0u8; all];
-                    let more = if all > 0 && self.ex.mirror.contains(base, all as u64) && self.ex.read(base, &mut whole).is_ok() {
+                    let more = if all > 0 && self.l.ex.mirror.contains(base, all as u64) && self.l.ex.read(base, &mut whole).is_ok() {
                         let mine: Vec<u32> = whole.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                         let nan = mine.iter().filter(|&&x| x & 0x7F80_0000 == 0x7F80_0000 && x & 0x7F_FFFF != 0).count();
                         let cmp = if readable(base, all as u64) {
@@ -18862,7 +18873,7 @@ impl Run {
         // them when it runs (the walk's, or a snapshot's where it copied them), floats where they
         // look like ones, and guest memory's words now where they differ: constants the program
         // computes from, seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.load_traces < 400 {
+        if trace_read() && super::images::traced(d.prog.hash) && self.l.img.title_flip >= super::images::trace_from() && self.stats.load_traces < 400 {
             self.stats.load_traces += 1;
             let show = |w: u32| {
                 let f = f32::from_bits(w);
@@ -18880,7 +18891,7 @@ impl Run {
             let mut own: Vec<String> = Vec::new();
             for &(at, a, n) in &d.own_loads {
                 let mut b = vec![0u8; 4 * n as usize];
-                let words = if self.ex.mirror.contains(a & !3, 4 * n as u64) && self.ex.read(a & !3, &mut b).is_ok() {
+                let words = if self.l.ex.mirror.contains(a & !3, 4 * n as u64) && self.l.ex.read(a & !3, &mut b).is_ok() {
                     b.chunks_exact(4).map(|c| show(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
                 } else {
                     "unread".to_string()
@@ -18894,18 +18905,18 @@ impl Run {
                 let n = n.min(16);
                 let guest = if readable(a & !3, 4 * n as u64) { unsafe { std::slice::from_raw_parts((a & !3) as *const u32, n as usize) }.iter().map(|&w| show(w)).collect::<Vec<_>>().join(" ") } else { "unreadable".to_string() };
                 let mut b = vec![0u8; 4 * n as usize];
-                let mirror = if self.ex.mirror.contains(a & !3, 4 * n as u64) && self.ex.read(a & !3, &mut b).is_ok() {
+                let mirror = if self.l.ex.mirror.contains(a & !3, 4 * n as u64) && self.l.ex.read(a & !3, &mut b).is_ok() {
                     b.chunks_exact(4).map(|c| show(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" ")
                 } else {
                     "not in the mirror".to_string()
                 };
                 gpu.push(if guest == mirror { format!("{a:#x} [{guest}]") } else { format!("{a:#x} guest [{guest}] mirror [{mirror}]") });
             }
-            crate::info!("native exec: trace {:016x} at flip {}, its load words (snapshot {:?}): {}; from the mirror ({}): {}; read on the GPU ({}): {}", d.prog.hash, self.img.title_flip, d.snap, parts.join("; "), d.own_loads.len(), own.join("; "), gpu.len(), gpu.join("; "));
+            crate::info!("native exec: trace {:016x} at flip {}, its load words (snapshot {:?}): {}; from the mirror ({}): {}; read on the GPU ({}): {}", d.prog.hash, self.l.img.title_flip, d.snap, parts.join("; "), d.own_loads.len(), own.join("; "), gpu.len(), gpu.join("; "));
         }
         // (The classes its images' views have, the T#s' own: the module typed by them, a
         // pipeline per signature.)
-        let mut classes = std::mem::take(&mut self.cls_bufs[2]);
+        let mut classes = std::mem::take(&mut self.l.cls_bufs[2]);
         self.image_classes_into(&d.prog.layout, d.rec.words(), &mut classes);
         variant_entries(d.prog, d.w, d.rec.words(), &d.rec.srcs().formats, d.rec.srcs().lod_counted, &mut classes);
         if self.depth_entries(d.prog, d.rec.words(), &mut classes) {
@@ -18932,31 +18943,31 @@ impl Run {
         // pipeline, their runs one dispatch each, `Exec::dispatch`; `DS_NATIVE_EXEC_RUNS=0`: none.)
         let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
         if small && runs_on() {
-            if self.streak.0 == pkey {
-                self.streak.1 += 1;
+            if self.l.streak.0 == pkey {
+                self.l.streak.1 += 1;
             } else {
-                self.streak = (pkey, 1);
+                self.l.streak = (pkey, 1);
             }
-            if self.streak.1 >= STREAK_BATCH && self.batchable.insert(pkey) && self.batchable.len() <= 80 {
+            if self.l.streak.1 >= STREAK_BATCH && self.l.batchable.insert(pkey) && self.l.batchable.len() <= 80 {
                 crate::info!("native exec: program {:016x} (group {:?}) made batched at flip {}: its small dispatches join runs", d.prog.hash, d.local, self.flips);
             }
         } else {
-            self.streak.1 = 0;
+            self.l.streak.1 = 0;
         }
-        let mut batched = small && runs_on() && alone() && self.batchable.contains(&pkey) && !apart;
+        let mut batched = small && runs_on() && alone() && self.l.batchable.contains(&pkey) && !apart;
         // (A batched pipeline not made yet and not done on a worker: begun there, the dispatch made
         // alone through the program's own pipeline meanwhile, the batched one taken at a later
         // dispatch once done. A run only saves work: nothing waits for one (NATIVE-DESIGN.md 9:
         // batched variants were 54 of the 3,321 compute variants play met, none prepared).)
-        if batched && batch_later() && !self.pipes.contains_key(&(pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true)) {
+        if batched && batch_later() && !self.l.pipes.contains_key(&(pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true)) {
             let k = PreKey::Cs((pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, true));
-            let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+            let done = self.l.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
             if !done {
-                if self.prebuild.is_none() && prebuild_on() {
-                    self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                if self.l.prebuild.is_none() && prebuild_on() {
+                    self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
                 }
                 let spec = self.pipe_spec(&d, &classes, true);
-                if let Some(pb) = self.prebuild.as_mut() {
+                if let Some(pb) = self.l.prebuild.as_mut() {
                     if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                         let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
                     }
@@ -18969,22 +18980,22 @@ impl Run {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
-        if general_on() && !apart && !self.pipes.contains_key(&key) {
+        if general_on() && !apart && !self.l.pipes.contains_key(&key) {
             let gclasses = general_of(d.prog, &classes);
             if gclasses != classes {
                 let k = PreKey::Cs(key);
-                let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+                let done = self.l.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
                 if !done {
-                    if self.prebuild.is_none() && prebuild_on() {
-                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                    if self.l.prebuild.is_none() && prebuild_on() {
+                        self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
                     }
                     let spec = self.pipe_spec(&d, &classes, batched);
-                    if let Some(pb) = self.prebuild.as_mut() {
+                    if let Some(pb) = self.l.prebuild.as_mut() {
                         if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                             let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
                         }
                     }
-                    if let Some(pb) = self.prebuild.as_mut() {
+                    if let Some(pb) = self.l.prebuild.as_mut() {
                         key = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
                         pb.general_keys.insert(key);
                         self.stats.dyn_uses[0] += gclasses.iter().any(|&(r, _)| r == DYN_FORM) as u64;
@@ -18994,7 +19005,7 @@ impl Run {
                 }
             }
         }
-        if !self.pipes.contains_key(&key) {
+        if !self.l.pipes.contains_key(&key) {
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Cs(key));
             // (Kept for the preparation of later runs, `prep`.)
@@ -19008,8 +19019,8 @@ impl Run {
             }
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
-            let (began, seen) = self.prebuild.as_ref().map_or((None, false), |p| (p.began.get(&PreKey::Cs(key)).copied(), p.seen.contains(&d.prog.id)));
-            let pre = self.prebuild.as_mut().and_then(|p| p.take(&PreKey::Cs(key))).and_then(|(o, w)| match o {
+            let (began, seen) = self.l.prebuild.as_ref().map_or((None, false), |p| (p.began.get(&PreKey::Cs(key)).copied(), p.seen.contains(&d.prog.id)));
+            let pre = self.l.prebuild.as_mut().and_then(|p| p.take(&PreKey::Cs(key))).and_then(|(o, w)| match o {
                 PreOut::Cs(r) => Some((r, w)),
                 PreOut::Gfx(_) | PreOut::Missing => None,
             });
@@ -19026,9 +19037,9 @@ impl Run {
                         self.stats.cs_waits += 1;
                         note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
-                    r.and_then(|b| self.ex.pipe_from(b))
+                    r.and_then(|b| self.l.ex.pipe_from(b))
                 }
-                None => self.ex.pipe(d.prog.hash, &d.prog.insts, &d.prog.plan, &spec),
+                None => self.l.ex.pipe(d.prog.hash, &d.prog.insts, &d.prog.plan, &spec),
             };
             let p = match made {
                 Ok(p) => {
@@ -19058,13 +19069,13 @@ impl Run {
                     None
                 }
             };
-            self.pipes.insert(key, p);
+            self.l.pipes.insert(key, p);
         }
-        self.cls_bufs[2] = classes;
+        self.l.cls_bufs[2] = classes;
         // (`native replay <hash>`: this dispatch checked whole against the interpreter, its ranges
         // read before it runs and after.)
         let replay = if replay_take(d.prog.hash) {
-            let mut spec = self.pipe_spec(&d, &self.cls_bufs[2], key.5);
+            let mut spec = self.pipe_spec(&d, &self.l.cls_bufs[2], key.5);
             spec.lockstep_off |= nolock;
             if form != 0 {
                 apply_form(&mut spec, form);
@@ -19073,13 +19084,13 @@ impl Run {
         } else {
             None
         };
-        let Some(pipe) = self.pipes.get(&key).and_then(|p| p.as_ref()) else {
+        let Some(pipe) = self.l.pipes.get(&key).and_then(|p| p.as_ref()) else {
             self.stats.no_pipe += 1;
             return Ok(());
         };
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
-            wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
+            wbc_note(&mut self.stats, self.l.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
             if d.prog.hash == CS_MEMSET32 && ::native::exec::clear_reads_on() {
                 clear_mark(&d.wb);
             }
@@ -19089,7 +19100,7 @@ impl Run {
             if clear_hold() > 0 && hold_learn_flip(self.flips) && exact_wb() && hold_prog(d.prog.hash) {
                 clear_learn(&mut self.hold_ranges, self.flips, &d.wb, hold_progs().1.then_some(&self.clear_gpu_ids));
             }
-            self.img.note_buffer_stores(&d.wb, d.prog.hash);
+            self.l.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
@@ -19100,25 +19111,25 @@ impl Run {
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
-                    if self.ex.lanes_active() {
-                        self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    if self.l.ex.lanes_active() {
+                        self.dirty_by_lane[self.l.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
                     }
                 }
             }
         }
-        let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
+        let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.l.rec_bufs[0]), grave_on().then_some(&mut self.l.grave));
         let t0 = Tick::now();
-        self.ex.place(d.w, &d.prog.plan, &mut rec)?;
+        self.l.ex.place(d.w, &d.prog.plan, &mut rec)?;
         let t1 = Tick::now();
         self.stats.t_place += t1 - t0;
         if !d.prog.layout.handles.is_empty() {
-            if let Err(e) = self.img.prepare(&mut self.ex, &d.prog.layout, &rec, d.prog.hash) {
+            if let Err(e) = self.l.img.prepare(&mut self.l.ex, &d.prog.layout, &rec, d.prog.hash) {
                 self.stats.no_views += 1;
                 return Err(format!("program {:016x}: its images: {e}", d.prog.hash));
             }
             // (`native cmpprog <hash>`: the images it samples beside guest memory's bytes of them.)
             if cmp_images {
-                self.img.cmp_sampled(&mut self.ex, &d.prog.layout, &rec);
+                self.l.img.cmp_sampled(&mut self.l.ex, &d.prog.layout, &rec);
             }
         }
         let t2 = Tick::now();
@@ -19129,7 +19140,7 @@ impl Run {
         // frame run.)
         if let (Groups::Indirect(a), true) = (d.groups, guard_read() || super::images::traced(d.prog.hash)) {
             let mut b = [0u8; 12];
-            if self.ex.mirror.contains(a & !3, 12) && self.ex.read(a & !3, &mut b).is_ok() {
+            if self.l.ex.mirror.contains(a & !3, 12) && self.l.ex.read(a & !3, &mut b).is_ok() {
                 let g: Vec<u64> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).collect();
                 let huge = g[0].saturating_mul(g[1]).saturating_mul(g[2]) > 1 << 24;
                 // (Beside it, guest memory now (main's, after the frame's flip) and the queues
@@ -19145,7 +19156,7 @@ impl Run {
                 }
                 // (Their own budget, from the trace's first flip: sharing the read traces' spent
                 // it on the boot's counts before `native watchfrom`, run -182147.)
-                let traced = is_traced && self.img.title_flip >= super::images::trace_from() && self.stats.args_traces < 256;
+                let traced = is_traced && self.l.img.title_flip >= super::images::trace_from() && self.stats.args_traces < 256;
                 if (huge && self.stats.huge_groups < 16) || traced || (unlike && self.stats.args_unlike <= 32) {
                     if traced {
                         self.stats.args_traces += 1;
@@ -19166,46 +19177,46 @@ impl Run {
         // itself changes told from what changes around it.)
         if skipped_prog(d.prog.hash) {
             if !d.prog.layout.handles.is_empty() {
-                self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+                self.l.img.trace_after(&mut self.l.ex, &d.prog.layout, &rec, d.prog.hash);
             }
             return Ok(());
         }
-        self.ex.when = d.cond;
+        self.l.ex.when = d.cond;
         if let (Some(a), true) = (d.cond, cond_log_every() > 0) {
-            self.cond_seen.entry(a).or_default().0 += 1;
+            self.l.cond_seen.entry(a).or_default().0 += 1;
         }
         {
             let (h, q, g) = (d.prog.hash, self.cur_queue, d.groups);
-            self.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
+            self.l.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
         }
         // (Moved, not cloned: neither is read after this.)
-        self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
+        self.l.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
         // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
         // new run, `Exec::disp_writes`.)
         let wb_first = (run != 0 && !is_member).then(|| d.wb.clone());
-        self.ex.disp_writes.clear();
-        self.ex.disp_writes.extend_from_slice(&d.wb);
+        self.l.ex.disp_writes.clear();
+        self.l.ex.disp_writes.extend_from_slice(&d.wb);
         // (A member run as any dispatch: its run's written ranges, its first's, `dispatch_member`.)
         if is_member {
-            if let Some(t) = self.member_tpl.as_ref().filter(|t| t.run == run) {
-                self.ex.disp_writes.extend_from_slice(&t.wb);
+            if let Some(t) = self.l.member_tpl.as_ref().filter(|t| t.run == run) {
+                self.l.ex.disp_writes.extend_from_slice(&t.wb);
             }
         }
-        self.ex.label_next(d.prog.hash);
-        let r = self.ex.dispatch(pipe, &rec, d.groups);
-        self.ex.disp_writes.clear();
-        self.ex.checkpoint(d.prog.hash, false);
-        self.img.probe_after(&mut self.ex);
+        self.l.ex.label_next(d.prog.hash);
+        let r = self.l.ex.dispatch(pipe, &rec, d.groups);
+        self.l.ex.disp_writes.clear();
+        self.l.ex.checkpoint(d.prog.hash, false);
+        self.l.img.probe_after(&mut self.l.ex);
         if !d.prog.layout.handles.is_empty() {
-            self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+            self.l.img.trace_after(&mut self.l.ex, &d.prog.layout, &rec, d.prog.hash);
         }
-        self.ex.when = None;
-        self.ex.rec_loads[0].clear();
+        self.l.ex.when = None;
+        self.l.ex.rec_loads[0].clear();
         if let (Some(b), true) = (replay, r.is_ok()) {
             self.replay_after(d.prog, d.wave64, d.local, d.rsrc2, b);
         }
-        self.rec_bufs[0] = rec;
-        if self.grave.len() >= GRAVE_BATCH {
+        self.l.rec_bufs[0] = rec;
+        if self.l.grave.len() >= GRAVE_BATCH {
             self.grave_flush();
         }
         r?;
@@ -19213,11 +19224,11 @@ impl Run {
         // goes on while its first's words are kept.)
         if run != 0 {
             if let Some(wb) = wb_first {
-                self.member_tpl = Some(MemberTpl { run, key, pkey, op_n: self.op_n, queue: self.cur_queue, wb, placed: None });
-            } else if let Some(t) = self.member_tpl.as_mut().filter(|t| t.run == run && t.placed.is_some()) {
+                self.l.member_tpl = Some(MemberTpl { run, key, pkey, op_n: self.op_n, queue: self.cur_queue, wb, placed: None });
+            } else if let Some(t) = self.l.member_tpl.as_mut().filter(|t| t.run == run && t.placed.is_some()) {
                 t.op_n = self.op_n;
             } else {
-                self.member_tpl = None;
+                self.l.member_tpl = None;
             }
             if is_member {
                 ITEM_RUNS_X[4].fetch_add(1, Ordering::Relaxed);
@@ -19251,11 +19262,11 @@ impl Run {
             let y = &d.plan.dynamic;
             let mut now = String::from("no depth-stencil target");
             if let Some((s, has_s)) = d.plan.depth.as_ref() {
-                let k = self.img.resolved(&s.key);
+                let k = self.l.img.resolved(&s.key);
                 now = format!("target {:#x} {:?} (stencil {has_s})", s.key.base, s.key.format);
                 if *has_s {
-                    if let Some(img) = self.img.images.get(&k).map(|r| &r.n) {
-                        match self.ex.read_stencil(img, s.mip, s.slice) {
+                    if let Some(img) = self.l.img.images.get(&k).map(|r| &r.n) {
+                        match self.l.ex.read_stencil(img, s.mip, s.slice) {
                             Ok(b) => {
                                 let mut hist = [0u64; 256];
                                 for &x in &b {
@@ -19274,8 +19285,8 @@ impl Run {
             crate::info!("native exec: trace draw ps {:016x}: depth test {} write {} op {:?}; stencil test {} front {:?} back {:?}; {now}", d.ps.as_ref().map_or(0, |x| x.0.hash), y.z_test, y.z_write, y.z_op, y.s_test, y.stencil[0], y.stencil[1]);
         }
         if depth_bisect_on() && d.plan.depth.as_ref().is_some_and(|(s, _)| s.key.base == trace_depth()) {
-            self.depth_draws += 1;
-            if self.depth_draws > self.bisect[2] {
+            self.l.depth_draws += 1;
+            if self.l.depth_draws > self.l.bisect[2] {
                 return Ok(());
             }
         }
@@ -19284,11 +19295,11 @@ impl Run {
         if let (Some((n, list)), Some(dir)) = (d.xdump.as_ref(), crate::run_dir()) {
             let dir = dir.join("draws");
             for (name, a, len) in list {
-                if *len == 0 || *len > (64 << 20) || !self.ex.mirror.contains(*a, *len) {
+                if *len == 0 || *len > (64 << 20) || !self.l.ex.mirror.contains(*a, *len) {
                     continue;
                 }
                 let mut v = vec![0u8; *len as usize];
-                if self.ex.read(*a, &mut v).is_ok() {
+                if self.l.ex.read(*a, &mut v).is_ok() {
                     let _ = std::fs::write(dir.join(format!("{n}-x-{name}-{a:x}.bin")), &v);
                 }
             }
@@ -19339,12 +19350,12 @@ impl Run {
         let (vck, pck) = (class_key(&vclasses), class_key(&pclasses));
         let (vsp, psp) = (d.vs.0.id, d.ps.as_ref().map(|x| x.0.id));
         let batched = self.batched(&d);
-        let mut key = match &self.last_gfx_key {
+        let mut key = match &self.l.last_gfx_key {
             Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance && l.8 == batched => *k,
             _ => {
                 let parts = (vck, pck, vsp, psp, p.desc, p.ps.clone(), p.vs_wave64, p.base_instance, batched);
                 let k = gfx_key_hash(&parts);
-                self.last_gfx_key = Some((parts, k));
+                self.l.last_gfx_key = Some((parts, k));
                 k
             }
         };
@@ -19352,22 +19363,22 @@ impl Run {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, the pair's general
         // form used meanwhile (made here at its miss if new), the variant begun in the background
         // if no one began it, and taken at a later draw once done.)
-        if !self.gfx.contains_key(&key) && prebuild_gfx_on() {
+        if !self.l.gfx.contains_key(&key) && prebuild_gfx_on() {
             if let Some((gkey, gv, gp)) = self.gfx_general_of(&d, &vclasses, &pclasses) {
                 let k = PreKey::Gfx(key);
-                let done = self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
+                let done = self.l.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
                 if !done {
-                    if self.prebuild.is_none() && prebuild_on() {
-                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                    if self.l.prebuild.is_none() && prebuild_on() {
+                        self.l.prebuild = Some(Prebuild::start(self.l.ex.pipe_factory()));
                     }
                     let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
-                    if let Some(pb) = self.prebuild.as_mut() {
+                    if let Some(pb) = self.l.prebuild.as_mut() {
                         if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                             let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
                             let _ = pb.tx_prep.send((k, PreJob::Gfx(Box::new(job))));
                         }
                     }
-                    if self.prebuild.is_some() {
+                    if self.l.prebuild.is_some() {
                         key = gkey;
                         self.stats.dyn_uses[1] += gv.iter().chain(&gp).any(|&(r, _)| r == DYN_FORM) as u64;
                         (vclasses, pclasses) = (gv, gp);
@@ -19376,7 +19387,7 @@ impl Run {
                 }
             }
         }
-        if !self.gfx.contains_key(&key) {
+        if !self.l.gfx.contains_key(&key) {
             // (Its image classes kept for the programs' empty slots, `image_classes`.)
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Gfx(key));
@@ -19385,8 +19396,8 @@ impl Run {
             let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
             let pair = (d.vs.0.id, d.ps.as_ref().map_or(0, |x| x.0.id) ^ if batched { ITEMS_PAIR } else { 0 });
-            let (began, seen) = self.prebuild.as_ref().map_or((None, false), |x| (x.began.get(&PreKey::Gfx(key)).copied(), x.seen_pairs.contains(&pair)));
-            let pre = self.prebuild.as_mut().and_then(|x| x.take(&PreKey::Gfx(key))).and_then(|(o, w)| match o {
+            let (began, seen) = self.l.prebuild.as_ref().map_or((None, false), |x| (x.began.get(&PreKey::Gfx(key)).copied(), x.seen_pairs.contains(&pair)));
+            let pre = self.l.prebuild.as_mut().and_then(|x| x.take(&PreKey::Gfx(key))).and_then(|(o, w)| match o {
                 PreOut::Gfx(r) => Some((r, w)),
                 PreOut::Cs(_) | PreOut::Missing => None,
             });
@@ -19403,9 +19414,9 @@ impl Run {
                         self.stats.gfx_waits += 1;
                         note_pipe_wait(&what(), waited, began, r.as_ref().map_or(Default::default(), |b| (b.made_in, b.translated_in, b.cpu_in)));
                     }
-                    r.and_then(|b| self.ex.gfx_from(b))
+                    r.and_then(|b| self.l.ex.gfx_from(b))
                 }
-                None => self.ex.gfx_pipe(d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), (&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc),
+                None => self.l.ex.gfx_pipe(d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash), (&d.vs.0.insts, &d.vs.0.plan, &vspec), d.ps.as_ref().zip(pspec.as_ref()).map(|(x, s)| (&x.0.insts[..], &x.0.plan, s)), &p.desc),
             };
             let pipe = match r {
                 Ok(g) => {
@@ -19430,21 +19441,21 @@ impl Run {
                     None
                 }
             };
-            self.gfx.insert(key, pipe);
+            self.l.gfx.insert(key, pipe);
         }
-        self.cls_bufs[0] = vclasses;
-        self.cls_bufs[1] = pclasses;
-        if self.gfx.get(&key).is_none_or(|x| x.is_none()) {
+        self.l.cls_bufs[0] = vclasses;
+        self.l.cls_bufs[1] = pclasses;
+        if self.l.gfx.get(&key).is_none_or(|x| x.is_none()) {
             self.stats.draws_no_pipe += 1;
             return Ok(());
         }
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
-            wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.vs.0.hash, &d.wb);
+            wbc_note(&mut self.stats, self.l.ex.wbc_on, self.flips, d.vs.0.hash, &d.wb);
             if clear_hold() > 0 && hold_learn_flip(self.flips) && exact_wb() && hold_progs().1 && hold_prog(d.vs.0.hash) {
                 clear_learn(&mut self.hold_ranges, self.flips, &d.wb, Some(&self.clear_gpu_ids));
             }
-            let marked = self.gfx.get(&key).and_then(|x| x.as_ref()).is_some_and(|g| g.marked);
+            let marked = self.l.gfx.get(&key).and_then(|x| x.as_ref()).is_some_and(|g| g.marked);
             let r = exact_split(&d.wb, marked);
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
@@ -19455,8 +19466,8 @@ impl Run {
                     if wb_bytes_kept() {
                         self.wb_bytes.add(a, a + n);
                     }
-                    if self.ex.lanes_active() {
-                        self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
+                    if self.l.ex.lanes_active() {
+                        self.dirty_by_lane[self.l.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
                     }
                 }
             }
@@ -19466,17 +19477,17 @@ impl Run {
         let t_key = Tick::now();
         // (`Front::join_items`: the op's own user words, its first draw's, beside its items'.)
         let own_user: Vec<u32> = if d.item_of.is_empty() { Vec::new() } else { d.vs.2.user().to_vec() };
-        let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
-        self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
+        let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.l.rec_bufs[0]), grave_on().then_some(&mut self.l.grave));
+        self.l.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
         if !d.vs.0.layout.handles.is_empty() {
-            self.img.prepare(&mut self.ex, &d.vs.0.layout, &vrec, d.vs.0.hash).map_err(|e| format!("vs {:016x}: its images: {e}", d.vs.0.hash))?;
+            self.l.img.prepare(&mut self.l.ex, &d.vs.0.layout, &vrec, d.vs.0.hash).map_err(|e| format!("vs {:016x}: its images: {e}", d.vs.0.hash))?;
         }
         let prec = match d.ps {
             Some((prog, w, rec)) => {
-                let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]), grave_on().then_some(&mut self.grave));
-                self.ex.place(w, &prog.plan, &mut rec)?;
+                let mut rec = rec.into_vec_in(std::mem::take(&mut self.l.rec_bufs[1]), grave_on().then_some(&mut self.l.grave));
+                self.l.ex.place(w, &prog.plan, &mut rec)?;
                 if !prog.layout.handles.is_empty() {
-                    self.img.prepare(&mut self.ex, &prog.layout, &rec, prog.hash).map_err(|e| format!("ps {:016x}: its images: {e}", prog.hash))?;
+                    self.l.img.prepare(&mut self.l.ex, &prog.layout, &rec, prog.hash).map_err(|e| format!("ps {:016x}: its images: {e}", prog.hash))?;
                 }
                 Some((rec, prog.hash))
             }
@@ -19486,29 +19497,29 @@ impl Run {
         // (A draw right after another with the same targets takes their views: looked up for every
         // draw they were ~3.2 ms of a heavy flip, run -033612. The depth target's feed is asked
         // every time: it follows what other work wrote.)
-        let same = self.prev_draw && self.last_tgt.as_ref().is_some_and(|c| c.0 == p.colors && c.1 == p.depth);
+        let same = self.l.prev_draw && self.l.last_tgt.as_ref().is_some_and(|c| c.0 == p.colors && c.1 == p.depth);
         let (colors, depth) = if same {
-            let c = self.last_tgt.as_ref().unwrap();
+            let c = self.l.last_tgt.as_ref().unwrap();
             (c.2, c.3)
         } else {
-            self.img.frame_draw_ps = prec.as_ref().map_or(0, |x| x.1);
+            self.l.img.frame_draw_ps = prec.as_ref().map_or(0, |x| x.1);
             let mut colors = [None; 8];
             for (n, c) in p.colors.iter().enumerate() {
                 if let Some(s) = c {
-                    colors[n] = Some(self.img.target_view(&mut self.ex, s).map_err(|e| format!("colour target {n}: {e}"))?);
+                    colors[n] = Some(self.l.img.target_view(&mut self.l.ex, s).map_err(|e| format!("colour target {n}: {e}"))?);
                 }
             }
             let depth = match &p.depth {
-                Some((s, st)) => Some((self.img.target_view(&mut self.ex, s).map_err(|e| format!("depth target: {e}"))?, *st)),
+                Some((s, st)) => Some((self.l.img.target_view(&mut self.l.ex, s).map_err(|e| format!("depth target: {e}"))?, *st)),
                 None => None,
             };
-            self.last_tgt = Some((p.colors, p.depth, colors, depth));
+            self.l.last_tgt = Some((p.colors, p.depth, colors, depth));
             (colors, depth)
         };
         if let Some((s, _)) = &p.depth {
-            self.img.feed_depth(&mut self.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
+            self.l.img.feed_depth(&mut self.l.ex, &s.key).map_err(|e| format!("depth target's feed: {e}"))?;
             if !same {
-                self.img.note_stencil(s.stencil, &s.key);
+                self.l.img.note_stencil(s.stencil, &s.key);
             }
         }
         let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
@@ -19530,10 +19541,10 @@ impl Run {
             let n = (max as u64).min(4096);
             let len = ((n * stride as u64).min(1 << 16) as usize) & !3;
             let mut b = vec![0u8; len];
-            let readable_args = len > 0 && self.ex.mirror.contains(args & !3, len as u64) && self.ex.read(args & !3, &mut b).is_ok();
+            let readable_args = len > 0 && self.l.ex.mirror.contains(args & !3, len as u64) && self.l.ex.read(args & !3, &mut b).is_ok();
             let mut cnt = [0u8; 4];
             let draws = match count {
-                Some(c) if self.ex.mirror.contains(c & !3, 4) && self.ex.read(c & !3, &mut cnt).is_ok() => (u32::from_le_bytes(cnt) as u64).min(n),
+                Some(c) if self.l.ex.mirror.contains(c & !3, 4) && self.l.ex.read(c & !3, &mut cnt).is_ok() => (u32::from_le_bytes(cnt) as u64).min(n),
                 _ => n,
             };
             if readable_args {
@@ -19564,10 +19575,10 @@ impl Run {
             }
         }
         let t_tgt = Tick::now();
-        let pipe = self.gfx[&key].as_ref().unwrap();
-        self.ex.when = d.cond;
+        let pipe = self.l.gfx[&key].as_ref().unwrap();
+        self.l.ex.when = d.cond;
         if let (Some(a), true) = (d.cond, cond_log_every() > 0) {
-            self.cond_seen.entry(a).or_default().1 += 1;
+            self.l.cond_seen.entry(a).or_default().1 += 1;
         }
         {
             // (A dumped frame's draw with its targets, their blend words and write masks, and its
@@ -19575,7 +19586,7 @@ impl Run {
             let (vs, q) = (d.vs.0.hash, self.cur_queue);
             let ps = prec.as_ref().map_or(0, |x| x.1);
             let p = &d.plan;
-            self.img.note_frame_op(|| {
+            self.l.img.note_frame_op(|| {
                 let mut t = String::new();
                 for (n, c) in p.colors.iter().enumerate() {
                     if let Some(s) = c {
@@ -19599,20 +19610,20 @@ impl Run {
                     let mut g = SEEN.lock();
                     let seen = g.get_or_insert_with(HashSet::new);
                     if seen.len() < 400 && seen.insert(h.finish()) {
-                        crate::info!("native exec: target log at flip {} (title flip {}): draw vs {vs:016x} ps {ps:016x} into {:#x} {:?} {}x{}x{} ({} levels{}) mip {} slice {}, the executor's image {:?}", self.flips, self.img.title_flip, s.key.base, s.key.format, s.key.width, s.key.height, s.key.layers, s.key.levels, if s.key.ty3d { ", 3D" } else { "" }, s.mip, s.slice, self.img.resolved(&s.key));
+                        crate::info!("native exec: target log at flip {} (title flip {}): draw vs {vs:016x} ps {ps:016x} into {:#x} {:?} {}x{}x{} ({} levels{}) mip {} slice {}, the executor's image {:?}", self.flips, self.l.img.title_flip, s.key.base, s.key.format, s.key.width, s.key.height, s.key.layers, s.key.levels, if s.key.ty3d { ", 3D" } else { "" }, s.mip, s.slice, self.l.img.resolved(&s.key));
                     }
                 }
             }
         }
         let own_counts = (d.vs_own_loads.len(), d.ps_own_loads.len());
-        self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
+        self.l.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
         // (`DS_NATIVE_EXEC_STENCIL_PROBE=1` with a traced pixel program: its first draw a checked
         // frame clears a 64x64 corner of its stencil inside the rendering, and the stencil is read
         // after it.)
-        let probe = stencil_probe_on() && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
-        self.ex.stencil_probe = probe;
-        self.ex.draw_writes = writes;
-        self.ex.draw_join = d.join;
+        let probe = stencil_probe_on() && prec.as_ref().is_some_and(|x| super::images::traced(x.1)) && !self.l.probed && p.depth.as_ref().is_some_and(|(_, st)| *st);
+        self.l.ex.stencil_probe = probe;
+        self.l.ex.draw_writes = writes;
+        self.l.ex.draw_join = d.join;
         if indirect_log_flip() != 0 && self.flips == indirect_log_flip() {
             static LINES: AtomicU32 = AtomicU32::new(0);
             if let ::native::exec::DrawArgs::Indirect { args, max, stride, count, index } = p.args {
@@ -19623,33 +19634,33 @@ impl Run {
             }
         }
         let r = if d.item_of.is_empty() {
-            self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)
+            self.l.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args)
         } else {
             let mut users: Vec<&[u32]> = Vec::with_capacity(d.items.len() + 1);
             users.push(&own_user);
             users.extend(d.items.iter().map(|u| &u[..]));
             let (args, gather) = item_gather(&d.item_args, &d.item_index, p.args);
-            Self::draw_joined(&mut self.ex, &mut self.stats, pipe, batched, &mut vrec, &users, &d.item_of, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, args, &gather)
+            Self::draw_joined(&mut self.l.ex, &mut self.stats, pipe, batched, &mut vrec, &users, &d.item_of, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, args, &gather)
         };
-        self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
-        self.img.probe_after(&mut self.ex);
+        self.l.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
+        self.l.img.probe_after(&mut self.l.ex);
         let t_rec = Tick::now();
         self.stats.draw_parts[0] += t_key - t0;
         self.stats.draw_parts[1] += t_prep - t_key;
         self.stats.draw_parts[2] += t_tgt - t_prep;
         self.stats.draw_parts[3] += t_rec - t_tgt;
-        self.ex.stencil_probe = false;
-        self.ex.draw_writes = false;
-        self.ex.draw_join = (false, None, None);
-        self.ex.when = None;
-        self.ex.rec_loads = [Vec::new(), Vec::new()];
+        self.l.ex.stencil_probe = false;
+        self.l.ex.draw_writes = false;
+        self.l.ex.draw_join = (false, None, None);
+        self.l.ex.when = None;
+        self.l.ex.rec_loads = [Vec::new(), Vec::new()];
         r?;
         if probe {
-            self.probed = true;
+            self.l.probed = true;
             if let Some((s, _)) = p.depth.as_ref() {
-                let k = self.img.resolved(&s.key);
-                if let Some(img) = self.img.images.get(&k).map(|r| &r.n) {
-                    let line = match self.ex.read_stencil(img, s.mip, s.slice) {
+                let k = self.l.img.resolved(&s.key);
+                if let Some(img) = self.l.img.images.get(&k).map(|r| &r.n) {
+                    let line = match self.l.ex.read_stencil(img, s.mip, s.slice) {
                         Ok(b) => {
                             let w = (k.width >> s.mip).max(1) as usize;
                             let corner = (0..64usize).flat_map(|y| (0..64usize).map(move |x| y * w + x)).filter(|&i| b.get(i) == Some(&0x5A)).count();
@@ -19670,20 +19681,20 @@ impl Run {
         }
         let writer = prec.as_ref().map_or(d.vs.0.hash, |x| x.1);
         for s in p.colors.iter().flatten() {
-            let k = self.img.resolved(&s.key);
-            self.img.written.insert(k, writer);
+            let k = self.l.img.resolved(&s.key);
+            self.l.img.written.insert(k, writer);
         }
         if let Some((s, _)) = &p.depth {
             if p.dynamic.z_write || p.ds_clear.is_some() {
-                let k = self.img.resolved(&s.key);
-                self.img.written.insert(k, writer);
+                let k = self.l.img.resolved(&s.key);
+                self.l.img.written.insert(k, writer);
             }
         }
-        self.rec_bufs[0] = vrec;
+        self.l.rec_bufs[0] = vrec;
         if let Some((rec, _)) = prec {
-            self.rec_bufs[1] = rec;
+            self.l.rec_bufs[1] = rec;
         }
-        if self.grave.len() >= GRAVE_BATCH {
+        if self.l.grave.len() >= GRAVE_BATCH {
             self.grave_flush();
         }
         self.stats.draws += 1;
@@ -19696,7 +19707,7 @@ impl Run {
     /// place, the subgroups' executions, their lanes), the region's spec in
     /// `count-spec-<hash>-r<region>.txt` (`note_count_spec`).
     fn counts_report(&mut self) {
-        let v = match self.ex.counts_take(true) {
+        let v = match self.l.ex.counts_take(true) {
             Ok(v) => v,
             Err(e) => {
                 crate::warn!("native exec: the execution counts not read: {e}");
@@ -19731,8 +19742,8 @@ impl Run {
     fn gpu_profile_report(&mut self) {
         // (Its A/B state, for the profiles of a run that changes forms or switches in phases.)
         crate::info!("native exec: GPU profile to flip {}: form {}, switch changes {}", self.flips, AB_FORM.load(Ordering::Relaxed), SWITCH_GEN.load(Ordering::Relaxed));
-        let syncs = self.ex.gprof_syncs();
-        let v = match self.ex.gprof_take() {
+        let syncs = self.l.ex.gprof_syncs();
+        let v = match self.l.ex.gprof_take() {
             Ok(v) => v,
             Err(e) => {
                 crate::warn!("native exec: the GPU profile not read: {e}");
@@ -19833,8 +19844,8 @@ impl Run {
     /// comparison of the traced depth surface.
     fn bisect_step(&mut self) {
         let texels = bisect_texels();
-        let total = self.depth_draws;
-        let [mut lo, mut hi, mut limit, mut found] = self.bisect;
+        let total = self.l.depth_draws;
+        let [mut lo, mut hi, mut limit, mut found] = self.l.bisect;
         let Some((nearer, farther, zero, n)) = super::images::take_depth_measure() else {
             crate::info!("native exec: depth bisect: the traced depth surface was not compared ({total} draws into it)");
             return;
@@ -19872,7 +19883,7 @@ impl Run {
             }
         }
         crate::info!("native exec: depth bisect: {line}; now low {lo}, high {hi}, the next limit {}", if limit == u64::MAX { "none".to_string() } else { limit.to_string() });
-        self.bisect = [lo, hi, limit, found];
+        self.l.bisect = [lo, hi, limit, found];
     }
 
     fn order_report(&mut self) {
@@ -19958,7 +19969,7 @@ impl Run {
             }
             self.blocked.clear();
         }
-        if let Err(e) = self.ex.wait_idle() {
+        if let Err(e) = self.l.ex.wait_idle() {
             return CheckRep { text: format!("not taken: {e}"), synced: false, dropped_pages, sync_hashes: HashMap::new() };
         }
         let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
@@ -19998,7 +20009,7 @@ impl Run {
             for (p0, n) in runs(&c.written) {
                 let (a, bytes) = (p0 << 12, n << 12);
                 let mut mine = vec![0u8; bytes as usize];
-                if self.ex.read(a, &mut mine).is_err() {
+                if self.l.ex.read(a, &mut mine).is_err() {
                     unread += n;
                     continue;
                 }
@@ -20073,7 +20084,7 @@ impl Run {
         // program, or its vertex stage's when it has none.)
         let (img_rep, img_writers) = if comparing {
             doing("a check: comparing images");
-            let (r, w) = self.img.compare_written(&mut self.ex, &c.tainted_bases);
+            let (r, w) = self.l.img.compare_written(&mut self.l.ex, &c.tainted_bases);
             (Some(r), w)
         } else {
             (None, Vec::new())
@@ -20081,7 +20092,7 @@ impl Run {
         if comparing && depth_bisect_on() {
             self.bisect_step();
         }
-        self.depth_draws = 0;
+        self.l.depth_draws = 0;
         let mut inputs_rep: Vec<String> = Vec::new();
         if comparing {
             let mut top: Vec<(u64, u64)> = by_writer.iter().map(|(h, v)| (*h, v.0)).filter(|(h, _)| *h != 0).collect();
@@ -20121,7 +20132,7 @@ impl Run {
                 for &(base, size) in ranges {
                     let (a0, a1) = (base & !(PAGE - 1), (base + size.max(1)).next_multiple_of(PAGE));
                     let mut mine = vec![0u8; (a1 - a0) as usize];
-                    if self.ex.read(a0, &mut mine).is_err() {
+                    if self.l.ex.read(a0, &mut mine).is_err() {
                         continue;
                     }
                     for (k, m) in mine.chunks_exact(PAGE as usize).enumerate() {
@@ -20202,24 +20213,24 @@ impl Run {
             for &(pa, m) in &pieces {
                 snap.clear();
                 snap.extend_from_slice(unsafe { std::slice::from_raw_parts(pa as *const u8, (m << 12) as usize) });
-                if self.ex.upload_many(&[(pa, &snap[..])]).is_ok() {
+                if self.l.ex.upload_many(&[(pa, &snap[..])]).is_ok() {
                     synced += m;
                     for (k, pg) in snap.chunks_exact(PAGE as usize).enumerate() {
                         sync_hashes.insert((pa >> 12) + k as u64, bytes_hash(pg));
                     }
                 }
             }
-            if self.ex.wait_idle().is_err() {
+            if self.l.ex.wait_idle().is_err() {
                 break;
             }
         }
-        let _ = self.ex.wait_idle();
+        let _ = self.l.ex.wait_idle();
         // Every image from main's cache (render targets and storage images never reach guest
         // memory; textures are detiled there already).
         // (At a check the next sync fills them again before the next checked frame.)
         let ti = Instant::now();
         let (img_synced, img_bytes, img_failed) = if c.compare && !continuous() {
-            self.img.written.clear();
+            self.l.img.written.clear();
             (0, 0, 0)
         } else {
             // (Every frame drawn: every image kept and filled again. Only those used since the
@@ -20231,10 +20242,10 @@ impl Run {
                 if check_no_image_sync() {
                     (0, 0, 0)
                 } else {
-                    self.img.sync_all(&mut self.ex)
+                    self.l.img.sync_all(&mut self.l.ex)
                 }
             } else {
-                self.img.release_unused(&mut self.ex)
+                self.l.img.release_unused(&mut self.l.ex)
             }
         };
         let img_ms = ti.elapsed().as_secs_f64() * 1e3;
@@ -20277,7 +20288,7 @@ impl Run {
         } else {
             format!("synced, {dropped} ops it had not run dropped ({} pages of uploads among them)", dropped_pages.len())
         };
-        let x = self.ex.stats;
+        let x = self.l.ex.stats;
         let head = match img_rep {
             Some(r) => format!("{head}; {r}"),
             None => head,
@@ -20285,8 +20296,8 @@ impl Run {
         let text = format!(
             "{head}; {cmp_ms:.0} ms, {synced} own pages and {labels} labels synced, {img_synced} images from main's cache ({} MiB, {img_ms:.0} ms; {img_failed} not: {}); images: {}; {} dispatches left out for their views; {} draws ({} graphics pipelines, {} failed, {} draws without one, {:.1} us a draw; {} dispatches and draws under a COND_EXEC's word; {} record words loaded from the mirror, memory its own work writes; fast clears {} applied, {} with no image yet, {} unread, {} not one code, {} not interpreted; images zero-filled {}, covered with other data {}, with no span known {}); its thread a dispatch: placing {:.2} us, views {:.2} us, recording {:.2} us; uploads {:.2} us an op ({} ops), other ops {:.0} ms in all; the executor so far: {} dispatches ({} without a pipeline), {} pipelines made ({:.0} ms), {} errors, {} indirect dispatches left out for a group count past 2^24 ({} traced ones unlike guest memory's), {} indirect draws left out past 2^28 vertices, {} indirect commands through the guard pass ({} dispatches and {} draw records zeroed), {} forced waits, {} waits passed on guest memory, {} ops queued at most ({} stops with its queues full), {:.0} ms busy, {:.0} ms idle, {:.0} ms with work no queue could run (waits begun: {} on another queue's label, {} on a CPU label before a later flip, {} on a CPU label not yet set), {:.0} ms in submissions ({} sparse binds, {:.0} ms), {:.0} ms waiting for the GPU, {} GPU submissions, {} MiB uploaded, {} MiB of the mirror bound",
             img_bytes >> 20,
-            self.img.stats.sync_failed,
-            self.img.line(),
+            self.l.img.stats.sync_failed,
+            self.l.img.line(),
             s.no_views,
             s.draws,
             s.gfx_pipes,
@@ -20318,8 +20329,8 @@ impl Run {
             s.args_unlike,
             s.huge_draws,
             x.guarded,
-            self.ex.guard_counts()[0],
-            self.ex.guard_counts()[1],
+            self.l.ex.guard_counts()[0],
+            self.l.ex.guard_counts()[1],
             s.forced,
             s.guest_passes,
             s.lag_max,
@@ -20336,7 +20347,7 @@ impl Run {
             x.wait_ns as f64 / 1e6,
             x.submits,
             x.upload_bytes >> 20,
-            (self.ex.mirror.pages * self.ex.mirror.page) >> 20
+            (self.l.ex.mirror.pages * self.l.ex.mirror.page) >> 20
         );
         if continuous() && s.snaps_applied + s.snaps_missed > 0 {
             crate::info!(
@@ -20481,7 +20492,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), cls_bufs: Default::default(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, l: Lister { miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new() } };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {
@@ -20489,10 +20500,10 @@ fn run(rx: Receiver<Msg>) {
     }
     // (Alone mode's guest memory imported on demand, `DS_NATIVE_ALONE_IMPORTS=1` with exact
     // write-backs: the fast form of the coherence model, NATIVE-DESIGN.md 7k.)
-    if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.ex.gpu.ext_host.is_some() {
-        if let (Some(g), Some(imp)) = (r.ex.wbg.as_ref(), r.ex.gpu.host_importer()) {
+    if exact_wb() && alone_default("DS_NATIVE_ALONE_IMPORTS") && r.l.ex.gpu.ext_host.is_some() {
+        if let (Some(g), Some(imp)) = (r.l.ex.wbg.as_ref(), r.l.ex.gpu.host_importer()) {
             r.imports = Some(super::imports::Imports::new(g.table.ptr, MARKS_BASE, rdna::kernels::MARK_SPAN_BYTES, imp));
-            crate::info!("native exec: alone mode: guest memory imported on demand (alignment {:#x})", r.ex.gpu.import_align);
+            crate::info!("native exec: alone mode: guest memory imported on demand (alignment {:#x})", r.l.ex.gpu.import_align);
         }
     }
     // (`DS_NATIVE_ALONE_COHERENT=1`: the whole coherence model from the start, as `native
@@ -20637,9 +20648,9 @@ fn run(rx: Receiver<Msg>) {
             r.stats.released_for_pause = true;
             doing("sitting out frames");
             SNAPS.lock().clear();
-            if r.ex.wait_idle().is_ok() {
-                r.img.clear_used();
-                let (_, _, _) = r.img.release_unused(&mut r.ex);
+            if r.l.ex.wait_idle().is_ok() {
+                r.l.img.clear_used();
+                let (_, _, _) = r.l.img.release_unused(&mut r.l.ex);
                 crate::info!("native exec: sitting out frames: its snapshots and images given back");
             }
         }
@@ -20729,18 +20740,18 @@ fn run(rx: Receiver<Msg>) {
                     r.holds += 1;
                     // (`DS_NATIVE_PRESENT_SAMPLE_AFTER=1`, diagnosis: the four pictures after it read back.)
                     if std::env::var("DS_NATIVE_PRESENT_SAMPLE_AFTER").ok().as_deref() == Some("1") {
-                        r.sample_after = 4;
+                        r.l.sample_after = 4;
                     }
                 }
                 // (After the reply: pipelines made since saved to the cache's file.)
-                if let Some(n) = r.ex.gpu.save_pipeline_cache() {
+                if let Some(n) = r.l.ex.gpu.save_pipeline_cache() {
                     crate::info!("native exec: the pipeline cache saved ({n} bytes)");
                 }
                 continue;
             }
-            let _ = r.ex.flush();
+            let _ = r.l.ex.flush();
         } else {
-            let _ = r.ex.flush();
+            let _ = r.l.ex.flush();
             // (While a check holds the title nothing new arrives: a queue that waits
             // a second is not going to pass, and the check drops what is left.)
             let stuck = r.blocked.values().map(|t| t.elapsed()).min().is_some_and(|d| d > Duration::from_secs(1));

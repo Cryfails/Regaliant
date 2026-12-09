@@ -50,7 +50,7 @@ fn addr_vgpr(ins: &Inst, k: u32) -> u32 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Effect {
+pub(super) enum Effect {
     None,
     /// VGPRs `lo..lo + 8` are written.
     Vgprs(usize),
@@ -59,7 +59,7 @@ enum Effect {
 }
 
 /// What an instruction may change of the state the walk follows (the VGPR constants and EXEC).
-fn effect(i: &Inst) -> Effect {
+pub(super) fn effect(i: &Inst) -> Effect {
     let name = i.name().unwrap_or("");
     let exec = |reg: u16| matches!(reg, rdna::OP_EXEC_LO | rdna::OP_EXEC_HI);
     if name.is_empty() || name.contains("exec") || name.contains("lane") {

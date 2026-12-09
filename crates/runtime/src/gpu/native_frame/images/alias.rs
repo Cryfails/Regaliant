@@ -1,0 +1,798 @@
+//! Memory seen through several images, per image subresource.
+//!
+//! Vulkan, "Memory Aliasing": a write through one alias leaves the contents of another alias undefined where the two share
+//! bytes. The store holds one `VkImage` per guest surface, so two surfaces whose guest ranges overlap at different bases are
+//! the aliases of this rule, and what a write of one did to the other is a question of bytes: which bytes of the writer the
+//! write reached, and which (level, layer) subresources of the other lie on those bytes.
+//!
+//! The bytes of a subresource are the layout's: array slice `y` starts `slice` bytes after slice `y - 1`, and a level lies
+//! between its own offset in the slice and the next larger offset of the chain (`NativeLayout::mips`, AMD's address library
+//! as `detile.rs` lays it out; the mip tail's levels share the tail block at offset 0). An extent the layout does not
+//! give (no layout, no layer stride, a level or layer past the image, a write that names no level, a stencil plane) is
+//! unknown, and an unknown extent keeps the whole image unproven, as the rule did before it was per subresource. A subresource
+//! is taken to meet a write when the byte spans meet at all (a superset: never less than what the write reached).
+//!
+//! Cost. A write whose surface has partners and whose (surface, extent) differs from the last one reported: one span per layer
+//! written, then per partner one test per (level, layer) of the partner inside the written spans' reach (a binary search each;
+//! one test for a target). A repeat of the same write, and any write of a surface with no partner, costs a comparison and a
+//! hash lookup. A read pays one set lookup per (level, layer) asked, and only while the image has subresource marks. GPU: none.
+
+use super::*;
+
+/// Guest byte spans `[start, end)`, sorted and disjoint.
+pub(super) type Spans = Vec<(u64, u64)>;
+
+/// What another surface's write took from this image: the (level, layer) subresources whose bytes it reached. Reads of
+/// those, not of the others, are of unproven contents until a recorded write of their own. The whole image is
+/// `Entry::created_holes`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AliasHoles {
+    cells: BTreeSet<(u32, u32)>,
+}
+
+impl AliasHoles {
+    pub(super) fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.cells.clear();
+    }
+
+    /// Test only: marks on these (level, layer) subresources.
+    #[cfg(test)]
+    pub(super) fn of(cells: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        AliasHoles { cells: cells.into_iter().collect() }
+    }
+
+    /// The number of marked subresources.
+    pub(super) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// A write that overwrote every byte of `layers` took their marks away.
+    pub(super) fn retain_layers(&mut self, layers: std::ops::Range<u32>) {
+        self.cells.retain(|c| !layers.contains(&c.1));
+    }
+}
+
+/// Which (level, layer) subresources of an image hold contents the image was made or left with unproven: all of them
+/// (`created_holes`), or the ones an alias write reached.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CreatedHoles<'a> {
+    whole: bool,
+    alias: Option<&'a AliasHoles>,
+}
+
+impl<'a> CreatedHoles<'a> {
+    /// Test only: the created holes of an image with `whole` set and `alias` marks.
+    #[cfg(test)]
+    pub(super) fn of(whole: bool, alias: Option<&'a AliasHoles>) -> Self {
+        CreatedHoles { whole, alias }
+    }
+
+    pub(super) fn at(&self, level: u32, layer: u32) -> bool {
+        self.whole || self.alias.is_some_and(|a| a.cells.contains(&(level, layer)))
+    }
+}
+
+impl From<bool> for CreatedHoles<'_> {
+    fn from(whole: bool) -> Self {
+        CreatedHoles { whole, alias: None }
+    }
+}
+
+/// What a write reached of its surface's guest bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// Not known: every byte of the surface.
+    Unknown,
+    Spans(Spans),
+}
+
+/// What an alias write or a creation over written bytes takes from an image.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Marks {
+    Whole,
+    Cells(BTreeSet<(u32, u32)>),
+}
+
+/// The level and layer extent of a write: levels `lo..=hi` and layers (first, count). None: the levels are not known.
+pub(super) type Extent = Option<(u32, u32, (u32, u32))>;
+
+impl Entry {
+    /// Whether the image as a whole, or any subresource of it, holds contents made or left unproven.
+    pub(super) fn any_created_holes(&self) -> bool {
+        self.created_holes || !self.alias_holes.is_empty()
+    }
+
+    /// The image's created holes for a read of (level, layer).
+    pub(super) fn holes(&self) -> CreatedHoles<'_> {
+        CreatedHoles { whole: self.created_holes, alias: (!self.alias_holes.is_empty()).then_some(&self.alias_holes) }
+    }
+
+    /// The bytes of `level` inside one array slice, as offsets from the slice's start: from the level's own offset to the next
+    /// larger offset of the chain (the tail's levels: the tail block). The whole slice where the layout does not say.
+    fn level_span(&self, level: u32) -> (u64, u64) {
+        let Some(slice) = self.slice else { return (0, 0) };
+        if let Ok(l) = &self.layout {
+            if l.slice_size == slice && l.mips.len() as u32 == self.levels {
+                if let Some(m) = l.mips.get(level as usize) {
+                    let end = l.mips.iter().map(|x| x.offset).filter(|o| *o > m.offset).min().unwrap_or(slice).min(slice);
+                    if m.offset < end {
+                        return (m.offset, end);
+                    }
+                }
+            }
+        }
+        (0, slice)
+    }
+
+    /// The guest bytes of (level, layer): a span of the image's range. None when the image has no range or layer stride.
+    fn cell_span(&self, level: u32, layer: u32) -> Option<(u64, u64)> {
+        let ((lo, _), slice) = (self.range?, self.slice?);
+        let (a, b) = self.level_span(level);
+        let start = lo.checked_add(u64::from(layer).checked_mul(slice)?)?.checked_add(a)?;
+        Some((start, start.checked_add(b - a)?))
+    }
+
+    /// The bytes a write of levels `lo..=hi` and layers (first, count) of this surface reached: per layer the span from the
+    /// first of those levels' bytes to the last (a superset where levels between them lie elsewhere). A level or layer past the image,
+    /// or no range, layer stride or level: unknown.
+    pub(super) fn reach(&self, extent: Extent) -> Reach {
+        let Some((lo, hi, (first, count))) = extent else { return Reach::Unknown };
+        let (Some((start, _)), Some(slice)) = (self.range, self.slice) else { return Reach::Unknown };
+        let hi = hi.max(lo);
+        let layers_end = first.saturating_add(count.max(1));
+        if slice == 0 || hi >= self.levels || layers_end > self.layers {
+            return Reach::Unknown;
+        }
+        let (mut a, mut b) = (u64::MAX, 0u64);
+        for l in lo..=hi {
+            let (s, e) = self.level_span(l);
+            a = a.min(s);
+            b = b.max(e);
+        }
+        let mut spans: Spans = Vec::new();
+        for y in first..layers_end {
+            let Some(at) = u64::from(y).checked_mul(slice).and_then(|o| start.checked_add(o)) else { return Reach::Unknown };
+            let (Some(s), Some(e)) = (at.checked_add(a), at.checked_add(b)) else { return Reach::Unknown };
+            match spans.last_mut() {
+                Some(last) if last.1 >= s => last.1 = last.1.max(e),
+                _ => spans.push((s, e)),
+            }
+        }
+        Reach::Spans(spans)
+    }
+
+    /// The (level, layer) subresources of this image whose bytes meet `spans`; None when the image's subresources' bytes are not
+    /// known (then the whole image is the answer).
+    pub(super) fn cells_meeting(&self, spans: &[(u64, u64)]) -> Option<BTreeSet<(u32, u32)>> {
+        let ((lo, len), slice) = (self.range?, self.slice?);
+        let (Some(first), Some(last)) = (spans.first(), spans.last()) else { return Some(BTreeSet::new()) };
+        if slice == 0 {
+            return None;
+        }
+        let end = lo.saturating_add(len);
+        let mut cells = BTreeSet::new();
+        if last.1 <= lo || first.0 >= end {
+            return Some(cells);
+        }
+        let y0 = first.0.saturating_sub(lo) / slice;
+        let y1 = ((last.1 - 1).saturating_sub(lo) / slice).min(u64::from(self.layers.saturating_sub(1)));
+        for y in y0..=y1 {
+            for l in 0..self.levels {
+                let (s, e) = self.cell_span(l, y as u32)?;
+                // The first span that ends after the cell starts: it meets the cell when it starts before the cell ends.
+                let i = spans.partition_point(|sp| sp.1 <= s);
+                if spans.get(i).is_some_and(|sp| sp.0 < e) {
+                    cells.insert((l, y as u32));
+                }
+            }
+        }
+        Some(cells)
+    }
+}
+
+impl NativeImages {
+    /// A write (recorded, or one a refused or skipped command would have made) of the surface at `base`, of `extent`: the bytes it
+    /// reached are no longer those of the surfaces that share them at another base. Those subresources' contents are unproven
+    /// until a write of their own is recorded, and what was recorded to them before no longer proves them. The one native rule
+    /// for memory seen through several images (Vulkan, Memory Aliasing: a write through one alias leaves the other's
+    /// contents undefined unless both are the identical image), applied to the subresources the write reached. The extent
+    /// of a stencil plane's write, of a write that names no level and of any surface whose layout does not give its
+    /// bytes is unknown: the whole partner image, as before. Cost: see the module text.
+    pub(super) fn alias_write_extent(&mut self, base: u64, extent: Extent) {
+        let canon = self.canon(base);
+        let extent = if canon == base { extent } else { None };
+        if std::mem::replace(&mut self.alias_last, (canon, extent)) == (canon, extent) {
+            return;
+        }
+        let Some(partners) = self.overlap.get(&canon).cloned() else { return };
+        let reach = self.surfaces.get(&canon).map_or(Reach::Unknown, |e| e.reach(extent));
+        for b in partners {
+            let Some(p) = self.surfaces.get(&b) else { continue };
+            let marks = match &reach {
+                Reach::Unknown => Marks::Whole,
+                Reach::Spans(spans) => p.cells_meeting(spans).map_or(Marks::Whole, Marks::Cells),
+            };
+            if let Marks::Cells(cells) = &marks {
+                for k in cells {
+                    self.ledger.unprove_cell(&(b, k.0, k.1));
+                }
+            } else {
+                let rows: Vec<(u64, u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).copied().collect();
+                for k in rows {
+                    self.ledger.unprove_cell(&k);
+                }
+                let covered: Vec<(u64, u32, u32)> = self.ledger.cover.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).map(|(k, _)| *k).collect();
+                for k in covered {
+                    self.ledger.cover.remove(&k);
+                }
+            }
+            self.apply_marks(b, marks);
+        }
+    }
+
+    /// The image at `base` shares bytes another surface's write changed: the subresources of `marks` (the whole image: its
+    /// contents) are unproven (a read of one is `image_contents_unproven`) until a write of their own is recorded. It is not a
+    /// same-base shape change, so its own base's reshape rule still sees the image as it was.
+    pub(super) fn apply_marks(&mut self, base: u64, marks: Marks) {
+        match marks {
+            Marks::Whole => self.unprove_shared(base),
+            Marks::Cells(cells) => {
+                if cells.is_empty() {
+                    return;
+                }
+                if let Some(e) = self.surfaces.get_mut(&base) {
+                    e.alias_holes.cells.extend(cells);
+                    if e.made != Made::Texture && !e.pending.iter().any(|n| n == hole::IMAGE_CONTENTS_UNPROVEN) {
+                        e.pending.push(hole::IMAGE_CONTENTS_UNPROVEN.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the writers of the surface at `b` have reached so far, from its ledger rows: the spans of every (level, layer) a
+    /// writer recorded or was refused. Unknown when an earlier frame wrote it, an earlier shape wrote its bytes, a writer
+    /// is known only by its attempt (no level, no layer) or there are no rows.
+    fn reached_by_rows(&self, b: u64, e: &Entry) -> Reach {
+        if e.native_made || e.prior_shape_wrote {
+            return Reach::Unknown;
+        }
+        let key = |k: &(u64, u32, u32)| (k.1, k.2);
+        let cells: BTreeSet<(u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).chain(self.ledger.refused.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).map(key).collect();
+        let attempted_only = self.ledger.attempted.range((b, 0)..=(b, u32::MAX)).any(|(_, l)| !cells.iter().any(|c| c.0 == *l));
+        if cells.is_empty() || attempted_only {
+            return Reach::Unknown;
+        }
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(cells.len());
+        for (l, y) in cells {
+            match e.cell_span(l, y) {
+                Some(s) => spans.push(s),
+                None => return Reach::Unknown,
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Spans = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            match merged.last_mut() {
+                Some(last) if last.1 >= s => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        Reach::Spans(merged)
+    }
+
+    /// What the image just made at `base` (from the save, over bytes) takes from the surfaces that share its bytes and were written
+    /// (`wrote`): the subresources their writers' rows reach, or the whole image where a writer's extent is not known. None:
+    /// no partner was written, nothing is taken.
+    pub(super) fn marks_at_creation(&self, base: u64) -> Option<Marks> {
+        let me = self.surfaces.get(&base)?;
+        let mut cells: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut any = false;
+        for b in self.overlap.get(&base)? {
+            let Some(p) = self.surfaces.get(b).filter(|p| self.wrote(*b, p)) else { continue };
+            any = true;
+            match self.reached_by_rows(*b, p) {
+                Reach::Unknown => return Some(Marks::Whole),
+                Reach::Spans(spans) => match me.cells_meeting(&spans) {
+                    Some(c) => cells.extend(c),
+                    None => return Some(Marks::Whole),
+                },
+            }
+        }
+        any.then_some(Marks::Cells(cells))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::detile::{GAME_PIPES, SurfaceDesc};
+
+    fn layout_of(sw_mode: u32, width: u32, height: u32, levels: u32, slices: u32) -> NativeLayout {
+        NativeLayout::new_evidence(&SurfaceDesc { sw_mode, format: 56, width, height, levels, slices, linear_pitch: (sw_mode == 0).then(|| width.next_multiple_of(64)) }, GAME_PIPES).expect("layout")
+    }
+
+    /// A surface at `base` of the layout and `layers` layers with no device image (null handles).
+    fn entry(base: u64, layout: NativeLayout, levels: u32, layers: u32, made: Made) -> Entry {
+        let ss = layout.slice_size;
+        Entry {
+            cube_ok: false,
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 512,
+            height: 512,
+            levels,
+            layers,
+            sw_mode: layout.sw,
+            depth: 1,
+            volume: false,
+            aspect: vk::ImageAspectFlags::COLOR,
+            made,
+            views: HashMap::new(),
+            last: None,
+            bound_writer: None,
+            pending: Vec::new(),
+            deferred: Vec::new(),
+            filled: (0, levels - 1),
+            metadata: false,
+            touched: 0,
+            native_made: false,
+            created_holes: false,
+            prior_shape_wrote: false,
+            stale: false,
+            incomplete: false,
+            saved_gpu: false,
+            range: Some((base, ss * u64::from(layers))),
+            slice: Some(ss),
+            slice_extent: None,
+            stencil: None,
+            layout: Ok(layout),
+            stencil_hole: false,
+            stencil_fill: None,
+            stencil_absorbed: false,
+            stencil_tiled: false,
+            stencil_sw_mode: 0,
+            alias_holes: AliasHoles::default(),
+        }
+    }
+
+    const A: u64 = 0x1000_0000;
+
+    /// 512x512 RGBA8 (64 KiB R_X), 4 levels: levels 0 to 2 lie in blocks of their own, level 3 is in the tail block.
+    fn chain() -> NativeLayout {
+        layout_of(27, 512, 512, 4, 1)
+    }
+
+    /// The writer: three layers of `chain` at `A`. The partner: two layers of `chain` over the writer's layers 1 and 2. All
+    /// four levels of the partner have a recorded write.
+    fn pair() -> (NativeImages, u64, u64) {
+        let ss = chain().slice_size;
+        let b = A + ss;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.surf_insert(b, entry(b, chain(), 4, 2, Made::Texture));
+        s.link_overlaps(A);
+        s.link_overlaps(b);
+        s.ledger.record_levels(b, 0, 3, (0, 2));
+        (s, A, b)
+    }
+
+    fn unproven(s: &NativeImages, b: u64, level: u32, layer: u32) -> Option<(&'static str, u32)> {
+        s.unproven_contents(b, level, level, (layer, 1))
+    }
+
+    fn done(mut s: NativeImages) {
+        s.surfaces.clear();
+    }
+
+    #[test]
+    fn the_levels_of_the_chain_have_bytes_of_their_own_and_the_tail_shares_one_block() {
+        let e = entry(A, chain(), 4, 1, Made::Texture);
+        let ss = e.slice.unwrap();
+        let spans: Vec<(u64, u64)> = (0..4).map(|l| e.level_span(l)).collect();
+        assert_eq!(spans[0].1, ss, "level 0 ends the slice");
+        assert_eq!(spans[1].1, spans[0].0, "level 1 ends where level 0 starts");
+        assert_eq!(spans[2].1, spans[1].0);
+        assert_eq!(spans[3], (0, spans[2].0), "the tail level is the tail block");
+        assert!(spans.iter().all(|s| s.0 < s.1));
+    }
+
+    #[test]
+    fn a_write_of_level_0_does_not_unprove_the_level_1_of_a_partner() {
+        let (mut s, a, b) = pair();
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        // The partner's layer 0 lies on the writer's layer 1: level 0 meets the write, levels 1 to 3 do not.
+        assert_eq!(unproven(&s, b, 0, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert_eq!(unproven(&s, b, 1, 0), None);
+        assert_eq!(unproven(&s, b, 2, 0), None);
+        assert_eq!(unproven(&s, b, 3, 0), None);
+        // The partner's layer 1 is on the writer's layer 2: not reached.
+        assert_eq!(unproven(&s, b, 0, 1), None);
+        assert!(!s.surfaces[&b].created_holes);
+        done(s);
+    }
+
+    #[test]
+    fn an_overlapping_read_is_named_and_a_write_of_the_levels_between_reaches_what_it_spans() {
+        let (mut s, a, b) = pair();
+        s.mark_written_levels(a, 1, 2, (2, 1));
+        assert_eq!(unproven(&s, b, 1, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 1)));
+        assert_eq!(unproven(&s, b, 2, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 2)));
+        assert_eq!(unproven(&s, b, 0, 1), None);
+        assert_eq!(unproven(&s, b, 3, 1), None);
+        // A read over several levels names the first that meets.
+        assert_eq!(s.unproven_contents(b, 0, 3, (1, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 1)));
+        assert_eq!(s.unproven_contents(b, 0, 3, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_refused_write_reaches_the_same_subresources() {
+        let (mut s, a, b) = pair();
+        s.refused_write_levels(a, 0, 0, (2, 1));
+        assert_eq!(unproven(&s, b, 0, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert_eq!(unproven(&s, b, 1, 1), None);
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        done(s);
+    }
+
+    #[test]
+    fn an_unknown_extent_unproves_the_whole_partner() {
+        let (mut s, a, b) = pair();
+        // A write that names no level.
+        s.mark_written(a);
+        for (l, y) in [(0, 0), (1, 0), (3, 0), (0, 1), (2, 1)] {
+            assert_eq!(unproven(&s, b, l, y), Some((hole::IMAGE_CONTENTS_UNPROVEN, l)), "level {l} layer {y}");
+        }
+        assert!(s.surfaces[&b].created_holes);
+        done(s);
+        // A written image whose layers are not all in the image.
+        let (mut s, a, b) = pair();
+        s.mark_written_levels(a, 0, 0, (2, 4));
+        assert_eq!(unproven(&s, b, 3, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+        done(s);
+        // A partner whose layers have no stride: no subresource has bytes, the whole image is the answer.
+        let (mut s, a, b) = pair();
+        s.surfaces.get_mut(&b).unwrap().slice = None;
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(unproven(&s, b, 3, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+        done(s);
+        // A written image whose layout is not known (only its layer stride): every level of the layer is reached.
+        let (mut s, a, b) = pair();
+        s.surfaces.get_mut(&a).unwrap().layout = Err(Refusal::SliceXorUnmodeled);
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(unproven(&s, b, 3, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+        assert_eq!(unproven(&s, b, 3, 1), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_write_that_reaches_no_byte_of_the_partner_changes_nothing() {
+        let (mut s, a, b) = pair();
+        // The writer's layer 0 is under no byte of the partner.
+        s.mark_written_levels(a, 0, 3, (0, 1));
+        assert!(s.surfaces[&b].alias_holes.is_empty() && !s.surfaces[&b].created_holes && s.surfaces[&b].pending.is_empty());
+        for l in 0..4 {
+            for y in 0..2 {
+                assert_eq!(unproven(&s, b, l, y), None);
+                assert!(s.ledger.recorded.contains(&(b, l, y)), "the recorded write of level {l} layer {y} still proves it");
+            }
+        }
+        // A surface that shares no byte with another has no partner: nothing marked.
+        let mut t = NativeImages::new();
+        t.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        t.link_overlaps(A);
+        t.mark_written_levels(A, 0, 0, (0, 1));
+        assert!(t.surfaces[&A].alias_holes.is_empty());
+        done(t);
+        done(s);
+    }
+
+    #[test]
+    fn a_repeat_of_a_write_is_skipped_and_another_extent_is_not() {
+        let (mut s, a, b) = pair();
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        s.ledger.record_levels(b, 0, 3, (0, 2));
+        // The same extent again: nothing between, so nothing to do (the rows stay).
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        // Another level of the same surface reaches another subresource.
+        s.mark_written_levels(a, 1, 1, (1, 1));
+        assert_eq!(unproven(&s, b, 1, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 1)));
+        assert_eq!(unproven(&s, b, 2, 0), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_recorded_write_of_the_partner_proves_its_subresource_again() {
+        let (mut s, a, b) = pair();
+        s.mark_written_levels(a, 0, 0, (2, 1));
+        assert_eq!(unproven(&s, b, 0, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        s.mark_written_levels(b, 0, 0, (1, 1));
+        assert_eq!(unproven(&s, b, 0, 1), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_target_is_named_when_the_write_reaches_it_and_not_when_it_misses() {
+        let ss = chain().slice_size;
+        let t = A + ss;
+        let mk = || {
+            let mut s = NativeImages::new();
+            s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+            s.surf_insert(t, entry(t, layout_of(27, 256, 256, 1, 1), 1, 1, Made::Color));
+            s.link_overlaps(A);
+            s.link_overlaps(t);
+            s
+        };
+        // The target is one level and one layer on the first 256 KiB of the writer's layer 1: the tail block and the small levels.
+        // Level 0 of that layer lies after them.
+        let mut s = mk();
+        s.mark_written_levels(A, 0, 0, (1, 1));
+        assert!(s.start_holes(t).is_empty());
+        s.mark_written_levels(A, 1, 1, (1, 1));
+        assert_eq!(s.start_holes(t).into_iter().map(|h| h.name).collect::<Vec<_>>(), vec![hole::IMAGE_CONTENTS_UNPROVEN.to_string()]);
+        done(s);
+        let mut s = mk();
+        s.mark_written(A);
+        assert_eq!(s.start_holes(t).len(), 1);
+        done(s);
+    }
+
+    #[test]
+    fn a_linear_surface_and_a_volume_are_one_level_of_their_whole_slice() {
+        let lin = layout_of(0, 256, 64, 1, 1);
+        let e = entry(A, lin, 1, 1, Made::Texture);
+        assert_eq!(e.level_span(0), (0, e.slice.unwrap()));
+        assert_eq!(e.reach(Some((0, 0, (0, 1)))), Reach::Spans(vec![(A, A + e.slice.unwrap())]));
+        // Past the image: unknown.
+        assert_eq!(e.reach(Some((0, 1, (0, 1)))), Reach::Unknown);
+        assert_eq!(e.reach(Some((0, 0, (0, 2)))), Reach::Unknown);
+        assert_eq!(e.reach(None), Reach::Unknown);
+        let vol = NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: 56, width: 64, height: 64, levels: 1, slices: 8, linear_pitch: None });
+        if let Ok(v) = vol {
+            let e = entry(A, v, 1, 1, Made::Texture);
+            assert_eq!(e.reach(Some((0, 0, (0, 1)))), Reach::Spans(vec![(A, A + e.slice.unwrap())]));
+        }
+    }
+
+    #[test]
+    fn a_creation_over_written_bytes_takes_what_the_writers_reached() {
+        let ss = chain().slice_size;
+        let b = A + ss;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.link_overlaps(A);
+        // No partner yet written: nothing is taken.
+        s.surf_insert(b, entry(b, chain(), 4, 2, Made::Texture));
+        s.link_overlaps(b);
+        assert_eq!(s.marks_at_creation(b), None);
+        // A recorded write of the writer's layer 1, level 1.
+        s.ledger.record_levels(A, 1, 1, (1, 1));
+        assert_eq!(s.marks_at_creation(b), Some(Marks::Cells([(1, 0)].into_iter().collect())));
+        // Plus a refused write of layer 2, level 0.
+        s.ledger.refuse_levels(A, 0, 0, (2, 1));
+        assert_eq!(s.marks_at_creation(b), Some(Marks::Cells([(1, 0), (0, 1)].into_iter().collect())));
+        // A writer known only by its attempt, or one an earlier frame made: the whole image.
+        s.ledger.attempt(A);
+        s.ledger.attempted.insert((A, 2));
+        assert_eq!(s.marks_at_creation(b), Some(Marks::Whole));
+        s.ledger.attempted.remove(&(A, 2));
+        s.surfaces.get_mut(&A).unwrap().native_made = true;
+        assert_eq!(s.marks_at_creation(b), Some(Marks::Whole));
+        done(s);
+    }
+
+    /// A store-only view owns none of the holes of the old bytes it makes the image over: every one is deferred, but the refusal of
+    /// a surface whose layout is not known (about where its bytes lie). A view that reads names every one now, as it did.
+    #[test]
+    fn a_store_only_maker_defers_every_hole_of_the_old_bytes() {
+        let names = || vec![name::TEXTURE_DCC.to_string(), hole::READ_BEFORE_WRITE.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string(), "layout_refused".to_string()];
+        assert_eq!(defer_start_holes(names(), false, Some("layout_refused")), (names(), Vec::new()));
+        let (now, held) = defer_start_holes(names(), true, Some("layout_refused"));
+        assert_eq!(now, vec!["layout_refused".to_string()]);
+        assert_eq!(held, vec![name::TEXTURE_DCC.to_string(), hole::READ_BEFORE_WRITE.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()]);
+        assert_eq!(defer_start_holes(names(), true, None), (Vec::new(), names()));
+        assert_eq!(defer_start_holes(Vec::new(), true, None), (Vec::new(), Vec::new()));
+    }
+
+    /// The deferred holes are named by the first read that reaches a (level, layer) the ledger finds unproven, once; a read of
+    /// what a recorded write covers names nothing, and an image that has none deferred is not asked.
+    #[test]
+    fn a_read_names_the_deferred_holes_only_where_the_ledger_finds_it_unproven() {
+        let held = || vec![hole::READ_BEFORE_WRITE.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()];
+        let make = || {
+            let mut s = NativeImages::new();
+            let mut e = entry(A, chain(), 4, 2, Made::Texture);
+            e.created_holes = true;
+            e.deferred = held();
+            s.surf_insert(A, e);
+            s.ledger.named.insert(A);
+            // The store-only view's command ran: level 0 of layer 0 is recorded.
+            s.ledger.record_levels(A, 0, 0, (0, 1));
+            s
+        };
+        // A read of the level the store wrote: proven, nothing named, the holes stay deferred.
+        let mut s = make();
+        assert_eq!(s.take_deferred_holes(A, A, 0, 0, (0, 1)), None);
+        assert_eq!(s.surfaces[&A].deferred, held());
+        // A read of a level no write covered: named once, and the ledger's refusal is the named one, as it was.
+        assert_eq!(s.unproven_contents(A, 1, 1, (0, 1)), Some((hole::READ_BEFORE_WRITE, 1)));
+        let (names, w, h) = s.take_deferred_holes(A, A, 0, 1, (0, 1)).expect("level 1 is unproven");
+        assert_eq!((names, w, h), (held(), 512, 512));
+        assert_eq!(s.take_deferred_holes(A, A, 0, 1, (0, 1)), None);
+        done(s);
+        // A layer no write covered.
+        let mut s = make();
+        assert!(s.take_deferred_holes(A, A, 0, 0, (0, 2)).is_some());
+        done(s);
+        // A refused writer of the level the store reached: the read is unproven by it.
+        let mut s = make();
+        s.ledger.refuse_levels(A, 0, 0, (0, 1));
+        assert!(s.take_deferred_holes(A, A, 0, 0, (0, 1)).is_some());
+        done(s);
+        // An image made by a read (nothing deferred): the question is not asked.
+        let mut s = make();
+        s.surfaces.get_mut(&A).unwrap().deferred.clear();
+        assert_eq!(s.take_deferred_holes(A, A, 1, 1, (0, 1)), None);
+        done(s);
+    }
+
+    /// The bytes of (level, layer) of the surface at `b` (its own layout's span).
+    fn cell(s: &NativeImages, b: u64, level: u32, layer: u32) -> (u64, u64) {
+        s.surfaces[&b].cell_span(level, layer).expect("span")
+    }
+
+    #[test]
+    fn a_store_through_levels_ends_the_proof_of_a_fill_over_the_bytes_it_wrote_and_no_more() {
+        let ss = chain().slice_size;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.fills_add(A, A + 3 * ss, 0);
+        let (l0, l1) = (cell(&s, A, 0, 1), cell(&s, A, 1, 1));
+        assert_eq!(s.fill_over(l0.0, l0.1), Some(0));
+        // A store of level 0 of layer 1: no image made there later is a clear of those bytes.
+        s.mark_written_levels(A, 0, 0, (1, 1));
+        assert_eq!(s.fill_over(l0.0, l0.1), None, "the bytes written");
+        // The fill still stands over the rest: the other levels of that layer and the other layers.
+        assert_eq!(s.fill_over(l1.0, l1.1), Some(0));
+        assert_eq!(s.fill_over(A, A + ss), Some(0));
+        assert_eq!(s.fill_over(A + 2 * ss, A + 3 * ss), Some(0));
+        assert_eq!(s.fill_over(A, A + 3 * ss), None, "the whole is no longer one fill");
+        // A store of the levels between 1 and 2 of layer 2 cuts those too.
+        s.mark_written_levels(A, 1, 2, (2, 1));
+        let (a, b) = (cell(&s, A, 1, 2), cell(&s, A, 2, 2));
+        assert_eq!((s.fill_over(a.0, a.1), s.fill_over(b.0, b.1)), (None, None));
+        assert_eq!(s.fill_over(l1.0, l1.1), Some(0));
+        done(s);
+    }
+
+    #[test]
+    fn a_store_that_names_no_level_or_one_past_the_image_cuts_the_fill_over_the_whole_surface() {
+        let ss = chain().slice_size;
+        for write in [None, Some((0u32, 0u32, (2u32, 4u32)))] {
+            let mut s = NativeImages::new();
+            s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+            s.fills_add(A, A + 5 * ss, 0xFF);
+            match write {
+                None => s.mark_written(A),
+                Some((lo, hi, layers)) => s.mark_written_levels(A, lo, hi, layers),
+            }
+            assert_eq!(s.fill_over(A, A + ss), None);
+            assert_eq!(s.fill_over(A + 2 * ss, A + 3 * ss), None);
+            // Past the surface's own memory the fill stands.
+            assert_eq!(s.fill_over(A + 3 * ss, A + 5 * ss), Some(0xFF));
+            done(s);
+        }
+    }
+
+    #[test]
+    fn a_store_of_another_surface_or_with_no_fill_held_changes_nothing() {
+        let ss = chain().slice_size;
+        let far = A + 0x4000_0000;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.surf_insert(far, entry(far, chain(), 4, 1, Made::Texture));
+        s.fills_add(A, A + 3 * ss, 0);
+        let before = s.fills.clone();
+        s.mark_written_levels(far, 0, 3, (0, 1));
+        assert_eq!(s.fills, before, "a store elsewhere leaves the fill");
+        // A surface the store does not hold, and one with no range: nothing is cut.
+        s.mark_written_levels(far + 0x1000_0000, 0, 0, (0, 1));
+        s.surfaces.get_mut(&A).unwrap().range = None;
+        s.mark_written_levels(A, 0, 0, (0, 1));
+        assert_eq!(s.fills, before);
+        // No fill held: the held list stays empty.
+        let mut e = NativeImages::new();
+        e.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        e.mark_written_levels(A, 0, 3, (0, 3));
+        assert!(e.fills.is_empty());
+        done(e);
+        done(s);
+    }
+
+    /// An image whose frame-start contents are named holes (`created_holes`), as one made by a store-only view is.
+    fn holed(levels: u32, layers: u32) -> NativeImages {
+        let mut s = NativeImages::new();
+        let mut e = entry(A, chain(), levels, layers, Made::Texture);
+        e.created_holes = true;
+        s.surf_insert(A, e);
+        s
+    }
+
+    #[test]
+    fn a_store_over_part_of_a_level_proves_only_those_texels() {
+        let mut s = holed(4, 1);
+        let rect = |x0, x1| Must::Rect { rect: (x0, 0, x1, 1000), extent: (0, 0) };
+        // The left half of level 0 (512 x 512): the level is touched, not proven.
+        s.mark_written_cover(A, 0, 0, (0, 1), rect(0, 256));
+        assert!(s.ledger.recorded.contains(&(A, 0, 0)));
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        // The right half completes it.
+        s.mark_written_cover(A, 0, 0, (0, 1), rect(256, 512));
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), None);
+        // Level 1 is 256 x 256: the same left half of 256 texels is the whole level.
+        s.mark_written_cover(A, 1, 1, (0, 1), rect(0, 256));
+        assert_eq!(s.unproven_contents(A, 1, 1, (0, 1)), None);
+        // A write that proves nothing touches the level and leaves it as it was.
+        s.mark_written_cover(A, 2, 2, (0, 1), Must::Nothing);
+        assert!(s.ledger.recorded.contains(&(A, 2, 0)));
+        assert_eq!(s.unproven_contents(A, 2, 2, (0, 1)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 2)));
+        // A write that proves the whole level does.
+        s.mark_written_levels(A, 3, 3, (0, 1));
+        assert_eq!(s.unproven_contents(A, 3, 3, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_draw_of_a_three_layer_view_proves_its_first_layer_only() {
+        // The view's first layer gets the rectangle, the others are touched and prove nothing (how `draw.rs` records it).
+        let mut s = holed(1, 3);
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 512, 512), extent: (0, 0) });
+        s.mark_written_cover(A, 0, 0, (1, 2), Must::Nothing);
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), None);
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 3)), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(s.ledger.recorded.contains(&(A, 0, 2)));
+        done(s);
+    }
+
+    #[test]
+    fn a_surface_with_no_holes_reads_proven_with_no_writer_and_after_a_partial_one() {
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 1, Made::Texture));
+        assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), None);
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 8, 8), extent: (0, 0) });
+        assert_eq!(s.unproven_contents(A, 0, 3, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn a_refused_writer_stays_until_a_write_proves_the_whole_level() {
+        let mut s = holed(1, 1);
+        s.mark_written_levels(A, 0, 0, (0, 1));
+        s.refused_write_levels(A, 0, 0, (0, 1));
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), Some((hole::READ_BEFORE_WRITE, 0)));
+        // A store over a part of the level: what the refused writer would have written is not known to be that part.
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 0, 512, 256), extent: (0, 0) });
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), Some((hole::READ_BEFORE_WRITE, 0)));
+        s.mark_written_cover(A, 0, 0, (0, 1), Must::Rect { rect: (0, 256, 512, 512), extent: (0, 0) });
+        assert_eq!(s.unproven_contents(A, 0, 0, (0, 1)), None);
+        done(s);
+    }
+
+    #[test]
+    fn an_alias_write_takes_the_cover_of_the_cells_it_reaches() {
+        let (mut s, a, b) = pair();
+        // The partner's cells were proven whole by `pair`; a store over its level 0 takes that proof.
+        assert_eq!(unproven(&s, b, 0, 0), None);
+        s.mark_written_levels(a, 0, 0, (1, 1));
+        assert!(!s.ledger.cover.contains_key(&(b, 0, 0)));
+        assert!(s.ledger.cover.contains_key(&(b, 1, 0)), "a level the write did not reach keeps its cover");
+        done(s);
+    }
+}

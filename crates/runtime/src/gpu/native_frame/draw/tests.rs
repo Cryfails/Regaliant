@@ -289,6 +289,8 @@ struct Imgs {
     stencil_words: Vec<u32>,
     /// What the lane told the store about writes: ("written" | "refused", base).
     writes: Vec<(&'static str, u64)>,
+    /// What the lane told the store a write proved (`mark_written_cover`): (base, the layers, the proof).
+    covers: Vec<(u64, (u32, u32), crate::gpu::native_frame::images::Must)>,
     /// The frame-start holes of targets: (base, name).
     start: Vec<(u64, &'static str)>,
     /// Surfaces whose contents nothing proved: (base, the refusal name).
@@ -359,6 +361,10 @@ impl seam::ImageStore for Imgs {
     }
     fn refused_write(&mut self, base: u64) {
         self.writes.push(("refused", base));
+    }
+    fn mark_written_cover(&mut self, base: u64, _lo: u32, _hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
+        self.covers.push((base, layers, must));
+        self.writes.push(("written", base));
     }
     fn unproven_contents(&self, base: u64, lo: u32, _hi: u32, _layers: (u32, u32)) -> Option<(&'static str, u32)> {
         self.unproven.iter().find(|(b, _)| *b == base).map(|(_, n)| (*n, lo))
@@ -496,7 +502,7 @@ fn rig() -> Rig {
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), start: Vec::new(), unproven: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -641,6 +647,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_at: [0; 8],
         mrt_count: 0,
         fmt: Default::default(),
+        cover: Default::default(),
     }
 }
 
@@ -652,7 +659,11 @@ fn named(stage: GfxStage, res: u32, kind: BindKind) -> (GfxStage, CsBinding) {
 fn textured(texture_word: u32, buffer_at: u64) -> (StageIo, Option<StageIo>, Vec<(GfxStage, CsBinding)>) {
     let mut vs = io(0xaa, vec![bind(0, BindingKind::SgprData), bind(1, BindingKind::Buffer(0))], vec![vsharp(buffer_at, 64)]);
     vs.sgpr_pc = Some(0);
-    let ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([2, 0, 0, 0])]);
+    let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::Sampler(1))], vec![tsharp(texture_word), Resolved::Sampler([2, 0, 0, 0])]);
+    // The draw cover proof (`coverproof`) of the stand-in stages: the big triangle of three vertices over the viewport, and a pixel
+    // stage that kills nothing, so a draw of the rig covers what its scissor and viewport bound (a stage with no proof is `Deferred`).
+    vs.cover = StageCover::Vertex(Ok(Arc::new(coverproof::tests::big_triangle())));
+    ps.cover = StageCover::Pixel(Ok(()));
     let named = vec![named(GfxStage::Vertex, 0, BindKind::Buffer), named(GfxStage::Pixel, 0, BindKind::Image), named(GfxStage::Pixel, 1, BindKind::Sampler)];
     (vs, Some(ps), named)
 }
@@ -3025,6 +3036,55 @@ fn a_reading_draw_inside_what_an_earlier_draw_overwrote_is_not_refused() {
     blend_on(&mut regs);
     set(&mut regs, 0x28C6C, 1 << 13 | 1);
     assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+}
+
+/// What a draw told the image store it proved (`coverproof`), by the first layer of its view.
+fn proved_covers(r: &Rig, base: u64) -> Vec<((u32, u32), crate::gpu::native_frame::images::Must)> {
+    r.imgs.covers.iter().filter(|(b, _, _)| *b == base).map(|(_, l, m)| (*l, *m)).collect()
+}
+
+#[test]
+fn a_draw_the_proof_covers_tells_the_store_its_rectangle_and_one_it_cannot_prove_tells_it_nothing() {
+    use crate::gpu::native_frame::images::Must;
+    let base = 0x10d0980000;
+    // The rig's stages are the big triangle over the viewport: the scissor's rectangle is proved, of the view's first layer.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28204, (10 << 16) | 20);
+    set(&mut regs, 0x28208, (90 << 16) | 100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Rect { rect: (20, 10, 100, 90), extent: (0, 0) })]);
+    // Blend on: the old contents are read, nothing is overwritten and nothing is proved.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // Only red written: the same.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let mut regs = regs_with(base);
+    set(&mut regs, 0x28238, 0x1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // A stage with no proof (the stand-in of a draw known only by its analysis): touched, proving nothing.
+    let mut r = rig();
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    vs.cover = StageCover::Deferred;
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
+    // A pixel stage the proof refused: the same.
+    let mut r = rig();
+    let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+    ps.as_mut().unwrap().cover = StageCover::Pixel(Err(coverproof::name::PS_EXEC));
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(proved_covers(&r, base), [((0, 1), Must::Nothing)]);
 }
 
 #[test]

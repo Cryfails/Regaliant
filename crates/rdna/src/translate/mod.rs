@@ -69,6 +69,8 @@ pub mod export_class;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
+/// The merged wave info (s3) the NGG vertex stage starts with (`mem::stage_inputs`): the native cover proof reads the program's EXEC set-up from it.
+pub use mem::NGG_WAVE_INFO;
 pub mod native;
 pub mod semantic;
 mod waveor;

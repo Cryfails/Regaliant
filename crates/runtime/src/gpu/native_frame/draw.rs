@@ -45,6 +45,7 @@
 #![allow(dead_code)]
 
 use super::compute::{At, BindKind, GuestRange, Verdict, refusal as cs_refusal};
+use super::coverproof::{self, StageCover};
 #[cfg(feature = "loop-watchdog")]
 use super::compute::{LOOP_WATCHDOG_STOPPED, LOOP_WATCHDOG_UNREAD, WATCHDOG_SLOT_BYTES, WATCHDOG_SLOTS};
 use super::forms::{self, FormKey, FormRequest};
@@ -383,6 +384,9 @@ pub struct StageIo {
     /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
     /// and texel buffer accesses.
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
+    /// What the stage's draw coverage proof made (`coverproof`), once per program by its code hash: the vertex stage's position, the
+    /// pixel stage's no-kill proof. A stage known only by its analysis has none (`cover_stage_deferred`).
+    pub cover: StageCover,
 }
 
 /// What the stage's fetches of each of its image resources depend on (`StageIo::fetch`): from the stage's own code, made on the first
@@ -489,6 +493,7 @@ impl StageIo {
             mrt_count: 0,
             form: None,
             fmt: Default::default(),
+            cover: StageCover::Deferred,
         }
     }
 
@@ -577,6 +582,7 @@ impl StageIo {
             mrt_count: tr::mrt_location_count(&tr.spec.mrt, tr.out.mrt_mask),
             form: None,
             fmt: tr.format_plan(insts),
+            cover: StageCover::Deferred,
         }
     }
 }
@@ -2440,9 +2446,9 @@ pub struct DrawLane {
     last: Option<(vk::CommandBuffer, EmitState)>,
     #[cfg(feature = "loop-watchdog")]
     wd: WatchdogBook,
-    /// The guest bases of the images the last prepared draw's stages store to (a refused draw names them to the
-    /// image store: `ImageStore::refused_write`).
-    stored: Vec<u64>,
+    /// The T#s of the images the last prepared draw's stages store to (a refused draw names them to the image store:
+    /// `ImageStore::refused_write_levels`, by the levels and layers each T# reaches).
+    stored: Vec<[u32; 8]>,
     /// The start holes already named in this frame (surface, name): a surface's holes are named once.
     named: BTreeSet<(u64, String)>,
     /// What this frame's recorded draws wrote without reading (see `reads::Wrote`).
@@ -2522,6 +2528,48 @@ enum Issue {
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
     /// `count_word`: the count the packet reads from memory (COUNT_INDIRECT_ENABLE; `count` is then the most it may be).
     Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
+}
+
+/// The rectangle of its target a replayed draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
+/// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
+/// issue. `split`: a draw made once for each face has the state of one face only.
+fn cover_of(pair: &StagePair, regs: &Regs, issue: &Issue, instances: u32, state: &EmitState, tgt: &Targets, split: bool) -> Result<reads::Rect, &'static str> {
+    let Issue::Auto(vertices) = issue else { return Err(coverproof::name::DRAW_KIND) };
+    if split {
+        return Err(coverproof::name::STATE);
+    }
+    let vs = match &pair.vertex.cover {
+        StageCover::Vertex(Ok(v)) => v,
+        StageCover::Vertex(Err(e)) => return Err(e),
+        _ => return Err(coverproof::name::DEFERRED),
+    };
+    match pair.pixel.as_ref().map(|p| &p.cover) {
+        None | Some(StageCover::Pixel(Ok(()))) => {}
+        Some(StageCover::Pixel(Err(e))) => return Err(e),
+        Some(_) => return Err(coverproof::name::DEFERRED),
+    }
+    let area = tgt.area().ok_or(coverproof::name::STATE)?;
+    let raster = coverproof::Raster::of(state, area);
+    let user = super::stagedecode::vertex_user(regs);
+    // DB_SHADER_CONTROL.KILL_ENABLE (bit 6).
+    let kill_enable = targets::ctx(regs, 0x2880C) & (1 << 6) != 0;
+    coverproof::must_rect(&coverproof::Draw { vs, user: &user, vertices: *vertices, instances, raster: &raster, kill_enable })
+}
+
+/// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
+/// at level 0 and nothing of the others (`images::cover`: a rectangle is texels of one layer's level).
+fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers: (u32, u32), proved: Option<reads::Rect>) {
+    use super::images::Must;
+    match proved {
+        Some((x0, y0, x1, y1)) => {
+            let rect = (x0.max(0) as u32, y0.max(0) as u32, x1.max(0) as u32, y1.max(0) as u32);
+            images.mark_written_cover(base, 0, 0, (layers.0, 1), Must::Rect { rect, extent: (0, 0) });
+            if layers.1 > 1 {
+                images.mark_written_cover(base, 0, 0, (layers.0 + 1, layers.1 - 1), Must::Nothing);
+            }
+        }
+        None => images.mark_written_cover(base, 0, 0, layers, Must::Nothing),
+    }
 }
 
 impl Issue {
@@ -2846,7 +2894,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
             }
             Some(Resolved::Global(..)) => { unknown.get_or_insert("stage_store_pointer"); },
             Some(Resolved::Image(t)) => {
-                cx.images.refused_write_levels(t.base, 0, 0, super::images::texture_layers(&t.raw));
+                cx.images.refused_write_levels(t.base, t.base_level, t.last_level.max(t.base_level), super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
                 match super::images::texture_write_bytes(&t.raw) {
@@ -3118,7 +3166,10 @@ impl DrawLane {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
-                    cx.images.refused_write(Tsharp::decode(&w).base);
+                    // The levels and layers the T# reaches (a store names its level from the T#'s base level, and a mip store up to its
+                    // last level: RDNA2 ISA, image instructions), as a refused dispatch's store is named.
+                    let d = Tsharp::decode(&w);
+                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     match super::images::texture_write_bytes(&w) {
                         Ok(r) => cx.unrun.note_image(r),
@@ -3416,7 +3467,7 @@ impl DrawLane {
                         continue;
                     }
                     if let Ok(t) = io.storage_texture(res) {
-                        self.stored.push(Tsharp::decode(&t).base);
+                        self.stored.push(t);
                     }
                 }
             }
@@ -3788,6 +3839,18 @@ impl DrawLane {
         }
         let reads = reads::reads_of(&state, tgt, sel);
         let (over, rect) = (reads::overwrites_of(&state, tgt, sel, &reads), reads::rect_of(&state));
+        // The pixels this draw is proved to cover (`coverproof`), replay only and only when some plane is overwritten at all: what the
+        // ledger's cover and `Wrote` may record. Every outcome is counted by name.
+        let proved = if cx.unrun.is_replay() && (over.color.iter().any(|&b| b) || over.depth || over.stencil) {
+            let r = cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some());
+            coverproof::note(match &r {
+                Ok(_) => coverproof::name::PROVED,
+                Err(e) => *e,
+            });
+            r.ok()
+        } else {
+            None
+        };
         self.refuse_old_reads(cx, regs, &reads, rect)?;
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if cx.unrun.run_all() {
@@ -4413,19 +4476,31 @@ impl DrawLane {
         for (i, color) in group.colors.iter().enumerate() {
             if let Some(s) = color.filter(|_| sel.mask(i) != 0) {
                 let layers = super::images::color_target_spec(regs, i as u32).map_or((0, 1), |t| (t.slice, t.slice_count));
-                cx.images.mark_written_layers(s.base, layers);
+                // What the draw's geometry covers is proved only for a draw `coverproof` proved, over a slot it overwrites (no blend,
+                // every channel): the write is recorded as touching the layers and proves the proved rectangle of the view's first
+                // layer (a draw writes no other layer: VS_OUT_LAYER is refused). Else it proves none of their texels.
+                mark_cover(&mut *cx.images, s.base, layers, proved.filter(|_| over.color[i]));
             }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));
-            cx.images.mark_written_layers(d.base, layers);
+            // The ledger's cover is per image, not per plane: every plane the image holds must be overwritten. A depth clear draw
+            // (`cover_depth_clear`) proves nothing.
+            let (has_depth, has_stencil) = tgt.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
+            let planes = (has_depth || has_stencil) && (!has_depth || over.depth) && (!has_stencil || over.stencil);
+            let clear = facts.clear_z || facts.clear_s;
+            if clear && proved.is_some() {
+                coverproof::note(coverproof::name::DEPTH_CLEAR);
+            }
+            mark_cover(&mut *cx.images, d.base, layers, proved.filter(|_| planes && !clear));
         }
         for item in &p_items {
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
                     if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
-                        cx.images.mark_written_levels(s.base, 0, 0, super::images::texture_layers(&t));
+                        let level = Tsharp::decode(&t).base_level;
+                        cx.images.mark_written_cover(s.base, level, level, super::images::texture_layers(&t), super::images::Must::Nothing);
                     }
                 }
             }
@@ -5011,8 +5086,9 @@ impl DrawConsumer for DrawLane {
                 let reasons = cx.unrun.is_replay().then(|| self.survey(at, c, cx, pair, prepare_err, s.name));
                 // (No stages: they were just tried, so the notes need not try again.)
                 self.note_skipped_writes(at, c, cx, pair, if pair.is_none() { refusal::STAGE_PREPARE_FAILED } else { s.name }, area_to_taint(s.area));
-                for base in std::mem::take(&mut self.stored) {
-                    cx.images.refused_write(base);
+                for t in std::mem::take(&mut self.stored) {
+                    let d = Tsharp::decode(&t);
+                    cx.images.refused_write_levels(d.base, d.base_level, d.last_level.max(d.base_level), super::images::texture_layers(&t));
                 }
                 // A stage that did not prepare names its cause (`stage_prepare_failed:<detail>`); the verdict keeps the name.
                 let mut h = match self.stages.last_refusal() {

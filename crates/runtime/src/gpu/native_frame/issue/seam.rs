@@ -1221,6 +1221,13 @@ pub trait ImageStore {
         let _ = (lo, hi, layers);
         self.mark_written(base);
     }
+    /// [`ImageStore::mark_written_levels`] with what the write is proven to have overwritten (`must`): a store that proves less
+    /// than the whole of each level and layer it reached leaves the rest unproven (`images/cover.rs`). The default is the
+    /// whole-surface call and keeps no cover.
+    fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: super::super::images::Must) {
+        let _ = must;
+        self.mark_written_levels(base, lo, hi, layers);
+    }
     /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
     /// slice range.
     fn mark_written_layers(&mut self, base: u64, layers: (u32, u32)) {

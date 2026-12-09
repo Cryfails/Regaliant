@@ -202,9 +202,42 @@ fn unsupported(tr: &mut T, ins: &Inst) {
 /// whether a trap handler is enabled for the wave.
 use super::RSRC2_TRAP_PRESENT as CS_RSRC2_TRAP_PRESENT;
 
+/// The message of an `s_sendmsg` SIMM16 (RDNA 2 ISA, 12.5.1 "Send Message" table: SIMM16[3:0] is the message, SIMM16[6:4] the
+/// operation of a GS message, SIMM16[9:8] its stream). Names only: the table defines 0 (none, "illegal"), 2 (GS), 3 (GS-done),
+/// 4 (save wave), 5 (stall wave gen), 6 (halt waves), 7 (ordered PS done, "POPS ordered section done") and 9 (GS alloc req); no
+/// other message is defined there.
+fn sendmsg_name(simm16: u16) -> &'static str {
+    match simm16 & 0xF {
+        0 => "message_none",
+        2 => "message_gs",
+        3 => "message_gs_done",
+        4 => "message_save_wave",
+        5 => "message_stall_wave_gen",
+        6 => "message_halt_waves",
+        7 => "message_ordered_ps_done",
+        9 if simm16 & !0xF != 0 => "message_gs_alloc_req_with_operand_bits",
+        9 => "message_gs_alloc_req",
+        _ => "message_undefined",
+    }
+}
+
+/// GS alloc req (message 9, no operation or stream bits: the table's SIMM16[6:4] is "-" for it and the stream field belongs to the GS
+/// messages): "Request GS space in parameter cache. M0[9:0] = number of vertices, M0[22:12] = number of primitives." A merged ES/GS
+/// (NGG) stage sends it before its exports so the hardware reserves the parameter-cache space of its own output. The port runs that
+/// stage as a Vulkan vertex shader (`Stage::Vertex`), where the pipeline's own outputs need no such request: nothing is emitted. In any
+/// other stage the message has no meaning here and is refused.
+fn sendmsg_gs_alloc_req(stage: Stage, simm16: u16) -> bool {
+    stage == Stage::Vertex && simm16 & !0xF == 0 && simm16 & 0xF == 9
+}
+
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
-        "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sendmsg" | "s_sendmsghalt" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
+        "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
+        // RDNA2 ISA 12.5.1 "Send Message": one message in SIMM16[3:0] (with its payload bits). Only the NGG stage's request for
+        // parameter-cache space is a no-op here (see `sendmsg_gs_alloc_req`); every other message, `s_sendmsghalt` (which also halts
+        // the wave) included, is refused by name.
+        "s_sendmsg" if sendmsg_gs_alloc_req(tr.spec.stage, ins.simm16()) => {}
+        "s_sendmsg" | "s_sendmsghalt" => tr.warn(format!("{:#x}: unsupported {name} {}", ins.pc, sendmsg_name(ins.simm16()))),
         "s_barrier" => {
             if tr.spec.stage == Stage::Compute {
                 let wg = tr.u(spirv::Scope::Workgroup as u32);

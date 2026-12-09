@@ -65,13 +65,16 @@ fn refuse<T>(name: &'static str, field: &'static str) -> Result<T, SamplerRefusa
 /// Every field name `decode` can refuse under `BITS_UNMAPPED`, with the refusal name that carries the field:
 /// `rres_sampler_bits_unmapped:<field>`. The names are static strings so a hole row says which S# field refused.
 /// A field not listed keeps the plain `BITS_UNMAPPED` name (never silently another name).
-const BITS_UNMAPPED_NAMED: [(&str, &str); 18] = [
+const BITS_UNMAPPED_NAMED: [(&str, &str); 21] = [
     ("force_unnormalized", "rres_sampler_bits_unmapped:force_unnormalized"),
     ("mc_coord_trunc", "rres_sampler_bits_unmapped:mc_coord_trunc"),
     ("force_degamma", "rres_sampler_bits_unmapped:force_degamma"),
     ("disable_cube_wrap", "rres_sampler_bits_unmapped:disable_cube_wrap"),
     ("filter_mode", "rres_sampler_bits_unmapped:filter_mode"),
     ("skip_degamma", "rres_sampler_bits_unmapped:skip_degamma"),
+    ("aniso_bias", "rres_sampler_bits_unmapped:aniso_bias"),
+    ("perf_mip", "rres_sampler_bits_unmapped:perf_mip"),
+    ("lod_bias_sec", "rres_sampler_bits_unmapped:lod_bias_sec"),
     ("perf_z", "rres_sampler_bits_unmapped:perf_z"),
     ("z_filter", "rres_sampler_bits_unmapped:z_filter"),
     ("mip_point_preclamp", "rres_sampler_bits_unmapped:mip_point_preclamp"),
@@ -174,6 +177,9 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
         // No driver (PAL, xgl, Mesa) sets these three.
         (1 << 19, "mc_coord_trunc"),
         (1 << 20, "force_degamma"),
+        // RDNA2 ISA Table 46 (aniso bias, 6 bits, u1.5): changes the sampled result, and Vulkan has no per-sampler anisotropy
+        // bias. PAL sets it only from a driver setting inside the !preciseAniso tuning block, so no source gives it a value.
+        (0x3f << 21, "aniso_bias"),
         // VK_EXT_non_seamless_cube_map is not enabled.
         // Taken when the device has VK_EXT_non_seamless_cube_map (`SamplerCaps::non_seamless`, `decode_for`).
         (1 << 28, "disable_cube_wrap"),
@@ -181,9 +187,17 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
         (0x3 << 29, "filter_mode"),
         (1 << 31, "skip_degamma"),
     ],
-    // Neither PAL nor Mesa writes perf_z and nothing documents it.
-    &[(0xf << 28, "perf_z")],
     &[
+        // RDNA2 ISA Table 46: "enables bilinear blend fraction truncation to 1 bit for motion compensation" (4 bits). It changes
+        // the sampled result and Vulkan has no such state.
+        (0xf << 24, "perf_mip"),
+        // Neither PAL nor Mesa writes perf_z and nothing documents it.
+        (0xf << 28, "perf_z"),
+    ],
+    &[
+        // RDNA2 ISA Table 46 (lod bias sec, 6 bits, s2.4): "bias added to computed LOD, scaled by T#.perf_modulation". It changes
+        // the sampled result and Vulkan has no secondary LOD bias.
+        (0x3f << 14, "lod_bias_sec"),
         (0x3 << 24, "z_filter"),
         // PAL writes 0 and documents nothing.
         (1 << 28, "mip_point_preclamp"),
@@ -195,27 +209,73 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
     &[(0xfff, "border_color_ptr"), (0x3_ffff << 12, "s3_reserved")],
 ];
 
-/// The fields the card's own filter decides (class C). The game sets them, but each is how the hardware filters, not
-/// what the game asks for, and Vulkan has no setting for any of them. `decode` reads them, names them here with the
-/// source, and ignores their values: they have no effect on the create info, so the card's own Vulkan sampler does it
-/// the PC way. (word, mask, field, source).
+/// The label of the two fields the card's own filter decides (owner G354: "no exact PC form, the card's filter decides").
+pub(in crate::gpu::native_pass) const PC_FILTER_LABEL: &str = "no exact PC form, the card's filter decides";
+
+/// The two fields the card's own filter decides (owner G354, desc-0092 and desc-0096). The game sets them, but each is how
+/// the hardware filters, not what the game asks for. The label is [`PC_FILTER_LABEL`]: Vulkan has no sampler state for either, so
+/// the card's own Vulkan sampler does it the PC way and there is no per-sample imitation. `decode` reads them, names them
+/// here with the source, and ignores their values: they have no effect on the create info. Both are counted by name and by
+/// value in every replay (`census_note`, the `sampler fields` line of `replay_cli`). (word, mask, field, source text).
 ///
+/// The other three fields that once stood here (aniso_bias, perf_mip, lod_bias_sec) are not the card's choice by any
+/// primary source: the RDNA2 ISA says each changes the sampled result, so they refuse by name when nonzero (`UNMAPPED`).
 /// `trunc_coord` also covers the old array-layer and gather caveat: all three are the same coordinate-rounding step.
-pub(in crate::gpu::native_pass) const PC_FILTER: [(usize, u32, &str, &str); 5] = [
+pub(in crate::gpu::native_pass) const PC_FILTER: [(usize, u32, &str, &str); 2] = [
     (0, 1 << 27, "trunc_coord",
-        "PAL palDevice.h SamplerInfo: truncate the mantissa instead of rounding to nearest even in the float to fixed \
-         coordinate step. The AMD Vulkan driver (xgl ConvertSamplerCreateInfo) derives it from NEAREST/NEAREST and compare \
-         Never, so it is not an API field. Mesa sets it from NEAREST/NEAREST or a kernel flag. A driver numeric choice"),
-    (1, 0xf << 24, "perf_mip",
-        "PAL palDevice.h SamplerInfo: an optimization that may fetch from only 1 MIP. From driver settings, or ratio+6 \
-         (PAL gfx9Device.cpp CreateSamplerSrds)"),
+        "RDNA2 ISA Table 46 (bit 27): \"selects texel coordinate rounding or truncation\". PAL palDevice.h SamplerInfo: truncate the          mantissa instead of rounding to nearest even in the float to fixed coordinate step. The AMD Vulkan driver (xgl          ConvertSamplerCreateInfo) derives it from NEAREST/NEAREST and compare Never, so it is not an API field. Mesa sets it from          NEAREST/NEAREST or a kernel flag. A driver numeric choice"),
     (0, 0x7 << 16, "aniso_threshold",
-        "PAL palDevice.h SamplerInfo: tunes quality versus performance. A settings default in PAL, derived from the ratio in Mesa"),
-    (0, 0x3f << 21, "aniso_bias",
-        "PAL gfx9Device.cpp CreateSamplerSrds: set from settings (samplerAnisoBias) inside the !preciseAniso tuning block"),
-    (2, 0x3f << 14, "lod_bias_sec",
-        "PAL gfx9Device.cpp CreateSamplerSrds: set from settings (samplerSecAnisoBias) inside the !preciseAniso tuning block"),
+        "RDNA2 ISA Table 46 (bits 18:16): \"threshold under which floor(aniso ratio) determines number of samples and step size\". PAL          palDevice.h SamplerInfo: tunes quality versus performance. A settings default in PAL, derived from the ratio in Mesa"),
 ];
+
+/// The count, by field and value, of the distinct S# the decode has read, for the two `PC_FILTER` fields (owner G345: each is
+/// counted by name in every census until closed, so nothing is silent). A struct so a test holds its own; the process keeps one.
+#[derive(Default)]
+pub(in crate::gpu::native_pass) struct FilterCensus {
+    seen: std::collections::HashSet<[u32; 4]>,
+    counts: BTreeMap<(&'static str, u32), u64>,
+}
+
+impl FilterCensus {
+    /// Counts the S# once (the same four words again add nothing: the survey and the sampler creation both decode it).
+    pub(in crate::gpu::native_pass) fn note(&mut self, s: [u32; 4]) {
+        if self.seen.insert(s) {
+            for &(word, mask, name, _) in &PC_FILTER {
+                *self.counts.entry((name, (s[word] & mask) >> mask.trailing_zeros())).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// `field value=count ...` for each field, the counts since the last call (the distinct S# stay noted), then the label.
+    pub(in crate::gpu::native_pass) fn take_line(&mut self) -> String {
+        let mut out = String::new();
+        for &(_, _, name, _) in &PC_FILTER {
+            out.push_str(name);
+            for (&(_, v), n) in self.counts.iter().filter(|((f, _), _)| *f == name) {
+                out.push_str(&format!(" {v}={n}"));
+            }
+            out.push_str("; ");
+        }
+        self.counts.clear();
+        out.push_str(PC_FILTER_LABEL);
+        out
+    }
+}
+
+static CENSUS: std::sync::Mutex<Option<FilterCensus>> = std::sync::Mutex::new(None);
+
+/// Counts one S# the decode read. Cost: one lock and one set insert per decode, and a decode runs once per distinct sampler
+/// (the draw path keeps the sampler it made for the words), never per draw or per frame. No allocation after the set has grown.
+fn census_note(s: [u32; 4]) {
+    if let Ok(mut c) = CENSUS.lock() {
+        c.get_or_insert_with(FilterCensus::default).note(s);
+    }
+}
+
+/// The census line of the replay (`sampler fields` in `replay_cli`): per field, each value read and how many distinct S# carried it.
+pub(in crate::gpu) fn take_census_line() -> String {
+    CENSUS.lock().ok().map(|mut c| c.get_or_insert_with(FilterCensus::default).take_line()).unwrap_or_default()
+}
 
 /// What the S# says in the `PC_FILTER` fields, as (field, bits): read, never used.
 pub(in crate::gpu::native_pass) fn pc_filter_fields(s: [u32; 4]) -> Vec<(&'static str, u32)> {
@@ -330,6 +390,7 @@ pub(in crate::gpu) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> R
 
 /// `uses` is not read any more (the draw path still passes it): see `SampleUses`.
 pub(in crate::gpu) fn decode_for(s: [u32; 4], compare: bool, caps: SamplerCaps, _uses: SampleUses) -> Result<SamplerSpec, SamplerRefusal> {
+    census_note(s);
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
             if name == "disable_cube_wrap" && caps.non_seamless {
@@ -774,8 +835,10 @@ mod tests {
 
     #[test]
     fn rres_sampler_bits_unmapped_names_every_unread_field() {
-        let cases: [(usize, u32, &str); 15] = [
+        let cases: [(usize, u32, &str); 21] = [
             (0, 1 << 15, "force_unnormalized"), (0, 1 << 19, "mc_coord_trunc"), (0, 1 << 20, "force_degamma"),
+            (0, 1 << 21, "aniso_bias"), (0, 1 << 26, "aniso_bias"), (1, 1 << 24, "perf_mip"), (1, 1 << 27, "perf_mip"),
+            (2, 1 << 14, "lod_bias_sec"), (2, 1 << 19, "lod_bias_sec"),
             (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode"), (0, 1 << 31, "skip_degamma"),
             (1, 1 << 28, "perf_z"), (1, 1 << 31, "perf_z"), (2, 1 << 24, "z_filter"),
             (2, 1 << 28, "mip_point_preclamp"), (2, 1 << 29, "aniso_override"),
@@ -843,8 +906,12 @@ mod tests {
         assert!(unread_fields(plain()).is_empty());
         assert!(unread_fields([0, 0, 0, 0]).is_empty());
         // The card's own filter fields (`PC_FILTER`) are never named, at any value.
-        let c = [(0x7 << 16) | (0x3f << 21) | (1 << 27), 0xf << 24, 0x3f << 14, 0];
+        let c = [(0x7 << 16) | (1 << 27), 0, 0, 0];
         assert!(unread_fields(c).is_empty());
+        // aniso_bias, perf_mip and lod_bias_sec are named when nonzero, with their own bits (desc-0159 to desc-0161).
+        let n = [(0x3f << 21) | (1 << 27), 0xf << 24, 0x3f << 14, 0];
+        assert_eq!(unread_fields(n).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(),
+            [(0, "aniso_bias", 0x3f << 21), (1, "perf_mip", 0xf << 24), (2, "lod_bias_sec", 0x3f << 14)]);
         // Several unread fields at once, across words: all named, in word then field order, with their own bits.
         // The aniso-class min filter makes the z_filter name its aniso one.
         let words = [(1 << 15) | (1 << 31), 0xa << 28, (3 << 24) | (1 << 29) | (1 << 31) | (2 << 22), 0x123 | (1 << 20)];
@@ -858,7 +925,7 @@ mod tests {
         // `decode` refuses with the first name of the list.
         assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, got[0].name));
         // Fields the decode reads are never named, whatever their value.
-        let read = [0x1ff | (0x7 << 12) | (0x7 << 16) | (0x3f << 21) | (1 << 27), 0x00ff_ffff | (0xf << 24), 0x3fff | (0xf << 20) | (0x3 << 26) | (0x3f << 14), 0xc000_0000];
+        let read = [0x1ff | (0x7 << 12) | (0x7 << 16) | (1 << 27), 0x00ff_ffff, 0x3fff | (0xf << 20) | (0x3 << 26), 0xc000_0000];
         assert!(unread_fields(read).is_empty());
         // Every mask in the table is named by itself, so no unread bit is missed. The aniso-class min filter in word 2
         // is itself read, so it names nothing.
@@ -1013,6 +1080,60 @@ mod tests {
         assert_eq!(got.iter().find(|f| f.0 == "aniso_threshold").unwrap().1, 6 << 16);
         assert_eq!(got.iter().find(|f| f.0 == "trunc_coord").unwrap().1, 1 << 27);
         assert!(got.iter().filter(|f| f.0 != "aniso_threshold" && f.0 != "trunc_coord").all(|f| f.1 == 0));
+    }
+
+    /// desc-0092 and desc-0096 (owner G354): ANISO_THRESHOLD (every value 0..7) and TRUNC_COORD (0 and 1) are the card's own
+    /// filter: the label says so, each has a source text, every value decodes to the same spec and the same create info,
+    /// and the census counts each by name and value, once per distinct S#.
+    #[test]
+    fn rres_sampler_card_filter_fields_are_labelled_and_counted_by_name_and_value() {
+        assert_eq!(PC_FILTER_LABEL, "no exact PC form, the card's filter decides");
+        assert_eq!(PC_FILTER.iter().map(|f| f.2).collect::<Vec<_>>(), ["trunc_coord", "aniso_threshold"]);
+        assert!(PC_FILTER.iter().all(|f| f.3.contains("RDNA2 ISA Table 46") && f.3.contains("PAL")));
+        let base = [0x0000_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000];
+        let want = create_info(&decode(base, false, CAPS).unwrap());
+        for thr in 0..8u32 {
+            for trunc in 0..2u32 {
+                let words = with(base, 0, base[0] | (thr << 16) | (trunc << 27));
+                let ci = create_info(&decode(words, false, CAPS).unwrap());
+                assert_eq!(format!("{ci:?}"), format!("{want:?}"), "thr {thr} trunc {trunc}");
+            }
+        }
+        // The census: the title's five S# (thr 0 x4 and 6 x1 as in the 4-2 words), the same words twice add nothing.
+        let mut c = FilterCensus::default();
+        let sets = [[0x0806_0000u32, 0x00ff_f000, 0x0650_0000, 0x4000_0000], [0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000], [0x0800_7400, 0x00ff_f000, 0x0af0_0000, 0x4000_0000]];
+        for s in sets.iter().chain(sets.iter()) {
+            c.note(*s);
+        }
+        c.note(with(sets[0], 0, sets[0][0] & !(1 << 27)));
+        let line = c.take_line();
+        assert_eq!(line, "trunc_coord 0=1 1=3; aniso_threshold 0=2 6=2; no exact PC form, the card's filter decides");
+        // Taken: the counts restart, the distinct S# stay noted.
+        c.note(sets[0]);
+        assert_eq!(c.take_line(), "trunc_coord; aniso_threshold; no exact PC form, the card's filter decides");
+        // `pc_filter_fields` reads the raw bits of the same two fields.
+        let got = pc_filter_fields(sets[0]);
+        assert_eq!(got, [("trunc_coord", 1 << 27), ("aniso_threshold", 6 << 16)]);
+    }
+
+    /// desc-0159, desc-0160, desc-0161: ANISO_BIAS, PERF_MIP and LOD_BIAS_SEC nonzero refuse by their own names (the RDNA2 ISA
+    /// says each changes the sampled result and Vulkan has no state for it); zero decodes; every nonzero value of each refuses,
+    /// and the real words of the saves (all three zero) still map.
+    #[test]
+    fn rres_sampler_aniso_bias_perf_mip_and_lod_bias_sec_refuse_when_nonzero() {
+        for (word, shift, bits, name) in [(0usize, 21u32, 6u32, "aniso_bias"), (1, 24, 4, "perf_mip"), (2, 14, 6, "lod_bias_sec")] {
+            assert!(decode(plain(), false, CAPS).is_ok(), "{name}");
+            for v in 1..(1u32 << bits) {
+                let words = with(plain(), word, plain()[word] | (v << shift));
+                let r = decode(words, false, CAPS);
+                assert_eq!(refusal(r), (BITS_UNMAPPED, name), "{name} {v}");
+                assert_eq!(refusal_name(r.unwrap_err()), format!("{BITS_UNMAPPED}:{name}"), "{name} {v}");
+                assert_eq!(unread_fields(words).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), [(word, name, v << shift)], "{name} {v}");
+            }
+        }
+        for (words, _, _) in REAL_SPOT_WORDS.iter() {
+            assert!(decode(*words, false, CAPS).is_ok());
+        }
     }
 
     /// The hole name carries the refused field. Every field `decode` can refuse under `BITS_UNMAPPED` has a name, the

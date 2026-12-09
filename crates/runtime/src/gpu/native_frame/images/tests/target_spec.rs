@@ -57,6 +57,7 @@ fn colour_target_refuses_endian_and_unproven_srgb_formats() {
 fn depth_target_with_stencil_needs_the_float_z_format() {
     let mut r = Regs::new();
     set(&mut r, 0x28048, 0x10d2_9600);
+    set(&mut r, 0x2804C, 0x10c9_8600);
     set(&mut r, 0x2801C, 1919 | (1079 << 16));
     set(&mut r, 0x28044, 1);
     // Z_32_FLOAT (3) with stencil is D32S8; Z_16 (1) with stencil is refused.
@@ -267,4 +268,152 @@ fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_
     let mut s = NativeImages::new();
     ImageStore::unrun_target_write(&mut s, &r, Some(slot));
     assert!(s.meta.is_empty());
+}
+
+/// A bound depth (and stencil) target of the game's own shape: 3840x2160, Z_32_FLOAT with stencil, 64 KiB Z_X for both planes, the
+/// depth plane, the stencil plane and the HTILE laid end to end (the title, 1-1 and 4-2 words), HTILE on and PIPE_ALIGNED.
+fn game_depth() -> Regs {
+    let mut r = Regs::new();
+    set(&mut r, 0x2801C, 0x086F_0EFF);
+    set(&mut r, 0x28040, 0xA000_0183);
+    set(&mut r, 0x28044, 0x2000_0181);
+    set(&mut r, 0x28048, 0x10C7_8800);
+    set(&mut r, 0x2804C, 0x10C9_8600);
+    set(&mut r, 0x28014, 0x10CA_0D00);
+    set(&mut r, 0x28ABC, 0x0004_0000);
+    r
+}
+
+/// Rows L1-im1-0299 and 0314: a bound plane's base is non-zero and on its swizzle block (addrlib baseAlign = the block size of the
+/// mode: 256 B, 4 KiB or 64 KiB). Every value of the swizzle-mode field, for the depth plane and for the stencil plane, with a base
+/// that is zero, one that is on a smaller block only, and one on a 64 KiB block.
+#[test]
+fn a_plane_base_must_be_non_zero_and_on_its_swizzle_block() {
+    // The game's own target changes nothing.
+    assert!(depth_target_spec(&game_depth()).is_ok());
+    let block = |sw: u32| -> Option<u64> {
+        match sw {
+            1..=3 => Some(256),
+            4..=7 | 20..=23 => Some(4096),
+            8..=11 | 16..=19 | 24..=27 => Some(65536),
+            _ => None,
+        }
+    };
+    for sw in 0..32u32 {
+        // Depth plane in mode `sw`, no stencil, no HTILE, a base register value (the base is the register << 8).
+        let depth_only = |reg: u32| {
+            let mut r = Regs::new();
+            set(&mut r, 0x2801C, 63 | (63 << 16));
+            set(&mut r, 0x28040, 3 | (sw << 4));
+            set(&mut r, 0x28048, reg);
+            depth_target_spec(&r)
+        };
+        assert_eq!(depth_only(0).unwrap_err(), DEPTH_BASE_UNPROVEN, "mode {sw}: base 0");
+        for (reg, base) in [(0x01u32, 0x100u64), (0x10, 0x1000), (0x100, 0x1_0000), (0x180, 0x1_8000)] {
+            let ok = block(sw).is_none_or(|b| base % b == 0);
+            let got = depth_only(reg);
+            assert_eq!(got.is_ok(), ok, "mode {sw} base {base:#x}");
+            if !ok {
+                assert_eq!(got.unwrap_err(), DEPTH_BASE_UNPROVEN, "mode {sw} base {base:#x}");
+            }
+        }
+        // The stencil plane with its own mode (DB_STENCIL_INFO bits 8:4), the depth plane on a 64 KiB base.
+        let with_stencil = |reg: u32| {
+            let mut r = Regs::new();
+            set(&mut r, 0x2801C, 63 | (63 << 16));
+            set(&mut r, 0x28040, 3 | (24 << 4));
+            set(&mut r, 0x28044, 1 | (sw << 4));
+            set(&mut r, 0x28048, 0x1000);
+            set(&mut r, 0x2804C, reg);
+            depth_target_spec(&r)
+        };
+        assert_eq!(with_stencil(0).unwrap_err(), DEPTH_BASE_UNPROVEN, "stencil mode {sw}: base 0");
+        for (reg, base) in [(0x01u32, 0x100u64), (0x10, 0x1000), (0x100, 0x1_0000), (0x180, 0x1_8000)] {
+            let ok = block(sw).is_none_or(|b| base % b == 0);
+            let got = with_stencil(reg);
+            assert_eq!(got.is_ok(), ok, "stencil mode {sw} base {base:#x}");
+        }
+    }
+    // Stencil on with both bases 0 (the old core's StencilUnproven), and a zero depth base with a stencil plane that is bound.
+    let mut r = game_depth();
+    set(&mut r, 0x28048, 0);
+    set(&mut r, 0x2804C, 0);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), DEPTH_BASE_UNPROVEN);
+    // The high words count: a base above 4 GiB on a block is a base; one bit of BASE_HI moves nothing off the block.
+    let mut r = game_depth();
+    set(&mut r, 0x28068, 0x11);
+    set(&mut r, 0x28048, 0x1000_0000);
+    assert_eq!(depth_target_spec(&r).unwrap().base, (0x1000_0000u64 << 8) | (0x11u64 << 40));
+    // Named refusals that were there come first: a view of a later mip is still `target_view_unmodeled`, a Z_24 still `target_format_unmapped`.
+    let mut r = game_depth();
+    set(&mut r, 0x28048, 0);
+    set(&mut r, 0x28008, 2 << 26);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_VIEW);
+    let mut r = game_depth();
+    set(&mut r, 0x28048, 0);
+    set(&mut r, 0x28040, 0xA000_0182);
+    set(&mut r, 0x28044, 0x2000_0180);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_FORMAT);
+}
+
+/// Row L1-im1-0327: the depth plane, the stencil plane and the HTILE of one target are disjoint memory. The game's own target lays
+/// them exactly end to end (depth 0x10c7880000 + 0x1fe0000 = the stencil base, + 0x870000 = the HTILE base), which is no overlap.
+#[test]
+fn the_depth_stencil_and_htile_ranges_of_a_target_must_not_overlap() {
+    use super::super::target_spec::depthproof::ranges_overlap;
+    let r = game_depth();
+    // The sizes the game's own layout has.
+    let t = depth_target_spec(&r).unwrap();
+    assert_eq!(target_bytes(&t, true).unwrap().len, 0x1fe_0000);
+    assert_eq!(stencil_bytes(&t, 0x181, t.stencil_base).unwrap().len, 0x87_0000);
+    assert_eq!(metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, true), Ok(0xa_0000));
+    // Each pair, moved one 64 KiB block into the other: refused by name; moved one block apart: nothing.
+    let moved = |addr: u32, reg: u32| {
+        let mut r = game_depth();
+        set(&mut r, addr, reg);
+        depth_target_spec(&r)
+    };
+    // Stencil base inside the depth plane; depth base inside the stencil plane.
+    assert_eq!(moved(0x2804C, 0x10C9_8500).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    assert_eq!(moved(0x28048, 0x10C7_8900).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    // HTILE base inside the stencil plane, inside the depth plane, and one block before its end.
+    assert_eq!(moved(0x28014, 0x10C9_8700).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    assert_eq!(moved(0x28014, 0x10C7_8800).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    assert_eq!(moved(0x28014, 0x10CA_0C00).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    // The depth plane over the HTILE: a depth plane that ends one block into the HTILE (its base moved up by 2 blocks with the stencil far away).
+    let mut r = game_depth();
+    set(&mut r, 0x2804C, 0x1100_0000);
+    set(&mut r, 0x28048, 0x10C9_E000 + 0x100);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    // The same planes one block apart (a gap) or in another order are no overlap: HTILE first, then depth, then stencil.
+    let mut r = game_depth();
+    set(&mut r, 0x28014, 0x10C0_0000);
+    set(&mut r, 0x28048, 0x10C1_0000);
+    set(&mut r, 0x2804C, 0x10C5_0000);
+    assert!(depth_target_spec(&r).is_ok());
+    // The same words asked again, and another target between: the answer does not depend on the last one asked.
+    let bad = moved(0x2804C, 0x10C9_8500);
+    assert!(depth_target_spec(&game_depth()).is_ok());
+    assert!(depth_target_spec(&game_depth()).is_ok());
+    assert_eq!(bad.unwrap_err(), DEPTH_RANGES_OVERLAP);
+    assert_eq!(moved(0x2804C, 0x10C9_8500).unwrap_err(), DEPTH_RANGES_OVERLAP);
+    // A plane that is not on is not a range: no stencil, no HTILE, whatever the stencil and HTILE words say.
+    let mut r = game_depth();
+    set(&mut r, 0x28044, 0x2000_0180);
+    set(&mut r, 0x2804C, 0x10C7_8900);
+    set(&mut r, 0x28040, 0x0000_0183);
+    set(&mut r, 0x28014, 0x10C7_8900);
+    assert!(depth_target_spec(&r).is_ok());
+    // An HTILE whose size is not proven (PIPE_ALIGNED clear) is not compared: its own name is the metadata rule's.
+    let mut r = game_depth();
+    set(&mut r, 0x28ABC, 0);
+    set(&mut r, 0x28014, 0x10C7_8900);
+    assert!(depth_target_spec(&r).is_ok());
+    // The pure rule: half-open ranges, unknown ranges skipped, three ranges pairwise.
+    assert!(!ranges_overlap(&[Some((0, 10)), Some((10, 20)), Some((20, 30))]));
+    assert!(ranges_overlap(&[Some((0, 10)), Some((9, 20)), None]));
+    assert!(ranges_overlap(&[None, Some((5, 10)), Some((0, 100))]));
+    assert!(ranges_overlap(&[Some((0, 10)), None, Some((0, 10))]));
+    assert!(!ranges_overlap(&[Some((0, 10)), None, None]));
+    assert!(!ranges_overlap(&[None, None, None]));
 }

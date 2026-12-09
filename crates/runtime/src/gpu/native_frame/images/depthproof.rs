@@ -1,0 +1,99 @@
+//! Two proofs a depth target's own registers owe before its planes are taken as they are given: each bound plane's base is a base
+//! the address library can lay a surface on (`depth_base_unproven`), and the depth plane, the stencil plane and the HTILE of one
+//! target are three different pieces of memory (`depth_ranges_overlap`).
+//!
+//! Sources:
+//! - Base alignment: AMD's address library (addrlib, `Gfx10Lib::HwlComputeSurfaceInfo`): a surface's `baseAlign` is its swizzle
+//!   mode's block size (`AddrSwizzleMode` in `addrtypes.h`: the 256B modes 1 to 3 are 256 bytes, the 4KB modes 4 to 7 and 20 to 23 are
+//!   4096, the 64KB modes 8 to 11, 16 to 19 and 24 to 27 are 65536; the same table as `detile::block_log2`). A base that is not a
+//!   multiple of it is not an address the layout describes. The old core refused a base off 64 KiB (`images.rs depth_planes`) and
+//!   the game ran on it, so the game's own depth bases are aligned. A base of 0 is no address (DB_Z_READ_BASE 0 is the register's
+//!   reset value, a plane that was never programmed).
+//! - Disjoint planes: the three byte ranges (depth: the proven layout, `target_bytes`; stencil: `stencil_bytes`; HTILE:
+//!   `metaclear::htile_size`) are laid end to end by the driver; two that overlap mean a base or a size is wrong (the old core's
+//!   `RangesOverlap`). Ranges are half open: the game's own 3840x2160 target lays its depth plane, stencil plane and HTILE exactly
+//!   end to end, which is no overlap.
+//!
+//! Cost: `bases_proven` is two integer compares (and two remainders) per depth bind. `planes_disjoint` is three range compares per
+//! distinct target; a target equal to the last one asked about (and the same HTILE words) is one equality test on a few words, the
+//! layout sizes are not made again.
+
+use super::*;
+use std::cell::Cell;
+
+/// A depth or stencil plane base that is zero or off its swizzle block (see the module text).
+pub const DEPTH_BASE_UNPROVEN: &str = "depth_base_unproven";
+/// Two of a target's depth, stencil and HTILE byte ranges overlap (see the module text).
+pub const DEPTH_RANGES_OVERLAP: &str = "depth_ranges_overlap";
+
+/// The block size of a swizzle mode in bytes (addrlib `baseAlign`), None for a mode with no block size here (linear, the variable
+/// block sizes): those modes are refused by name by their layout, not here.
+pub(in crate::gpu::native_frame::images) fn block_bytes(sw_mode: u32) -> Option<u64> {
+    Some(match sw_mode {
+        1..=3 => 1 << 8,
+        4..=7 | 20..=23 => 1 << 12,
+        8..=11 | 16..=19 | 24..=27 => 1 << 16,
+        _ => return None,
+    })
+}
+
+/// A plane base is no address when it is zero or off its swizzle block.
+fn base_ok(base: u64, sw_mode: u32) -> bool {
+    base != 0 && block_bytes(sw_mode).is_none_or(|block| base % block == 0)
+}
+
+/// Every plane the target binds has a base the address library can lay it on: the depth plane at `t.base` in `t.sw_mode`, the stencil
+/// plane (when it is on) at `t.stencil_base` in `t.stencil_sw_mode`.
+pub(in crate::gpu::native_frame::images) fn bases_proven(t: &TargetSpec) -> Result<(), &'static str> {
+    if !base_ok(t.base, t.sw_mode) || (t.stencil && !base_ok(t.stencil_base, t.stencil_sw_mode)) {
+        return Err(DEPTH_BASE_UNPROVEN);
+    }
+    Ok(())
+}
+
+/// Whether any two of the half-open byte ranges `[base, end)` that are known overlap. A range that is not known (its size is not
+/// proven) is not compared: that plane is refused by its own name where its size is asked for.
+pub(in crate::gpu::native_frame::images) fn ranges_overlap(spans: &[Option<(u64, u64)>]) -> bool {
+    spans.iter().enumerate().any(|(i, a)| match a {
+        Some(a) => spans[i + 1..].iter().flatten().any(|b| a.0 < b.1 && b.0 < a.1),
+        None => false,
+    })
+}
+
+/// The question `planes_disjoint` was last asked and its answer: the target, the HTILE base and PIPE_ALIGNED.
+type Asked = (TargetSpec, u64, bool, bool);
+
+thread_local! {
+    static LAST: Cell<Option<Asked>> = const { Cell::new(None) };
+}
+
+/// The depth, stencil and HTILE byte ranges of the target `t` (HTILE at `htile` with PIPE_ALIGNED `pipe_aligned`), each None when
+/// its size is not proven.
+fn spans_of(t: &TargetSpec, htile: u64, pipe_aligned: bool) -> [Option<(u64, u64)>; 3] {
+    let end = |r: GuestRange| Some((r.base, r.base.saturating_add(r.len)));
+    let depth = target_bytes(t, true).ok().and_then(end);
+    // The stencil plane's mode is its own (DB_STENCIL_INFO bits 8:4); `stencil_bytes` reads it from the register word's shape.
+    let stencil = if t.stencil { stencil_bytes(t, (t.stencil_sw_mode << 4) | 1, t.stencil_base).ok().and_then(end) } else { None };
+    let htile = if t.compressed {
+        metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned).ok().map(|size| (htile, htile.saturating_add(size)))
+    } else {
+        None
+    };
+    [depth, stencil, htile]
+}
+
+/// The target's three planes are three different pieces of memory. `htile` is the HTILE base (DB_HTILE_DATA_BASE and its high bits),
+/// `pipe_aligned` DB_HTILE_SURFACE.PIPE_ALIGNED: the words `htile_bind` reads.
+pub(in crate::gpu::native_frame::images) fn planes_disjoint(t: &TargetSpec, htile: u64, pipe_aligned: bool) -> Result<(), &'static str> {
+    let key = (*t, htile, pipe_aligned);
+    let known = LAST.with(|last| last.get().filter(|l| (l.0, l.1, l.2) == key));
+    let overlap = match known {
+        Some(l) => l.3,
+        None => {
+            let overlap = ranges_overlap(&spans_of(t, htile, pipe_aligned));
+            LAST.with(|last| last.set(Some((key.0, key.1, key.2, overlap))));
+            overlap
+        }
+    };
+    if overlap { Err(DEPTH_RANGES_OVERLAP) } else { Ok(()) }
+}

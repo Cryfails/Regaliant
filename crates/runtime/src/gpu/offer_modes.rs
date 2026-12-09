@@ -184,6 +184,7 @@ pub fn withhold(report: &mut Report, names: &[String]) -> Vec<String> {
             "compute_full_subgroups" => report.features.compute_full_subgroups = false,
             "fragment_barycentric" => {
                 report.extensions.remove("VK_KHR_fragment_shader_barycentric");
+                report.features.fragment_shader_barycentric = false;
             }
             "subgroup_partitioned" => {
                 report.extensions.remove("VK_NV_shader_subgroup_partitioned");
@@ -435,7 +436,7 @@ mod tests {
         assert!(!m.max_reconv);
         assert_eq!(m.nan_preserve, 0);
         assert!(!r.extensions.contains("VK_NV_shader_subgroup_partitioned"));
-        assert!(!r.extensions.contains("VK_KHR_fragment_shader_barycentric"));
+        assert!(!r.extensions.contains("VK_KHR_fragment_shader_barycentric") && !r.features.fragment_shader_barycentric);
         assert_eq!(r.limits.required_subgroup_size_stages, vk::ShaderStageFlags::COMPUTE);
         // The reconvergence withhold gives the "offers nothing" result for reconvergence: the module that needs it is refused.
         assert_eq!(reconvergence_refusal_with(Some(&m), &module(true, true)), Some("reconvergence_not_offered"));

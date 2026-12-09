@@ -848,15 +848,9 @@ fn init_inner() -> Result<(), String> {
             dexts.push(ash::ext::robustness2::NAME.as_ptr());
         }
         // Fragment barycentrics: the title interpolates some attributes itself
-        // from each vertex's value (v_interp_mov of P10/P20). The extension as the report lists it
-        // (`DS_OFFER_WITHHOLD=fragment_barycentric` clears it from the report).
-        let has_bary_ext = offer.report.extensions.contains("VK_KHR_fragment_shader_barycentric");
-        let mut bary_supported = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
-        if has_bary_ext {
-            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bary_supported);
-            instance.get_physical_device_features2(pdev, &mut f2);
-        }
-        let barycentric = has_bary_ext && bary_supported.fragment_shader_barycentric != 0;
+        // from each vertex's value (v_interp_mov of P10/P20). The feature as the report has it (`fragmentShaderBarycentric` of the
+        // extension, false where the extension is not offered; `DS_OFFER_WITHHOLD=fragment_barycentric` clears it).
+        let barycentric = offer.report.features.fragment_shader_barycentric;
         // The title interpolates packed 16-bit attributes itself from each vertex's value and
         // the barycentric registers: without the extension a geometry shader hands those pixel
         // stages each vertex's values and the barycentrics (`DS_BARY_GS=0`: none, every pixel

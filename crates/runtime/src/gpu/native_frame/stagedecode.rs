@@ -50,6 +50,9 @@ const ES_PGM_LO: u32 = sh_index(0x1a68);
 const ES_PGM_HI: u32 = ES_PGM_LO + 1;
 /// `mmSPI_SHADER_PGM_RSRC2_GS` 0x1a2b and `mmSPI_SHADER_USER_DATA_GS_0` 0x1a2c.
 const GS_RSRC2: u32 = sh_index(0x1a2b);
+/// `mmSPI_SHADER_PGM_RSRC1_GS` 0x1a2a and `mmSPI_SHADER_PGM_RSRC1_PS` 0x19aa (the register before each RSRC2): the stage's float mode.
+const GS_RSRC1: u32 = sh_index(0x1a2a);
+const PS_RSRC1: u32 = sh_index(0x19aa);
 const GS_USER_DATA: u32 = sh_index(0x1a2c);
 /// `mmSPI_SHADER_PGM_LO_PS` 0x19a8, `mmSPI_SHADER_PGM_HI_PS` 0x19a9, `mmSPI_SHADER_PGM_RSRC2_PS` 0x19ab,
 /// `mmSPI_SHADER_USER_DATA_PS_0` 0x19ac.
@@ -902,6 +905,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         out_semantics: Vec::new(),
         lane_identity: false,
         vertex_input_limit: None,
+        float_mode: None,
     }
 }
 
@@ -1361,6 +1365,7 @@ impl NativeStages {
         let mut spec = self.common_spec(StageKind::Vertex);
         spec.user_sgprs = user_count(rsrc2);
         spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
+        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)));
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
@@ -1376,6 +1381,7 @@ impl NativeStages {
         let mut spec = self.common_spec(StageKind::Fragment);
         spec.user_sgprs = user_count(rsrc2);
         spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
+        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);

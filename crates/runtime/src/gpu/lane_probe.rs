@@ -344,7 +344,7 @@ struct Lowering {
 /// (None: the driver's default). Returns each buffer's words after the run.
 unsafe fn run(ctx: &Ctx, g: &Guest, subgroup: Option<u32>) -> R<(Vec<Vec<u32>>, Lowering)> {
     let rsrc2 = 16 << 1 | g.lds_units << 15;
-    let cap = ComputeCapture::from_dispatch_registers(g.code, rsrc2, [64, 1, 1]).map_err(|e| e.to_string())?;
+    let cap = ComputeCapture::from_dispatch_registers(g.code, 0x402c_0000, rsrc2, [64, 1, 1]).map_err(|e| e.to_string())?;
     let regs = ComputeRegs::read(&cap.header).map_err(|e| e.to_string())?;
     let insts = rdna::decode_program(&cap.code).map_err(|e| e.0)?;
     let plan = rdna::analysis::analyze_opts(&insts, regs.user_sgprs() as u16, 0, false);

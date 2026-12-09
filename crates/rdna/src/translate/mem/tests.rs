@@ -313,6 +313,17 @@ fn mimg_a16_and_d16_are_translated_for_load_and_store_and_refused_elsewhere() {
             assert_ne!(spirv, plain, "{name} a16 {a16} d16 {d16}");
         }
     }
+    // The mip forms take the level as one more address component (16-bit with A16): the warnings of the 16-bit forms are those of
+    // the 32-bit form of the same opcode, none of them the refusal.
+    for name in ["image_load_mip", "image_store_mip"] {
+        let (plain_w, plain) = image_warnings(&mimg(name, 1, 0xF, false, false), NumClass::Float);
+        for (a16, d16) in [(true, false), (false, true), (true, true)] {
+            let (w, spirv) = image_warnings(&mimg(name, 1, 0xF, a16, d16), NumClass::Float);
+            assert_eq!(w, plain_w, "{name} a16 {a16} d16 {d16}");
+            assert!(!w.iter().any(|x| x.contains("image_a16_d16_unsupported")), "{name}: {w:?}");
+            assert_ne!(spirv, plain, "{name} a16 {a16} d16 {d16}");
+        }
+    }
     // D16 of integer images and of a partial dmask (components packed two to a VGPR).
     for class in [NumClass::Uint, NumClass::Sint] {
         let (w, _) = image_warnings(&mimg("image_load", 1, 0x7, true, true), class);

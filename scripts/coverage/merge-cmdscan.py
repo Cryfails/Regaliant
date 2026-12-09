@@ -77,6 +77,8 @@ def main():
     packets = collections.defaultdict(lambda: [0, set()])   # (op, field, value) -> [count, saves]
     regw = collections.defaultdict(lambda: [0, set()])      # (space, addr, value) -> ...
     regw_over = collections.defaultdict(lambda: [0, set()])
+    pairw = [0]                                              # writes through LOAD_*_REG pair tables (inside regw)
+    pairw_saves = set()
     inforce = collections.defaultdict(lambda: [0, 0, set()])  # (space, addr, value) -> draws, dispatches
     inforce_over = collections.defaultdict(lambda: [0, 0, set()])
     by_addr = collections.defaultdict(lambda: [0, set()])
@@ -105,6 +107,15 @@ def main():
             elif t == "W":
                 e = regw[(int(p[1]), int(p[2], 16), int(p[3], 16))]
                 e[0] += int(p[4]); e[1].add(save)
+            elif t == "PW":
+                # A write through a LOAD_*_REG pair table: a write like a SET write (zero rule, written count, seen).
+                e = regw[(int(p[1]), int(p[2], 16), int(p[3], 16))]
+                e[0] += int(p[4]); e[1].add(save)
+                pairw[0] += int(p[4]); pairw_saves.add(save)
+            elif t == "PWO":
+                e = regw_over[(int(p[1]), int(p[2], 16))]
+                e[0] += int(p[3]); e[1].add(save)
+                pairw[0] += int(p[3]); pairw_saves.add(save)
             elif t == "WO":
                 e = regw_over[(int(p[1]), int(p[2], 16))]
                 e[0] += int(p[3]); e[1].add(save)
@@ -158,8 +169,8 @@ def main():
     # packets.tsv
     names = {0x1000: "HEADER"}
     # In-force values. The frame-start register file the reader starts from is the old core's whole file, zero where
-    # nothing set a register, so a value of 0 in force proves nothing by itself: a zero is credited only when a SET packet of
-    # the same save wrote that register to 0 (what CLEAR_STATE leaves in a register is not stated by a primary source here, so a
+    # nothing set a register, so a value of 0 in force proves nothing by itself: a zero is credited only when a SET packet or a
+    # LOAD_*_REG pair table of the same save wrote that register to 0 (what CLEAR_STATE leaves in a register is not stated by a primary source here, so a
     # zero it implies is not credited). A non-zero value in force was set by a packet of this or an earlier frame (the seed) or is
     # one of the game's own Agc register defaults that CLEAR_STATE loads.
     zero_written = set((save, sp, ad) for (sp, ad, v), (n, sv_) in regw.items() if v == 0 for save in sv_)
@@ -296,12 +307,17 @@ def main():
     for (save, k), vs in xs.items():
         if k.startswith("map_problem:"):
             probs[k] += len(vs)
+    pt = collections.Counter()
+    for (save, k), vs in xs.items():
+        if k.startswith("pair_tables_"):
+            pt[k] += sum(int(v) for _, v in vs)
+    lines += ["", "Pair tables over all runs: " + (", ".join("%s %d" % kv for kv in sorted(pt.items())) or "none (runs of an older tool)")]
     lines += ["", "Map problems (blocks the save could not give): " + (", ".join("%s x%d" % kv for kv in sorted(probs.items())) or "none"), ""]
     lines += ["Field layouts: registers public/mesa-registers/gfx103.json (%d register types), descriptors public/mesa-rsrc/gfx10-rsrc.json. Packet fields: PAL pm4 headers, quoted in the tool's FIELDS table." % len(regtypes), ""]
     lines += ["Not read or not decided:",
-              "- A register value of 0 in force counts only when a SET packet of the same save wrote that register to 0, ; the old core's frame-start register file is zero where nothing set a register, so a seeded zero proves nothing (%d command-register credits dropped for that)." % dropped_zero,
+              "- A register value of 0 in force counts only when a SET packet or a LOAD_*_REG pair table of the same save wrote that register to 0; the old core's frame-start register file is zero where nothing set a register, so a seeded zero proves nothing (%d command-register credits dropped for that)." % dropped_zero,
               "- Packet scan reads buffers as saved: a packet a COND_EXEC would skip, or one behind a REWIND, is counted as written; words after a chained indirect buffer are not read (counted above).",
-              "- Register values loaded by LOAD_*_REG packets (title layout: pairs in memory) are counted only through the in-force table (value in force at draws and dispatches), not as writes.",
+              "- Register values loaded by LOAD_*_REG pair tables (title layout: pairs in memory) are writes (PW lines): each table is read from the frame-start memory of the save's file host, as the state walk's reader reads it, and every pair is counted like a SET write (zero rule, written count). A table not mapped, or on a page the CPU rewrote in this frame, is not credited (counts under X pair_tables_*). Pair writes counted: %d (saves %s)." % (pairw[0], sv(pairw_saves)),
               "- A resolved descriptor whose words are all zero is listed under not_read as `*_all_zero_words`: the stage decode places an all-zero descriptor for one a shader of the frame wrote (gpu-written, not resolvable on CPU) and a real all-zero descriptor is the same words.",
               "- Descriptor reads are per draw or dispatch and per resource the program reads (the stage decode of the native replay); a stage that failed to prepare is listed under not_read by its refusal name.",
               "- SET_SH_REG_OFFSET (indirect SH write), the vs/gs/hs/ls programs' descriptors (not decoded by the stage decode here) are named, not read."]

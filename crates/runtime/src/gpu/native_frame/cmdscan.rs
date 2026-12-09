@@ -281,6 +281,14 @@ pub(super) struct PacketScan {
     fields: HashMap<(u32, &'static str, u64), u64>,
     distinct: HashMap<(u32, &'static str), u32>,
     regs: BTreeMap<(u8, u32), RegStat>,
+    /// Register writes made through LOAD_*_REG pair tables (`Reader::load_pairs`): (space, byte address) -> values. Read from the
+    /// frame-start memory of `host` when one is set (`scan_frame`); the SET writes above stay apart.
+    pairs: BTreeMap<(u8, u32), RegStat>,
+    /// Pair tables read (`pair_tables`), not mapped (`pair_unmapped`), on a page the CPU rewrote in this frame (`pair_stale`, not credited).
+    pair_tables: u64,
+    pair_unmapped: u64,
+    pair_stale: u64,
+    host: Option<Arc<dyn Host>>,
     by_addr: BTreeMap<(&'static str, u8, u32), u64>,
     bad_class: BTreeMap<&'static str, u64>,
     pub(super) packets: u64,
@@ -321,6 +329,44 @@ impl PacketScan {
         } else {
             st.values.insert(value, 1);
         }
+    }
+
+    /// `n` {register dword offset, value} pairs read by `rd` (byte offset from the table start) as `Reader::load_pairs` reads them:
+    /// the offset is its low 16 bits, the register is the dword of the space.
+    fn record_pairs(&mut self, space: u8, n: u32, rd: &dyn Fn(u64) -> u32) {
+        let base = space_base(space);
+        for i in 0..u64::from(n) {
+            let (o, v) = (rd(8 * i), rd(8 * i + 4));
+            let st = self.pairs.entry((space, base + 4 * (o & 0xFFFF))).or_default();
+            if let Some(c) = st.values.get_mut(&v) {
+                *c += 1;
+            } else if st.values.len() as u32 >= DISTINCT_CAP {
+                st.overflow += 1;
+            } else {
+                st.values.insert(v, 1);
+            }
+        }
+    }
+
+    /// A LOAD_*_REG pair table: counted when this scan has a host to read it from. A table the reader would refuse (not mapped) is
+    /// counted apart; one on a page the CPU rewrote in this frame is read from the frame-start bytes by the state walk too, but its
+    /// pairs are not credited here (the bytes may be an earlier version).
+    fn pair_table(&mut self, space: u8, a: u64, n: u32) {
+        let Some(host) = self.host.clone() else { return };
+        if n == 0 {
+            return;
+        }
+        let bytes = 8 * u64::from(n);
+        if !host.mapped(a, bytes) {
+            self.pair_unmapped += 1;
+            return;
+        }
+        if host.frame_start_stale(a, bytes) {
+            self.pair_stale += 1;
+            return;
+        }
+        self.pair_tables += 1;
+        self.record_pairs(space, n, &|o| host.rd32(a + o));
     }
 
     fn by_addr_note(&mut self, kind: &'static str, a: u32) {
@@ -447,6 +493,16 @@ impl PacketScan {
                         self.reg_write(space, base + 4 * (first + k as u32), v);
                     }
                     self.rec(opcode, "values", (p.len() - 1) as u64);
+                }
+            }
+            op::LOAD_CONTEXT_REG_INDEX | op::LOAD_SH_REG_INDEX | op::LOAD_UCONFIG_REG => {
+                let space = match opcode {
+                    op::LOAD_CONTEXT_REG_INDEX => 0u8,
+                    op::LOAD_SH_REG_INDEX => 1,
+                    _ => 2,
+                };
+                if let (Some(lo), Some(hi), Some(n)) = (g(0), g(1), g(2)) {
+                    self.pair_table(space, super::effects::addr64(lo, hi), n);
                 }
             }
             op::WRITE_DATA => {
@@ -915,8 +971,8 @@ fn walk_records(records: &[trace::Record], host: Arc<dyn Host>, put: &dyn Fn(u64
 // One run and its text
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn scan_packets(records: &[trace::Record]) -> PacketScan {
-    let mut ps = PacketScan::default();
+pub(super) fn scan_packets(records: &[trace::Record], pair_host: Option<Arc<dyn Host>>) -> PacketScan {
+    let mut ps = PacketScan { host: pair_host, ..PacketScan::default() };
     for r in records {
         if r.kind == trace::KIND_SUBMISSION_BUFFER || r.kind == trace::KIND_INDIRECT_BUFFER {
             ps.scan_buffer(&r.words);
@@ -942,6 +998,20 @@ pub(super) fn packets_text(ps: &PacketScan, out: &mut String) {
             let _ = writeln!(out, "WO\t{s}\t{a:#x}\t{}", st.overflow);
         }
     }
+    // PW: register writes through LOAD_*_REG pair tables, same fields as W (a table is read when this run had a host).
+    for ((s, a), st) in &ps.pairs {
+        let mut vals: Vec<_> = st.values.iter().collect();
+        vals.sort();
+        for (v, n) in vals {
+            let _ = writeln!(out, "PW\t{s}\t{a:#x}\t{v:#x}\t{n}");
+        }
+        if st.overflow > 0 {
+            let _ = writeln!(out, "PWO\t{s}\t{a:#x}\t{}", st.overflow);
+        }
+    }
+    let _ = writeln!(out, "X\tpair_tables_read\t{}", ps.pair_tables);
+    let _ = writeln!(out, "X\tpair_tables_not_mapped\t{}", ps.pair_unmapped);
+    let _ = writeln!(out, "X\tpair_tables_on_cpu_rewritten_pages\t{}", ps.pair_stale);
     for ((k, s, a), n) in &ps.by_addr {
         let _ = writeln!(out, "A\t{k}\t{s}\t{a:#x}\t{n}");
     }
@@ -1004,13 +1074,16 @@ pub(super) fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
     // Walk 1: the packets of the raw trace file.
     let bytes = std::fs::read(save.trace_path(frame)).map_err(|e| format!("trace: {e}"))?;
     let raw = trace::parse(&bytes).map_err(|e| format!("trace: {e}"))?;
-    let ps = scan_packets(&raw);
+    // The pair tables of LOAD_*_REG packets are read from the frame-start memory of the file host (reset before the walk).
+    let host = Arc::new(FileHost::new(save.clone(), frame)?);
+    let (blocks, bytes_mapped, problems) = map_frame(&save, frame)?;
+    host.reset(frame)?;
+    let ps = scan_packets(&raw, Some(host.clone() as Arc<dyn Host>));
     packets_text(&ps, &mut out);
+    drop(ps);
     drop(raw);
     drop(bytes);
     // Walk 2: the native reader over the mapped blocks, as the census does it.
-    let host = Arc::new(FileHost::new(save.clone(), frame)?);
-    let (blocks, bytes_mapped, problems) = map_frame(&save, frame)?;
     let _ = writeln!(out, "X\tblocks_mapped\t{blocks}");
     let _ = writeln!(out, "X\tbytes_mapped\t{bytes_mapped}");
     for p in &problems {
@@ -1019,7 +1092,6 @@ pub(super) fn scan_frame(dir: &Path, frame: usize) -> Result<String, String> {
     }
     let shared = Arc::new(Mutex::new(Walk { stages: NativeStages::with_device(false, stagedecode::DeviceFacts::default()), st: StateScan::default(), tracks: HashMap::new(), headers: HashSet::new() }));
     let records = save.records(frame).map_err(|e| format!("trace: {e}"))?;
-    host.reset(frame)?;
     let mirror: Arc<dyn Host> = Arc::new(MirrorHost { inner: host.clone() });
     let h2 = host.clone();
     let seeds = save.regs(frame)?;
@@ -1083,6 +1155,21 @@ mod tests {
         assert_eq!(ps.regs[&(0, 0x28040)].values[&0xAAAA], 1);
         assert_eq!(ps.regs[&(0, 0x28044)].values[&0xBBBB], 1);
         assert_eq!(ps.regs[&(1, 0xB028)].values[&0x1234], 1);
+    }
+
+    /// A pair table is {offset, value} dwords: the offset is its low 16 bits, the register is that dword of the space; a value of 0 is a
+    /// write like any other, and the SET table stays apart.
+    #[test]
+    fn pair_table_writes_are_counted_with_zero_values() {
+        let table: Vec<u32> = vec![0x24A, 0, 0x10, 0xAAAA, 0x24A, 0, 0x1_0010, 0xBBBB];
+        let mut ps = PacketScan::default();
+        ps.record_pairs(2, 4, &|o| table[(o / 4) as usize]);
+        assert_eq!(ps.pairs[&(2, UC_BASE + 4 * 0x24A)].values[&0], 2);
+        assert_eq!(ps.pairs[&(2, UC_BASE + 4 * 0x10)].values.len(), 2, "bits above 15 of the offset are dropped, as the reader does");
+        assert!(ps.regs.is_empty(), "SET writes are a separate table");
+        // Without a host a LOAD packet counts nothing.
+        ps.scan_buffer(&[hdr(op::LOAD_UCONFIG_REG, 3), 0x1000, 0, 4]);
+        assert_eq!(ps.pair_tables + ps.pair_unmapped + ps.pair_stale, 0);
     }
 
     #[test]

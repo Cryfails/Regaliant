@@ -674,6 +674,12 @@ fn r5_resource_level_zero_is_counted_by_name_and_refuses_nothing() {
     assert_eq!(s.survey_texture(&with_level(with(6, 1 << 12), 0), false, ImageUses::default()), vec![name::TEXTURE_WORDS]);
     let n = named(&s);
     assert_eq!((n[name::NOTED_T_RESOURCE_LEVEL_0], n[name::NOTED_T_USES]), (4, 6));
+    // All of them were met outside a command (no `set_command` yet): one distinct command number, and the frame's text lists the commands.
+    assert_eq!(n[name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS], 1);
+    assert!(s.fill_notes().iter().any(|l| l.starts_with("t_resource_level_0 commands")));
+    s.set_command(77);
+    assert!(s.survey_texture(&zero, false, ImageUses::default()).is_empty());
+    assert_eq!(named(&s)[name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS], 2);
     // The decode is the same for both values (what the title's pictures rest on): `resource_level_bit_does_not_change_the_decode`.
     let (a, b) = (texture_spec(&one).unwrap(), texture_spec(&zero).unwrap());
     assert_eq!((a.format, a.dim, a.levels, a.layers, a.t.width, a.t.height), (b.format, b.dim, b.levels, b.layers, b.t.width, b.t.height));

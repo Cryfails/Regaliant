@@ -15,6 +15,10 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("tune::mark_touch", "the old front end's page-touch timing switch (a native translation has no marks by construction)"),
     ("DS_WRITE_MARKS", "the environment form of the old written-bit map switch"),
     ("marks_wanted", "the old stage preparation's marks decision (a native translation has none: its spec builders have no marks field to set)"),
+    ("scrub_batch", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("scrub_keys", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("scrub_at", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("scrub_gen", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
 ];
 
 /// The old core's stage preparation (`shaders::prepare_ngg`, `prepare_ps`, `prepare_compute`, which read the process's memory and

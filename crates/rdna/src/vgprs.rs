@@ -26,6 +26,10 @@ pub const DYNAMIC: &str = "vgpr_index_dynamic";
 
 struct Acc {
     extent: u32,
+    /// `vgpr_extent_bounded`: an M0-relative instruction is walked (its explicit D and S0 registers named) instead of refused.
+    allow_relative: bool,
+    /// An M0-relative instruction was walked.
+    relative: bool,
 }
 
 impl Acc {
@@ -45,11 +49,39 @@ impl Acc {
 
 /// The highest VGPR index the program names plus one (0 when it names none), or the refusal.
 pub fn vgpr_extent(code: &[Inst]) -> Result<u32, VgprRefusal> {
-    let mut acc = Acc { extent: 0 };
+    let mut acc = Acc { extent: 0, allow_relative: false, relative: false };
     for i in code {
         inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
     }
     Ok(acc.extent)
+}
+
+/// What `vgpr_extent_bounded` found: the highest VGPR the instructions name explicitly plus one, and whether the program has an
+/// M0-relative VGPR access (`v_movrel*`, `v_swaprel_b32`) whose reach no instruction bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    /// The explicit registers: for an M0-relative instruction its D and S0 fields (the base the offset M0 is added to).
+    pub fixed: u32,
+    /// An M0-relative access is in the program: its reach is `VGPR[base + M0]`, bounded only by the allocation (RDNA2 ISA 3.6.1:
+    /// out of the allocation a source reads VGPR0 and a destination is dropped).
+    pub relative: bool,
+}
+
+/// `vgpr_extent`, except that an M0-relative instruction is not refused: its explicit D and S0 registers (the bases, RDNA2 ISA 12.8
+/// "VGPR Indexing" table: `VGPR[D+M0]`, `VGPR[S0+M0]`) are named as for any VOP1 and `relative` is set. The caller bounds the
+/// relative reach by the allocation (it cannot be bounded by the instructions).
+pub fn vgpr_extent_bounded(code: &[Inst]) -> Result<Extent, VgprRefusal> {
+    let mut acc = Acc { extent: 0, allow_relative: true, relative: false };
+    for i in code {
+        inst_extent(i, &mut acc).map_err(|name| VgprRefusal { name, pc: i.pc })?;
+    }
+    Ok(Extent { fixed: acc.extent, relative: acc.relative })
+}
+
+/// `vgpr_extent_bounded` of program words (decoded with the crate's decoder).
+pub fn vgpr_extent_bounded_words(words: &[u32]) -> Result<Extent, VgprRefusal> {
+    let code = crate::decode_program(words).map_err(|_| VgprRefusal { name: "vgpr_decode_failed", pc: 0 })?;
+    vgpr_extent_bounded(&code)
 }
 
 /// `vgpr_extent` of program words (decoded with the crate's decoder).
@@ -255,7 +287,16 @@ fn valu_sig(i: &Inst, name: &str) -> Result<Sig, &'static str> {
 }
 
 fn valu(i: &Inst, name: &str, acc: &mut Acc) -> Result<(), &'static str> {
-    let s = valu_sig(i, name)?;
+    let s = if name.starts_with("v_movrel") || name == "v_swaprel_b32" {
+        // The explicit fields of the relative forms are one VGPR each (the base registers), RDNA2 ISA 12.8.
+        if !acc.allow_relative {
+            return Err(DYNAMIC);
+        }
+        acc.relative = true;
+        sig(Dv(1), Vc(1), Un, Un)
+    } else {
+        valu_sig(i, name)?
+    };
     let wide = matches!(s.dst, Dst::Vgpr(w) if w > 1) || s.src.iter().any(|x| matches!(x, Src::Vec(w) if *w > 1));
     // Destination VGPR (VOP1/VOP2/VOP3/VOP3P/VOP3-derived: `Inst::vdst`).
     if let Dst::Vgpr(w) = s.dst {

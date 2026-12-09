@@ -337,6 +337,9 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         },
         bindings,
         rsrc2: RSRC2,
+        rsrc1: RSRC1_BASELINE,
+        // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords in wave64, the smaller granule) is just enough.
+        vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
     }
 }
 
@@ -518,7 +521,7 @@ fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by
     assert!(c.recorded.lock().is_empty());
 }
 
-/// The value COMPUTE_PGM_RSRC1 holds at every dispatch of the saved frames: FLOAT_MODE 192, DX10_CLAMP 1, MEM_ORDERED 1, the rest 0.
+/// The value COMPUTE_PGM_RSRC1 holds at every dispatch of the saved frames, VGPRS aside: FLOAT_MODE 192, DX10_CLAMP 1, MEM_ORDERED 1, the rest 0.
 const RSRC1_BASELINE: u32 = (192 << 12) | (1 << 21) | (1 << 30);
 
 /// A consumer with a program of no bindings, for the rules about registers and bits (rows R11).
@@ -603,6 +606,19 @@ fn with_field(f: &Field, value: u32) -> (Parts, Regs) {
     (consumer(Some(p), Box::new(Resolves), 0), r)
 }
 
+/// `regs()` with one field of `f` set to `value`; the program's own RSRC1 follows it when `follows` (the dispatch then runs the mode the
+/// program was made for), else stays the saved frames' value.
+fn with_program_field(f: &Field, value: u32, follows: bool) -> (Parts, Regs) {
+    let mut r = regs();
+    let word = (r.get(f.space, f.index) & !f.mask()) | ((value << f.lo) & f.mask());
+    r.set(f.space, f.index, word);
+    let mut p = program(vec![]);
+    if follows {
+        p.rsrc1 = word;
+    }
+    (consumer(Some(p), Box::new(Resolves), 0), r)
+}
+
 #[test]
 fn cs_every_compute_register_field_follows_its_rule() {
     // Rows sh 211 to 289 and 718 to 768: every field of `FIELDS` with every class of value its rule names, through the consumer.
@@ -626,6 +642,47 @@ fn cs_every_compute_register_field_follows_its_rule() {
                     let (mut c, r) = with_field(f, v);
                     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNMODELED, address), "{} = {v:#x}", f.name);
                     assert!(c.recorded.lock().is_empty());
+                }
+            }
+            FieldRule::Program => {
+                // Rows sh 220, 221, 222, 224: the dispatch's field must equal the program's own. Every value of the field passes when the
+                // program holds it (the translation was made for it) and is refused `float_mode_differs_from_program` by name when
+                // the program holds the saved frames' value and the field differs.
+                let saved = (RSRC1_BASELINE & f.mask()) >> f.lo;
+                for v in 0..=top.min(255) {
+                    let (mut c, r) = with_program_field(f, v, true);
+                    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{} = {v:#x} in both", f.name);
+                    let (mut c, r) = with_program_field(f, v, false);
+                    let got = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+                    if v == saved {
+                        assert_eq!(got, Verdict::Done, "{} = {v:#x} saved value", f.name);
+                    } else {
+                        assert_eq!(got, Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, address), "{} = {v:#x}", f.name);
+                        assert!(c.recorded.lock().is_empty());
+                    }
+                }
+            }
+            FieldRule::VgprAlloc => {
+                // Row sh 229: the program fits the allocation (VGPRS + 1) * 4 (wave64) or * 8 (wave32) exactly at its extent and not one below.
+                for wave64 in [true, false] {
+                    let granule = if wave64 { 4 } else { 8 };
+                    for field in 0..=top {
+                        for need in [0, 1, (field + 1) * granule - 1, (field + 1) * granule, (field + 1) * granule + 1, 256] {
+                            let (mut c, r) = with_field(f, field);
+                            let mut p = program(vec![]);
+                            p.rsrc1 = r.get(Space::Sh, REG_RSRC1);
+                            p.vgprs = Ok(rdna::vgprs::Extent { fixed: need, relative: false });
+                            c.consumer.store = Arc::new(OneStore(Some(p)));
+                            let d = direct_packet([1, 1, 1], if wave64 { 0 } else { INITIATOR_W32 });
+                            let got = c.consumer.dispatch(&at(), &d, PROG, &r);
+                            if need <= (field + 1) * granule {
+                                assert_eq!(got, Verdict::Done, "VGPRS {field} wave64={wave64} extent {need}");
+                            } else {
+                                assert_eq!(got, Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, address), "VGPRS {field} wave64={wave64} extent {need}");
+                                assert!(c.recorded.lock().is_empty());
+                            }
+                        }
+                    }
                 }
             }
             FieldRule::AtMost(max) => {
@@ -657,6 +714,27 @@ fn cs_every_compute_register_field_follows_its_rule() {
 }
 
 #[test]
+fn cs_a_program_the_vgpr_pass_could_not_size_is_refused_by_the_passs_name_and_a_relative_one_is_bounded_by_the_allocation() {
+    // Row sh 229 and gap-0007: an M0-relative program (`Extent::relative`) passes on its explicit base registers, as any program does,
+    // and its reach past them is the allocation's; a program the pass could not size is refused by the pass's own name.
+    let run = |vgprs: Result<rdna::vgprs::Extent, &'static str>, field: u32| {
+        let mut p = program(vec![]);
+        p.vgprs = vgprs;
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE | field);
+        p.rsrc1 = r.get(Space::Sh, REG_RSRC1);
+        let mut c = consumer(Some(p), Box::new(Resolves), 0);
+        c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r)
+    };
+    let relative = |fixed| Ok(rdna::vgprs::Extent { fixed, relative: true });
+    assert_eq!(run(relative(8), 1), Verdict::Done, "bases v0..v7 inside (1 + 1) * 4 = 8");
+    assert_eq!(run(relative(9), 1), Verdict::SkipDetail(refusal::VGPR_BEYOND_ALLOCATION, 0xB848), "a base v8 is outside 8");
+    for name in ["vgpr_unknown_opcode", "vgpr_decode_failed", "vgpr_operand_past_v255", "vgpr_width_unlisted"] {
+        assert_eq!(run(Err(name), 63), Verdict::SkipDetail(name, 0xB848), "{name}");
+    }
+}
+
+#[test]
 fn cs_the_compute_register_table_names_each_row_once_and_the_baseline_passes() {
     // Where it must change nothing: the registers of the saved frames (RSRC1 baseline, every other field 0) pass, with the rows' fields
     // all named once. The row ids are the coverage list's notes [sh-NNNN].
@@ -666,21 +744,28 @@ fn cs_the_compute_register_table_names_each_row_once_and_the_baseline_passes() {
     // 101 fields; USER_ACCUM_0 to _3 share one row (sh-0275).
     assert_eq!(FIELDS.len(), 101);
     assert_eq!(rows.len(), 98);
-    assert_eq!(registers_refusal(&regs()), None);
+    let p = program(vec![]);
+    assert_eq!(registers_refusal(&regs(), &p, true), None);
     let mut r = Regs::new();
     r.set(Space::Sh, REG_RSRC2, RSRC2);
-    assert_eq!(registers_refusal(&r), Some((refusal::REG_FIELD_UNMODELED, 0xB848)), "an RSRC1 of 0 differs from the saved frames' mode");
+    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::FLOAT_MODE_DIFFERS, 0xB848)), "an RSRC1 of 0 differs from the program's own mode");
+    // Only MEM_ORDERED (bit 30, not a float field: still the saved frames' value) is left of the saved frames' mode: its own refusal.
+    let mut r = regs();
+    r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE & !(1 << 30));
+    let mut q = program(vec![]);
+    q.rsrc1 = RSRC1_BASELINE & !(1 << 30);
+    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::REG_FIELD_UNMODELED, 0xB848)));
     // Two fields wrong at once: the first in table order is the detail.
     let mut r = regs();
     r.set(Space::Sh, 0x20A, 1);
     r.set(Space::Sh, 0x22E, 1 << 31);
-    assert_eq!(registers_refusal(&r), Some((refusal::REG_FIELD_UNDEFINED, 0xB828)));
+    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB828)));
     // The register words of a GDS field, set in the UCONFIG space, are never looked at.
     let mut r = regs();
     for f in FIELDS.iter().filter(|f| f.space == Space::Uc) {
         r.set(Space::Uc, f.index, u32::MAX);
     }
-    assert_eq!(registers_refusal(&r), None);
+    assert_eq!(registers_refusal(&r, &p, true), None);
 }
 
 #[test]
@@ -1662,7 +1747,7 @@ mod seam_consumer {
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Skip(refusal::SHADER_EN_CLEAR));
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, 0x212, 0);
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNMODELED, 0xB848));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, 0xB848));
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, 0x20A, 1);
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB828));

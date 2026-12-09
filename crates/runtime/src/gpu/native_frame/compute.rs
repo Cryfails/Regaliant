@@ -39,6 +39,7 @@ use std::sync::Arc;
 pub const REG_PGM_LO: u32 = 0x20C;
 pub const REG_START_X: u32 = 0x204;
 pub const REG_NUM_THREAD_X: u32 = 0x207;
+pub const REG_RSRC1: u32 = 0x212;
 pub const REG_RSRC2: u32 = 0x213;
 pub const REG_USER_DATA: u32 = 0x240;
 /// The most user-data dwords a compute program takes.
@@ -81,6 +82,13 @@ pub enum FieldRule {
     Unmodeled(u32),
     /// A source defines the values up to this one; a larger value is refused `cs_reg_field_undefined`.
     AtMost(u32),
+    /// The expected value is the bound program's own record: the same field of the COMPUTE_PGM_RSRC1 in the program's object header
+    /// (`CsProgram::rsrc1`), which the translation was made from (`Spec::float_mode`). A dispatch whose field differs is refused
+    /// `float_mode_differs_from_program`.
+    Program,
+    /// COMPUTE_PGM_RSRC1.VGPRS, the allocation in granules: the program's highest named VGPR (`CsProgram::vgprs`, `rdna::vgprs`) must fit
+    /// the allocation under both granule readings, else `vgpr_beyond_allocation` (`vgpr_fit`).
+    VgprAlloc,
     /// No value of the field can reach the result of a dispatch that runs (the `why` gives the source and the code that proves it);
     /// the field is never read.
     NoEffect,
@@ -118,7 +126,7 @@ impl Field {
 }
 
 const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
-const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.2 (round and denorm modes, dx10_clamp initialised from COMPUTE_PGM_RSRC1); translate/ declares no float-controls execution mode and sets no mode from RSRC1";
+const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.1 Table 6 (round and denorm modes, dx10_clamp initialised from the stage RSRC1); Mesa gfx103.json for the fields' bits; the translation is made from the program's own header RSRC1 (translate/floatmode.rs, Spec::float_mode), so the dispatch's fields must equal the program's (Program rule)";
 const SRC_GDS: &str = "RDNA2 ISA: GDS is reached only by DS instructions with the GDS bit, DS_GWS_* and DS_ORDERED_COUNT; the store refuses every program that has one (direct/store/compute.rs binding_refusal: BindingKind::Gds is `compute_binding_unsupported:gds`, translate/mod.rs layout_fixed_unsupported:gds), so no dispatch that runs reads a GDS register";
 
 macro_rules! fld {
@@ -135,15 +143,15 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0212", "COMPUTE_PERFCOUNT_ENABLE.PERFCOUNT_ENABLE", Sh, 0x20B, 0, 1, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::Undefined, SRC_NAME),
     fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::Open, "left: the allocation bounds the VGPRs a program may name (RDNA2 ISA 3.6.1: a source VGPR out of range reads VGPR0, a destination is dropped); no analysis here gives a program's highest VGPR, so the value is not checked (see the round report)"),
+    fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translator keeps all 256), RDNA1 ISA 3.6.4 (4 and 8 dwords) and RDNA2 ISA 3.6.4 (8 and 16): the program fits only when its highest VGPR is inside the allocation under the smaller granule, which is inside under the larger one too"),
     fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
     fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Unmodeled(192), SRC_MODE),
+    fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Program, SRC_MODE),
     fld!("sh-0227", "COMPUTE_PGM_RSRC1.PRIV", Sh, 0x212, 20, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0220", "COMPUTE_PGM_RSRC1.DX10_CLAMP", Sh, 0x212, 21, 1, FieldRule::Unmodeled(1), SRC_MODE),
-    fld!("sh-0224", "COMPUTE_PGM_RSRC1.IEEE_MODE", Sh, 0x212, 23, 1, FieldRule::Unmodeled(0), SRC_MODE),
+    fld!("sh-0220", "COMPUTE_PGM_RSRC1.DX10_CLAMP", Sh, 0x212, 21, 1, FieldRule::Program, SRC_MODE),
+    fld!("sh-0224", "COMPUTE_PGM_RSRC1.IEEE_MODE", Sh, 0x212, 23, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0222", "COMPUTE_PGM_RSRC1.FP16_OVFL", Sh, 0x212, 26, 1, FieldRule::Unmodeled(0), SRC_MODE),
+    fld!("sh-0222", "COMPUTE_PGM_RSRC1.FP16_OVFL", Sh, 0x212, 26, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0230", "COMPUTE_PGM_RSRC1.WGP_MODE", Sh, 0x212, 29, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 10.3 (LDS modes and allocation: CU vs WGP mode: the waves of a workgroup may span both CUs of a WGP and the LDS is allocated by mode); nothing here models the WGP mode"),
     fld!("sh-0225", "COMPUTE_PGM_RSRC1.MEM_ORDERED", Sh, 0x212, 30, 1, FieldRule::Unmodeled(1), SRC_NAME),
     fld!("sh-0223", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", Sh, 0x212, 31, 1, FieldRule::Undefined, SRC_NAME),
@@ -243,18 +251,30 @@ struct Checks {
     exact: Vec<(u32, u32, u32)>,
     /// (SH index, shift, mask, largest value).
     at_most: Vec<(u32, u32, u32, u32)>,
+    /// The bits of COMPUTE_PGM_RSRC1 that must equal the bound program's own (`FieldRule::Program`).
+    program_mask: u32,
+    /// COMPUTE_PGM_RSRC1.VGPRS: the field's mask (`FieldRule::VgprAlloc`).
+    vgpr_mask: u32,
 }
 
 fn checks() -> &'static Checks {
     static CHECKS: std::sync::OnceLock<Checks> = std::sync::OnceLock::new();
     CHECKS.get_or_init(|| {
         let mut zero: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new() };
+        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0 };
         for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
             match f.rule {
                 FieldRule::Undefined => *zero.entry(f.index).or_insert(0) |= f.mask(),
                 FieldRule::Unmodeled(v) => c.exact.push((f.index, f.mask(), v << f.lo)),
                 FieldRule::AtMost(m) => c.at_most.push((f.index, f.lo, f.mask() >> f.lo, m)),
+                FieldRule::Program => {
+                    assert_eq!(f.index, REG_RSRC1, "the program record holds RSRC1 only");
+                    c.program_mask |= f.mask();
+                }
+                FieldRule::VgprAlloc => {
+                    assert_eq!((f.index, f.lo), (REG_RSRC1, 0), "the allocation is RSRC1[5:0]");
+                    c.vgpr_mask |= f.mask();
+                }
                 FieldRule::Acted | FieldRule::NoEffect | FieldRule::Open => {}
             }
         }
@@ -264,10 +284,13 @@ fn checks() -> &'static Checks {
 }
 
 /// The first field of the compute registers in force that holds a value its rule refuses: the refusal name and the register's byte
-/// address (the detail). Cost per dispatch: one read, one mask and one or per register of the rules (about 25 registers, no allocation,
-/// no branch until the end); the field lookup that names the offender runs only for a refused dispatch.
-pub fn registers_refusal(regs: &Regs) -> Option<(&'static str, u32)> {
+/// address (the detail). `prog` is the bound program's record (its header's RSRC1 and its VGPR extent), `wave64` the dispatch's wave
+/// size. Cost per dispatch: one read, one mask and one or per register of the rules (about 25 registers, no allocation, no branch until
+/// the end), plus for RSRC1 one xor against the program's own value and one multiply-compare for the VGPR allocation; the field lookup
+/// that names the offender runs only for a refused dispatch.
+pub fn registers_refusal(regs: &Regs, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
     let c = checks();
+    let rsrc1 = regs.get(Space::Sh, REG_RSRC1);
     let mut bad = 0u32;
     for &(i, mask) in &c.zero {
         bad |= regs.get(Space::Sh, i) & mask;
@@ -278,8 +301,9 @@ pub fn registers_refusal(regs: &Regs) -> Option<(&'static str, u32)> {
     for &(i, lo, mask, max) in &c.at_most {
         bad |= u32::from(((regs.get(Space::Sh, i) >> lo) & mask) > max);
     }
+    bad |= (rsrc1 ^ prog.rsrc1) & c.program_mask;
     if bad == 0 {
-        return None;
+        return vgpr_refusal(rsrc1 & c.vgpr_mask, prog, wave64);
     }
     FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
         let v = regs.get(Space::Sh, f.index);
@@ -288,9 +312,29 @@ pub fn registers_refusal(regs: &Regs) -> Option<(&'static str, u32)> {
             FieldRule::Undefined if field != 0 => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
             FieldRule::AtMost(m) if field > m => Some((refusal::REG_FIELD_UNDEFINED, f.address())),
             FieldRule::Unmodeled(want) if field != want => Some((refusal::REG_FIELD_UNMODELED, f.address())),
+            FieldRule::Program if (rsrc1 ^ prog.rsrc1) & f.mask() != 0 => Some((refusal::FLOAT_MODE_DIFFERS, f.address())),
             _ => None,
         }
     })
+}
+
+/// The VGPR allocation rule (`FieldRule::VgprAlloc`): the allocation is `(VGPRS + 1)` granules (LLVM AMDGPUUsage GFX10-GFX12:
+/// `max(0, ceil(vgprs_used / g) - 1)`), the granule `g` 4 dwords for wave64 and 8 for wave32; the RDNA2 ISA guide (3.6.4) prints twice
+/// that (8, 16) and the RDNA1 guide the same as LLVM. A program passes only when its highest VGPR plus one fits under the smaller
+/// granule, so it fits under either reading; else `vgpr_beyond_allocation` (nothing here models the hardware's answer for a register
+/// outside the allocation, ISA 3.6.1). A program whose extent could not be sized is refused by the pass's own name. A program with an
+/// M0-relative access (`Extent::relative`) has its explicit base registers checked the same way; the reach past the base is bounded by
+/// the allocation and by nothing the instructions name (see `CsProgram::vgprs`).
+fn vgpr_refusal(vgprs_field: u32, prog: &CsProgram, wave64: bool) -> Option<(&'static str, u32)> {
+    let need = match prog.vgprs {
+        Ok(e) => e.fixed,
+        Err(name) => return Some((name, 0xB848)),
+    };
+    let granule = if wave64 { 4 } else { 8 };
+    if need > (vgprs_field + 1) * granule {
+        return Some((refusal::VGPR_BEYOND_ALLOCATION, 0xB848));
+    }
+    None
 }
 
 /// The dispatch initiator's own refusal: a bit no source defines (`INITIATOR_BITS_UNKNOWN`, the bits as the detail) or COMPUTE_SHADER_EN clear.
@@ -318,6 +362,13 @@ pub mod refusal {
     /// models (`FieldRule::Unmodeled`), holds a value other than the one every dispatch of the saved frames carries. Detail: the
     /// register's byte address.
     pub const REG_FIELD_UNMODELED: &str = "cs_reg_field_unmodeled";
+    /// A float-mode field of COMPUTE_PGM_RSRC1 (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL) in force differs from the same field of the
+    /// bound program's own header: the program was translated for its own mode (`Spec::float_mode`), not the one in force. Detail: the
+    /// register's byte address.
+    pub const FLOAT_MODE_DIFFERS: &str = "float_mode_differs_from_program";
+    /// The program names a VGPR outside the allocation COMPUTE_PGM_RSRC1.VGPRS gives it (under the smaller of the two granule readings,
+    /// `vgpr_refusal`). Detail: the register's byte address.
+    pub const VGPR_BEYOND_ALLOCATION: &str = "vgpr_beyond_allocation";
 
     /// The program address is not a registered shader object.
     pub const PGM_UNREGISTERED: &str = "cs_pgm_unregistered";
@@ -1002,6 +1053,16 @@ pub struct CsProgram {
     pub bindings: Vec<CsBinding>,
     /// COMPUTE_PGM_RSRC2 of the header (its user-SGPR count is bits 1 to 5).
     pub rsrc2: u32,
+    /// COMPUTE_PGM_RSRC1 of the header: the program's own float mode (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL), which its
+    /// translation was made from. The dispatch's fields must equal it (`FieldRule::Program`).
+    pub rsrc1: u32,
+    /// The program's highest named VGPR plus one, from its stored code (`rdna::vgprs::vgpr_extent_bounded`, made once at store load),
+    /// or the name the pass refused it by. For a program with an M0-relative VGPR access (`Extent::relative`, v_movrels_b32 and the like)
+    /// `fixed` holds the explicit base registers only; the register the offset reaches is bounded by the allocation, not by the code.
+    /// The translation keeps all 256 VGPRs in an array and wraps the index at 256 (translate/alu.rs v_movrel*, translate/mod.rs relative
+    /// register file), so it equals the hardware only while the index stays inside the allocation (RDNA2 ISA 3.6.1: outside it a source
+    /// reads VGPR0 and a destination is dropped): the bound is exact for in-allocation indices and not proven for others.
+    pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
 }
 
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
@@ -1217,7 +1278,7 @@ impl ComputeConsumer {
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Verdict::Skip(refusal::REGS_DIFFER_HEADER));
         }
-        if let Some((n, a)) = registers_refusal(regs) {
+        if let Some((n, a)) = registers_refusal(regs, &prog, wave64) {
             return Err(Verdict::SkipDetail(n, a));
         }
         let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;
@@ -2273,7 +2334,7 @@ impl SeamCompute {
         if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
             return Err(Why::new(refusal::REGS_DIFFER_HEADER));
         }
-        if let Some((n, a)) = registers_refusal(regs) {
+        if let Some((n, a)) = registers_refusal(regs, &prog, wave64) {
             return Err(Why { detail: Some(a), ..Why::new(n) });
         }
         let user_sgprs = (prog.rsrc2 >> 1) & 0x1F;

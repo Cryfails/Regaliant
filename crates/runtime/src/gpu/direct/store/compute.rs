@@ -945,6 +945,10 @@ use contract::{BindKind, ComputeId, ComputeObject, ComputeSlotSource, ComputeSlo
 #[derive(Clone, Debug)]
 pub(crate) struct Facts {
     pub program_id: u64,
+    /// COMPUTE_PGM_RSRC1 of the header: the float mode the program was translated for (`CsProgram::rsrc1`).
+    pub rsrc1: u32,
+    /// The program's highest named VGPR plus one, made once from the stored code when the program is added (`CsProgram::vgprs`).
+    pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
     pub rsrc2: u32,
     pub local_size: [u32; 3],
     pub bindings: Vec<CsBinding>,
@@ -972,7 +976,7 @@ impl Facts {
     /// nowhere else a lookup reads: a saved header holds relocated words (the shared store's `K` hashes them), so
     /// one program recorded by two captures has two ids. A difference in any field read here stays ambiguous.
     fn same_program(&self, other: &Facts) -> bool {
-        self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
+        self.rsrc1 == other.rsrc1 && self.vgprs == other.vgprs && self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
             && self.bindings == other.bindings && self.modifier == other.modifier
             && self.from_registers == other.from_registers && self.push == other.push && self.sgpr_pc == other.sgpr_pc
             && self.layout == other.layout && self.watchdog == other.watchdog
@@ -1022,6 +1026,8 @@ impl ComputeIndex {
         let cs = std::num::NonZeroU64::new(program.cs.code_hash).ok_or("zero content hash")?;
         let facts = Facts {
             program_id: program.id(),
+            rsrc1: regs.rsrc1,
+            vgprs: rdna::vgprs::vgpr_extent_bounded_words(&program.cs.code).map_err(|r| r.name),
             rsrc2: regs.rsrc2,
             local_size: spec.cs_local_size,
             bindings: resources.iter().map(|r| CsBinding { res: r.res, kind: r.kind, writes: r.writes }).collect(),
@@ -1134,7 +1140,7 @@ impl ComputeIndex {
 impl ComputeIndex {
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2 })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
@@ -1531,6 +1537,37 @@ mod tests {
         let (index, census) = load_index(&store).unwrap();
         assert_eq!((index.len(), census.refused.get("compute_record_unreadable")), (1, Some(&1)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stored program's facts carry what a dispatch is checked against (`CsProgram::rsrc1`, `CsProgram::vgprs`): the header's own
+    /// COMPUTE_PGM_RSRC1 and the highest VGPR its stored code names, made when the program is added.
+    #[test]
+    fn a_stored_programs_facts_hold_its_header_rsrc1_and_the_highest_vgpr_its_code_names() {
+        const END: u32 = 0xBF81_0000;
+        // v_mov_b32 v9, v2 (VOP1 op 1) and v_movrels_b32 v5, v7 (VOP1 op 67: the relative form names its bases).
+        let mov = 0x7E00_0000 | 9 << 17 | 1 << 9 | (256 + 2);
+        let movrels = 0x7E00_0000 | 5 << 17 | 67 << 9 | (256 + 7);
+        let facts_of = |rsrc1: u32, code: &[u32]| {
+            let mut pairs = regs(rsrc2(2, 0), [64, 1, 1]);
+            pairs.iter_mut().find(|(r, _)| *r == REG_RSRC1).unwrap().1 = rsrc1;
+            let cap = ComputeCapture::new(header(&pairs), code, 0x12).unwrap();
+            let lowered = lower(&cap, true, None).ok().unwrap_or_else(|| panic!("lowers"));
+            let mut index = ComputeIndex::new();
+            index.insert(&lowered.program, &lowered.resources).unwrap();
+            let id = ComputeId { cs: std::num::NonZeroU64::new(cap.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+            index.facts(&id).unwrap().clone()
+        };
+        let plain = facts_of(0x402c_0145, &[mov, END]);
+        assert_eq!((plain.rsrc1, plain.vgprs), (0x402c_0145, Ok(rdna::vgprs::Extent { fixed: 10, relative: false })));
+        // The header's own value, not a constant: another RSRC1 is another record of the same code.
+        let other = facts_of(0x402c_0000, &[mov, END]);
+        assert_eq!(other.rsrc1, 0x402c_0000);
+        assert!(!plain.same_program(&other), "the float mode and allocation are part of the program");
+        // The control: no instruction names a VGPR.
+        assert_eq!(facts_of(0x402c_0000, &[END]).vgprs, Ok(rdna::vgprs::Extent { fixed: 0, relative: false }));
+        // An M0-relative access is bounded by the allocation, its bases are named.
+        let relative = facts_of(0x402c_0145, &[movrels, END]);
+        assert_eq!(relative.vgprs, Ok(rdna::vgprs::Extent { fixed: 8, relative: true }));
     }
 
     #[test]

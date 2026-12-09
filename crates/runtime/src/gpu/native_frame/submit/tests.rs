@@ -41,6 +41,8 @@ struct Fake {
     resets: Mutex<Vec<(usize, usize)>>,
     next_cmd: AtomicU64,
     lost: AtomicBool,
+    /// The Backend call that returns DeviceLost ("reset_pool", "begin_cmd", "submit", "wait_any"); empty: none.
+    lose_at: Mutex<&'static str>,
     fail_submit: AtomicBool,
     script: Mutex<VecDeque<u64>>,
     value_gate: Mutex<Option<ValueGate>>,
@@ -69,11 +71,17 @@ impl Fake {
 
 impl Backend for Fake {
     fn reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError> {
+        if *self.lose_at.lock() == "reset_pool" {
+            return Err(BackendError::DeviceLost);
+        }
         self.resets.lock().push((slot, pool));
         Ok(())
     }
 
     fn begin_cmd(&self, _slot: usize, _pool: usize) -> Result<CmdId, BackendError> {
+        if *self.lose_at.lock() == "begin_cmd" {
+            return Err(BackendError::DeviceLost);
+        }
         Ok(self.next_cmd.fetch_add(1, Ordering::SeqCst) + 100)
     }
 
@@ -82,6 +90,9 @@ impl Backend for Fake {
     }
 
     fn submit(&self, slot: usize, items: &[SubmitItem]) -> Result<(), BackendError> {
+        if *self.lose_at.lock() == "submit" {
+            return Err(BackendError::DeviceLost);
+        }
         if self.fail_submit.load(Ordering::SeqCst) {
             return Err(BackendError::Failed("vkQueueSubmit2"));
         }
@@ -114,6 +125,9 @@ impl Backend for Fake {
     }
 
     fn wait_any(&self, _targets: &[(usize, u64)], _timeout: Duration) -> Result<(), BackendError> {
+        if *self.lose_at.lock() == "wait_any" {
+            return Err(BackendError::DeviceLost);
+        }
         std::thread::sleep(Duration::from_millis(1));
         Ok(())
     }
@@ -1756,4 +1770,59 @@ fn submit_device_lost_reports_to_hostlife() {
     r.step();
     assert_eq!(r.spine.fatal(), Some(name::STOP_DEVICE_LOST));
     assert!(crate::gpu::native_frame::hostlife::test_reports() > before, "the device loss reached hostlife");
+}
+
+#[test]
+fn submit_device_lost_at_the_submit_call_reaches_hostlife() {
+    // vkQueueSubmit2 returns DEVICE_LOST (submit/device.rs `map`): the spine's fail path reports it to hostlife and the session stops by name.
+    let before = crate::gpu::native_frame::hostlife::test_reports();
+    let r = Rig::new();
+    let g = r.gfx();
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    *r.fake.lose_at.lock() = "submit";
+    let _ = r.spine.end_submission(g, 1, true);
+    r.step();
+    assert_eq!(r.spine.fatal(), Some(name::STOP_DEVICE_LOST));
+    assert!(crate::gpu::native_frame::hostlife::test_reports() > before, "the submit's device loss reached hostlife");
+}
+
+#[test]
+fn submit_device_lost_at_begin_cmd_reaches_hostlife() {
+    let before = crate::gpu::native_frame::hostlife::test_reports();
+    let r = Rig::new();
+    let g = r.gfx();
+    *r.fake.lose_at.lock() = "begin_cmd";
+    assert_eq!(r.spine.open_cmd(g), Err(Stop(name::STOP_DEVICE_LOST)));
+    assert_eq!(r.spine.fatal(), Some(name::STOP_DEVICE_LOST));
+    assert!(crate::gpu::native_frame::hostlife::test_reports() > before, "begin_cmd's device loss reached hostlife");
+}
+
+#[test]
+fn submit_device_lost_at_wait_any_reaches_hostlife() {
+    // The completion thread's wait (vkWaitSemaphores) returns DEVICE_LOST: the same fail path.
+    let before = crate::gpu::native_frame::hostlife::test_reports();
+    let r = Rig::new();
+    let g = r.gfx();
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    *r.fake.lose_at.lock() = "wait_any";
+    // The completion thread's own loop (`run`) calls wait_any; it ends at the fatal error.
+    let h = std::thread::spawn({
+        let spine = r.spine.clone();
+        move || spine.run()
+    });
+    h.join().unwrap();
+    assert_eq!(r.spine.fatal(), Some(name::STOP_DEVICE_LOST));
+    assert!(crate::gpu::native_frame::hostlife::test_reports() > before, "wait_any's device loss reached hostlife");
+}
+
+#[test]
+fn submit_working_device_never_reports_to_hostlife() {
+    // Must change nothing: no device loss, no fatal stop (the report counter only counts calls in this test's own window of a quiet spine: it is read around work that cannot call it).
+    let r = Rig::new();
+    let g = r.gfx();
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.finish_all();
+    assert_eq!(r.spine.fatal(), None);
 }

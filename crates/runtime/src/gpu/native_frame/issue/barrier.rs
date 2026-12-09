@@ -20,6 +20,17 @@ use std::sync::Arc;
 /// is one, and a default build does not cap loops.
 const DEVICE_LOST: &str = super::super::submit::name::STOP_DEVICE_LOST;
 
+/// The stop name of a failed `vkQueueSubmit2` of `submit_wait` (`c.submit` reports the result as text): a lost device
+/// is reported to `hostlife` (Vulkan spec VK_ERROR_DEVICE_LOST: the logical device is lost, every later call may return it).
+pub(crate) fn submit_stop(e: &str, report: impl FnOnce(&str) -> bool) -> &'static str {
+    super::super::hostlife::stop_when_lost(e.contains("ERROR_DEVICE_LOST"), "vkQueueSubmit2 (recorder)", report, DEVICE_LOST, "vk_submit_failed")
+}
+
+/// The stop name of a failed `vkWaitForFences` of `submit_wait`: the same rule for the fence wait.
+pub(crate) fn wait_stop(e: vk::Result, report: impl FnOnce(&str) -> bool) -> &'static str {
+    super::super::hostlife::stop_when_lost(e == vk::Result::ERROR_DEVICE_LOST, "vkWaitForFences (recorder)", report, DEVICE_LOST, "vk_wait_failed")
+}
+
 // ---------------------------------------------------------------------------------------------
 // Hazards (pure)
 // ---------------------------------------------------------------------------------------------
@@ -483,14 +494,14 @@ impl VkRecorder {
             }
             if let Err(e) = c.submit(self.cmd, &[], &[], self.fence) {
                 crate::error!("native issue: submit: {e}");
-                return Err(if e.contains("ERROR_DEVICE_LOST") { DEVICE_LOST } else { "vk_submit_failed" });
+                return Err(submit_stop(&e, super::super::hostlife::device_lost));
             }
             self.submits += 1;
             self.submitted = true;
             if let Err(e) = c.device.wait_for_fences(&[self.fence], true, 120_000_000_000) {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
-                return Err(if e == vk::Result::ERROR_DEVICE_LOST { DEVICE_LOST } else { "vk_wait_failed" });
+                return Err(wait_stop(e, super::super::hostlife::device_lost));
             }
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();

@@ -179,3 +179,29 @@ impl Backend for VkBackend {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_map_lost_is_device_lost_every_other_result_is_failed() {
+        // Vulkan spec: VK_ERROR_DEVICE_LOST is the lost logical device (every later call may return it); the spine's `fail` reports it to hostlife.
+        assert_eq!(map(vk::Result::ERROR_DEVICE_LOST, "x"), BackendError::DeviceLost);
+        for r in [vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_INITIALIZATION_FAILED, vk::Result::ERROR_UNKNOWN, vk::Result::TIMEOUT, vk::Result::NOT_READY] {
+            assert_eq!(map(r, "x"), BackendError::Failed("x"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn device_every_vulkan_result_of_the_backend_goes_through_map() {
+        // The backend's calls that can return a Vulkan result all end in `map` (so DeviceLost reaches `Spine::fail`): none returns a raw result to its caller.
+        let src = include_str!("device.rs");
+        let body = &src[src.find("impl Backend for VkBackend").unwrap()..src.find("#[cfg(test)]").unwrap()];
+        for call in ["reset_command_pool", "allocate_command_buffers", "begin_command_buffer", "end_command_buffer", "get_semaphore_counter_value", "wait_semaphores", "queue_submit2"] {
+            let at = body.find(call).unwrap_or_else(|| panic!("{call}"));
+            let line = body[at..].lines().find(|l| l.contains("map(") ).unwrap_or_else(|| panic!("{call} has no map"));
+            assert!(line.contains("map(e, \"") || line.contains("map(e,"), "{call}: {line}");
+        }
+    }
+}

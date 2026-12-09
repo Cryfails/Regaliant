@@ -129,3 +129,75 @@ fn hostlife_sources_are_wired() {
     let fail = &submit[submit.find("fn fail(&self").unwrap()..submit.find("fn fail_stop").unwrap()];
     assert!(fail.contains("if e == BackendError::DeviceLost") && fail.contains("hostlife::device_lost(what)"), "{fail}");
 }
+
+use super::issue::barrier::{submit_stop, wait_stop};
+
+/// The recorder's `submit_wait` on a fake device: `submit_err` is the text `c.submit` returns, `wait_err` the fence wait's result.
+/// Returns the stop names of both paths. Each reports to the same made-up flag and sink (what `hostlife::device_lost` does for the process).
+fn fake_submit_wait(lost: &AtomicBool, sink: &Rec, submit_err: Option<&str>, wait_err: Option<ash::vk::Result>) -> (Option<&'static str>, Option<&'static str>) {
+    let rep = |w: &str| report_device_lost(lost, sink, w);
+    (submit_err.map(|e| submit_stop(e, rep)), wait_err.map(|e| wait_stop(e, rep)))
+}
+
+#[test]
+fn hostlife_barrier_submit_device_lost_sets_the_flag_and_ends_once() {
+    let lost = AtomicBool::new(false);
+    let sink = Rec::default();
+    let (s, _) = fake_submit_wait(&lost, &sink, Some("ERROR_DEVICE_LOST"), None);
+    assert_eq!(s, Some("device_lost"));
+    assert!(lost.load(Ordering::SeqCst) && !free_allowed_by(&lost));
+    assert_eq!(sink.ends.lock().len(), 1);
+    assert_eq!(sink.ends.lock()[0].0, crate::EXIT_DEVICE_LOST);
+    assert_eq!(sink.kept.lock().len(), 1);
+    assert_eq!(sink.logs.lock().len(), 1);
+}
+
+#[test]
+fn hostlife_barrier_fence_wait_device_lost_sets_the_flag_and_ends_once() {
+    let lost = AtomicBool::new(false);
+    let sink = Rec::default();
+    let (_, w) = fake_submit_wait(&lost, &sink, None, Some(ash::vk::Result::ERROR_DEVICE_LOST));
+    assert_eq!(w, Some("device_lost"));
+    assert!(lost.load(Ordering::SeqCst));
+    assert_eq!(sink.ends.lock().len(), 1);
+    assert_eq!(sink.ends.lock()[0], (crate::EXIT_DEVICE_LOST, "the GPU device was lost".to_string(), DEVICE_LOST_DELAY));
+}
+
+#[test]
+fn hostlife_two_paths_reporting_give_one_exit() {
+    // The barrier's submit, its fence wait and the spine (here: a direct report, as `Spine::fail` calls) all see the loss: one exit.
+    let lost = AtomicBool::new(false);
+    let sink = Rec::default();
+    let (s, w) = fake_submit_wait(&lost, &sink, Some("vk error: ERROR_DEVICE_LOST"), Some(ash::vk::Result::ERROR_DEVICE_LOST));
+    assert_eq!((s, w), (Some("device_lost"), Some("device_lost")));
+    assert!(!report_device_lost(&lost, &sink, "spine"), "a third path adds nothing");
+    assert_eq!(sink.ends.lock().len(), 1);
+    assert_eq!(sink.kept.lock().len(), 1);
+    assert_eq!(sink.logs.lock().len(), 1);
+}
+
+#[test]
+fn hostlife_barrier_other_errors_keep_their_names_and_call_nothing() {
+    // Must change nothing: every other Vulkan result keeps its old stop name and never reaches the sink or the flag.
+    let lost = AtomicBool::new(false);
+    let sink = Rec::default();
+    for text in ["ERROR_OUT_OF_HOST_MEMORY", "ERROR_OUT_OF_DEVICE_MEMORY", "ERROR_UNKNOWN", ""] {
+        assert_eq!(submit_stop(text, |w| report_device_lost(&lost, &sink, w)), "vk_submit_failed", "{text}");
+    }
+    for r in [ash::vk::Result::TIMEOUT, ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY, ash::vk::Result::ERROR_UNKNOWN, ash::vk::Result::NOT_READY] {
+        assert_eq!(wait_stop(r, |w| report_device_lost(&lost, &sink, w)), "vk_wait_failed", "{r:?}");
+    }
+    assert!(!lost.load(Ordering::SeqCst));
+    assert!(sink.kept.lock().is_empty() && sink.logs.lock().is_empty() && sink.ends.lock().is_empty());
+}
+
+#[test]
+fn hostlife_barrier_sources_report_to_hostlife() {
+    let src = |p: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
+    let b = src("src/gpu/native_frame/issue/barrier.rs");
+    let at = b.find("pub fn submit_wait").unwrap();
+    let body = &b[at..at + 2500];
+    assert!(body.contains("submit_stop(&e, super::super::hostlife::device_lost)"), "{body}");
+    assert!(body.contains("wait_stop(e, super::super::hostlife::device_lost)"), "{body}");
+    assert!(!body.contains("ERROR_DEVICE_LOST"), "no path names the loss without reporting it");
+}

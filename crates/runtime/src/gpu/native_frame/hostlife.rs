@@ -18,6 +18,11 @@
 //! * Free paths (`is_lost`, `free_allowed`): after the flag no free path frees a Vulkan object (spec above: the
 //!   objects are invalid, and the game ends within seconds).
 //!
+//! * Every path that learns of the loss reports it (Vulkan spec, same text: "the logical device ... has been lost" and a
+//!   later call on it may return the same result, so any call can be the first to see it): `submit::Spine::fail` (the
+//!   spine's `device::VkBackend`, whose every Vulkan result goes through `device::map`), and the recorder's own
+//!   `issue::barrier::Recorder::submit_wait` (the walk's submit and its fence wait), through `stop_when_lost`.
+//!
 //! The exit and the message go through an injected `Sink` so the rules are tested without a process exit.
 //! Cost: nothing per frame or per command (one atomic load in a free path, a set-once swap in a failure path).
 
@@ -76,6 +81,20 @@ pub fn report_device_lost(lost: &AtomicBool, sink: &dyn Sink, what: &str) -> boo
     sink.log(&format!("hostlife: the GPU device was lost ({what}): the game ends in {} s", DEVICE_LOST_DELAY.as_secs()));
     sink.end(crate::EXIT_DEVICE_LOST, "the GPU device was lost", DEVICE_LOST_DELAY);
     true
+}
+
+/// The stop name for an error of a Vulkan call outside the spine: `lost_name` when the call returned
+/// `VK_ERROR_DEVICE_LOST` (`is_lost`), else `other`. A lost device is first reported through `report` (the host:
+/// `device_lost`; a test: `report_device_lost` on a made-up flag and sink), so the flag, the kept run directory and the
+/// one exit happen whichever path saw it first. A working device (`is_lost` false) never calls `report`.
+/// Cost: a compare on an error path only; nothing per frame or per command.
+pub fn stop_when_lost(is_lost: bool, what: &str, report: impl FnOnce(&str) -> bool, lost_name: &'static str, other: &'static str) -> &'static str {
+    if is_lost {
+        report(what);
+        lost_name
+    } else {
+        other
+    }
 }
 
 /// A failed `vk::init`: the game ends at once with `EXIT_NO_GPU` and the player message.

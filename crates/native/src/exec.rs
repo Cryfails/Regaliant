@@ -3682,12 +3682,6 @@ impl Exec {
         self.cb.is_some() || !self.segs.is_empty()
     }
 
-    /// Lane 0's work submitted so far all done on the GPU (its timeline at its last submission's
-    /// value): the GPU has none of this lane's work left to run.
-    pub fn ran_dry(&self) -> bool {
-        unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.is_ok_and(|d| d >= self.value)
-    }
-
     /// Submits the command buffer being recorded (the mirror's claimed pages
     /// bound first).
     /// Submits the work recorded so far; with lanes, lane 1's first and then lane 0's after it (an

@@ -4513,6 +4513,11 @@ fn landed_exact() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANDED_EXACT").ok().as_deref() != Some("0"))
 }
 
+/// Labels written over a take's zero fills that the guest thread passed between the order side's
+/// look (`Run::labels_over`) and the lister's fill (`Lister::overlay_labels`): left at zero in the
+/// mirror before 2026-12-09.
+static FILL_LABELS_LANDED: AtomicU64 = AtomicU64::new(0);
+
 /// `landed_exact`: the pages each gather's records wrote dwords into (absolute page numbers), with
 /// the mark of its guest point, put here by the guest thread before it passes that mark
 /// (`GUEST_M_DONE`) and taken by the executor once it sees it passed (`Run::settle_gathers`); and
@@ -13972,7 +13977,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.k.sync().ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), HELD_ACTS.load(Ordering::Relaxed), self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.k.sync().ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    { let lx = self.k.sync(); crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, lx.ex.stats.import_copies, lx.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked); }
+                    { let lx = self.k.sync(); crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits ({} labels written over the fills that the guest thread passed after the take's look; left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, lx.ex.stats.import_copies, lx.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], FILL_LABELS_LANDED.load(Ordering::Relaxed), self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked); }
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
@@ -14391,7 +14396,7 @@ impl Run {
                 l.copies_after_gathers(&cs);
                 let r = l.ex.copy_imports(&cs);
                 l.ok(r);
-                l.overlay_labels(&again);
+                l.overlay_labels(&again, false);
             });
             if between {
                 self.hold_late_imports(&copies);
@@ -14497,7 +14502,7 @@ impl Run {
                 self.k.go(move |l| {
                     let r = l.ex.zero_runs(&zeros);
                     l.ok(r);
-                    l.overlay_labels(&again);
+                    l.overlay_labels(&again, true);
                 });
                 tparts[3] = tz1.elapsed();
                 cpu = rest;
@@ -17967,15 +17972,24 @@ impl Lister {
 
     /// A take's labels not yet in guest memory written over its copies after them, in the GPU's
     /// order (`Run::labels_over`: address, mark, value): those the guest thread has still not
-    /// passed now. A label it passed is in guest memory, which the copies brought.
-    fn overlay_labels(&mut self, again: &[(u64, u64, u32)]) {
+    /// passed now. A label it passed is in guest memory, which the copies brought. Over zero fills
+    /// (`fill`) every one of them: a fill brings nothing of guest memory, so a label the guest
+    /// thread passed after the order side's look was left at zero there until the page's next
+    /// take, a window as long as the lister's lag on its own thread (`FILL_LABELS_LANDED`).
+    fn overlay_labels(&mut self, again: &[(u64, u64, u32)], fill: bool) {
         if again.is_empty() {
             return;
         }
         let done = GUEST_M_DONE.load(Ordering::Acquire);
         let mut first = true;
         for &(x, m, v) in again {
-            if m > done && in_span(x, 4) {
+            if (fill || m > done) && in_span(x, 4) {
+                if m <= done {
+                    let n = FILL_LABELS_LANDED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 8 || n.is_power_of_two() {
+                        crate::info!("native exec: a zero fill's label at {x:#x} passed by the guest thread after the take's look (its mark {m}, the guest thread's {done}) at the lister's flip {}: written over the fill ({n} so far)", self.flips);
+                    }
+                }
                 if first {
                     self.ex.order_why(0);
                     first = false;

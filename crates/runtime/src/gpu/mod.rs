@@ -3832,6 +3832,74 @@ pub(crate) fn wait_gfx_caught_up(max: std::time::Duration) -> Option<bool> {
     Some(true)
 }
 
+/// The queues as a lock-free list for the live engine's CPU hooks (`caught_up_all`): a hook must not take the queue table's lock on every
+/// read. Filled once per queue (`queue`), read with relaxed loads; a queue is never removed.
+const FAST_MAX: usize = 16;
+static FAST_Q: [std::sync::atomic::AtomicPtr<Queue>; FAST_MAX] = [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; FAST_MAX];
+static FAST_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn fast_register(q: &'static Queue) {
+    let n = FAST_N.load(Ordering::Relaxed);
+    if n < FAST_MAX {
+        FAST_Q[n].store(q as *const Queue as *mut Queue, Ordering::Release);
+        FAST_N.store(n + 1, Ordering::Release);
+    }
+}
+
+fn fast_queues() -> impl Iterator<Item = &'static Queue> {
+    let n = FAST_N.load(Ordering::Acquire);
+    // SAFETY: the pointers are leaked `&'static Queue`s (`queue`), stored before the count that names them.
+    (0..n).filter_map(|i| unsafe { FAST_Q[i].load(Ordering::Acquire).as_ref() })
+}
+
+/// How a hook's catch-up ended (`caught_up_all`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaughtUp {
+    /// Every queue's reader has taken every submission the title made before the call, or is parked at a wait.
+    Yes,
+    /// Not within the time given (or the process is shutting down).
+    Behind,
+}
+
+/// The live engine's catch-up (rule a of the CPU-read rule): waits, at most `max`, until every queue's reader has taken each
+/// submission the title made before this call (`done` reaches the `submitted` it had at entry). A reader parked at a wait (`cp_waiting`)
+/// counts as caught up: it holds nothing it could still take, its work behind the wait is held by the wait itself. Cost with every
+/// queue caught up: two relaxed loads a queue (at most seven queues and the graphics queue), no lock, no clock.
+pub(crate) fn caught_up_all(max: std::time::Duration) -> CaughtUp {
+    caught_up_over(fast_queues(), max)
+}
+
+fn caught_up_over(queues: impl Iterator<Item = &'static Queue>, max: std::time::Duration) -> CaughtUp {
+    let mut slow: Option<(&'static Queue, u64)> = None;
+    let mut behind = Vec::new();
+    for q in queues {
+        let target = q.submitted.load(Ordering::SeqCst);
+        if q.done.load(Ordering::SeqCst) < target && !q.cp_waiting.load(Ordering::SeqCst) {
+            if slow.is_none() {
+                slow = Some((q, target));
+            } else {
+                behind.push((q, target));
+            }
+        }
+    }
+    let Some(first) = slow else { return CaughtUp::Yes };
+    let t0 = std::time::Instant::now();
+    for (q, target) in std::iter::once(first).chain(behind) {
+        let mut g = q.pending.lock();
+        while q.done.load(Ordering::SeqCst) < target {
+            if q.cp_waiting.load(Ordering::SeqCst) {
+                break;
+            }
+            let left = max.saturating_sub(t0.elapsed());
+            if left.is_zero() || shutting_down() {
+                return CaughtUp::Behind;
+            }
+            q.done_cv.wait_for(&mut g, left.min(std::time::Duration::from_millis(5)));
+        }
+    }
+    CaughtUp::Yes
+}
+
 /// The queues created so far.
 pub(crate) fn queue_ids() -> Vec<u32> {
     QUEUES.lock().iter().map(|q| q.id).collect()
@@ -4299,6 +4367,7 @@ fn queue(id: u32) -> &'static Queue {
         obs::register_queue(qs.len(), q);
     }
     qs.push(q);
+    fast_register(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
     crate::info!("gpu: {name} command processor started");
     crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) })).expect("gpu queue thread");
@@ -5488,4 +5557,56 @@ pub fn status_ex(with_stacks: bool) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod catch_up_tests {
+    use super::*;
+
+    fn queue_with(submitted: u64, done: u64, parked: bool) -> &'static Queue {
+        Box::leak(Box::new(Queue {
+            id: 0x77,
+            pending: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            done: AtomicU64::new(done),
+            submitted: AtomicU64::new(submitted),
+            done_cv: Condvar::new(),
+            cp_waiting: std::sync::atomic::AtomicBool::new(parked),
+            tid: std::sync::atomic::AtomicU32::new(0),
+        }))
+    }
+
+    #[test]
+    fn caught_up_when_every_reader_has_taken_what_the_game_submitted() {
+        let (a, b) = (queue_with(5, 5, false), queue_with(0, 0, false));
+        assert_eq!(caught_up_over([a, b].into_iter(), std::time::Duration::ZERO), CaughtUp::Yes);
+        assert_eq!(caught_up_over(std::iter::empty(), std::time::Duration::ZERO), CaughtUp::Yes, "no queue: nothing to wait for");
+    }
+
+    #[test]
+    fn a_reader_parked_at_a_wait_counts_as_caught_up() {
+        let parked = queue_with(5, 3, true);
+        assert_eq!(caught_up_over([parked].into_iter(), std::time::Duration::from_millis(50)), CaughtUp::Yes);
+    }
+
+    #[test]
+    fn a_reader_that_is_behind_is_waited_for_and_one_that_never_catches_up_is_behind() {
+        let lag = queue_with(5, 3, false);
+        let t = std::time::Instant::now();
+        assert_eq!(caught_up_over([lag].into_iter(), std::time::Duration::from_millis(40)), CaughtUp::Behind);
+        assert!(t.elapsed() >= std::time::Duration::from_millis(40), "it waited the time given");
+        // The reader takes the submissions while a hook waits: the wait ends at once.
+        let lag = queue_with(5, 3, false);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            lag.done.store(5, Ordering::SeqCst);
+            let _g = lag.pending.lock();
+            lag.done_cv.notify_all();
+        });
+        assert_eq!(caught_up_over([lag].into_iter(), std::time::Duration::from_secs(5)), CaughtUp::Yes);
+        t.join().unwrap();
+        // No time to wait (the hook's first look): behind at once.
+        let lag = queue_with(2, 1, false);
+        assert_eq!(caught_up_over([lag].into_iter(), std::time::Duration::ZERO), CaughtUp::Behind);
+    }
 }

@@ -11,7 +11,17 @@ use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// Live consumers record GPU writes into the game's own memory (imported in place): every batch then ends with a barrier to
+/// the host. Off (the default) a batch's command buffer is submitted as recorded, as before.
+static HOST_BARRIER: AtomicBool = AtomicBool::new(false);
+
+/// Turns the end-of-batch host barrier on (`live::install`, once, before any batch is recorded).
+pub fn set_host_barrier(on: bool) {
+    HOST_BARRIER.store(on, Ordering::Release);
+}
 
 struct Pool {
     pool: vk::CommandPool,
@@ -109,6 +119,19 @@ impl Backend for VkBackend {
             match it.cmd {
                 Some(raw) => {
                     let cb = vk::CommandBuffer::from_raw(raw);
+                    if HOST_BARRIER.load(Ordering::Acquire) {
+                        // Vulkan 1.3 synchronization2: a memory dependency from every earlier write of this batch (a shader or a
+                        // transfer) to the HOST stage makes it available to host reads and writes of the imported memory once
+                        // the batch's signal (the timeline value, which the completion thread waits for) has passed. The label
+                        // the game waits on is written by the CPU after that, never before.
+                        let barrier = vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                            .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::HOST_WRITE);
+                        let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+                        unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
+                    }
                     unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map(e, "vkEndCommandBuffer"))?;
                     cbs.push(vec![vk::CommandBufferSubmitInfo::default().command_buffer(cb)]);
                 }

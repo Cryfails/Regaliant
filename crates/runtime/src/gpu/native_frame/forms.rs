@@ -181,6 +181,7 @@ impl FormService {
         let worker = std::thread::Builder::new()
             .name("form-worker".into())
             .spawn(move || {
+                super::flipstats::register_thread(super::flipstats::ROLE_FORMS);
                 while let Ok(job) = rx.recv() {
                     // A builder that panics refuses its form by name; a replay waiting on it must not wait for ever.
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder(&job.key, &job.src, &job.base))).unwrap_or(Err(refusal::PANICKED));

@@ -446,6 +446,17 @@ pub(super) fn normalized(text: &str) -> String {
     out.chars().take(60).collect()
 }
 
+/// Whether the translation's first binding is the program's SGPR block in a form the store reads: the uniform buffer, or (the fixed
+/// layout of the bindless form) the data read by its device address as push constants, no uniform buffer. Anything else, or no
+/// binding, is `sgpr_block_not_uniform`.
+fn sgpr_block_is_read_as_the_store_reads_it(first: Option<BindingKind>, bindless: bool) -> bool {
+    match first {
+        Some(BindingKind::SgprUniform) => true,
+        Some(BindingKind::SgprData) => bindless,
+        _ => false,
+    }
+}
+
 /// The default specs of the resources a program needs no descriptor facts for: plain buffers (no
 /// format conversion) and global bases. None (by index) for any other, which needs the dispatch's
 /// own T#, V# or S# decode (`ComputeSpec` resources, DRAFT-S2-COMPUTE-STORE section 3).
@@ -588,11 +599,8 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
             return Err(Refusal::with(refusal::BINDING_UNSUPPORTED, name));
         }
     }
-    match translated.out.bindings.first().map(|b| b.kind) {
-        Some(BindingKind::SgprUniform) => {}
-        // The fixed layout: the block is read by its device address (push constants), no uniform buffer.
-        Some(BindingKind::SgprData) if spec.bindless => {}
-        _ => return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM)),
+    if !sgpr_block_is_read_as_the_store_reads_it(translated.out.bindings.first().map(|b| b.kind), spec.bindless) {
+        return Err(Refusal::new(refusal::SGPR_BLOCK_NOT_UNIFORM));
     }
     // Push descriptors while every descriptor of the set (array elements counted) fits the least `maxPushDescriptors` a
     // device may report (VK_KHR_push_descriptor: the limit's minimum is 32), so one stored program serves every device;
@@ -1407,6 +1415,16 @@ mod tests {
         assert_eq!(ok(rsrc2(2, 97), [64, 1, 1]), refusal::LDS_OVER_LIMIT);
     }
 
+    /// Row proof-0132, the code bound: a program of `MAX_CODE_WORDS` words is captured and one word more is `compute_code_too_large`
+    /// (s_nop is one word, so the program's extent is its length).
+    #[test]
+    fn code_past_the_word_limit_is_refused_by_name_and_code_at_it_is_not() {
+        const NOP: u32 = 0xbf80_0000;
+        let capture = |words: usize| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), &vec![NOP; words], 0);
+        assert_eq!(capture(MAX_CODE_WORDS).ok().map(|c| c.code.len()), Some(MAX_CODE_WORDS));
+        assert_eq!(capture(MAX_CODE_WORDS + 1).err().map(|r| r.name), Some(refusal::CODE_TOO_LARGE.to_string()));
+    }
+
     #[test]
     fn a_lowered_program_has_the_uniform_sgpr_block_and_a_compute_layout() {
         let lowered = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
@@ -2181,5 +2199,35 @@ mod tests {
         // Lowered again from its record, it is the same program.
         let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
         assert_eq!(again.program, l.program);
+    }
+
+    /// Rows proof-0133, proof-0135 and proof-0136: each refusal is raised for its own cause.
+    #[test]
+    fn a_translator_warning_a_missing_spec_and_a_block_that_is_not_the_sgpr_block_each_refuse_by_their_own_name() {
+        use crate::gpu::lane_probe::asm;
+        // proof-0136: s_getreg_b32 reads a hardware register the translation does not model and warns ("returns 0"); a compute
+        // translation with a warning is refused by name, and the same program without that instruction lowers.
+        let with = |code: &[u32]| ComputeCapture::new(header(&regs(rsrc2(2, 0), [64, 1, 1])), code, 0).unwrap();
+        let mut warns = asm::sopk("s_getreg_b32", 0, 1);
+        warns.push(END);
+        let refused = lower(&with(&warns), true, None).err().expect("a warning refuses");
+        assert_eq!(refused.name, refusal::TRANSLATOR_WARNING);
+        assert!(refused.detail.contains("s_getreg_b32"), "{}", refused.detail);
+        assert_eq!(name(lower(&with(&[END]), true, None)), "");
+        // proof-0133: a resource the plan needs descriptor facts for (an image) has no default spec: without the dispatch's own
+        // specs it is refused by name and the index of the resource.
+        let cap = ComputeCapture::new(title_header(), &TITLE_CODE, 1).unwrap();
+        let unknown = lower(&cap, true, None).err().expect("images have no default spec");
+        assert_eq!(unknown.name, refusal::RESOURCE_SPEC_UNKNOWN);
+        // proof-0135: the first binding is the SGPR block as a uniform buffer in either form, as push-constant data only in the
+        // bindless form (the fixed layout), and anything else, or none, is not the block.
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprUniform), false));
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprUniform), true));
+        assert!(!sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprData), false));
+        assert!(sgpr_block_is_read_as_the_store_reads_it(Some(BindingKind::SgprData), true));
+        for other in [BindingKind::Buffer(0), BindingKind::Image(0), BindingKind::Sampler(0), BindingKind::ImageArray(0)] {
+            assert!(!sgpr_block_is_read_as_the_store_reads_it(Some(other), true) && !sgpr_block_is_read_as_the_store_reads_it(Some(other), false));
+        }
+        assert!(!sgpr_block_is_read_as_the_store_reads_it(None, true));
     }
 }

@@ -565,12 +565,29 @@ fn set(r: &mut Regs, a: u32, v: u32) {
     r.set(Space::Ctx, (a - 0x28000) / 4, v);
 }
 
+/// The raster state registers the engine accepts (`drawstate::FIELDS`, round R7): every field that must hold one value holds it, and the guard
+/// band words 1.0 where the rig set none (the rigs of these tests were made before the table).
+fn accept_raster(r: &mut Regs) {
+    for f in ds::FIELDS {
+        if let ds::Kind::Is(v) = f.kind {
+            let cur = r.ctx[((f.addr - 0x28000) / 4) as usize];
+            set(r, f.addr, cur | v << f.lo);
+        }
+    }
+    for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+        if r.ctx[((a - 0x28000) / 4) as usize] == 0 {
+            set(r, a, 1f32.to_bits());
+        }
+    }
+}
+
 /// The registers of a plain UI-like draw: triangle list, 3840x2160 viewport, RG16F colour 0 at `base`.
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
     // PA_CL_VTE_CNTL: the viewport transform on.
-    set(&mut r, 0x28818, 0x3F);
+    set(&mut r, 0x28818, 0x43F);
+    accept_raster(&mut r);
     for (a, v) in [(0x2843C, 1920.0f32), (0x28440, 1920.0), (0x28444, 1080.0), (0x28448, 1080.0), (0x2844C, 1.0), (0x28450, 0.0)] {
         set(&mut r, a, v.to_bits());
     }
@@ -653,6 +670,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        writes_memory: Some(false),
     }
 }
 
@@ -1330,6 +1348,39 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
 }
 
+/// The order of the depth and stencil tests against a pixel program that writes memory (round R6c, `targets::pixel_order_of` in the draw): the
+/// declaration the program carries (EARLY_Z_THEN_LATE_Z) is the order the hardware has, so a store to an image that the tests may reject is no
+/// longer refused for its order; RE_Z and a program whose memory writes are not known are refused by name; a program that writes no memory
+/// is judged as it was.
+#[test]
+fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_z_order_names() {
+    let run = |writes: Option<bool>, shader: u32| {
+        let mut r = storing_rig(false);
+        let (vs, ps) = storing(0x1234);
+        let mut ps = ps.unwrap();
+        ps.writes_memory = writes;
+        *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+        let mut regs = regs_with_depth(0x10d0980000, 1, true);
+        set(&mut regs, 0x2880C, shader);
+        r.auto(&regs)
+    };
+    // (Z_ORDER bits 5:4, EXEC_ON_NOOP bit 10.)
+    let late = 0u32;
+    let early_then_late = (1 << 4) | (1 << 10);
+    let rez = (2 << 4) | (1 << 10);
+    // Must change nothing: LATE_Z, or a program that writes no memory under any Z_ORDER, still has its store to an image refused for the tests that may reject.
+    assert_eq!(run(Some(true), late), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
+    assert_eq!(run(Some(false), early_then_late), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
+    assert_eq!(run(Some(false), rez), Verdict::Skip(refusal::PS_STORE_TEST_ORDER));
+    // A program that writes memory under EARLY_Z_THEN_LATE_Z declares the early test: the order is the hardware's.
+    assert_eq!(run(Some(true), early_then_late), Verdict::Done);
+    // RE_Z has no source for such a program; EXEC_ON_NOOP clear with a colour slot written is a consumer, so it is no refusal.
+    assert_eq!(run(Some(true), rez), Verdict::Skip(crate::gpu::native_frame::targets::refusal::Z_ORDER_REZ_WITH_MEMORY_WRITES));
+    assert_eq!(run(Some(true), 1 << 4), Verdict::Done);
+    // A stage known only by its analysis has no answer: refused by name.
+    assert_eq!(run(None, late), Verdict::Skip(crate::gpu::native_frame::targets::refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+}
+
 #[test]
 fn a_store_to_an_image_with_early_tests_and_a_depth_or_stencil_export_is_refused() {
     // The translation drops the early tests for a depth export: the stored order is not the one asked for.
@@ -1825,7 +1876,8 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
     set(&mut regs, 0x28050, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28070, (0x1102590000u64 >> 40) as u32);
-    set(&mut regs, 0x28818, 0x3F);
+    set(&mut regs, 0x28818, 0x43F);
+    accept_raster(&mut regs);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
     }

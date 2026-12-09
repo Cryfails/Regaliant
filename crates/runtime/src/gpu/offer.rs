@@ -53,6 +53,8 @@ features! {
     maximal_reconvergence, subgroup_uniform_control_flow, shader_object, extended_dynamic_state, extended_dynamic_state2,
     eds3_polygon_mode, eds3_rasterization_samples, eds3_sample_mask, eds3_alpha_to_coverage_enable, eds3_color_blend_enable,
     eds3_color_blend_equation, eds3_color_write_mask, vertex_input_dynamic_state, fragment_shader_barycentric,
+    // VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::shaderEarlyAndLateFragmentTests (VK_AMD_shader_early_and_late_fragment_tests)
+    shader_early_and_late_fragment_tests,
 }
 
 /// The limits and properties the engine reads (VkPhysicalDeviceLimits, Vulkan11 and Vulkan13 properties).
@@ -128,6 +130,7 @@ impl Report {
             extensions: [
                 "VK_KHR_swapchain", "VK_KHR_push_descriptor", "VK_EXT_shader_object", "VK_EXT_shader_stencil_export", "VK_NV_shader_subgroup_partitioned",
                 "VK_KHR_shader_maximal_reconvergence", "VK_KHR_shader_subgroup_uniform_control_flow", "VK_KHR_fragment_shader_barycentric",
+                "VK_AMD_shader_early_and_late_fragment_tests",
             ]
             .into_iter()
             .map(String::from)
@@ -259,6 +262,7 @@ impl Report {
             let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
             let mut vid = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
             let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+            let mut early_late = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
             if has("VK_KHR_shader_maximal_reconvergence") {
                 f2 = f2.push_next(&mut mr);
@@ -283,6 +287,9 @@ impl Report {
             }
             if has("VK_KHR_fragment_shader_barycentric") {
                 f2 = f2.push_next(&mut bary);
+            }
+            if has("VK_AMD_shader_early_and_late_fragment_tests") {
+                f2 = f2.push_next(&mut early_late);
             }
             instance.get_physical_device_features2(pdev, &mut f2);
             let b = |x: vk::Bool32| x != 0;
@@ -344,6 +351,7 @@ impl Report {
                 eds3_color_write_mask: has("VK_EXT_extended_dynamic_state3") && b(eds3.extended_dynamic_state3_color_write_mask),
                 vertex_input_dynamic_state: has("VK_EXT_vertex_input_dynamic_state") && b(vid.vertex_input_dynamic_state),
                 fragment_shader_barycentric: has("VK_KHR_fragment_shader_barycentric") && b(bary.fragment_shader_barycentric),
+                shader_early_and_late_fragment_tests: has("VK_AMD_shader_early_and_late_fragment_tests") && b(early_late.shader_early_and_late_fragment_tests),
             };
             let limits = Limits {
                 max_image_dimension_2d: l.max_image_dimension2_d,

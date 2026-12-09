@@ -207,6 +207,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
+        tests_declare: rdna::translate::TestsDeclare::Nothing,
     }
 }
 

@@ -45,11 +45,16 @@ pub struct Modes {
     pub compute_full32: bool,
     /// What the device offers for float controls and shader types (`FloatFacts::key`).
     pub float_controls: u32,
+    /// Pixel stages whose program writes memory under a Z_ORDER that tests early and late declare `EarlyAndLateFragmentTestsAMD` (the
+    /// device offers VK_AMD_shader_early_and_late_fragment_tests and its feature `shaderEarlyAndLateFragmentTests`). Where it does not
+    /// the named fallback is `EarlyFragmentTests` when the late test cannot change the result, else the draw is refused by name
+    /// (`targets::pixel_order`).
+    pub early_and_late: bool,
 }
 
 impl Modes {
     /// No device (a unit test that builds none): nothing declared, nothing required.
-    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0 };
+    pub const NONE: Modes = Modes { max_reconv: false, nan_preserve: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, float_controls: 0, early_and_late: false };
 
     /// The modes as one 64-bit FNV-1a over every field, in 16 hex digits: the key part of every store (`direct::store` identity and
     /// folder, the stored translation fingerprint, the pipeline cache's) that a translation's modes decide.
@@ -60,7 +65,9 @@ impl Modes {
     /// The digest as a number (`digest`'s 16 hex digits).
     pub fn digest_bits(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls] {
+        let early_and_late = if self.early_and_late { Some(0x4541_4C54u32) } else { None };
+        // (The early and late word is part of the digest only where the device offers it: a device that does not keeps the digest it had.)
+        for w in [u32::from(self.max_reconv), self.nan_preserve, self.subgroup32.as_raw(), u32::from(self.compute_full32), self.float_controls].into_iter().chain(early_and_late) {
             for b in w.to_le_bytes() {
                 h ^= u64::from(b);
                 h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -77,6 +84,7 @@ impl Modes {
             format!("mode subgroup32 stages {:?}", self.subgroup32),
             format!("mode compute_full32 {}", self.compute_full32),
             format!("mode float_controls {:#x}", self.float_controls),
+            format!("mode early_and_late {}", if self.early_and_late { "offered: EarlyAndLateFragmentTests declared for programs that write memory under an early-then-late Z_ORDER" } else { "not offered: EarlyFragmentTests where the late test changes nothing, else refused by name" }),
             format!("modes digest {}", self.digest()),
         ]
     }
@@ -107,7 +115,10 @@ pub(in crate::gpu) fn modes(offer: &Offer, float: &FloatFacts) -> Modes {
     let control = f.subgroup_size_control && l.min_subgroup_size <= 32 && l.max_subgroup_size >= 32;
     let subgroup32 = if control && l.subgroup_size != 32 { l.required_subgroup_size_stages } else { vk::ShaderStageFlags::empty() };
     let compute_full32 = control && f.compute_full_subgroups && l.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key() }
+    // VK_AMD_shader_early_and_late_fragment_tests: the extension and its feature (a feature of an extension the device does not offer
+    // reads false in the report, so the extension is named here as well, as for reconvergence).
+    let early_and_late = f.shader_early_and_late_fragment_tests && r.extensions.contains("VK_AMD_shader_early_and_late_fragment_tests");
+    Modes { max_reconv, nan_preserve, subgroup32, compute_full32, float_controls: float.key(), early_and_late }
 }
 
 static MODES: OnceLock<Modes> = OnceLock::new();
@@ -153,6 +164,7 @@ pub const WITHHOLD_NAMES: &[&str] = &[
     "nan_preserve",
     "denorm_flush",
     "denorm_preserve",
+    "early_and_late_tests",
 ];
 
 /// The `DS_OFFER_WITHHOLD` names set for this process (read once).
@@ -185,6 +197,10 @@ pub fn withhold(report: &mut Report, names: &[String]) -> Vec<String> {
             "fragment_barycentric" => {
                 report.extensions.remove("VK_KHR_fragment_shader_barycentric");
                 report.features.fragment_shader_barycentric = false;
+            }
+            "early_and_late_tests" => {
+                report.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
+                report.features.shader_early_and_late_fragment_tests = false;
             }
             "subgroup_partitioned" => {
                 report.extensions.remove("VK_NV_shader_subgroup_partitioned");
@@ -454,11 +470,44 @@ mod tests {
         }
     }
 
+    /// The device fact of the early and late tests, on made-up reports both ways (owner G372): offered (the extension and its feature)
+    /// declares it, a report with the feature but not the extension, with the extension but not the feature, or with neither does
+    /// not; the digest changes only where it is offered, so a device that does not offer it keeps the digest it had.
+    #[test]
+    fn the_early_and_late_tests_follow_the_report_alone() {
+        let float = everything_float();
+        let offered = modes(&Offer::from_report(Report::everything()), &float);
+        assert!(offered.early_and_late);
+        let mut no_ext = Report::everything();
+        no_ext.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
+        let mut no_feature = Report::everything();
+        no_feature.features.shader_early_and_late_fragment_tests = false;
+        for r in [no_ext, no_feature, Report::nothing()] {
+            assert!(!modes(&Offer::from_report(r), &float).early_and_late);
+        }
+        // Withheld by name: the same as a device that does not report it.
+        let mut r = Report::everything();
+        assert_eq!(withhold(&mut r, &["early_and_late_tests".to_string()]), vec!["early_and_late_tests".to_string()]);
+        let withheld = modes(&Offer::from_report(r), &float);
+        assert!(!withheld.early_and_late);
+        assert_ne!(withheld.digest(), offered.digest());
+        // The word is in the digest only where offered: clearing the fact gives the digest of the modes without the field.
+        assert_eq!(withheld.digest_bits(), Modes { early_and_late: false, ..offered }.digest_bits());
+        assert_eq!(Modes::NONE.digest_bits(), Modes { early_and_late: false, ..Modes::NONE }.digest_bits());
+        assert!(offered.rows().iter().any(|r| r.starts_with("mode early_and_late offered")));
+        assert!(withheld.rows().iter().any(|r| r.starts_with("mode early_and_late not offered")));
+        // No decision reads the name, the vendor or the driver.
+        let mut named = Report::everything();
+        named.name = "another".into();
+        named.api_version = vk::make_api_version(0, 1, 4, 0);
+        assert_eq!(modes(&Offer::from_report(named), &float).early_and_late, offered.early_and_late);
+    }
+
     #[test]
     fn the_rows_end_with_the_digest() {
         let m = modes(&Offer::from_report(owner_report()), &owner_float());
         let rows = m.rows();
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[5], format!("modes digest {}", m.digest()));
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[6], format!("modes digest {}", m.digest()));
     }
 }

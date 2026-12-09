@@ -475,6 +475,11 @@ fn canonical_plain(mut program: Program) -> Result<Program, String> {
         crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
+        // The order of the tests against a program that writes memory (`targets::tests_declare_of`): from the header's own DB_SHADER_CONTROL,
+        // as the stage decode makes it from the draw's, on this device's offer (the modes' digest is in the store's key).
+        spec.tests_declare = super::super::store_id::recorded_shader_control(&stage.header).map_or(rdna::translate::TestsDeclare::Nothing, |dsc| {
+            crate::gpu::native_frame::targets::tests_declare_of(dsc, rdna::translate::writes_memory(&code), crate::gpu::offer_modes::current().early_and_late)
+        });
         // Native recipes do not admit the LOD-statistics binding.
         (spec.lod_stats, spec.lod_lean) = (false, false);
         // The one form: the export formats of the stage's record, each slot's class the program's own (`mrt_export_classes`).

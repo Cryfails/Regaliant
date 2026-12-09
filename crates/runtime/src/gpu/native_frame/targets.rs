@@ -126,6 +126,9 @@ pub mod refusal {
     /// DB_SHADER_CONTROL.EXEC_ON_NOOP clear with tests before the shader, a pixel program that writes memory and no colour slot written: PAL says
     /// the depth block then "turns off the PS" (its memory writes with it); Vulkan runs the program.
     pub const EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES: &str = "exec_on_noop_off_with_memory_writes";
+    /// A pixel stage known only by its analysis (`StageIo::of_plan`): whether its program writes memory is not known, so the order of the
+    /// depth and stencil tests against it is not decided (nothing of such a stage runs).
+    pub const PIXEL_WRITES_MEMORY_UNKNOWN: &str = "pixel_writes_memory_unknown";
     /// CB_COLORn_INFO.BLEND_CLAMP set on a written slot whose format is not UNORM, SNORM or sRGB: PAL and Mesa write it only for those.
     pub const TARGET_BLEND_CLAMP_ON_UNNORMALIZED: &str = "target_blend_clamp_on_unnormalized";
     /// CB_COLORn_INFO.ROUND_MODE set (ROUND_TRUNCATE) on a written UNORM, SNORM or sRGB slot: Vulkan rounds those to nearest.
@@ -438,7 +441,11 @@ pub(in crate::gpu) enum Declare {
 ///   order (case 2) the field is a don't care (Mesa). A program that writes no memory has nothing to lose when it is turned off. EXEC_ON_NOOP
 ///   set runs the program for every fragment the tests let through, as Vulkan does.
 pub(in crate::gpu) fn pixel_order(regs: &Regs, facts: &DsFacts, color_written: bool, writes_memory: bool, early_and_late: bool) -> Result<Declare, &'static str> {
-    let shader = ctx(regs, 0x2880C);
+    pixel_order_words(ctx(regs, 0x2880C), ctx(regs, 0x28B70), facts, color_written, writes_memory, early_and_late)
+}
+
+/// `pixel_order` over the two words it reads, DB_SHADER_CONTROL (`shader`) and DB_ALPHA_TO_MASK (`alpha_to_mask`).
+fn pixel_order_words(shader: u32, alpha_to_mask: u32, facts: &DsFacts, color_written: bool, writes_memory: bool, early_and_late: bool) -> Result<Declare, &'static str> {
     if !writes_memory {
         return Ok(if shader & (1 << 12) != 0 { Declare::EarlyFragmentTests } else { Declare::Nothing });
     }
@@ -452,7 +459,7 @@ pub(in crate::gpu) fn pixel_order(regs: &Regs, facts: &DsFacts, color_written: b
             }
             // The late test of the hardware can drop a fragment after the program (KILL_ENABLE bit 6, COVERAGE_TO_MASK_ENABLE bit 7,
             // MASK_EXPORT_ENABLE bit 8, DB_ALPHA_TO_MASK bit 0), which matters only when it also decides a depth or stencil write.
-            let late_matters = (facts.z_write || facts.s_write) && (shader & 0x1C0 != 0 || ctx(regs, 0x28B70) & 1 != 0);
+            let late_matters = (facts.z_write || facts.s_write) && (shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0);
             if early_and_late {
                 Declare::EarlyAndLateFragmentTests
             } else if late_matters {
@@ -467,6 +474,42 @@ pub(in crate::gpu) fn pixel_order(regs: &Regs, facts: &DsFacts, color_written: b
         return Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES);
     }
     Ok(declare)
+}
+
+/// The depth and stencil decision of a draw from its own registers, as `decode` makes it (`depth_of`: the planes the surface registers
+/// bind, `ds_regs`), without the surface: the facts `pixel_order` reads, for a caller that has no `Targets` (the stage decode). A few register
+/// reads.
+pub(in crate::gpu) fn ds_facts_of(regs: &Regs) -> DsFacts {
+    let (zfmt, stencil) = (ctx(regs, 0x28040) & 3, ctx(regs, 0x28044) & 1 != 0);
+    ds_regs(regs, zfmt != 0, stencil).facts()
+}
+
+/// What the draw's pixel stage declares for the order of its tests (`pixel_order`), for a draw whose targets are decoded: `writes_memory` is
+/// `StageIo::writes_memory` (None, a stage known only by its analysis: refused by name, nothing of it runs), `early_and_late` the device's
+/// offer (`offer_modes::Modes::early_and_late`). The refusal names are `pixel_order`'s. One call per draw: a draw whose program writes no memory
+/// returns at once (the order of the tests cannot be seen in what it draws).
+pub(in crate::gpu) fn pixel_order_of(regs: &Regs, facts: &DsFacts, t: &Targets, writes_memory: Option<bool>, early_and_late: bool) -> Result<Declare, &'static str> {
+    let writes = writes_memory.ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)?;
+    pixel_order(regs, facts, t.color_count() > 0, writes, early_and_late)
+}
+
+/// The declaration a pixel program carries in its spec (`Spec::tests_declare`) for the order of the tests, from the program and the draw's
+/// DB_SHADER_CONTROL word alone, so that one program has one form whatever the draw binds (the store's key holds it, and the stage decode and the
+/// store builder both make it here): only a program that writes memory, with DEPTH_BEFORE_SHADER clear (that bit is `Spec::early_tests`, whose
+/// keys stay as they were) and an EARLY_Z_THEN_LATE_Z order, declares anything. It is `pixel_order` for a draw that writes neither depth nor
+/// stencil and has a colour consumer: what depends on the draw (a late test that matters to a depth or stencil write, a missing colour consumer)
+/// is the draw's refusal (`pixel_order_of`, which a draw that does not get this declaration cannot pass), never a second form of the program.
+pub(in crate::gpu) fn tests_declare_of(shader: u32, writes_memory: bool, early_and_late: bool) -> rdna::translate::TestsDeclare {
+    use rdna::translate::TestsDeclare;
+    const NO_DEPTH_WRITES: DsFacts = DsFacts { has_z: false, has_s: false, z_test: false, z_write: false, s_test: false, s_write: false, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 };
+    if !writes_memory || shader & (1 << 12) != 0 {
+        return TestsDeclare::Nothing;
+    }
+    match pixel_order_words(shader, 0, &NO_DEPTH_WRITES, true, true, early_and_late) {
+        Ok(Declare::EarlyFragmentTests) => TestsDeclare::EarlyFragmentTests,
+        Ok(Declare::EarlyAndLateFragmentTests) => TestsDeclare::EarlyAndLateFragmentTests,
+        _ => TestsDeclare::Nothing,
+    }
 }
 
 /// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
@@ -2192,6 +2235,65 @@ mod tests {
         for writes in [false, true] {
             assert_eq!(pixel_order(&Regs::new(), &f, false, writes, false), Ok(Declare::Nothing));
         }
+    }
+
+    /// The program's declaration (`tests_declare_of`, the spec word and so the store key) from the DB_SHADER_CONTROL word, the program and the
+    /// device's offer, on a made-up device report both ways (`offer_modes::modes`): only a program that writes memory with Z_ORDER 1 and
+    /// DEPTH_BEFORE_SHADER clear declares anything (the early form where the device does not offer the early and late one); every other word
+    /// and program declares nothing, so the keys of programs that did not declare stay as they were.
+    #[test]
+    fn the_program_declaration_follows_the_word_the_program_and_the_devices_offer() {
+        use crate::gpu::offer::{Offer, Report};
+        use crate::gpu::offer_modes::modes;
+        use crate::gpu::spirv_code::{FloatFacts, Independence};
+        use rdna::translate::TestsDeclare;
+        let float = FloatFacts { snz: 7, preserve: 7, flush: 7, rte: 7, rtz: 7, denorm_independence: Independence::All, rounding_independence: Independence::All, shader: 31 };
+        let mut without = Report::everything();
+        without.extensions.remove("VK_AMD_shader_early_and_late_fragment_tests");
+        without.features.shader_early_and_late_fragment_tests = false;
+        for (report, offered) in [(Report::everything(), true), (without, false)] {
+            let device = modes(&Offer::from_report(report), &float).early_and_late;
+            assert_eq!(device, offered);
+            let want = if offered { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::EarlyFragmentTests };
+            for noop in [false, true] {
+                for other in [0u32, 1 << 6, 1 << 7, 1 << 8, 1 << 11] {
+                    // Writes memory, EARLY_Z_THEN_LATE_Z, no DEPTH_BEFORE_SHADER: the declaration (EXEC_ON_NOOP and a late test that may matter are the draw's).
+                    assert_eq!(tests_declare_of(shader_word(1, false, noop, other), true, device), want, "noop {noop} other {other:#x}");
+                    // Writes no memory: nothing, whatever the word says.
+                    assert_eq!(tests_declare_of(shader_word(1, false, noop, other), false, device), TestsDeclare::Nothing);
+                    // LATE_Z, and the orders that are refused for such a program (RE_Z, the program that exports depth): nothing declared.
+                    for z in [0, 2, 3] {
+                        assert_eq!(tests_declare_of(shader_word(z, false, noop, other), true, device), TestsDeclare::Nothing, "z {z}");
+                    }
+                    assert_eq!(tests_declare_of(shader_word(1, false, noop, other | 1), true, device), TestsDeclare::Nothing);
+                    // DEPTH_BEFORE_SHADER is `Spec::early_tests`, whose keys do not change.
+                    assert_eq!(tests_declare_of(shader_word(1, true, noop, other), true, device), TestsDeclare::Nothing);
+                }
+            }
+        }
+    }
+
+    /// The facts the stage decode reads (`ds_facts_of`) are those `decode` makes, and the draw's answer (`pixel_order_of`) counts the colour slots
+    /// the draw's targets have and refuses a stage whose memory writes are not known.
+    #[test]
+    fn the_draw_answer_reads_the_decoded_targets_and_the_stage() {
+        let base = all_targets();
+        let (t, facts) = decode(&base, all_sel(&base)).unwrap();
+        assert_eq!(ds_facts_of(&base), facts);
+        let mut depth = all_targets();
+        set(&mut depth, 0x28800, 0x2 | 0x4 | (1 << 4));
+        let (_, facts) = decode(&depth, all_sel(&depth)).unwrap();
+        assert_eq!(ds_facts_of(&depth), facts);
+        assert_eq!(pixel_order_of(&base, &facts, &t, None, false), Err(refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
+        // EXEC_ON_NOOP clear with a program that writes memory: a colour slot is a consumer, a draw with none is refused.
+        let mut early = all_targets();
+        set(&mut early, 0x2880C, shader_word(1, false, false, 0));
+        let (t, facts) = decode(&early, all_sel(&early)).unwrap();
+        assert!(t.color_count() > 0);
+        assert_eq!(pixel_order_of(&early, &facts, &t, Some(true), true), Ok(Declare::EarlyAndLateFragmentTests));
+        let none = Targets { colors: Default::default(), ..t };
+        assert_eq!(pixel_order_of(&early, &facts, &none, Some(true), true), Err(refusal::EXEC_ON_NOOP_OFF_WITH_MEMORY_WRITES));
+        assert_eq!(pixel_order_of(&early, &facts, &none, Some(false), true), Ok(Declare::Nothing));
     }
 
     /// The register-only decode does not read Z_ORDER, DEPTH_BEFORE_SHADER or EXEC_ON_NOOP: the program-dependent rule is `pixel_order`'s.

@@ -446,6 +446,7 @@ unsafe fn device_digest(app: &vk::ApplicationInfo<'_>, layers: &[*const c_char],
                 vk::PhysicalDeviceShaderObjectFeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
                 vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
                 vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT<'static>, vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+                vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD<'static>,
                 vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>, vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
                 direct::LegacyVertexAttributesFeatures,
             ).or_else(|| match s.as_raw() {
@@ -933,6 +934,13 @@ fn init_inner() -> Result<(), String> {
         // Maximal reconvergence (`Modes::max_reconv`): declared in the modules that need it where the device offers it, with the subgroup
         // uniform control flow extension it requires. A device that does not offer it refuses those modules by name
         // (`reconvergence_not_offered`).
+        // Early and late fragment tests (`Modes::early_and_late`): a module of a program that writes memory under an early-then-late Z_ORDER
+        // declares `EarlyAndLateFragmentTestsAMD`, which needs the extension and its feature enabled.
+        let early_late = modes.early_and_late;
+        if early_late {
+            dexts.push(c"VK_AMD_shader_early_and_late_fragment_tests".as_ptr());
+        }
+        let mut early_late_f = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default().shader_early_and_late_fragment_tests(true);
         let max_reconv = modes.max_reconv;
         if max_reconv {
             dexts.push(ash::khr::shader_subgroup_uniform_control_flow::NAME.as_ptr());
@@ -1180,6 +1188,9 @@ fn init_inner() -> Result<(), String> {
         }
         if max_reconv {
             dci = dci.push_next(&mut mr_f).push_next(&mut ucf_f);
+        }
+        if early_late {
+            dci = dci.push_next(&mut early_late_f);
         }
         if has_fault {
             dci = dci.push_next(&mut fault_f);

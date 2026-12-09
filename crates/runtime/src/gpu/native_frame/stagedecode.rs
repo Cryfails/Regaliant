@@ -725,6 +725,9 @@ pub struct DeviceFacts {
     pub robust2_null: bool,
     pub subgroup_partitioned: bool,
     pub max_push: u32,
+    /// The device offers `EarlyAndLateFragmentTests` (`offer_modes::Modes::early_and_late`): what a pixel program that writes memory
+    /// under an early-then-late Z_ORDER declares (`targets::pixel_order`).
+    pub early_and_late: bool,
 }
 
 impl DeviceFacts {
@@ -739,6 +742,7 @@ impl DeviceFacts {
                 robust2_null: c.robust2_null,
                 subgroup_partitioned: crate::gpu::vk::subgroup_partitioned(),
                 max_push: c.max_push,
+                early_and_late: crate::gpu::offer_modes::current().early_and_late,
             },
             None => DeviceFacts::default(),
         }
@@ -755,6 +759,9 @@ pub struct Code {
     pub hash: u64,
     pub words: Vec<u32>,
     pub insts: Vec<rdna::Inst>,
+    /// Whether the program writes memory (`rdna::translate::writes_memory`), made once with the program: the order of the depth and
+    /// stencil tests against a pixel program matters only to one that does (`targets::pixel_order`).
+    pub writes_memory: bool,
 }
 
 /// What the plan of a program is asked for besides the plan.
@@ -914,7 +921,7 @@ impl NativeStage {
     }
 
     pub fn io(&self) -> StageIo {
-        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone());
+        let mut io = StageIo::build(&self.code.insts, &self.tr, self.code.hash, self.resources.clone(), self.reads.clone(), self.sgpr_data.clone(), self.code.writes_memory);
         io.gpu_loads.clone_from(&self.loads);
         io.gpu_res.clone_from(&self.gpu);
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code), Arc::clone(&self.tr));
@@ -1383,6 +1390,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         vertex_input_limit: None,
         float_mode: None,
         vgprs: None,
+        tests_declare: translate::TestsDeclare::Nothing,
     }
 }
 
@@ -1781,7 +1789,8 @@ impl NativeStages {
             return Ok(known.clone());
         }
         let insts = rdna::decode_program(&words).map_err(|_| cs_refusal::PGM_UNDECODABLE)?;
-        let code = Arc::new(Code { hash, words, insts });
+        let writes_memory = translate::writes_memory(&insts);
+        let code = Arc::new(Code { hash, words, insts, writes_memory });
         self.decoded.insert(hash, code.clone());
         Ok(code)
     }
@@ -1931,6 +1940,12 @@ impl NativeStages {
         };
         let user: [u32; 32] = std::array::from_fn(|i| sh(regs, user_data + i as u32));
         let code = self.program(mem, addr)?;
+        // The order of the depth and stencil tests against a program that writes memory (DB_SHADER_CONTROL's Z_ORDER, round R6c): the
+        // declaration is part of the program's form, so of its store key (`Spec::tests_declare`). A word and a bool test per pixel stage;
+        // what depends on the draw is the draw's own refusal (`targets::pixel_order_of`).
+        if kind == StageKind::Fragment {
+            spec.tests_declare = targets::tests_declare_of(targets::ctx(regs, DB_SHADER_CONTROL), code.writes_memory, self.device.early_and_late);
+        }
         let planned = self.plan(&code, spec.user_sgprs, spec.user_base)?;
         let facts = self.facts(mem, &code, &planned, &user, addr, (spec.user_sgprs, spec.user_base))?;
         self.stand_now.extend(facts.stood.iter().copied());

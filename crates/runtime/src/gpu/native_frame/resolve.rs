@@ -427,9 +427,10 @@ pub struct BufRec {
 /// that takes its buffers by address uses it for a V# it knows, and the device test checks the kernel against it. Err: the
 /// ring code the kernel names the failure by.
 ///
-/// Fields as `desc.rs` `Vsharp::decode` (Mesa gfx10-rsrc.json). Refused (`desc_gpu_refused`): ADD_TID_ENABLE, either bit above the
-/// stride in word 1, a raw buffer (OOB_SELECT 3) with a stride (ISA Table 35: whether it is swizzled decides its check), a range
-/// of more than 32 bits. The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
+/// Fields as `desc.rs` `Vsharp::decode` (Mesa gfx10-rsrc.json). Refused (`desc_gpu_refused`): ADD_TID_ENABLE, SWIZZLE_ENABLE (word 1
+/// bit 31), a range of more than 32 bits. CACHE_SWIZZLE (word 1 bit 30) is read and not used: ISA 8.1.8 Table 37 "Optionally, swizzle
+/// texture cache TC L0 cache banks", a cache-bank choice that changes no address and no data. A raw buffer (OOB_SELECT 3) with a stride
+/// that is not swizzled is checked in bytes (ISA Table 35: swizzle_en decides; Table 33: NumRecords is in bytes when not swizzled). The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
 /// `num_records * stride` (`num_records` when the stride is 0); 1 and 2 do not bound the byte offset, so the range is the rest of
 /// the run (cut to a 32-bit field), but a V# with no records (`num_records` 0) is out of range for every access (index 0 >= 0
 /// for 1, the check itself for 2): an empty range; 3 (stride 0) is `num_records`. `Vsharp::byte_size` is the same rule. A
@@ -442,7 +443,7 @@ pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[D
     let dsel = (w[3] & 0xfff) as u16;
     let fmt = ((w[3] >> 12) & 0x7f) as u8;
     let oob = (w[3] >> 28) & 3;
-    if (w[3] >> 23) & 1 != 0 || w[1] >> 30 != 0 || (oob == 3 && stride != 0) {
+    if (w[3] >> 23) & 1 != 0 || w[1] >> 31 != 0 {
         return Err(rc::CODE_DESC_GPU_REFUSED);
     }
     let got = if formatted { (fmt, dsel) } else { (0, 0) };
@@ -453,7 +454,9 @@ pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[D
         return Err(rc::CODE_DESC_GPU_DST_SEL_ONE);
     }
     let limit = if oob <= 1 && stride != 0 { w[2] } else { u32::MAX };
-    let extent = if stride == 0 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
+    // NumRecords is in bytes when the stride is 0 or the surface is not swizzled (ISA Table 33; a swizzled one is refused above), so under
+    // OOB_SELECT 3 (raw: `offset + payload > NumRecords`, Table 35) it is bytes whatever the stride (`Vsharp::extent`).
+    let extent = if stride == 0 || oob == 3 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
     if (oob == 1 || oob == 2) && w[2] != 0 {
         let (dev, end) = find_run(runs, base, 1).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
         let size = (end - base).min(u64::from(rdna::kernels::RESOLVE_UNBOUNDED_CAP)) as u32;
@@ -1075,12 +1078,38 @@ mod tests {
         let mut gap = v(0, 4, 3, 0);
         gap[0] = 0x5000;
         assert_eq!(buffer_record(&gap, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
-        // Fields the engine does not decode, and a raw buffer with a stride.
+        // A field the engine does not decode (ADD_TID_ENABLE), and a swizzled V#.
         assert_eq!(buffer_record(&v(0, 4, 3, 1 << 23), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
-        assert_eq!(buffer_record(&v(16, 4, 3, 0), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
         let mut sw = v(0, 4, 3, 0);
         sw[1] |= 1 << 31;
         assert_eq!(buffer_record(&sw, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
+        // Row desc-0154: a raw buffer (OOB_SELECT 3) with a stride that is not swizzled is checked in bytes (Table 35: swizzle_en decides;
+        // Table 33: NumRecords is bytes when not swizzled): the range is NumRecords bytes whatever the stride, and no index limit
+        // (`Vsharp::isa_bytes` and `index_limit`, the same record as the V# the CPU reads).
+        for stride in [1u32, 4, 16, 0x3fff] {
+            let b = buffer_record(&v(stride, 0x40, 3, 0), false, (0, 0), &r).unwrap();
+            assert_eq!(b, BufRec { addr: 0xA100, size: 0x40, stride, limit: u32::MAX }, "stride {stride}");
+            let cpu = crate::gpu::desc::Vsharp::decode(&v(stride, 0x40, 3, 0));
+            assert_eq!((u64::from(b.size), b.limit), (cpu.isa_bytes().unwrap(), cpu.index_limit()), "stride {stride}: the CPU's V# rule");
+        }
+        // The range is still found in its run: 0x20 records of 16 bytes would not be (0x200 bytes from 0xA100 is), 0xF01 bytes are not.
+        assert_eq!(buffer_record(&v(16, 0xF01, 3, 0), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
+        assert_eq!(buffer_record(&v(16, 0xF00, 3, 0), false, (0, 0), &r).unwrap().size, 0xF00);
+        // Row desc-0129: CACHE_SWIZZLE (word 1 bit 30; ISA Table 37 bit 62, "Optionally, swizzle texture cache TC L0 cache banks") is a cache
+        // choice that changes no address and no data: the record is the one without it, for every select and stride.
+        for oob in 0..4u32 {
+            for stride in [0u32, 4, 16] {
+                let plain = v(stride, 8, oob, 0);
+                let mut cached = plain;
+                cached[1] |= 1 << 30;
+                assert_eq!(buffer_record(&cached, false, (0, 0), &r), buffer_record(&plain, false, (0, 0), &r), "OOB_SELECT {oob} stride {stride}");
+                assert!(buffer_record(&cached, false, (0, 0), &r).is_ok(), "OOB_SELECT {oob} stride {stride}");
+            }
+        }
+        // Cache swizzle with swizzle enable is still the swizzle's refusal.
+        let mut both = v(4, 4, 0, 0);
+        both[1] |= 3 << 30;
+        assert_eq!(buffer_record(&both, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
         // The stored program's spec: a formatted program wants the V#'s own format and swizzle; a SEL_1 component is refused.
         let f = v(0, 4, 3, 75 << 12);
         assert_eq!(buffer_record(&f, true, (75, 0xFAC), &r).unwrap().size, 4);
@@ -1455,14 +1484,20 @@ mod tests {
                         for tid in [0u32, 1] {
                             for dsel in [0xFACu32, 0xFA9] {
                                 for mode in 0..3u32 {
-                                    let w = [base as u32, (base >> 32) as u32 | stride << 16, n, dsel | (0x2A << 12) | tid << 23 | oob << 28];
-                                    let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
-                                    let (formatted, expect) = match mode {
-                                        0 => (false, (0, 0)),
-                                        1 => (true, own),
-                                        _ => (true, (own.0 ^ 1, own.1)),
-                                    };
-                                    cases.push((w, formatted, expect));
+                                    // Word 1 bits 31:30: SWIZZLE_ENABLE and CACHE_SWIZZLE (only the first run of fields has them all).
+                                    for hi in [0u32, 1 << 30, 1 << 31, 3 << 30] {
+                                        if hi != 0 && (base != gb + 0x200 || dsel != 0xFAC || mode != 1) {
+                                            continue;
+                                        }
+                                        let w = [base as u32, (base >> 32) as u32 | stride << 16 | hi, n, dsel | (0x2A << 12) | tid << 23 | oob << 28];
+                                        let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
+                                        let (formatted, expect) = match mode {
+                                            0 => (false, (0, 0)),
+                                            1 => (true, own),
+                                            _ => (true, (own.0 ^ 1, own.1)),
+                                        };
+                                        cases.push((w, formatted, expect));
+                                    }
                                 }
                             }
                         }

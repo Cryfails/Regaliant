@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(Counts::get(&s.counts.queries), [2, 1, 1]);
         // Two layers judged by `verdicts`, and the owed query judged its layers too.
         assert!(Counts::get(&s.counts.verdicts)[1] >= 2 && Counts::get(&s.counts.verdicts)[0] == 0);
-        let line = s.fill_notes().pop().unwrap();
+        let line = s.fill_notes().into_iter().find(|l| l.starts_with("guest_syncs")).expect("the sync line");
         assert!(line.contains("buffer readers asked 2, over a registered surface 1, owing 1;"), "{line}");
         s.counts.new_frame();
         assert_eq!(Counts::get(&s.counts.queries), [0; 3]);

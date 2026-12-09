@@ -45,6 +45,7 @@ pub mod gpudetile;
 pub mod issue;
 pub mod live;
 pub mod live_draw;
+pub mod live_ring;
 pub(crate) mod livepresent;
 pub(crate) mod importrule;
 pub mod memstat;

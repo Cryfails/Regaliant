@@ -2004,7 +2004,7 @@ static RB_CENSUS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u8),
 /// (`live::Hooks::wait_for_writers`); a newest writer that was refused or skipped, an unknown writer, a timeout or a reader that cannot
 /// catch up is a STOP (`live::refuse_cpu_read`). Nothing without a live engine (one `OnceLock` read). A V# that cannot be read, or whose
 /// bound does not fit the helper's 32-bit product, names no range: counted (`readback_range_unresolved`, a named gap), not checked.
-pub(crate) fn rb_live_check(vs: u64, size: u64, off: u64) {
+pub(crate) fn rb_live_check(vs: u64, size: u64, off: u64, rsp: u64) {
     use crate::gpu::native_frame::live;
     if !live::installed() {
         return;
@@ -2028,7 +2028,16 @@ pub(crate) fn rb_live_check(vs: u64, size: u64, off: u64) {
     let start = base + off;
     match live::wait_for_writers(start, n) {
         Some(live::Wait::NoWriter | live::Wait::Done) | None => {}
-        Some(stop) => live::refuse_cpu_read(0x909970, start, n, stop),
+        Some(stop) => {
+            // The STOP names the game code that asked: the helper's return address (`[rsp]` at its entry), as an offset in the game's image.
+            if let Some(caller) = rd64(rsp) {
+                let base = BASE.load(Ordering::Relaxed);
+                if caller >= base && caller < base + 0x4000_0000 {
+                    live::READBACK_CALLER.store(caller - base, Ordering::Relaxed);
+                }
+            }
+            live::refuse_cpu_read(0x909970, start, n, stop)
+        }
     }
 }
 
@@ -2036,7 +2045,7 @@ pub(crate) fn rb_live_check(vs: u64, size: u64, off: u64) {
 /// hook holds the site: those call the same check).
 pub(crate) extern "sysv64" fn rb_live_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
-    rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF);
+    rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
 }
 
 /// The hook at the readback helper's entry (eboot+0x909970: rdi the V#,
@@ -2044,7 +2053,7 @@ pub(crate) extern "sysv64" fn rb_live_hook(regs: *const u64, _arg: u32) {
 pub extern "sysv64" fn rb_census_hook(regs: *const u64, _arg: u32) {
     let r = |i: usize| unsafe { *regs.add(i) };
     let (vs, size, off, rsp) = (r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
-    rb_live_check(vs, size, off);
+    rb_live_check(vs, size, off, rsp);
     let (Some(w0), Some(w2)) = (rd64(vs), rd64(vs + 8)) else { return };
     let base = w0 & 0xFFFF_FFFF_FFFF;
     let stride = (w0 >> 48) & 0x3FFF;
@@ -2066,7 +2075,7 @@ pub(crate) extern "sysv64" fn rb_observe_hook(regs: *const u64, _arg: u32) {
 
     {
         let r = |i: usize| unsafe { *regs.add(i) };
-        rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF);
+        rb_live_check(r(7), r(6) & 0xFFFF_FFFF, r(1) & 0xFFFF_FFFF, r(4));
     }
     if !obs::capture(obs::group::VISIBILITY) {
         return;

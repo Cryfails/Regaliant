@@ -238,6 +238,14 @@ static NAN_PRESERVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// translated shaders declare it (the NaN rules check runs both ways: `reconv::nan_check`).
 static NAN_OFFERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// What the device lets a module declare about floats (`VkPhysicalDeviceFloatControlsProperties`, Vulkan 1.2 core), kept as the module-load
+/// check's input (`spirv_code::float_check`); set when the device is made. All zero (nothing offered) until then.
+static FLOAT_FACTS: std::sync::Mutex<crate::gpu::spirv_code::FloatFacts> = std::sync::Mutex::new(crate::gpu::spirv_code::FloatFacts::NONE);
+
+pub fn float_facts() -> crate::gpu::spirv_code::FloatFacts {
+    *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The widths the device offers for SignedZeroInfNanPreserve (bit 0: 16, bit 1: 32, bit 2: 64).
 pub fn nan_preserve_offered() -> u32 {
     NAN_OFFERED.load(std::sync::atomic::Ordering::Relaxed)
@@ -1071,6 +1079,28 @@ fn init_inner() -> Result<(), String> {
             let on = forced.unwrap_or(!checked) && widths & 2 != 0;
             NAN_PRESERVE.store(if on { widths } else { 0 }, std::sync::atomic::Ordering::Relaxed);
             NAN_OFFERED.store(widths, std::sync::atomic::Ordering::Relaxed);
+            {
+                // (The modes per width, bit 0: 16, bit 1: 32, bit 2: 64, and how independently the device lets a module set them.)
+                use crate::gpu::spirv_code::{FloatFacts, Independence};
+                let w = |a: vk::Bool32, b: vk::Bool32, c: vk::Bool32| b_(a) | b_(b) << 1 | b_(c) << 2;
+                fn b_(x: vk::Bool32) -> u32 {
+                    u32::from(x != 0)
+                }
+                let indep = |i: vk::ShaderFloatControlsIndependence| match i {
+                    vk::ShaderFloatControlsIndependence::ALL => Independence::All,
+                    vk::ShaderFloatControlsIndependence::NONE => Independence::None,
+                    _ => Independence::Only32,
+                };
+                *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = FloatFacts {
+                    snz: widths,
+                    preserve: w(p12.shader_denorm_preserve_float16, p12.shader_denorm_preserve_float32, p12.shader_denorm_preserve_float64),
+                    flush: w(p12.shader_denorm_flush_to_zero_float16, p12.shader_denorm_flush_to_zero_float32, p12.shader_denorm_flush_to_zero_float64),
+                    rte: w(p12.shader_rounding_mode_rte_float16, p12.shader_rounding_mode_rte_float32, p12.shader_rounding_mode_rte_float64),
+                    rtz: w(p12.shader_rounding_mode_rtz_float16, p12.shader_rounding_mode_rtz_float32, p12.shader_rounding_mode_rtz_float64),
+                    denorm_independence: indep(p12.denorm_behavior_independence),
+                    rounding_independence: indep(p12.rounding_mode_independence),
+                };
+            }
             crate::info!(
                 "Vulkan: NaN, infinity and signed-zero preservation {} ({}; DS_NAN_PRESERVE=1 or 0 overrides)",
                 if on { "declared by every translated shader" } else { "not declared" },

@@ -1531,6 +1531,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
+    ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
@@ -3332,9 +3333,7 @@ impl DrawLane {
     fn plan_offset(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, offset, count, initiator]) = c.payload.get(..4) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
-        if initiator != 0 {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         if c.index_base % width != 0 {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
@@ -3360,9 +3359,7 @@ impl DrawLane {
     fn plan_index2(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         let Some(&[max_size, lo, hi, count, initiator]) = c.payload.get(..5) else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
-        if initiator != 0 {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, 0)?;
         let (ty, width) = index_type_of(regs)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
         if base % width != 0 {
@@ -3399,9 +3396,7 @@ impl DrawLane {
         let p = |i: usize| c.payload[i];
         // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
         let initiator = if multi { p(8) } else { p(3) };
-        if initiator != if indexed { 0 } else { 2 } {
-            return Err(Skip::of(refusal::DRAW_INITIATOR));
-        }
+        vgt::initiator(initiator, if indexed { 0 } else { 2 })?;
         // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
         // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
         // is: `check_indirect`).
@@ -3572,9 +3567,13 @@ impl DrawLane {
         if c.predicated {
             return Err(Skip::of(refusal::DRAW_PREDICATED));
         }
+        // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
+        vgt::gate(c.regs)?;
         let planned = match c.opcode {
             op::DRAW_INDEX_AUTO => {
                 let vertices = c.payload.first().copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?;
+                // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
+                vgt::initiator(c.payload.get(1).copied().ok_or(refusal::DRAW_OPCODE_UNSUPPORTED)?, 2)?;
                 (vertices != 0).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset(c, cx)?,
@@ -3701,6 +3700,10 @@ impl DrawLane {
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
+                }
+                // The scissor reaches outside the viewport: the console's guard band may keep geometry Vulkan's clip volume removes there.
+                if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
+                    notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
@@ -3961,7 +3964,7 @@ impl DrawLane {
         let join_runs = if job_count != 0 { cx.io.arena.device_runs() } else { None };
         let joinable = join_runs.as_ref().is_some_and(|runs| {
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
-            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.is_replay())
+            self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
         let same = self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
@@ -4546,7 +4549,7 @@ impl DrawLane {
                     return Err(resolve::refusal::LOAD_ADDRESS_UNPROVEN);
                 }
             }
-            let uses = cx.unrun.is_replay();
+            let uses = cx.unrun.records_uses();
             let stamp = resolve::Stamp { recording: cx.io.rec.recording(), start: epoch0, now: cx.io.rec.write_epoch() };
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
@@ -5365,6 +5368,7 @@ impl DrawLane {
 }
 
 pub mod reads;
+mod vgt;
 mod survey;
 #[cfg(test)]
 mod tests;

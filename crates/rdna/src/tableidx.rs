@@ -747,6 +747,21 @@ mod tests {
         assert_eq!(bound(&w), None);
     }
 
+    /// An instruction the analysis has no rule for (here `s_xnor_b32`, a scalar ALU op with no arm) leaves its destination unknown: the
+    /// load that reads it has no bound (the caller names that `image_table_extent_unknown`), even from constants; a later mask puts a
+    /// bound back, and the unknown register is not guessed.
+    #[test]
+    fn an_instruction_with_no_rule_gives_no_bound_until_a_mask_bounds_it_again() {
+        let mut w = vec![sopk("s_movk_i32", 0, 5), sop2("s_xnor_b32", 1, 0, 0)];
+        w.extend(table_load(1));
+        w.push(ENDPGM);
+        assert_eq!(bound(&w), None);
+        let mut w = vec![sopk("s_movk_i32", 0, 5), sop2("s_xnor_b32", 1, 0, 0), sop2("s_and_b32", 1, 1, 128 + 7), sop2("s_lshl_b32", 1, 1, 128 + 5)];
+        w.extend(table_load(1));
+        w.push(ENDPGM);
+        assert_eq!(bound(&w), Some((7 << 5, 5)));
+    }
+
     #[test]
     fn a_pointer_table_takes_the_proven_length_and_an_unproven_one_has_none() {
         use crate::analysis::{table_proven_extents_for_test, Prov, Ptr, ResKind, Resource};

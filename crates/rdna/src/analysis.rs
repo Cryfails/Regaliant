@@ -1922,4 +1922,196 @@ mod tests {
         // v_mov_b32 v17, 1.0 (src0 0xf2).
         assert_eq!(slices(Some(0x7e2202f2)), vec![(0x74, false), (0x174, false)]);
     }
+
+    // ---- Coverage round R3: the proof limits of the scalar and range analysis, each named value with its test ----
+
+    /// Opcode of `name` in an instruction table (the tables list `name/alias` for a few).
+    fn tab_op(t: &[(u16, &str)], name: &str) -> u32 {
+        t.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("{name}")).0 as u32
+    }
+
+    /// `global_load_dword v1, v1, s48 offset:12` (RDNA 2 ISA 13.8.1: SEG 2 = global, SADDR s48, OFFSET 12) after `s_load_dwordx4 s[48:51],
+    /// s[0:1], 0x8`: the proven extent of the one global base, the instruction `load` after `body`.
+    fn global_reach(body: &[u32], load: [u32; 2]) -> Option<u32> {
+        let mut words = vec![0xf408_0c00, 0xfa00_0008];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&load);
+        words.push(0xbf81_0000);
+        let code = crate::decode_program(&words).unwrap();
+        assert!(code.iter().any(|i| i.enc == Enc::Global), "{:?}", code.iter().map(|i| i.name()).collect::<Vec<_>>());
+        let plan = analyze(&code, 2, 0);
+        let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global && r.dwords.len() == 2).collect();
+        assert_eq!(g.len(), 1, "{:?}", plan.resources);
+        g[0].proven_extent
+    }
+
+    const GLOBAL_LOAD: [u32; 2] = [0xdc30_800c, 0x0130_0001];
+    /// `v_mov_b32 v1, 0` and `v_mov_b32 v1, 4`: the address VGPR holds a constant in every lane.
+    fn v1_is(inline: u32) -> u32 {
+        0x7e00_0000 | 1 << 17 | tab_op(crate::tables::VOP1, "v_mov_b32") << 9 | (128 + inline)
+    }
+
+    /// Row proof-0016: a `global_*` access reaches the bytes its opcode moves past `VGPR + OFFSET` (RDNA 2 ISA 12.18.3, Table 51: byte, short,
+    /// dword, dwordx2, dwordx3, dwordx4); the LDS bit (the data goes to LDS), the ADDTID forms (a hardware thread id is the address) and SADDR
+    /// = exec_hi give no reach (`None`); SADDR = NULL has no SGPR base at all, so the access is no global base.
+    #[test]
+    fn a_global_access_reaches_what_its_opcode_and_fields_prove_and_no_more() {
+        use crate::tables::GLOBAL;
+        // v1 = 0, offset 12, 4 bytes.
+        assert_eq!(global_reach(&[v1_is(0)], GLOBAL_LOAD), Some(16));
+        // global_load_ubyte: 1 byte; global_load_dwordx4: 16 bytes.
+        let with_op = |name: &str| [0xdc00_800c | tab_op(GLOBAL, name) << 18, GLOBAL_LOAD[1]];
+        assert_eq!(global_reach(&[v1_is(0)], with_op("global_load_ubyte")), Some(13));
+        assert_eq!(global_reach(&[v1_is(0)], with_op("global_load_dwordx4")), Some(28));
+        // An address VGPR no code bounds proves nothing.
+        assert_eq!(global_reach(&[], GLOBAL_LOAD), None);
+        // The LDS bit (13), the ADDTID form, SADDR = exec_hi (0x7f): no reach.
+        assert_eq!(global_reach(&[v1_is(0)], [GLOBAL_LOAD[0] | 1 << 13, GLOBAL_LOAD[1]]), None);
+        assert_eq!(global_reach(&[v1_is(0)], with_op("global_load_dword_addtid")), None);
+        assert_eq!(global_reach(&[v1_is(0)], [GLOBAL_LOAD[0], 0x017f_0001]), None);
+        // SADDR = NULL (0x7d): the address is a 64-bit VGPR pair, not a base the SGPRs name: no global base resource at all.
+        let words = [0xf408_0c00, 0xfa00_0008, v1_is(0), GLOBAL_LOAD[0], 0x017d_0001, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 2, 0);
+        assert!(plan.resources.iter().all(|r| r.kind != ResKind::Global), "{:?}", plan.resources);
+    }
+
+    /// Row proof-0017: the lowest address a lane can reach is `lowest VGPR + signed OFFSET` (the 12-bit global OFFSET is signed, ISA 13.8.1);
+    /// below the base there is no extent from the base to prove. Row proof-0015 (global form): a high end past 2^32 is not claimed to wrap.
+    #[test]
+    fn a_global_access_below_its_base_or_past_32_bits_proves_no_extent() {
+        // offset:-4 (12 bits, 0xffc) at v1 = 0: the lowest address is -4. At v1 = 4 it is 0 and the access reaches 4 bytes of the base.
+        let minus4 = [GLOBAL_LOAD[0] & !0xfff | 0xffc, GLOBAL_LOAD[1]];
+        assert_eq!(global_reach(&[v1_is(0)], minus4), None);
+        assert_eq!(global_reach(&[v1_is(4)], minus4), Some(4));
+        // v_mov_b32 v1, -16 (0xfffffff0): offset 0, 4 bytes ends at 0xfffffff4 (fits); offset 12 ends at 2^32 (does not).
+        let neg16 = 0x7e00_0000 | 1 << 17 | tab_op(crate::tables::VOP1, "v_mov_b32") << 9 | 0xd0;
+        assert_eq!(global_reach(&[neg16], [GLOBAL_LOAD[0] & !0xfff, GLOBAL_LOAD[1]]), Some(0xffff_fff4));
+        assert_eq!(global_reach(&[neg16], GLOBAL_LOAD), None);
+    }
+
+    /// The reach of a buffer access `w0 w1` of V# s[4:7] (read through `s_load_dwordx4`) after `body`: Some(bytes), as in
+    /// `a_mubuf_access_reaches_its_offsets_and_the_bytes_it_moves`.
+    fn buffer_reach(body: &[u32], w0: u32, w1: u32) -> Option<u32> {
+        let mut words = vec![0xf408_0100, 0xfa00_0000, 0xbf8c_c07f];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[w0, w1, 0xbf81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = analyze(&code, 2, 0);
+        let b: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Buffer).collect();
+        assert_eq!(b.len(), 1, "{:?}", plan.resources);
+        b[0].proven_extent
+    }
+
+    /// Row proof-0014 (SOFFSET an SGPR with no interval) and row proof-0015 (buffer form: the sum passes 2^32): neither is claimed.
+    #[test]
+    fn a_buffer_access_with_an_unproven_soffset_or_a_sum_past_32_bits_proves_no_extent() {
+        // buffer_load_dword v1, v0, s[4:7], s8 offset:8: s8 is no user data and nothing set it.
+        assert_eq!(buffer_reach(&[], 0xe030_0008, 0x0801_0100), None);
+        // After s_mov_b32 s8, 4 the same access reaches 4 + 8 + 4 bytes.
+        let (set, load) = ([0xbe88_0384], (0xe030_0008, 0x0801_0100));
+        assert_eq!(buffer_reach(&set, load.0, load.1), Some(16));
+        // v_mov_b32 v0, -16; buffer_load_dword v1, v0, s[4:7], 0 offen offset:N: N = 8 ends at 0xfffffffc, N = 20 at 2^32 + 8.
+        let neg16 = 0x7e00_0000 | tab_op(crate::tables::VOP1, "v_mov_b32") << 9 | 0xd0;
+        assert_eq!(buffer_reach(&[neg16], 0xe030_1008, 0x8001_0100), Some(0xffff_fffc));
+        assert_eq!(buffer_reach(&[neg16], 0xe030_1014, 0x8001_0100), None);
+    }
+
+    /// The plan errors of a program that builds the V# s[4:7] = {0, 0, `s6`, 0x10005004} with `s6` set by `set` (two words or one) and then
+    /// reads a buffer through it after a branch on s20 that skips the second setting of s6.
+    fn built_buffer_errors(first: u32, second: u32) -> Vec<String> {
+        // s_mov_b32 s4, 0; s_mov_b32 s5, 0; s6 = first; s_mov_b32 s7, <lit>; s_cmp_eq_u32 s20, 0; s_cbranch_scc1 +1; s6 = second;
+        // buffer_load_dword v1, v0, s[4:7], 0 offen; s_endpgm.
+        let words = [0xbe84_0380, 0xbe85_0380, first, 0xbe87_03ff, 0x1000_5004, 0xbf06_8014, 0xbf85_0001, second, 0xe030_1000, 0x8001_0100, 0xbf81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let names: Vec<_> = code.iter().map(|i| i.name().unwrap_or("")).collect();
+        assert_eq!((names[4], names[5], names[7], names[8]), ("s_cmp_eq_u32", "s_cbranch_scc1", "buffer_load_dword", "s_endpgm"), "{names:?}");
+        analyze(&code, 2, 0).errors
+    }
+
+    /// Row proof-0003: a descriptor dword two paths set differently is `Unknown` where they join, and the resource that reads it is the named plan
+    /// error `has unresolvable descriptor dwords`; the same two paths setting it alike resolve.
+    #[test]
+    fn a_descriptor_dword_two_paths_set_differently_is_unresolvable_where_they_join() {
+        // s_mov_b32 s6, 16 / s_mov_b32 s6, 32 (inline 160) against s_mov_b32 s6, 16 twice.
+        let (s16, s32) = (0xbe86_0390, 0xbe86_03a0);
+        let e = built_buffer_errors(s16, s32);
+        assert!(e.iter().any(|m| m.contains("unresolvable descriptor dwords")), "{e:?}");
+        assert_eq!(built_buffer_errors(s16, s16), Vec::<String>::new());
+    }
+
+    /// Row proof-0025: SALU constant folding follows the listed ops (`s_add_u32` with 0 keeps 16); any other op (here `s_min_u32 s6, s6, 32`, whose
+    /// result is 16) leaves its destination `Unknown`, so the descriptor it builds is unresolvable by name.
+    #[test]
+    fn a_salu_op_outside_the_folded_set_leaves_its_result_unknown() {
+        use crate::tables::SOP2;
+        let sop2 = |name: &str, d: u32, s0: u32, s1: u32| 0x8000_0000 | tab_op(SOP2, name) << 23 | d << 16 | s1 << 8 | s0;
+        // s_add_u32 s6, s6, 0 is folded; s_min_u32 s6, s6, 32 is not.
+        let folded = built_buffer_errors(0xbe86_0390, sop2("s_add_u32", 6, 6, 128));
+        assert_eq!(folded, Vec::<String>::new());
+        let min = built_buffer_errors(0xbe86_0390, sop2("s_min_u32", 6, 6, 128 + 32));
+        assert!(min.iter().any(|m| m.contains("unresolvable descriptor dwords")), "{min:?}");
+    }
+
+    /// Row proof-0024: a counter that moves up to a compare constant by one a visit is given up after more than 8 changes of the loop head's entry
+    /// (`MAX_VISITS`): the same counted loop proves its 816 bytes when the program holds no other small constants, and no extent when it holds twenty
+    /// (each one a stop the interval steps through, one visit each).
+    #[test]
+    fn a_loop_counter_that_changes_its_entry_more_than_eight_times_is_given_up() {
+        let loop_words = [0xBE9A0380, 0xBF04B11A, 0xBF840005, 0x98EAA01A, 0xF4080400, 0xD4000000, 0x811A811A, 0xBF82FFF9, 0xBF810000];
+        let extent = |dummies: u32| {
+            // s_cmp_eq_u32 s20, k: SOPC op 6; the constants 1 to 20 are compare constants of the program (`bounds`).
+            let mut words: Vec<u32> = (1..=dummies).map(|k| 0xbf06_0000 | (128 + k) << 8 | 0x14).collect();
+            words.extend_from_slice(&loop_words);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze(&code, 2, 0);
+            let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global).collect();
+            assert_eq!(g.len(), 1);
+            g[0].proven_extent
+        };
+        assert_eq!(extent(0), Some(816));
+        assert_eq!(extent(20), None);
+    }
+
+    /// Row proof-0023: one instruction the range proof cannot follow (`s_memrealtime` writes SGPRs outside the scalar-load transfer, a branch whose
+    /// target is outside the code can skip a comparison) drops every range fact of the program: the same global load that proves 16 bytes proves none.
+    #[test]
+    fn an_instruction_the_range_proof_cannot_follow_drops_every_proven_extent() {
+        let extent = |before: &[u32]| {
+            let mut words = vec![0xf408_0c00, 0xfa00_0008];
+            words.extend_from_slice(before);
+            words.extend_from_slice(&[v1_is(0), GLOBAL_LOAD[0], GLOBAL_LOAD[1], 0xbf81_0000]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze(&code, 2, 0);
+            let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Global && r.dwords.len() == 2).collect();
+            assert_eq!(g.len(), 1);
+            g[0].proven_extent
+        };
+        assert_eq!(extent(&[]), Some(16));
+        // s_memrealtime s[8:9] (SMEM op 0x25; second word SOFFSET null).
+        let rt = 0xf400_0000 | tab_op(crate::tables::SMEM, "s_memrealtime") << 18 | 8 << 6;
+        assert_eq!(extent(&[rt, 0xfa00_0000]), None);
+        // s_cbranch_scc1 100 (0xbf850064): a branch whose target is outside the code (the load stays reachable by the fall-through).
+        assert_eq!(extent(&[0xbf85_0064]), None);
+    }
+
+    /// Row proof-0010: a scalar load at a run-time offset no interval bounds (a register compared to a register) keeps no proven extent
+    /// (`scalar_loop_bounded_by_a_register_proves_no_extent`), and the same loop bounded by a constant does
+    /// (`scalar_loop_counter_bounds_the_offset_of_an_s_load`); this one adds the s_buffer_load form, whose offset register holds a value from nowhere.
+    #[test]
+    fn a_scalar_buffer_load_at_an_offset_nothing_bounds_proves_no_extent() {
+        // s_buffer_load_dword s8, s[4:7], s9 (SOFFSET register s9, nothing set it); the V# is s[4:7] = {0,0,16,0x10005004}.
+        let sbl = |soff: u32| {
+            let words = [0xbe84_0380, 0xbe85_0380, 0xbe86_0390, 0xbe87_03ff, 0x1000_5004, 0xf420_0202, soff << 25, 0xbf81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            assert_eq!(code[4].base_name(), Some("s_buffer_load_dword"));
+            let plan = analyze(&code, 2, 0);
+            let b: Vec<_> = plan.resources.iter().filter(|r| r.kind == ResKind::Buffer).collect();
+            assert_eq!(b.len(), 1, "{:?}", plan.resources);
+            b[0].proven_extent
+        };
+        // SOFFSET s9 (unset): none. SOFFSET null (0x7d): offset 0, 4 bytes.
+        assert_eq!(sbl(9), None);
+        assert_eq!(sbl(0x7d), Some(4));
+    }
 }

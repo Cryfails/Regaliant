@@ -249,8 +249,15 @@ impl Memory for Guest {
 /// memoized native objects does).
 #[derive(Default)]
 struct IdRegistry {
-    /// Each view's heap index and the walk's flip that last named it (`recycle`).
-    images: crate::gpu::fx::Map<([u32; 8], View), (u32, u64)>,
+    /// Each view's heap index, the walk's flip that last named it (`recycle`) and the flip it was
+    /// last told the executor in use (`used_views`).
+    images: crate::gpu::fx::Map<([u32; 8], View), (u32, u64, u64)>,
+    /// Views named again told the executor, each at most every `USED_EVERY` flips (heap index,
+    /// storage): the executor's textures' checks take the textures bound lately, and a view known
+    /// here is named to the executor once, when it is made. Without, a texture in steady use
+    /// left the checks ~120 flips after its view was made, and the layers the title mapped in
+    /// later stayed zeros: the lights' patterns of window 5's spot, NATIVE-FINDINGS.md 2026-12-09.
+    used_views: Vec<(u32, bool)>,
     /// The walk's flips so far, for the views' ages.
     flip: u64,
     /// Heap indices given back by views not named for `view_age` flips: sampled, storage, and
@@ -330,7 +337,7 @@ impl IdRegistry {
         let (flip, age) = (self.flip, view_age());
         let (fs, fst, fsm) = (&mut self.free_sampled, &mut self.free_storage, &mut self.free_storage_mips);
         let mut n = 0u64;
-        self.images.retain(|(_, v), &mut (i, last)| {
+        self.images.retain(|(_, v), &mut (i, last, _)| {
             if last.saturating_add(age) > flip {
                 return true;
             }
@@ -366,6 +373,10 @@ pub(super) fn class_slot(c: rdna::translate::NumClass) -> usize {
         rdna::translate::NumClass::Uint => 2,
     }
 }
+
+/// How often a view in use is told the executor (`IdRegistry::used_views`), in the walk's flips:
+/// well inside the executor's `RETEX_RECENT` (120).
+const USED_EVERY: u64 = 32;
 
 /// `DS_NATIVE_VIEW_AGE=<flips>`: the flips a view goes unnamed before the full heap takes its
 /// index back (`IdRegistry::recycle`; 300 by default, ~10 s at 30 flips a second).
@@ -435,6 +446,11 @@ impl IdRegistry {
         let flip = self.flip;
         if let Some(e) = self.images.get_mut(&(*t, view)) {
             e.1 = flip;
+            if flip.saturating_sub(e.2) >= USED_EVERY {
+                e.2 = flip;
+                self.used_views.push((e.0, view.storage));
+                VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok(e.0);
         }
         let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
@@ -464,7 +480,7 @@ impl IdRegistry {
             None if self.recycle() => self.take_index(view).ok_or_else(full)?,
             None => return Err(full()),
         };
-        self.images.insert((*t, view), (i, self.flip));
+        self.images.insert((*t, view), (i, self.flip, self.flip));
         self.new_views.push((i, *raw, view));
         VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
@@ -1847,13 +1863,14 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         if let Some(f) = st.exec.as_mut() {
             f.image_owners(&owners);
             if VIEWS_NEW.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                let (nv, nsm) = {
+                let (nv, nsm, used) = {
                     let mut g = reg();
-                    (std::mem::take(&mut g.new_views), std::mem::take(&mut g.new_samplers))
+                    (std::mem::take(&mut g.new_views), std::mem::take(&mut g.new_samplers), std::mem::take(&mut g.used_views))
                 };
                 if !nv.is_empty() || !nsm.is_empty() {
                     f.views(nv, nsm);
                 }
+                super::images::views_used(used);
             }
             let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone(), run: 0, member: None });
             match (kind, &r, cmd) {
@@ -2646,13 +2663,14 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
     use std::sync::atomic::Ordering;
     let views = |f: &mut super::exec::Front| {
         if VIEWS_NEW.swap(false, Ordering::AcqRel) {
-            let (nv, nsm) = {
+            let (nv, nsm, used) = {
                 let mut g = reg();
-                (std::mem::take(&mut g.new_views), std::mem::take(&mut g.new_samplers))
+                (std::mem::take(&mut g.new_views), std::mem::take(&mut g.new_samplers), std::mem::take(&mut g.used_views))
             };
             if !nv.is_empty() || !nsm.is_empty() {
                 f.views(nv, nsm);
             }
+            super::images::views_used(used);
         }
     };
     let add = |st: &mut State, o: &Outcome| {

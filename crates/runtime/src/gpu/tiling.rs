@@ -316,9 +316,13 @@ pub struct Layout {
     /// Bytes per array slice (whole mip chain).
     pub slice_size: u64,
     pub mips: Vec<MipLayout>,
-    /// Per-element offset tables within a block: offset = xs[x % bw] ^ ys[y % bh].
+    /// Per-element offset tables within a block: offset = xs[x % bw] ^ ys[y % bh] ^ the array
+    /// slice's `zs` term.
     xs: Vec<u32>,
     ys: Vec<u32>,
+    /// The array slice's part of the in-block offsets, by the slice's low bits (`slice_xor`; a
+    /// power-of-two length, one zero where the pattern names no slice bit).
+    zs: Vec<u32>,
 }
 
 fn shift_ceil(v: u32, s: u32) -> u32 {
@@ -405,10 +409,22 @@ pub fn layout(sw: u32, elem_log2: u32, texel_w: u32, texel_h: u32, levels: u32, 
     }
     let xs = (0..bw).map(|x| field_offset(&p, block_log2, 0, x)).collect();
     let ys = (0..bh).map(|y| field_offset(&p, block_log2, 1, y)).collect();
-    Some(Layout { sw, elem_log2, block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys })
+    // (The XOR swizzles fold the array slice's low bits into the pipe bits, as addrlib's
+    // `ComputeSurfaceAddrFromCoordMacroTiled` passes the slice to the pattern: with 16 pipes, bits
+    // 8-11 take slice bits 3-0. Left out, 15 slices in 16 of an array or cube had their 256-byte
+    // pieces shuffled, the local lights' shadow maps the title wrote in seams on an 8-texel grid
+    // and all their patterns' layers but every 16th, NATIVE-FINDINGS.md 2026-12-09.)
+    let zbits = p.iter().take(block_log2 as usize).map(|&b| 16 - (((b >> 32) & 0xFFFF) as u16).leading_zeros()).max().unwrap_or(0);
+    let zs = (0..1u32 << zbits).map(|z| field_offset(&p, block_log2, 2, z)).collect();
+    Some(Layout { sw, elem_log2, block_w: bw, block_h: bh, block_log2, slice_size, mips, xs, ys, zs })
 }
 
 impl Layout {
+    /// Array slice `slice`'s part of its elements' in-block offsets (the XOR swizzles' slice bits).
+    pub fn slice_xor(&self, slice: u32) -> u32 {
+        self.zs[slice as usize & (self.zs.len() - 1)]
+    }
+
     /// Byte offset of element (x, y) of `mip` in array slice `slice`.
     pub fn offset(&self, mip: usize, slice: u32, x: u32, y: u32) -> u64 {
         let m = &self.mips[mip];
@@ -420,7 +436,7 @@ impl Layout {
         let (bx, by) = (x / self.block_w, y / self.block_h);
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
         let block = (by as u64 * pitch_blocks + bx as u64) << self.block_log2;
-        let inner = self.xs[(x % self.block_w) as usize] ^ self.ys[(y % self.block_h) as usize];
+        let inner = self.xs[(x % self.block_w) as usize] ^ self.ys[(y % self.block_h) as usize] ^ self.slice_xor(slice);
         base + block + inner as u64
     }
 
@@ -483,6 +499,7 @@ impl Layout {
         let (bw, mh) = (self.block_w as usize, self.block_h as usize - 1);
         let bsize = 1usize << self.block_log2;
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
+        let zx = self.slice_xor(slice) as usize;
         let mut r = 0;
         while r < rows {
             let gy = y0 + r;
@@ -493,7 +510,7 @@ impl Layout {
                 let blk = (brow + ((bx as u64) << self.block_log2)) as usize;
                 let whole = src.get(blk..blk + bsize);
                 for k in 0..band {
-                    let ysv = self.ys[(gy + k) & mh] as usize;
+                    let ysv = self.ys[(gy + k) & mh] as usize ^ zx;
                     let at = (r + k) * w * N + x0 * N;
                     let orow = &mut out[at..at + xs.len() * N];
                     match whole {
@@ -528,9 +545,10 @@ impl Layout {
         let (lw, lh) = (self.block_w.trailing_zeros(), self.block_h.trailing_zeros());
         let (mw, mh) = (self.block_w as usize - 1, self.block_h as usize - 1);
         let pitch_blocks = (m.pitch / self.block_w).max(1) as u64;
+        let zx = self.slice_xor(slice);
         for (r, orow) in out.chunks_exact_mut(w * N).enumerate() {
             let gy = y0 + r + ty;
-            let ysv = self.ys[gy & mh];
+            let ysv = self.ys[gy & mh] ^ zx;
             let rb = base + (((gy >> lh) as u64 * pitch_blocks) << self.block_log2);
             for x in 0..w {
                 let gx = x + tx;
@@ -586,6 +604,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn xor_swizzles_take_the_slice() {
+        // The _X modes' in-block offsets take the array slice's low bits through the pattern's
+        // slice masks (addrlib passes the slice to the pattern); the others take none.
+        for sw in [1u32, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27] {
+            for el in 0..5u32 {
+                let Some(l) = layout(sw, el, 1024, 1024, 1, false) else { continue };
+                let p = pattern(sw, el).unwrap();
+                for slice in 0..40u32 {
+                    let want = field_offset(&p, l.block_log2, 2, slice);
+                    assert_eq!(l.slice_xor(slice), want, "sw {sw} elem {el} slice {slice}");
+                    for (x, y) in [(0u32, 0u32), (13, 7), (200, 900)] {
+                        let o = l.offset(0, slice, x, y) - slice as u64 * l.slice_size;
+                        assert_eq!(o, l.offset(0, 0, x, y) ^ want as u64, "sw {sw} elem {el} slice {slice} ({x}, {y})");
+                    }
+                }
+                // (The _X modes; the _T modes, numbered among the XOR modes, take none.)
+                assert_eq!(matches!(sw, 20..=27), (1..16).any(|z| l.slice_xor(z) != 0), "sw {sw} elem {el}");
+            }
+        }
+        // The local lights' shadow atlas (64 KiB Z_X, 4-byte depth, 16 pipes): slice bits 3-0 in
+        // address bits 8-11.
+        let l = layout(24, 2, 1024, 1024, 1, false).unwrap();
+        assert_eq!(l.slice_xor(1), 1 << 11);
+        assert_eq!(l.slice_xor(8), 1 << 8);
+        assert_eq!(l.slice_xor(16), 0);
     }
 
     #[test]

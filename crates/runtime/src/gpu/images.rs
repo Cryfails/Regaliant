@@ -4392,7 +4392,7 @@ impl Images {
         let (lw, lh) = (lay.block_w.trailing_zeros(), lay.block_h.trailing_zeros());
         let mut dispatches: Vec<(Vec<u8>, u32, u32)> = Vec::with_capacity(parts.len());
         let mut detiled = 0u64;
-        for (i, &(mip, _, _, len)) in parts.iter().enumerate() {
+        for (i, &(mip, layer, _, len)) in parts.iter().enumerate() {
             let m = &lay.mips[mip];
             let (tx, ty) = m.tail.unwrap_or((0, 0));
             let count = (len as u64).div_ceil(4);
@@ -4411,6 +4411,8 @@ impl Images {
             pc[8] = count as u32;
             pc[9] = (gx * DETILE_LOCAL_SIZE as u64) as u32;
             pc[10] = t_total as u32;
+            // (The array slice's part of the in-block offsets: the XOR swizzles' slice bits.)
+            pc[11] = lay.slice_xor(layer);
             pc[12..28].copy_from_slice(&masks);
             dispatches.push((pc.iter().flat_map(|w| w.to_le_bytes()).collect(), gx as u32, gy as u32));
             detiled += len as u64;

@@ -45,6 +45,21 @@ pub struct Img {
 /// 23 GB budget and stalled, run -114237). A texture bound again is asked again from then.
 const RETEX_RECENT: u64 = 120;
 
+/// Views the binder found named again (`shadow::IdRegistry::used_views`: heap index, storage),
+/// for `Reg::tex_tick` to count their images bound now.
+static USED_VIEWS: parking_lot::Mutex<Vec<(u32, bool)>> = parking_lot::Mutex::new(Vec::new());
+
+/// The binder's views named again since its last hand-over (`USED_VIEWS`; past 2^18 waiting,
+/// where no flip takes them, the rest dropped).
+pub fn views_used(v: Vec<(u32, bool)>) {
+    if !v.is_empty() {
+        let mut g = USED_VIEWS.lock();
+        if g.len() < 1 << 18 {
+            g.extend(v);
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct IStats {
     pub images: u64,
@@ -3620,6 +3635,11 @@ impl Reg {
                 let Some(k) = Images::key_of(&Tsharp::decode(&raw)) else { continue };
                 let rk = self.resolved(&k);
                 if !keys.contains(&rk) {
+                    // (The T#'s metadata words: COMPRESSION_EN, word 6 bit 21, and the metadata's
+                    // address, word 6's top byte and word 7: whether the texture unit reads the
+                    // image through its HTILE or DCC.)
+                    let meta = ((raw[7] as u64) << 16) | (((raw[6] >> 24) as u64) << 8);
+                    crate::info!("native exec: cmpprog's T# of {:#x} {:?} {}x{}x{}: {:08x?}: compression {}, write compression {}, metadata {meta:#x}", k.base, k.format, k.width, k.height, k.layers, raw, (raw[6] >> 21) & 1, (raw[6] >> 20) & 1);
                     keys.push(rk);
                 }
             }
@@ -4175,6 +4195,19 @@ impl Reg {
     pub fn refresh_changed(&mut self, ex: &mut Exec) {
         let t_all = std::time::Instant::now();
         self.rparts = [std::time::Duration::ZERO; 5];
+        // (The images of the views the binder found named again: bound now, so that a texture in
+        // steady use stays among those checked, `shadow::IdRegistry::used_views`.)
+        let used = std::mem::take(&mut *USED_VIEWS.lock());
+        if !used.is_empty() {
+            let tf = self.title_flip;
+            for (i, st) in used {
+                if let Some(k) = self.idx_owner[st as usize].get(i as usize).copied().flatten() {
+                    if let Some(img) = self.images.get_mut(&k) {
+                        img.last = img.last.max(tf);
+                    }
+                }
+            }
+        }
         if super::tex::on() {
             self.tex_tick(ex);
         } else {

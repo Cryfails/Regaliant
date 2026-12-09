@@ -2320,8 +2320,9 @@ pub const DETILE_PC_WORDS: usize = 28;
 /// ty); bytes from `src_len` (a multiple of 4) on read as zero. Push constants: {src_off,
 /// dst_off, w, h, tx, ty, pitch_blocks, block_log2 | lw << 8 | lh << 16 |
 /// elem_log2 << 24, count, stride, src_len, a word XORed into every element's
-/// in-block offset (0 for a 2D part; a thick 3D slice's depth term, its slab's
-/// offset in `src_off`), then per address bit i < 16 x mask | y mask << 16}.
+/// in-block offset (a 2D part's array slice term, the XOR swizzles' slice bits;
+/// a thick 3D slice's depth term, its slab's offset in `src_off`), then per
+/// address bit i < 16 x mask | y mask << 16}.
 pub fn detile() -> Vec<u32> {
     build_detile().expect("detile kernel")
 }

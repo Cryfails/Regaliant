@@ -340,6 +340,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         rsrc1: RSRC1_BASELINE,
         // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords in wave64, the smaller granule) is just enough.
         vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
+        denorm32_left: false,
     }
 }
 

@@ -1072,6 +1072,9 @@ pub struct CsProgram {
     /// by name (`vgpr_allocation_reading_unproven`) where the two granule readings tell the allocation apart. The dispatch's allocation
     /// must be the header's (`vgpr_allocation_differs_from_program`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
+    /// The module leaves its f32 denormals to the device (`spirv_code::denorm32_left`): the dispatch tells the image store the module it ran
+    /// by its handle, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
+    pub denorm32_left: bool,
 }
 
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
@@ -2329,6 +2332,9 @@ impl SeamCompute {
                 },
             }
         };
+        if prog.denorm32_left {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(prog.object.shader));
+        }
         if let Some((n, detail)) = initiator_refusal(d.initiator) {
             return Err(Why { detail, ..Why::new(n) });
         }

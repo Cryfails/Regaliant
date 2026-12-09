@@ -3660,6 +3660,14 @@ impl DrawLane {
             _ => None,
         };
         let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() };
+        // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
+        // Where the device offers the modes no flag is set and this is two bool tests.
+        if program.denorm32_left[0] {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(program.vertex));
+        }
+        if let (true, Some(px)) = (program.denorm32_left[1], program.pixel) {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(px));
+        }
         state.validate(caps, shaders)?;
         if let Some(back) = &back {
             back.validate(caps, shaders)?;

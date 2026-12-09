@@ -1017,6 +1017,28 @@ fn unproven_contents_are_named_by_what_is_known_of_the_surface() {
 }
 
 #[test]
+fn an_overlap_unproves_only_its_cells_and_a_recorded_write_proves_them_again() {
+    use std::collections::BTreeSet;
+    const IMG: u64 = 0x4000;
+    let mut l = WriteLedger::default();
+    // Level 0 of the first layer meets the other surface's bytes; levels 1 to 5 and the second layer's level 0 do not.
+    let shared: BTreeSet<(u32, u32)> = [(0, 0)].into();
+    assert_eq!(l.unproven_cells(IMG, 0, 5, (0, 1), false, &shared, false), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+    assert_eq!(l.unproven_cells(IMG, 1, 5, (0, 1), false, &shared, false), None);
+    assert_eq!(l.unproven_cells(IMG, 0, 5, (1, 1), false, &shared, false), None);
+    // Both layers asked: the first cell is still named.
+    assert_eq!(l.unproven_cells(IMG, 0, 5, (0, 2), false, &shared, false), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+    // The whole-image mark (a layout that cannot size every level) still names every level.
+    assert_eq!(l.unproven_cells(IMG, 3, 3, (0, 1), true, &BTreeSet::new(), false), Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+    // A command that ran wrote the cell: it is proven.
+    l.record_levels(IMG, 0, 0, (0, 1));
+    assert_eq!(l.unproven_cells(IMG, 0, 5, (0, 1), false, &shared, false), None);
+    // A writer of it refused or skipped since: named by that writer.
+    l.refuse_levels(IMG, 0, 0, (0, 1));
+    assert_eq!(l.unproven_cells(IMG, 0, 0, (0, 1), false, &shared, false), Some((hole::READ_BEFORE_WRITE, 0)));
+}
+
+#[test]
 fn a_fill_byte_means_one_exact_clear_value_or_a_named_refusal() {
     let f = |fmt: vk::Format, b: u8| fill_clear_value(fmt, b);
     // 0x00 is zero in every colour format.

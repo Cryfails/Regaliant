@@ -4479,7 +4479,7 @@ impl DrawLane {
         }
         // Only `refuse_old_reads` reads what this notes: a replay's.
         if cx.unrun.is_replay() {
-            self.note_overwrites(regs, &over, proved, facts.clear_z || facts.clear_s);
+            self.note_overwrites(regs, &over, rect);
             // `--run-all`: a draw that ran on data nothing proved. What it wrote is tainted for every later reader, as the
             // book keeps what a skipped draw would have written (the same ranges and surfaces, from the same registers).
             if cx.unrun.tainted_now() {
@@ -4575,17 +4575,16 @@ impl DrawLane {
         Err(refusal::TARGET_READ)
     }
 
-    /// The draw was recorded: the planes it wrote without reading their old contents are overwritten over the rectangle the draw is
-    /// proved to cover (`coverproof::must_rect`; what a later reading draw of the same surface and view may rely on). Nothing is added
-    /// for a draw with no proof (its scissor bounds what it wrote, not what it covered), nor for a depth clear draw.
-    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, proved: Option<reads::Rect>, clear: bool) {
-        let (Some(group), Some(rect)) = (self.group.as_ref(), proved) else { return };
+    /// The draw was recorded: the planes it wrote without reading their old contents are overwritten over its scissor
+    /// (what a later reading draw of the same surface and view may rely on).
+    fn note_overwrites(&mut self, regs: &Regs, over: &reads::Overwrites, rect: reads::Rect) {
+        let Some(group) = self.group.as_ref() else { return };
         for (i, s) in group.colors.iter().enumerate() {
             if let (Some(s), true) = (s, over.color[i]) {
                 self.wrote.add(s.base, reads::Plane::Color, reads::view_word(regs, reads::Plane::Color, i as u32), rect);
             }
         }
-        if let (Some(d), false) = (&group.depth, clear) {
+        if let Some(d) = &group.depth {
             for (on, plane) in [(over.depth, reads::Plane::Depth), (over.stencil, reads::Plane::Stencil)] {
                 if on {
                     self.wrote.add(d.base, plane, reads::view_word(regs, plane, 0), rect);

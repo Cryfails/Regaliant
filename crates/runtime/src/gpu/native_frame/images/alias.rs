@@ -588,6 +588,51 @@ mod tests {
         done(s);
     }
 
+    /// The writer W at `A` has two layers, both written at level 0, so its layer 0 and layer 1 each have a row of level 0. P (another
+    /// base) lies over W's level 0 bytes of layer 0 and writes its tail level (`p_writes`), which meets only W's cell (0, 0). C is
+    /// then made from the save over the next bytes of that same cell: not P's bytes, not layer 1. W wrote those bytes and the save
+    /// does not hold them, so C's tail level is unproven whether or not P's write took W's row of (0, 0).
+    /// Returns what a read of C's tail level names, and whether P's write took exactly W's row of (0, 0). (The images hold null
+    /// handles: the state is dropped before anything is asserted.)
+    fn l1_scenario(p_writes: bool) -> (Option<(&'static str, u32)>, bool) {
+        let e0 = entry(A, chain(), 4, 2, Made::Texture);
+        let (ss, l0, tail) = (e0.slice.unwrap(), e0.level_span(0).0, e0.level_span(3).1);
+        let (p, c) = (A + l0, A + l0 + tail);
+        assert!(l0 + 2 * tail <= ss, "the tail blocks of P and C lie inside W's layer 0 level 0 bytes");
+        let mut rows_ok = true;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, e0);
+        s.link_overlaps(A);
+        s.mark_written_levels(A, 0, 0, (0, 2));
+        s.surf_insert(p, entry(p, chain(), 4, 1, Made::Texture));
+        s.link_overlaps(p);
+        if p_writes {
+            s.mark_written_levels(p, 3, 3, (0, 1));
+            rows_ok = !s.ledger.recorded.contains(&(A, 0, 0)) && s.ledger.recorded.contains(&(A, 0, 1));
+        }
+        s.surf_insert(c, entry(c, chain(), 4, 1, Made::Texture));
+        s.link_overlaps(c);
+        if let Some(marks) = s.marks_at_creation(c) {
+            s.apply_marks(c, marks);
+        }
+        let read = unproven(&s, c, 3, 0);
+        done(s);
+        (read, rows_ok)
+    }
+
+    #[test]
+    fn m18_control_a_creation_over_bytes_a_writer_reached_is_marked_when_no_alias_write_dropped_its_row() {
+        let (read, _) = l1_scenario(false);
+        assert_eq!(read, Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+    }
+
+    #[test]
+    fn m18_a_creation_over_bytes_a_writer_reached_is_marked_after_an_alias_write_dropped_its_row() {
+        let (read, rows_ok) = l1_scenario(true);
+        assert!(rows_ok, "P's write took W's row of (0, 0) only");
+        assert_eq!(read, Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+    }
+
     /// A store-only view owns none of the holes of the old bytes it makes the image over: every one is deferred, but the refusal of
     /// a surface whose layout is not known (about where its bytes lie). A view that reads names every one now, as it did.
     #[test]

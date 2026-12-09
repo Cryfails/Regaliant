@@ -611,11 +611,27 @@ pub(crate) struct IItem {
 /// A stretch's dispatches at most.
 const STRETCH_MAX: usize = 1024;
 
+/// With the lanes, a wait across lanes submits the lane's work before it without the wait
+/// (`Exec::lane_wait`); `DS_NATIVE_LANES_SPLIT=0`: that work waits too, in one submission with
+/// the work after the wait.
+pub fn lanes_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_SPLIT").ok().as_deref() != Some("0"))
+}
+
 /// `DS_NATIVE_LANES_SERIAL=1`: the lanes' serial first form (every change of lane waits for the
 /// other lane's last submission), for comparing with the waits of the title's order.
 pub fn lanes_serial() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_SERIAL").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_LANES_CLOSE=1` (diagnosis): every change of lane submits the old lane's work, as the
+/// lanes' first form did, without the serial form's waits: the open form's recording apart from
+/// keeping a lane's recording open.
+pub fn lanes_close() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_CLOSE").ok().as_deref() == Some("1"))
 }
 
 /// With the lanes (`DS_NATIVE_LANES=1`): their join at the guest points on a queue of its own
@@ -700,6 +716,75 @@ enum SubCb {
     Job(u64),
 }
 
+/// With the lanes (`DS_NATIVE_LANES=1`): the submission thread's last 4,096 queue operations
+/// (the queue, its waits, its signal, whether a bind), for `stall_report`.
+struct SubRec {
+    queue: vk::Queue,
+    waits: Vec<(vk::Semaphore, u64)>,
+    sem: vk::Semaphore,
+    value: u64,
+    bind: bool,
+}
+static SUB_LOG: std::sync::Mutex<std::collections::VecDeque<SubRec>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// The queues' and semaphores' names for `stall_report` (registered as they are made).
+static SYNC_NAMES: std::sync::Mutex<Vec<(u64, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+fn sub_log(r: SubRec) {
+    if !lanes_named() {
+        return;
+    }
+    let mut g = SUB_LOG.lock().unwrap_or_else(|p| p.into_inner());
+    if g.len() >= 4096 {
+        g.pop_front();
+    }
+    g.push_back(r);
+}
+
+fn lanes_named() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES").ok().as_deref() == Some("1"))
+}
+
+/// A queue or semaphore named for `stall_report`.
+pub(crate) fn sync_name(raw: u64, name: &'static str) {
+    if lanes_named() {
+        SYNC_NAMES.lock().unwrap_or_else(|p| p.into_inner()).push((raw, name));
+    }
+}
+
+/// A stalled GPU's account with the lanes (the guest thread's long wait): for each queue its first
+/// logged operation not signalled yet, with each wait's semaphore now against the value it waits
+/// for, and how many of its operations are not done.
+pub fn stall_report(device: &ash::Device) -> String {
+    use ash::vk::Handle;
+    let names = SYNC_NAMES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let name = |raw: u64| names.iter().find(|n| n.0 == raw).map_or(format!("{raw:#x}"), |n| n.1.to_string());
+    let g = SUB_LOG.lock().unwrap_or_else(|p| p.into_inner());
+    let now = |s: vk::Semaphore| unsafe { device.get_semaphore_counter_value(s) }.map_or("?".to_string(), |v| v.to_string());
+    let mut first: Vec<(vk::Queue, usize, u32)> = Vec::new();
+    for (i, r) in g.iter().enumerate() {
+        let done = unsafe { device.get_semaphore_counter_value(r.sem) }.is_ok_and(|v| v >= r.value);
+        if done {
+            continue;
+        }
+        match first.iter_mut().find(|f| f.0 == r.queue) {
+            Some(f) => f.2 += 1,
+            None => first.push((r.queue, i, 1)),
+        }
+    }
+    let mut out = Vec::new();
+    for (q, i, n) in first {
+        let r = &g[i];
+        let waits: Vec<String> = r.waits.iter().map(|&(s, v)| format!("{} {} (now {})", name(s.as_raw()), v, now(s))).collect();
+        out.push(format!("queue {}: {n} not done, the first a {} signalling {} {} (now {}), waiting for [{}]", name(q.as_raw()), if r.bind { "bind" } else { "submission" }, name(r.sem.as_raw()), r.value, now(r.sem), waits.join(", ")));
+    }
+    if out.is_empty() {
+        "every logged operation done".to_string()
+    } else {
+        out.join("; ")
+    }
+}
+
 /// The executor's submission thread (`submit_thread_on`): the operations sent, in order; how many
 /// are done, its own time, and the first error it met (the executor's next send returns it, as
 /// the failed submission would have).
@@ -754,6 +839,7 @@ impl Submitter {
                                 let _q = crate::gpu::queue_lock();
                                 crate::gpu::driver_call(0, || unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }).map_err(|e| format!("bind sparse: {e:?}"))
                             };
+                            sub_log(SubRec { queue: bind_queue, waits: waits.clone(), sem, value, bind: true });
                             let ns = tb.elapsed().as_nanos() as u64;
                             BIND_TIMES[0].fetch_add(1, Ordering::Relaxed);
                             BIND_TIMES[1].fetch_add(ns, Ordering::Relaxed);
@@ -807,6 +893,7 @@ impl Submitter {
                                 let _q = crate::gpu::queue_lock();
                                 unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"))
                             };
+                            sub_log(SubRec { queue, waits: waits.clone(), sem, value, bind: false });
                             let i = (value % 4096) as usize;
                             SUB_VALUE[i].store(0, Ordering::Release);
                             SUB_NS[i].store(clock_ns(), Ordering::Release);
@@ -1159,6 +1246,10 @@ pub struct Stats {
     /// Changes of lane (`Exec::set_lane`), and waits across the lanes (`Exec::lane_wait`).
     pub lane_changes: u64,
     pub lane_waits: u64,
+    /// Submissions of a lane's work before a wait across lanes (`lane_wait`).
+    pub lane_splits: u64,
+    /// Ops of lane 1 finished on lane 0 for work only the graphics queue does (`gfx_lane`).
+    pub lane_detours: u64,
     /// The lanes' joins (`Exec::submit_guest_join`).
     pub joins: u64,
     /// Barriers recorded: full ones, and the light ones after uploads (`need_light`).
@@ -1271,6 +1362,27 @@ struct LaneParts {
     /// Its written-bit map and gather (`make_lane_marks`; none without exact write-backs).
     wmarks: Option<Buffer>,
     wbg: Option<WbGather>,
+    /// Its open recording (`LaneOpen`) and its region of the guard's ring.
+    open: LaneOpen,
+    guard: guard::GuardLane,
+}
+
+/// The recording of the lane not being recorded, kept open across changes of lane
+/// (`Exec::switch_lane`, NATIVE-DESIGN.md 10 step 5): its command buffer (the deferred mark in
+/// deferred mode, its list so far already with the worker) and whether deferred, the barrier
+/// due, the markers' ranges since its last full barrier, the parts handed to the worker, its
+/// timestamps' slot. Until 2026-12-09 each change of lane submitted the lane's work (~130 a flip
+/// at a turn, NATIVE-TRIED.md).
+#[derive(Default)]
+struct LaneOpen {
+    cb: Option<vk::CommandBuffer>,
+    defer: bool,
+    dirty: bool,
+    dirty_light: bool,
+    dirty_site: u32,
+    marks_open: Vec<(u64, u64)>,
+    segs: Vec<Seg>,
+    cb_slot: Option<u32>,
 }
 
 /// What a submission held, counted since the submission before, and the executor's flip then:
@@ -1379,7 +1491,7 @@ fn rec_worker_on() -> bool {
 enum RecMsg {
     Job(u64, gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
     /// Deferred mode (`Exec::defer`): the executor's commands so far on lane `l` (its queue
-    /// family's pool), recorded into the open command buffer (one begun if none).
+    /// family's pool), recorded into lane `l`'s open command buffer (one begun if none).
     List(defer::DList, u8),
     /// Deferred mode: a batch recorded into the open command buffer.
     Batch(gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
@@ -1431,10 +1543,11 @@ impl RecWorker {
                 let mut held: std::collections::HashMap<u64, (usize, Vec<vk::CommandBuffer>)> = std::collections::HashMap::new();
                 let mut serial = 0u64;
                 let mut cache = GfxCache::default();
-                // (Deferred mode: the submission's command buffer being recorded with its lane, and
-                // the first error met in it, reported at its end.)
-                let mut open: Option<(vk::CommandBuffer, usize)> = None;
-                let mut failed: Option<String> = None;
+                // (Deferred mode: each lane's submission's command buffer being recorded, and the
+                // first error met in it, reported at its end. Both lanes' stay open across the
+                // executor's changes of lane, NATIVE-DESIGN.md 10 step 5.)
+                let mut open: [Option<vk::CommandBuffer>; 2] = [None, None];
+                let mut failed: [Option<String>; 2] = [None, None];
                 let begin = |pools: &mut [vk::CommandPool; 2], free: &mut [Vec<vk::CommandBuffer>; 2], l: usize| -> Result<vk::CommandBuffer, String> {
                     let cb = match free[l].pop() {
                         Some(c) => c,
@@ -1469,48 +1582,45 @@ impl RecWorker {
                             }
                         }
                         RecMsg::List(l, lane) => {
-                            let lane = lane as usize;
-                            if failed.is_none() {
-                                // (A lane's submission ends before the other lane's commands begin.)
-                                let r = match open {
-                                    Some((cb, ol)) if ol == lane => Ok(cb),
-                                    Some(_) => Err("a list for one lane while the other's command buffer was open".to_string()),
+                            let lane = (lane as usize).min(1);
+                            if failed[lane].is_none() {
+                                let r = match open[lane] {
+                                    Some(cb) => Ok(cb),
                                     None => begin(&mut pools, &mut free, lane),
                                 };
                                 match r {
                                     Ok(cb) => {
-                                        open = Some((cb, lane));
+                                        open[lane] = Some(cb);
                                         unsafe { l.replay(&d, ctx.cond.as_ref(), ctx.ckpt.as_ref(), ctx.marker.as_ref(), cb) };
                                     }
-                                    Err(e) => failed = Some(e),
+                                    Err(e) => failed[lane] = Some(e),
                                 }
                             }
                         }
                         RecMsg::Batch(b, guard) => {
-                            if failed.is_none() {
-                                // (Draws are the graphics queue's: lane 0.)
-                                let r = match open {
-                                    Some((cb, 0)) => Ok(cb),
-                                    Some(_) => Err("a batch of draws on lane 1".to_string()),
+                            // (Draws are the graphics queue's: lane 0.)
+                            if failed[0].is_none() {
+                                let r = match open[0] {
+                                    Some(cb) => Ok(cb),
                                     None => begin(&mut pools, &mut free, 0),
                                 };
                                 match r {
                                     Ok(cb) => {
-                                        open = Some((cb, 0));
+                                        open[0] = Some(cb);
                                         serial += 1;
                                         cache = GfxCache { serial, ..Default::default() };
                                         gfx::record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |_, _, _| {});
                                     }
-                                    Err(e) => failed = Some(e),
+                                    Err(e) => failed[0] = Some(e),
                                 }
                             }
                             gfx::give_back(b);
                         }
                         RecMsg::End(id, pre, lane) => {
-                            let lane = lane as usize;
-                            let cur = open.take();
+                            let lane = (lane as usize).min(1);
+                            let cur = open[lane].take();
                             let r = (|| -> Result<Vec<vk::CommandBuffer>, String> {
-                                if let Some(e) = failed.take() {
+                                if let Some(e) = failed[lane].take() {
                                     return Err(e);
                                 }
                                 let mut out = Vec::with_capacity(2);
@@ -1525,8 +1635,7 @@ impl RecWorker {
                                     out.push(c);
                                 }
                                 let cb = match cur {
-                                    Some((c, l)) if l == lane => c,
-                                    Some(_) => return Err("a submission ended on the other lane than its commands'".to_string()),
+                                    Some(c) => c,
                                     None => begin(&mut pools, &mut free, lane)?,
                                 };
                                 vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
@@ -1905,9 +2014,9 @@ pub struct Exec {
     wb_head: u64,
     wb_inflight: VecDeque<(u64, u64, u64)>,
     wb_released: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// The checkpoints' ring: the program (and whether a draw) of each
+    /// The checkpoints' ring: the program, whether a draw and the lane of each
     /// marker, and the markers set (`checkpoint`).
-    marks: Vec<(u64, bool)>,
+    marks: Vec<(u64, bool, u8)>,
     marked: u64,
     /// The indirect arguments' guard (`guard_args`), made at its first use.
     guard: Option<guard::Guard>,
@@ -1956,6 +2065,8 @@ pub struct Exec {
     rec_ctx: Option<std::sync::Arc<gfx::RecCtx>>,
     rec: Option<RecWorker>,
     rec_failed: bool,
+    /// An op of lane 1 being finished on lane 0 (`gfx_lane`): lane 1's next work waits for it.
+    detour: bool,
     segs: Vec<Seg>,
     /// Lanes (NATIVE-DESIGN.md 7m, `set_lane`): the lane being recorded (0 the graphics queue's, 1
     /// the compute-family queue's), the other lane's command pool and free command buffers (swapped
@@ -2090,12 +2201,27 @@ impl Exec {
         } else {
             None
         };
+        {
+            use ash::vk::Handle;
+            sync_name(timeline.as_raw(), "lane 0's timeline");
+            sync_name(bind_timeline.as_raw(), "the binds' timeline");
+            sync_name(gpu.queue.as_raw(), "the graphics queue");
+            if let Some(j) = &join {
+                sync_name(j.sem.as_raw(), "the join's timeline");
+            }
+            if let Some(q) = gpu.cqueue {
+                sync_name(q.as_raw(), "the compute queue");
+            }
+            if let Some(q) = gpu.jqueue {
+                sync_name(q.as_raw(), "the join's queue");
+            }
+        }
         // (The GPU's own time a command buffer: the title's frame waits for the GPU's results of the
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), img_binds: (Vec::new(), Vec::new()), bind_after_work: false, sparse_fmt: std::collections::HashMap::new(), sparse_why: std::collections::HashMap::new(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, slow_fill: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, flip_now: 0, sub_at: SubWhat::default(), sub_gn: 0, heavy: Vec::new(), gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, detour: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: ring_bytes(), st_base: 0, st_size: staging_bytes(), l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], idle_site: None, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, label_next: None, spin: None, shared_sets: Default::default() })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2363,17 +2489,36 @@ impl Exec {
 
     /// The lane recorded from here (`lane`): 0 the graphics queue's, 1 the compute-family queue's
     /// (`Gpu::cqueue`, `DS_NATIVE_SHARE_COMPUTE=1`; without it, or while a GPU profile runs, lane 0
-    /// stays). The current lane's work is submitted and the new lane's next submission waits for
-    /// it.
+    /// stays). Each lane's recording stays open across the change (`switch_lane`): a lane's work
+    /// is submitted at a wait across lanes (`lane_wait`), at a guest point and at the flip
+    /// (`flush`), not at each change.
     pub fn set_lane(&mut self, l: usize) -> Result<(), String> {
-        if l == self.lane || (l == 1 && (self.gpu.cqueue.is_none() || self.gprof.is_some())) {
+        // (An op finished on lane 0 (`gfx_lane`): its work submitted, lane 1's next work after it.)
+        if self.detour {
+            self.detour = false;
+            if self.lane == 0 {
+                self.flush_lane()?;
+            }
+            if self.value > 0 {
+                self.add_wait(1, self.timeline, self.value);
+            }
+        }
+        // (Lane 1 only with the recording worker: a command buffer an op holds while it finishes
+        // on lane 0 is then the worker's list, which goes with the lane, `gfx_lane`.)
+        if l == self.lane || (l == 1 && (self.gpu.cqueue.is_none() || self.gprof.is_some() || !rec_worker_on() || !submit_thread_on())) {
             return Ok(());
         }
         if self.lane_other.is_none() {
+            // (The guard's ring made first if not yet: its halves the lanes'.)
+            if self.guard.is_none() {
+                let g = self.make_guard()?;
+                self.guard = Some(g);
+            }
             let cfam = self.gpu.share_families.iter().copied().find(|&f| f != self.gpu.family).ok_or("no compute family")?;
             let pool = vkr(unsafe { self.gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(cfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "lane 1's command pool")?;
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             self.l1_timeline = vkr(unsafe { self.gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "lane 1's timeline")?;
+            sync_name(ash::vk::Handle::as_raw(self.l1_timeline), "lane 1's timeline");
             self.tl_done[1] = 0;
             // (The rings split: lane 0 keeps their first halves, from a new lap if its head is past
             // them; lane 1 takes the second halves, with marks of its own timeline, once lane 0's
@@ -2397,21 +2542,106 @@ impl Exec {
             } else {
                 (None, None)
             };
-            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg });
+            let guard = self.guard_split()?;
+            self.lane_other = Some(LaneParts { pool, free: Vec::new(), ring: (rh, rh, 0, RingMarks::default()), ring_copy: (0, Vec::new()), st: (sh, sh, 0, RingMarks::default()), wmarks, wbg, open: LaneOpen::default(), guard });
         }
-        self.flush_lane()?;
+        // (The serial form, a diagnosis: each change submits the old lane's work and the new
+        // lane's next submission waits for it.)
+        if lanes_serial() || lanes_close() {
+            self.flush_lane()?;
+        }
+        self.stats.lane_changes += 1;
         self.switch_lane(l)
     }
 
-    /// The lane `l` made current: its pool and free list swapped in (in the serial form,
-    /// `DS_NATIVE_LANES_SERIAL=1`, its next submission waiting for the old lane's last one;
-    /// otherwise the waits are the title's order's, `lane_wait`).
+    /// Work only the graphics queue does (a draw, a depth or stencil image's clear or copy: Vulkan's
+    /// compute queues have neither) asked for on lane 1: the rest of the op recorded on lane 0,
+    /// after lane 1's work so far, and lane 1's next work after it (`detour`, ended at the next
+    /// `set_lane`). Lane 0's open work goes first without the wait. Commands the op records through
+    /// a command buffer it already holds go into the worker's list, which is lane 0's from here.
+    pub fn gfx_lane(&mut self) -> Result<(), String> {
+        if self.lane != 1 || self.lane_other.is_none() {
+            return Ok(());
+        }
+        self.flush_lane()?;
+        let v1 = self.l1_value;
+        self.switch_lane(0)?;
+        if self.lane_open() {
+            self.flush_lane()?;
+        }
+        if v1 > 0 {
+            self.add_wait(0, self.l1_timeline, v1);
+        }
+        self.detour = true;
+        self.stats.lane_detours += 1;
+        // (Lane 0's recording begun: the worker's list from here is lane 0's, also for a command
+        // buffer the op already held, and goes with lane 0's next change or submission.)
+        self.cb()?;
+        Ok(())
+    }
+
+    /// `gfx_lane` where an image's aspects need it: a depth or stencil image's clears and copies.
+    pub(crate) fn gfx_for(&mut self, aspect: vk::ImageAspectFlags) -> Result<(), String> {
+        if self.lane == 1 && aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            self.gfx_lane()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether the current lane has work recorded and not yet submitted.
+    fn lane_open(&self) -> bool {
+        self.cb.is_some() || !self.segs.is_empty()
+    }
+
+    /// Whether the other lane has work recorded and not yet submitted.
+    fn other_open(&self) -> bool {
+        self.lane_other.as_ref().is_some_and(|o| o.open.cb.is_some() || !o.open.segs.is_empty())
+    }
+
+    /// The lane `l` made current: the old lane's open pass ended (its batch, run or stretch
+    /// recorded) and its deferred list so far sent to the worker, its recording kept open; the new
+    /// lane's pool, free list, rings, maps and open recording swapped in. In the serial form
+    /// (`DS_NATIVE_LANES_SERIAL=1`) its next submission waits for the old lane's last one;
+    /// otherwise the waits are the title's order's (`lane_wait`). The bound pipelines and graphics
+    /// state are bound again after a change (`cb_serial`).
     fn switch_lane(&mut self, l: usize) -> Result<(), String> {
+        if l == self.lane {
+            return Ok(());
+        }
         let (sem, val) = if self.lane == 0 { (self.timeline, self.value) } else { (self.l1_timeline, self.l1_value) };
         if val > 0 && lanes_serial() {
             self.add_wait(l, sem, val);
         }
-        let o = self.lane_other.take().ok_or("no second lane")?;
+        if let Some(cb) = self.cb {
+            self.end_pass(cb);
+        }
+        if self.defer {
+            let list = self.rc.take();
+            if list.len() > 0 {
+                let lane = self.lane;
+                if self.rec.as_mut().is_none_or(|w| w.send_deferred(list, None, lane).is_err()) {
+                    self.rec_failed = true;
+                }
+            }
+        }
+        let mut o = self.lane_other.take().ok_or("no second lane")?;
+        let oo = std::mem::take(&mut o.open);
+        let open = LaneOpen {
+            cb: std::mem::replace(&mut self.cb, oo.cb),
+            defer: std::mem::replace(&mut self.defer, oo.defer),
+            dirty: std::mem::replace(&mut self.dirty, oo.dirty),
+            dirty_light: std::mem::replace(&mut self.dirty_light, oo.dirty_light),
+            dirty_site: std::mem::replace(&mut self.dirty_site, oo.dirty_site),
+            marks_open: std::mem::replace(&mut self.marks_open, oo.marks_open),
+            segs: std::mem::replace(&mut self.segs, oo.segs),
+            cb_slot: std::mem::replace(&mut self.cb_slot, oo.cb_slot),
+        };
+        let guard = match self.guard.as_mut() {
+            Some(g) => std::mem::replace(&mut g.lane, std::mem::take(&mut o.guard)),
+            None => std::mem::take(&mut o.guard),
+        };
+        self.cb_serial += 1;
         let pool = std::mem::replace(&mut self.pool, o.pool);
         let free = std::mem::replace(&mut self.free, o.free);
         let (rb, rs, rhd, rm) = o.ring;
@@ -2422,9 +2652,8 @@ impl Exec {
         let st = (std::mem::replace(&mut self.st_base, sb), std::mem::replace(&mut self.st_size, ss), std::mem::replace(&mut self.st_head, shd), std::mem::replace(&mut self.st_marks, sm));
         let wmarks = std::mem::replace(&mut self.wmarks, o.wmarks);
         let wbg = std::mem::replace(&mut self.wbg, o.wbg);
-        self.lane_other = Some(LaneParts { pool, free, ring, ring_copy, st, wmarks, wbg });
+        self.lane_other = Some(LaneParts { pool, free, ring, ring_copy, st, wmarks, wbg, open, guard });
         self.lane = l;
-        self.stats.lane_changes += 1;
         Ok(())
     }
 
@@ -2475,15 +2704,29 @@ impl Exec {
         }
         let submitted = if other == 0 { self.value } else { self.l1_value };
         if v > submitted {
-            self.set_lane(other)?;
+            self.switch_lane(other)?;
             self.flush_lane()?;
-            self.set_lane(here)?;
+            self.switch_lane(here)?;
         }
         if self.lane != here {
             return Ok(());
         }
-        // (The work this lane recorded before the wait waits too when it goes in the same
-        // submission: fewer submissions, a little less overlap.)
+        // (A value the other lane has not submitted even now: the producer recorded nothing there
+        // since (a label's write outside the mirror records nothing), so its last submission
+        // covers the work before it. A wait for the value itself waited for a submission that
+        // might never come while the title waited for the GPU: the device lost in the first boot
+        // of the lanes' open form, run -162235.)
+        let v = v.min(if other == 0 { self.value } else { self.l1_value });
+        if v == 0 || self.waited_sub[here] >= v || self.waits[here].is_some_and(|(s, x)| s == sem && x >= v) {
+            return Ok(());
+        }
+        // (The work this lane recorded before the wait submitted without it, so the other lane's
+        // work runs beside it; `DS_NATIVE_LANES_SPLIT=0`: in the same submission as the work after
+        // the wait, waiting too.)
+        if lanes_split() && self.lane_open() {
+            self.flush_lane()?;
+            self.stats.lane_splits += 1;
+        }
         self.add_wait(here, sem, v);
         self.stats.lane_waits += 1;
         Ok(())
@@ -3085,9 +3328,11 @@ impl Exec {
         // (Lane 1 gathered only when its work marked its map since its last gather.)
         let two = (self.lane_other.as_ref().is_some_and(|o| o.wbg.is_some()) || (self.lane == 1 && self.wbg.is_some())) && self.marked_since[1];
         let lanes: &[usize] = if two { &[1, 0] } else { &[0] };
+        // (Each on its own lane, whichever lane the point came on: until 2026-12-09 lane 0's was
+        // left out at a point made on lane 1 with lane 1 not marked since its last.)
         for &l in lanes {
-            if two {
-                self.set_lane(l)?;
+            if self.lane_other.is_some() {
+                self.switch_lane(l)?;
             }
             if self.lane != l {
                 continue;
@@ -3098,7 +3343,7 @@ impl Exec {
             out.push((g.ring.ptr as usize, g.heads.ptr as usize, k));
         }
         if self.lane != here {
-            self.set_lane(here)?;
+            self.switch_lane(here)?;
         }
         Ok(out)
     }
@@ -3596,9 +3841,9 @@ impl Exec {
         }
         let (Some(_), Some(cb)) = (&self.gpu.ckpt, self.cb) else { return };
         if self.marks.len() < RING {
-            self.marks.resize(RING, (0, false));
+            self.marks.resize(RING, (0, false, 0));
         }
-        self.marks[self.marked as usize % RING] = (hash, draw);
+        self.marks[self.marked as usize % RING] = (hash, draw, self.lane as u8);
         self.marked += 1;
         // (A draw kept in the open batch: its marker recorded after it, `record_batch`; a dispatch in
         // the open run: after the run, `record_run`.)
@@ -3653,28 +3898,43 @@ impl Exec {
     /// or draw it had reached.
     pub fn checkpoint_report(&self) -> String {
         let Some(c) = &self.gpu.ckpt else { return "no checkpoints (DS_NATIVE_EXEC_CHECKPOINTS=1 turns them on, where the driver has them)".into() };
-        let n = unsafe { c.get_queue_checkpoint_data_len(self.gpu.queue) };
-        let mut out = vec![vk::CheckpointDataNV::default(); n];
-        unsafe { c.get_queue_checkpoint_data(self.gpu.queue, &mut out) };
         let ring = self.marks.len().max(1) as u64;
-        let v: Vec<String> = out
-            .iter()
-            .map(|d| {
-                let m = d.p_checkpoint_marker as usize as u64;
-                let what = if m == 0 || m + ring <= self.marked {
-                    "unknown".to_string()
-                } else {
-                    let (h, draw) = self.marks[((m - 1) % ring) as usize];
-                    format!("{} {h:016x}", if draw { "draw" } else { "dispatch" })
-                };
-                format!("{:?}: #{m} of {} ({what})", d.stage, self.marked)
-            })
-            .collect();
-        if v.is_empty() {
-            "no checkpoint data".into()
-        } else {
-            v.join("; ")
+        // (With the lanes, the compute queue's too, and each queue's next markers of its lane after
+        // the last it passed at its top: where its work stands.)
+        let mut queues = vec![(self.gpu.queue, "the graphics queue", 0u8)];
+        if let Some(q) = self.gpu.cqueue.filter(|_| self.lane_other.is_some()) {
+            queues.push((q, "the compute queue", 1u8));
         }
+        let at = |m: u64| -> Option<(u64, bool, u8)> { (m > 0 && m + ring > self.marked && m <= self.marked).then(|| self.marks[((m - 1) % ring) as usize]) };
+        let what = |m: u64| -> String {
+            match at(m) {
+                Some((h, draw, l)) => format!("{} {h:016x} lane {l}", if draw { "draw" } else { "dispatch" }),
+                None => "unknown".to_string(),
+            }
+        };
+        let mut parts = Vec::new();
+        for (q, name, lane) in queues {
+            let n = unsafe { c.get_queue_checkpoint_data_len(q) };
+            let mut out = vec![vk::CheckpointDataNV::default(); n];
+            unsafe { c.get_queue_checkpoint_data(q, &mut out) };
+            let mut top = 0u64;
+            let mut v: Vec<String> = out
+                .iter()
+                .map(|d| {
+                    let m = d.p_checkpoint_marker as usize as u64;
+                    if d.stage == vk::PipelineStageFlags::TOP_OF_PIPE {
+                        top = top.max(m);
+                    }
+                    format!("{:?}: #{m} of {} ({})", d.stage, self.marked, what(m))
+                })
+                .collect();
+            if top > 0 {
+                let next: Vec<String> = (top + 1..=self.marked).filter(|&m| at(m).is_some_and(|x| x.2 == lane)).take(4).map(|m| format!("#{m} {}", what(m))).collect();
+                v.push(format!("its lane's next: {}", if next.is_empty() { "none".to_string() } else { next.join(", ") }));
+            }
+            parts.push(format!("{name}: {}", if v.is_empty() { "no checkpoint data".to_string() } else { v.join("; ") }));
+        }
+        parts.join(" | ")
     }
 
     /// Whether a command buffer is being recorded.
@@ -3688,7 +3948,9 @@ impl Exec {
     /// empty submission if lane 0 has none), so that `value` covers everything (`timeline_info`).
     pub fn flush(&mut self) -> Result<(), String> {
         let here = self.lane;
-        if here == 1 {
+        // (Lanes: lane 1's open work submitted first, then lane 0's.)
+        if here == 1 || self.other_open() {
+            self.switch_lane(1)?;
             self.flush_lane()?;
             self.switch_lane(0)?;
         }
@@ -3894,6 +4156,7 @@ impl Exec {
             // submission, which waits for this one.)
             self.st_marks.submitted(self.st_head, val);
             self.ring_marks.submitted(self.ring_head, val);
+            self.guard_submitted(val);
             self.note_rings();
             // (Lane 1's work untimed: its counts not left to lane 0's next submission.)
             let _ = self.sub_what(0, 0);
@@ -3904,8 +4167,9 @@ impl Exec {
         }
         let what = self.sub_what(own.len() + wjobs.len(), wait_sems.len());
         self.in_flight.push_back(InFlight { value: self.value, cbs: own, wjobs, slot, what });
-        // (With the lanes' join the retirements wait for it instead, `submit_guest_join`.)
-        if self.join.is_none() {
+        // (With the lanes' join the retirements wait for it instead, `submit_guest_join`; with the
+        // lanes and no join, for a submission after all of lane 1's work, `flush`'s.)
+        if self.join.is_none() && (self.lane_other.is_none() || (self.waited_l1 >= self.l1_value && !self.other_open())) {
             for (img, views) in self.retire_pending.drain(..) {
                 self.retire_queue.push_back((self.value, img, views));
             }
@@ -3981,8 +4245,10 @@ impl Exec {
         }
         let period = unsafe { self.gpu.instance.get_physical_device_properties(self.gpu.pdev) }.limits.timestamp_period as f64;
         let pool = vkr(unsafe { self.gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(GPROF_QUERIES), None) }, "the GPU profile's queries")?;
-        // (The work so far submitted first: the pool is reset at the next command buffer's start.)
+        // (The work so far submitted first: the pool is reset at the next command buffer's start.
+        // The profile's work on lane 0, `set_lane`.)
         self.flush()?;
+        self.switch_lane(0)?;
         self.gprof = Some(GProf { pool, period, marks: Vec::new(), stamps: Vec::new(), used: 0, segments: gprof_segments(), reset: false, syncs: Vec::new() });
         Ok(())
     }

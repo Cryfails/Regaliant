@@ -1,7 +1,7 @@
 //! The executor's second stage (NATIVE-DESIGN.md 10): the order side (`Run`) hands each
 //! command's resolution and listing to the lister (`Lister`) as items, in its order. The lister
 //! runs them on a thread of its own (the default), or on the order side's thread: as they are
-//! sent (`DS_NATIVE_LISTER=0`, and with the lanes), or held to a batch's end
+//! sent (`DS_NATIVE_LISTER=0`), or held to a batch's end
 //! (`DS_NATIVE_LISTER=defer`, the lag the thread brings without a thread). What the order side
 //! needs of the lister's state it reads through `Link::sync`, once the lister has run every item
 //! sent before: the lister's thread is idle then, and nothing is sent while the order side holds
@@ -14,18 +14,15 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-/// How the lister runs: 1 on a thread of its own (the default), 0 on the order side's thread as
-/// each item is sent (`DS_NATIVE_LISTER=0`, and with the lanes), 2 on the order side's thread at
-/// each batch's end (`DS_NATIVE_LISTER=defer`).
+/// How the lister runs: 1 on a thread of its own (the default, with the lanes too since
+/// 2026-12-09: their bookkeeping is the lister's), 0 on the order side's thread as each item is
+/// sent (`DS_NATIVE_LISTER=0`), 2 on the order side's thread at each batch's end
+/// (`DS_NATIVE_LISTER=defer`).
 pub(super) fn mode() -> u8 {
     static M: OnceLock<u8> = OnceLock::new();
     *M.get_or_init(|| match std::env::var("DS_NATIVE_LISTER").ok().as_deref() {
         Some("0") => 0,
         Some("defer") => 2,
-        _ if super::lanes_on() => {
-            crate::info!("native exec: the lister on the executor's thread with the lanes (DS_NATIVE_LANES=1)");
-            0
-        }
         _ => 1,
     })
 }

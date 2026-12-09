@@ -1318,6 +1318,8 @@ impl Exec {
         let aspect = if depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
         let full = if d.format == vk::Format::D32_SFLOAT_S8_UINT || d.format == vk::Format::D24_UNORM_S8_UINT || d.format == vk::Format::D16_UNORM_S8_UINT { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { aspect };
         let range = vk::ImageSubresourceRange { aspect_mask: full, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS };
+        // (A depth image's clear is the graphics queue's.)
+        self.gfx_for(full)?;
         let cb = self.cb()?;
         let b = [vk::ImageMemoryBarrier::default()
             .image(image)
@@ -1763,6 +1765,8 @@ impl Exec {
 
     /// Copies `bytes` (as `level_bytes` lays them out) into a level of `img`.
     pub fn upload_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, bytes: &[u8]) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         if bytes.is_empty() {
             return Ok(());
         }
@@ -1799,6 +1803,8 @@ impl Exec {
     /// Copies `regions` of the staging ring (their buffer offsets `staging_block`'s) into `img`,
     /// after the work recorded before and before the work after (native textures' uploads).
     pub fn upload_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         // (Levels past the image's chain left out, `chain_levels`, and a texture's top level
         // held without it, `tex_less`.)
         let have = img.desc.levels.max(1);
@@ -1854,6 +1860,8 @@ impl Exec {
     /// stores that reached only some texels of an image's memory (a fill kernel's strided
     /// element), one region a texel.
     pub fn store_texels(&mut self, img: &NImage, texels: &[(u32, u32, u32, u32)], bytes: &[u8]) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         if texels.is_empty() || bytes.is_empty() {
             return Ok(());
         }
@@ -1888,6 +1896,8 @@ impl Exec {
     /// system memory after the work recorded so far, `texel` bytes a texel: the content of a GPU's
     /// image kept while its own memory is given back, `page_in` putting it back.
     pub fn page_out(&mut self, img: &NImage, texel: u32) -> Result<Paged, String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         let d = img.desc;
         if texel == 0 && block_of(d.format).is_none() {
             return Err(format!("no texel size for {:?}", d.format));
@@ -1932,6 +1942,8 @@ impl Exec {
     /// `page_out`'s copy put back into `img` (made again as it was) after the work recorded so
     /// far, its buffer freed once the GPU has passed it.
     pub fn page_in(&mut self, img: &NImage, p: Paged) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         if let Err(e) = self.make_resident(img) {
             self.free_page(p);
             return Err(e);
@@ -1957,6 +1969,8 @@ impl Exec {
     /// far, the page kept: the blocks the GPU stored through an uncompressed view given back, into
     /// a block-compressed image of the same memory made later.
     pub fn page_copy(&mut self, img: &NImage, p: &Paged, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         self.make_resident(img)?;
         self.need_full();
         let cb = self.cb()?;
@@ -1977,6 +1991,8 @@ impl Exec {
     /// the staging buffer: a colour image's texels into a depth image's depth
     /// plane (no image copy joins a colour and a depth format).
     pub fn copy_through(&mut self, src: &NImage, dst: &NImage, layers: u32, texel: u32) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(src.aspect | dst.aspect)?;
         self.make_resident(dst)?;
         let len = Self::level_bytes(src, 0, layers, texel);
         if len > self.st_size {
@@ -2002,6 +2018,8 @@ impl Exec {
     /// into `dst`, block-compressed: the GPU's block compression stores the blocks through such a
     /// view of the compressed image's memory, which here is an image of its own.
     pub fn copy_blocks(&mut self, src: &NImage, dst: &NImage, levels: u32, layers: u32) -> Result<(), String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(src.aspect | dst.aspect)?;
         self.make_resident(dst)?;
         self.need_full();
         let cb = self.cb()?;
@@ -2023,6 +2041,9 @@ impl Exec {
     /// title's fast clears).
     pub fn clear_image(&mut self, img: &NImage, depth: Option<(f32, u32)>, color: Option<vk::ClearColorValue>, first: u32, count: u32) -> Result<(), String> {
         self.make_resident(img)?;
+        if depth.is_some() {
+            self.gfx_lane()?;
+        }
         self.need_full();
         let cb = self.cb()?;
         let f = img.desc.format;
@@ -2155,6 +2176,8 @@ impl Exec {
     /// The bytes of a level of `img` once the work recorded so far is done.
     #[track_caller]
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         if level >= img.desc.levels.max(1) {
             return Err(format!("level {level} past the image's {}", img.desc.levels));
         }
@@ -2178,6 +2201,9 @@ impl Exec {
     /// Boxes of texels, each (image, level, layer, x, y, width, height, bytes a texel), once the
     /// work recorded so far is done, rows packed (diagnosis: `DS_NATIVE_PROBE`).
     pub fn read_boxes(&mut self, reqs: &[(&NImage, u32, u32, u32, u32, u32, u32, u32)]) -> Result<Vec<Vec<u8>>, String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        let aspects = reqs.iter().fold(vk::ImageAspectFlags::empty(), |a, r| a | r.0.aspect);
+        self.gfx_for(aspects)?;
         if reqs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2223,6 +2249,8 @@ impl Exec {
     /// The stencil aspect of a level's layer of a depth-stencil image, a
     /// byte a texel, once the work recorded so far is done (diagnosis).
     pub fn read_stencil(&mut self, img: &NImage, level: u32, layer: u32) -> Result<Vec<u8>, String> {
+        // (A depth or stencil image's copies are the graphics queue's, `Exec::gfx_lane`.)
+        self.gfx_for(img.aspect)?;
         let d = &img.desc;
         if level >= d.levels.max(1) {
             return Err(format!("level {level} past the image's {}", d.levels));

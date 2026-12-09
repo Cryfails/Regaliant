@@ -6800,6 +6800,181 @@ mod tests {
         assert!(e.warnings.iter().any(|w| w.contains("unsupported s_trap")), "{:?}", e.warnings);
     }
 
+    /// s_sendmsg (RDNA 2 ISA 12.5.1): the NGG stage's GS alloc req (message 9, no operand bits) is the one message that emits nothing; every other
+    /// message of the table, a message the table does not define, a message 9 with operand bits, the message 9 in a stage that is not the NGG
+    /// stage, and `s_sendmsghalt` are refused by name.
+    #[test]
+    fn s_sendmsg_gs_alloc_req_is_a_nop_in_the_ngg_stage_and_every_other_message_is_refused() {
+        let tr = |w1: u32, stage: Stage| {
+            let code = crate::decode_program(&[w1, 0xBF810000]).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([1, 1, 1]);
+            spec.stage = stage;
+            translate(&code, &plan, &spec).unwrap()
+        };
+        let sendmsg = |simm: u32| 0xBF90_0000 | simm;
+        let nop = tr(0xBF800000, Stage::Vertex);
+        let a = tr(sendmsg(9), Stage::Vertex);
+        assert!(a.warnings.is_empty(), "{:?}", a.warnings);
+        assert_eq!(a.spirv, nop.spirv);
+        // Every other message id 0..=15 in the NGG stage.
+        for id in (0..=15).filter(|&id| id != 9) {
+            let r = tr(sendmsg(id), Stage::Vertex);
+            let name = match id { 0 => "message_none", 2 => "message_gs", 3 => "message_gs_done", 4 => "message_save_wave", 5 => "message_stall_wave_gen", 6 => "message_halt_waves", 7 => "message_ordered_ps_done", _ => "message_undefined" };
+            assert!(r.warnings.iter().any(|w| w.contains(&format!("unsupported s_sendmsg {name}"))), "id {id}: {:?}", r.warnings);
+        }
+        // The operation and stream bits (SIMM16[9:4]) belong to the GS messages: on message 9 they are not defined.
+        let b = tr(sendmsg(0x109), Stage::Vertex);
+        assert!(b.warnings.iter().any(|w| w.contains("unsupported s_sendmsg message_gs_alloc_req_with_operand_bits")), "{:?}", b.warnings);
+        let b = tr(sendmsg(0x19), Stage::Vertex);
+        assert!(b.warnings.iter().any(|w| w.contains("message_gs_alloc_req_with_operand_bits")), "{:?}", b.warnings);
+        // Not the NGG stage.
+        for stage in [Stage::Fragment, Stage::Compute] {
+            let c = tr(sendmsg(9), stage);
+            assert!(c.warnings.iter().any(|w| w.contains("unsupported s_sendmsg message_gs_alloc_req")), "{stage:?}: {:?}", c.warnings);
+        }
+        // s_sendmsghalt also halts the wave: never a nop.
+        let d = tr(0xBF91_0009, Stage::Vertex);
+        assert!(d.warnings.iter().any(|w| w.contains("unsupported s_sendmsghalt")), "{:?}", d.warnings);
+    }
+
+    /// Runs the straight-line SPIR-V of a translation for one active lane: every id's 32-bit value where it is known (constants, the
+    /// registers the program stored, bitcasts, float add, subtract, multiply and negate), `None` where it is not (builtins, anything
+    /// else). A select of an unknown condition takes its true side (the lane is active).
+    fn lane_values(m: &rspirv::dr::Module) -> std::collections::HashMap<Word, Option<u32>> {
+        use rspirv::dr::Operand as O;
+        use rspirv::spirv::Op;
+        use std::collections::HashMap;
+        let id = |o: &O| match o {
+            O::IdRef(i) => *i,
+            other => panic!("{other:?}"),
+        };
+        fn known(val: &HashMap<Word, Option<u32>>, o: &O) -> Option<u32> {
+            match o {
+                O::IdRef(i) => val.get(i).copied().flatten(),
+                _ => None,
+            }
+        }
+        let mut val: HashMap<Word, Option<u32>> = HashMap::new();
+        let mut ptr: HashMap<Word, (Word, Vec<u32>)> = HashMap::new();
+        let mut mem: HashMap<(Word, Vec<u32>), Option<u32>> = HashMap::new();
+        let body = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter());
+        for ins in m.types_global_values.iter().chain(body) {
+            let Some(r) = ins.result_id else {
+                if ins.class.opcode == Op::Store {
+                    if let Some(k) = ptr.get(&id(&ins.operands[0])) {
+                        mem.insert(k.clone(), known(&val, &ins.operands[1]));
+                    }
+                }
+                continue;
+            };
+            let f = |o: &O| f32::from_bits(known(&val, o).unwrap_or(0));
+            let both = |a: &O, b: &O| known(&val, a).is_some() && known(&val, b).is_some();
+            let v = match ins.class.opcode {
+                Op::Constant => match ins.operands.first() {
+                    Some(O::LiteralBit32(v)) => Some(*v),
+                    _ => None,
+                },
+                Op::ConstantTrue => Some(1),
+                Op::ConstantFalse => Some(0),
+                Op::Variable => {
+                    ptr.insert(r, (r, Vec::new()));
+                    None
+                }
+                Op::AccessChain => {
+                    let (base, mut path) = ptr.get(&id(&ins.operands[0])).cloned().unwrap_or((id(&ins.operands[0]), Vec::new()));
+                    for o in &ins.operands[1..] {
+                        path.push(known(&val, o).unwrap_or(u32::MAX));
+                    }
+                    ptr.insert(r, (base, path));
+                    None
+                }
+                Op::Load => ptr.get(&id(&ins.operands[0])).and_then(|k| mem.get(k).copied().flatten()),
+                Op::Bitcast => known(&val, &ins.operands[0]),
+                Op::FMul if both(&ins.operands[0], &ins.operands[1]) => Some((f(&ins.operands[0]) * f(&ins.operands[1])).to_bits()),
+                Op::FAdd if both(&ins.operands[0], &ins.operands[1]) => Some((f(&ins.operands[0]) + f(&ins.operands[1])).to_bits()),
+                Op::FSub if both(&ins.operands[0], &ins.operands[1]) => Some((f(&ins.operands[0]) - f(&ins.operands[1])).to_bits()),
+                Op::FNegate => known(&val, &ins.operands[0]).map(|b| b ^ 0x8000_0000),
+                Op::Select => match known(&val, &ins.operands[0]) {
+                    Some(0) => known(&val, &ins.operands[2]),
+                    _ => known(&val, &ins.operands[1]),
+                },
+                _ => None,
+            };
+            val.insert(r, v);
+        }
+        val
+    }
+
+    /// Translates `words` as a compute program for one active lane and returns the float the last float add made, after checking that
+    /// the program has one separately rounded multiply and one add (the add of the multiply's result), both decorated NoContraction,
+    /// and no fused multiply-add.
+    fn mad_result(words: &[u32]) -> f32 {
+        use rspirv::dr::Operand as O;
+        use rspirv::spirv::Op;
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = cs_spec([1, 1, 1]);
+        spec.known_active = true;
+        let out = translate(&code, &plan, &spec).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let m = rspirv::dr::load_words(&out.spirv).expect("a module");
+        let body: Vec<&rspirv::dr::Instruction> = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).collect();
+        let of = |op: Op| body.iter().filter(|i| i.class.opcode == op).collect::<Vec<_>>();
+        let (muls, adds) = (of(Op::FMul), of(Op::FAdd));
+        assert_eq!((muls.len(), adds.len()), (1, 1), "one multiply and one add");
+        assert_eq!(adds[0].operands[0], O::IdRef(muls[0].result_id.unwrap()), "the add takes the multiply's result");
+        for i in muls.iter().chain(&adds) {
+            let id = i.result_id.unwrap();
+            assert!(
+                m.annotations.iter().any(|a| a.class.opcode == Op::Decorate && a.operands[0] == O::IdRef(id) && a.operands[1] == O::Decoration(Decoration::NoContraction)),
+                "NoContraction on {id}"
+            );
+        }
+        // GLSL.std.450 Fma is extended instruction 50.
+        assert!(!body.iter().any(|i| i.class.opcode == Op::ExtInst && i.operands.get(1) == Some(&O::LiteralExtInstInteger(50))), "no fused multiply-add");
+        let val = lane_values(&m);
+        f32::from_bits(val[&adds[0].result_id.unwrap()].expect("the add's value is known"))
+    }
+
+    /// The four previous-generation multiply-add instructions (RDNA 1.0 ISA, Table 73 and Table 80; the RDNA 2 ISA lists them as removed): the
+    /// operation each defines, with the operands in their roles, rounded as a multiply and then an add (not fused), the MAD forms' denormal
+    /// flush and the output-modifier rules left to the module-wide float mode:
+    /// v_mac_f32 D = S0 * S1 + D, v_madmk_f32 D = S0 * K + S1, v_madak_f32 D = S0 * S1 + K, v_mad_f32 D = S0 * S1 + S2.
+    #[test]
+    fn the_previous_generations_multiply_add_instructions_follow_their_definitions() {
+        use crate::tables::{Table, VOP1, VOP2, VOP3};
+        let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap_or_else(|| panic!("{n}")).0 as u32;
+        let mov = |d: u32, bits: f32| vec![(0x3F << 25) | (d << 17) | (op(VOP1, "v_mov_b32") << 9) | 255, bits.to_bits()];
+        let movb = |d: u32, bits: u32| vec![(0x3F << 25) | (d << 17) | (op(VOP1, "v_mov_b32") << 9) | 255, bits];
+        let vop2 = |name: &str, vdst: u32, src0: u32, vsrc1: u32| (op(VOP2, name) << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
+        let vop3 = |name: &str, vdst: u32, s: [u32; 3]| vec![(0x35 << 26) | (op(VOP3, name) << 16) | vdst, s[0] | (s[1] << 9) | (s[2] << 18)];
+        let end = vec![0xBF81_0000u32];
+        let join = |parts: Vec<Vec<u32>>| parts.concat();
+        const TWO: u32 = 244; // inline constant 2.0 (RDNA 2 ISA, Table 41, the same operand codes in RDNA 1.0)
+        const V1: u32 = 256 + 1;
+        const V2: u32 = 256 + 2;
+        // v_mac_f32 v2, 2.0, v1 with v1 = 3, v2 = 5: 2 * 3 + 5 (the accumulator is the destination's old value).
+        let mac = join(vec![mov(1, 3.0), mov(2, 5.0), vec![vop2("v_mac_f32", 2, TWO, 1)], end.clone()]);
+        assert_eq!(mad_result(&mac), 11.0);
+        // v_madmk_f32 v3, 2.0, K = 7, v2 with v2 = 5: S0 * K + S1 (K is the literal after the instruction).
+        let madmk = join(vec![mov(2, 5.0), vec![vop2("v_madmk_f32", 3, TWO, 2), 7.0f32.to_bits()], end.clone()]);
+        assert_eq!(mad_result(&madmk), 19.0);
+        // v_madak_f32 v3, 2.0, v2, K = 7 with v2 = 5: S0 * S1 + K.
+        let madak = join(vec![mov(2, 5.0), vec![vop2("v_madak_f32", 3, TWO, 2), 7.0f32.to_bits()], end.clone()]);
+        assert_eq!(mad_result(&madak), 17.0);
+        // v_mad_f32 v3, 2.0, v1, v2 with v1 = 3, v2 = 5: S0 * S1 + S2.
+        let mad = join(vec![mov(1, 3.0), mov(2, 5.0), vop3("v_mad_f32", 3, [TWO, V1, V2]), end.clone()]);
+        assert_eq!(mad_result(&mad), 11.0);
+        // Not fused: (1 + 2^-13) * (1 - 2^-13) = 1 - 2^-26 rounds to 1.0, and 1.0 - 1.0 = 0 (a fused multiply-add gives -2^-26).
+        let (a, b, c) = (0x3F80_0400u32, 0x3F7F_F800u32, 0xBF80_0000u32);
+        assert_ne!(f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(c)), 0.0);
+        let unfused = join(vec![movb(1, a), movb(2, b), movb(4, c), vop3("v_mad_f32", 3, [V1, V2, 256 + 4]), end.clone()]);
+        assert_eq!(mad_result(&unfused), 0.0);
+        let unfused_mac = join(vec![movb(1, a), movb(2, b), movb(3, c), vec![vop2("v_mac_f32", 3, V1, 2)], end]);
+        assert_eq!(mad_result(&unfused_mac), 0.0);
+    }
+
     fn cs_spec(local: [u32; 3]) -> Spec {
         Spec {
             stage: Stage::Compute,

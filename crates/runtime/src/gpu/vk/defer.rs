@@ -1471,7 +1471,7 @@ pub(in crate::gpu) mod w2_begin_fixture {
                 entry, instance, device, max_push: 0, ext_host: None, checkpoints: None,
                 exec_props: None, device_name: String::new(), validation: false, host_query_reset: false,
                 labels: None, names: None, barycentric: false, bary_gs: false, partitioned: false,
-                memory_budget: false, subgroup_size: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false,
+                memory_budget: false, subgroup_size: 0, subgroup32: vk::ShaderStageFlags::empty(), compute_full32: false, device_digest: None,
                 calibrated: None, fault: None, fse: None, colorspaces: false, hdr_metadata: None,
                 device_addresses: false, robust2_null: false, draw_indirect_count: false,
                 sparse_buffers: false, draw_parameters: false, copy: None, compute: None,

@@ -1094,7 +1094,7 @@ fn set_id(set: &GameSet, cap: u64) -> u64 {
 }
 
 /// The record text: the set id, the driver identity, the counts, one `verified` count, then the seal (`complete.txt`'s form).
-fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refused: u64) -> String {
+fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refused: u64, timer: &str) -> String {
     use std::fmt::Write;
     let mut text = String::new();
     let _ = writeln!(text, "{SET_MAGIC}");
@@ -1102,6 +1102,10 @@ fn record_text(id: u64, identity: &str, cap: u64, keys: u64, entries: u64, refus
     let _ = writeln!(text, "identity={:016x}", super::checksum(identity.as_bytes()));
     let _ = writeln!(text, "enumerator={ENUMERATOR_VERSION} pair_cap={cap}");
     let _ = writeln!(text, "keys={keys} entries={entries} refused={refused} state=verified");
+    // Not read back (`parse_record_text` stops at the counts): the build's own timer line, under the same seal.
+    if !timer.is_empty() {
+        let _ = writeln!(text, "timer {timer}");
+    }
     let seal = format!("{:016x}", super::checksum(text.as_bytes()));
     let _ = writeln!(text, "seal={seal}");
     text
@@ -1168,9 +1172,16 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     use crate::gpu::vk as runtime_vk;
     let begun = Instant::now();
     let root = shared::check_location(root)?;
+    // The one form is the bindless one (`Spec::bindless`), as the dry run and the cover run make it, and the store of that form lives
+    // in a root named `m1-store/bindless-*` (`shared::is_bindless_root`): any other root is refused here, before a stage is read.
+    if !shared::is_bindless_root(&root) {
+        return Err(format!("the whole-game store is built in the bindless form: its root must be a new folder m1-store/bindless-<name>, not {}", root.display()));
+    }
+    tool::set_bindless_records(true);
     let c = runtime_vk::ctx();
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let identity = Identity::query(c);
+    super::reuse::install(c, &identity, &root, true)?;
     let cap = pair_cap();
     let heaps_before = c.heap_report();
     let set = load_set(game)?;
@@ -1333,6 +1344,8 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     }
     // The compute programs of the files, each lowered once in its one form and published like a graphics entry. `DS_WHOLE_SAMPLE`
     // takes every n-th, as it does for the pairs.
+    let gfx_added = u64::from(added);
+    let mut cmp_added = 0u64;
     {
         let start = Instant::now();
         let compute = compute_set(game)?;
@@ -1341,7 +1354,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         if let Some(n) = std::env::var("DS_WHOLE_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 1) {
             records = records.into_iter().enumerate().filter(|(i, _)| i % n == 0).map(|(_, r)| r).collect();
         }
-        let lowered = parallel(&records, threads(), |r| super::compute::lower(&r.capture, r.wave64, Some(&r.specs)));
+        let lowered = parallel(&records, threads(), |r| super::timer::time(super::timer::Phase::CmpTranslate, || super::compute::lower(&r.capture, r.wave64, Some(&r.specs))));
         let mut refused: BTreeMap<String, u32> = BTreeMap::new();
         let mut todo: Vec<(u64, super::compute::Lowered)> = Vec::new();
         let mut seen: BTreeSet<u64> = BTreeSet::new();
@@ -1372,6 +1385,7 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
             }
         }
         errors += cerrors;
+        cmp_added = u64::from(added);
         println!("A7 WHOLE_COMPUTE_BUILD programs={} distinct_records={} eboot_records={} lowered_distinct={} added={added} have={have} lowering_refused=[{}] errors={cerrors} seconds={:.1}",
             compute.programs, compute.records.len(), compute.eboot.len(), todo.len(),
             refused.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","), start.elapsed().as_secs_f64());
@@ -1385,8 +1399,11 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
     println!("A7 WHOLE_STORE entries={entries_n} refusals={refusals_n} keys_listed={} bytes={bytes} files={files} conflict_keys={} tmp_left={}",
         listed.graphics.len(), shared.conflict_keys()?.len(), shared.stage_leftovers());
     // The completion record: only when every key of the list is built or named (no error).
+    // The timer line (translator and driver time, graphics and compute): printed, and kept in the completion record as its own line.
+    let timer = super::timer::fields(gfx_added, cmp_added);
+    println!("A7 STORE_TIMER tool=whole {timer}");
     if errors == 0 {
-        let text = record_text(id, &identity.text(), cap, listed.graphics.len() as u64, entries_n as u64, refusals_n as u64);
+        let text = record_text(id, &identity.text(), cap, listed.graphics.len() as u64, entries_n as u64, refusals_n as u64, &timer);
         super::atomic_write(&record_path, text.as_bytes()).map_err(|e| e.to_string())?;
         println!("A7 WHOLE_RECORD written set={id:016x} bytes={}", text.len());
     }
@@ -1417,7 +1434,7 @@ mod tests {
 
     #[test]
     fn the_completion_record_is_valid_only_for_its_set_driver_and_cap_and_a_change_breaks_the_seal() {
-        let text = record_text(0xabc, "driver", 16, 100, 90, 10);
+        let text = record_text(0xabc, "driver", 16, 100, 90, 10, "gfx_entries=1");
         let ok = check_record_text(text.as_bytes(), 0xabc, "driver", 16);
         assert_eq!(ok, Some((100, 90, 10)));
         // Another game file set, driver or enumerator cap makes it stale.
@@ -1433,7 +1450,7 @@ mod tests {
 
     #[test]
     fn a_load_reads_the_record_for_its_driver_whatever_the_set_and_a_stale_one_is_not_read() {
-        let text = record_text(0xabc, "driver", 64, 100, 90, 10);
+        let text = record_text(0xabc, "driver", 64, 100, 90, 10, "");
         // The load has not read the game's files: it knows the card and driver and the enumerator, not the set id.
         assert_eq!(parse_record_text(text.as_bytes(), "driver"), Some(SetRecord { set: 0xabc, pair_cap: 64, keys: 100, entries: 90, refused: 10 }));
         assert_eq!(parse_record_text(text.as_bytes(), "another driver"), None);

@@ -710,6 +710,39 @@ pub(super) fn one_stream() -> parking_lot::MutexGuard<'static, ()> {
     ONE_STREAM.lock()
 }
 
+/// The binding flags of every binding of the table's set layout.
+const TABLE_BINDING_FLAGS: vk::DescriptorBindingFlags = vk::DescriptorBindingFlags::from_raw(
+    vk::DescriptorBindingFlags::UPDATE_AFTER_BIND.as_raw() | vk::DescriptorBindingFlags::PARTIALLY_BOUND.as_raw()
+        | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING.as_raw(),
+);
+/// The table's set layout flags.
+const TABLE_LAYOUT_FLAGS: vk::DescriptorSetLayoutCreateFlags = vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL;
+
+/// The bindings of the table's set layout: (binding, descriptor type, count). One list, read by the layout's creation and by
+/// `layout_shape` (the store tools' driver input), so the two cannot differ.
+fn table_bindings() -> Vec<(u32, vk::DescriptorType, u32)> {
+    (0..tr::BINDLESS_BINDINGS).map(|b| {
+        let (n, _) = tr::bindless_binding_shape(b).unwrap_or_default();
+        let ty = match (array_kind(b), is_texel_array(b)) {
+            (Some(ArrayKind::Sampler), _) => vk::DescriptorType::SAMPLER,
+            (Some(ArrayKind::Sampled), true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            (Some(ArrayKind::Sampled), false) => vk::DescriptorType::SAMPLED_IMAGE,
+            (_, true) => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            _ => vk::DescriptorType::STORAGE_IMAGE,
+        };
+        (b, ty, n)
+    }).collect()
+}
+
+/// The table's set layout as its create info states it, for a key of the driver's input (`store::reuse`): the layout flags, then
+/// each binding as (binding, descriptor type, count, stage flags, binding flags). Pure data: no device, no table.
+pub fn layout_shape() -> (u32, Vec<(u32, i32, u32, u32, u32)>) {
+    let bindings = table_bindings().into_iter()
+        .map(|(b, ty, n)| (b, ty.as_raw(), n, STAGES.as_raw(), TABLE_BINDING_FLAGS.as_raw()))
+        .collect();
+    (TABLE_LAYOUT_FLAGS.as_raw(), bindings)
+}
+
 /// The descriptor set layout of the table, which every program's pipeline layout has as set 0.
 pub fn set_layout() -> Result<vk::DescriptorSetLayout, String> {
     table().map(|t| t.layout)
@@ -763,25 +796,16 @@ impl Table {
             ));
         }
         unsafe {
-            let flags = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-            let mut bindings = Vec::new();
-            for b in 0..tr::BINDLESS_BINDINGS {
-                let (n, _) = tr::bindless_binding_shape(b).unwrap_or_default();
-                let ty = match (array_kind(b), is_texel_array(b)) {
-                    (Some(ArrayKind::Sampler), _) => vk::DescriptorType::SAMPLER,
-                    (Some(ArrayKind::Sampled), true) => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-                    (Some(ArrayKind::Sampled), false) => vk::DescriptorType::SAMPLED_IMAGE,
-                    (_, true) => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-                    _ => vk::DescriptorType::STORAGE_IMAGE,
-                };
-                bindings.push(vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(STAGES));
-            }
+            let flags = TABLE_BINDING_FLAGS;
+            let bindings: Vec<_> = table_bindings().into_iter()
+                .map(|(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(STAGES))
+                .collect();
             let binding_flags = vec![flags; bindings.len()];
             let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
             let layout = c
                 .device
                 .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).bindings(&bindings).push_next(&mut bf),
+                    &vk::DescriptorSetLayoutCreateInfo::default().flags(TABLE_LAYOUT_FLAGS).bindings(&bindings).push_next(&mut bf),
                     None,
                 )
                 .map_err(|e| format!("{UNAVAILABLE}: vkCreateDescriptorSetLayout: {e}"))?;

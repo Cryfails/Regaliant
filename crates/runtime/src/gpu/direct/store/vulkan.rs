@@ -225,6 +225,36 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     })
 }
 
+/// The set layouts a program's stages are created against, as their create infos state them (`reuse::SetShape`): the bindless
+/// table's, or the program's own (built from the same bindings `create_layout` gives the driver).
+fn set_shapes(program: &Program) -> Vec<super::reuse::SetShape> {
+    if program.bindless() {
+        return vec![super::reuse::SetShape::table()];
+    }
+    vec![super::reuse::SetShape {
+        flags: program.flags,
+        bindings: program.bindings.iter().map(|b| (b.slot, b.kind as i32, b.count, b.stages, None)).collect(),
+    }]
+}
+
+/// The `.dri` bytes (`reuse::dri`) of a program's vertex stage and of its pixel stage: everything `create_objects` gives
+/// `vkCreateShadersEXT` for them except the SPIR-V. None when the device cannot be stated (no key, nothing reused). The
+/// stage fields are `headers`', the layouts and push ranges are those of `create_layout`.
+pub(super) fn driver_inputs(c: &runtime_vk::Ctx, program: &Program, headers: Headers) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let sets = set_shapes(program);
+    let push: &[vk::PushConstantRange] = if program.bindless() { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) };
+    let one = |head: BinaryHeader| super::reuse::dri(c, &super::reuse::StageInput {
+        stage: head.stage, next_stage: head.next_stage, full: false,
+        subgroup: (head.subgroup_size != 0).then_some(head.subgroup_size), sets: &sets, push,
+    });
+    let vs = one(headers.vs)?;
+    let fs = match headers.fs {
+        Some(head) => Some(one(head)?),
+        None => None,
+    };
+    Some((vs, fs))
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass::direct) struct Headers {
     pub vs: BinaryHeader,
@@ -335,6 +365,9 @@ pub(super) struct CheckedSources {
     pub hashes_match: bool,
     pub input_hashes_match: bool,
     pub sources: Result<Sources, &'static str>,
+    /// The translation's own wall nanoseconds and calling-thread cycles (the span `translate_us` is made from; `timer`).
+    pub translate_ns: u64,
+    pub translate_cycles: u64,
 }
 
 impl Sources {
@@ -347,6 +380,7 @@ impl Sources {
 
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
         let start = Instant::now();
+        let cycles_before = super::timer::now_cycles();
         let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
@@ -356,6 +390,7 @@ impl Sources {
         let fs_words = fs.as_ref().map(module);
         let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t, program.classes_explicit())).transpose()?;
         let translate_us = start.elapsed().as_micros();
+        let (translate_ns, translate_cycles) = (start.elapsed().as_nanos() as u64, super::timer::now_cycles().wrapping_sub(cycles_before));
         let vs_hash = words_hash(&vs_words);
         let fs_hash = fs_words.as_deref().map(words_hash);
         let hashes_match = vs_hash == program.vs.spirv_hash && fs_hash == program.ps.as_ref().map(|p| p.spirv_hash);
@@ -371,7 +406,7 @@ impl Sources {
             };
             Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts })
         })();
-        Ok(CheckedSources { hashes_match, input_hashes_match, sources })
+        Ok(CheckedSources { hashes_match, input_hashes_match, sources, translate_ns, translate_cycles })
     }
 
     pub fn create<'a>(

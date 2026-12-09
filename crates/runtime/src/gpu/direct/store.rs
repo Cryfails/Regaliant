@@ -27,7 +27,9 @@ pub(crate) mod shared;
 pub(crate) mod wholecover;
 pub(crate) mod wholeset;
 pub(crate) mod wholetool;
+pub(crate) mod reuse;
 mod sharedtool;
+mod timer;
 pub(crate) mod startup;
 pub(crate) mod tool;
 pub(in crate::gpu::native_pass::direct) mod vulkan;
@@ -537,6 +539,23 @@ pub(super) fn read_binary(
         return Err("shader binary header differs or payload is empty".into());
     }
     Ok((rows, binary.into()))
+}
+
+/// The driver payload of a saved binary of this envelope (`DSA7B005`), read for a reuse (`reuse`): the magic and the seal checked,
+/// the driver identity text, the header and the recipe skipped (the reusing build writes its own), the payload non-empty and the
+/// file to its end. A file of an older envelope or one that does not read is an error.
+pub(super) fn read_payload(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 80 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
+    let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
+    input.bytes(8 * 1024)?;
+    let _ = (input.u32()?, input.u32()?, input.u64()?, input.u64()?, input.u32()?, input.u32()?, input.u64()?);
+    recipe::read(&mut input)?;
+    let binary = input.bytes(MAX_BINARY_BYTES)?;
+    input.end()?;
+    if binary.is_empty() {
+        return Err("shader binary payload is empty".into());
+    }
+    Ok(binary.into())
 }
 
 /// The recipe rows of a saved binary, from its bytes, as the loader reads them but without checking

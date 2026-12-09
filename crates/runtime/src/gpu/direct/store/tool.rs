@@ -123,6 +123,17 @@ impl Folder {
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
     }
 
+    /// A stage's canonical driver input (`reuse`): written by every build, full or with reuse.
+    pub(super) fn dri_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
+        let driver = checksum(self.identity.as_bytes());
+        child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.dri"))
+    }
+
+    pub(super) fn write_dri(&self, id: u64, stage: &str, bytes: &[u8]) -> Result<(), String> {
+        fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        atomic_write(&self.dri_path(id, stage)?, bytes).map_err(|e| e.to_string())
+    }
+
     pub(super) fn index_path(&self, id: u64) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{driver:016x}.index"))
@@ -631,6 +642,7 @@ fn check_sources(
                 continue;
             }
         };
+        super::timer::add(super::timer::Phase::GfxTranslate, 1, checked.translate_ns, checked.translate_cycles);
         if checked.hashes_match { same += 1; } else { differ += 1; }
         if !checked.input_hashes_match {
             bad_input += 1;
@@ -736,8 +748,46 @@ pub(super) fn compile_sink(
     let mut first = |source: &Sources, program: &Program, modules: Modules| {
         let id = program.id();
         let headers = Headers::new(c, program, modules);
+        // The driver's input, written for every stage (full build or reuse): the key a later build reuses by (`reuse`).
+        let file_id = id_of(program);
+        let inputs = vulkan::driver_inputs(c, program, headers);
+        let stages = 1 + u64::from(source.fs.is_some());
+        if let Some((vs, fs)) = &inputs {
+            folder.write_dri(file_id, "vs", vs)?;
+            if let Some(fs) = fs {
+                folder.write_dri(file_id, "fs", fs)?;
+            }
+        }
+        if let (Some(reuse), Some((vs_dri, fs_dri))) = (super::reuse::source(), &inputs) {
+            let span = super::timer::begin();
+            fn words(w: &[u32]) -> &[u8] {
+                unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), std::mem::size_of_val(w)) }
+            }
+            let vs = reuse.payload(vs_dri, words(&source.vs));
+            let fs = match (fs_dri, &source.fs) {
+                (Some(dri), Some(w)) => reuse.payload(dri, words(w)).map(Some),
+                _ => Some(None),
+            };
+            span.end(super::timer::Phase::Reused);
+            // The whole program or nothing: a program with one stage missing compiles both (`create_objects` makes them together).
+            if let (Some(vs), Some(fs)) = (vs, fs) {
+                // The load proof: the driver creates the objects from the binaries alone, and they are destroyed again.
+                let span = super::timer::begin();
+                let loaded = vulkan::load(c, d, program, headers, &vs, fs.as_deref()).map(|_| ());
+                span.end(super::timer::Phase::GfxVerify);
+                if loaded.is_ok() {
+                    super::timer::note_payloads(false, true, stages);
+                    return Ok((headers, Binaries { vs, fs, recipes: source.recipes.clone() }, 0));
+                }
+            }
+        }
+        let span = super::timer::begin();
         let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
+        span.end(super::timer::Phase::GfxDriver);
+        let span = super::timer::begin();
         let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
+        span.end_more(super::timer::Phase::GfxDriver);
+        super::timer::note_payloads(false, false, stages);
         Ok((headers, binaries, create_us))
     };
     let mut again = |source: &Sources, program: &Program| {
@@ -977,6 +1027,10 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
     translator_gate(trcache::translator_switch())?;
     if std::env::var_os("DS_SPIRV_NONCE").is_some() {
         return Err("DS_SPIRV_NONCE is set".into());
+    }
+    // `--reuse-from` is for the shared and whole builds only; any other verb refuses it rather than ignore it.
+    if request.whole != Some(super::wholetool::Verb::Build) && (request.shared.is_none() || request.lax) {
+        super::reuse::refuse_flag()?;
     }
     if let Some(verb) = request.whole {
         return super::wholetool::run_verb(verb, &request.input, &request.store);

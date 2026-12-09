@@ -327,6 +327,45 @@ fn one(txt: &mut String, f: &DumpFacts, base: u64, level: u32, layer: u32, _imag
         txt.push_str(&format!("written this frame by commands: {}\n", list.join(" ")));
     }
     txt.push_str(&format!("refused or skipped writer since the last recorded write: {}\n", if f.refused_writer { "yes" } else { "no" }));
+    let cn = |c: u64| if c == Unrun::NO_CMD { "no command".to_string() } else { super::compute::cmd_name(c) };
+    txt.push_str(&format!("first refused or skipped writer since the last recorded write (this level and layer): {}\n", f.first_refused.map_or("none".to_string(), cn)));
+    txt.push_str(&format!("first refused or skipped writer of any level and layer of the base: {}\n", f.first_refused_any.map_or("none".to_string(), |((_, l, y), c)| format!("{} (level {l} layer {y})", cn(c)))));
+    if f.removals.is_empty() {
+        txt.push_str("ledger rows removed this frame by alias_write, park (take_rows) or reshape: none\n");
+    } else {
+        txt.push_str(&format!("ledger rows removed this frame by alias_write, park (take_rows) or reshape: {} events\n", f.removals.len()));
+        for r in &f.removals {
+            txt.push_str(&format!("  {r}\n"));
+        }
+    }
+    if f.checks.is_empty() {
+        txt.push_str("reads that named the image's contents unproven this frame: none
+");
+    } else {
+        txt.push_str(&format!("reads that named the image's contents unproven this frame: {} (each change of answer or rows; first 64)
+", f.checks.len()));
+        for r in &f.checks {
+            txt.push_str(&format!("  {r}
+"));
+        }
+    }
+    txt.push_str(&format!("reads of the image with the T# and S# fields that decide their levels (each change; first 64): {}
+", f.read_fields.len()));
+    for r in &f.read_fields {
+        txt.push_str(&format!("  {r}
+"));
+    }
+    txt.push_str(&format!("reads refused as prt_nonresident_value_unproven this frame, by image format: {}
+", if f.prt_refused.is_empty() { "none".to_string() } else { f.prt_refused.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ") }));
+    txt.push_str(&format!("images made this frame with the prt_nonresident_value_unproven hole, by image format: {}
+", if f.prt_images.is_empty() { "none".to_string() } else { f.prt_images.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", ") }));
+    txt.push_str(&format!("images whose contents a read named unproven this frame (first name of each): {}
+", f.named_by_image.len()));
+    for (b, n, c, cmds) in &f.named_by_image {
+        let list: Vec<String> = cmds.iter().map(|&x| cn(x)).collect();
+        txt.push_str(&format!("  {b:#x} {n} by {c} reads, commands: {}
+", list.join(" ")));
+    }
     txt.push_str(&format!("frame-start holes not yet named: {}\n", if f.start_holes.is_empty() { "none".to_string() } else { f.start_holes.join(" ") }));
     if unrun.run_all {
         let tainted: Vec<String> = f.writers.iter().filter(|&&c| unrun.taint.is_tainted(c)).map(|c| super::compute::cmd_name(*c)).collect();

@@ -117,12 +117,18 @@ impl NativeImages {
     /// `HashMap::insert` of a surface, noted for the registry's index.
     pub(super) fn surf_insert(&mut self, base: u64, e: Entry) -> Option<Entry> {
         self.surf_epoch += 1;
+        if self.ledger.log_on {
+            self.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
+        }
         self.surfaces.insert(base, e)
     }
 
     /// `HashMap::remove` of a surface, noted for the registry's index.
     pub(super) fn surf_remove(&mut self, base: &u64) -> Option<Entry> {
         self.surf_epoch += 1;
+        if self.ledger.log_on && self.surfaces.contains_key(base) {
+            self.ledger.log_removal(*base, "surf_remove: the image leaves the store (park, retire or take)".to_string());
+        }
         self.surfaces.remove(base)
     }
 
@@ -214,7 +220,7 @@ impl NativeImages {
             return Verdict::Refuse(name::IMAGE_GUEST_FORMAT);
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, _)) = self.ledger.unproven(base, 0, e.levels.saturating_sub(1), (layer, 1), e.created_holes, e.incomplete) {
+        if let Some((n, _)) = self.ledger.unproven_cells(base, 0, e.levels.saturating_sub(1), (layer, 1), e.created_holes, &e.shared, e.incomplete) {
             return Verdict::Refuse(n);
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
@@ -611,6 +617,7 @@ mod tests {
             touched: 0,
             native_made: false,
             created_holes: false,
+            shared: Default::default(),
             prior_shape_wrote: false,
             stale: false,
             incomplete: false,

@@ -1668,6 +1668,9 @@ type Facts = Result<Arc<Analysed>, &'static str>;
 pub struct Analysed {
     pub plan: Plan,
     pub image_uses: Vec<super::issue::seam::ImageUses>,
+    /// The texel fetches of each image resource (`images::fetches`): with the S# words a dispatch resolves they give the levels a read
+    /// reaches (`ImageUses::reach`, per dispatch).
+    pub fetches: Vec<Vec<super::images::Fetch>>,
     pub order_matters: bool,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
@@ -1792,6 +1795,7 @@ impl SeamCompute {
             }
             let order_matters = wave_order_can_matter(&insts);
             let image_uses = super::images::image_uses(&insts, &plan);
+            let fetches = super::images::fetches(&insts, &plan);
             let fill = super::fillproof::prove(&insts, user_sgprs as u16);
             let copy = super::copyproof::prove(&insts, user_sgprs as u16);
             let unbounded_store = rdna::analysis::unbounded_store(&insts);
@@ -1801,7 +1805,7 @@ impl SeamCompute {
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
             let mimg = rdna::translate::mimg_facts(&insts, &plan);
             let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt, mimg, class_agnostic }));
+            return Ok(Arc::new(Analysed { plan, image_uses, fetches, order_matters, fill, copy, unbounded_store, store_levels, fmt, mimg, class_agnostic }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -2472,6 +2476,7 @@ impl SeamCompute {
                     if matches!(slot.spec, ResSpec::Image { class: NumClass::Any, .. }) && analysed.class_agnostic.binary_search(&i).is_ok() {
                         block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = num_class(t.format).code();
                     }
+                    uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
@@ -2493,6 +2498,27 @@ impl SeamCompute {
                         }
                         bound.push(Bound::Mips { res: i, binding: slot.binding, surfaces, levels, words: w });
                     } else {
+                        if res.read {
+                            // (Replay test tool: the fields behind the levels this read asks; nothing is built unless the dump is on.)
+                            cx.images.log_read(t.base, &|| {
+                                let mut smps: Vec<[u32; 4]> = Vec::new();
+                                for f in analysed.fetches.get(i).into_iter().flatten() {
+                                    if let super::images::Fetch::Sample(j) | super::images::Fetch::SampleLz(j) = *f {
+                                        let words = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler).and_then(|r| {
+                                            let mut sw = [0u32; 4];
+                                            for (k, p) in r.dwords.iter().take(4).enumerate() {
+                                                match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => sw[k] = x, _ => return None }
+                                            }
+                                            Some(sw)
+                                        });
+                                        if let Some(sw) = words.filter(|sw| !smps.contains(sw)) {
+                                            smps.push(sw);
+                                        }
+                                    }
+                                }
+                                super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
+                            });
+                        }
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints)?;
                         bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
@@ -2522,7 +2548,7 @@ impl SeamCompute {
                             continue;
                         }
                     };
-                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), ..analysed.image_uses.get(i).copied().unwrap_or_default() };
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
                     for (k, entry) in read.iter().enumerate() {
@@ -2534,7 +2560,7 @@ impl SeamCompute {
                         };
                         // An entry that is not the stored program's kind of view is never bound as another kind.
                         let bound_as = match image_spec(t) {
-                            Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw) {
+                            Ok(spec) if spec_fits(slot.spec, spec) => match super::draw::table_entry_unproven(&cx.unrun, &*cx.images, &t.raw, uses.reach) {
                                 Some(name) => Err(name),
                                 None => cx.images.texture_used(&mut cx.io, &t.raw, false, uses),
                             },
@@ -3651,7 +3677,7 @@ fn take_image(
     // as the surface's view is): the save proves them, or a command that ran wrote them this frame with no
     // refused or skipped writer since (a replay's record; a live engine runs every command and has none).
     // A read of anything else is refused by name with the first level.
-    let (lo, hi) = if written { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+    let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
     if read && unrun.is_replay() {
         if let Some((name, level)) = images.unproven_contents(t.base, lo, hi, super::images::texture_layers(w)) {
             unrun_read.get_or_insert((name, t.base, Some(level)));
@@ -3667,6 +3693,21 @@ fn take_image(
         }
     }
     Ok(surface)
+}
+
+/// The levels the `fetches` of one image resource can reach in this dispatch (`LevelReach`): the program's fetches (`Analysed::fetches`)
+/// with the S# words of the samplers they use, each word read as `word` reads it (None: a descriptor a shader wrote, or one that does not
+/// read, which leaves the sampler unresolved and the whole view).
+fn dispatch_reach(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> super::issue::seam::LevelReach {
+    let Some(fetches) = fetches else { return Default::default() };
+    super::images::reach_of_fetches(fetches, |j| {
+        let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;
+        let mut w = [0u32; 4];
+        for (k, p) in r.dwords.iter().take(4).enumerate() {
+            w[k] = word(p)?;
+        }
+        Some(w)
+    })
 }
 
 mod survey;

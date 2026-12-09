@@ -2239,7 +2239,7 @@ impl SeamCompute {
                         let ResSpec::Buffer { format, dst_sel } = slot.spec else { return Err(Why::at(refusal::SPEC_DIFFERS, first)) };
                         let info = ri + tr::RES_INFO_DWORDS as usize * i;
                         let entry = (tr::addr_info_offset(plan) + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * i as u32) as u32;
-                        jobs.push(Job::buffer(gpu_words, info as u32, entry, (format, dst_sel), res.formatted));
+                        jobs.push(Job::buffer(gpu_words, info as u32, entry, (format, dst_sel), res.formatted).swizzled_by(super::fmtbuf::SwzUse::of(res)));
                     }
                     ResKind::Image | ResKind::Sampler => {
                         if !bindless {

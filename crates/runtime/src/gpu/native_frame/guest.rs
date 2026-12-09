@@ -438,8 +438,8 @@ mod tests {
         }
     }
 
-    fn guest(arena: &dyn Arena) -> Guest<'_> {
-        Guest { arena, stale: &Default::default(), unrun: None, blanket: false, log: None, sub: None, lax: None }
+    fn guest<'a>(arena: &'a dyn Arena, stale: &'a RangeSet) -> Guest<'a> {
+        Guest { arena, stale, unrun: None, blanket: false, log: None, sub: None, lax: None }
     }
 
     /// The words of a V# (base `base`, stride `stride`, `hi` the word 1 bits 31:30: CACHE_SWIZZLE and SWIZZLE_ENABLE).
@@ -468,7 +468,8 @@ mod tests {
             mem[at / 4..at / 4 + 4].copy_from_slice(&w);
         }
         let arena = Words(mem);
-        let g = guest(&arena);
+        let stale = RangeSet::default();
+        let g = guest(&arena, &stale);
         for (name, w) in [("stride", vsharp(g_ok, 16, 0)), ("stride 0x3fff", vsharp(g_ok, 0x3fff, 0)), ("cache swizzle", vsharp(g_ok, 0, 1 << 30)), ("swizzle enable", vsharp(g_ok, 0, 1 << 31)), ("all", vsharp(g_ok, 0x3fff, 3 << 30))] {
             let value = u64::from(w[0]) | u64::from(w[1]) << 32;
             assert!(value >> 48 != 0, "{name}");

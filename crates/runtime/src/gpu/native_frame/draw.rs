@@ -4286,7 +4286,7 @@ impl DrawLane {
                         let Some(&rdna::translate::ResSpec::Buffer { format, dst_sel }) = io.addressing.specs.get(g.res) else { return Err(refusal::STORE_BINDINGS_DIFFER) };
                         let info = (io.res_info + tr::RES_INFO_DWORDS as usize * g.res) as u32;
                         let entry = (io.addressing.addr_info + (tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * g.res as u32) as usize) as u32;
-                        Job::buffer(g.words.clone(), info, entry, (format, dst_sel), io.addressing.formatted.get(g.res).copied().unwrap_or(false))
+                        Job::buffer(g.words.clone(), info, entry, (format, dst_sel), io.addressing.formatted.get(g.res).copied().unwrap_or(false)).swizzled_by(io.swz_use.get(g.res).copied().unwrap_or_default())
                     }
                     resolve::Kind::Image | resolve::Kind::Sampler => {
                         let expect = program.bindless_slots.iter().find(|(s, r, _)| *s == stage && *r as usize == g.res).map(|b| b.2).ok_or(refusal::STORE_BINDINGS_DIFFER)?;

@@ -182,6 +182,8 @@ pub struct Job {
     pub flags: u32,
     /// Load: the byte offset added to the pointer.
     pub load_off: u32,
+    /// Buffer: what the stage's code proves of its accesses to the V#, which a swizzled V# is bounded by (`fmtbuf::swizzled_bytes`).
+    pub swz: super::fmtbuf::SwzUse,
     /// The command's SGPR block (buffer, byte offset), once it has a place. An args job: where its records go (the engine's
     /// indirect ring).
     pub block: (vk::Buffer, u64),
@@ -215,7 +217,7 @@ pub struct ArgsJob {
 
 impl Job {
     fn with(kind: Kind, words: Vec<Src>) -> Job {
-        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, block: (vk::Buffer::null(), 0), args: None }
+        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, swz: Default::default(), block: (vk::Buffer::null(), 0), args: None }
     }
 
     /// The arguments of an indirect command, copied to `dst` (a place in the engine's indirect ring).
@@ -228,6 +230,12 @@ impl Job {
     /// the program reads the V#'s format.
     pub fn buffer(words: Vec<Src>, out: u32, out2: u32, expect: (u8, u16), formatted: bool) -> Job {
         Job { out, out2, expect: u32::from(expect.0) | u32::from(expect.1) << 8, flags: u32::from(formatted), ..Job::with(Kind::Buffer, words) }
+    }
+
+    /// A buffer job with the stage's proof about its V# (`fmtbuf::SwzUse::of`), which only a swizzled V# reads: the CPU's own bound of such a V#
+    /// is `fmtbuf::swizzled_bytes` over the same reach, and the device takes it from the job (`JOB_FLAG_SWZ_SCALAR`, `JOB_FLAG_SWZ_REACH`).
+    pub fn swizzled_by(self, swz: super::fmtbuf::SwzUse) -> Job {
+        Job { swz, ..self }
     }
 
     /// A T# (8 words); the slot goes to dword `out` of the block; `binding` is the bindless array of the stored program's view.
@@ -337,6 +345,16 @@ pub fn encode(job: &Job, block_addr: u64, seq: u32, queue: u32) -> Result<Vec<u3
     r[6] = job.expect;
     r[7] = u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16;
     r[8] = job.flags;
+    if job.kind == Kind::Buffer {
+        if job.swz.scalar {
+            r[8] |= rdna::kernels::JOB_FLAG_SWZ_SCALAR;
+        }
+        if let Some(reach) = job.swz.reach {
+            r[8] |= rdna::kernels::JOB_FLAG_SWZ_REACH;
+            let at = rdna::kernels::JOB_SWZ_AT as usize;
+            r[at..at + 3].copy_from_slice(&[reach.index, reach.voffset, reach.soffset]);
+        }
+    }
     r[9] = job.load_off;
     r[10] = seq;
     r[11] = queue;
@@ -421,16 +439,19 @@ pub struct BufRec {
     pub stride: u32,
     /// Records an index may address (`u32::MAX`: not checked).
     pub limit: u32,
+    /// The address entry's kind word (`rdna::translate::ADDR_RANGE_UNCHECKED` and the swizzle bits of `fmtbuf::swizzle_kind`).
+    pub kind: u32,
 }
 
 /// The V# rule of the resolver kernel on the CPU, over the words and the device run table: the CPU's own arm for a program
 /// that takes its buffers by address uses it for a V# it knows, and the device test checks the kernel against it. Err: the
 /// ring code the kernel names the failure by.
 ///
-/// Fields as `desc.rs` `Vsharp::decode` (Mesa gfx10-rsrc.json). Refused (`desc_gpu_refused`): ADD_TID_ENABLE, SWIZZLE_ENABLE (word 1
-/// bit 31), a range of more than 32 bits. CACHE_SWIZZLE (word 1 bit 30) is read and not used: ISA 8.1.8 Table 37 "Optionally, swizzle
-/// texture cache TC L0 cache banks", a cache-bank choice that changes no address and no data. A raw buffer (OOB_SELECT 3) with a stride
-/// that is not swizzled is checked in bytes (ISA Table 35: swizzle_en decides; Table 33: NumRecords is in bytes when not swizzled). The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
+/// Fields as `desc.rs` `Vsharp::decode` (Mesa gfx10-rsrc.json). Refused (`desc_gpu_refused`): ADD_TID_ENABLE, a range of more than 32 bits, a
+/// swizzled V# the stage's proof does not serve (`buffer_record_swz`). CACHE_SWIZZLE (word 1 bit 30) is read and not used: ISA 8.1.8 Table 37
+/// "Optionally, swizzle texture cache TC L0 cache banks", a cache-bank choice that changes no address and no data. A raw buffer (OOB_SELECT 3)
+/// with a stride that is not swizzled is checked in bytes (ISA Table 35: swizzle_en decides; Table 33: NumRecords is in bytes when not
+/// swizzled). The range by ISA Table 35: OOB_SELECT 0 checks the offset against the stride, so the range is
 /// `num_records * stride` (`num_records` when the stride is 0); 1 and 2 do not bound the byte offset, so the range is the rest of
 /// the run (cut to a 32-bit field), but a V# with no records (`num_records` 0) is out of range for every access (index 0 >= 0
 /// for 1, the check itself for 2): an empty range; 3 (stride 0) is `num_records`. `Vsharp::byte_size` is the same rule. A
@@ -438,13 +459,33 @@ pub struct BufRec {
 /// only for a program that reads the V#'s format (`formatted`): every other buffer instruction takes the identity select (ISA
 /// 8.1.4, Table 31).
 pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[DevRun]) -> Result<BufRec, u32> {
+    buffer_record_swz(w, formatted, expect, super::fmtbuf::SwzUse::default(), runs)
+}
+
+/// [`buffer_record`] for a job that carries the stage's proof about its V# (`Job::swizzled_by`). SWIZZLE_ENABLE (word 1 bit 31; ISA 8.1.8
+/// Table 37 "Swizzle AOS according to stride, index_stride, and element_size") is served with the bound `fmtbuf::swizzled_bytes` gives for a V# the
+/// CPU reads (the same rule, on the same reach) and the kind word `fmtbuf::swizzle_kind`: refused (`desc_gpu_refused`) are a scalar read of the
+/// V# (ISA 8.1.5), a stride that is not a multiple of 4, and OOB_SELECT 3 where the reach does not settle the ISA's and Mesa's rules
+/// (`buffer_swizzled_bounds_undecided`). The index limit of a raw (OOB_SELECT 3) V# is NumRecords when it is swizzled and strided
+/// (`Vsharp::index_limit`).
+pub fn buffer_record_swz(w: &[u32; 4], formatted: bool, expect: (u8, u16), swz: super::fmtbuf::SwzUse, runs: &[DevRun]) -> Result<BufRec, u32> {
     let base = u64::from(w[0]) | u64::from(w[1] & 0xffff) << 32;
     let stride = (w[1] >> 16) & 0x3fff;
     let dsel = (w[3] & 0xfff) as u16;
     let fmt = ((w[3] >> 12) & 0x7f) as u8;
     let oob = (w[3] >> 28) & 3;
-    if (w[3] >> 23) & 1 != 0 || w[1] >> 31 != 0 {
+    let swizzled = w[1] >> 31 != 0;
+    if (w[3] >> 23) & 1 != 0 {
         return Err(rc::CODE_DESC_GPU_REFUSED);
+    }
+    // The bytes of a swizzled V# (None: the V# does not bound them and the program's reach proves none: the run behind the base).
+    let mut swz_bytes = None;
+    if swizzled {
+        if swz.scalar {
+            return Err(rc::CODE_DESC_GPU_REFUSED);
+        }
+        let v = crate::gpu::desc::Vsharp::decode(w);
+        swz_bytes = Some(super::fmtbuf::swizzled_bytes(&v, swz.reach, 32).map_err(|_| rc::CODE_DESC_GPU_REFUSED)?);
     }
     let got = if formatted { (fmt, dsel) } else { (0, 0) };
     if got != expect {
@@ -453,23 +494,28 @@ pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[D
     if formatted && (0..4).any(|j| (dsel >> (3 * j)) & 7 == 1) {
         return Err(rc::CODE_DESC_GPU_DST_SEL_ONE);
     }
-    let limit = if oob <= 1 && stride != 0 { w[2] } else { u32::MAX };
-    // NumRecords is in bytes when the stride is 0 or the surface is not swizzled (ISA Table 33; a swizzled one is refused above), so under
-    // OOB_SELECT 3 (raw: `offset + payload > NumRecords`, Table 35) it is bytes whatever the stride (`Vsharp::extent`).
-    let extent = if stride == 0 || oob == 3 { u64::from(w[2]) } else { u64::from(w[2]) * u64::from(stride) };
-    if (oob == 1 || oob == 2) && w[2] != 0 {
+    let limit = if stride != 0 && (oob <= 1 || (oob == 3 && swizzled)) { w[2] } else { u32::MAX };
+    let kind = (if (oob == 1 || oob == 2) && w[2] != 0 { rdna::translate::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(&crate::gpu::desc::Vsharp::decode(w));
+    // NumRecords is in bytes when the stride is 0 or the surface is not swizzled (ISA Table 33), so under OOB_SELECT 3 (raw: `offset + payload >
+    // NumRecords`, Table 35) it is bytes whatever the stride (`Vsharp::extent`). A swizzled V# has its bytes from `swizzled_bytes`.
+    let extent = match swz_bytes {
+        Some(Some(n)) => n,
+        _ if stride == 0 || oob == 3 => u64::from(w[2]),
+        _ => u64::from(w[2]) * u64::from(stride),
+    };
+    if (oob == 1 || oob == 2) && w[2] != 0 && !matches!(swz_bytes, Some(Some(_))) {
         let (dev, end) = find_run(runs, base, 1).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
         let size = (end - base).min(u64::from(rdna::kernels::RESOLVE_UNBOUNDED_CAP)) as u32;
-        return Ok(BufRec { addr: dev, size, stride, limit });
+        return Ok(BufRec { addr: dev, size, stride, limit, kind });
     }
     if extent > u64::from(u32::MAX) {
         return Err(rc::CODE_DESC_GPU_REFUSED);
     }
     if extent == 0 {
-        return Ok(BufRec { addr: 0, size: 0, stride, limit });
+        return Ok(BufRec { addr: 0, size: 0, stride, limit, kind });
     }
     let (dev, _) = find_run(runs, base, extent).ok_or(rc::CODE_DESC_GPU_UNMAPPED)?;
-    Ok(BufRec { addr: dev, size: extent as u32, stride, limit })
+    Ok(BufRec { addr: dev, size: extent as u32, stride, limit, kind })
 }
 
 struct Pipe {
@@ -1054,13 +1100,13 @@ mod tests {
         let v = |w1_stride: u32, nrec: u32, oob: u32, extra3: u32| [0x1100, 0x0000 | w1_stride << 16, nrec, 0xFAC | oob << 28 | extra3];
         // Structured (OOB_SELECT 0): num_records x stride.
         let b = buffer_record(&v(16, 8, 0, 0), false, (0, 0), &r).unwrap();
-        assert_eq!(b, BufRec { addr: 0xA100, size: 128, stride: 16, limit: 8 });
+        assert_eq!(b, BufRec { addr: 0xA100, size: 128, stride: 16, limit: 8, kind: 0 });
         // Raw with no stride (3): num_records bytes, no index limit.
-        assert_eq!(buffer_record(&v(0, 0x40, 3, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0x40, stride: 0, limit: u32::MAX });
+        assert_eq!(buffer_record(&v(0, 0x40, 3, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0x40, stride: 0, limit: u32::MAX, kind: 0 });
         // No bounds (2): the rest of the run.
         assert_eq!(buffer_record(&v(4, 1, 2, 0), false, (0, 0), &r).unwrap().size, 0xF00);
         // OOB_SELECT 1 does not bound the offset: the rest of the run, and the index limit stays.
-        assert_eq!(buffer_record(&v(4, 3, 1, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0xF00, stride: 4, limit: 3 });
+        assert_eq!(buffer_record(&v(4, 3, 1, 0), false, (0, 0), &r).unwrap(), BufRec { addr: 0xA100, size: 0xF00, stride: 4, limit: 3, kind: rdna::translate::ADDR_RANGE_UNCHECKED });
         // Zero records: nothing is read, whatever the select (1: index 0 >= 0 is out of range; 2: NumRecords == 0 is the check).
         assert_eq!(buffer_record(&v(0, 0, 3, 0), false, (0, 0), &r).unwrap().size, 0);
         for oob in 0..4 {
@@ -1072,17 +1118,14 @@ mod tests {
         let mut gap = v(0, 4, 3, 0);
         gap[0] = 0x5000;
         assert_eq!(buffer_record(&gap, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
-        // A field the engine does not decode (ADD_TID_ENABLE), and a swizzled V#.
+        // A field the engine does not decode (ADD_TID_ENABLE).
         assert_eq!(buffer_record(&v(0, 4, 3, 1 << 23), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
-        let mut sw = v(0, 4, 3, 0);
-        sw[1] |= 1 << 31;
-        assert_eq!(buffer_record(&sw, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
         // Row desc-0154: a raw buffer (OOB_SELECT 3) with a stride that is not swizzled is checked in bytes (Table 35: swizzle_en decides;
         // Table 33: NumRecords is bytes when not swizzled): the range is NumRecords bytes whatever the stride, and no index limit
         // (`Vsharp::isa_bytes` and `index_limit`, the same record as the V# the CPU reads).
         for stride in [1u32, 4, 16, 0x3fff] {
             let b = buffer_record(&v(stride, 0x40, 3, 0), false, (0, 0), &r).unwrap();
-            assert_eq!(b, BufRec { addr: 0xA100, size: 0x40, stride, limit: u32::MAX }, "stride {stride}");
+            assert_eq!(b, BufRec { addr: 0xA100, size: 0x40, stride, limit: u32::MAX, kind: 0 }, "stride {stride}");
             let cpu = crate::gpu::desc::Vsharp::decode(&v(stride, 0x40, 3, 0));
             assert_eq!((u64::from(b.size), b.limit), (cpu.isa_bytes().unwrap(), cpu.index_limit()), "stride {stride}: the CPU's V# rule");
         }
@@ -1100,10 +1143,12 @@ mod tests {
                 assert!(buffer_record(&cached, false, (0, 0), &r).is_ok(), "OOB_SELECT {oob} stride {stride}");
             }
         }
-        // Cache swizzle with swizzle enable is still the swizzle's refusal.
-        let mut both = v(4, 4, 0, 0);
-        both[1] |= 3 << 30;
-        assert_eq!(buffer_record(&both, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
+        // Cache swizzle beside swizzle enable changes nothing of the swizzled V#'s record (row desc-0134 below).
+        let mut sw = v(4, 4, 0, 0);
+        sw[1] |= 1 << 31;
+        let mut both = sw;
+        both[1] |= 1 << 30;
+        assert_eq!(buffer_record(&both, false, (0, 0), &r), buffer_record(&sw, false, (0, 0), &r));
         // The stored program's spec: a formatted program wants the V#'s own format and swizzle; a SEL_1 component is refused.
         let f = v(0, 4, 3, 75 << 12);
         assert_eq!(buffer_record(&f, true, (75, 0xFAC), &r).unwrap().size, 4);
@@ -1113,6 +1158,75 @@ mod tests {
         assert_eq!(buffer_record(&one, true, (75, (one[3] & 0xFFF) as u16), &r), Err(rc::CODE_DESC_GPU_DST_SEL_ONE));
         // A program that does not read the V#'s format never reads its destination select (ISA Table 31): SEL_1 is no refusal.
         assert_eq!(buffer_record(&one, false, (0, 0), &r).unwrap().size, 4);
+    }
+
+    /// Row desc-0134 (SWIZZLE_ENABLE = 1 in a V# a shader wrote; RDNA2 ISA 8.1.5 "Swizzled Buffer Addressing", 8.1.8 Table 37): the record of a swizzled V#
+    /// is its swizzled bytes (`fmtbuf::swizzled_bytes`, the CPU's own rule over the job's reach) with the kind word `fmtbuf::swizzle_kind`; what
+    /// the stage's proof cannot settle is refused.
+    #[test]
+    fn a_swizzled_buffer_is_bounded_by_its_swizzled_bytes_and_named_by_its_kind() {
+        use super::super::fmtbuf::{SwzReach, SwzUse};
+        use rdna::translate::{ADDR_INDEX_STRIDE_SHIFT as IS, ADDR_OFFSET_CHECKED as CHK, ADDR_RANGE_UNCHECKED as UNCH, ADDR_SWIZZLED as SWZ};
+        let r = runs();
+        // A swizzled V#: stride `stride`, `nr` records, OOB_SELECT `oob`, index stride bits `ix`; base 0x1100 (device 0xA100, the run ends at 0x2000).
+        let v = |stride: u32, nr: u32, oob: u32, ix: u32| [0x1100, 1 << 31 | stride << 16, nr, 0xFAC | ix << 21 | oob << 28];
+        let reach = |index, voffset, soffset| SwzUse { reach: Some(SwzReach { index, voffset, soffset }), scalar: false };
+        let none = SwzUse::default();
+        let rec = |w: &[u32; 4], u: SwzUse| buffer_record_swz(w, false, (0, 0), u, &r);
+        let ok = |w: &[u32; 4], u: SwzUse, size: u32, limit: u32, kind: u32| {
+            let b = rec(w, u).unwrap();
+            assert_eq!((b.addr, b.size, b.stride, b.limit, b.kind), (0xA100, size, (w[1] >> 16) & 0x3fff, limit, kind), "{w:x?} {u:?}");
+            // The CPU's own bound of the same V#.
+            let vs = crate::gpu::desc::Vsharp::decode(w);
+            let unbounded = matches!((w[3] >> 28) & 3, 1 | 2) && u.reach.is_none() && w[2] != 0;
+            let want = if unbounded { None } else { Some(u64::from(size)) };
+            assert_eq!(super::super::fmtbuf::swizzled_bytes(&vs, u.reach, 32), Ok(want), "{w:x?} {u:?}");
+            assert_eq!(vs.index_limit(), limit);
+            assert_eq!(super::super::fmtbuf::swizzle_kind(&vs) | if (w[3] >> 28) & 3 == 1 || (w[3] >> 28) & 3 == 2 { UNCH } else { 0 }, kind);
+        };
+        // OOB_SELECT 0 (index and offset checked): with no reach the V#'s own last record and offset (stride + 15): (7 / 8 * 16 + 0) * 8 + 7 % 8 * 4 +
+        // (31 - 1) / 4 * 4 * 8 + 4 = 256; the reach 3, 16 stops it at (3 % 8 * 4) + (15 / 4 * 4) * 8 + 4 = 112; plus the SGPR offset.
+        ok(&v(16, 8, 0, 0), none, 256, 8, SWZ | CHK);
+        ok(&v(16, 8, 0, 0), reach(3, 16, 0), 112, 8, SWZ | CHK);
+        ok(&v(16, 8, 0, 0), reach(3, 16, 8), 120, 8, SWZ | CHK);
+        // A reach past the V# is cut to it.
+        ok(&v(16, 8, 0, 0), reach(100, 1000, 0), 256, 8, SWZ | CHK);
+        // The index stride (word 3 bits 22:21: 0 is 8, 2 is 32) is in the kind word and in the bytes.
+        ok(&v(16, 8, 0, 2), none, 928, 8, SWZ | 2 << IS | CHK);
+        // OOB_SELECT 1 (index only) and 2 (NumRecords == 0 only) do not bound the offset: the bytes the reach names, or the run behind the base.
+        ok(&v(16, 8, 1, 0), reach(5, 8, 0), 56, 8, SWZ | UNCH);
+        ok(&v(16, 8, 1, 0), none, 0xF00, 8, SWZ | UNCH);
+        ok(&v(16, 8, 2, 0), reach(20, 8, 0), 308, u32::MAX, SWZ | UNCH);
+        ok(&v(16, 8, 2, 0), none, 0xF00, u32::MAX, SWZ | UNCH);
+        // OOB_SELECT 3: only where the reach settles both the ISA's rule (index < NumRecords, offset <= stride) and Mesa's (the swizzled address <= NumRecords).
+        ok(&v(16, 0x100, 3, 0), reach(3, 16, 0), 112, 0x100, SWZ);
+        for (w, u) in [(v(16, 0x100, 3, 0), none), (v(16, 0x100, 3, 0), reach(3, 17, 0)), (v(16, 0x100, 3, 0), reach(0x100, 16, 0)), (v(16, 100, 3, 0), reach(3, 16, 0))] {
+            assert_eq!(rec(&w, u), Err(rc::CODE_DESC_GPU_REFUSED), "{w:x?} {u:?}");
+        }
+        // A V# with no records: nothing in range, whatever the select and proof.
+        for oob in 0..4 {
+            let b = rec(&v(16, 0, oob, 0), none).unwrap();
+            assert_eq!((b.addr, b.size), (0, 0), "OOB_SELECT {oob}");
+        }
+        // Refused: a scalar read ("Scalar memory read does not support swizzled buffers"), a stride that is not a multiple of 4, ADD_TID_ENABLE.
+        assert_eq!(rec(&v(16, 8, 0, 0), SwzUse { scalar: true, ..none }), Err(rc::CODE_DESC_GPU_REFUSED));
+        for stride in [1u32, 6, 0x3fff] {
+            assert_eq!(rec(&v(stride, 8, 0, 0), none), Err(rc::CODE_DESC_GPU_REFUSED), "stride {stride}");
+        }
+        let mut tid = v(16, 8, 0, 0);
+        tid[3] |= 1 << 23;
+        assert_eq!(rec(&tid, none), Err(rc::CODE_DESC_GPU_REFUSED));
+        // A range past its run is unmapped, as for a linear V#.
+        assert_eq!(rec(&v(0x3ff0, 8, 0, 0), none), Err(rc::CODE_DESC_GPU_UNMAPPED));
+        // The job record carries the proof: the flags and the three dwords.
+        let words = || vec![Src::Known(1), Src::Known(2), Src::Known(3), Src::Known(4)];
+        let job = Job::buffer(words(), 0, 8, (0, 0), false);
+        let plain = encode(&job, 0, 1, 0).unwrap();
+        assert_eq!((plain[8], &plain[12..15]), (0, &[0u32, 0, 0][..]));
+        let with = encode(&job.clone().swizzled_by(SwzUse { reach: Some(SwzReach { index: 3, voffset: 16, soffset: 8 }), scalar: true }), 0, 1, 0).unwrap();
+        assert_eq!((with[8], &with[12..15]), (rdna::kernels::JOB_FLAG_SWZ_SCALAR | rdna::kernels::JOB_FLAG_SWZ_REACH, &[3u32, 16, 8][..]));
+        let formatted = encode(&Job::buffer(words(), 0, 8, (1, 2), true).swizzled_by(reach(1, 2, 3)), 0, 1, 0).unwrap();
+        assert_eq!(formatted[8], 1 | rdna::kernels::JOB_FLAG_SWZ_REACH);
     }
 
     #[test]
@@ -1127,6 +1241,7 @@ mod tests {
             purposes: IMAGE_PURPOSES,
             flags: 0,
             load_off: 0,
+            swz: Default::default(),
             block: (vk::Buffer::null(), 0),
             args: None,
         };
@@ -1234,7 +1349,7 @@ mod tests {
         }
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
-        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, block: (block, 0), args: None };
+        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, swz: Default::default(), block: (block, 0), args: None };
         let jobs = vec![
             job(Kind::Buffer, (0..4).map(|k| word(0, k)).collect(), 0, 8, 0, [0; 3]),
             // A hit; a key no entry holds; a hit whose binding is not the program's; an unmapped chain; a key out of layout.
@@ -1244,7 +1359,7 @@ mod tests {
             job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 23, 0, 1, IMAGE_PURPOSES),
             job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
             job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
-            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, block: (block, 0), args: None },
+            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, swz: Default::default(), block: (block, 0), args: None },
             // The entries of an image table (`Job::table_entry`): a hit takes its slot; a key no entry holds and an unmapped chain are the
             // null slot with no hole (the table has entries no lane picks).
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 26, 0, 1, IMAGE_PURPOSES) },
@@ -1439,6 +1554,7 @@ mod tests {
     /// in binding and are out of layout): the records, the slots and the holes the kernel gives equal the CPU's.
     fn sweep_against_the_cpu_rule() {
         use super::super::bindless::{Key, Purpose, Value};
+        use super::super::fmtbuf::{SwzReach, SwzUse};
         use super::super::issue::seam::Recorder;
         let c = ctx();
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
@@ -1470,7 +1586,14 @@ mod tests {
             }
         }
         // The V# cases.
-        let mut cases: Vec<([u32; 4], bool, (u8, u16))> = Vec::new();
+        let mut cases: Vec<([u32; 4], bool, (u8, u16), SwzUse)> = Vec::new();
+        // The stage's proof a swizzled V# is bounded by: none, a scalar read, two reaches.
+        let swz_uses = [
+            SwzUse::default(),
+            SwzUse { scalar: true, reach: None },
+            SwzUse { reach: Some(SwzReach { index: 3, voffset: 16, soffset: 0 }), scalar: false },
+            SwzUse { reach: Some(SwzReach { index: 100, voffset: 40, soffset: 12 }), scalar: false },
+        ];
         for base in [gb + 0x200, gb + 0x20000, gb + 0xFFF0] {
             for stride in [0u32, 4, 16, 0x3fff] {
                 for n in [0u32, 8, 0x20000] {
@@ -1478,19 +1601,25 @@ mod tests {
                         for tid in [0u32, 1] {
                             for dsel in [0xFACu32, 0xFA9] {
                                 for mode in 0..3u32 {
-                                    // Word 1 bits 31:30: SWIZZLE_ENABLE and CACHE_SWIZZLE (only the first run of fields has them all).
+                                    // Word 1 bits 31:30: SWIZZLE_ENABLE and CACHE_SWIZZLE (only the first run of fields has them all), with the
+                                    // index stride bits and each proof for a swizzled V#.
                                     for hi in [0u32, 1 << 30, 1 << 31, 3 << 30] {
                                         if hi != 0 && (base != gb + 0x200 || dsel != 0xFAC || mode != 1) {
                                             continue;
                                         }
-                                        let w = [base as u32, (base >> 32) as u32 | stride << 16 | hi, n, dsel | (0x2A << 12) | tid << 23 | oob << 28];
-                                        let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
-                                        let (formatted, expect) = match mode {
-                                            0 => (false, (0, 0)),
-                                            1 => (true, own),
-                                            _ => (true, (own.0 ^ 1, own.1)),
-                                        };
-                                        cases.push((w, formatted, expect));
+                                        let uses = if hi >> 31 != 0 { &swz_uses[..] } else { &swz_uses[..1] };
+                                        for &ixs in if hi >> 31 != 0 { &[0u32, 3][..] } else { &[0u32][..] } {
+                                            for u in uses {
+                                                let w = [base as u32, (base >> 32) as u32 | stride << 16 | hi, n, dsel | (0x2A << 12) | ixs << 21 | tid << 23 | oob << 28];
+                                                let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
+                                                let (formatted, expect) = match mode {
+                                                    0 => (false, (0, 0)),
+                                                    1 => (true, own),
+                                                    _ => (true, (own.0 ^ 1, own.1)),
+                                                };
+                                                cases.push((w, formatted, expect, *u));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1518,23 +1647,23 @@ mod tests {
         };
         for (b0, chunk) in cases.chunks(64).enumerate() {
             let mut jobs = Vec::new();
-            for (k, (w, formatted, expect)) in chunk.iter().enumerate() {
+            for (k, (w, formatted, expect, swz)) in chunk.iter().enumerate() {
                 put(0x800 + 4 * k, w);
                 let at = gb + 0x2000 + 16 * k as u64;
                 let words = (0..4).map(|j| Src::Chain(Chain { base: at, ops: vec![Op::Deref32(4 * j)] })).collect();
-                jobs.push(Job { block: (block, 0), ..Job::buffer(words, 16 * k as u32, 16 * k as u32 + 8, *expect, *formatted) });
+                jobs.push(Job { block: (block, 0), ..Job::buffer(words, 16 * k as u32, 16 * k as u32 + 8, *expect, *formatted).swizzled_by(*swz) });
             }
             let cases = chunk.to_vec();
             run(jobs, &|k, d, name| {
-                let (w, formatted, expect) = &cases[k];
-                match buffer_record(w, *formatted, *expect, &runs) {
+                let (w, formatted, expect, swz) = &cases[k];
+                match buffer_record_swz(w, *formatted, *expect, *swz, &runs) {
                     Ok(r) => {
-                        assert_eq!(name, None, "batch {b0} case {k} {w:x?} must succeed");
-                        assert_eq!(&d[16 * k..16 * k + 4], &[0, r.stride, r.size, r.limit], "batch {b0} case {k} {w:x?}");
-                        assert_eq!(&d[16 * k + 8..16 * k + 12], &[r.addr as u32, (r.addr >> 32) as u32, r.size, u32::MAX], "batch {b0} case {k} {w:x?}");
+                        assert_eq!(name, None, "batch {b0} case {k} {w:x?} {swz:?} must succeed; DEBUG {:x?}", &d[16 * k..16 * k + 16]);
+                        assert_eq!(&d[16 * k..16 * k + 4], &[0, r.stride, r.size, r.limit], "batch {b0} case {k} {w:x?} {swz:?}");
+                        assert_eq!(&d[16 * k + 8..16 * k + 13], &[r.addr as u32, (r.addr >> 32) as u32, r.size, u32::MAX, r.kind], "batch {b0} case {k} {w:x?} {swz:?}");
                     }
                     Err(code) => {
-                        assert_eq!(name, super::super::ring::code_name(code), "batch {b0} case {k} {w:x?}");
+                        assert_eq!(name, super::super::ring::code_name(code), "batch {b0} case {k} {w:x?} {swz:?}");
                         assert_eq!(d[16 * k + 2], 0, "the null outcome has no range");
                         assert_eq!(d[16 * k + 10], 0, "the null outcome has no address entry size");
                     }

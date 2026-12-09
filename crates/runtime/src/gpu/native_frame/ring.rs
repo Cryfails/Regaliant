@@ -100,6 +100,10 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT => Some("buffer_unchecked_out_of_extent"),
         CODE_IMAGE_SLICE_OUT_OF_RANGE => Some("image_slice_out_of_range"),
         // The args job's refusals (`resolve.rs`, `rdna::kernels::JOB_ARGS`; statics, so guards and not patterns).
+        // A V# the resolver kernel read whose TYPE (word 3 bits 31:30) is not 0, or that has a bit set that no source lists (word 3 bits 20:19 and 25):
+        // the CPU's `buffer_type_not_buffer` and `buffer_words_unmapped` (`gpu::desc::Vsharp::unmapped_field`), named the same.
+        c if c == rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER => Some(crate::gpu::desc::V_TYPE_NOT_BUFFER),
+        c if c == rdna::kernels::CODE_DESC_GPU_WORDS_UNMAPPED => Some(crate::gpu::desc::V_WORDS_UNMAPPED),
         c if c == rdna::kernels::CODE_ARGS_VERTEX_WORD => Some("indirect_base_vertex"),
         c if c == rdna::kernels::CODE_ARGS_INSTANCE_WORD => Some("indirect_start_instance"),
         c if c == rdna::kernels::CODE_ARGS_PAST_INDEX => Some("indirect_args_past_index_buffer"),

@@ -66,6 +66,7 @@
 mod active;
 mod alu;
 pub mod export_class;
+pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
@@ -878,6 +879,10 @@ pub struct Spec {
     /// `addresses` (else the stage is refused by name, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`). Part of the spec's words and hash only
     /// when set.
     pub vertex_input_limit: Option<u32>,
+    /// The program's own float mode, from its stage's RSRC1 (`floatmode::FloatMode`): the module declares its own Vulkan float controls
+    /// and the OMOD, CLAMP and MODE rules follow it. None: no mode (the old core's translations, tests): the module declares none. Part of
+    /// the spec's words and hash only when set.
+    pub float_mode: Option<floatmode::FloatMode>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1055,6 +1060,10 @@ impl std::hash::Hash for Spec {
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
             n.hash(state);
+        }
+        if let Some(fm) = self.float_mode {
+            0x464C_4D44u32.hash(state);
+            fm.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1860,6 +1869,8 @@ pub(crate) struct ImageRes {
 
 pub(crate) struct T<'a> {
     pub b: Builder,
+    /// The float mode's f16 types (`floatmode`).
+    pub fm: floatmode::FmState,
     pub t: Types,
     pub glsl: Word,
     pub spec: &'a Spec,
@@ -4001,6 +4012,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
+        fm: Default::default(),
         params: 0,
         mrt_mask: 0,
         pc_var: 0,
@@ -4344,6 +4356,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if ring_writes {
         tr.ring_fn = Some(mem::ring_name_function(&mut tr)?);
     }
+    // The program's float mode: the refusals its value and code give (`floatmode`).
+    floatmode::check_program(&mut tr, code);
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4797,6 +4811,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     };
     let iface = tr.interface.clone();
     tr.b.entry_point(model, func, "main", iface);
+    floatmode::declare(&mut tr, func);
     // Hardware rounds every float multiply and add (v_mad_f32 / v_mac_f32
     // are not fused): keep the driver from contracting them into FMAs, which
     // changes results in the last bit (texture coordinates on texel
@@ -6079,6 +6094,7 @@ impl Spec {
             out_semantics,
             lane_identity,
             vertex_input_limit,
+            float_mode,
         } = self;
         let flags = [
             *wave64,
@@ -6188,6 +6204,9 @@ impl Spec {
         }
         if let Some(n) = vertex_input_limit {
             w.push(format!("a{n}"));
+        }
+        if let Some(fm) = float_mode {
+            w.push(format!("m{:x}", fm.word()));
         }
         w.join(" ")
     }
@@ -6346,6 +6365,11 @@ impl Spec {
             vertex_input_limit = Some(n.parse::<u32>().ok()?);
             rest = t.next();
         }
+        let mut float_mode = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('m')) {
+            float_mode = Some(floatmode::FloatMode::from_word(u32::from_str_radix(w, 16).ok()?)?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6407,6 +6431,7 @@ impl Spec {
             out_semantics,
             lane_identity: f(35),
             vertex_input_limit,
+            float_mode,
         })
     }
 }
@@ -7041,6 +7066,7 @@ mod tests {
             out_semantics: Vec::new(),
             lane_identity: false,
             vertex_input_limit: None,
+            float_mode: None,
         }
     }
 
@@ -8573,6 +8599,43 @@ mod tests {
         assert_ne!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 14));
         // SLC and DLC alone leave an atomic as it is.
         assert_eq!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 15 | 1 << 17));
+    }
+
+    /// Row sh-0225 (MEM_ORDERED, RSRC1 of every stage): the field says in which order the hardware's `s_waitcnt` counters report completions
+    /// (LLVM AMDGPUUsage, COMPUTE_PGM_RSRC1: "If 0 vmcnt reports completion of load and atomic with return out of order with sample instructions ...
+    /// If 1 vmcnt reports completion of load, atomic with return and sample instructions in order"). The translation runs every memory instruction in
+    /// program order, gives its result to the next instruction at once, and `s_waitcnt` is no instruction: the module of a program with loads, an
+    /// atomic with return and waits is the same for MEM_ORDERED 0 and 1 and for any wait count. Per frame: no cost (nothing is read at run time).
+    #[test]
+    fn mem_ordered_changes_no_module() {
+        use crate::tables::MUBUF;
+        use floatmode::FloatMode;
+        // s_mov_b32 s7, <word 3>; s_mov_b32 s6, 16; s_mov_b32 s4, 0; s_mov_b32 s5, 0; <load>; s_waitcnt <w>; <atomic with return (GLC)>; s_waitcnt <w>; s_endpgm.
+        let make = |rsrc1: u32, wait: u32| {
+            let mubuf = |name: &str, bits: u32| [(0x38 << 26) | (r3_op(MUBUF, name) << 18) | (1 << 12) | bits, 1 | 1 << 16 | 0x80 << 24];
+            let mut words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380];
+            words.extend(mubuf("buffer_load_dword", 0));
+            words.push(0xBF8C_0000 | wait);
+            words.extend(mubuf("buffer_atomic_add", 1 << 14));
+            words.push(0xBF8C_0000 | wait);
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            spec.float_mode = Some(FloatMode::from_rsrc1(Stage::Compute, rsrc1));
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        let game = (192u32 << 12) | (1 << 21);
+        let ordered = game | 1 << 30;
+        let reference = make(game, 0x0F70);
+        assert_eq!(reference, make(ordered, 0x0F70), "MEM_ORDERED 1");
+        // vmcnt(3), vmcnt(0) with expcnt(0), and no counter wait at all (the default max counts): the same module.
+        assert_eq!(reference, make(game, 0x0F73));
+        assert_eq!(reference, make(ordered, 0x0F00));
+        assert_eq!(reference, make(game, 0x3F7F));
     }
 
     /// Row proof-0099: a wave64 program's lane read (`v_readlane_b32` with a lane the code does not fix) in a pixel stage reads within the

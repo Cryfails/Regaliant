@@ -273,6 +273,8 @@ pub struct VkRecorder {
     epoch: u64,
     /// Replay test tool (`--compare-gimg`), None otherwise: the frame-start snapshots (see [`Snaps`]).
     snaps: Option<Snaps>,
+    /// Replay test tool (`--gpu-time`), None otherwise: the timestamps of each submission (`gputime.rs`). None: no query pool exists and nothing is recorded.
+    gpu: Option<super::gputime::Stamps>,
 }
 
 /// Replay test tool (`--compare-gimg`): what each saved image's native image held when it was made, to tell the texels the frame
@@ -323,7 +325,7 @@ impl VkRecorder {
                     return Err(format!("recorder ring: {e}"));
                 }
             };
-            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0, snaps: None })
+            Ok(VkRecorder { pool, cmd, fence, open: false, submitted: false, hazards: Hazards::default(), images: HashMap::new(), watched: Watched::default(), runs, written, dirty: RangeSet::default(), staging: None, submits: 0, ring, ring_reset: true, unbounded_read: false, unbounded_write: false, all_dirty: false, all_written: false, epoch: 0, snaps: None, gpu: None })
         }
     }
 
@@ -407,6 +409,9 @@ impl VkRecorder {
             c.device.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("vkBeginCommandBuffer");
         }
         self.open = true;
+        if let Some(g) = self.gpu.as_mut() {
+            g.on_begin(self.cmd);
+        }
         if self.submitted {
             // The earlier submission's writes are visible to this one.
             self.memory_barrier();
@@ -438,12 +443,34 @@ impl VkRecorder {
         unsafe { c.device.cmd_pipeline_barrier2(self.cmd, &vk::DependencyInfo::default().memory_barriers(&mb)) };
     }
 
+    /// Replay test tool (`--gpu-time`): from now on each submission is stamped. Before the first command is recorded.
+    pub fn enable_gpu_time(&mut self) -> Result<(), String> {
+        assert!(!self.open, "the timestamps start with a command buffer");
+        self.gpu = Some(super::gputime::Stamps::new(&super::gputime::Stamps::report(), ctx().queue_family)?);
+        Ok(())
+    }
+
+    /// The frame's `gpu_time` lines (empty without `--gpu-time`), after its final submit; the next frame starts empty.
+    pub fn take_gpu_time(&mut self, frame: usize) -> String {
+        self.gpu.as_mut().map_or_else(String::new, |g| g.take(frame))
+    }
+
+    /// Forgets the stamps of the submissions after the frame's final one (the replay's dumps).
+    pub fn discard_gpu_time(&mut self) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.discard();
+        }
+    }
+
     /// Submits everything recorded and waits for it.
     pub fn submit_wait(&mut self) -> Result<(), &'static str> {
         self.begin();
         let c = ctx();
         // The ring's shader writes are visible to the host once this submit's fence is waited for.
         self.ring.to_host(self.cmd);
+        if let Some(g) = self.gpu.as_mut() {
+            g.on_end(self.cmd);
+        }
         unsafe {
             if let Err(e) = c.device.end_command_buffer(self.cmd) {
                 crate::error!("native issue: vkEndCommandBuffer: {e}");
@@ -464,6 +491,9 @@ impl VkRecorder {
                 crate::error!("native issue: the frame's work did not finish in 120 s: {e}");
                 // A loop that never ends is the driver's device loss, named as the live path names it.
                 return Err(if e == vk::Result::ERROR_DEVICE_LOST { DEVICE_LOST } else { "vk_wait_failed" });
+            }
+            if let Some(g) = self.gpu.as_mut() {
+                g.after_wait();
             }
             if let Err(e) = c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()) {
                 crate::error!("native issue: vkResetCommandBuffer: {e}");

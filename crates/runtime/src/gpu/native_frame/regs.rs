@@ -29,19 +29,30 @@ pub struct Regs {
     pub ctx: Vec<u32>,
     pub sh: Vec<u32>,
     pub uc: Vec<u32>,
+    /// Test builds only (cmdscan's clear-state reliance count): per context register, what its value came from. 0 the clear-state
+    /// default (`clear_context` ran and nothing wrote the register since), 1 written (SET, pair table, register-form write), 2 not
+    /// known (the register file was seeded or never cleared in this run). Not in the shipping binary.
+    #[cfg(test)]
+    pub wstat: Vec<u8>,
 }
 
 /// A saved context register file (the private context-state packet's push).
 #[derive(Clone)]
 pub struct ContextState {
     words: Vec<u32>,
+    #[cfg(test)]
+    wstat: Vec<u8>,
 }
 
 impl ContextState {
     /// A saved register file from its words (a saved frame's context stack).
     pub fn from_words(mut words: Vec<u32>) -> ContextState {
         words.resize(CTX_DWORDS, 0);
-        ContextState { words }
+        ContextState {
+            words,
+            #[cfg(test)]
+            wstat: vec![2; CTX_DWORDS],
+        }
     }
 
     pub fn words(&self) -> &[u32] {
@@ -57,7 +68,21 @@ impl Default for Regs {
 
 impl Regs {
     pub fn new() -> Regs {
-        Regs { ctx: vec![0; CTX_DWORDS], sh: vec![0; SH_DWORDS], uc: vec![0; UC_DWORDS] }
+        Regs {
+            ctx: vec![0; CTX_DWORDS],
+            sh: vec![0; SH_DWORDS],
+            uc: vec![0; UC_DWORDS],
+            #[cfg(test)]
+            wstat: vec![2; CTX_DWORDS],
+        }
+    }
+
+    /// Test builds only: context register `index` was written by a path that bypasses `set` (a pair table written into the array).
+    #[cfg(test)]
+    pub fn mark_written(&mut self, space: Space, index: u32) {
+        if space == Space::Ctx && let Some(w) = self.wstat.get_mut(index as usize) {
+            *w = 1;
+        }
     }
 
     /// Writes register `index` of `space`; false when the index is out of the file (the write is dropped).
@@ -71,6 +96,8 @@ impl Regs {
         match v.get_mut(index as usize) {
             Some(slot) => {
                 *slot = value;
+                #[cfg(test)]
+                self.mark_written(space, index);
                 true
             }
             None => false,
@@ -120,11 +147,19 @@ impl Regs {
     }
 
     pub fn save_context(&self) -> ContextState {
-        ContextState { words: self.ctx.clone() }
+        ContextState {
+            words: self.ctx.clone(),
+            #[cfg(test)]
+            wstat: self.wstat.clone(),
+        }
     }
 
     pub fn restore_context(&mut self, saved: ContextState) {
         self.ctx = saved.words;
+        #[cfg(test)]
+        {
+            self.wstat = saved.wstat;
+        }
     }
 
     /// Resets the context registers to their clear-state values: zero, except the registers with a
@@ -136,6 +171,8 @@ impl Regs {
         for &(i, val) in context_defaults() {
             self.set(Space::Ctx, i, val);
         }
+        #[cfg(test)]
+        self.wstat.fill(0);
     }
 
     /// ACB_RESET: the SH registers back to zero.

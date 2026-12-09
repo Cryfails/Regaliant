@@ -22,6 +22,9 @@ pub(in crate::gpu::native_pass::direct) struct Identity {
     pub max_reconvergence: bool,
     pub nan_preserve: bool,
     pub nan_preserve_widths: u32,
+    /// What the device offers for float controls (`spirv_code::FloatFacts::key`): the modes a module may declare, so a store built where a
+    /// device offered other modes is never used on this one.
+    pub float_controls: u32,
 }
 
 impl Identity {
@@ -48,6 +51,7 @@ impl Identity {
             max_reconvergence: runtime_vk::max_reconvergence(),
             nan_preserve: runtime_vk::nan_preserve(),
             nan_preserve_widths: runtime_vk::nan_preserve_widths(),
+            float_controls: runtime_vk::float_facts().key(),
         }
     }
 
@@ -61,10 +65,10 @@ impl Identity {
 
     pub fn text(&self) -> String {
         format!(
-            "shaderBinaryUUID={}\nshaderBinaryVersion={}\nvendorID={:x}\ndeviceID={:x}\ndriverVersion={:x}\ndriverID={}\ndriverInfo={}\npipelineCacheUUID={}\nSOURCE_HASH={}\nmax_reconvergence={}\nnan_preserve={}\nnan_preserve_widths={}\n",
+            "shaderBinaryUUID={}\nshaderBinaryVersion={}\nvendorID={:x}\ndeviceID={:x}\ndriverVersion={:x}\ndriverID={}\ndriverInfo={}\npipelineCacheUUID={}\nSOURCE_HASH={}\nmax_reconvergence={}\nnan_preserve={}\nnan_preserve_widths={}\nfloat_controls={:x}\n",
             self.uuid_hex(), self.binary_version, self.vendor, self.device, self.driver_version, self.driver_id,
             self.driver_info.escape_default(), hex(&self.pipeline_cache_uuid), rdna::SOURCE_HASH,
-            self.max_reconvergence, self.nan_preserve, self.nan_preserve_widths,
+            self.max_reconvergence, self.nan_preserve, self.nan_preserve_widths, self.float_controls,
         )
     }
 }
@@ -400,6 +404,12 @@ impl Sources {
             if (flags, sgpr_pc, &bindings) != (program.flags, program.sgpr_pc, &program.bindings) {
                 return Err("translated layout differs from the capture");
             }
+            // The device check of each module's float controls, once at load (`spirv_code::float_check`): a request the device does not offer is
+            // refused by name.
+            spirv_code::float_check(&vs.out.spirv)?;
+            if let Some(fs) = &fs {
+                spirv_code::float_check(&fs.out.spirv)?;
+            }
             let recipes = Recipes {
                 vs: recipe::project(&vs, &program.vs, &bindings)?,
                 fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
@@ -548,7 +558,7 @@ mod tests {
         Identity {
             device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27,
             vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
+            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
         }
     }
 

@@ -379,11 +379,11 @@ pub(super) fn read(game: &Path) -> Arc<EbootSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::compute::{REG_PGM_LO, REG_NUM_THREAD_X, REG_RSRC2};
+    use super::super::compute::{REG_PGM_LO, REG_NUM_THREAD_X, REG_RSRC1, REG_RSRC2};
 
     /// A compute object as the files lay it out: 0x60 prefix, the SH pairs after it.
     fn object(code_bytes: u32, rsrc2: u32) -> Vec<u8> {
-        let pairs = [(REG_PGM_LO, 0u32), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, 64), (REG_NUM_THREAD_X + 1, 1), (REG_NUM_THREAD_X + 2, 1), (REG_RSRC2, rsrc2)];
+        let pairs = [(REG_PGM_LO, 0u32), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, 64), (REG_NUM_THREAD_X + 1, 1), (REG_NUM_THREAD_X + 2, 1), (REG_RSRC1, 0x402c_0000), (REG_RSRC2, rsrc2)];
         let len = 0x60 + 8 * pairs.len();
         let mut o = vec![0u8; len];
         o[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -467,14 +467,14 @@ mod tests {
         // objects the layout alone reaches (1 and 3) are named and counted, never built.
         let set = packed(&[(0, 0x2000), (2, 0x2300)]);
         let at: Vec<(u64, u64)> = set.programs.iter().map(|p| (p.object_at, p.code_at)).collect();
-        assert_eq!((set.unresolved, set.layout_only, set.layout_agrees, set.layout_differs, at), (0, 2, 1, 0, vec![(0x1000, 0x2000), (0x1120, 0x2300)]));
+        assert_eq!((set.unresolved, set.layout_only, set.layout_agrees, set.layout_differs, at), (0, 2, 1, 0, vec![(0x1000, 0x2000), (0x1130, 0x2300)]));
     }
 
     #[test]
     fn an_anchor_the_layout_does_not_reach_leaves_the_objects_since_the_last_anchor_and_after_the_run_unresolved() {
         let set = packed(&[(0, 0x2000), (2, 0x2400)]);
         let at: Vec<u64> = set.programs.iter().map(|p| p.object_at).collect();
-        assert_eq!((set.unresolved, set.layout_only, set.layout_differs, at), (2, 0, 1, vec![0x1000, 0x1120]));
+        assert_eq!((set.unresolved, set.layout_only, set.layout_differs, at), (2, 0, 1, vec![0x1000, 0x1130]));
         // With no second anchor nothing checks the layout: the unpaired objects stay named.
         let set = packed(&[(0, 0x2000)]);
         assert_eq!((set.unresolved, set.layout_only, set.programs.len()), (3, 0, 1));
@@ -490,12 +490,12 @@ mod tests {
         image[at + 3..at + 7].copy_from_slice(&disp.to_le_bytes());
     }
 
-    /// An image with two objects at 0x1000 and 0x1090 (codes of 4 bytes), code areas at 0x2000 and 0x2100, and a text segment at 0x3000.
+    /// An image with two objects at 0x1000 and 0x1098 (codes of 4 bytes), code areas at 0x2000 and 0x2100, and a text segment at 0x3000.
     fn coded() -> Vec<u8> {
         let mut image = vec![0u8; 0x4000];
         for (k, rsrc2) in [0x90u32, 0x92].into_iter().enumerate() {
             let o = object(4, rsrc2);
-            image[0x1000 + 0x90 * k..0x1000 + 0x90 * k + o.len()].copy_from_slice(&o);
+            image[0x1000 + 0x98 * k..0x1000 + 0x98 * k + o.len()].copy_from_slice(&o);
         }
         image
     }
@@ -506,11 +506,11 @@ mod tests {
         // Registration code: lea (object 0), lea (its code); then object 1 and its code.
         lea(&mut image, 0x3000, 0x1000);
         lea(&mut image, 0x3007, 0x2000);
-        lea(&mut image, 0x3010, 0x1090);
+        lea(&mut image, 0x3010, 0x1098);
         lea(&mut image, 0x3017, 0x2100);
         let set = find_programs(&image, &BTreeMap::new(), &[(0x3000, 0x3100)]);
         let at: Vec<(u64, u64, Proof)> = set.programs.iter().map(|p| (p.object_at, p.code_at, p.proof)).collect();
-        assert_eq!((set.unresolved, set.layout_only, set.by_code, at), (0, 0, 2, vec![(0x1000, 0x2000, Proof::Code), (0x1090, 0x2100, Proof::Code)]));
+        assert_eq!((set.unresolved, set.layout_only, set.by_code, at), (0, 0, 2, vec![(0x1000, 0x2000, Proof::Code), (0x1098, 0x2100, Proof::Code)]));
         // The layout reads the same: the first anchors the run (it has no layout address), the second agrees (0x2000 + 4 rounds up to 0x2100).
         assert_eq!((set.layout_agrees, set.layout_differs), (1, 0));
         // Outside the executable segments nothing is read as code.

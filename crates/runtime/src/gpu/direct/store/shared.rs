@@ -592,7 +592,7 @@ mod tests {
         Identity {
             device_uuid: [0xcd; 16], uuid: [0xab; 16], binary_version: 27,
             vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
+            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
         }
     }
 

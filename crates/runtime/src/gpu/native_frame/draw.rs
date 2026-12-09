@@ -3554,6 +3554,10 @@ impl DrawLane {
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
                 }
+                // The scissor reaches outside the viewport: the console's guard band may keep geometry Vulkan's clip volume removes there.
+                if tgt.area().is_some_and(|a| super::drawstate::scissor_beyond_viewport(regs, a)) {
+                    notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
+                }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
                 if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
@@ -3656,6 +3660,14 @@ impl DrawLane {
             _ => None,
         };
         let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() };
+        // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
+        // Where the device offers the modes no flag is set and this is two bool tests.
+        if program.denorm32_left[0] {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(program.vertex));
+        }
+        if let (true, Some(px)) = (program.denorm32_left[1], program.pixel) {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(px));
+        }
         state.validate(caps, shaders)?;
         if let Some(back) = &back {
             back.validate(caps, shaders)?;

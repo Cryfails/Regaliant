@@ -75,6 +75,7 @@ fn prefix(c: &runtime_vk::Ctx) -> Option<&'static [u8]> {
         put_bytes(&mut out, id.driver_info.as_bytes());
         out.extend_from_slice(&[u8::from(id.max_reconvergence), u8::from(id.nan_preserve)]);
         put_u32(&mut out, id.nan_preserve_widths);
+        put_u32(&mut out, id.float_controls);
         put_bytes(&mut out, digest);
         Some(out)
     }).as_deref()

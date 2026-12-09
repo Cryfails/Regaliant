@@ -232,10 +232,13 @@ fn sendmsg_gs_alloc_req(stage: Stage, simm16: u16) -> bool {
 
 fn sopp(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
     match name {
-        "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_round_mode" | "s_denorm_mode" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
+        "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_clause" | "s_sleep" | "s_setprio" | "s_icache_inv" | "s_incperflevel" | "s_decperflevel" | "s_ttracedata" | "s_ttracedata_imm" | "s_waitcnt_depctr" | "s_wait_idle" | "s_code_end" | "s_wakeup" => {}
         // RDNA2 ISA 12.5.1 "Send Message": one message in SIMM16[3:0] (with its payload bits). Only the NGG stage's request for
         // parameter-cache space is a no-op here (see `sendmsg_gs_alloc_req`); every other message, `s_sendmsghalt` (which also halts
         // the wave) included, is refused by name.
+        // (The mode registers: a value equal to the program's launch mode is a no-op, another is refused by name, `floatmode::mode_sop`; a
+        // program without a float mode keeps them no-ops.)
+        "s_round_mode" | "s_denorm_mode" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
         "s_sendmsg" if sendmsg_gs_alloc_req(tr.spec.stage, ins.simm16()) => {}
         "s_sendmsg" | "s_sendmsghalt" => tr.warn(format!("{:#x}: unsupported {name} {}", ins.pc, sendmsg_name(ins.simm16()))),
         "s_barrier" => {
@@ -299,12 +302,14 @@ fn sopk(tr: &mut T, ins: &Inst, name: &str) -> R<()> {
             tr.set_sreg(d, r)?;
         }
         "s_getreg_b32" => {
+            super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16());
             tr.warn(format!("{:#x}: s_getreg_b32 {:#x} returns 0", ins.pc, ins.simm16()));
             let z = tr.u(0);
             tr.set_sreg(d, z)?;
         }
-        // Mode/trap registers are not modeled; waits are implicit.
-        "s_setreg_b32" | "s_setreg_imm32_b32" | "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {}
+        // Mode/trap registers are not modeled except MODE's float fields of a program with a float mode (`floatmode::mode_sop`); waits are implicit.
+        "s_setreg_b32" | "s_setreg_imm32_b32" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
+        "s_waitcnt_vscnt" | "s_waitcnt_vmcnt" | "s_waitcnt_expcnt" | "s_waitcnt_lgkmcnt" | "s_version" => {}
         _ => unsupported(tr, ins),
     }
     Ok(())
@@ -1352,6 +1357,12 @@ fn uout(tr: &mut T, v: &V, x: Word) -> R<()> {
 
 /// Writes a float result with output modifiers.
 fn fout(tr: &mut T, v: &V, x: Word) -> R<()> {
+    // A program with a float mode: the output modifier and CLAMP rules of its mode (`floatmode::f32_result`).
+    if let Some(fm) = tr.spec.float_mode {
+        let x = super::floatmode::f32_result(tr, fm, v.omod, v.clamp, x)?;
+        let u = tr.to_u(x)?;
+        return uout(tr, v, u);
+    }
     let mut x = x;
     let k = match v.omod {
         1 => Some(2.0),
@@ -1572,6 +1583,9 @@ fn cube_op(tr: &mut T, which: &str, x: Word, y: Word, z: Word) -> R<Word> {
 
 /// f16 half (0 low, 1 high) of a 32-bit value as f32.
 pub(crate) fn half_to_f(tr: &mut T, raw: Word, hi: bool) -> R<Word> {
+    if tr.spec.float_mode.is_some() {
+        return super::floatmode::half_to_f(tr, raw, hi);
+    }
     let v = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, raw)?;
     e(tr.b.composite_extract(tr.t.f32, None, v, [hi as u32]))
 }
@@ -1602,6 +1616,9 @@ fn pkrtz_toward_zero(tr: &mut T, a: Word, b: Word, h: Word) -> R<Word> {
 
 /// f32 -> f16 bits in the low 16 bits (high bits zero).
 pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
+    if tr.spec.float_mode.is_some() {
+        return super::floatmode::f_to_half(tr, x);
+    }
     let z = tr.f(0.0);
     let vv = e(tr.b.composite_construct(tr.t.v2f, None, [x, z]))?;
     tr.glsl1(tr.t.u32, GLOp::PackHalf2x16, vv)
@@ -2109,7 +2126,11 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             fout(tr, &v, r)?;
         }
         "v_cvt_f16_f32" => {
-            let a = fsrc(tr, ins, &v, 0)?;
+            let mut a = fsrc(tr, ins, &v, 0)?;
+            // (A program with a float mode applies the CLAMP bit, or refuses it by name; without one it is ignored, as before.)
+            if v.clamp && tr.spec.float_mode.is_some() {
+                a = super::floatmode::f16_result_clamp(tr, a)?;
+            }
             let h = f_to_half(tr, a)?;
             // VOP3 op_sel[3]: write the high half, keep the low half.
             let r = if v.opsel & 8 != 0 {
@@ -2235,9 +2256,15 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             }
             let mut r = tr.glsl3(f, GLOp::Fma, s[0], s[1], s[2])?;
             if v.clamp {
-                let z = tr.f(0.0);
-                let o = tr.f(1.0);
-                r = tr.glsl3(f, GLOp::NClamp, r, z, o)?;
+                if tr.spec.float_mode.is_none() {
+                    let z = tr.f(0.0);
+                    let o = tr.f(1.0);
+                    r = tr.glsl3(f, GLOp::NClamp, r, z, o)?;
+                } else if name == "v_fma_mix_f32" {
+                    r = super::floatmode::f32_result(tr, tr.spec.float_mode.unwrap(), 0, true, r)?;
+                } else {
+                    r = super::floatmode::f16_result_clamp(tr, r)?;
+                }
             }
             if name == "v_fma_mix_f32" {
                 let ru = tr.to_u(r)?;

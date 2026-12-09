@@ -2939,7 +2939,7 @@ mod tests {
         }
         ctx[at(0x28040)] = 3 | (2 << 2);
         ctx[at(0x28048)] = ((BASE + 0x30_0000) >> 8) as u32;
-        let regs = Regs { ctx, sh: Vec::new(), uc: Vec::new() };
+        let regs = Regs { ctx, sh: Vec::new(), uc: Vec::new(), wstat: Vec::new() };
         let touch2 = Arc::new(Mutex::new(Touch::default()));
         Collector::new(touch2.clone(), m, wrote).targets(&mut touch2.lock(), &regs);
         let holes = touch2.lock().holes.clone();

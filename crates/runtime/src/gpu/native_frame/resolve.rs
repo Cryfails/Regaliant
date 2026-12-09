@@ -443,6 +443,14 @@ pub fn buffer_record(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[D
     let dsel = (w[3] & 0xfff) as u16;
     let fmt = ((w[3] >> 12) & 0x7f) as u8;
     let oob = (w[3] >> 28) & 3;
+    // TYPE (word 3 bits 31:30) not 0 is no buffer, and a bit among word 3 bits 20:19 and 25 has no meaning in any source (RDNA2 ISA 8.1.8, Table 37;
+    // Mesa `gfx10-rsrc.json`): the kernel's own first tests, `Vsharp::unmapped_field` (the CPU's rule). Cost: two mask tests per V# the resolver reads.
+    if w[3] >> 30 != 0 {
+        return Err(rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER);
+    }
+    if w[3] & rdna::kernels::RESOLVE_V_UNLISTED_WORD3 != 0 {
+        return Err(rdna::kernels::CODE_DESC_GPU_WORDS_UNMAPPED);
+    }
     if (w[3] >> 23) & 1 != 0 || w[1] >> 31 != 0 {
         return Err(rc::CODE_DESC_GPU_REFUSED);
     }
@@ -1072,6 +1080,31 @@ mod tests {
         let mut gap = v(0, 4, 3, 0);
         gap[0] = 0x5000;
         assert_eq!(buffer_record(&gap, false, (0, 0), &r), Err(rc::CODE_DESC_GPU_UNMAPPED));
+        // Rows desc-0155 and desc-0157 (RDNA2 ISA 8.1.8, Table 37): TYPE (word 3 bits 31:30) other than 0 is no buffer's V#, and a bit among word 3
+        // bits 20:19 and 25 has no meaning in any source: each is refused by name, TYPE first, whatever the rest of the V# holds, and the same
+        // as the CPU's `Vsharp::unmapped_field`. The fields that are listed and change nothing (RESOURCE_LEVEL bit 24, LLC_NOALLOC 27:26, word 1
+        // bit 30) leave the record as it was.
+        let (type_code, words_code) = (rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER, rdna::kernels::CODE_DESC_GPU_WORDS_UNMAPPED);
+        for ty in 1..4u32 {
+            let w = v(16, 8, 0, ty << 30);
+            assert_eq!(buffer_record(&w, false, (0, 0), &r), Err(type_code), "TYPE {ty}");
+            assert_eq!(crate::gpu::desc::Vsharp::decode(&w).unmapped_field(), Some(crate::gpu::desc::V_TYPE_NOT_BUFFER));
+            // TYPE wins over an unlisted bit and over the fields refused below it.
+            assert_eq!(buffer_record(&v(16, 8, 0, ty << 30 | 1 << 25 | 1 << 23), false, (0, 0), &r), Err(type_code));
+        }
+        for bit in [19u32, 20, 25] {
+            let w = v(16, 8, 0, 1 << bit);
+            assert_eq!(buffer_record(&w, false, (0, 0), &r), Err(words_code), "bit {bit}");
+            assert_eq!(crate::gpu::desc::Vsharp::decode(&w).unmapped_field(), Some(crate::gpu::desc::V_WORDS_UNMAPPED));
+            assert_eq!(buffer_record(&v(16, 8, 0, 1 << bit | 1 << 23), false, (0, 0), &r), Err(words_code), "an unlisted bit is named before ADD_TID");
+        }
+        assert_eq!(super::super::ring::code_name(type_code), Some("buffer_type_not_buffer"));
+        assert_eq!(super::super::ring::code_name(words_code), Some("buffer_words_unmapped"));
+        assert_eq!(rdna::kernels::RESOLVE_V_UNLISTED_WORD3, crate::gpu::desc::V_UNMAPPED_WORD3, "the kernel's mask is the CPU rule's");
+        let plain = buffer_record(&v(16, 8, 0, 0), false, (0, 0), &r).unwrap();
+        for ok in [1u32 << 24, 3 << 26, 1 << 24 | 3 << 26] {
+            assert_eq!(buffer_record(&v(16, 8, 0, ok), false, (0, 0), &r), Ok(plain), "word 3 bits {ok:#x} change nothing");
+        }
         // A field the engine does not decode (ADD_TID_ENABLE), and a swizzled V#.
         assert_eq!(buffer_record(&v(0, 4, 3, 1 << 23), false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
         let mut sw = v(0, 4, 3, 0);
@@ -1483,14 +1516,22 @@ mod tests {
                                         if hi != 0 && (base != gb + 0x200 || dsel != 0xFAC || mode != 1) {
                                             continue;
                                         }
-                                        let w = [base as u32, (base >> 32) as u32 | stride << 16 | hi, n, dsel | (0x2A << 12) | tid << 23 | oob << 28];
-                                        let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
-                                        let (formatted, expect) = match mode {
-                                            0 => (false, (0, 0)),
-                                            1 => (true, own),
-                                            _ => (true, (own.0 ^ 1, own.1)),
-                                        };
-                                        cases.push((w, formatted, expect));
+                                        // Word 3 bits 31:30 (TYPE, 0 for a buffer) and bits 20:19 and 25 (no source lists them): refused by name
+                                        // (`buffer_type_not_buffer`, `buffer_words_unmapped`), the first of them whatever the other fields hold; also
+                                        // RESOURCE_LEVEL (24) and LLC_NOALLOC (27:26), which change nothing.
+                                        for top in [0u32, 1 << 30, 2 << 30, 3 << 30, 1 << 19, 1 << 20, 1 << 25, 3 << 19, 3 << 30 | 1 << 25, 1 << 24, 3 << 26] {
+                                            if top != 0 && (hi != 0 || base != gb + 0x200 || dsel != 0xFAC || stride > 4 || n == 0x20000) {
+                                                continue;
+                                            }
+                                            let w = [base as u32, (base >> 32) as u32 | stride << 16 | hi, n, dsel | (0x2A << 12) | tid << 23 | oob << 28 | top];
+                                            let own = (((w[3] >> 12) & 0x7f) as u8, (w[3] & 0xfff) as u16);
+                                            let (formatted, expect) = match mode {
+                                                0 => (false, (0, 0)),
+                                                1 => (true, own),
+                                                _ => (true, (own.0 ^ 1, own.1)),
+                                            };
+                                            cases.push((w, formatted, expect));
+                                        }
                                     }
                                 }
                             }

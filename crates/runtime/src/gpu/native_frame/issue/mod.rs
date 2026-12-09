@@ -13,6 +13,7 @@
 
 pub mod arena;
 pub mod barrier;
+pub mod gputime;
 pub mod report;
 pub mod sched;
 pub mod seam;
@@ -129,6 +130,8 @@ pub struct IssueRun {
     pub display_written: bool,
     /// The files `--dump-image` wrote for the frame (none without it).
     pub dumped: Vec<std::path::PathBuf>,
+    /// The `gpu_time` lines of the frame (`--gpu-time`; empty without it).
+    pub gpu_time: String,
 }
 
 /// Counts of the hole names, in name order.
@@ -233,6 +236,11 @@ impl Session {
         self.compare = Some(plan);
     }
 
+    /// `--gpu-time` (the replay's test side): every submission of the frame is stamped (`gputime.rs`). Set before the first frame.
+    pub fn set_gpu_time(&mut self) -> Result<(), String> {
+        self.parts.as_mut().ok_or("session: an earlier frame failed")?.rec.enable_gpu_time()
+    }
+
     /// The guest ranges the last frame's recorded work wrote (the device bytes there are not the save's).
     pub fn dirty(&self) -> &arena::RangeSet {
         &self.dirty
@@ -307,6 +315,8 @@ impl Session {
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
             w.holes_after_fence();
         }
+        // `--gpu-time`: the frame's own submissions are all done (the dump and the comparison below submit more; those are not the frame's).
+        let gpu_time = sh.world().rec.take_gpu_time(frame);
         let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at, noted) = {
             let w = sh.world();
             (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone(), w.images.census_names())
@@ -329,6 +339,7 @@ impl Session {
         }
         // The consumers, the recorder and the arena go on to the next frame.
         let (consumers, mut rec, arena) = Shared::into_world(sh)?.into_parts();
+        rec.discard_gpu_time();
         // What the device work wrote, and what the walk wrote into the host's memory.
         self.dirty = rec.take_dirty();
         self.dirty.union_with(&host.take_mirrored());
@@ -410,7 +421,7 @@ impl Session {
         let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
-        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped })
+        Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped, gpu_time })
     }
 }
 

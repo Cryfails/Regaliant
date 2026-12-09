@@ -29,6 +29,13 @@ pub(crate) const fn index_element_width(index_type: u32) -> Option<u32> {
     }
 }
 
+/// Word 3 bits of a V# that neither RDNA2 ISA Table 37 nor Mesa `gfx10-rsrc.json` lists: V# bits 116:115 (word 3 bits 20:19) and 121 (bit 25).
+pub const V_UNMAPPED_WORD3: u32 = 0b11 << 19 | 1 << 25;
+/// The refusal of a V# whose TYPE (bits 127:126) is not 0 (`Vsharp::unmapped_field`).
+pub const V_TYPE_NOT_BUFFER: &str = "buffer_type_not_buffer";
+/// The refusal of a V# with a bit set in `V_UNMAPPED_WORD3` (`Vsharp::unmapped_field`).
+pub const V_WORDS_UNMAPPED: &str = "buffer_words_unmapped";
+
 /// Buffer descriptor (4 dwords).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vsharp {
@@ -63,6 +70,59 @@ impl Vsharp {
     /// SWIZZLE_ENABLE: word 1 bit 31 (Mesa `S_008F04_SWIZZLE_ENABLE_GFX6`; word 1 bit 30 is CACHE_SWIZZLE).
     pub fn swizzle_en(&self) -> bool {
         self.raw[1] >> 31 != 0
+    }
+
+    /// CACHE_SWIZZLE: word 1 bit 30 (V# bit 62). Read and ignored, by two sources. RDNA2 ISA 8.1.8, Table 37 (PDF p.73): "Cache
+    /// swizzle: Buffer access. Optionally, swizzle texture cache TC L0 cache banks"; Mesa `gfx10-rsrc.json` `SQ_BUF_RSRC_WORD1`
+    /// (bit 30, `CACHE_SWIZZLE`). It picks cache banks: the address of an access and the bytes it moves are the same with either
+    /// value, and Vulkan has no such control, so nothing it selects can reach a draw or a dispatch. (The device resolver, `resolve.rs`,
+    /// keeps its own refusal of word 1 bits 31:30: a V# a shader wrote is read by the kernel and not changed here.) Cost: none per draw (the
+    /// accessor is a shift; no code calls it on the frame path).
+    pub fn cache_swizzle(&self) -> bool {
+        (self.raw[1] >> 30) & 1 != 0
+    }
+
+    /// RESOURCE_LEVEL: word 3 bit 24 (V# bit 120). RDNA2 ISA Table 37: "Resource Level: Set to 1"; Mesa `gfx10-rsrc.json`
+    /// `SQ_BUF_RSRC_WORD3` "must be 1"; the game writes 0 in nearly every V# it builds (687,049 of 687,051 uses in the seven saves
+    /// held) and 1 in two. The sources define 1 only, so 0 is not defined by a primary source. Owner G352 (12-09): 0 is accepted on the
+    /// console's own evidence (the pictures drawn through those buffers) and labelled so, never "handled"; this is the same label as the
+    /// T# field (`images/tsharp.rs`). Vulkan has no such field: a buffer is made from the address, the range, the stride and the format, so
+    /// the bit cannot reach the card. Both values are therefore taken and the bit changes nothing (`resource_level_changes_no_decode`).
+    /// The census (`--census`) prints the count by value and lists the uses of 1. Cost: none per draw.
+    pub fn resource_level(&self) -> u32 {
+        (self.raw[3] >> 24) & 1
+    }
+
+    /// LLC_NOALLOC: word 3 bits 27:26 (V# bits 123:122; gfx10.3 only). Not in RDNA2 ISA Table 37 (which lists no field at bits
+    /// 123:121); Mesa `gfx10-rsrc.json` `SQ_BUF_RSRC_WORD3_gfx103` names it (`LLC_NOALLOC`, bits 26 to 27). The T# field of the same name
+    /// is a cache allocation hint (ISA Table 45, bits 201:200, "LLC No-alloc"), and a hint to the last level cache never changes what an
+    /// access reads or writes. Read and ignored; all four values change nothing. Cost: none per draw.
+    pub fn llc_noalloc(&self) -> u32 {
+        (self.raw[3] >> 26) & 3
+    }
+
+    /// TYPE: word 3 bits 31:30 (V# bits 127:126). ISA Table 37: "Type: Value == 0 for buffer. Overlaps upper two bits of four-bit TYPE
+    /// field in 128-bit V# resource"; Mesa `SQ_BUF_RSRC_WORD3` "must be 0". A nonzero value is the upper half of an image type (a T#)
+    /// and no source gives a V# that value a meaning, see `unmapped_field`.
+    pub fn descriptor_type(&self) -> u32 {
+        self.raw[3] >> 30
+    }
+
+    /// The first field of the V# that is not a buffer's or that no source defines: its refusal name (a `buffer_*` name of
+    /// `native_frame::fmtbuf::refusal`), None for a V# whose every nonzero bit is a listed field. Two rules, both from the ISA's own
+    /// table (RDNA2 ISA 8.1.8, Table 37, PDF p.73): TYPE nonzero (bits 127:126, "Value == 0 for buffer") is not a buffer; and bits
+    /// 116:115 and 121 (word 3 bits 20:19 and 25) are listed by neither Table 37 (it has rows at 114:108, 118:117, 119, 120 and 125:124)
+    /// nor Mesa `gfx10-rsrc.json` (`SQ_BUF_RSRC_WORD3` and `_gfx103`: 11:0, 18:12, 22:21, 23, 24, 26:27 gfx10.3, 28:29, 30:31), so a bit
+    /// there has no meaning to read. Cost: two mask tests per V# a stage reads, once at its preparation (`stagedecode` `resolve`, through
+    /// `fmtbuf::v_sharp_fields`), and the same two in the resolver kernel for a V# a shader wrote.
+    pub fn unmapped_field(&self) -> Option<&'static str> {
+        if self.descriptor_type() != 0 {
+            Some(V_TYPE_NOT_BUFFER)
+        } else if self.raw[3] & V_UNMAPPED_WORD3 != 0 {
+            Some(V_WORDS_UNMAPPED)
+        } else {
+            None
+        }
     }
 
     /// Whether NUM_RECORDS counts records of `stride` bytes. RDNA2 ISA 8.1.5 (tables 33 and 35): the structured checks
@@ -213,6 +273,74 @@ mod tests {
         // The extent the engine binds for it is the bytes the V# states (records of the stride for select 1, bytes for select 2).
         assert_eq!(v(1, 8).extent(), 128);
         assert_eq!(v(2, 8).extent(), 8);
+    }
+
+    /// Everything a V# decodes to or answers, apart from the raw words (the fields the rules below must leave alone).
+    fn answers(v: &Vsharp) -> String {
+        format!("{:?}", (v.base, v.stride, v.num_records, v.dst_sel, v.format, v.add_tid, v.oob_select, v.swizzle_en(), v.byte_size(), v.isa_bytes(), (v.extent(), v.index_limit(), v.unchecked(), v.unmapped_field())))
+    }
+
+    /// desc-0128, desc-0149, desc-0150 (and the must-change-nothing case): CACHE_SWIZZLE (word 1 bit 30), RESOURCE_LEVEL (word 3 bit
+    /// 24) and LLC_NOALLOC (word 3 bits 27:26) are read at the bit positions of RDNA2 ISA Table 37 / Mesa `gfx10-rsrc.json`, and every
+    /// value of each leaves every decoded field and every answer of the V# as it was, for a plain, a strided, a swizzled and a raw V#.
+    #[test]
+    fn cache_swizzle_resource_level_and_llc_noalloc_change_nothing_else() {
+        // The captured fill V#, a V# with a stride and records under each select, a swizzled one and a raw one.
+        let bases: [[u32; 4]; 5] = [
+            [0xf667_0000, 0x0010_0010, 0x0000_0800, 0x0004_bfac],
+            [0x1000, 16 << 16, 100, 1 << 28 | 0xfac],
+            [0x2000, 16 << 16 | 1 << 31, 100, 3 << 28 | 2 << 21 | 0xfac],
+            [0x3000, 0, 100, 3 << 28 | 0xfac],
+            [0x4000, 4 << 16, 7, 2 << 28 | 1 << 23 | 0xfac],
+        ];
+        for w in bases {
+            let base = Vsharp::decode(&w);
+            assert_eq!((base.cache_swizzle(), base.resource_level(), base.llc_noalloc()), (false, 0, 0), "{w:08x?}");
+            let want = answers(&base);
+            assert_eq!(base.unmapped_field(), None);
+            for cs in [0u32, 1] {
+                for level in [0u32, 1] {
+                    for llc in 0..4u32 {
+                        let mut x = w;
+                        x[1] = x[1] & !(1 << 30) | cs << 30;
+                        x[3] = x[3] & !(1 << 24 | 3 << 26) | level << 24 | llc << 26;
+                        let v = Vsharp::decode(&x);
+                        assert_eq!((u32::from(v.cache_swizzle()), v.resource_level(), v.llc_noalloc()), (cs, level, llc), "{x:08x?}");
+                        assert_eq!(answers(&v), want, "{x:08x?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// desc-0155, desc-0157: TYPE (bits 127:126) other than 0 and a set bit at V# 116:115 or 121 are named refusals; no other bit of
+    /// any of the four words is (the listed fields are not refused by this rule), and the three fields above are not.
+    #[test]
+    fn a_v_sharp_type_and_the_bits_no_source_lists_are_named_refusals() {
+        let ok = [0xf667_0000u32, 0x0010_0010, 0x0000_0800, 0x0004_bfac];
+        assert_eq!(Vsharp::decode(&ok).unmapped_field(), None);
+        for t in 1..4u32 {
+            let mut w = ok;
+            w[3] |= t << 30;
+            assert_eq!(Vsharp::decode(&w).descriptor_type(), t);
+            assert_eq!(Vsharp::decode(&w).unmapped_field(), Some(V_TYPE_NOT_BUFFER), "type {t}");
+        }
+        for bit in 0..32u32 {
+            for word in 0..4usize {
+                let mut w = ok;
+                w[word] |= 1 << bit;
+                let want = match (word, bit) {
+                    (3, 19 | 20 | 25) => Some(V_WORDS_UNMAPPED),
+                    (3, 30 | 31) => Some(V_TYPE_NOT_BUFFER),
+                    _ => None,
+                };
+                assert_eq!(Vsharp::decode(&w).unmapped_field(), want, "word {word} bit {bit}");
+            }
+        }
+        // The bit numbers are the sources': V# bit 116:115 is word 3 bits 20:19 and 121 is word 3 bit 25.
+        assert_eq!(V_UNMAPPED_WORD3, (1 << 19) | (1 << 20) | (1 << 25));
+        // TYPE wins where both are set (one name per V#).
+        assert_eq!(Vsharp::decode(&[0, 0, 0, 3 << 30 | 1 << 25]).unmapped_field(), Some(V_TYPE_NOT_BUFFER));
     }
 }
 

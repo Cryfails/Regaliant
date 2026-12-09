@@ -232,6 +232,14 @@ static NAN_PRESERVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// translated shaders declare it (the NaN rules check runs both ways: `reconv::nan_check`).
 static NAN_OFFERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// What the device lets a module declare about floats (`VkPhysicalDeviceFloatControlsProperties`, Vulkan 1.2 core), kept as the module-load
+/// check's input (`spirv_code::float_check`); set when the device is made. All zero (nothing offered) until then.
+static FLOAT_FACTS: std::sync::Mutex<crate::gpu::spirv_code::FloatFacts> = std::sync::Mutex::new(crate::gpu::spirv_code::FloatFacts::NONE);
+
+pub fn float_facts() -> crate::gpu::spirv_code::FloatFacts {
+    *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The widths the device offers for SignedZeroInfNanPreserve (bit 0: 16, bit 1: 32, bit 2: 64).
 pub fn nan_preserve_offered() -> u32 {
     NAN_OFFERED.load(std::sync::atomic::Ordering::Relaxed)
@@ -1061,6 +1069,29 @@ fn init_inner() -> Result<(), String> {
             let on = forced.unwrap_or(!checked) && widths & 2 != 0;
             NAN_PRESERVE.store(if on { widths } else { 0 }, std::sync::atomic::Ordering::Relaxed);
             NAN_OFFERED.store(widths, std::sync::atomic::Ordering::Relaxed);
+            {
+                // (The modes per width, bit 0: 16, bit 1: 32, bit 2: 64, and how independently the device lets a module set them.)
+                use crate::gpu::spirv_code::{FloatFacts, Independence};
+                let w = |a: vk::Bool32, b: vk::Bool32, c: vk::Bool32| b_(a) | b_(b) << 1 | b_(c) << 2;
+                fn b_(x: vk::Bool32) -> u32 {
+                    u32::from(x != 0)
+                }
+                let indep = |i: vk::ShaderFloatControlsIndependence| match i {
+                    vk::ShaderFloatControlsIndependence::ALL => Independence::All,
+                    vk::ShaderFloatControlsIndependence::NONE => Independence::None,
+                    _ => Independence::Only32,
+                };
+                *FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()) = FloatFacts {
+                    snz: widths,
+                    preserve: w(p12.shader_denorm_preserve_float16, p12.shader_denorm_preserve_float32, p12.shader_denorm_preserve_float64),
+                    flush: w(p12.shader_denorm_flush_to_zero_float16, p12.shader_denorm_flush_to_zero_float32, p12.shader_denorm_flush_to_zero_float64),
+                    rte: w(p12.shader_rounding_mode_rte_float16, p12.shader_rounding_mode_rte_float32, p12.shader_rounding_mode_rte_float64),
+                    rtz: w(p12.shader_rounding_mode_rtz_float16, p12.shader_rounding_mode_rtz_float32, p12.shader_rounding_mode_rtz_float64),
+                    denorm_independence: indep(p12.denorm_behavior_independence),
+                    rounding_independence: indep(p12.rounding_mode_independence),
+                    shader: 0,
+                };
+            }
             crate::info!(
                 "Vulkan: NaN, infinity and signed-zero preservation {} ({}; DS_NAN_PRESERVE=1 or 0 overrides)",
                 if on { "declared by every translated shader" } else { "not declared" },
@@ -1174,6 +1205,17 @@ fn init_inner() -> Result<(), String> {
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_supported).push_next(&mut f11_supported);
             instance.get_physical_device_features2(pdev, &mut f2);
         }
+        // The shader types a module may declare, as the device reports them (`spirv_code::FloatFacts::shader`): a module that declares a
+        // capability the device does not report is refused by name at load (`spirv_code::float_check`), never by the driver.
+        {
+            use crate::gpu::spirv_code::FloatFacts;
+            let bit = |on: bool, b: u32| if on { b } else { 0 };
+            FLOAT_FACTS.lock().unwrap_or_else(|e| e.into_inner()).shader = bit(f12_supported.shader_float16 != 0, FloatFacts::FLOAT16)
+                | bit(core.shader_float64 != 0, FloatFacts::FLOAT64)
+                | bit(core.shader_int64 != 0, FloatFacts::INT64)
+                | bit(core.shader_int16 != 0, FloatFacts::INT16)
+                | bit(f12_supported.shader_int8 != 0, FloatFacts::INT8);
+        }
         let draw_parameters = f11_supported.shader_draw_parameters != 0;
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(draw_parameters);
         let nonuniform = f12_supported.shader_sampled_image_array_non_uniform_indexing != 0;
@@ -1226,7 +1268,7 @@ fn init_inner() -> Result<(), String> {
             .descriptor_binding_update_unused_while_pending(bindless_ok)
             .timeline_semaphore(true)
             .scalar_block_layout(true)
-            .shader_float16(true)
+            .shader_float16(f12_supported.shader_float16 != 0)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
             .shader_int8(true);

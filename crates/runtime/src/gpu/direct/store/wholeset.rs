@@ -41,6 +41,10 @@ const PS_PGM_LO: u32 = 0x8;
 /// SH dword indices: `mm + 0x1260 - 0x2c00` (`stagedecode::sh_index`).
 const GS_RSRC2_PAIR: u32 = 0x8b;
 const PS_RSRC2_PAIR: u32 = 0x0b;
+/// The SH pairs of SPI_SHADER_PGM_RSRC1_GS and SPI_SHADER_PGM_RSRC1_PS: the register before each RSRC2 (the SPI_SHADER_PGM block is
+/// LO, HI, RSRC1, RSRC2: `PS_PGM_LO` 0x8, RSRC2_PS 0x0b; Mesa gfx103 byte offsets 0xB028 and 0xB02C, 0xB228 and 0xB22C).
+const GS_RSRC1_PAIR: u32 = 0x8a;
+const PS_RSRC1_PAIR: u32 = 0x0a;
 
 /// One program of a bundle, as the file has it.
 #[derive(Clone)]
@@ -95,6 +99,8 @@ pub(super) struct ObjectView {
     pub user_sgprs: u16,
     /// The RSRC2 pair's TRAP_PRESENT bit (`rdna::translate::RSRC2_TRAP_PRESENT`), the rest of the word cleared.
     pub trap_present: u32,
+    /// The stage's own float mode, from the RSRC1 pair of its header (`rdna::translate::floatmode`).
+    pub float_mode: rdna::translate::floatmode::FloatMode,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -149,12 +155,19 @@ impl ObjectView {
         let (pair, rsrc2) = if kind == BUNDLE_VERTEX { ("vs_rsrc2", GS_RSRC2_PAIR) } else { ("ps_rsrc2", PS_RSRC2_PAIR) };
         let sh = usize::from(object[0x5c]);
         let sh_at = section(object, 0x20, 8 * sh)?;
-        let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc2)).map(|p| rd32(p, 4).unwrap());
+        let mut found = object[sh_at.clone()].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc2)).map(|p| rd32(p, 4).unwrap());
         let value = match (found.next(), found.next()) {
             (Some(v), None) => v,
             _ => return Err(if pair == "vs_rsrc2" { "vs_rsrc2_pair" } else { "ps_rsrc2_pair" }),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT })
+        // The stage's RSRC1 (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL): a header without it refuses by name.
+        let (rsrc1_pair, stage) = if kind == BUNDLE_VERTEX { (GS_RSRC1_PAIR, rdna::translate::Stage::Vertex) } else { (PS_RSRC1_PAIR, rdna::translate::Stage::Fragment) };
+        let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc1_pair)).map(|p| rd32(p, 4).unwrap());
+        let float_mode = match (found.next(), found.next()) {
+            (Some(v), None) => rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v),
+            _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
+        };
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & rdna::translate::RSRC2_TRAP_PRESENT, float_mode })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -847,6 +860,7 @@ pub(super) fn build_program(
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
     let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
+    vspec.float_mode = Some(vs.stage.view.float_mode);
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -857,6 +871,7 @@ pub(super) fn build_program(
         Some((entry, classes, resources)) => {
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
             let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
+            spec.float_mode = Some(entry.stage.view.float_mode);
             spec.resources = resources.to_vec();
             Some((record(&entry.stage, &spec), entry.stage.clone()))
         }
@@ -1145,11 +1160,11 @@ mod tests {
         o[0x44..0x48].copy_from_slice(&code_bytes.to_le_bytes());
         o[0x58] = 0x30;
         o[0x5a] = stage;
-        o[0x5c] = 3;
+        o[0x5c] = 4;
         // The pointer fields hold the offset from their own address: the SH pairs at 0x60, the specials at 0x80.
         o[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
         o[0x28..0x30].copy_from_slice(&0x58u64.to_le_bytes());
-        for (i, (reg, value)) in [(NGG_PGM_LO, 0u32), (NGG_PGM_LO + 1, 0), (GS_RSRC2_PAIR, 0x1234)].into_iter().enumerate() {
+        for (i, (reg, value)) in [(NGG_PGM_LO, 0u32), (NGG_PGM_LO + 1, 0), (GS_RSRC1_PAIR, 0x402c_0000), (GS_RSRC2_PAIR, 0x1234)].into_iter().enumerate() {
             o[0x60 + 8 * i..0x64 + 8 * i].copy_from_slice(&reg.to_le_bytes());
             o[0x64 + 8 * i..0x68 + 8 * i].copy_from_slice(&value.to_le_bytes());
         }

@@ -448,3 +448,95 @@ pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLay
     }
     done
 }
+
+// ---------------------------------------------------------------------------------------------
+// Which transfer gives a stale cell the bytes of a newer home (R18 step 3; asked by `ledger::reshape_refusal` where a read of another shape's bytes is refused, steps 2 to 4 make the transfer)
+// ---------------------------------------------------------------------------------------------
+
+/// The name a refill of a 32-bit float depth cell is refused by when the device lacks `VK_EXT_depth_range_unrestricted`: Vulkan,
+/// "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the VK_EXT_depth_range_unrestricted
+/// extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as poison". The bytes of a
+/// float depth plane are not known on the CPU (nothing reads GPU memory to decide), so none is proven to lie in [0,1].
+pub(super) const IMAGE_REFILL_DEPTH_RANGE: &str = "image_refill_depth_range";
+/// A depth packing `depth_aspect_texel` does not take (a 24-bit one): no buffer copy of its plane is defined here.
+pub(super) const IMAGE_REFILL_DEPTH_PACKING: &str = "image_refill_depth_packing";
+
+/// What the device gives the transfers: `VK_KHR_maintenance8` (depth-stencil aspects size-compatible with single-component colour
+/// formats for bitwise copies), and `VK_EXT_depth_range_unrestricted`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TransferCaps {
+    pub(super) maintenance8: bool,
+    pub(super) depth_range_unrestricted: bool,
+}
+
+impl TransferCaps {
+    /// What a device that reports `depth_range_unrestricted` (`VK_EXT_depth_range_unrestricted` enabled) offers the transfers. Nothing is
+    /// keyed to a card, a vendor or a driver: only the report. `VK_KHR_maintenance8` is not enabled by the device, so it is not offered
+    /// (the fallback is the buffer route of `ViaArena`).
+    pub(super) fn of_device(depth_range_unrestricted: bool) -> TransferCaps {
+        TransferCaps { maintenance8: false, depth_range_unrestricted }
+    }
+}
+
+/// How the newest bytes of one cell reach another cell of the same guest span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Transfer {
+    /// `vkCmdCopyImage` between the two cells, outside a rendering instance (Vulkan, "Copying Data Between Images": the formats must be
+    /// size-compatible; the levels "need not have the same index"). Same addressing: the bytes of the guest span are in the same places.
+    Direct,
+    /// The newer cell is written back to the arena (the `guestsync` path) and the stale cell is refilled from it (the `gpudetile` path:
+    /// the detile kernel and `vkCmdCopyBufferToImage`). Bytes move, nothing is converted.
+    ViaArena,
+    /// No defined transfer: the reader is refused by this name.
+    Refuse(&'static str),
+}
+
+/// Whether two layouts put the bytes of a guest span in the same places: the same swizzle mode, level and layer extents, and the same
+/// element size, compressed or not. (A copy between them then moves bytes as the guest memory has them.)
+pub(super) fn same_addressing(a: &Family, b: &Family) -> bool {
+    a.sw_mode == b.sw_mode
+        && (a.width, a.height, a.levels, a.volume_depth) == (b.width, b.height, b.levels, b.volume_depth)
+        && old::texel_bytes(a.format) != 0
+        && old::texel_bytes(a.format) == old::texel_bytes(b.format)
+        && is_compressed(a.format) == is_compressed(b.format)
+}
+
+/// Vulkan, "Size Compatibility": colour formats with the same texel block size are size-compatible as long as neither or both are alpha
+/// formats (`A8_UNORM`); an image of one block extent is represented in another at the ratio of the extents; and, "Each depth/stencil format
+/// is only compatible with itself" except the maintenance8 list: 32-bit depth with `R32_{SFLOAT,SINT,UINT}`, 16-bit depth with
+/// `R16_{SFLOAT,UNORM,SNORM,UINT,SINT}`. Block extents here are 4x4 for every compressed format the engine makes and 1x1 for the rest.
+pub(super) fn size_compatible(a: vk::Format, b: vk::Format, caps: TransferCaps) -> bool {
+    let (da, db) = (old::is_depth(a), old::is_depth(b));
+    match (da, db) {
+        (true, true) => a == b,
+        (false, false) => old::texel_bytes(a) != 0 && old::texel_bytes(a) == old::texel_bytes(b) && is_compressed(a) == is_compressed(b),
+        (true, false) | (false, true) => {
+            let (depth, colour) = if da { (a, b) } else { (b, a) };
+            caps.maintenance8
+                && match depth_aspect_texel(depth) {
+                    Some(4) => matches!(colour, vk::Format::R32_SFLOAT | vk::Format::R32_SINT | vk::Format::R32_UINT),
+                    Some(2) => matches!(colour, vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R16_SNORM | vk::Format::R16_UINT | vk::Format::R16_SINT),
+                    _ => false,
+                }
+        }
+    }
+}
+
+/// The transfer that gives a cell of `dst` (format and shape) the newest bytes, which a cell of `src` holds. Direct only where the two
+/// share addressing and their formats are size-compatible; else through the arena, and a refill of a depth cell is refused where Vulkan
+/// leaves the copied values undefined (`IMAGE_REFILL_DEPTH_RANGE`) or no packing is defined (`IMAGE_REFILL_DEPTH_PACKING`). Cost: a few
+/// comparisons, once per stale cell read.
+pub(super) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
+    if same_addressing(src, dst) && size_compatible(src.format, dst.format, caps) {
+        return Transfer::Direct;
+    }
+    if old::is_depth(dst.format) {
+        return match depth_aspect_texel(dst.format) {
+            None => Transfer::Refuse(IMAGE_REFILL_DEPTH_PACKING),
+            Some(4) if !caps.depth_range_unrestricted => Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE),
+            // 16-bit unorm depth lies in [0,1] whatever the bits: the copy cannot write poison.
+            Some(_) => Transfer::ViaArena,
+        };
+    }
+    Transfer::ViaArena
+}

@@ -11,7 +11,7 @@
 
 use super::regs::Regs;
 use super::targets::ctx;
-use crate::gpu::native_pass::direct::part::StencilWords;
+use crate::gpu::native_pass::direct::part::{scissor_of, StencilWords};
 use crate::gpu::native_pass::tables::{self, ReplaceRef};
 use ash::vk;
 
@@ -89,6 +89,9 @@ pub mod refusal {
     pub const PROVOKING_LAST: &str = "provoking_vertex_last";
     pub const PERSP_CORR_OFF: &str = "perspective_correction_disabled";
     pub const WINDOW_OFFSET: &str = "window_offset_nonzero";
+    /// A hole, not a refusal (`scissor_beyond_viewport`): the draw's scissor, clamped to the framebuffer, reaches outside the
+    /// viewport rectangle, so the console's guard band may keep geometry there that Vulkan's clip volume removes.
+    pub const SCISSOR_BEYOND_VIEWPORT: &str = "scissor_wider_than_viewport";
     pub const VS_OUT_DISTANCE: &str = "vs_out_unsupported:clip_cull_distance";
     pub const VS_OUT_LAYER: &str = "vs_out_unsupported:render_target_index";
     pub const VS_OUT_VIEWPORT: &str = "vs_out_unsupported:viewport_index";
@@ -1360,6 +1363,45 @@ fn guard_band(regs: &Regs) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether the draw's scissor reaches outside the viewport rectangle, as a hole of the draw (`refusal::SCISSOR_BEYOND_VIEWPORT`).
+///
+/// Vulkan's primitive clipping keeps a primitive inside the clip volume, whose x and y planes the viewport transform maps to the
+/// edges of the viewport (the Vulkan specification, Primitive Clipping and Controlling the Viewport), so a fragment outside the
+/// viewport rectangle does not exist whatever the scissor says; the scissor test only removes samples from the rest. The console
+/// clips at the guard band (PA_CL_GB_*_CLIP_ADJ, `guard_band`: a factor of at least 1 of the viewport's extent), which can keep
+/// geometry outside the viewport rectangle, and the scissor is then the only edge: the pixels between the viewport and the scissor
+/// are drawn there and not in Vulkan. Both agree for every geometry exactly when the scissor, clamped to the framebuffer `area`
+/// (`scissor_of`), lies inside the viewport rectangle; when it does not, whether they differ depends on the vertices, which no
+/// register tells (and Vulkan has no state that widens its clip volume), so the draw is made and the hole is named.
+///
+/// The viewport rectangle is x, y, width, height of `viewport` (a negative height or width is the flipped rectangle). A viewport
+/// the transform bits do not make is `viewport`'s refusal, not read here. An empty scissor draws nothing: no hole.
+///
+/// Cost (CPU, per drawn draw, once): ten register loads, four f32 operations, `scissor_of` over four rectangles and four
+/// compares; no allocation, no GPU work.
+pub fn scissor_beyond_viewport(regs: &Regs, area: (u32, u32)) -> bool {
+    if ctx(regs, 0x28818) & 0x3F != 0x3F {
+        return false;
+    }
+    let [xs, xo, ys, yo] = [0x2843C, 0x28440, 0x28444, 0x28448].map(|a| f32::from_bits(ctx(regs, a)));
+    let (rects, vport) = super::targets::scissor_words(regs);
+    scissor_exceeds(scissor_of(rects, vport, area), [xo - xs, yo - ys, 2.0 * xs, 2.0 * ys])
+}
+
+/// `scissor_beyond_viewport` over the two rectangles: `scissor` is x0, y0, x1, y1 in pixels and `rect` the viewport's x, y,
+/// width, height. Pure.
+pub fn scissor_exceeds(scissor: (i32, i32, i32, i32), rect: [f32; 4]) -> bool {
+    let (x0, y0, x1, y1) = scissor;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let [x, y, w, h] = rect;
+    let (vx0, vx1) = (x.min(x + w), x.max(x + w));
+    let (vy0, vy1) = (y.min(y + h), y.max(y + h));
+    // (A comparison with a NaN is false: `!(inside)` is true, so a viewport that is not a rectangle is a hole.)
+    !(vx0 <= x0 as f32 && x1 as f32 <= vx1 && vy0 <= y0 as f32 && y1 as f32 <= vy1)
+}
+
 /// The raster state registers of the coverage rows `FIELDS` names and the two words above. Every field of `Kind::Is` holds its
 /// value or the draw is refused by name; `Free` and `Gated` fields are not read. Cost (CPU, per draw): one pass over the
 /// `Check` list (about twenty registers, five of them only for line or point draws): a load, an exclusive or and a mask each,
@@ -2030,6 +2072,80 @@ mod tests {
         assert_eq!(raster_registers(&t, false, false), Err(refusal::WINDOW_OFFSET));
         // The vertex window offset is `assembly`'s.
         assert_eq!(assembly(1 << 16, 0x0004_0003, 0, 0, 0xFFFF, false), Err(refusal::WINDOW_OFFSET));
+    }
+
+    #[test]
+    fn a_scissor_wider_than_the_viewport_is_a_named_hole() {
+        // The viewport rectangle 100, 50, 200 by 100 (x 100..300, y 50..150), the scissor in pixels x0, y0, x1, y1.
+        let vp = [100.0, 50.0, 200.0, 100.0];
+        for (s, hole) in [
+            ((100, 50, 300, 150), false), // the same rectangle
+            ((120, 60, 280, 140), false), // inside
+            ((0, 0, 300, 150), true),     // reaches left and up
+            ((99, 50, 300, 150), true),   // one pixel left
+            ((100, 49, 300, 150), true),  // one pixel up
+            ((100, 50, 301, 150), true),  // one pixel right
+            ((100, 50, 300, 151), true),  // one pixel down
+            ((0, 0, 1920, 1080), true),   // the whole framebuffer
+            ((200, 60, 200, 140), false), // empty in x: draws nothing
+            ((100, 90, 300, 90), false),  // empty in y
+            ((300, 150, 100, 50), false), // inverted
+        ] {
+            assert_eq!(scissor_exceeds(s, vp), hole, "{s:?}");
+        }
+        // A flipped viewport (a negative height, the y flip of the transform) is the same rectangle.
+        assert!(!scissor_exceeds((100, 50, 300, 150), [100.0, 150.0, 200.0, -100.0]));
+        assert!(scissor_exceeds((100, 49, 300, 150), [100.0, 150.0, 200.0, -100.0]));
+        // A viewport that is not a number is a hole for any scissor that draws.
+        assert!(scissor_exceeds((0, 0, 1, 1), [f32::NAN, 0.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn the_scissor_registers_make_the_hole_after_the_framebuffer_clamp() {
+        // The transform of a 1920 by 1080 viewport at the origin: scale half the extent, offset the origin plus the half extent
+        // (the y scale is negative for a flip, which is the same rectangle).
+        let words = |xs: f32, xo: f32, ys: f32, yo: f32| {
+            let mut r = raster_baseline();
+            set(&mut r, 0x28818, 0x43F);
+            for (a, v) in [(0x2843C, xs), (0x28440, xo), (0x28444, ys), (0x28448, yo)] {
+                set(&mut r, a, v.to_bits());
+            }
+            r
+        };
+        let area = (1920, 1080);
+        let mut r = words(960.0, 960.0, -540.0, 540.0);
+        // No scissor programmed: the scissor is the framebuffer, which is the viewport.
+        assert!(!scissor_beyond_viewport(&r, area));
+        // The window scissor narrower than the viewport: no hole.
+        set(&mut r, 0x28204, 0x8000_0000 | (10 << 16) | 10);
+        set(&mut r, 0x28208, (1000 << 16) | 1000);
+        assert!(!scissor_beyond_viewport(&r, area));
+        // A viewport smaller than the framebuffer with no scissor programmed: the scissor is the framebuffer, wider than the viewport.
+        let r = words(480.0, 480.0, -270.0, 270.0);
+        assert!(scissor_beyond_viewport(&r, area));
+        // A scissor words that clamp to the viewport (the generic scissor 0..960 by 0..540): none.
+        let mut t = r.clone();
+        set(&mut t, 0x28240, 0x8000_0000);
+        set(&mut t, 0x28244, (540 << 16) | 960);
+        assert!(!scissor_beyond_viewport(&t, area));
+        // One pixel wider.
+        set(&mut t, 0x28244, (540 << 16) | 961);
+        assert!(scissor_beyond_viewport(&t, area));
+        // The viewport scissor counts only with its enable (PA_SC_MODE_CNTL_0.VPORT_SCISSOR_ENABLE).
+        let mut t = r.clone();
+        set(&mut t, 0x28250, 0x8000_0000);
+        set(&mut t, 0x28254, (540 << 16) | 960);
+        assert!(scissor_beyond_viewport(&t, area), "not taken without its enable");
+        set(&mut t, 0x28A48, 2);
+        assert!(!scissor_beyond_viewport(&t, area));
+        // The scissor words wider than the framebuffer clamp to it (the area): a viewport as large as the framebuffer has no hole.
+        let mut t = words(960.0, 960.0, -540.0, 540.0);
+        set(&mut t, 0x28240, 0x8000_0000);
+        set(&mut t, 0x28244, (4000 << 16) | 4000);
+        assert!(!scissor_beyond_viewport(&t, area));
+        // A transform that is not a viewport is `viewport`'s refusal, not a hole.
+        set(&mut t, 0x28818, 0x41F);
+        assert!(!scissor_beyond_viewport(&t, area));
     }
 
     #[test]

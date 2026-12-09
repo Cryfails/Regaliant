@@ -150,6 +150,11 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     if program.sgpr_pc {
         return Err(Refusal::new(refusal::SGPR_PUSH));
     }
+    // The module's float controls against the device, once at load (`spirv_code::float_check`); a driver binary was checked when it was made.
+    if code_type == vk::ShaderCodeTypeEXT::SPIRV {
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        crate::gpu::spirv_code::float_check(&words).map_err(Refusal::new)?;
+    }
     let regs = program.regs()?;
     let (set_layout, pipeline_layout) = layouts(c, program)?;
     let (bindless, addresses) = program.cs.key_spec().map_or((false, false), |s| (s.bindless, s.addresses));

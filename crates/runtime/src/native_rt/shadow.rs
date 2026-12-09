@@ -902,6 +902,9 @@ fn rec_thread(worker: usize) {
     if rec_census_on() {
         ps.census = Some(Box::default());
     }
+    // (The worker's own lists sized here, outside the records' slabs, `rec_slab_on`.)
+    ps.tpl_links.reserve(4096);
+    ps.member_vary.reserve(4096);
     let mut seq = u64::MAX;
     let mut prev_n = u64::MAX;
     // (`rec_wait_on`: past a memory wait of the title's on a label no GPU command writes, not met
@@ -1220,6 +1223,17 @@ fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) 
     }
 }
 
+/// `native set recslab 0|1` (A/B; NATIVE-DESIGN.md 10 step 4, the front's allocator): each record
+/// the records' workers write allocated from their slabs (`recslab`): its lists and the record
+/// itself, their frees on any thread one atomic decrement each. On by default since 2026-12-10:
+/// at window 2's spot +4.6% (40 pairs, standard error 0.5), the records' workers 24.1 -> 16.4 ms a
+/// flip, 11 MiB in 45 slabs (NATIVE-FINDINGS.md 2026-12-10). `DS_NATIVE_REC_SLAB=0` off.
+pub(super) static AB_REC_SLAB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn rec_slab_on() -> bool {
+    ::native::exec::ab(&AB_REC_SLAB, || std::env::var("DS_NATIVE_REC_SLAB").ok().as_deref() != Some("0"))
+}
+
 /// A listed stage's record written (`PreStage::Todo` made `Done`, or `Raw` where the writer fails).
 fn rec_fill(ps: &mut PreState, s: &mut PreStage) {
     if !matches!(s, PreStage::Todo { .. }) {
@@ -1230,7 +1244,10 @@ fn rec_fill(ps: &mut PreState, s: &mut PreStage) {
     let cost = rec_cost_on();
     let t0 = super::exec::Tick::now();
     let prev = if cost { ps.last[(kind as usize).min(3)].clone() } else { None };
-    let r = pre_record_rec(ps, prog, w, kind, addr, user);
+    let r = {
+        let _slab = rec_slab_on().then(crate::recslab::Scope::enter);
+        pre_record_rec(ps, prog, w, kind, addr, user)
+    };
     if cost {
         let ns = t0.elapsed().as_nanos() as u64;
         let c = match &r {
@@ -3868,6 +3885,7 @@ pub(super) static ITEM_RUNS_BY_PROG: Mutex<Option<HashMap<u64, [u64; 7]>>> = Mut
 
 fn item_runs_note(hash: u64, k: usize) {
     if item_runs_census() {
+        let _p = crate::recslab::Pause::new();
         ITEM_RUNS_BY_PROG.lock().get_or_insert_with(HashMap::new).entry(hash).or_default()[k] += 1;
     }
 }
@@ -3898,12 +3916,15 @@ impl Registry for LazyReg {
     fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
         let (t, view, base) = image_key(raw, view);
         self.owners.push(crate::engine::owner(base));
+        // (The registry's maps live long: not from the records' slabs, `rec_slab_on`.)
+        let _p = crate::recslab::Pause::new();
         let mut g = reg();
         g.cur_code = self.code;
         g.cur_prog = self.prog;
         g.image_keyed(raw, &t, view)
     }
     fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        let _p = crate::recslab::Pause::new();
         reg().sampler_of(s, compare)
     }
     fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
@@ -3955,6 +3976,7 @@ fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
         }
     };
     if item_runs() == 2 {
+        let _p = crate::recslab::Pause::new();
         let mut whole = vec![0u32; n];
         let mut ws = ::native::record::Sources::default();
         let owned = {
@@ -4035,6 +4057,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
         return Err(user);
     };
     if items {
+        let _p = crate::recslab::Pause::new();
         item_census_note(prog.hash, kind, ps.flips, &user, &log);
     }
     // (A record the walk runs begins a run: one it leaves out, none.)
@@ -4053,6 +4076,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
         }
     }
     if let Some(c) = ps.census.as_mut() {
+        let _p = crate::recslab::Pause::new();
         let sc = logged.then(|| src_class(&log, &p.srcs.images));
         c.note(prog, ps.flips, addr, kind, &p.user, &p.rec, sc.as_ref());
     }
@@ -4298,6 +4322,18 @@ pub(crate) fn progress_wait(limit: std::time::Duration, mut cond: impl FnMut() -
 /// The title's reads of GPU results that waited for the walk (`walked_up`), and their microseconds.
 pub(crate) static WALK_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// `native set walkcore 0|1` (A/B, `thread::walk_core`): the walk on a core of its own, on by
+/// default where it fits (`thread::walk_core_fits`); `DS_NATIVE_WALK_CORE=0` off, `=1` on.
+pub(super) static AB_WALK_CORE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn walk_core_on() -> bool {
+    ::native::exec::ab(&AB_WALK_CORE, || match std::env::var("DS_NATIVE_WALK_CORE").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => crate::thread::walk_core_fits(),
+    })
+}
+
 pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
     if walk_thread() {
         let tx = WALK_TX.get_or_init(|| {
@@ -4307,7 +4343,14 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
                 .spawn(move || {
                     WALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, std::sync::atomic::Ordering::Relaxed);
                     crate::thread::pin_native();
+                    let mut core_on = false;
                     while let Ok((q, b, h, at)) = rx.recv() {
+                        // (`native set walkcore`: the walk on a core of its own, applied here.)
+                        let want = walk_core_on();
+                        if want != core_on {
+                            crate::thread::walk_core(want);
+                            core_on = want;
+                        }
                         CUR_SEQ.store(WALKED.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
                         CUR_H.store(h, std::sync::atomic::Ordering::Release);
                         CUR_HAND_NS.store(at, std::sync::atomic::Ordering::Release);

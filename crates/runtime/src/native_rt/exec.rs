@@ -1760,6 +1760,8 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "leanwalk" => &AB_LEAN_WALK,
         "takeruns" => &AB_TAKE_RUNS,
         "wwtax" => &AB_WW_TAX,
+        "walkcore" => &super::shadow::AB_WALK_CORE,
+        "recslab" => &super::shadow::AB_REC_SLAB,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
         "skiploads" => &AB_SKIP_LOADS,
@@ -1768,7 +1770,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -7874,6 +7876,10 @@ fn members_batched_on() -> bool {
 
 /// The item runs' report (`shadow::item_runs`): a flip's counts in the last `fl` flips.
 fn item_runs_report(fl: f64) {
+    // (`native set recslab`: the records' slabs.)
+    if crate::recslab::COUNTS[0].load(Ordering::Relaxed) > 0 {
+        crate::info!("native exec: the records' slabs (native set recslab): {}", crate::recslab::report());
+    }
     let r = &super::shadow::ITEM_RUN_REC;
     let now: [u64; 15] = std::array::from_fn(|i| if i < 10 { r[i].load(Ordering::Relaxed) } else { ITEM_RUNS_X[i - 10].load(Ordering::Relaxed) });
     let mut prev = ITEM_RUNS_PREV.lock();

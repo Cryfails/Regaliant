@@ -196,8 +196,107 @@ pub fn enter(t: &'static GuestThread) {
 /// +3.8% and the turn +3.5%, the chain ~1 ms shorter (NATIVE-FINDINGS.md 2026-12-04 morning).
 /// `DS_NATIVE_AFFINITY=<hex mask>` another mask, `0` none.
 pub fn pin_native() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetExitCodeThread, OpenThread, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION};
+    let name = std::thread::current().name().unwrap_or("").to_string();
+    // (Placed under the list's lock, so that `walk_core` never misses a thread placed meanwhile.)
+    let mut v = NATIVE_PINNED.lock();
+    let m = placed(&name, WALK_CORE.load(Ordering::Relaxed));
+    if m != 0 {
+        set_cpus(unsafe { GetCurrentThread() }, m);
+    }
+    // (Kept for `walk_core`: a handle of this thread with the right to set its CPUs, held open so
+    // that its id is never another thread's; those of threads that have ended closed here.)
+    let h = unsafe { OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) };
+    if !h.is_null() {
+        v.retain(|&(t, _)| {
+            let mut code = 0u32;
+            let live = unsafe { GetExitCodeThread(t as _, &mut code) } != 0 && code == 259;
+            if !live {
+                unsafe { CloseHandle(t as _) };
+            }
+            live
+        });
+        v.push((h as usize, name));
+    }
+}
+
+/// The native threads `pin_native` placed: a handle of each and its name (`walk_core`).
+static NATIVE_PINNED: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// The walk's core (`walk_core`) while it has one: its logical CPUs; 0 none.
+static WALK_CORE: AtomicU64 = AtomicU64::new(0);
+
+/// A native thread's CPUs: the native threads' (`native_mask`, 0 all), or with the walk on a core
+/// of its own (`core`) that core for the walk's thread and the others' without it.
+fn placed(name: &str, core: u64) -> u64 {
+    if core == 0 {
+        return native_mask();
+    }
+    if name == "native-walk" {
+        return core;
+    }
+    let base = match native_mask() {
+        0 => crate::gpu::prio::process_mask(),
+        m => m,
+    };
+    base & !core
+}
+
+/// The last physical core whose logical CPUs all lie in the native threads' (`native_mask`, the
+/// process's where 0) and how many such cores there are.
+fn last_core() -> (u64, u32) {
+    let base = match native_mask() {
+        0 => crate::gpu::prio::process_mask(),
+        m => m,
+    };
+    let within: Vec<u64> = (0..64).map(crate::gpu::prio::core_mask).take_while(|&c| c != 0).filter(|&c| c & base == c).collect();
+    (within.iter().copied().max_by_key(|c| c.trailing_zeros()).unwrap_or(0), within.len() as u32)
+}
+
+/// Whether the walk takes a core of its own by default (`walk_core`): where the native threads have
+/// CPUs of their own (`native_mask`, one last-level cache's of several) over at least four
+/// physical cores, as on this Ryzen 9 5900X (+1.5% at window 2's spot, NATIVE-FINDINGS.md
+/// 2026-12-09 night). Elsewhere the title's threads share the native threads' CPUs and the others
+/// would lose a core of few: untested there.
+pub fn walk_core_fits() -> bool {
+    native_mask() != 0 && last_core().1 >= 4
+}
+
+/// `native set walkcore 0|1` (A/B; NATIVE-DESIGN.md 10 step 4): the walk's thread alone on the
+/// last physical core of the native threads' CPUs (both its logical CPUs), every other native
+/// thread off that core; off, all of them on the native threads' CPUs again. The walk sets the
+/// pace at window 2's spot (~75% of its added time reaches the frame) and shares its core with
+/// whichever native thread the scheduler puts beside it. Applied by the walk's thread when the
+/// switch changes (`shadow::submit`). Tried for the four busiest threads on 2026-12-04, when the
+/// executor set the pace, and within the boots' spread (NATIVE-TRIED.md).
+pub fn walk_core(on: bool) {
+    use windows_sys::Win32::System::Threading::SetThreadAffinityMask;
+    let (core, cores) = last_core();
+    if on && (core == 0 || cores < 2) {
+        crate::warn!("native: the walk's core not set (no physical core of its own beside others in the native threads' CPUs {:#x})", native_mask());
+        return;
+    }
+    let v = NATIVE_PINNED.lock();
+    WALK_CORE.store(if on { core } else { 0 }, Ordering::Relaxed);
+    let all = match native_mask() {
+        0 => crate::gpu::prio::process_mask(),
+        m => m,
+    };
+    for (h, name) in v.iter() {
+        let m = match placed(name, if on { core } else { 0 }) {
+            0 => all,
+            m => m,
+        };
+        unsafe { SetThreadAffinityMask(*h as _, m as usize) };
+    }
+    crate::info!("native: the walk on a core of its own {} (walkcore): its CPUs {core:#x}, {} native threads placed", if on { "on" } else { "off" }, v.len());
+}
+
+/// The native threads' CPUs (`pin_native`): 0 all.
+fn native_mask() -> u64 {
     static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let m = *MASK.get_or_init(|| {
+    *MASK.get_or_init(|| {
         let m = match std::env::var("DS_NATIVE_AFFINITY") {
             Ok(v) => u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0),
             Err(_) => match crate::gpu::tune::cp_cpus() {
@@ -207,10 +306,7 @@ pub fn pin_native() {
         };
         crate::info!("native: the native renderer's threads on logical CPUs {m:#x} (0: all; DS_NATIVE_AFFINITY=<hex mask> another, 0 none)");
         m
-    });
-    if m != 0 {
-        set_cpus(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, m);
-    }
+    })
 }
 
 /// Restricts a host thread to the logical CPUs of `mask` (0: all of the

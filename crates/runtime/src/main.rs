@@ -16,6 +16,7 @@ mod gpu;
 mod native_rt;
 mod guestprof;
 mod heap;
+mod recslab;
 mod heapsites;
 mod hosted;
 mod hostcensus;
@@ -162,6 +163,13 @@ fn report_huge_alloc(size: usize) {
 
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        // (A records' worker writing a record: its blocks from its slab, `recslab`.)
+        if recslab::here() && recslab::fits(l.size(), l.align()) {
+            let p = recslab::alloc(l.size(), l.align());
+            if !p.is_null() {
+                return p;
+            }
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
@@ -175,6 +183,13 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if recslab::here() && recslab::fits(l.size(), l.align()) {
+            let p = recslab::alloc(l.size(), l.align());
+            if !p.is_null() {
+                unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+                return p;
+            }
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
@@ -188,6 +203,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if recslab::owns(p) {
+            recslab::free(p);
+            return;
+        }
         heapsites::count(p, -(l.size() as i64));
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
@@ -195,6 +214,17 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         unsafe { heap::HostAlloc.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // (A slab's block grown or shrunk: a new block (a slab's again inside a scope), the bytes
+        // copied, the old one freed.)
+        if recslab::owns(p) {
+            let nl = unsafe { std::alloc::Layout::from_size_align_unchecked(new_size, l.align()) };
+            let q = unsafe { self.alloc(nl) };
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(new_size)) };
+                recslab::free(p);
+            }
+            return q;
+        }
         if new_size > HUGE_ALLOC {
             report_huge_alloc(new_size);
         }

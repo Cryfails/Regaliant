@@ -238,7 +238,7 @@ fn core_groups() -> Vec<u64> {
 }
 
 /// The process's affinity mask (processor group 0).
-fn process_mask() -> u64 {
+pub(crate) fn process_mask() -> u64 {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
     let (mut process, mut system) = (0usize, 0usize);
     if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {

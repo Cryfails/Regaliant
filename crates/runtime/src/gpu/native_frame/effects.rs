@@ -16,7 +16,7 @@ use crate::hle::libs::agc_cmd::op;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// What a flip packet named, as the video-out port resolved it.
@@ -180,6 +180,8 @@ pub trait LiveCp: Send + Sync {
 #[derive(Default)]
 pub struct LabelBook {
     written: Mutex<HashSet<u64>>,
+    /// A DMA_DATA or COPY_DATA wrote memory: their destinations are not entered in `written` (no label history book of them is kept).
+    block_written: AtomicBool,
 }
 
 impl LabelBook {
@@ -189,6 +191,18 @@ impl LabelBook {
         if !g.contains(&key) {
             g.insert(key);
         }
+    }
+
+    /// A DMA_DATA or COPY_DATA writes memory at walk time (one relaxed load, and a store the first time).
+    pub fn note_block_write(&self) {
+        if !self.block_written.load(Ordering::Relaxed) {
+            self.block_written.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a DMA_DATA or COPY_DATA has written memory: a word no entry names may be one of theirs.
+    pub fn block_written(&self) -> bool {
+        self.block_written.load(Ordering::Relaxed)
     }
 
     pub fn known(&self, a: u64) -> bool {
@@ -782,6 +796,7 @@ impl Reader {
                     self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
+                self.book.note_block_write();
                 if let Err(n) = l.copy(dst_a, src_v, bytes) {
                     self.skips.note(n);
                 }
@@ -814,6 +829,7 @@ impl Reader {
                     self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
                     return;
                 }
+                self.book.note_block_write();
                 // The words go behind the queue's pending effects (a label of an earlier RELEASE_MEM, an earlier WRITE_DATA word) whenever the
                 // reader has a spine, not only behind recorded GPU work: written at once when none is pending (`Spine::write_words`).
                 if live.is_some() || self.spine.is_some() {
@@ -880,6 +896,7 @@ impl Reader {
         if !self.before_live_cpu_write(dst, dst_len) {
             return;
         }
+        self.book.note_block_write();
         let live = self.live_recording();
         match src_sel {
             2 => {
@@ -1198,6 +1215,8 @@ impl Reader {
                 name::WAIT_WORD_CPU_REWRITTEN
             } else if self.book.known(a) {
                 name::WAIT_TIMEOUT
+            } else if self.book.block_written() {
+                name::DMA_LABEL_BOOK_NOT_REACHED
             } else {
                 name::WAIT_WORD_NO_WRITER
             };

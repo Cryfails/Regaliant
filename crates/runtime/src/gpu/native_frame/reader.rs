@@ -11,6 +11,7 @@
 
 use super::compute::{At, ComputeBook, DispatchPacket, GuestRange, ProgramRegistry, Verdict, refusal};
 use super::effects::{Host, LabelBook, addr64, compare};
+use super::pm4_min;
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
 use super::savefmt::{CpuVer, RegSeed};
 use super::submit::{Spine, Stop};
@@ -28,8 +29,6 @@ use std::time::Instant;
 pub const FETCH_DWORDS: u32 = 512;
 /// Payload dwords of each packet of a larger buffer copied when the walk reaches the packet.
 pub const PACKET_FETCH: usize = 32;
-/// A packet may reach this far past its buffer's end (padding and long trailing packets).
-const OVERRUN_DWORDS: u64 = 0x4000;
 /// Indirect-buffer nesting limit.
 const MAX_DEPTH: u32 = 8;
 
@@ -531,11 +530,21 @@ impl Reader {
             }
             let n = count as u64 + 1; // payload dwords
             let next = cur + 4 * (n + 1);
-            if next > end + 4 * OVERRUN_DWORDS || !host.valid(cur, 4 * (n + 1)) {
+            // A packet whose payload passes the end of its range (a submission's buffer, an indirect buffer, a chained buffer) is not run:
+            // named `packet_past_range_end:<op>` (no allowance for padding or trailing packets), the buffer's walk ends. A packet that also
+            // leaves guest memory stays the stop `packet_overruns_its_buffer`. The one compare is the one that was already made.
+            if next > end {
+                if host.valid(cur, 4 * (n + 1)) {
+                    self.skips.note_detail(name::PACKET_PAST_RANGE_END, opcode);
+                } else {
+                    self.stop(name::STOP_PACKET_OVERRUN, cur);
+                }
+                break;
+            }
+            if !host.valid(cur, 4 * (n + 1)) {
                 self.stop(name::STOP_PACKET_OVERRUN, cur);
                 break;
             }
-            extent = extent.max(next);
             self.counts.packets += 1;
             self.cur_packet = cur;
             let at = cur;
@@ -615,6 +624,12 @@ impl Reader {
     // -----------------------------------------------------------------------------------------
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        // A packet with fewer payload dwords than its opcode's minimum (`pm4_min::PAYLOAD_MIN`, PAL's packet sizes) is named
+        // `packet_payload_short:<op>` and not run: its handler would read its arguments from the next packet. One table load and one compare.
+        if n < pm4_min::PAYLOAD_MIN[opcode as usize & 0xFF] as u64 {
+            self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, opcode);
+            return Flow::Next;
+        }
         // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
         // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
         // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
@@ -628,7 +643,17 @@ impl Reader {
                     return self.private(operation, at, n - 2, &|i| p(2 + i));
                 }
             }
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
+            // PAL `PM4_PFP_SET_CONTEXT_REG` ordinal2: reg_offset 15:0, reserved1 31:16: a reserved bit set is a write this walk does not carry
+            // out, named with the field. SET_CONTEXT_REG_INDEX (0x6A) is in PAL's opcode list only, no packet struct defines its words: every
+            // such packet is named and writes nothing (as `reg_index_unmodelled` already does for the SH and UCONFIG forms).
+            op::SET_CONTEXT_REG => {
+                if p(0) >> 16 != 0 {
+                    self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_RESERVED_DETAIL | p(0) >> 16);
+                } else {
+                    self.set_range(Space::Ctx, p(0), n, p)
+                }
+            }
+            op::SET_CONTEXT_REG_INDEX => self.skips.note_detail(name::REG_INDEX_UNMODELLED, pm4_min::CTX_INDEX_FORM_DETAIL | p(0) >> 16),
             // PAL `PM4_ME_SET_SH_REG` / `PM4_MEC_SET_SH_REG` ordinal2: reg_offset 15:0, vmid_shift 27:23 (compute engine), index 31:28 (1 insert_vmid,
             // 3 apply_kmd_cu_and_mask: the value is changed by the driver's CU mask or a VMID): any of those bits set is a write this walk does not
             // carry out, named with the field above bit 22.
@@ -1091,6 +1116,11 @@ impl Reader {
 
     /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+        // Fewer arguments than the library writes for the operation: named `packet_payload_short` with `PRIVATE_DETAIL | operation`, not run.
+        if pm4_min::private_args_min(operation).is_some_and(|m| n < m as u64) {
+            self.skips.note_detail(name::PACKET_PAYLOAD_SHORT, pm4_min::PRIVATE_DETAIL | operation);
+            return Flow::Next;
+        }
         match operation {
             pop::FLIP => self.flip(n, a),
             pop::WAIT_SAFE_FOR_RENDERING => return self.wait_safe_for_rendering(a(0) as i32, a(1) as i32),
@@ -1111,6 +1141,11 @@ impl Reader {
             pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
             pop::BRANCH => {
                 let ctl = a(0);
+                // A bit of the control word or of a target word that no source defines (`pm4_min::branch_field_unmodelled`): not run. One compare.
+                if pm4_min::branch_field_unmodelled(ctl, a(9), a(12)) {
+                    self.skips.note_detail(name::PRIVATE_FIELD_UNMODELLED, operation);
+                    return Flow::Next;
+                }
                 let cmp = addr64(a(1), a(2));
                 let mask = addr64(a(3), a(4));
                 let reference = addr64(a(5), a(6));

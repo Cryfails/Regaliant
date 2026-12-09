@@ -27,6 +27,7 @@ pub mod census;
 #[cfg(test)]
 mod cmdscan;
 pub mod draw;
+mod pm4_min;
 pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
@@ -341,6 +342,8 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::EVENT_ADDRESS_HIGH_BITS
             || n == name::STREAMOUT_STAT_EVENT_UNMODELLED
             || n == name::CP_ENGINE_SEL_UNDEFINED
+            || n == name::PACKET_PAST_RANGE_END
+            || n == name::PACKET_PAYLOAD_SHORT
             || n == name::PREDICATED_PACKET_UNMODELLED => format!("{n}:{d:#04x}"),
         d if n == name::PREDICATION_FIELD_UNMODELLED
             || n == name::EVENT_INDEX_UNMODELLED
@@ -350,6 +353,7 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::RELEASE_MEM_DST_SEL_UNMODELLED
             || n == name::RELEASE_MEM_EVENT_INDEX_UNMODELLED
             || n == name::REG_INDEX_UNMODELLED
+            || n == name::PRIVATE_FIELD_UNMODELLED
             || n == name::LOAD_PACKET_LAYOUT_UNMODELLED
             || n == name::LOAD_PACKET_INDEX_UNMODELLED
             || n == name::REG_BEYOND_FILE => format!("{n}:{d}"),
@@ -486,6 +490,18 @@ pub mod name {
     pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";
     pub const CONTEXT_OP_UNKNOWN: &str = "context_state_op_";
     pub const BRANCH_CONDITION_UNREADABLE: &str = "branch_condition_unreadable";
+    /// A packet whose payload passes the end of its range (its submission's buffer, an indirect buffer, a chained buffer): not run, the buffer's
+    /// walk ends. The detail is the opcode. (A packet that also leaves guest memory is the stop `packet_overruns_its_buffer`.)
+    pub const PACKET_PAST_RANGE_END: &str = "packet_past_range_end";
+    /// A packet with fewer payload dwords than its opcode's minimum (PAL's packet sizes, `pm4_min::PAYLOAD_MIN`), or a private NOP operation with
+    /// fewer arguments than the library writes for it: not run. The detail is the opcode, or `0x100 | operation` for a private operation.
+    pub const PACKET_PAYLOAD_SHORT: &str = "packet_payload_short";
+    /// A private NOP operation (BRANCH) with a bit set in a word no source defines (`pm4_min::branch_field_unmodelled`): not run. The detail is the operation.
+    pub const PRIVATE_FIELD_UNMODELLED: &str = "private_field_unmodelled";
+    /// A wait that timed out on a word no label book entry names while a DMA_DATA or COPY_DATA has written memory in this run: the copy or fill may have
+    /// written the word, and no label history book of the DMA's writes is kept (they are run at walk time, behind the queue's pending effects), so the
+    /// word cannot be called one no reader queue wrote. Replaces `wait_word_no_writer` for such a wait.
+    pub const DMA_LABEL_BOOK_NOT_REACHED: &str = "dma_label_book_not_reached";
 
     // Stops: the command stream itself cannot be read.
     pub const STOP_BAD_HEADER: &str = "bad_packet_header";
@@ -902,6 +918,8 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
 mod tests;
 #[cfg(test)]
 mod compute_tests;
+#[cfg(test)]
+mod pm4_min_tests;
 #[cfg(test)]
 mod source_wall;
 #[cfg(test)]

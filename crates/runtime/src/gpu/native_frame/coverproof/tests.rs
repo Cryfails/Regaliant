@@ -467,7 +467,7 @@ fn a_pixel_program_that_can_drop_a_lane_before_an_export_is_refused() {
     assert_eq!(pixel(&scc), Err(name::PS_BRANCH));
     let back = vec![vop1("v_mov_b32", 0, ONE), sopp("s_cbranch_execz", 0xFFFF), exp(0, [0, 0, 0, 0]), vec![ENDPGM]];
     assert_eq!(pixel(&back), Err(name::PS_BRANCH));
-    // Code after an s_endpgm that is not padding.
-    let after = vec![vec![ENDPGM], vop1("v_mov_b32", 0, ONE), exp(0, [0, 0, 0, 0]), vec![ENDPGM]];
+    // Code after an s_endpgm that is not padding (a branch target beyond the first end keeps the decoder going past it).
+    let after = vec![sopp("s_cbranch_execz", 3), vec![ENDPGM], vop1("v_mov_b32", 0, ONE), exp(0, [0, 0, 0, 0]), vec![ENDPGM]];
     assert_eq!(pixel(&after), Err(name::PS_BRANCH));
 }

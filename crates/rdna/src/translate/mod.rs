@@ -6947,7 +6947,7 @@ mod tests {
         let op = |t: Table, n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap_or_else(|| panic!("{n}")).0 as u32;
         let mov = |d: u32, bits: f32| vec![(0x3F << 25) | (d << 17) | (op(VOP1, "v_mov_b32") << 9) | 255, bits.to_bits()];
         let movb = |d: u32, bits: u32| vec![(0x3F << 25) | (d << 17) | (op(VOP1, "v_mov_b32") << 9) | 255, bits];
-        let vop2 = |name: &str, vdst: u32, src0: u32, vsrc1: u32| (op(VOP2, name) << 25) | (vsrc1 << 17) | (vdst << 9) | src0;
+        let vop2 = |name: &str, vdst: u32, src0: u32, vsrc1: u32| (op(VOP2, name) << 25) | (vdst << 17) | (vsrc1 << 9) | src0;
         let vop3 = |name: &str, vdst: u32, s: [u32; 3]| vec![(0x35 << 26) | (op(VOP3, name) << 16) | vdst, s[0] | (s[1] << 9) | (s[2] << 18)];
         let end = vec![0xBF81_0000u32];
         let join = |parts: Vec<Vec<u32>>| parts.concat();

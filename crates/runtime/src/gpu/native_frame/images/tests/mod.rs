@@ -1,0 +1,687 @@
+//! The pure parts of lane D's image store: T# decode, target registers, upload planning. (The device part is
+//! checked by `--native-replay <save> --frame i --textures`, which makes the real surfaces and reads them back.)
+
+use super::*;
+
+mod tsharp;
+mod target_spec;
+mod planes;
+mod ledger;
+mod upload;
+
+/// A 2D RGBA8 UNORM T#, 64x32, one mip, 64 KiB S swizzle (9), identity selectors (4 5 6 7).
+fn good() -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    // Width 64: (63 & 3) in w1[31:30], (63 >> 2) in w2[11:0]; height 32: 31 in w2[27:14]; resource level 1 (w2 bit 31).
+    [0x0010_0000, (56 << 20) | (3 << 30), 15 | (31 << 14) | (1 << 31), dst | (9 << 20) | (9 << 28), 0, 0, 0, 0]
+}
+
+fn with(i: usize, v: u32) -> [u32; 8] {
+    let mut w = good();
+    w[i] = v;
+    w
+}
+
+
+
+
+
+
+#[test]
+fn save_kinds_become_hole_names() {
+    assert_eq!(hole_name_of_save_kind("gpu_image_contents"), hole::READ_BEFORE_WRITE);
+    assert_eq!(hole_name_of_save_kind("target_contents"), hole::READ_BEFORE_WRITE);
+    assert_eq!(hole_name_of_save_kind("texture_unmapped"), "texture_unmapped");
+    assert_eq!(hole_name_of_save_kind("cpu_write_during_frame"), "cpu_write_during_frame");
+}
+
+fn set(r: &mut Regs, addr: u32, v: u32) {
+    r.ctx[((addr - 0x28000) / 4) as usize] = v;
+}
+
+
+
+
+
+
+
+
+/// The title frame's T#s. A is a render target read as a texture with DCC on; B is the same without DCC; the 4 asset
+/// words have w2 bit 31 (resource level 1). Render targets have perf_mod 7 (w5 bits 22:20), which only scales sampler
+/// fields that the sampler decode refuses when nonzero.
+const TITLE_A: [u32; 8] = [0x10c1_2500, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0x807b_0000, 0x0010_ea7f];
+const TITLE_B: [u32; 8] = [0x1102_c700, 0xc470_0000, 0x021b_c3bf, 0x91b0_0fac, 0, 0x0070_0000, 0, 0];
+const TITLE_ASSETS: [[u32; 8]; 4] = [
+    [0x1008_a500, 0xcb10_0000, 0x8007_c007, 0x9090_022c, 0, 0, 0, 0],
+    [0x100f_1000, 0xc380_0000, 0x80ff_c0ff, 0x909a_0fac, 0, 0x0000_00a0, 0, 0],
+    [0x1191_f000, 0xc820_0000, 0x83ff_c3ff, 0xd090_0fac, 0x0000_0004, 0, 0, 0],
+    [0x1190_9000, 0xc820_0000, 0x81ff_c1ff, 0xd09b_0fac, 0, 0x0000_00b0, 0, 0],
+];
+
+fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
+    w[2] = (w[2] & 0x7fff_ffff) | (level << 31);
+    w
+}
+
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+
+/// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
+/// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
+fn tsharp(ty: u32, fmt: u32, (w, h): (u32, u32), (base, last, max_mip): (u32, u32, u32), dcc: bool, level: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (wm, hm) = (w - 1, h - 1);
+    [
+        0x0010_0000,
+        (fmt << 20) | ((wm & 3) << 30),
+        (wm >> 2) | (hm << 14) | (level << 31),
+        dst | (base << 12) | (last << 16) | (9 << 20) | (ty << 28),
+        0,
+        max_mip << 4,
+        if dcc { DCC_ENABLE } else { 0 },
+        0,
+    ]
+}
+
+
+
+
+
+// ---------------------------------------------------------------------------------------------
+// The view interval: only BASE_LEVEL..=LAST_LEVEL of each layer is read (RDNA2 ISA Table 45, bits 111:108 and 115:112)
+// ---------------------------------------------------------------------------------------------
+
+/// A 2D (or array) RGBA8 T#, 256x256, `levels` mips (MAX_MIP), view `base..=last`, `layers` layers (1: type 2D).
+fn view_tsharp(levels: u32, base: u32, last: u32, layers: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let ty = if layers == 1 { 9 } else { 13 };
+    [0x0010_0000, (56 << 20) | (3 << 30), 63 | (255 << 14) | (1 << 31), dst | (base << 12) | (last << 16) | (9 << 20) | (ty << 28), layers - 1, (levels - 1) << 4, 0, 0]
+}
+
+/// The tiled bytes of a whole array slice: mip m filled with a pattern of (m, layer).
+fn tiled_slice(layout: &NativeLayout, layer: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut tiled = vec![0u8; layout.slice_size as usize];
+    let mips: Vec<Vec<u8>> = layout.mips.iter().enumerate().map(|(i, m)| (0..m.width * m.height * 4).map(|k| (k as usize * 13 + i * 31 + layer as usize * 5) as u8 | 1).collect()).collect();
+    for (i, lin) in mips.iter().enumerate() {
+        layout.tile_mip(lin, i, 0, &mut tiled).unwrap();
+    }
+    (tiled, mips)
+}
+
+
+#[test]
+fn a_texture_whose_save_holds_only_the_view_interval_fills_correctly() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let v = view_fill(&s).unwrap();
+    let base = s.t.base;
+    // Three layers; the save holds [base + l * slice + lo, + hi - lo) of each and nothing else (one run per layer is
+    // not what a save does, so the arena below is one run of the whole texture whose unproven bytes are poisoned).
+    let total = 3 * layout.slice_size as usize;
+    let mut bytes = vec![0xEEu8; total];
+    let mut expect: Vec<Vec<Vec<u8>>> = Vec::new();
+    for l in 0..3u32 {
+        let (tiled, mips) = tiled_slice(layout, l);
+        let at = (l as u64 * layout.slice_size + v.lo) as usize;
+        bytes[at..at + (v.hi - v.lo) as usize].copy_from_slice(&tiled[v.lo as usize..v.hi as usize]);
+        expect.push(mips);
+    }
+    let arena = OneRun { base, bytes, save_holes: Vec::new() };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers(base, 3, layout, Some(&v), &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.len(), 3);
+    // Mips 1 to 5 of each layer, nothing of mip 0, every byte as the game tiled it.
+    assert_eq!(regions.len(), 3 * 5);
+    for r in &regions {
+        assert!((1..=5).contains(&r.mip), "mip {} is outside the view", r.mip);
+        let want = &expect[r.layer as usize][r.mip as usize];
+        assert_eq!(&staging[r.buffer_offset as usize..r.buffer_offset as usize + want.len()], want.as_slice(), "layer {} mip {}", r.layer, r.mip);
+    }
+    // Without the interval (the whole slice) the same save is not enough: the top mip is not saved. It reads the
+    // poison or refuses; either way it is not the view's bytes, which is why the interval exists.
+    let (mut names2, mut s2, mut r2) = (BTreeSet::new(), Vec::new(), Vec::new());
+    upload_layers(base, 3, layout, None, &OneRun { base: base + v.lo, bytes: arena.bytes[v.lo as usize..v.hi as usize].to_vec(), save_holes: Vec::new() }, &mut names2, &mut s2, &mut r2);
+    assert!(!names2.is_empty(), "the whole range is not inside the save");
+}
+
+
+#[test]
+fn a_full_range_texture_reads_exactly_what_it_did_before() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 0, 5, 2)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let v = view_fill(&s).unwrap();
+    assert_eq!((v.lo, v.hi), (0, layout.slice_size));
+    let mut bytes = Vec::new();
+    for l in 0..2 {
+        bytes.extend_from_slice(&tiled_slice(layout, l).0);
+    }
+    let arena = OneRun { base: s.t.base, bytes, save_holes: Vec::new() };
+    let (mut n1, mut s1, mut r1) = (BTreeSet::new(), Vec::new(), Vec::new());
+    upload_layers(s.t.base, 2, layout, Some(&v), &arena, &mut n1, &mut s1, &mut r1);
+    let (mut n2, mut s2, mut r2) = (BTreeSet::new(), Vec::new(), Vec::new());
+    upload_layers(s.t.base, 2, layout, None, &arena, &mut n2, &mut s2, &mut r2);
+    assert!(n1.is_empty() && n2.is_empty());
+    assert_eq!((s1, r1), (s2, r2), "the interval of a full-range view is the old whole-slice read");
+}
+
+
+fn facts(layers: &[Layer]) -> TouchFacts<'_> {
+    TouchFacts { same_spec: true, native_made: false, saved_gpu: false, layers, created_holes: false, stale: false, incomplete: false }
+}
+
+
+#[test]
+fn layers_are_classified_by_the_save() {
+    for k in ["gpu_image_contents", "target_contents", "target_dcc", "target_htile", "target_depth", "target_stencil"] {
+        assert_eq!(classify_layer(Some(k), true), Layer::Gpu, "{k}");
+    }
+    assert_eq!(classify_layer(Some("cpu_write_during_frame"), true), Layer::Other);
+    assert_eq!(classify_layer(Some("block_not_snapshotted"), false), Layer::Other);
+    assert_eq!(classify_layer(None, true), Layer::Proven);
+    assert_eq!(classify_layer(None, false), Layer::Gpu, "the save holds no bytes there");
+}
+
+
+
+/// The op kinds by instruction name: only a plain sample, a non-compare gather and a fetch are proven kinds.
+#[test]
+fn image_op_kinds_by_name() {
+    // The kinds only: the forms have their own test (`round3_forms_by_name`).
+    let k = |n: &str| ImageUses { forms: 0, compared: false, ..envelope::kind_of(Some(n)) };
+    for n in ["image_sample", "image_sample_l", "image_sample_lz", "image_sample_b", "image_sample_cl", "image_sample_d"] {
+        assert_eq!(k(n), S, "{n}");
+    }
+    for n in ["image_gather4", "image_gather4_l", "image_gather4_lz", "image_gather4_cl", "image_gather4_b"] {
+        assert_eq!(k(n), G, "{n}");
+    }
+    for n in ["image_load", "image_load_mip"] {
+        assert_eq!(k(n), F, "{n}");
+    }
+    let other = ImageUses { other: true, ..Default::default() };
+    for n in ["image_store", "image_store_mip"] {
+        assert_eq!(k(n), ImageUses { store: true, ..Default::default() }, "{n}");
+    }
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
+        assert_eq!(k(n), other, "{n}");
+    }
+    assert_eq!(envelope::kind_of(None), ImageUses { other: true, forms: envelope::F_OTHER, ..Default::default() });
+    // A depth-comparison sample or gather (the modifier `c`) is a compared use; no other form is.
+    for n in ["image_sample_c", "image_sample_c_l", "image_sample_c_lz", "image_gather4_c", "image_gather4_c_lz_o"] {
+        assert!(envelope::kind_of(Some(n)).compared, "{n}");
+    }
+    for n in ["image_sample", "image_sample_cl", "image_gather4_cl", "image_load", "image_store", "image_get_lod"] {
+        assert!(!envelope::kind_of(Some(n)).compared, "{n}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The write ledger by mip level (the one contents proof)
+// ---------------------------------------------------------------------------------------------
+
+
+/// The forms by instruction name.
+#[test]
+fn round3_forms_by_name() {
+    use envelope::*;
+    let f = |n: &str| envelope::kind_of(Some(n)).forms;
+    assert_eq!(f("image_sample"), F_SAMPLE);
+    assert_eq!((f("image_sample_l"), f("image_sample_lz")), (F_SAMPLE_L, F_SAMPLE_LZ));
+    assert_eq!((f("image_store"), f("image_store_mip")), (F_STORE, F_UNLISTED));
+    assert_eq!((f("image_sample_lz_o"), f("image_sample_d"), f("image_gather4_lz")), (F_SAMPLE_LZ_O, F_SAMPLE_D, F_GATHER4_LZ));
+    assert_eq!((f("image_load"), f("image_load_mip")), (F_LOAD, F_LOAD_MIP));
+    for n in ["image_sample_b", "image_sample_cl", "image_sample_o", "image_gather4_l", "image_gather4", "image_gather4_lz_o"] {
+        assert_eq!(f(n), F_UNLISTED, "{n}");
+    }
+    assert_eq!((f("image_get_resinfo"), f("image_sample_c_lz"), f("image_gather4_c_lz_o")), (F_RESINFO, F_SAMPLE_C_LZ, F_GATHER4_C_LZ_O));
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_get_lod", "image_atomic_add", "image_load_pck"] {
+        assert_eq!(f(n), F_OTHER, "{n}");
+    }
+    for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_get_resinfo", "image_load_pck"] {
+        assert!(envelope::kind_of(Some(n)).other);
+    }
+    let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));
+    assert_eq!(m.forms, F_SAMPLE_L | F_LOAD);
+}
+
+/// A 3D T# at `base`: 256x256 and `depth` slices, 4-byte elements, one level, mode `sw`.
+fn volume(base: u64, depth: u32, sw: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    // Width 256: 255 & 3 in w1[31:30], 255 >> 2 in w2[11:0]; height 256 in w2[27:14]; depth - 1 in w4[12:0].
+    [(base >> 8) as u32, (56 << 20) | (3 << 30) | (base >> 40) as u32, 63 | (255 << 14) | (1 << 31), dst | (sw << 20) | (10 << 28), depth - 1, 0, 0, 0]
+}
+
+
+/// A 3D T# of `w` x `h` x `d` texels of gfx10 format `fmt`, mode 9, one level, at `base`.
+fn volume_of(base: u64, (w, h, d): (u32, u32, u32), fmt: u32) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (wm, hm) = (w - 1, h - 1);
+    [(base >> 8) as u32, (fmt << 20) | ((wm & 3) << 30) | (base >> 40) as u32, (wm >> 2) | (hm << 14) | (1 << 31), dst | (9 << 20) | (10 << 28), d - 1, 0, 0, 0]
+}
+
+fn thick(w: u32, h: u32, d: u32, fmt: u16) -> NativeLayout {
+    NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: fmt, width: w, height: h, levels: 1, slices: d, linear_pitch: None }).unwrap()
+}
+
+
+#[test]
+fn the_thick_layout_is_a_bijection_of_the_volume_onto_its_blocks() {
+    for (size, fmt) in [((40, 23, 9), 56u16), ((320, 180, 72), 64)] {
+        let l = thick(size.0, size.1, size.2, fmt);
+        let e = 1u64 << l.elem_log2;
+        let mut seen = vec![false; (l.slice_size / e) as usize];
+        for z in 0..size.2 {
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let o = l.offset_3d(x, y, z);
+                    assert_eq!(o % e, 0);
+                    assert!(o < l.slice_size, "{x},{y},{z}");
+                    assert!(!std::mem::replace(&mut seen[(o / e) as usize], true), "{size:?}: {x},{y},{z} lands on an element another coordinate has");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_thick_layout_places_blocks_and_slabs_by_the_address_librarys_formula() {
+    // 4-byte elements: the block is 32x32x16 (64 KiB). 40x40x20 pads to 64x64x32: blocks of a slab in row order, a slab
+    // is pitch x height x block depth x 4 bytes.
+    let l = thick(40, 40, 20, 56);
+    assert_eq!((l.block_w, l.block_h, l.thick.as_ref().unwrap().block_d), (32, 32, 16));
+    assert_eq!(l.offset_3d(0, 0, 0), 0);
+    assert_eq!(l.offset_3d(32, 0, 0), 0x1_0000);
+    assert_eq!(l.offset_3d(0, 32, 0), 2 * 0x1_0000);
+    assert_eq!(l.offset_3d(0, 0, 16), 64 * 64 * 16 * 4);
+    assert_eq!(l.offset_3d(32, 32, 16), 64 * 64 * 16 * 4 + 3 * 0x1_0000);
+    // Inside a block the offset is below 64 KiB.
+    assert!(l.offset_3d(31, 31, 15) < 0x1_0000);
+    // 8-byte elements: 32x16x16.
+    let l8 = thick(40, 40, 20, 64);
+    assert_eq!((l8.block_w, l8.block_h, l8.thick.as_ref().unwrap().block_d), (32, 16, 16));
+}
+
+#[test]
+fn the_thick_layout_detiles_what_it_tiled() {
+    let l = thick(40, 23, 9, 56);
+    let (w, h, d) = (40usize, 23usize, 9usize);
+    let mut tiled = vec![0u8; l.slice_size as usize];
+    for z in 0..d {
+        for y in 0..h {
+            for x in 0..w {
+                let o = l.offset_3d(x as u32, y as u32, z as u32) as usize;
+                tiled[o..o + 4].copy_from_slice(&(((z * h + y) * w + x) as u32).to_le_bytes());
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h * d * 4];
+    l.detile_volume_into(&tiled, &mut out);
+    for (i, c) in out.chunks(4).enumerate() {
+        assert_eq!(u32::from_le_bytes(c.try_into().unwrap()), i as u32);
+    }
+}
+
+
+
+
+#[test]
+fn a_fetch_reaches_the_levels_its_sampler_and_form_allow() {
+    use super::envelope::{Fetch, reach_of_fetches};
+    // The S# of the game's trilinear sampler: MIN_LOD 0, MAX_LOD 4095/256, MIP_FILTER linear, no bias.
+    let wide = [0x0800_7492, 0x00ff_f000, 0x0af0_0000, 0x4000_0000];
+    // The same with MAX_LOD 0 (word 1 bits 12 to 23 clear), and with a LOD bias of 2.0 (word 2 bits 0 to 13 = 512).
+    let base_only = [wide[0], 0, wide[2], wide[3]];
+    let biased = [wide[0], 0x00ff_f000, wide[2] | 512, wide[3]];
+    let words = |i: usize| [Some(wide), Some(base_only), Some(biased), None].get(i).copied().flatten();
+    let levels = |f: &[Fetch]| reach_of_fetches(f, words).levels(0, 5, 0);
+    // A derivative or explicit LOD through the wide sampler reaches the whole view, and through the clamped one the base level only.
+    assert_eq!(levels(&[Fetch::Sample(0)]), (0, 5));
+    assert_eq!(levels(&[Fetch::Sample(1)]), (0, 0));
+    // A `_lz` fetch asks LOD 0 plus the sampler's bias, clamped to its range.
+    assert_eq!(levels(&[Fetch::SampleLz(0)]), (0, 0));
+    assert_eq!(levels(&[Fetch::SampleLz(2)]), (2, 2));
+    // A gather is the base level; a load or an unresolved or unreadable sampler is the whole view; one of each is the union.
+    assert_eq!(levels(&[Fetch::Gather]), (0, 0));
+    assert_eq!(levels(&[Fetch::Whole]), (0, 5));
+    assert_eq!(levels(&[Fetch::Sample(3)]), (0, 5));
+    assert_eq!(levels(&[Fetch::SampleLz(0), Fetch::Gather]), (0, 0));
+    assert_eq!(levels(&[Fetch::SampleLz(0), Fetch::Whole]), (0, 5));
+    // No fetch at all says nothing: the whole view.
+    assert_eq!(levels(&[]), (0, 5));
+}
+
+
+#[test]
+fn a_fill_byte_means_one_exact_clear_value_or_a_named_refusal() {
+    let f = |fmt: vk::Format, b: u8| fill_clear_value(fmt, b);
+    // 0x00 is zero in every colour format.
+    for fmt in [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8_SNORM, vk::Format::R32_UINT, vk::Format::R32_SINT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R8G8B8A8_SRGB] {
+        assert!(f(fmt, 0).is_ok(), "{fmt:?}");
+    }
+    unsafe {
+        // 0xFF: 1.0 in UNORM and SRGB, the component maximum in UINT, -1 in SINT.
+        assert_eq!(f(vk::Format::R8G8B8A8_UNORM, 0xFF).unwrap().float32, [1.0; 4]);
+        assert_eq!(f(vk::Format::R8G8B8A8_SRGB, 0xFF).unwrap().float32, [1.0; 4]);
+        assert_eq!(f(vk::Format::R8_UINT, 0xFF).unwrap().uint32, [255; 4]);
+        assert_eq!(f(vk::Format::R16G16_UINT, 0xFF).unwrap().uint32, [65535; 4]);
+        assert_eq!(f(vk::Format::R32_UINT, 0xFF).unwrap().uint32, [u32::MAX; 4]);
+        assert_eq!(f(vk::Format::A2B10G10R10_UINT_PACK32, 0xFF).unwrap().uint32, [1023, 1023, 1023, 3]);
+        assert_eq!(f(vk::Format::R16_SINT, 0xFF).unwrap().int32, [-1; 4]);
+    }
+    // FLOAT and SNORM with 0xFF have no exact value; another byte is unproven; depth is not modelled.
+    for fmt in [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R32_SFLOAT, vk::Format::B10G11R11_UFLOAT_PACK32, vk::Format::R8G8B8A8_SNORM] {
+        assert_eq!(f(fmt, 0xFF).err().unwrap(), name::FILL_CLEAR_INEXACT, "{fmt:?}");
+    }
+    assert_eq!(f(vk::Format::R8G8B8A8_UNORM, 0x3F).err().unwrap(), name::FILL_VALUE_UNPROVEN);
+    assert_eq!(f(vk::Format::D32_SFLOAT, 0).err().unwrap(), name::FILL_FORMAT);
+}
+
+
+
+
+// ---------------------------------------------------------------------------------------------
+// A texture the GPU wrote: the texels the save tool read back, when they are native's own spec
+// ---------------------------------------------------------------------------------------------
+
+/// The arena of a replay of saved frame 0: one run of guest memory with its save holes, and the texels read back.
+struct WithTexels {
+    run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
+    texels: Vec<SavedTexels>,
+}
+
+impl Arena for WithTexels {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.run.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.run.save_hole(r)
+    }
+    fn gpu_image(&self, base: u64) -> Option<&SavedTexels> {
+        self.texels.iter().find(|t| t.base == base)
+    }
+}
+
+/// The saved image of `view_tsharp(6, ..)`'s texture: 256x256 RGBA8, 6 levels, 3 layers; every byte says its level and layer.
+fn saved_rgba(base: u64, vkformat: i32) -> SavedTexels {
+    let mut data = Vec::new();
+    for level in 0..6u32 {
+        let (w, h) = ((256u32 >> level).max(1), (256u32 >> level).max(1));
+        for layer in 0..3u32 {
+            data.extend((0..w * h * 4).map(|k| (k as u8).wrapping_add((level * 16 + layer) as u8) | 1));
+        }
+    }
+    SavedTexels { base, vkformat, width: 256, height: 256, layers: 3, depth: 1, levels: 6, data }
+}
+
+fn plan_of(s: &TextureSpec) -> Plan {
+    Plan { base: s.t.base, format: s.format, width: s.t.width, height: s.t.height, levels: s.levels, layers: s.layers, sw_mode: s.t.sw_mode, cube: false, volume: s.dim == Dim::D3, depth: s.depth, made: Made::Texture, layout: s.layout.clone(), slice_extent: slice_extent(&s.layout, &s.desc), start_hole: None, stencil_hole: false, stencil_base: 0, view: view_fill(s), dcc_saved: false, dcc_clear: None, skip_layers: 0, prt_zero: false }
+}
+
+
+
+
+#[test]
+fn a_pointer_with_bits_63_to_48_set_is_no_address() {
+    use crate::gpu::native_frame::guest::pointer_address;
+    assert_eq!(pointer_address(0x10_089a_d900).ok(), Some(0x10_089a_d900));
+    assert_eq!(pointer_address(0xFFFF_FFFF_FFFF).ok(), Some(0xFFFF_FFFF_FFFF));
+    // A V# in the pair: base 0x14_f0a0_5390 and stride 4 in bits 61:48 reads as 0x4_0014_f0a0_5390.
+    let why = pointer_address(0x4_0014_f0a0_5390).err().expect("refused");
+    assert_eq!((why.verdict, why.addr), ("pointer_bits_63_48_undefined", Some(0x4_0014_f0a0_5390)));
+    assert!(pointer_address(1 << 48).is_err() && pointer_address(u64::MAX).is_err());
+}
+
+
+
+// ---- Depth and stencil planes ----
+
+/// What the store holds of one image, as the planning rules ask.
+fn held(made: Made, format: vk::Format, written: bool) -> SurfaceFacts {
+    SurfaceFacts { made, format, width: 3840, height: 2160, levels: 1, layers: 1, sw_mode: 24, volume: false, written }
+}
+
+/// The title's depth target: D32 with stencil, 3840x2160, one layer, HTILE on, its stencil plane at 0x10c9860000.
+fn title_depth() -> TargetSpec {
+    TargetSpec {
+        base: 0x10c7880000,
+        format: vk::Format::D32_SFLOAT_S8_UINT,
+        width: 3840,
+        height: 2160,
+        layers: 1,
+        slice: 0,
+        slice_count: 1,
+        sw_mode: 24,
+        compressed: true,
+        stencil: true,
+        stencil_base: 0x10c9860000,
+        stencil_tiled: false,
+        stencil_sw_mode: 24,
+    }
+}
+
+/// A TextureSpec of a plain 2D texture of the title's size: a 32_FLOAT (the depth plane's T#) or an 8_UINT (the stencil
+/// plane's), the words the census lists for gfx #34 and #59.
+fn plane_tsharp(base: u64, fmt: u32) -> TextureSpec {
+    let mut w = [0u32; 8];
+    // w0 base 8..39, w1 base 40..47 | format 20..28 | width low 30..31, w2 width high | height | level 1, w3 dst_sel | sw_mode 24 | type 9.
+    w[0] = (base >> 8) as u32;
+    w[1] = ((base >> 40) as u32 & 0xff) | (fmt << 20) | (((3840 - 1) & 3) << 30);
+    w[2] = ((3840 - 1) >> 2) | ((2160 - 1) << 14) | (1 << 31);
+    w[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (24 << 20) | (9 << 28);
+    texture_spec(&w).unwrap()
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+fn fam(format: vk::Format, w: u32, h: u32) -> Family {
+    Family { format, width: w, height: h, volume_depth: None, levels: 1, sw_mode: 24 }
+}
+
+
+
+
+
+
+
+#[test]
+fn a_grown_image_reads_nothing_for_the_layers_a_copy_overwrites() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 0, 5, 3)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    // The arena holds no bytes of layers 0 and 1 (the old image holds them); layer 2 is proven.
+    let base = s.t.base;
+    let bytes = vec![0u8; 3 * layout.slice_size as usize];
+    let arena = OneRun { base: base + 2 * layout.slice_size, bytes: bytes[..layout.slice_size as usize].to_vec(), save_holes: Vec::new() };
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let done = upload_layers_from(2, base, 3, layout, None, true, &arena, &mut names, &mut staging, &mut regions);
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![0, 1, 2], "the copied layers count as done");
+    assert!(regions.iter().all(|r| r.layer == 2), "nothing is detiled for layers 0 and 1");
+}
+
+#[test]
+fn the_metadata_of_some_slices_is_their_share_of_the_run() {
+    // Three slices of 0x10000 bytes: a target bound to slice 2 alone owns the third run.
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 2, 1), Some((0x1000 + 0x20000, 0x1000 + 0x30000)));
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 1, 2), Some((0x1000 + 0x10000, 0x1000 + 0x30000)));
+    // The whole array, one slice, no slice, or a bytes count the slices do not divide: no part of it.
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 0, 3), None);
+    assert_eq!(slice_run(0x1000, 0x10000, 1, 0, 1), None);
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 1, 0), None);
+    assert_eq!(slice_run(0x1000, 0x30001, 3, 2, 1), None);
+    assert_eq!(slice_run(0x1000, 0x30000, 3, 3, 1), None);
+    let r = layers_range(full_range(vk::ImageAspectFlags::DEPTH, 1, 3), Some((2, 1)));
+    assert_eq!((r.base_array_layer, r.layer_count), (2, 1));
+    let r = layers_range(full_range(vk::ImageAspectFlags::DEPTH, 1, 3), None);
+    assert_eq!((r.base_array_layer, r.layer_count), (0, 3));
+}
+
+#[test]
+fn bytes_a_skipped_command_wrote_after_a_recorded_write_are_not_the_arenas() {
+    let mut s = NativeImages::new();
+    let r = GuestRange { base: 0x1000, len: 0x100 };
+    ImageStore::skipped_wrote(&mut s, r, true, &[(0x1000, 0x1100)]);
+    assert!(s.voided.covers(0x1000, 0x1100), "the recorded bytes the skipped command overwrote");
+    // A recorded write after it makes its own bytes.
+    ImageStore::memory_written(&mut s, GuestRange { base: 0x1040, len: 0x10 });
+    assert!(!s.voided.covers(0x1000, 0x1100));
+    assert!(s.voided.covers(0x1000, 0x1040) && s.voided.covers(0x1050, 0x1100));
+    // A skipped write over memory no recorded command wrote voids nothing.
+    let mut t = NativeImages::new();
+    ImageStore::skipped_wrote(&mut t, r, false, &[]);
+    assert!(!t.voided.overlaps(0x1000, 0x1100));
+}
+
+/// A run whose bytes the GPU wrote: the arena refuses to read them, and holds them at a device place.
+struct GpuWritten(crate::gpu::native_frame::issue::seam::fakes::OneRun);
+
+impl Arena for GpuWritten {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.0.locate(r)
+    }
+    fn read(&self, _r: GuestRange, _out: &mut [u8]) -> Result<(), &'static str> {
+        Err("desc_gpu_written_load")
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.0.save_hole(r)
+    }
+    fn gpu_written(&self, _r: GuestRange) -> bool {
+        true
+    }
+}
+
+
+
+
+
+
+
+
+
+mod cover_ledger {
+    use super::super::*;
+
+    const BASE: u64 = 0x11_0000_0000;
+    const E: (u32, u32) = (64, 32);
+
+    fn unproven(l: &WriteLedger, holes: bool) -> Option<(&'static str, u32)> {
+        l.unproven(BASE, 0, 0, (0, 1), holes, false)
+    }
+
+    #[test]
+    fn rectangles_prove_a_level_when_together_they_are_the_level() {
+        let mut l = WriteLedger::default();
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 64, 16), extent: E });
+        assert_eq!(unproven(&l, true), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(l.is_recorded(BASE), "a partial write is still a write that touched the level");
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Nothing);
+        assert_eq!(unproven(&l, true), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 16, 64, 32), extent: E });
+        assert_eq!(unproven(&l, true), None);
+    }
+
+    #[test]
+    fn a_surface_the_save_proves_needs_no_write_and_loses_nothing_to_a_partial_one() {
+        let mut l = WriteLedger::default();
+        assert_eq!(unproven(&l, false), None);
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 4, 4), extent: E });
+        assert_eq!(unproven(&l, false), None);
+    }
+
+    #[test]
+    fn a_refused_writer_clears_only_with_the_whole_level() {
+        let mut l = WriteLedger::default();
+        l.record_levels(BASE, 0, 0, (0, 1));
+        l.refuse_levels(BASE, 0, 0, (0, 1));
+        assert_eq!(unproven(&l, false), Some((hole::READ_BEFORE_WRITE, 0)));
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 64, 16), extent: E });
+        assert_eq!(unproven(&l, false), Some((hole::READ_BEFORE_WRITE, 0)));
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Whole);
+        assert_eq!(unproven(&l, false), None);
+    }
+
+    #[test]
+    fn the_rows_of_a_parked_image_carry_its_cover() {
+        let mut l = WriteLedger::default();
+        l.record_levels_must(BASE, 0, 0, (0, 1), &Must::Rect { rect: (0, 0, 64, 16), extent: E });
+        l.record_levels(BASE, 1, 1, (0, 1));
+        let rows = l.take_rows(BASE);
+        assert!(l.cover.is_empty() && !l.is_recorded(BASE));
+        l.put_rows(BASE, rows);
+        assert_eq!(unproven(&l, true), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+        assert!(l.level_recorded(BASE, 1, (0, 1)) && !l.level_recorded(BASE, 0, (0, 1)));
+    }
+}
+
+/// An arena with non-resident spans: `OneRun` plus the frame's PRT holes, read as the real arena reads them (zero under a span).
+struct NonRes {
+    run: crate::gpu::native_frame::issue::seam::fakes::OneRun,
+    nonres: Vec<(u64, u64)>,
+}
+
+impl Arena for NonRes {
+    fn locate(&self, r: GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        self.run.locate(r)
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)
+    }
+    fn read_texture(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.run.read(r, out)?;
+        for &(lo, hi) in &self.nonres {
+            let (lo, hi) = (lo.max(r.base), hi.min(r.base + r.len));
+            if lo < hi {
+                out[(lo - r.base) as usize..(hi - r.base) as usize].fill(0);
+            }
+        }
+        Ok(())
+    }
+    fn non_resident(&self, r: GuestRange) -> bool {
+        self.nonres.iter().any(|&(lo, hi)| lo < r.base + r.len && r.base < hi)
+    }
+    fn save_hole(&self, r: GuestRange) -> Option<&str> {
+        self.run.save_hole(r)
+    }
+}
+
+
+#[test]
+fn a_texture_with_no_non_resident_span_is_the_same_whatever_the_proof() {
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+    let s = texture_spec(&view_tsharp(6, 1, 5, 2)).unwrap();
+    let layout = s.layout.as_ref().unwrap();
+    let base = s.t.base;
+    let bytes: Vec<u8> = (0..2 * layout.slice_size as usize).map(|i| (i * 7) as u8).collect();
+    let arena = NonRes { run: OneRun { base, bytes, save_holes: Vec::new() }, nonres: Vec::new() };
+    let run = |zero: bool| {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let done = upload_layers_from(0, base, 2, layout, None, zero, &arena, &mut names, &mut staging, &mut regions);
+        (names, done, staging, regions.iter().map(|r| (r.mip, r.layer, r.buffer_offset)).collect::<Vec<_>>())
+    };
+    let (with, without) = (run(true), run(false));
+    assert!(with.0.is_empty() && with.1.len() == 2);
+    assert_eq!(with, without, "a texture with no non-resident span reads the same bytes with or without the proof");
+}
+
+

@@ -1,0 +1,450 @@
+use super::*;
+
+/// One buffer to image copy of an upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub mip: u32,
+    pub layer: u32,
+    pub buffer_offset: u64,
+    /// The mip's size in texels.
+    pub width: u32,
+    pub height: u32,
+    /// Slices the copy covers: 1, except one region of a whole volume mip (slices z-major, tightly packed).
+    pub depth: u32,
+}
+
+/// Alignment of each copy's start in the staging buffer (a multiple of every texel and block size, and of 4).
+pub(super) const STAGE_ALIGN: usize = 16;
+
+/// Detiles array slice `layer` of the resource (`slice` holds its whole mip chain, tiled) into `staging` at its
+/// end: one packed region per mip, in mip order.
+pub fn detile_slice(layout: &NativeLayout, slice: &[u8], layer: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    detile_slice_levels(layout, slice, layer, 0..layout.mips.len(), staging, regions)
+}
+
+/// [`detile_slice`] for the mips in `mips` only (a view's levels): the bytes of the other mips are never read.
+pub fn detile_slice_levels(layout: &NativeLayout, slice: &[u8], layer: u32, mips: std::ops::Range<usize>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for mip in mips {
+        let m = &layout.mips[mip];
+        let at = staging.len().next_multiple_of(STAGE_ALIGN);
+        staging.resize(at, 0);
+        let bytes = m.width as usize * m.height as usize * (1usize << layout.elem_log2);
+        staging.resize(at + bytes, 0);
+        layout.detile_mip_of_slice_into(slice, mip, layer, &mut staging[at..at + bytes]);
+        regions.push(Region { mip: mip as u32, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: 1 });
+    }
+}
+
+/// The hole pattern as compressed-format bytes (`levels` mips of each of `layers`), as one region per (mip, layer).
+pub fn compressed_hole(width: u32, height: u32, levels: u32, layers: impl IntoIterator<Item = u32>, block_bytes: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for layer in layers {
+        compressed_hole_mips(width, height, 0..levels, layer, block_bytes, staging, regions);
+    }
+}
+
+/// The hole pattern for the mips in `mips` of one layer.
+pub fn compressed_hole_mips(width: u32, height: u32, mips: impl IntoIterator<Item = u32>, layer: u32, block_bytes: u32, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for mip in mips {
+        let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+        let at = staging.len().next_multiple_of(STAGE_ALIGN);
+        staging.resize(at + w.div_ceil(4) as usize * h.div_ceil(4) as usize * block_bytes as usize, 0xFF);
+        regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h, depth: 1 });
+    }
+}
+
+/// The save hole kind a GPU-written texture's base carries; the save tool reads such an image back when it can (`gimg-<i>.bin`).
+const GPU_IMAGE_HOLE: &str = "gpu_image_contents";
+
+/// Whether the saved texels are the contents of a native image of this spec: native's own format, size and layer count, the
+/// texel size that format has, and levels that reach `last_level` (the last level the view reads). Nothing is converted.
+/// `depth` is the slice count of a 3D plan (1 for 2D, arrays and cubes): a 3D image fits only a 3D save of that depth, one
+/// layer and one level, and a 2D plan never takes a 3D save. A plan of fewer array layers than the save holds takes the first
+/// layers of it (every layer of an array has the same size, so layer `l` is the same memory whatever the layer count: the old
+/// core made one array image and a bind names a prefix of it).
+pub fn saved_texels_fit(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, last_level: u32) -> bool {
+    let bytes = old::texel_bytes(format);
+    // (A volume of several levels: each level halves the slice count, and the texels of a level are its slices one after another.)
+    let shape = depth == t.depth.max(1) && (depth <= 1 || layers == 1);
+    bytes != 0 && !old::is_depth(format) && shape && t.vkformat == format.as_raw() && (t.width, t.height) == (width, height) && (t.layers == layers || (depth <= 1 && t.layers > layers)) && t.levels > last_level && t.texel_bytes() == Some(bytes)
+}
+
+/// Copies the levels `mips` of every layer of saved texels into the staging buffer and the copy list (level `mip` of layer
+/// `layer` is one region; each region starts aligned). The caller checked `saved_texels_fit`.
+pub fn upload_saved(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    upload_saved_layers(t, mips, 0..t.layers, staging, regions)
+}
+
+/// [`upload_saved`] for the layers `layers` of the saved image only (a plan of fewer layers than the save holds, or one whose
+/// first layers are copied from an older image).
+pub fn upload_saved_layers(t: &SavedTexels, mips: std::ops::RangeInclusive<u32>, layers: std::ops::Range<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for layer in layers.start..layers.end.min(t.layers) {
+        for mip in mips.clone() {
+            let Some((off, w, h)) = t.region(mip, layer) else { continue };
+            let depth = super::savefmt::level_extent3(t.width, t.height, mip, t.depth).2;
+            // (A block-compressed record's level is `ceil(w/4) x ceil(h/4)` blocks of the format's own size: `level_len`; its region
+            // extent is the level's size in texels, which at the edge of the subresource need not be a whole number of blocks.)
+            let Some(bytes) = t.level_len(mip).map(|n| n as usize) else { continue };
+            let at = staging.len().next_multiple_of(STAGE_ALIGN);
+            staging.resize(at, 0);
+            staging.extend_from_slice(&t.data[off as usize..off as usize + bytes]);
+            regions.push(Region { mip, layer, buffer_offset: at as u64, width: w, height: h, depth });
+        }
+    }
+}
+
+/// Whether the saved texels are the 4x4 blocks of a block-compressed native image of this spec, held by the old core as the
+/// uncompressed format of the same texel size: a block of BC1 and BC4 is 64 bits and one of BC2, BC3, BC5, BC6H and BC7 is 128, and
+/// those formats are in the same format compatibility class as `R16G16B16A16_UINT` and `R32G32_UINT` (64 bits) and
+/// `R32G32B32A32_UINT` (128 bits) (Vulkan spec, "Format Compatibility Classes", the table of compatible formats; "Size-compatible
+/// block-compressed and uncompressed formats": a texel of the uncompressed image is one block, so its extent is the block extent).
+/// `vkCmdCopyBufferToImage` reads the buffer as the blocks the image's format has, tightly packed. The saved image holds one
+/// texel a block at every level: level `m` of the native image is `ceil(max(1, w >> m) / 4)` by `ceil(max(1, h >> m) / 4)` blocks.
+/// Nothing is converted: the bytes are the blocks. `last_level` is the last level the view reads.
+pub fn saved_block_fits(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32, last_level: u32) -> bool {
+    let bb = old::texel_bytes(format);
+    let same_class = matches!(t.vkformat, v if (v == vk::Format::R32G32B32A32_UINT.as_raw() && bb == 16) || ((v == vk::Format::R32G32_UINT.as_raw() || v == vk::Format::R16G16B16A16_UINT.as_raw()) && bb == 8));
+    is_compressed(format)
+        && same_class
+        && t.depth.max(1) == 1
+        && t.layers == layers
+        && t.levels > last_level
+        && t.texel_bytes() == Some(bb)
+        && (0..=last_level).all(|m| {
+            let (w, h) = ((width >> m).max(1), (height >> m).max(1));
+            super::savefmt::level_extent(t.width, t.height, m) == (w.div_ceil(4), h.div_ceil(4))
+        })
+}
+
+/// Copies the levels `mips` of every layer of saved blocks (`saved_block_fits`) into the staging buffer and the copy list: each
+/// region is the level's texel extent in the native image and the saved level's bytes (its blocks) in the buffer.
+pub fn upload_saved_blocks(t: &SavedTexels, width: u32, height: u32, mips: std::ops::RangeInclusive<u32>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) {
+    for layer in 0..t.layers {
+        for mip in mips.clone() {
+            let Some((off, bw, bh)) = t.region(mip, layer) else { continue };
+            let bytes = bw as usize * bh as usize * t.texel_bytes().unwrap_or(0) as usize;
+            let at = staging.len().next_multiple_of(STAGE_ALIGN);
+            staging.resize(at, 0);
+            staging.extend_from_slice(&t.data[off as usize..off as usize + bytes]);
+            regions.push(Region { mip, layer, buffer_offset: at as u64, width: (width >> mip).max(1), height: (height >> mip).max(1), depth: 1 });
+        }
+    }
+}
+
+/// The saved texels a new image of this spec is made from: the texels the save tool read back from the old core's image at
+/// `base` when they are this image's spec with every one of its `levels` (`saved_texels_fit` with the last level: nothing
+/// converted). A texture takes them when the save names `gpu_image_contents` at its base. A colour target takes them only
+/// when it has DCC (`color_dcc`; its DCC bytes are never decoded: the native image is plain and holds the saved values)
+/// and the save names `gpu_image_contents` or `target_contents` at its base.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn saved_whole<'a>(arena: &'a dyn Arena, made: Made, color_dcc: bool, base: u64, format: vk::Format, width: u32, height: u32, layers: u32, depth: u32, levels: u32) -> Option<&'a SavedTexels> {
+    let kind_ok = match (made, arena.save_hole_at(base)) {
+        (Made::Texture, k) => saved_kind_ok(k, &["target_contents"]),
+        (Made::Color, k) => color_dcc && saved_kind_ok(k, &["target_contents"]),
+        _ => false,
+    };
+    if !kind_ok {
+        return None;
+    }
+    arena.gpu_image_where(base, &|t| saved_texels_fit(t, format, width, height, layers, depth, levels.saturating_sub(1)))
+}
+
+/// Whether the save hole kind at a surface's base (None: no hole) leaves the saved GPU texels at that base as the surface's
+/// frame-start contents: no hole at all (the save tool read the old core's image back and names nothing missing there, as a
+/// save with one `gimg` list per frame does), the save's own `gpu_image_contents`, or one of the `also` kinds that name the
+/// same GPU-written contents for this kind of surface (`target_contents`, `target_depth`). A base the frame both binds as a colour
+/// target and reads as a texture carries two names (`target_contents` for the bind, `gpu_image_contents` for the read): the save
+/// lists them in the order its walk met them, and either one names the one image the old core's record is of, so a texture takes
+/// `target_contents` as well and the first listed does not decide. Any other kind is a real hole in
+/// the bytes (`texture_unmapped`, `cpu_rewrote_between_reads`, ...) and the texels are not taken over it.
+pub(super) fn saved_kind_ok(kind: Option<&str>, also: &[&str]) -> bool {
+    kind.is_none_or(|k| k == GPU_IMAGE_HOLE || also.contains(&k))
+}
+
+/// Whether the save names the memory at a texture's base as the contents of a GPU image (`gpu_image_contents`, or
+/// `target_contents` for a render target the GPU wrote): the guest bytes there are not what the game's GPU made (the old core
+/// renders into its own images and never into guest memory), so whether those bytes would have been DCC compressed is moot: the
+/// frame-start contents are the GPU image's, which the save holds as texels (`gpu_image`) or names as the hole it lists
+/// (`hole_name_of_save_kind`, `read_before_write`). `texture_dcc` names bytes of memory that are the game's own and carry DCC
+/// compression that native does not decode; it is not a second name for the same missing GPU contents.
+pub(super) fn gpu_produced(kind: Option<&str>) -> bool {
+    matches!(kind, Some(GPU_IMAGE_HOLE | "target_contents"))
+}
+
+/// The save hole kinds at a depth target's base that name its frame-start depth as GPU contents the save could not hold
+/// (`save.rs`: `target_depth` for the bound depth target, `gpu_image_contents` for the image the old core holds there).
+pub(super) fn depth_hole_kind(kind: Option<&str>) -> bool {
+    matches!(kind, Some(GPU_IMAGE_HOLE | "target_depth"))
+}
+
+/// Whether the saved texels are the depth plane of a native depth image of `format`, `width` x `height` and `layers`
+/// layers: the old core reads a depth surface as the colour format of its family (R32 float for D32 and D32 with stencil,
+/// R16 unorm for D16: `Images::depth_family`), one level, one slice, same extent and layer count, tightly packed at that
+/// format's texel size. The texels are the values of the depth plane; HTILE is never decoded (the old core's image is
+/// plain). Vulkan `vkCmdCopyBufferToImage` on the depth aspect of D32_SFLOAT (also in D32_SFLOAT_S8_UINT) reads 4 bytes
+/// a texel as a float and on D16_UNORM 2 bytes as a unorm, so nothing is converted. Anything else is not taken.
+pub fn saved_depth_fits(t: &SavedTexels, format: vk::Format, width: u32, height: u32, layers: u32) -> bool {
+    let (class, bytes) = match t.vkformat {
+        v if v == vk::Format::R32_SFLOAT.as_raw() => (vk::Format::R32_SFLOAT, 4),
+        v if v == vk::Format::R16_UNORM.as_raw() => (vk::Format::R16_UNORM, 2),
+        _ => return false,
+    };
+    old::Images::depth_family(class).contains(&format) && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height) == (width, height) && t.layers >= layers && t.texel_bytes() == Some(bytes)
+}
+
+/// The saved texels a new depth image is made from (see [`saved_depth_fits`]): the save names the depth contents GPU
+/// contents at the target's base and the save tool read the old core's image back at that base.
+pub(super) fn saved_depth<'a>(arena: &'a dyn Arena, base: u64, format: vk::Format, width: u32, height: u32, layers: u32) -> Option<&'a SavedTexels> {
+    if !saved_kind_ok(arena.save_hole_at(base), &["target_depth"]) {
+        return None;
+    }
+    arena.gpu_image_where(base, &|t| saved_depth_fits(t, format, width, height, layers))
+}
+
+/// The saved stencil plane a new depth image of the plan takes (`Plan::stencil_base` names it): the old core holds the stencil
+/// aspect of a depth and stencil image as the image's stencil plane, and the save tool reads it back as `R8_UINT` texels at the
+/// plane's own guest base, one level, the image's size and layers (`Images::read_back_cached`: `vkCmdCopyImageToBuffer` of the
+/// stencil aspect). `vkCmdCopyBufferToImage` on the stencil aspect of a `*_S8_UINT` format reads one byte a texel (Vulkan spec,
+/// "Buffer and Image Addressing": a stencil aspect's texel size is 1 byte), so nothing is converted. The save names the plane's
+/// contents at its base `target_stencil` or, for a save that did not, `gpu_image_contents`.
+pub(super) fn saved_stencil<'a>(arena: &'a dyn Arena, p: &Plan) -> Option<&'a SavedTexels> {
+    if p.stencil_base == 0 || !matches!(arena.save_hole_at(p.stencil_base), Some(GPU_IMAGE_HOLE | "target_stencil")) {
+        return None;
+    }
+    arena.gpu_image_where(p.stencil_base, &|t| t.vkformat == vk::Format::R8_UINT.as_raw() && t.depth.max(1) == 1 && t.levels >= 1 && (t.width, t.height, t.layers) == (p.width, p.height, p.layers) && t.texel_bytes() == Some(1))
+}
+
+/// The first contents of a texture that has a layout: a texture the GPU wrote (the save names `gpu_image_contents` at its
+/// base) takes the texels the save tool read back from the old core's image when they are this image's spec
+/// (`saved_texels_fit`: nothing converted, no hole named); else, and for every other texture, what the save proves read
+/// from the arena and detiled (`upload_layers`), the holes named, and for saved texels that are not this spec also
+/// `gpu_image_saved_spec_differs`. Returns the layers uploaded.
+pub(super) fn first_upload(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    first_upload_range(p, layout, arena, names, staging, regions).0
+}
+
+/// [`first_upload`] and the level range the saved texels filled: every level of the image when the saved image holds all
+/// its levels (the saved image is the whole chain), else the view's levels. None when nothing was taken from the save's
+/// texels.
+pub(super) fn first_upload_range(p: &Plan, layout: &NativeLayout, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> (BTreeSet<u32>, Option<(u32, u32)>) {
+    let kind = arena.save_hole_at(p.base);
+    let uint_route = arena.uint_block_route();
+    let kind_ok = match p.made {
+        Made::Texture => saved_kind_ok(kind, &["target_contents"]),
+        Made::Color => p.dcc_saved && saved_kind_ok(kind, &["target_contents"]),
+        Made::Depth => p.dcc_saved && saved_kind_ok(kind, &["target_depth"]),
+    };
+    // (The image of the spec when the save holds one at this base; else the first saved there, which the spec check below names.)
+    let spec_fits = |t: &SavedTexels| match p.made {
+        Made::Depth => saved_depth_fits(t, p.format, p.width, p.height, p.layers),
+        _ => {
+            let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
+            saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) || (uint_route && saved_block_fits(t, p.format, p.width, p.height, p.layers, last))
+        }
+    };
+    let last = p.view.as_ref().map_or(p.levels.saturating_sub(1), |v| v.last_level);
+    let first = p.view.as_ref().map_or(0, |v| v.base_level);
+    // The texels are the frame's start: a buffer write recorded over the memory since is not in them (the layers read from memory
+    // below name it).
+    let rewritten = layout.slice_size > 0 && arena.gpu_written(GuestRange { base: p.base + p.skip_layers as u64 * layout.slice_size, len: layout.slice_size * (p.layers - p.skip_layers.min(p.layers)) as u64 });
+    let saved = if kind_ok && !rewritten { arena.gpu_image_where(p.base, &spec_fits).or_else(|| arena.gpu_image(p.base)) } else { None };
+    if let Some(r) = saved.and_then(|t| upload_record(p, t, first, last, uint_route, staging, regions)) {
+        return r;
+    }
+    // Not saved as GPU contents (or not this spec): what the save proves, read from the arena and detiled.
+    let (staged, planned) = (staging.len(), regions.len());
+    let mut read_names = BTreeSet::new();
+    let done = upload_layers_from(p.skip_layers, p.base, p.layers, layout, p.view.as_ref(), p.prt_zero, arena, &mut read_names, staging, regions);
+    // The frame-start rule: a surface the device held at the frame's start whose every byte is outside the save (`arena_gap`: no
+    // layer was read, no other hole named) and for which the save holds the old core's whole image of this spec (`gimg-<i>`,
+    // the device's own contents at the hold that starts the session): the image is made from that record, the way a texture
+    // the save names `gpu_image_contents` is, whatever the kind of the surface (texture, colour or depth target, array, volume,
+    // block compressed). It reads saved files only. The record counts only while no command of an earlier frame wrote the
+    // surface (`Arena::gpu_image_where`) and no buffer write recorded since replaced it (`rewritten`); a surface with a hole of
+    // its own (`start_hole`) is not this rule's.
+    if done.is_empty() && !rewritten && p.start_hole.is_none() && !read_names.is_empty() && read_names.iter().all(|n| n == hole::ARENA_GAP) {
+        if let Some(r) = arena.gpu_image_where(p.base, &spec_fits).and_then(|t| {
+            staging.truncate(staged);
+            regions.truncate(planned);
+            upload_record(p, t, first, last, uint_route, staging, regions)
+        }) {
+            return r;
+        }
+    }
+    names.extend(read_names);
+    if saved.is_some() {
+        names.insert(name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string());
+    }
+    (done, None)
+}
+
+/// A saved record of the old core's image taken as the first contents of the plan's image: the levels and layers it holds, by the
+/// kind of the image. A depth image takes level 0 of every layer of the saved depth plane (it has one level); a block-compressed
+/// image the old core holds as its blocks (`saved_block_fits`) takes every level it has, as does any saved image: when the saved
+/// image holds all the levels the plan has, every level is uploaded, so no view of this image reads a level nothing filled, else
+/// the view's levels. Returns the layers uploaded and the level range, None when the record is not this plan's spec.
+fn upload_record(p: &Plan, t: &SavedTexels, first: u32, last: u32, uint_route: bool, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> Option<(BTreeSet<u32>, Option<(u32, u32)>)> {
+    // A depth image takes level 0 of every layer of the saved depth plane (it has one level).
+    if p.made == Made::Depth {
+        if !saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
+            return None;
+        }
+        upload_saved_layers(t, 0..=0, p.skip_layers..p.layers, staging, regions);
+        return Some(((0..p.layers).collect(), Some((0, 0))));
+    }
+    // A texture made as the depth twin of its colour format (`depth_twin`) takes the saved texels of its levels as a depth image
+    // does: the same bytes, copied through the depth aspect (`saved_depth_fits`); every level the plan has when the saved image
+    // holds them all, else the view's.
+    if p.made == Made::Texture && old::is_depth(p.format) && p.depth <= 1 && t.levels > last && saved_depth_fits(t, p.format, p.width, p.height, p.layers) {
+        let range = if t.levels >= p.levels { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved(t, range.0..=range.1, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    // A block-compressed image the old core holds as its blocks (`saved_block_fits`): every level it has, as for any saved image.
+    if uint_route && p.made == Made::Texture && saved_block_fits(t, p.format, p.width, p.height, p.layers, last) {
+        let whole = saved_block_fits(t, p.format, p.width, p.height, p.layers, p.levels.saturating_sub(1));
+        let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved_blocks(t, p.width, p.height, range.0..=range.1, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    if saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, last) {
+        let whole = saved_texels_fit(t, p.format, p.width, p.height, p.layers, p.depth, p.levels.saturating_sub(1));
+        let range = if whole { (0, p.levels.saturating_sub(1)) } else { (first, last) };
+        upload_saved_layers(t, range.0..=range.1, p.skip_layers..p.layers, staging, regions);
+        return Some(((0..p.layers).collect(), Some(range)));
+    }
+    None
+}
+
+/// The first contents of a texture's layers: what the save proves, read from the arena and detiled; the holes named.
+/// With a view interval only [lo, hi) of each layer is looked up and read, and only the view's mips are detiled
+/// (the rest of the slice buffer stays zero and is never read). Returns the layers that were uploaded.
+pub fn upload_layers(base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    upload_layers_from(0, base, layers, layout, view, true, arena, names, staging, regions)
+}
+
+/// The copies that make the layers of a LINEAR image that `done` lacks from the device's copy of their memory, when the GPU wrote
+/// bytes there (the arena refused to read them): one `vkCmdCopyBufferToImage` per layer. Vulkan, `VkBufferImageCopy`:
+/// "bufferRowLength and bufferImageHeight specify in texels a subregion of a larger two- or three-dimensional image in buffer
+/// memory"; a linear surface is rows of `pitch` elements, `slice_size` bytes a layer, so the copy of a layer reads its rows
+/// as they lie (no address swizzle in between). `bufferOffset` must be a multiple of the texel size and of 4. None unless every
+/// missing layer can be copied (an uncompressed 2D surface of one level, mapped, with no save hole in it).
+pub(super) fn linear_device_copies(arena: &dyn Arena, p: &Plan, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+    linear_copies(arena, p.base, p.layers, p.format, p.depth > 1 || p.made == Made::Depth, layout, done)
+}
+
+/// [`linear_device_copies`] on the plan's facts: `not_2d_colour` for a volume or a depth image.
+pub(super) fn linear_copies(arena: &dyn Arena, base: u64, layers: u32, format: vk::Format, not_2d_colour: bool, layout: &NativeLayout, done: &BTreeSet<u32>) -> Option<Vec<(u32, BufRef, vk::BufferImageCopy)>> {
+    if !layout.linear || layout.mips.len() != 1 || layout.thick.is_some() || is_compressed(format) || not_2d_colour {
+        return None;
+    }
+    let m = &layout.mips[0];
+    let texel = 1u64 << layout.elem_log2;
+    let mut out = Vec::new();
+    for layer in (0..layers).filter(|l| !done.contains(l)) {
+        let range = GuestRange { base: base + layer as u64 * layout.slice_size, len: layout.slice_size };
+        if arena.save_hole(range).is_some() || !arena.gpu_written(range) {
+            return None;
+        }
+        let b = arena.locate(range).ok()?;
+        if b.offset % texel != 0 || b.offset % 4 != 0 {
+            return None;
+        }
+        let copy = vk::BufferImageCopy::default()
+            .buffer_offset(b.offset)
+            .buffer_row_length(m.pitch)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: layer, layer_count: 1 })
+            .image_extent(vk::Extent3D { width: m.texel_w, height: m.texel_h, depth: 1 });
+        out.push((layer, b, copy));
+    }
+    Some(out)
+}
+
+/// One layer of an image over GPU-written memory, ready for the device detiler: its source in the arena and, for each mip of the view,
+/// the region to copy and the kernel's words.
+#[derive(Debug)]
+pub(super) struct DeviceLayer {
+    pub(super) layer: u32,
+    pub(super) src: BufRef,
+    /// The first byte of the layer the kernel may read (the view's interval; the layer's byte 0 is `lo` before `src.offset`).
+    pub(super) lo: u64,
+    pub(super) mips: Vec<(Region, [u32; 28])>,
+}
+
+/// The plan of [`DeviceLayer`] for `layer`, or the name of the reason the device rule cannot serve it: the layer's bytes (the view's
+/// interval, as the CPU path reads) are not on the device in one buffer, the layout is past the kernel's arithmetic (`device_words`), the
+/// layer's address is not a multiple of 4 (the kernel loads dwords), or a part of it is non-resident. Nothing is converted.
+pub(super) fn device_layer(arena: &dyn Arena, base: u64, layout: &NativeLayout, view: Option<&ViewFill>, layer: u32) -> Result<DeviceLayer, &'static str> {
+    let (lo, hi, mips) = match view {
+        Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
+        None => (0, layout.slice_size, 0..layout.mips.len()),
+    };
+    let range = GuestRange { base: base + layer as u64 * layout.slice_size + lo, len: hi - lo };
+    if arena.non_resident(range) {
+        return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
+    }
+    let src = arena.locate(range).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+    if src.offset.wrapping_sub(lo) % 4 != 0 {
+        return Err(name::IMAGE_GPU_WRITTEN_RANGE);
+    }
+    let mut out = Vec::new();
+    for mip in mips {
+        let m = layout.mips.get(mip).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+        let words = layout.device_words(mip, layer, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+        let depth = layout.thick.as_ref().map_or(1, |t| t.depth);
+        out.push((Region { mip: mip as u32, layer, buffer_offset: 0, width: m.texel_w, height: m.texel_h, depth }, words));
+    }
+    Ok(DeviceLayer { layer, src, lo, mips: out })
+}
+
+/// [`upload_layers`] for the layers from `first` on: the layers before it are counted done and nothing is read for them (a
+/// copy of an older image overwrites them, `NativeImages::grow`).
+#[allow(clippy::too_many_arguments)]
+pub fn upload_layers_from(first: u32, base: u64, layers: u32, layout: &NativeLayout, view: Option<&ViewFill>, prt_zero: bool, arena: &dyn Arena, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>) -> BTreeSet<u32> {
+    let mut done: BTreeSet<u32> = (0..first.min(layers)).collect();
+    let (lo, hi, mips) = match view {
+        Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
+        None => (0, layout.slice_size, 0..layout.mips.len()),
+    };
+    for layer in first..layers {
+        let start = base + layer as u64 * layout.slice_size;
+        // A hole the save names at the T#'s base (`gpu_image_contents`) lies below a view that starts above it.
+        if layer == 0 && lo > 0 {
+            if let Some(kind) = arena.save_hole_at(base) {
+                names.insert(hole_name_of_save_kind(kind));
+                continue;
+            }
+        }
+        let range = GuestRange { base: start + lo, len: hi - lo };
+        if let Some(kind) = arena.save_hole(range) {
+            names.insert(hole_name_of_save_kind(kind));
+            continue;
+        }
+        // A span the save names non-resident (a PRT aperture's unmapped memory) reads as zero only where the zero is the value of every
+        // fetch of the image (`Plan::prt_zero`); else the layer is not read and the name says why. Cost: one binary search a layer.
+        if !prt_zero && arena.non_resident(range) {
+            names.insert(name::PRT_NONRESIDENT_VALUE_UNPROVEN.to_string());
+            continue;
+        }
+        let mut bytes = vec![0u8; layout.slice_size as usize];
+        match arena.read_texture(range, &mut bytes[lo as usize..hi as usize]) {
+            Ok(()) => {
+                if let Some(thick) = &layout.thick {
+                    // A volume: one region, every slice of it (`for_game_3d`).
+                    let m = &layout.mips[0];
+                    let at = staging.len().next_multiple_of(STAGE_ALIGN);
+                    staging.resize(at + m.texel_w as usize * m.texel_h as usize * thick.depth as usize * (1usize << layout.elem_log2), 0);
+                    layout.detile_volume_into(&bytes, &mut staging[at..]);
+                    regions.push(Region { mip: 0, layer, buffer_offset: at as u64, width: m.texel_w, height: m.texel_h, depth: thick.depth });
+                } else {
+                    detile_slice_levels(layout, &bytes, layer, mips.clone(), staging, regions);
+                }
+                done.insert(layer);
+            }
+            Err(e) => {
+                names.insert(e.to_string());
+            }
+        }
+    }
+    done
+}

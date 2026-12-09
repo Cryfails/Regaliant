@@ -1,0 +1,489 @@
+use super::*;
+
+pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
+    regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
+}
+
+/// A gfx10 T# format code of the element size (`bytes`), for the layout: only the element size matters to
+/// `detile.rs` for an uncompressed surface.
+pub(super) fn layout_format(bytes: u32) -> u16 {
+    match bytes {
+        1 => 1,
+        2 => 14,
+        4 => 56,
+        8 => 64,
+        _ => 77,
+    }
+}
+
+/// What the CB or DB registers say about a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub base: u64,
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    /// The image's layers: what the registers of this target (and of the other slots on the same base) need.
+    pub layers: u32,
+    /// The view's first layer and layer count.
+    pub slice: u32,
+    pub slice_count: u32,
+    pub sw_mode: u32,
+    /// DCC (colour) or HTILE (depth) is on: the frame-start contents are metadata native does not use.
+    pub compressed: bool,
+    /// Depth only: the stencil plane is bound.
+    pub stencil: bool,
+    /// Depth only: the guest base of the stencil plane (DB_STENCIL_READ_BASE) when it is bound, else 0.
+    pub stencil_base: u64,
+    /// Depth only: HTILE is on and DB_STENCIL_INFO.TILE_STENCIL_DISABLE is 0, so the HTILE tiles carry stencil and the
+    /// plane's memory alone is not the stencil's contents.
+    pub stencil_tiled: bool,
+    /// Depth only: the swizzle mode of the stencil plane (DB_STENCIL_INFO bits 8:4, its own field), 0 without a stencil plane.
+    pub stencil_sw_mode: u32,
+}
+
+/// The slice range a CB or DB view register names: (first, last).
+pub(in crate::gpu::native_frame) fn view_slices(view: u32) -> (u32, u32) {
+    ((view & 0x7FF) | (((view >> 11) & 3) << 11), ((view >> 13) & 0x7FF) | (((view >> 30) & 3) << 11))
+}
+
+/// Colour target `slot` from CB_COLORn_*: a named refusal, or the spec. A 2D surface with a view of its first mip
+/// (a 3D surface or another mip is [`name::TARGET_VIEW`]). The image has the layers the slots on this base name.
+pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static str> {
+    if slot >= 8 {
+        return Err(name::TARGET_UNBOUND);
+    }
+    let one = |slot: u32| -> Option<(u64, u32, u32, u32, u32)> {
+        let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
+        let info = r(0x10);
+        if (info >> 2) & 0x1F == 0 {
+            return None;
+        }
+        let base = ((r(0) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
+        let (first, last) = view_slices(r(0xC));
+        Some((base, info, first, last, (ctx_reg(regs, 0x28EE0 + 4 * slot) & 0x1FFF) + 1))
+    };
+    let (base, info, first, last, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
+    // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
+    // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
+    if info & 3 != 0 {
+        return Err(name::TARGET_ENDIAN);
+    }
+    // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
+    if (info >> 8) & 7 == 6 && matches!((info >> 2) & 0x1F, 1 | 3) {
+        return Err(name::TARGET_FORMAT);
+    }
+    let format = old::cb_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3).ok_or(name::TARGET_FORMAT)?;
+    let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
+    let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let (levels, ty3d, mip) = ((a2 >> 28) + 1, (a3 >> 24) & 3 == 2, (r(0xC) >> 26) & 0xF);
+    if ty3d || levels != 1 || mip != 0 || last < first {
+        return Err(name::TARGET_VIEW);
+    }
+    // The image must hold every slice any slot on this base views.
+    let layers = (0..8).filter_map(one).filter(|o| o.0 == base).map(|o| (o.3 + 1).max(o.4)).max().unwrap_or(1).max(last + 1).max(a3_layers);
+    Ok(TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode: (a3 >> 14) & 0x1F, compressed: info & (1 << 28) != 0, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0 })
+}
+
+/// The depth (and stencil) target from DB_*: D16, D32, or D32 with the stencil plane.
+pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
+    let zinfo = ctx_reg(regs, 0x28040);
+    let sinfo = ctx_reg(regs, 0x28044);
+    let format = match (zinfo & 3, sinfo & 1) {
+        (0, 0) => return Err(name::TARGET_UNBOUND),
+        (1, 0) => vk::Format::D16_UNORM,
+        (3, 0) => vk::Format::D32_SFLOAT,
+        // DB_Z_INFO FORMAT is bits 1:0 (`DB_Z_INFO__FORMAT_MASK` 0x3, Linux gc_10_3_0_sh_mask.h); Z_32_FLOAT is 3 (Mesa
+        // gfx103.json ZFormat). Another Z format with a stencil plane has no proven Vulkan format.
+        (3, 1) => vk::Format::D32_SFLOAT_S8_UINT,
+        (_, 1) => return Err(name::TARGET_ZS_FORMAT),
+        _ => return Err(name::TARGET_FORMAT),
+    };
+    let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);
+    let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
+    let size = ctx_reg(regs, 0x2801C);
+    let view = ctx_reg(regs, 0x28008);
+    let (slice, slice_max) = view_slices(view);
+    let (levels, mip) = (((zinfo >> 16) & 0xF) + 1, (view >> 26) & 0xF);
+    if slice_max < slice || mip != 0 || levels != 1 {
+        return Err(name::TARGET_VIEW);
+    }
+    Ok(TargetSpec {
+        base,
+        format,
+        width: (size & 0x3FFF) + 1,
+        height: ((size >> 16) & 0x3FFF) + 1,
+        layers: slice_max + 1,
+        slice,
+        slice_count: slice_max - slice + 1,
+        // DB_Z_INFO bits 8:4: the swizzle mode (gfx10 layout).
+        sw_mode: (zinfo >> 4) & 0x1F,
+        compressed: zinfo & (1 << 29) != 0,
+        stencil: sinfo & 1 != 0,
+        stencil_base: if sinfo & 1 != 0 { stencil_base } else { 0 },
+        // DB_STENCIL_INFO bit 29, TILE_STENCIL_DISABLE (the bit `htile_bind` reads).
+        stencil_tiled: zinfo & (1 << 29) != 0 && sinfo & (1 << 29) == 0,
+        // DB_STENCIL_INFO bits 8:4: the stencil plane's own swizzle mode (Mesa gfx103.json DB_STENCIL_INFO.SW_MODE).
+        stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
+    })
+}
+
+/// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of
+/// it asks for (`metaclear.rs`).
+pub(super) struct MetaBind {
+    /// The metadata's guest base and byte size (or why the size is not proven).
+    pub(super) base: u64,
+    pub(super) size: Result<u64, &'static str>,
+    /// The PIPE_ALIGNED bit the size rule was asked with (for the frame's text when it refuses).
+    pub(super) pipe_aligned: bool,
+    pub(super) kind: MetaKind,
+}
+
+impl MetaBind {
+    /// The metadata bytes a write through the target can change: the metadata's own extent, or from its base on as far as any
+    /// fill goes when its size is not proven. One rule for a target that binds (`meta_clear`) and one that was only noted from
+    /// its registers (`ImageStore::unrun_target_write`).
+    pub(super) fn void_range(&self) -> (u64, u64) {
+        (self.base, self.size.map_or(u64::MAX, |size| self.base.saturating_add(size)))
+    }
+}
+
+pub(super) enum MetaKind {
+    Dcc {
+        comp_swap: u32,
+        /// CB_COLORn_CLEAR_WORD0/1.
+        words: [u32; 2],
+        /// Another colour slot of the same draw sits on the same DCC base with another image.
+        shared: bool,
+    },
+    Htile {
+        /// DB_DEPTH_CLEAR (an f32's bits) and DB_STENCIL_CLEAR.
+        depth_bits: u32,
+        stencil_clear: u32,
+        /// DB_STENCIL_INFO.TILE_STENCIL_DISABLE.
+        tile_stencil_disabled: bool,
+    },
+}
+
+/// Colour slot `slot`'s DCC base (CB_COLORn_DCC_BASE and its high bits, Mesa gfx103.json).
+fn color_dcc_base(regs: &Regs, slot: u32) -> u64 {
+    ((ctx_reg(regs, 0x28C94 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28EA0 + 4 * slot) as u64 & 0xFF) << 40)
+}
+
+/// The HTILE base (DB_HTILE_DATA_BASE and its high bits, Mesa gfx103.json).
+fn htile_base(regs: &Regs) -> u64 {
+    ((ctx_reg(regs, 0x28014) as u64) << 8) | ((ctx_reg(regs, 0x28078) as u64 & 0xFF) << 40)
+}
+
+/// The DCC metadata range a draw's write through colour slot `slot` can change, None when the slot binds no target or its
+/// target has no DCC (CB_COLORn_INFO FORMAT 0 is no target; COMPRESSION, bit 28, is the DCC). The same range a target
+/// that binds voids (`MetaBind::void_range`); a target whose spec the registers do not prove (`color_target_spec` refuses)
+/// cannot give its metadata size, so the range runs from its DCC base on as far as any fill goes. Cost: a few register
+/// reads, only when a fill is pending.
+pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
+    let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
+    if (info >> 2) & 0x1F == 0 || info & (1 << 28) == 0 {
+        return None;
+    }
+    Some(match color_target_spec(regs, slot) {
+        Ok(t) => dcc_bind(regs, slot, &t).void_range(),
+        Err(_) => (color_dcc_base(regs, slot), u64::MAX),
+    })
+}
+
+/// The HTILE range a draw's write through the depth and stencil target can change, None when the target has no HTILE
+/// (DB_Z_INFO TILE_SURFACE_ENABLE, bit 29). As `color_meta_write_void`, a target whose spec the registers do not prove voids
+/// from its HTILE base on.
+pub fn depth_meta_write_void(regs: &Regs) -> Option<(u64, u64)> {
+    if ctx_reg(regs, 0x28040) & (1 << 29) == 0 {
+        return None;
+    }
+    Some(match depth_target_spec(regs) {
+        Ok(t) => htile_bind(regs, &t).void_range(),
+        Err(_) => (htile_base(regs), u64::MAX),
+    })
+}
+
+/// Colour slot `slot`'s DCC (CB_COLORn_DCC_BASE and its high bits, CB_COLORn_ATTRIB3's DCC_PIPE_ALIGNED, META_LINEAR and
+/// RESOURCE_TYPE; Mesa gfx103.json).
+pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
+    let dcc_base = |s: u32| color_dcc_base(regs, s);
+    let base = dcc_base(slot);
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
+    let bytes = old::texel_bytes(t.format).min(16);
+    let pipe_aligned = a3 & (1 << 30) != 0;
+    let size = metaclear::dcc_size(t.width, t.height, t.layers, bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0);
+    let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
+    let shared = (0..8).filter(|&o| o != slot).any(|o| {
+        let oi = ctx_reg(regs, 0x28C70 + 0x3C * o);
+        (oi >> 2) & 0x1F != 0 && oi & (1 << 28) != 0 && dcc_base(o) == base && image_base(o) != t.base
+    });
+    let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];
+    MetaBind { base, size, pipe_aligned, kind: MetaKind::Dcc { comp_swap: (info >> 11) & 3, words, shared } }
+}
+
+/// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,
+/// DB_STENCIL_CLEAR, DB_STENCIL_INFO.TILE_STENCIL_DISABLE; Mesa gfx103.json).
+pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
+    let base = htile_base(regs);
+    // DB_HTILE_SURFACE (0x28ABC) bit 18, PIPE_ALIGNED.
+    let pipe_aligned = ctx_reg(regs, 0x28ABC) & (1 << 18) != 0;
+    let size = metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned);
+    MetaBind {
+        base,
+        size,
+        pipe_aligned,
+        kind: MetaKind::Htile { depth_bits: ctx_reg(regs, 0x2802C), stencil_clear: ctx_reg(regs, 0x28028), tile_stencil_disabled: ctx_reg(regs, 0x28044) & (1 << 29) != 0 },
+    }
+}
+
+/// The surface description a target's layout is made from (the one `NativeImages::target` uses).
+fn target_desc(t: &TargetSpec, depth: bool) -> SurfaceDesc {
+    let bytes = old::texel_bytes(t.format).min(if depth { 4 } else { 16 });
+    SurfaceDesc { sw_mode: t.sw_mode, format: layout_format(bytes), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None }
+}
+
+/// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
+/// permutes addresses inside the selected block and leaves the extent unchanged. An unknown layout names its refusal.
+pub fn extent_bytes(desc: &SurfaceDesc) -> Result<u64, &'static str> {
+    let one = SurfaceDesc { slices: 1, ..*desc };
+    let layout = NativeLayout::for_game(&one).map_err(|r| r.name())?;
+    layout.slice_size.checked_mul(u64::from(desc.slices.max(1))).ok_or("extent_overflow")
+}
+
+/// The bytes of one array slice of a surface whose layout refused as `detile_slice_xor_unmodeled`, and only then. The
+/// fallback accepts the extent of a proven one-slice layout of the same description. Other refusals leave the extent unknown.
+pub(super) fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &SurfaceDesc) -> Option<u64> {
+    match layout {
+        Err(Refusal::SliceXorUnmodeled) => NativeLayout::for_game(&SurfaceDesc { slices: 1, ..*desc }).ok().map(|l| l.slice_size),
+        _ => None,
+    }
+}
+
+/// The guest memory a target covers, or the name of why its extent is not known.
+pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
+    Ok(super::compute::GuestRange { base: t.base, len: extent_bytes(&target_desc(t, depth))? })
+}
+
+/// The guest memory of a depth target's stencil plane (one byte a texel, DB_STENCIL_INFO's own swizzle mode, bits 8:4
+/// like DB_Z_INFO's), or why its extent is not known.
+pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::compute::GuestRange, &'static str> {
+    let desc = SurfaceDesc { sw_mode: (sinfo >> 4) & 0x1F, format: layout_format(1), width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None };
+    Ok(super::compute::GuestRange { base, len: extent_bytes(&desc)? })
+}
+
+impl NativeImages {
+    pub(super) fn remember(&mut self, s: Surface, written: bool) -> Surface {
+        if let Some(e) = self.surfaces.get_mut(&s.base) {
+            if written {
+                // Fetched for writing: not yet a write (`mark_written` is, once the work is recorded).
+                if self.ledger.cmd != Unrun::NO_CMD {
+                    e.bound_writer = Some((self.frame_no, self.ledger.cmd));
+                }
+                self.ledger.attempt(s.base);
+            }
+            if written || e.last.is_none() {
+                e.last = Some(s);
+            }
+        }
+        s
+    }
+
+    pub(super) fn target(&mut self, io: &mut Io<'_>, t: TargetSpec, made: Made, meta: Option<MetaBind>, stencil: Option<GuestRange>) -> Result<Surface, &'static str> {
+        let depth = made == Made::Depth;
+        // A bind of another format or size over memory an image of this base holds: a native engine's own image of the shape.
+        // The planes of a depth target are the memory an earlier read or write made a colour image of (R32 over the depth
+        // plane, R8 over the stencil plane): the depth image replaces each (see `holds_depth_plane`, `holds_stencil_plane`).
+        // An image only reads made is the save's own and the depth image is made from the save; a written one hands its
+        // bytes over (`import_plane`, recorded after the depth image exists). The depth image has as many layers as the
+        // larger of the read's and the target's. Any other held image of another shape is parked below by `reshape`.
+        let mut layers = t.layers;
+        let mut planes: Vec<(u64, PlaneOf, Entry)> = Vec::new();
+        if depth {
+            // An image of an earlier frame meets this frame's save first (`touch`): it may be replaced by a fresh one.
+            if self.facts(t.base).is_some_and(|f| holds_depth_plane(&f, &t)) {
+                self.touch(io, t.base, true, false);
+            }
+            if let Some(f) = self.facts(t.base).filter(|f| holds_depth_plane(f, &t)) {
+                if self.surfaces.get(&t.base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
+                    return Err(name::SURFACE_ALIAS);
+                }
+                layers = layers.max(f.layers);
+                if let Some(old) = self.take_surface(t.base) {
+                    planes.push((t.base, PlaneOf::Depth, old));
+                }
+            }
+        }
+        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode };
+        // The planes the bind covers were taken above. A bind of a depth-and-stencil format is a shape like any other here
+        // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
+        // another shape stays with the checks below, which refuse it by name.
+        let unproven = match self.reshape(t.base, &AskedShape { family, stencil: false, plane_of_held: false, write: true }) {
+            Ok(u) => u,
+            Err(e) => return Err(self.put_back_planes(planes, e)),
+        };
+        // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
+        // of a later frame keeps it as it keeps any other image of the spec.
+        let same = self.surfaces.get(&t.base).is_some_and(|e| family_of(e) == family && (e.layers >= t.layers || e.made == made));
+        // An image of an earlier frame this frame meets for the first time: a whole-plane fill of its stencil plane that came
+        // before this bind (a fill after it clears the image in `memory_filled`).
+        let first_use = self.surfaces.get(&t.base).is_some_and(|e| e.touched != self.frame_no);
+        self.touch(io, t.base, same, t.compressed);
+        if depth && t.stencil_base != 0 && t.stencil_base != t.base && self.stencil_of.get(&t.stencil_base) != Some(&t.base) {
+            if self.facts(t.stencil_base).is_some_and(|f| holds_stencil_plane(&f, &t)) {
+                self.touch(io, t.stencil_base, true, false);
+            }
+            match self.facts(t.stencil_base) {
+                Some(f) if holds_stencil_plane(&f, &t) => {
+                    if self.surfaces.get(&t.stencil_base).is_some_and(|e| e.bound_writer == Some((self.frame_no, self.ledger.cmd))) {
+                        return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
+                    }
+                    if let Some(old) = self.take_surface(t.stencil_base) {
+                        planes.push((t.stencil_base, PlaneOf::Stencil, old));
+                    }
+                }
+                Some(_) => return Err(self.put_back_planes(planes, name::SURFACE_ALIAS)),
+                None => {}
+            }
+        }
+        if let Some(e) = self.surfaces.get(&t.base) {
+            // The same base, format, size and level count with more layers than the image has: the image grows. A texture's
+            // image does not (its layers are what its T# named); anything else is a real reinterpretation.
+            if family_of(e) != family || (e.layers < t.layers && e.made != made) {
+                return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
+            }
+            if e.layers < t.layers {
+                if let Err(why) = self.grow(io, t.base, t.layers) {
+                    return Err(self.put_back_planes(planes, why));
+                }
+            }
+            let e = self.surfaces.get_mut(&t.base).expect("target image exists after growth");
+            let mut stencil_changed = false;
+            if depth && t.stencil {
+                let plane = stencil.filter(|_| e.layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).map(|r| (r.base, r.len));
+                if e.stencil != plane || e.stencil_tiled != t.stencil_tiled {
+                    stencil_changed = true;
+                    e.stencil = plane;
+                    e.stencil_tiled = t.stencil_tiled;
+                    e.stencil_sw_mode = t.stencil_sw_mode;
+                    e.stencil_fill = None;
+                    e.stencil_absorbed = false;
+                    e.stencil_hole = true;
+                    e.created_holes = true;
+                    if !e.pending.iter().any(|n| n == name::TARGET_STENCIL) {
+                        e.pending.push(name::TARGET_STENCIL.to_string());
+                    }
+                }
+            }
+            // An image of an earlier frame this bind meets first, after a whole-plane fill of its stencil plane: the stencil
+            // aspect is made the fill's byte.
+            if (first_use || stencil_changed) && self.surfaces[&t.base].layers == t.layers {
+                if let Some(b) = stencil.filter(|_| depth && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled)) {
+                    self.clear_stencil_plane(io, t.base, b);
+                }
+            }
+        } else {
+            let desc = target_desc(&TargetSpec { layers, ..t }, depth);
+            let layout = NativeLayout::for_game(&desc);
+            // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
+            // after the image is made, so the plane is no hole.
+            let plane_fill = stencil.filter(|_| depth && layers == t.layers && t.stencil_base != 0 && t.stencil_base != t.base).and_then(|r| stencil_plane_fill(&self.fills, (t.stencil_base, r.len), t.stencil_tiled));
+            let slice_extent = slice_extent(&layout, &desc);
+            // A colour target with DCC whose old-core image the save holds whole: the native image is plain and takes
+            // the saved values; no DCC byte is decoded. Else the DCC start hole stays. A recorded one-byte fill over its
+            // memory keeps the hole too: the fill wrote the data bytes, not the DCC keys, so neither it nor the save is proven.
+            // A depth target takes the saved depth plane of the old core's image the same way, with or without HTILE
+            // (`saved_depth`): HTILE is never decoded, and a metadata fill of this frame is read after the image is made.
+            let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * layers as u64).is_none());
+            let dcc_saved = no_fill && if depth { saved_depth(io.arena, t.base, t.format, t.width, t.height, layers).is_some() } else { saved_whole(io.arena, made, true, t.base, t.format, t.width, t.height, layers, 1, 1).is_some() };
+            // Replay text only (`--run-all`): the live game builds no line.
+            if self.stand.on && t.compressed && !dcc_saved && self.target_lines.len() < 96 {
+                let why = self.target_meta_why(io.arena, &t, depth, layers, no_fill);
+                self.target_lines.push(why);
+            }
+            let plan = Plan {
+                base: t.base,
+                format: t.format,
+                width: t.width,
+                height: t.height,
+                levels: 1,
+                layers,
+                sw_mode: t.sw_mode,
+                cube: false,
+                volume: false,
+                depth: 1,
+                made,
+                layout,
+                slice_extent,
+                start_hole: (t.compressed && !dcc_saved).then_some(if depth { name::TARGET_HTILE } else { name::TARGET_DCC }),
+                stencil_hole: depth && t.stencil && plane_fill.is_none(),
+                stencil_base: if depth && t.stencil && plane_fill.is_none() { t.stencil_base } else { 0 },
+                view: None,
+                dcc_saved,
+                dcc_clear: None,
+                skip_layers: 0,
+                prt_zero: false,
+            };
+            // The rows the ledger kept for the imported depth plane (what the read image's writers did) outlive the new image's
+            // own creation records, as `grow` keeps them.
+            let kept = planes.iter().find(|p| p.1 == PlaneOf::Depth && self.wrote(p.0, &p.2)).map(|p| self.keep_rows(t.base, p.2.layers));
+            if let Err(why) = self.create_reshaped(io, plan, unproven) {
+                return Err(self.put_back_planes(planes, why));
+            }
+            if let Some(kept) = kept {
+                self.restore_rows(t.base, kept);
+            }
+            if let Some(b) = plane_fill {
+                self.clear_stencil_plane(io, t.base, b);
+            }
+        }
+        self.import_planes(io, &t, planes)?;
+        // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
+        if let (true, Some(r)) = (depth && t.stencil_base != 0 && t.stencil_base != t.base, stencil) {
+            self.stencil_of.insert(t.stencil_base, t.base);
+            if let Some(e) = self.surfaces.get_mut(&t.base) {
+                if e.layers == t.layers {
+                    e.stencil = Some((t.stencil_base, r.len));
+                }
+                e.stencil_tiled = t.stencil_tiled;
+                e.stencil_sw_mode = t.stencil_sw_mode;
+            }
+        }
+        if let Some(m) = meta {
+            self.meta_clear(io, &t, m);
+        }
+        let aspect = self.surfaces[&t.base].aspect;
+        let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
+        let view = self.view(
+            t.base,
+            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
+        )?;
+        let image = self.surfaces[&t.base].image;
+        Ok(self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true))
+    }
+
+    /// The frame's line for a target whose DCC or HTILE start hole stays: which condition of the whole-record rule failed (a
+    /// fill over its memory, the save's hole kind at its base, the saved image records at the base and their specs). Once per
+    /// target image made; text only.
+    fn target_meta_why(&self, arena: &dyn Arena, t: &TargetSpec, depth: bool, layers: u32, no_fill: bool) -> String {
+        let records = arena.gpu_image_where(t.base, &|_| true).map_or_else(|| "none".to_string(), |s| format!("{} {}x{} x{} lv{} texel {:?}", s.vkformat, s.width, s.height, s.layers, s.levels, s.texel_bytes()));
+        let fits = if depth { arena.gpu_image_where(t.base, &|s| saved_depth_fits(s, t.format, t.width, t.height, layers)).is_some() } else { arena.gpu_image_where(t.base, &|s| saved_texels_fit(s, t.format, t.width, t.height, layers, 1, 0)).is_some() };
+        format!(
+            "target {:#x} {} {:?} {}x{} x{} sw {}: {} start hole stays: fill over its memory {}, save hole kind {:?}, saved record [{}], record fits {}",
+            t.base,
+            if depth { "depth" } else { "colour" },
+            t.format,
+            t.width,
+            t.height,
+            layers,
+            t.sw_mode,
+            if depth { "htile" } else { "dcc" },
+            !no_fill,
+            arena.save_hole_at(t.base),
+            records,
+            fits
+        )
+    }
+}

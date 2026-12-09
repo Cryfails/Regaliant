@@ -1,0 +1,450 @@
+use super::*;
+
+impl NativeImages {
+    /// Makes the image and fills it: clear and upload recorded through `io.rec`, holes named through `io.holes`.
+    pub(super) fn create(&mut self, io: &mut Io<'_>, p: Plan) -> Result<(), &'static str> {
+        let (entry, cleared, _) = self.build(io, &p, true)?;
+        // `--compare-gimg` only (the recorder's default does nothing): the frame-start contents, before any command writes the image.
+        if !entry.volume {
+            io.rec.frame_start_snapshot(p.base, entry.image, entry.format, entry.aspect, entry.width, entry.height, entry.levels, entry.layers);
+        }
+        self.surf_insert(p.base, entry);
+        if cleared {
+            // A clear of the whole surface wrote every level: the one per-level ledger records them all.
+            self.ledger.record_levels(p.base, 0, p.levels.saturating_sub(1), (0, p.layers));
+        }
+        self.link_overlaps(p.base);
+        Ok(())
+    }
+
+    /// [`NativeImages::create`] without taking the surface into the store: the entry, whether a recorded fill made it by a
+    /// clear, and (with `name_holes` false: a `--run-all` stand-in's image) the names of the holes it was made with, which the
+    /// caller notes as reasons of its command instead of naming them as holes of the frame.
+    pub(super) fn build(&mut self, io: &mut Io<'_>, p: &Plan, name_holes: bool) -> Result<(Entry, bool, Vec<String>), &'static str> {
+        let c = ctx();
+        let store_only = std::mem::take(&mut self.store_only_maker);
+        let depth = old::is_depth(p.format);
+        let aspect = old::aspects(p.format);
+        let usage = if p.volume { Self::usage_of(p.format, depth) & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { Self::usage_of(p.format, depth) };
+        // `CUBE_COMPATIBLE` is asked for only where the device supports the format and usage with it. A cube T# that cannot have
+        // it is refused by name; a square array that only could be read as a cube is made without it, and a cube view of it is
+        // refused by the same name (`view_in`).
+        let cube_ok = cube_compatible(&p) && self.cube_supported(p.format, usage, &p);
+        if p.cube && !cube_ok {
+            return Err(name::IMAGE_CUBE_UNSUPPORTED);
+        }
+        let ci = vk::ImageCreateInfo::default()
+            .flags(if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() })
+            .image_type(if p.volume { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
+            .format(p.format)
+            .extent(vk::Extent3D { width: p.width, height: p.height, depth: p.depth })
+            .mip_levels(p.levels)
+            .array_layers(p.layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { c.device.create_image(&ci, None) }.map_err(|e| {
+            crate::warn!("native images: vkCreateImage {:?} {}x{} lv{} x{}: {e}", p.format, p.width, p.height, p.levels, p.layers);
+            name::IMAGE_CREATE
+        })?;
+        let memory = match c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+            Ok(m) => m,
+            Err(e) => {
+                crate::warn!("native images: image memory: {e}");
+                unsafe { c.device.destroy_image(image, None) };
+                return Err(name::IMAGE_CREATE);
+            }
+        };
+        if let Err(e) = unsafe { c.device.bind_image_memory(image, memory, 0) } {
+            crate::warn!("native images: bind image memory: {e}");
+            unsafe {
+                c.device.destroy_image(image, None);
+                c.device.free_memory(memory, None);
+            }
+            return Err(name::IMAGE_CREATE);
+        }
+        let (range, slice) = match &p.layout {
+            Ok(l) => (Some((p.base, l.slice_size * p.layers as u64)), Some(l.slice_size)),
+            Err(_) => (None, None),
+        };
+        // The extent of a layout that refused only as `detile_slice_xor_unmodeled`: enough to say whether one byte fills
+        // the whole surface, since a surface whose every byte is one value reads the same under any address order.
+        let free = p.slice_extent.map(|sz| ((p.base, sz * p.layers as u64), sz));
+        // Memory a recorded dispatch filled with one byte over the surface's whole extent: the clear value that byte
+        // means in the format, recorded instead of an upload (nothing of the save or the hole pattern is in it).
+        let fill_byte = match range.or(free.map(|f| f.0)) {
+            Some((base, len)) if p.start_hole.is_none() && p.dcc_clear.is_none() => match (p.skip_layers, slice) {
+                (0, _) => self.fill_over(base, base + len),
+                (n, Some(sl)) if (n as u64) * sl < len => self.fill_over(base + n as u64 * sl, base + len),
+                _ => None,
+            },
+            _ => None,
+        };
+        let filled_with = if p.dcc_clear.is_some() { p.dcc_clear } else { match fill_byte.map(|b| (b, fill_clear_value(p.format, b))) {
+            Some((b, Ok(v))) => {
+                self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made by a clear", p.base, p.format));
+                Some(v)
+            }
+            Some((b, Err(why))) => {
+                self.fill_line(format!("fill byte {b:#04x}: surface {:#x} {:?} made from the save, not cleared ({why})", p.base, p.format));
+                None
+            }
+            None => None,
+        } };
+        let names = match filled_with {
+            Some(value) => {
+                io.rec.image_use(image, aspect, Use::TransferDst);
+                let cmd = io.rec.cmd();
+                let mut range = full_range(aspect, p.levels, p.layers);
+                if p.dcc_clear.is_none() && p.skip_layers > 0 {
+                    // The layers a copy overwrites after this are not cleared.
+                    range.base_array_layer = p.skip_layers;
+                    range.layer_count = p.layers - p.skip_layers;
+                }
+                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                Ok((Vec::new(), None))
+            }
+            None => {
+                let arena: &dyn Arena = io.arena;
+                let stencil = if depth && p.stencil_hole { saved_stencil(arena, p) } else { None };
+                self.fill(io, image, p, aspect, depth, stencil)
+            }
+        };
+        let (names, uploaded) = match names {
+            Ok(n) => n,
+            Err(e) => {
+                unsafe {
+                    c.device.destroy_image(image, None);
+                    c.device.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        // The stencil plane came from the save's texels (`saved_stencil`): it is no hole.
+        let stencil_taken = depth && p.stencil_hole && !names.iter().any(|n| n == name::TARGET_STENCIL);
+        // A surface a recorded fill made by a clear is whole; else the upload's interval (the ledger proves the rest).
+        let filled = if filled_with.is_some() {
+            (0, p.levels.saturating_sub(1))
+        } else if let Some(all) = uploaded.filter(|_| names.is_empty()) {
+            // The saved image was the whole chain: every level it holds was uploaded.
+            all
+        } else {
+            filled_interval(p.view.as_ref().map(|v| (v.base_level, v.last_level)), p.layout.is_ok(), p.start_hole.is_some(), !names.is_empty(), p.levels)
+        };
+        // Made whole from the GPU texels the save holds (`first_upload_range` took them: a depth image's plane is another rule).
+        let saved_gpu = p.made != Made::Depth && uploaded.is_some() && filled_with.is_none() && p.start_hole.is_none() && names.is_empty();
+        // The texels are the session's start, and a command of an earlier frame that did not run may have written the surface since:
+        // what it holds is the save's texels where nothing wrote it, so it is made as the save's, and named `carry_incomplete`.
+        let had_holes = !names.is_empty();
+        let carry_dirty = uploaded.is_some() && filled_with.is_none() && p.start_hole.is_none() && !had_holes && match &p.layout {
+            Ok(l) => io.arena.gpu_image_dirty(GuestRange { base: p.base, len: l.slice_size.saturating_mul(p.layers as u64) }),
+            Err(_) => false,
+        };
+        let mut named_any = false;
+        let mut unnamed: Vec<String> = Vec::new();
+        let mut deferred: Vec<String> = Vec::new();
+        let pending = if p.made == Made::Texture {
+            // A texture is made by its first read: its holes are named now. The holes of the old bytes of an image a store-only view
+            // makes are named by the first read that reaches what no recorded write covers (`defer_start_holes`); the ledger names
+            // `read_before_write` for such a read from the creation on, as it did when the hole was named here.
+            named_any = !names.is_empty();
+            let read_before_write = names.iter().any(|n| n == hole::READ_BEFORE_WRITE);
+            if name_holes {
+                let layout_name = p.layout.as_ref().err().map(|r| r.name());
+                let (now, held) = defer_start_holes(names, store_only, layout_name);
+                deferred = held;
+                if read_before_write {
+                    self.ledger.named.insert(p.base);
+                }
+                for n in now {
+                    io.holes.hole(Hole { name: n, addr: p.base, at: None, area: Some(Area { surface: p.base, x: 0, y: 0, w: p.width, h: p.height }), detail: None });
+                }
+            } else {
+                unnamed = defer_dcc_hole(names, store_only);
+            }
+            Vec::new()
+        } else if carry_dirty {
+            vec![name::CARRY_INCOMPLETE.to_string()]
+        } else {
+            names
+        };
+        let created_holes = if p.made == Made::Texture { named_any } else { had_holes };
+        Ok((
+            Entry {
+                image,
+                memory,
+                format: p.format,
+                width: p.width,
+                height: p.height,
+                levels: p.levels,
+                layers: p.layers,
+                sw_mode: p.sw_mode,
+                depth: p.depth,
+                volume: p.volume,
+                aspect,
+                made: p.made,
+                views: HashMap::new(),
+                last: None,
+                bound_writer: None,
+                pending,
+                deferred,
+                filled,
+                metadata: p.start_hole.is_some(),
+                touched: self.frame_no,
+                native_made: false,
+                cube_ok,
+                created_holes,
+                alias_holes: AliasHoles::default(),
+                prior_shape_wrote: false,
+                stale: false,
+                incomplete: carry_dirty,
+                saved_gpu,
+                range: range.or(free.filter(|_| filled_with.is_some()).map(|f| f.0)),
+                slice: slice.or(free.filter(|_| filled_with.is_some()).map(|f| f.1)),
+                slice_extent: p.slice_extent,
+                stencil: None,
+                layout: p.layout.clone(),
+                stencil_hole: p.stencil_hole && !stencil_taken,
+                stencil_fill: None,
+                stencil_absorbed: false,
+                stencil_tiled: false,
+                stencil_sw_mode: 0,
+            },
+            filled_with.is_some(),
+            unnamed,
+        ))
+    }
+
+    /// Names the deferred frame-start holes of the texture at `image` (made by a store-only view, `defer_start_holes`) once, when
+    /// a read of the levels `lo..=hi` and `layers` (through `key`) reaches a (level, layer) the ledger finds unproven: nothing
+    /// that ran wrote it and a refused or skipped writer or the hole pattern is what it holds. A read of what a recorded write
+    /// covers names nothing. Cost: nothing for an image with no deferred holes; for one, a ledger lookup per level and layer
+    /// of the read, once per bind of a read of it.
+    pub(super) fn name_deferred_holes(&mut self, io: &mut Io<'_>, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let Some((names, w, h)) = self.take_deferred_holes(image, key, lo, hi, layers) else { return };
+        for n in names {
+            io.holes.hole(Hole { name: n, addr: image, at: None, area: Some(Area { surface: image, x: 0, y: 0, w, h }), detail: None });
+        }
+    }
+
+    /// The deferred holes `name_deferred_holes` names (taken: each is named once) and the image's size, or None when the read
+    /// reaches only what the ledger proves or the image has none.
+    pub(super) fn take_deferred_holes(&mut self, image: u64, key: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Option<(Vec<String>, u32, u32)> {
+        let e = self.surfaces.get(&image)?;
+        if e.deferred.is_empty() || self.ledger.unproven_of(image, key, lo, hi, layers, e.holes(), e.incomplete).is_none() {
+            return None;
+        }
+        let e = self.surfaces.get_mut(&image)?;
+        Some((std::mem::take(&mut e.deferred), e.width, e.height))
+    }
+
+    /// The first contents of a new image: the proven bytes of each layer detiled, the hole pattern under everything
+    /// that is not proven, the holes named.
+    pub(super) fn fill(&mut self, io: &mut Io<'_>, image: vk::Image, p: &Plan, aspect: vk::ImageAspectFlags, depth: bool, stencil: Option<&SavedTexels>) -> Result<(Vec<String>, Option<(u32, u32)>), &'static str> {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        let (mut staging, mut regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        let mut done: BTreeSet<u32> = BTreeSet::new();
+        let mut uploaded: Option<(u32, u32)> = None;
+        let mut device_copies: Vec<(BufRef, vk::BufferImageCopy)> = Vec::new();
+        let mut device_stage: Option<(vk::Buffer, Vec<Region>)> = None;
+        match (&p.start_hole, &p.layout) {
+            (Some(n), _) => {
+                names.insert(n.to_string());
+            }
+            (None, Err(r)) => {
+                names.insert(r.name().to_string());
+            }
+            (None, Ok(layout)) if self.voided_over(io.arena, p.base, layout.slice_size.saturating_mul(p.layers as u64)) => {
+                // Every byte a recorded command wrote here a skipped command wrote after it: nothing the arena holds is the contents.
+                names.insert(hole::READ_BEFORE_WRITE.to_string());
+            }
+            (None, Ok(layout)) => {
+                (done, uploaded) = first_upload_range(p, layout, io.arena, &mut names, &mut staging, &mut regions);
+                // The zero the upload kept under a non-resident span: later uses of this image answer for it (`prt_zero_filled`).
+                let whole = GuestRange { base: p.base, len: layout.slice_size.saturating_mul(p.layers as u64) };
+                if p.prt_zero && !done.is_empty() && io.arena.non_resident(whole) {
+                    self.prt_zero_filled.insert(p.base);
+                } else {
+                    self.prt_zero_filled.remove(&p.base);
+                }
+                // Bytes the GPU wrote of a LINEAR surface are the image's rows as they stand: they go from the device's copy of
+                // the memory into the image (`vkCmdCopyBufferToImage`), not through the CPU. Every other layer of memory the GPU wrote is
+                // put in the image's order on the device first (`gpudetile.rs`), then copied.
+                if names.contains(super::compute::refusal::DESC_GPU_WRITTEN_LOAD) {
+                    names.remove(super::compute::refusal::DESC_GPU_WRITTEN_LOAD);
+                    match linear_device_copies(io.arena, p, layout, &done) {
+                        Some(copies) => {
+                            for (layer, b, copy) in copies {
+                                done.insert(layer);
+                                device_copies.push((b, copy));
+                            }
+                        }
+                        None => device_stage = self.device_layers(io, p, layout, &mut done, &mut names)?,
+                    }
+                }
+            }
+        }
+        // Levels outside the view interval were not read: they stay the hole pattern (no view reaches them). The saved
+        // image's upload of every level leaves none outside.
+        let outside: Vec<u32> = match (&p.view, &p.layout) {
+            (Some(v), Ok(_)) if p.start_hole.is_none() => (0..p.levels).filter(|m| *m < v.base_level || *m > v.last_level).filter(|m| uploaded.is_none_or(|(a, b)| *m < a || *m > b)).collect(),
+            _ => Vec::new(),
+        };
+        let whole = done.len() as u32 == p.layers;
+        // The stencil plane the old core's image held (`saved_stencil`): its bytes are the plane's contents, uploaded into the
+        // stencil aspect after the depth plane (a stencil hole only when the save has no such texels).
+        let mut stencil_regions: Vec<Region> = Vec::new();
+        let stencil_open = p.stencil_hole && stencil.is_none();
+        if let Some(t) = stencil {
+            upload_saved(t, 0..=0, &mut staging, &mut stencil_regions);
+        }
+        if stencil_open {
+            names.insert(name::TARGET_STENCIL.to_string());
+        }
+        let c = ctx();
+        let range = full_range(aspect, p.levels, p.layers);
+        io.rec.image_use(image, aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        let mut cleared = false;
+        let partial = !outside.is_empty();
+        if depth && (!whole || partial || stencil_open) || !depth && (!whole || partial) && !is_compressed(p.format) {
+            // The pattern under what is not proven.
+            if depth {
+                unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearDepthStencilValue { depth: 0.5, stencil: 0 }, &[range]) };
+            } else {
+                let value = if is_int(p.format) { vk::ClearColorValue { uint32: [1, 0, 1, 1] } } else { vk::ClearColorValue { float32: [1.0, 0.0, 1.0, 1.0] } };
+                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+            }
+            cleared = true;
+        } else if (!whole || partial) && is_compressed(p.format) {
+            // A compressed format has no clear: its pattern is bytes, copied for the layers that did not upload and,
+            // for the layers that did, for the levels outside the view.
+            let bb = old::texel_bytes(p.format);
+            for layer in 0..p.layers {
+                if done.contains(&layer) {
+                    compressed_hole_mips(p.width, p.height, outside.iter().copied(), layer, bb, &mut staging, &mut regions);
+                } else {
+                    compressed_hole_mips(p.width, p.height, 0..p.levels, layer, bb, &mut staging, &mut regions);
+                }
+            }
+        }
+        if cleared && (!regions.is_empty() || !device_copies.is_empty() || device_stage.is_some()) {
+            // The clear and the copies both write the image.
+            io.rec.image_use(image, aspect, Use::TransferDst);
+        }
+        for (b, copy) in &device_copies {
+            io.rec.buffer_use(*b, Use::TransferSrc);
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), b.buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, std::slice::from_ref(copy)) };
+        }
+        if !regions.is_empty() || !stencil_regions.is_empty() {
+            let (buffer, memory, ptr) = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+                crate::warn!("native images: staging {} bytes: {e}", staging.len());
+                name::IMAGE_UPLOAD
+            })?;
+            unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
+            self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
+            let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| (r, copy_aspect))
+                .chain(stencil_regions.iter().map(|r| (r, vk::ImageAspectFlags::STENCIL)))
+                .map(|(r, aspect_mask)| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
+        if let Some((buffer, regions)) = &device_stage {
+            // The layers the device put in the image's order (`device_layers`): the same regions, from the device's staging buffer.
+            let copy_aspect = if depth { vk::ImageAspectFlags::DEPTH } else { aspect };
+            let copies: Vec<vk::BufferImageCopy> = regions
+                .iter()
+                .map(|r| {
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(r.buffer_offset)
+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: copy_aspect, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
+                        .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
+                })
+                .collect();
+            unsafe { c.device.cmd_copy_buffer_to_image(io.rec.cmd(), *buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+        }
+        if self.ledger.log_on && names.contains(name::PRT_NONRESIDENT_VALUE_UNPROVEN) {
+            // Replay test tool: the images made with the hole, by format.
+            *self.ledger.prt_images.entry(p.format.as_raw()).or_default() += 1;
+        }
+        Ok((names.into_iter().collect(), uploaded))
+    }
+
+    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is
+    /// not older than the buffer writes over the part it meets. The arena holds buffer writes only; each carries the stamp of its
+    /// place in the recording order (`arena::write_stamp`), as does each image's latest write (`WriteLedger::latest`). An image write
+    /// older than the buffer writes that cover its overlap with the range was overwritten by them: the device's copy is the one true
+    /// contents there. Any other (newer, or over bytes no buffer wrote, or a buffer write of unknown extent) is `image_two_homes`.
+    /// Cost: one pass over the surfaces, and for each that meets the range one walk of the arena's stamped writes inside the overlap,
+    /// once per image made over written memory.
+    fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
+        two_homes_among(self.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.ledger.recorded, &self.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi)
+    }
+
+    /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
+    /// `gpudetile` dispatch per (mip, layer) from the arena's buffer into one device staging buffer (released at the frame's fence),
+    /// recorded here; the regions to copy from it are returned. Each layer the rule cannot serve is named by its reason and stays out
+    /// of `done` (`device_layer`, `two_homes`, `gpudetile::available`). A layer no buffer write touched keeps the name its own read gave.
+    fn device_layers(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<(vk::Buffer, Vec<Region>)>, &'static str> {
+        let mut layers: Vec<DeviceLayer> = Vec::new();
+        for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
+            let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
+            let start = p.base + layer as u64 * layout.slice_size;
+            if !io.arena.gpu_written(GuestRange { base: start + lo, len: hi - lo }) {
+                continue;
+            }
+            if !super::gpudetile::available() {
+                names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
+                continue;
+            }
+            if self.two_homes(io.arena, p.base, start + lo, start + hi) {
+                names.insert(name::IMAGE_TWO_HOMES.to_string());
+                continue;
+            }
+            match device_layer(io.arena, p.base, layout, p.view.as_ref(), layer) {
+                Ok(l) => layers.push(l),
+                Err(n) => {
+                    names.insert(n.to_string());
+                }
+            }
+        }
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let c = ctx();
+        let mut at = 0u64;
+        for l in &mut layers {
+            for (r, w) in &mut l.mips {
+                r.buffer_offset = at;
+                at += super::gpudetile::slot_bytes(w[7]);
+            }
+        }
+        let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            crate::warn!("native images: device staging {at} bytes: {e}");
+            name::IMAGE_UPLOAD
+        })?;
+        self.hold(super::memstat::Kind::Upload, buffer, memory, at);
+        let mut jobs = Vec::new();
+        let mut regions = Vec::new();
+        for l in &layers {
+            io.rec.buffer_use(l.src, Use::Read);
+            let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
+            for (r, w) in &l.mips {
+                jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                regions.push(*r);
+            }
+            done.insert(l.layer);
+        }
+        super::gpudetile::record(io.rec.cmd(), &jobs)?;
+        Ok(Some((buffer, regions)))
+    }
+}

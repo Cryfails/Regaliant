@@ -16130,7 +16130,8 @@ impl Run {
                         self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
                     }
                     if lanes_on() {
-                        let ln = lane_of(self.cur_queue);
+                        // (The lane the lister records it on: its own queue's, as a draw's.)
+                        let ln = lane_of(q);
                         self.dirty_by_lane[ln].add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                     }
                 }
@@ -17933,7 +17934,7 @@ impl Lister {
         }
         self.ex.gq = c.q;
         // (`DS_NATIVE_LANES=1`: the title's compute queues' ops recorded for the compute-family
-        // queue, the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m; serial for now.)
+        // queue, the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m and 10 step 5.)
         if lanes_on() {
             if let Err(e) = self.ex.set_lane(lane_of(c.q)) {
                 crate::warn!("native exec: lanes: {e}");

@@ -626,14 +626,6 @@ pub fn lanes_serial() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_SERIAL").ok().as_deref() == Some("1"))
 }
 
-/// `DS_NATIVE_LANES_CLOSE=1` (diagnosis): every change of lane submits the old lane's work, as the
-/// lanes' first form did, without the serial form's waits: the open form's recording apart from
-/// keeping a lane's recording open.
-pub fn lanes_close() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_LANES_CLOSE").ok().as_deref() == Some("1"))
-}
-
 /// With the lanes (`DS_NATIVE_LANES=1`): their join at the guest points on a queue of its own
 /// (`Exec::join`, `Gpu::jqueue`; `DS_NATIVE_LANES_JOIN=0` off). Without it lane 0's work after a
 /// guest point waited for all of lane 1's work before it (its submission waited on lane 1's
@@ -2547,7 +2539,7 @@ impl Exec {
         }
         // (The serial form, a diagnosis: each change submits the old lane's work and the new
         // lane's next submission waits for it.)
-        if lanes_serial() || lanes_close() {
+        if lanes_serial() {
             self.flush_lane()?;
         }
         self.stats.lane_changes += 1;

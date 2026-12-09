@@ -1493,6 +1493,7 @@ pub(in crate::gpu) fn state_of_faces(regs: &Regs, t: &Targets, facts: &DsFacts, 
     ds::points(topology, polygon, ctx(regs, 0x2881C), ctx(regs, 0x28A00), ctx(regs, 0x28A04))?;
     ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)?;
     ds::shader_control(ctx(regs, 0x2880C))?;
+    ds::raster_registers(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT)?;
     let dctl = ctx(regs, 0x28800);
     let restart = ds::restart(ctx(regs, 0x28A94), topology, indexed)?;
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can

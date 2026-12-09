@@ -50,9 +50,7 @@ fn note(c: &mut Census, label: &'static str, stage: Stage, rsrc1: Option<u32>, s
     if spec_mode.is_some_and(|m| m != from_header) {
         c.differs += 1;
     }
-    let d = crate::gpu::vk::float_facts();
-    let offered = if from_header.denorm32() == 3 { d.preserve & 2 != 0 } else { d.flush & 2 != 0 };
-    if !offered {
+    if crate::gpu::spirv_code::denorm32_left(from_header, &crate::gpu::vk::float_facts()) {
         c.left_to_device += 1;
     }
 }

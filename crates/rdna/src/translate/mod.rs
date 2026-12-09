@@ -8601,6 +8601,43 @@ mod tests {
         assert_eq!(make("buffer_atomic_add", 0), make("buffer_atomic_add", 1 << 15 | 1 << 17));
     }
 
+    /// Row sh-0225 (MEM_ORDERED, RSRC1 of every stage): the field says in which order the hardware's `s_waitcnt` counters report completions
+    /// (LLVM AMDGPUUsage, COMPUTE_PGM_RSRC1: "If 0 vmcnt reports completion of load and atomic with return out of order with sample instructions ...
+    /// If 1 vmcnt reports completion of load, atomic with return and sample instructions in order"). The translation runs every memory instruction in
+    /// program order, gives its result to the next instruction at once, and `s_waitcnt` is no instruction: the module of a program with loads, an
+    /// atomic with return and waits is the same for MEM_ORDERED 0 and 1 and for any wait count. Per frame: no cost (nothing is read at run time).
+    #[test]
+    fn mem_ordered_changes_no_module() {
+        use crate::tables::MUBUF;
+        use floatmode::FloatMode;
+        // s_mov_b32 s7, <word 3>; s_mov_b32 s6, 16; s_mov_b32 s4, 0; s_mov_b32 s5, 0; <load>; s_waitcnt <w>; <atomic with return (GLC)>; s_waitcnt <w>; s_endpgm.
+        let make = |rsrc1: u32, wait: u32| {
+            let mubuf = |name: &str, bits: u32| [(0x38 << 26) | (r3_op(MUBUF, name) << 18) | (1 << 12) | bits, 1 | 1 << 16 | 0x80 << 24];
+            let mut words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380];
+            words.extend(mubuf("buffer_load_dword", 0));
+            words.push(0xBF8C_0000 | wait);
+            words.extend(mubuf("buffer_atomic_add", 1 << 14));
+            words.push(0xBF8C_0000 | wait);
+            words.push(0xBF81_0000);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            spec.float_mode = Some(FloatMode::from_rsrc1(Stage::Compute, rsrc1));
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.spirv
+        };
+        let game = (192u32 << 12) | (1 << 21);
+        let ordered = game | 1 << 30;
+        let reference = make(game, 0x0F70);
+        assert_eq!(reference, make(ordered, 0x0F70), "MEM_ORDERED 1");
+        // vmcnt(3), vmcnt(0) with expcnt(0), and no counter wait at all (the default max counts): the same module.
+        assert_eq!(reference, make(game, 0x0F73));
+        assert_eq!(reference, make(ordered, 0x0F00));
+        assert_eq!(reference, make(game, 0x3F7F));
+    }
+
     /// Row proof-0099: a wave64 program's lane read (`v_readlane_b32` with a lane the code does not fix) in a pixel stage reads within the
     /// 32-lane subgroup the card runs it in: Vulkan gives a subgroup operation only the invocations of the subgroup (spec, "Subgroups"; the subgroup
     /// size is the device's), so a lane above 31 of a 64-lane wave is no invocation here, and the stage is refused by name

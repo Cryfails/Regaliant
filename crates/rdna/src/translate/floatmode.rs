@@ -22,6 +22,17 @@
 //!   for "allow input, flush output" (1) or "flush input, allow output" (2), none for IEEE_MODE, DX10_CLAMP or FP16_OVFL: those values are
 //!   named refusals or compile-time rules below. What the device offers is checked once per module at load (the runtime's `spirv_code`).
 //!
+//! * MEM_ORDERED (RSRC1 [30] compute, [25] PS and GS, [27] VS; Mesa gfx103.json) is not a float field and has no rule in the module, by this
+//!   reason. Source (LLVM AMDGPUUsage, COMPUTE_PGM_RSRC1 table, GFX10-GFX12): "Controls the behavior of the s_waitcnt's vmcnt and vscnt
+//!   counters. If 0 vmcnt reports completion of load and atomic with return out of order with sample instructions, and the vscnt reports the
+//!   completion of store and atomic without return in order. If 1 vmcnt reports completion of load, atomic with return and sample instructions
+//!   in order, and the vscnt reports the completion of store and atomic without return in order." The field says only in which order the
+//!   hardware's counters report completions to `s_waitcnt`. The translation executes every memory instruction in program order, makes its result
+//!   (a load's value, an atomic's returned value, a sample) visible to the next instruction at once, and takes `s_waitcnt` as no instruction
+//!   (`alu.rs`): its results do not depend on the hardware's completion order, so both values give the same module and nothing is refused.
+//!   A program that reads a destination before the wait its mode requires reads an undefined register on the hardware in either mode. The
+//!   value is neither in `FloatMode` nor in the spec words nor in the store's key (a test: `mem_ordered_changes_no_module`).
+//!
 //! The module carries what it asked for in an `OpModuleProcessed` word (`MARKER`) so the device-facing step can read it without the Spec.
 
 use super::{e, Stage, R, T};
@@ -55,6 +66,16 @@ pub mod refusal {
     pub const DENORM_UNOFFERED: &str = "float_denorm_unoffered";
     /// The module asks for different modes per width and the device makes them one (independence NONE).
     pub const INDEPENDENCE_UNOFFERED: &str = "float_independence_unoffered";
+    /// The module declares the `Float16` capability and the device does not report `shaderFloat16` (module load).
+    pub const FLOAT16_UNOFFERED: &str = "float16_unoffered";
+    /// The module declares the `Float64` capability and the device does not report `shaderFloat64` (module load).
+    pub const FLOAT64_UNOFFERED: &str = "float64_unoffered";
+    /// The module declares the `Int64` capability and the device does not report `shaderInt64` (module load).
+    pub const INT64_UNOFFERED: &str = "int64_unoffered";
+    /// The module declares the `Int16` capability and the device does not report `shaderInt16` (module load).
+    pub const INT16_UNOFFERED: &str = "int16_unoffered";
+    /// The module declares the `Int8` capability and the device does not report `shaderInt8` (module load).
+    pub const INT8_UNOFFERED: &str = "int8_unoffered";
     /// The counted row: f32 denormals are left to the device (Vulkan: a module with no mode "may" flush).
     pub const DENORM32_DEVICE_CHOICE: &str = "float_denorm32_device_choice";
 }
@@ -610,6 +631,17 @@ mod tests {
         let strip_all = |s: &[u32]| strip(s);
         // The extension lists differ only by the mode's; compare the rest after removing every extension from both.
         assert_eq!(strip_all(&plain), strip_all(&moded));
+    }
+
+    /// MEM_ORDERED is no float field: RSRC1 words that differ only in it (at each stage's own bit, Mesa gfx103.json: compute 30, PS 25, GS 25,
+    /// VS 27) give the same `FloatMode`, so the same spec words, the same store key and the same module.
+    #[test]
+    fn mem_ordered_is_not_in_the_float_mode() {
+        let base = (192u32 << 12) | (1 << 21);
+        for (stage, bit) in [(Stage::Compute, 30), (Stage::Fragment, 25), (Stage::Vertex, 25), (Stage::Vertex, 27)] {
+            assert_eq!(FloatMode::from_rsrc1(stage, base), FloatMode::from_rsrc1(stage, base | 1 << bit), "{stage:?} bit {bit}");
+            assert_eq!(FloatMode::from_rsrc1(stage, base), GAME);
+        }
     }
 
     /// The spec carries the mode in its words and hash only when set: a spec with none keeps the words it had, one with it reads back equal.

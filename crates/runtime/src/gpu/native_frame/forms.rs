@@ -280,7 +280,7 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
     let c = crate::gpu::vk::ctx();
     let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
     // The form's module is checked against the device as the stored program's was (`spirv_code::float_check`, once per form).
-    crate::gpu::spirv_code::float_check(&out.spirv)?;
+    let pixel_left = crate::gpu::spirv_code::float_check(&out.spirv)?;
     let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
     let start = Instant::now();
     let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::FRAGMENT).then_some(32);
@@ -289,6 +289,8 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
     let map = MrtMap::of(&spec.mrt, out.mrt_mask);
     let mut p = (**base).clone();
     p.pixel = Some(shader);
+    // The form's own module is the pixel stage now: its f32 denormals are the device's or not as its own check said.
+    p.denorm32_left[1] = pixel_left;
     p.mrt = form_classes(&base.mrt, &spec.mrt, key);
     p.form = Some(map);
     eprintln!("form_ready pixel={:#x} classes={:#06x} dual={} translate_ms={:.2} create_ms={:.2}", key.pixel, key.classes, key.dual, translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
@@ -425,6 +427,7 @@ pub(crate) mod tests {
             storage_images: Vec::new(),
             compare_samplers: Vec::new(),
             ps_early_tests: false,
+            denorm32_left: [false; 2],
             push: true,
             mrt: [None; 8],
             objects: None,

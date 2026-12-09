@@ -6,6 +6,10 @@
 //! what the packet walk needs: the write and read paths, the clear-state values and the context
 //! save and restore of the private context-state packet.
 
+pub mod regrefuse;
+
+pub use regrefuse::Class as RefusedClass;
+
 pub const CTX_BASE: u32 = 0x28000;
 pub const SH_BASE: u32 = 0xB000;
 pub const UC_BASE: u32 = 0x30000;
@@ -15,6 +19,20 @@ pub const UC_DWORDS: usize = 0x4000;
 
 /// VGT_INDEX_TYPE (uconfig dword index), written by the INDEX_TYPE packet.
 pub const REG_VGT_INDEX_TYPE: u32 = crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE;
+
+/// A write to a register refused by name (`regrefuse`): its class, byte address and how many writes there were.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Refused {
+    pub class: RefusedClass,
+    pub addr: u32,
+    pub count: u32,
+}
+
+thread_local! {
+    /// The refused writes of this thread since the last `Regs::take_refused`: one entry per register, so at most the size of the
+    /// refused table.
+    static PENDING: std::cell::RefCell<Vec<Refused>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Space {
@@ -77,6 +95,34 @@ impl Regs {
         }
     }
 
+    /// A write to a register of the refused table: named once per register with a count (the cold path of `set`). The list is the
+    /// thread's own (`PENDING`): the reader walks one queue on one thread, the hot path holds no lock, and `Regs` keeps its
+    /// fields.
+    #[cold]
+    #[inline(never)]
+    fn note_refused(&mut self, space: Space, index: u32) {
+        let Some(class) = regrefuse::class_of(space, index) else { return };
+        let addr = regrefuse::address(space, index);
+        PENDING.with_borrow_mut(|list| match list.iter_mut().find(|r| r.addr == addr) {
+            Some(r) => r.count += 1,
+            None => list.push(Refused { class, addr, count: 1 }),
+        });
+    }
+
+    /// The refused writes of this thread since the last call, for the census (folded once per submission, not per write).
+    pub fn take_refused(&mut self) -> Vec<Refused> {
+        PENDING.with_borrow_mut(std::mem::take)
+    }
+
+    /// The seed pass: every refused register of a register file filled without `set` (a saved file, a pair table) that holds a
+    /// nonzero value, one entry each. Reads only the refused table's registers; changes nothing.
+    pub fn seed_refused(&self) -> Vec<Refused> {
+        regrefuse::registers()
+            .filter(|&(s, i)| self.get(s, i) != 0)
+            .filter_map(|(s, i)| regrefuse::class_of(s, i).map(|class| Refused { class, addr: regrefuse::address(s, i), count: 1 }))
+            .collect()
+    }
+
     /// Test builds only: context register `index` was written by a path that bypasses `set` (a pair table written into the array).
     #[cfg(test)]
     pub fn mark_written(&mut self, space: Space, index: u32) {
@@ -98,6 +144,9 @@ impl Regs {
                 *slot = value;
                 #[cfg(test)]
                 self.mark_written(space, index);
+                if regrefuse::attn(space, index) {
+                    self.note_refused(space, index);
+                }
                 true
             }
             None => false,

@@ -223,6 +223,10 @@ pub mod name {
     pub const NOTED_T_RESOURCE_LEVEL_0: &str = "noted_t_resource_level_0";
     pub const NOTED_T_RESOURCE_LEVEL_0_COMMANDS: &str = "noted_t_resource_level_0_commands";
     pub const NOTED_T_USES: &str = "noted_t_uses";
+    /// Census count, never a refusal (a device that offers neither an f32 flush nor an f32 preserve mode, the owner's choice (c) of 12-09, G374): the
+    /// modules, once each, of the frame's draws and dispatches whose f32 denormals were left to the device (`spirv_code::denorm32_left`). The
+    /// same row, from the same name, is counted at module load and in a store build's output (`rdna::translate::floatmode::refusal`).
+    pub const FLOAT_DENORM32_DEVICE_CHOICE: &str = rdna::translate::floatmode::refusal::DENORM32_DEVICE_CHOICE;
 }
 
 /// The census tool (`--native-replay`) asks every image store for its frame's guest-sync counts (`guestsync::Counts`); the game never calls this,
@@ -560,6 +564,9 @@ pub struct NativeImages {
     rl_uses: [std::cell::Cell<u64>; 2],
     /// The commands (their `set_command` sequence numbers) of this frame with at least one RESOURCE_LEVEL 0 T# use, for the census text only.
     rl_cmds: std::cell::RefCell<BTreeSet<u64>>,
+    /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
+    /// the census row `float_denorm32_device_choice`. Kept only when the census tool asked.
+    float_left: BTreeSet<u64>,
     /// The frame's buffer readers over memory no surface of the store held when they ran and no recorded write covered: (first byte, end).
     /// Pushed by a reader that is kept, read by `early_readers_named` when an image is made over a save-named GPU base. No lock: one queue
     /// thread uses the store at a time.
@@ -809,7 +816,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), float_left: BTreeSet::new(), readers: std::cell::RefCell::new(Vec::new()), syncs: [0; 3] }
     }
 
 
@@ -1244,7 +1251,18 @@ impl ImageStore for NativeImages {
         if !self.counts.on() {
             return Vec::new();
         }
-        vec![(name::NOTED_T_RESOURCE_LEVEL_0, self.rl_uses[0].get()), (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64), (name::NOTED_T_USES, self.rl_uses[1].get())]
+        vec![
+            (name::NOTED_T_RESOURCE_LEVEL_0, self.rl_uses[0].get()),
+            (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.rl_cmds.borrow().len() as u64),
+            (name::NOTED_T_USES, self.rl_uses[1].get()),
+            (name::FLOAT_DENORM32_DEVICE_CHOICE, self.float_left.len() as u64),
+        ]
+    }
+
+    fn note_float_module(&mut self, handle: u64) {
+        if self.counts.on() {
+            self.float_left.insert(handle);
+        }
     }
 
     fn guest_cut(&self, arena: &dyn Arena, base: u64) -> Option<u64> {
@@ -1557,6 +1575,7 @@ impl ImageStore for NativeImages {
         self.counts.new_frame();
         self.rl_uses = Default::default();
         self.rl_cmds.get_mut().clear();
+        self.float_left.clear();
         self.frame_no += 1;
         // The frame that ended is finished (its final submit completed): the slots it was the last user of are free.
         if let Some(mut table) = super::bindless::existing() {

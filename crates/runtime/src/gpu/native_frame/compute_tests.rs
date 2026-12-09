@@ -337,6 +337,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         },
         bindings,
         rsrc2: RSRC2,
+        denorm32_left: false,
     }
 }
 

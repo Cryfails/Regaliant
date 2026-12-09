@@ -11,7 +11,7 @@
 //! that may use them.
 
 use ::native::exec::WB_TABLE_BLOCK as BLOCK;
-use ::native::gpu::{Buffer, Gpu, HostImporter};
+use ::native::gpu::{Buffer, HostImporter};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -511,8 +511,9 @@ impl Imports {
         (n > 0 && addr + n <= *e).then(|| (b.buffer, addr - s, self.made_at.get(&s).map_or(u64::MAX, |m| m.0)))
     }
 
-    /// The drops, frees and imports asked for: `submitted` the executor's timeline value of all
-    /// the work recorded so far (the caller flushed it), `passed` the value its GPU has passed.
+    /// The drops, frees and imports asked for: `submitted` the executor's mark of its guest point
+    /// (`exec::Run::next_mark`; all the work before it is done once the guest thread has passed it),
+    /// `passed` the last mark the guest thread passed (`exec::GUEST_M_DONE`), NATIVE-DESIGN.md 10.
     /// New imports' table entries wait to be written (`entries`).
     pub fn has_entries(&self) -> bool {
         !self.entries.is_empty()
@@ -588,9 +589,8 @@ impl Imports {
         n
     }
 
-    pub fn service(&mut self, gpu: &Gpu, submitted: u64, passed: u64, flip: u64) {
+    pub fn service(&mut self, submitted: u64, passed: u64, flip: u64) {
         let t0 = std::time::Instant::now();
-        let _ = gpu;
         // (The worker's imports installed, unless a mapping change numbered from the reading of
         // their window's mapping on overlaps one (or the log no longer reaches back to it): that
         // one is freed at once, nothing having used it. The drops below reach the ones installed.)

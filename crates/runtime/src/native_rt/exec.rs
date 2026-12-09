@@ -26,6 +26,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 mod link;
+pub use link::LIST_TID;
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4513,13 +4514,13 @@ fn landed_exact() -> bool {
 }
 
 /// `landed_exact`: the pages each gather's records wrote dwords into (absolute page numbers), with
-/// the timeline value of its guest point, put here by the guest thread before it passes that value
-/// (`GUEST_V_DONE`) and taken by the executor once it sees it passed (`Run::settle_gathers`); and
-/// the lowest value held (`u64::MAX` none).
+/// the mark of its guest point, put here by the guest thread before it passes that mark
+/// (`GUEST_M_DONE`) and taken by the executor once it sees it passed (`Run::settle_gathers`); and
+/// the lowest mark held (`u64::MAX` none).
 static GATHER_LANDED: parking_lot::Mutex<Vec<(u64, Vec<u64>)>> = parking_lot::Mutex::new(Vec::new());
 static GATHER_LANDED_FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// `landed_exact`: each gather ring's landed list read so far (the ring's mapping, the list's
-/// consumed count), and the highest timeline value whose gather's list ran over
+/// consumed count), and the highest mark whose gather's list ran over
 /// (`rdna::kernels::WB_LANDED_N` unread): the written ranges' pages stamped up to it instead.
 static LANDED_CONSUMED: parking_lot::Mutex<Vec<(usize, u32)>> = parking_lot::Mutex::new(Vec::new());
 static LANDED_LOST: AtomicU64 = AtomicU64::new(0);
@@ -4532,7 +4533,7 @@ fn landed_after(at: &[u64], pg: &[Option<Box<[u64]>>], i: usize, h: u64) -> bool
     at.get(i >> LANDED_SHIFT).is_some_and(|&c| c > h) && (pg.is_empty() || pg.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).is_some_and(|c| c[i % COPY_CHUNK] > h))
 }
 
-fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
+fn wb_apply(ptr: usize, heads: usize, k: u64, m: u64) {
     let hdr = ptr as *mut u32;
     let head = unsafe { std::ptr::read_volatile((heads as *const u32).add((k % ::native::exec::WB_HEADS) as usize)) };
     let consumed = unsafe { std::ptr::read_volatile(hdr.add(1)) };
@@ -4616,7 +4617,7 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
         let from = g[i].1;
         let cnt = lh.wrapping_sub(from);
         if cnt > rdna::kernels::WB_LANDED_N {
-            LANDED_LOST.fetch_max(v, Ordering::Release);
+            LANDED_LOST.fetch_max(m, Ordering::Release);
             static LOST: AtomicU64 = AtomicU64::new(0);
             if LOST.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::warn!("native exec: alone mode: exact write-backs: gather {k}'s landed list ran over ({cnt} pages since the last read): the written ranges' pages stamped instead");
@@ -4634,8 +4635,8 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
     }
     if !touched.is_empty() {
         let mut g = GATHER_LANDED.lock();
-        g.push((v, touched));
-        GATHER_LANDED_FIRST.fetch_min(v, Ordering::Release);
+        g.push((m, touched));
+        GATHER_LANDED_FIRST.fetch_min(m, Ordering::Release);
     }
     WB_APPLIED[0].fetch_add(pages, Ordering::Relaxed);
     WB_APPLIED[1].fetch_add(dwords, Ordering::Relaxed);
@@ -4832,6 +4833,16 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
 const WB_RANGE_MAX: u64 = 64 << 10;
 
 /// Alone mode: a command processor effect for guest memory and the title (`Op::Guest`).
+/// The gather a guest point of the order side asks of the lister (`Run::guest_point`): whether
+/// one is due, its census tag (`Exec::wbc_tag`), its pages by lane, the ranges told to main.
+#[derive(Default)]
+pub(super) struct GatherPlan {
+    gathered: bool,
+    tag: u64,
+    by_lane: Option<[Pages; 2]>,
+    written: Vec<(u64, u64)>,
+}
+
 pub(super) struct GuestOp {
     addr: u64,
     /// A label's dwords (none: no write).
@@ -4998,7 +5009,7 @@ fn alone_dma_log(what: &str, dst: u64, bytes: u64, src: u64) {
     }
 }
 
-static GUEST_TX: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<GuestDone>)>>> = OnceLock::new();
+static GUEST_TX: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<GuestDone>, u64)>>> = OnceLock::new();
 
 /// The guest thread saw the device lost: the executor gives its account at its next op, and its
 /// wait for room in the flip queue ends. (Both losses of 2026-12-07 were seen by the guest thread
@@ -5014,14 +5025,14 @@ fn guest_saw_lost(v: u64, how: &str) {
 
 /// Alone mode's guest thread: each batch of effects made in order once the executor's timeline
 /// semaphore reaches its value.
-fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<GuestDone>) {
+fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<GuestDone>, m: u64) {
     let tx = GUEST_TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<GuestDone>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<GuestDone>, u64)>();
         std::thread::Builder::new()
             .name("native-guest".into())
             .spawn(move || {
                 crate::thread::pin_native();
-                while let Ok((v, acts)) = rx.recv() {
+                while let Ok((v, acts, m)) = rx.recv() {
                     let (sems, vals) = ([sem], [v]);
                     let tw = Instant::now();
                     loop {
@@ -5088,7 +5099,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             }
                             // (Main's stand-in for the hardware counters: every bank reported as
                             // sampled, so the title streams its textures' finer mips.)
-                            GuestDone::Gather(ptr, heads, k) => wb_apply(ptr, heads, k, v),
+                            GuestDone::Gather(ptr, heads, k) => wb_apply(ptr, heads, k, m),
                             GuestDone::SubEnd(q, n) => {
                                 {
                                     let mut d = ALONE_DONE.lock();
@@ -5198,12 +5209,13 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         }
                     }
                     GUEST_V_DONE.fetch_max(v, Ordering::Release);
+                    GUEST_M_DONE.fetch_max(m, Ordering::Release);
                 }
             })
             .expect("native guest thread");
         parking_lot::Mutex::new(tx)
     });
-    let _ = tx.lock().send((v, acts));
+    let _ = tx.lock().send((v, acts, m));
 }
 
 fn op_kind(o: &Op) -> usize {
@@ -5955,6 +5967,23 @@ static SYNC_UPS: AtomicBool = AtomicBool::new(false);
 pub static EXEC_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_SENT_V: AtomicU64 = AtomicU64::new(0);
 static GUEST_V_DONE: AtomicU64 = AtomicU64::new(0);
+/// The order side's marks (`Run::next_mark`): the last the guest thread has passed a point after
+/// (the lister's `m_seen` sent with the point), all the work the lister ran before that item done
+/// and its effects in guest memory, NATIVE-DESIGN.md 10.
+static GUEST_M_DONE: AtomicU64 = AtomicU64::new(0);
+/// The pages each point's range write-backs and effects land on (`Lister::guest_point`), by the
+/// mark sent with the point, for the order side (`Run::settle_gathers`); whether any wait.
+static RANGES_FB: parking_lot::Mutex<Vec<(u64, Pages)>> = parking_lot::Mutex::new(Vec::new());
+static RANGES_FB_ANY: AtomicBool = AtomicBool::new(false);
+/// Counted on the lister: effects held to the next point (`Lister::guest_point`), the mirror's
+/// pages unbound at the title's releases (`Op::MirrorRelease`), the lanes' copies after the other
+/// lane's gathers (`Lister::copies_after_gathers`).
+static HELD_ACTS: AtomicU64 = AtomicU64::new(0);
+/// The lister's GPU busy time and its waits for its GPU at its last batch (`Lister::after_batch`).
+static LX_GPU_NS: AtomicU64 = AtomicU64::new(0);
+static LX_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static MIRROR_UNBOUND: AtomicU64 = AtomicU64::new(0);
+static LANE_GATH_WAITS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn take_frame_dump_request() -> bool {
     FRAME_DUMP_REQ.swap(false, Ordering::Relaxed)
@@ -11924,7 +11953,6 @@ struct XStats {
     t_frame_wait: Duration,
     long_ops: u64,
     /// Exact write-backs: effects held to a gather point, and points forced by a blocked executor.
-    held_acts: u64,
     forced_points: u64,
     /// `native syncups`: drains, those at the limit, their time, uploads read again, and the copies
     /// that needed none (no page of theirs written by GPU work since the last drain).
@@ -11939,7 +11967,6 @@ struct XStats {
     snap_import_pages: u64,
     /// Lanes: copies from imported guest memory that waited for the other lane's gather of their
     /// pages (`copies_after_gathers`).
-    lane_gath_waits: u64,
     sync_late: u64,
     t_sync: Duration,
     sync_rereads: u64,
@@ -11952,7 +11979,6 @@ struct XStats {
     /// Every frame drawn: the flip of the last eviction round (`evict_unused`).
     last_evict: u64,
     evict_rounds: u64,
-    mirror_unbound: u64,
     /// The mirror's compaction's rounds (`Exec::mirror_compact`).
     mirror_compact_rounds: u64,
     /// Video memory's peak last named (`mem_report_vram`).
@@ -12146,8 +12172,14 @@ struct Run {
     alone_ends: HashMap<u32, u64>,
     /// Exact write-backs: work that may have stored since the last gather.
     gather_due: bool,
-    /// Exact write-backs: the effects held to the next gather point (`guest_point`).
-    held: Vec<GuestDone>,
+    /// The order side's marks (`next_mark`): each CP write's and guest point's, done once the guest
+    /// thread has passed a point the lister made after it (`GUEST_M_DONE`), NATIVE-DESIGN.md 10.
+    mk: u64,
+    /// Exact write-backs: work since the last guest point that may have ranges written back at the
+    /// next (the lister's `wb_pending`), and a point since the last forced or real one that the
+    /// lister may have held (`guest_point`): where the order side does its part of a point.
+    wb_maybe: bool,
+    maybe_held: bool,
     /// `native syncups`: the pages GPU work wrote since the last drain (`drain_guest`): an upload
     /// or a wait's snapshot drains first only when its pages meet them.
     gpu_dirty: Pages,
@@ -12159,13 +12191,12 @@ struct Run {
     gather_pending: VecDeque<(u64, Pages)>,
     pending_union: Pages,
     /// Lanes (`Exec::lanes_active`): the pages each lane's work wrote since the last gather, and per
-    /// gather in flight (its guest value) each lane's pages with the lane's value at its point. A
-    /// copy from imported guest memory into the mirror on one lane waits for the other lane's gather
-    /// of its pages (the gather's stores into guest memory, its reads of the mirror): with the
-    /// lanes' join (`DS_NATIVE_LANES_JOIN`) lane 0's work no longer waits for lane 1's at a guest
-    /// point, and lane 1's never waited for lane 0's (`copies_after_gathers`).
+    /// gather in flight (its guest value) each lane's pages with the lane's value at its point (the
+    /// lister's `gath_lanes`). A copy from imported guest memory into the mirror on one lane waits
+    /// for the other lane's gather of its pages (the gather's stores into guest memory, its reads of
+    /// the mirror): with the lanes' join (`DS_NATIVE_LANES_JOIN`) lane 0's work no longer waits for
+    /// lane 1's at a guest point, and lane 1's never waited for lane 0's (`copies_after_gathers`).
     dirty_by_lane: [Pages; 2],
-    gath_lanes: VecDeque<(u64, [Pages; 2], [u64; 2])>,
     /// The pages GPU fills and copies wrote since the last drain: no store marks there, so they
     /// reach guest memory by the range write-backs (the guest thread), not the gather: uploads
     /// over them take the drained way.
@@ -12306,6 +12337,8 @@ struct Run {
     /// The joined draws' counts at the last report (`Exec::draw_items`): multi-draws, those drawn
     /// one at a time, their draws, their records, their guard passes gathering records.
     items_rep: [u64; 5],
+    /// The lister's thread's census at the last report (`report_time`, `link`).
+    list_rep: [u64; 6],
     /// Every frame drawn: the timeline value of each frame's last submission, the oldest first
     /// (`FRAMES_IN_FLIGHT`).
     frame_values: VecDeque<u64>,
@@ -12416,6 +12449,21 @@ struct Lister {
     probe_checks: Vec<ProbeCheck>,
     /// The image classes' vectors kept between commands: a draw's two stages', a dispatch's.
     cls_bufs: [Vec<(usize, rdna::translate::NumClass)>; 3],
+    /// Exact write-backs: the effects held to the next gather point (`guest_point`).
+    held: Vec<GuestDone>,
+    /// Lanes: per gather in flight (its point's timeline value) each lane's pages with the lane's
+    /// value at its point (`copies_after_gathers`, `Run::dirty_by_lane`).
+    gath_lanes: VecDeque<(u64, [Pages; 2], [u64; 2])>,
+    /// The gather the order side asked for at its points since the lister's last (`GatherPlan`):
+    /// made at the next point not held, with its census tag, its pages by lane and the ranges
+    /// told to main.
+    gather_want: bool,
+    gather_tag: u64,
+    gather_by: Option<[Pages; 2]>,
+    gather_written: Vec<(u64, u64)>,
+    /// The last mark of the order side's items it ran (`Run::next_mark`), sent with each point to
+    /// the guest thread (`GUEST_M_DONE`).
+    m_seen: u64,
 }
 
 impl Run {
@@ -12697,7 +12745,7 @@ impl Run {
         // 100 ms, the own value passes all the same, should an effect never write guest memory.)
         if alone() {
             let own = self.wait_value(addr, wide).filter(|_| self.is_fresh(addr, wide));
-            let done = GUEST_V_DONE.load(Ordering::Acquire);
+            let done = GUEST_M_DONE.load(Ordering::Acquire);
             let due = |a: u64| self.label_due.get(&a).copied().unwrap_or(0);
             let delivered = done >= due(addr) && (!wide || done >= due(addr + 4));
             let held = self.blocked.get(&q).is_some_and(|t| t.elapsed() > Duration::from_millis(100));
@@ -12784,7 +12832,7 @@ impl Run {
         }
         let own = self.wait_value(addr, wide).filter(|_| self.is_fresh(addr, wide));
         let due = self.label_due.get(&addr).copied().unwrap_or(0);
-        let done = GUEST_V_DONE.load(Ordering::Acquire);
+        let done = GUEST_M_DONE.load(Ordering::Acquire);
         let last = FLAG_WRITES.lock().as_ref().and_then(|m| m.get(&addr).copied());
         let other = if self.cross(q, addr, wide) { "another queue writes it" } else { "no other queue writes it" };
         crate::info!("native exec: a wait on flag {addr:#x}, seen reset by the census, run on queue {q:#x} at the executor's flip {} (the walk's {epoch}): the walk's value {walk:x?}, the executor's own {own:x?} (due at {due}, the GPU past {done}), guest memory's {:x?}, {other}; the last CP write to it {last:?} (flip, queue)", self.flips, guest_value(addr, wide));
@@ -12837,7 +12885,7 @@ impl Run {
             let Some(q) = chosen else {
                 // (Alone mode: a label the queues wait for may need the work submitted so far.)
                 if alone() {
-                    if exact_wb() && (!self.held.is_empty() || self.gather_due) {
+                    if exact_wb() && (self.maybe_held || self.gather_due) {
                         let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
                         self.stats.forced_points += 1;
                     }
@@ -13184,8 +13232,9 @@ impl Run {
                                 for &(_, _, a, n) in &copies {
                                     mark_import_use(a, a + n, self.flips);
                                 }
-                                self.copies_after_gathers(&copies);
-                                let _ = self.k.sync().ex.copy_imports(&copies);
+                                let lx = self.k.sync();
+                                lx.copies_after_gathers(&copies);
+                                let _ = lx.ex.copy_imports(&copies);
                                 self.stats.snap_import_pages += copies.len() as u64;
                             }
                             let refs: Vec<(u64, &[u8])> = items.iter().map(|(a, b)| (*a, &b[..])).collect();
@@ -13399,6 +13448,18 @@ impl Run {
             // (The ops' time by queue, a line of its own: `nwin.py` reads the line below.)
             let byq: Vec<String> = (0..8).filter(|&i| cur.queue_ids[i] != 0 || cur.queues[i] > Duration::ZERO).map(|i| format!("{:#x} {:.2}", cur.queue_ids[i], ms(cur.queues[i], p.queues[i]))).collect();
             crate::info!("native exec: the last {} flips' ops by queue (ms a flip): {}", fl as u64, byq.join(", "));
+            // (The lister on its own thread, `DS_NATIVE_LISTER=1`: its time over items a flip, its
+            // idle time, and the order side's waits for it by the line that asked, `link::Link::sync`.)
+            if self.k.mode() == 1 {
+                let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+                let now = [ld(&link::LIST_BUSY_NS), ld(&link::LIST_ITEMS), ld(&link::LIST_WAIT_NS), ld(&link::SYNCS), ld(&link::SYNC_NS), ld(&link::FULL_NS)];
+                let d = |i: usize| now[i].saturating_sub(self.list_rep[i]) as f64 / fl;
+                let mut sites: Vec<(u32, (u64, u64))> = std::mem::take(&mut self.k.sites).into_iter().collect();
+                sites.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+                let top: Vec<String> = sites.iter().take(12).map(|(l, (n, ns))| format!("{l} {:.2}x {:.3}", *n as f64 / fl, *ns as f64 / 1e6 / fl)).collect();
+                crate::info!("native exec: the lister's thread a flip: busy {:.2} ms over {:.0} items, idle {:.2} ms; the order side waited for it {:.2} times ({:.3} ms) and {:.3} ms for room to hand a batch; its waits by line (times, ms a flip): {}", d(0) / 1e6, d(1), d(2) / 1e6, d(3), d(4) / 1e6, d(5) / 1e6, top.join(", "));
+                self.list_rep = now;
+            }
             let it = [self.lsnap.items_ops, self.lsnap.items_split, x.item_draws, x.item_records, x.guard_gathers];
             if it != self.items_rep {
                 let d = |i: usize| it[i].saturating_sub(self.items_rep[i]) as f64 / fl;
@@ -13494,7 +13555,7 @@ impl Run {
                 let all = self.k.sync().ex.stats.full_barriers.max(1) as f64;
                 { let lx = self.k.sync(); crate::info!("native exec: full barriers so far {} by what first asked for them: CP writes {:.0}%, fills {:.0}%, copies {:.0}%, waits {:.0}%, the title's barriers {:.0}%, gathers {:.0}%, other {:.0}%; stretches of indirect dispatches so far {} of {} dispatches ({} begun anew for what an earlier one writes); the title's ordering events so far (EVENT_WRITE by type, 0x40 ACQUIRE_MEM): {}", lx.ex.stats.full_barriers, 100.0 * w[0] as f64 / all, 100.0 * w[1] as f64 / all, 100.0 * w[2] as f64 / all, 100.0 * w[3] as f64 / all, 100.0 * w[4] as f64 / all, 100.0 * w[5] as f64 / all, 100.0 * (all - w.iter().sum::<u64>() as f64).max(0.0) / all, lx.ex.stats.stretches, lx.ex.stats.stretch_dispatches, lx.ex.stats.stretch_breaks, EVENTS.iter().enumerate().filter(|(_, c)| c.load(Ordering::Relaxed) > 0).map(|(k, c)| format!("{k:#x} {}", c.load(Ordering::Relaxed))).collect::<Vec<_>>().join(", ")); }
                 if self.k.sync().ex.stats.lane_changes > 0 {
-                    { let lx = self.k.sync(); crate::info!("native exec: lanes: {} changes of lane so far, {} waits across them ({} of them copies after the other lane's gathers), {} joins", lx.ex.stats.lane_changes, lx.ex.stats.lane_waits, self.stats.lane_gath_waits, lx.ex.stats.joins); }
+                    { let lx = self.k.sync(); crate::info!("native exec: lanes: {} changes of lane so far, {} waits across them ({} of them copies after the other lane's gathers), {} joins", lx.ex.stats.lane_changes, lx.ex.stats.lane_waits, LANE_GATH_WAITS.load(Ordering::Relaxed), lx.ex.stats.joins); }
                 }
                 if self.k.sync().ex.stats.markers > 0 {
                     crate::info!("native exec: labels' dwords written as buffer markers so far {} (DS_NATIVE_LABEL_MARKERS)", self.k.sync().ex.stats.markers);
@@ -13562,7 +13623,7 @@ impl Run {
                     let nv = nv.iter().take(6).map(|&(k, c)| format!("{} {}", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), m(c))).collect::<Vec<_>>().join(", ");
                     format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
-                { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, self.stats.mirror_unbound, self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20); }
+                { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20); }
             }
         }
         self.last_rep = Some(cur);
@@ -13658,13 +13719,19 @@ impl Run {
 
     /// The hitch census: the executor's running totals published (`LIVE`, `explain_frame`).
     fn publish(&mut self) {
-        let st = &self.stats;
         let mut cyc = 0u64;
         // SAFETY: the current thread's pseudo-handle and a u64 for the count.
         unsafe { windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut cyc) };
         // SAFETY: reads the time-stamp counter.
         let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-        let x = ExecSample { cyc, tsc, at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns: self.k.sync().ex.stats.gpu_busy_ns, wait_ns: self.k.sync().ex.stats.wait_ns, cs: [self.lsnap.cs_inline_n, self.lsnap.cs_waits], cs_t: [self.lsnap.cs_inline, self.lsnap.prebuild_wait], gfx: [self.lsnap.gfx_pipes.saturating_sub(self.lsnap.gfx_prebuilt), self.lsnap.gfx_waits], gfx_t: [self.lsnap.gfx_inline, self.lsnap.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)], dparts: self.lsnap.draw_parts, xparts: [self.lsnap.t_place, self.lsnap.t_views, self.lsnap.t_record] };
+        let (gpu_ns, wait_ns) = if self.k.mode() == 1 {
+            (LX_GPU_NS.load(Ordering::Relaxed), LX_WAIT_NS.load(Ordering::Relaxed))
+        } else {
+            let lx = self.k.sync();
+            (lx.ex.stats.gpu_busy_ns, lx.ex.stats.wait_ns)
+        };
+        let st = &self.stats;
+        let x = ExecSample { cyc, tsc, at: Instant::now(), flips: self.flips, busy: st.busy, idle: st.idle, blocked: st.blocked, kinds: st.t_kinds, gpu_ns, wait_ns, cs: [self.lsnap.cs_inline_n, self.lsnap.cs_waits], cs_t: [self.lsnap.cs_inline, self.lsnap.prebuild_wait], gfx: [self.lsnap.gfx_pipes.saturating_sub(self.lsnap.gfx_prebuilt), self.lsnap.gfx_waits], gfx_t: [self.lsnap.gfx_inline, self.lsnap.gfx_prebuild_wait], draws: st.draws, dispatches: st.dispatches, reads: [ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed)], dparts: self.lsnap.draw_parts, xparts: [self.lsnap.t_place, self.lsnap.t_views, self.lsnap.t_record] };
         *LIVE.lock() = Some(x);
     }
 
@@ -13719,278 +13786,139 @@ impl Run {
     fn guest_point(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool) -> Result<(), String> {
         let point = g.flip.is_some() || extra.is_some() || force;
         let point_kind: u64 = if g.flip.is_some() { 1 } else if extra.is_some() { 2 } else if force { 3 } else { 0 };
-        let mut acts = Vec::new();
-        if let Some((handle, index, arg, tag, hand)) = g.flip {
-            use crate::hle::libs::videoout;
-            let mut r = videoout::reserve_flip(handle, index, arg, tag);
-            if r == Err(videoout::ERR_FLIP_QUEUE_FULL) {
-                self.k.sync().ex.flush()?;
-                let tq = Instant::now();
-                while r == Err(videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() && !GUEST_SAW_LOST.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_micros(500));
-                    r = videoout::reserve_flip(handle, index, arg, tag);
-                }
-                let d = tq.elapsed();
-                if d > Duration::from_millis(100) {
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    if N.fetch_add(1, Ordering::Relaxed) < 40 {
-                        crate::info!("native exec: alone mode: the flip of buffer {index} waited {:.0} ms for room in the flip queue at the executor's flip {}; {} of the title's reads of GPU results waiting", d.as_secs_f64() * 1e3, self.flips, READS_WAITING.load(Ordering::Relaxed));
-                    }
-                }
-            }
-            static FLIP_LOG: AtomicU64 = AtomicU64::new(0);
-            if FLIP_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
-                crate::info!("native exec: alone mode: flip of buffer {index} reserved at the executor's flip {} ({:?})", self.flips, r);
-            }
-            match r {
-                Ok(t) => acts.push(GuestDone::Commit(t, [hand[0], hand[1], hand[2], hand[3], super::shadow::hand_clock_ns()])),
-                Err(e) => crate::warn!("native exec: alone mode: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})"),
-            }
-            crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed);
+        // (The lister makes the effect: a gather point at a point or where write-backs are pending,
+        // held to the next point otherwise (`Lister::guest_point`, NATIVE-DESIGN.md 10). Its mark
+        // keys what the order side keeps of it, done once the guest thread has passed a point at or
+        // after it (`GUEST_M_DONE`). Where the lister may make a gather point (`wb_maybe`: work with
+        // written ranges or a copy since the last), the order side's part of it here: the imports'
+        // service and the gathered sets.)
+        let m = self.next_mark();
+        if exact_wb() {
+            self.maybe_held = !point;
         }
-        if !g.data.is_empty() {
-            acts.push(GuestDone::Write(g.addr, g.data));
-        }
-        if g.timestamp {
-            acts.push(GuestDone::Clock(g.addr));
-        }
-        if let Some(c) = g.interrupt {
-            acts.push(GuestDone::Eop(c));
-        }
-        if let Some((src, n)) = g.copy {
-            acts.push(GuestDone::Copy(src, g.addr, n));
-        }
-        if let Some((buf, size, flags)) = g.lod {
-            if buf != 0 && size >= crate::gpu::lodstats::BUFFER_BYTES {
-                let reset = (flags >> 19) & 1 != 0;
-                // (Measured by the native modules, `compile::lod_stats_on`: the statistics copied
-                // after the work so far, read once the GPU passed it.)
-                let measured = if ::native::compile::lod_stats_on() {
-                    let slot = crate::gpu::lodstats::take_slot();
-                    match self.k.sync().ex.lod_stats_copy(slot as u64, reset) {
-                        Ok(()) => Some((slot, self.k.sync().ex.lod_stats_slot(slot as u64))),
-                        Err(e) => {
-                            crate::gpu::lodstats::release_slot(slot);
-                            crate::warn!("native exec: alone mode: the LOD statistics not copied: {e}");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                acts.push(GuestDone::Lod(buf, reset, measured));
-            }
-        }
-        // (The small ranges the dispatches since the last effect wrote, copied after their work and
-        // written to guest memory before the effect: the CPU's counters and flags.)
-        let mut wbs: Vec<(u64, u64, u64)> = Vec::new();
-        let mut wb_pages = Pages::default();
-        if !self.k.sync().wb_pending.is_empty() {
-            let mut r = std::mem::take(&mut self.k.sync().wb_pending);
-            r.sort_unstable();
-            let mut merged: Vec<(u64, u64)> = Vec::new();
-            for (a, n) in r {
-                match merged.last_mut() {
-                    Some(l) if a <= l.0 + l.1 => l.1 = l.1.max(a + n - l.0),
-                    _ => merged.push((a, n)),
-                }
-            }
-            if landed_exact() {
-                let (lo, hi) = (MARKS_BASE, MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES);
-                for &(a, n) in &merged {
-                    let (a0, a1) = (a.max(lo), (a + n).min(hi));
-                    if a1 > a0 {
-                        wb_pages.add(a0 >> 12, (a1 + PAGE - 1) >> 12);
-                    }
-                }
-            }
-            wbs = self.k.sync().ex.wb_copy_many(&merged)?;
-        }
-        if let Some(e) = extra {
-            acts.push(e);
-        }
-        if exact_wb() && !point && wbs.is_empty() {
-            self.held.append(&mut acts);
-            self.stats.held_acts += 1;
-            return Ok(());
-        }
-        if exact_wb() && !self.held.is_empty() {
-            let mut h = std::mem::take(&mut self.held);
-            h.append(&mut acts);
-            acts = h;
-        }
-        // (`landed_exact`: the guest thread's own writes, labels, timestamps, COPY_DATA and LOD
-        // statistics, stamped as they land with the range write-backs: the gathers' pages do not
-        // hold them, and the stamps by block had covered them only where GPU work wrote their
-        // block. 2-4 load words a boot had changed with no stamp at the level start, runs -020441
-        // and -023506.)
-        if landed_exact() {
-            let (lo, hi) = (MARKS_BASE, MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES);
-            for a in &acts {
-                let (d, n) = match a {
-                    GuestDone::Write(d, v) => (*d, 4 * v.len() as u64),
-                    GuestDone::Clock(d) => (*d, 8),
-                    GuestDone::Copy(_, d, n) => (*d, *n),
-                    GuestDone::Lod(d, _, _) => (*d, crate::gpu::lodstats::BUFFER_BYTES),
-                    _ => continue,
-                };
-                let (a0, a1) = (d.max(lo), (d + n).min(hi));
-                if a1 > a0 {
-                    wb_pages.add(a0 >> 12, (a1 + PAGE - 1) >> 12);
-                }
-            }
-        }
-        // (Every 120 flips: the imports nothing was copied from or landed in for 300 of the
-        // executor's flips, made 300 or more of its flips before, given back, so their pages are
-        // not locked (`Imports::idle`, `import_idle_on`); under the PC's memory pressure every 15
-        // flips after 30 (`import_press_on`). A new import is used at its first copy.)
-        let press = import_press_on() && PHYS_PRESSURE.load(Ordering::Relaxed);
-        let (every_i, keep_i) = import_idle_override().unwrap_or(if press { (15, 30) } else { (120, 300) });
-        if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + every_i {
-            self.stats.last_import_idle = self.flips;
-            let keep = keep_i;
-            if self.flips > keep {
-                let u = import_use_map();
-                let cut = (self.flips + 1 - keep) as u32;
-                let idle = |s: u64, e: u64| {
-                    let (a, b) = (s.max(SPAN_BASE), e.min(SPAN_END));
-                    b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| u.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut)) && !super::hold::any_in(s, e)
-                };
-                let starts = self.imports.as_ref().map(|im| im.idle(self.flips - keep, idle)).unwrap_or_default();
-                if !starts.is_empty() {
-                    let _ = self.k.sync().ex.flush();
-                    let (_, _, v) = self.k.sync().ex.timeline_info();
-                    let flips = self.flips;
-                    if let Some(im) = self.imports.as_mut() {
-                        let b = im.release(&starts, v, flips);
-                        self.stats.import_idle_rounds += 1;
-                        if self.stats.import_idle_rounds <= 3 || self.stats.import_idle_rounds % 20 == 0 {
-                            crate::info!("native exec: alone mode: {} imports nothing used for {keep} flips given back at flip {flips} ({} MiB; {} so far, {} MiB; {} live now, {} MiB)", starts.len(), b >> 20, im.idle_released, im.idle_bytes >> 20, im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20);
+        let mut plan = GatherPlan::default();
+        if !exact_wb() || point || self.wb_maybe {
+            self.wb_maybe = false;
+            // (Every 120 flips: the imports nothing was copied from or landed in for 300 of the
+            // executor's flips, made 300 or more of its flips before, given back, so their pages are
+            // not locked (`Imports::idle`, `import_idle_on`); under the PC's memory pressure every 15
+            // flips after 30 (`import_press_on`). A new import is used at its first copy.)
+            let press = import_press_on() && PHYS_PRESSURE.load(Ordering::Relaxed);
+            let (every_i, keep_i) = import_idle_override().unwrap_or(if press { (15, 30) } else { (120, 300) });
+            if self.imports.is_some() && import_idle_on() && mirror_trim_on() && self.flips >= self.stats.last_import_idle + every_i {
+                self.stats.last_import_idle = self.flips;
+                let keep = keep_i;
+                if self.flips > keep {
+                    let u = import_use_map();
+                    let cut = (self.flips + 1 - keep) as u32;
+                    let idle = |s: u64, e: u64| {
+                        let (a, b) = (s.max(SPAN_BASE), e.min(SPAN_END));
+                        b > a && (((a - SPAN_BASE) >> TOUCH_SHIFT)..=((b - 1 - SPAN_BASE) >> TOUCH_SHIFT)).all(|g| u.get(g as usize).is_some_and(|x| x.load(Ordering::Relaxed) < cut)) && !super::hold::any_in(s, e)
+                    };
+                    let starts = self.imports.as_ref().map(|im| im.idle(self.flips - keep, idle)).unwrap_or_default();
+                    if !starts.is_empty() {
+                        // (Their graves keyed by this point's mark: freed once the guest thread has
+                        // passed a point at or after it, the copies from them sent before it done.)
+                        let v = m;
+                        let flips = self.flips;
+                        if let Some(im) = self.imports.as_mut() {
+                            let b = im.release(&starts, v, flips);
+                            self.stats.import_idle_rounds += 1;
+                            if self.stats.import_idle_rounds <= 3 || self.stats.import_idle_rounds % 20 == 0 {
+                                crate::info!("native exec: alone mode: {} imports nothing used for {keep} flips given back at flip {flips} ({} MiB; {} so far, {} MiB; {} live now, {} MiB)", starts.len(), b >> 20, im.idle_released, im.idle_bytes >> 20, im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20);
+                            }
                         }
                     }
                 }
             }
-        }
-        // (Imports asked for or dropped since: made or dropped before the gather reads the table.)
-        if let Some(im) = self.imports.as_mut() {
-            if super::imports::pending() || im.has_graves() || im.has_entries() {
-                let _ = self.k.sync().ex.flush();
-                let (dev, sem, v) = self.k.sync().ex.timeline_info();
-                let passed = unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
-                im.service(&self.k.sync().ex.gpu, v, passed, self.flips);
+            // (Imports asked for or dropped since: made or dropped before the gather reads the table. By
+            // marks: this point's for what is made or dropped now, the guest thread's last passed for
+            // what is done, NATIVE-DESIGN.md 10.)
+            if let Some(im) = self.imports.as_mut() {
+                if super::imports::pending() || im.has_graves() || im.has_entries() {
+                    im.service(m, GUEST_M_DONE.load(Ordering::Acquire), self.flips);
+                }
             }
-        }
-        // (Exact write-backs: the dwords the work since the last gather stored, gathered after it
-        // and written to guest memory first, NATIVE-DESIGN.md 7k.)
-        let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
-        let mut written: Vec<(u64, u64)> = Vec::new();
-        let mut gathered_pages: Option<Pages> = None;
-        let mut gathered_bytes: Option<Bytes> = None;
-        let mut gathered_seq = 0u32;
-        let mut gath_by_lane: Option<[Pages; 2]> = None;
-        if gathered {
-            let d = std::mem::take(&mut self.dirty_gather);
-            gathered_bytes = Some(std::mem::take(&mut self.wb_bytes));
-            gathered_seq = self.pend.next_set();
-            if self.k.sync().ex.lanes_active() {
-                gath_by_lane = Some(std::mem::take(&mut self.dirty_by_lane));
-            }
-            // (`DS_NATIVE_ALONE_TELL_MAIN=1`, diagnosis: told to main's write tracking. On by default it
-            // made the gameplay picture far worse, a green face, blue stone, the screen white then
-            // blue, run -202618: main's cache reloaded images whose truth is the executor's.)
-            static TELL: OnceLock<bool> = OnceLock::new();
-            if *TELL.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TELL_MAIN").ok().as_deref() == Some("1")) {
-                written = d.0.iter().map(|(&a, &b)| (a << 12, (b - a) << 12)).collect();
-            }
-            self.stats.gath_sum += d.len();
-            for (&a, &b) in &d.0 {
-                self.gath_flip.add(a, b);
-            }
-            if gather_owners() {
+            // (Exact write-backs: the dwords the work since the last gather stored, gathered after it
+            // and written to guest memory first, NATIVE-DESIGN.md 7k.)
+            let gathered = exact_wb() && std::mem::take(&mut self.gather_due);
+            let mut written: Vec<(u64, u64)> = Vec::new();
+            let mut gathered_pages: Option<Pages> = None;
+            let mut gathered_bytes: Option<Bytes> = None;
+            let mut gathered_seq = 0u32;
+            let mut gath_by_lane: Option<[Pages; 2]> = None;
+            if gathered {
+                let d = std::mem::take(&mut self.dirty_gather);
+                gathered_bytes = Some(std::mem::take(&mut self.wb_bytes));
+                gathered_seq = self.pend.next_set();
+                if lanes_on() && self.k.sync().ex.lanes_active() {
+                    gath_by_lane = Some(std::mem::take(&mut self.dirty_by_lane));
+                }
+                // (`DS_NATIVE_ALONE_TELL_MAIN=1`, diagnosis: told to main's write tracking. On by default it
+                // made the gameplay picture far worse, a green face, blue stone, the screen white then
+                // blue, run -202618: main's cache reloaded images whose truth is the executor's.)
+                static TELL: OnceLock<bool> = OnceLock::new();
+                if *TELL.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TELL_MAIN").ok().as_deref() == Some("1")) {
+                    written = d.0.iter().map(|(&a, &b)| (a << 12, (b - a) << 12)).collect();
+                }
+                self.stats.gath_sum += d.len();
                 for (&a, &b) in &d.0 {
-                    let mut p = a;
-                    while p < b {
-                        let e = b.min(((p >> 8) + 1) << 8);
-                        *self.stats.gath_owners.entry(crate::engine::owner(p << 12)).or_default() += e - p;
-                        p = e;
+                    self.gath_flip.add(a, b);
+                }
+                if gather_owners() {
+                    for (&a, &b) in &d.0 {
+                        let mut p = a;
+                        while p < b {
+                            let e = b.min(((p >> 8) + 1) << 8);
+                            *self.stats.gath_owners.entry(crate::engine::owner(p << 12)).or_default() += e - p;
+                            p = e;
+                        }
                     }
                 }
+                gathered_pages = Some(d);
             }
-            gathered_pages = Some(d);
-        }
-        // (Each lane's map gathered on its lane, NATIVE-DESIGN.md 7m step c.)
-        if gathered {
-            // (The gathers' census in order, `DS_NATIVE_WB_OWNERS=1`: the flip, the point, the queue.)
-            if self.stats.wbc_idx.0 != self.flips {
-                self.stats.wbc_idx = (self.flips, 0);
+            let mut tag = 0u64;
+            // (Each lane's map gathered on its lane, NATIVE-DESIGN.md 7m step c.)
+            if gathered {
+                // (The gathers' census in order, `DS_NATIVE_WB_OWNERS=1`: the flip, the point, the queue.)
+                if self.stats.wbc_idx.0 != self.flips {
+                    self.stats.wbc_idx = (self.flips, 0);
+                }
+                tag = (self.flips << 32) | (point_kind << 24) | ((self.cur_queue as u64 & 0xffff) << 8) | (self.stats.wbc_idx.1 & 0xff);
+                self.stats.wbc_idx.1 += 1;
             }
-            self.k.sync().ex.wbc_tag = (self.flips << 32) | (point_kind << 24) | ((self.cur_queue as u64 & 0xffff) << 8) | (self.stats.wbc_idx.1 & 0xff);
-            self.stats.wbc_idx.1 += 1;
-        }
-        if point_kind == 1 {
-            PROBE_ARMED.store(true, Ordering::Relaxed);
-        } else if gathered && probe_spin() > 0 && PROBE_ARMED.swap(false, Ordering::Relaxed) {
-            self.k.sync().ex.spin(probe_spin())?;
-        }
-        let gathers = if gathered { self.k.sync().ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
-        if acts.is_empty() && wbs.is_empty() && !gathered {
-            return Ok(());
-        }
-        self.k.sync().ex.flush()?;
-        let (dev, sem, v) = self.k.sync().ex.timeline_info();
-        if let Some(by) = gath_by_lane.filter(|b| !b[0].is_empty() || !b[1].is_empty()) {
-            self.gath_lanes.push_back((v, by, [self.k.sync().ex.lane_submitted(0), self.k.sync().ex.lane_submitted(1)]));
-        }
-        if let Some(p) = gathered_pages.filter(|p| !p.is_empty()) {
-            for (&a, &b) in &p.0 {
-                self.pending_union.add(a, b);
+            if let Some(p) = gathered_pages.filter(|p| !p.is_empty()) {
+                for (&a, &b) in &p.0 {
+                    self.pending_union.add(a, b);
+                }
+                self.gather_pending.push_back((m, p));
+                self.pend.seqs.push_back(gathered_seq);
+                if wb_bytes_kept() {
+                    self.wb_bytes_pending.push_back(gathered_bytes.take().unwrap_or_default());
+                }
             }
-            self.gather_pending.push_back((v, p));
-            self.pend.seqs.push_back(gathered_seq);
-            if wb_bytes_kept() {
-                self.wb_bytes_pending.push_back(gathered_bytes.take().unwrap_or_default());
-            }
+            plan = GatherPlan { gathered, tag, by_lane: gath_by_lane, written };
+            self.exact_report();
         }
-        if !wb_pages.is_empty() {
-            self.ranges_pending.push_back((v, wb_pages));
-        }
-        if !gathers.is_empty() {
-            let n = gathers.len();
-            for (i, (ring, heads, k)) in gathers.into_iter().enumerate() {
-                acts.insert(i, GuestDone::Gather(ring, heads, k));
-            }
-            if !written.is_empty() {
-                acts.insert(n, GuestDone::Written(written));
-            }
-        }
-        if !wbs.is_empty() {
-            self.k.sync().ex.wb_assign(v);
-            static WB_REP: parking_lot::Mutex<Option<(Instant, u64, u64, u64, u64, u64)>> = parking_lot::Mutex::new(None);
-            let st = self.k.sync().ex.stats;
-            let mut rep = WB_REP.lock();
-            let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
-            if t.elapsed() >= Duration::from_secs(10) {
+        self.k.go(move |l| l.guest_point(g, extra, force, point_kind, m, plan));
+        Ok(())
+    }
 
-                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit)", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
-                *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
-            }
-            drop(rep);
-            let (base, rel) = self.k.sync().ex.wb_info();
-            static WB_LOGGED: AtomicU64 = AtomicU64::new(0);
-            if WB_LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
-                crate::info!("native exec: alone mode: {} ranges ({} bytes) written back after timeline value {v}", wbs.len(), wbs.iter().map(|e| e.2).sum::<u64>());
-            }
-            acts.insert(0, GuestDone::WriteBacks(base, wbs, rel, v));
-        }
-        if GUEST_SENT.fetch_add(1, Ordering::Relaxed) < 30 {
-            crate::info!("native exec: alone mode: {} guest effects after timeline value {v} (flip {})", acts.len(), self.flips);
-        }
+    /// The next mark (`mk`).
+    fn next_mark(&mut self) -> u64 {
+        self.mk += 1;
+        self.mk
+    }
+
+    /// Every 10 s with exact write-backs (`guest_point`): the gathers and effects so far, and the
+    /// imports' census.
+    fn exact_report(&mut self) {
         if exact_wb() {
             static EXACT_REP: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
             let mut t = EXACT_REP.lock();
             if t.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                 *t = Some(Instant::now());
-                crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.k.sync().ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), self.stats.held_acts, self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
+                crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.k.sync().ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), HELD_ACTS.load(Ordering::Relaxed), self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.k.sync().ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
                     { let lx = self.k.sync(); crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits (left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, lx.ex.stats.import_copies, lx.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked); }
@@ -14002,9 +13930,6 @@ impl Run {
                 }
             }
         }
-        LAST_SENT_V.fetch_max(v, Ordering::Release);
-        guest_send(dev, sem, v, acts);
-        Ok(())
     }
 
     /// Copies from imports (`copies`: buffer, offset, address, bytes) just recorded, their imports
@@ -14020,32 +13945,6 @@ impl Run {
         bufs.dedup();
         if im.in_graves(&bufs) {
             let _ = im.hold_graves(&bufs, flips);
-        }
-    }
-
-    /// Lanes: copies from imported guest memory into the mirror (`copies`: buffer, offset, address,
-    /// bytes), recorded on this lane, after the other lane's gathers of their pages still in flight
-    /// (`gath_lanes`; this lane's own are before them in its queue's order).
-    fn copies_after_gathers(&mut self, copies: &[(ash::vk::Buffer, u64, u64, u64)]) {
-        if self.gath_lanes.is_empty() {
-            return;
-        }
-        let done = GUEST_V_DONE.load(Ordering::Acquire);
-        while self.gath_lanes.front().is_some_and(|e| e.0 <= done) {
-            self.gath_lanes.pop_front();
-        }
-        let other = 1 - self.k.sync().ex.cur_lane();
-        let mut need = 0u64;
-        for (_, by, lv) in &self.gath_lanes {
-            if lv[other] > need && copies.iter().any(|&(_, _, a, n)| by[other].overlaps(a >> 12, (a + n + PAGE - 1) >> 12)) {
-                need = lv[other];
-            }
-        }
-        if need > 0 {
-            self.stats.lane_gath_waits += 1;
-            if let Err(e) = self.k.sync().ex.lane_wait(other, need) {
-                crate::warn!("native exec: lanes: a copy's wait for the other lane's gather: {e}");
-            }
         }
     }
 
@@ -14436,13 +14335,14 @@ impl Run {
             for &(_, _, a, n) in &copies {
                 mark_import_use(a, a + n, self.flips);
             }
-            self.copies_after_gathers(&copies);
-            self.k.sync().ex.copy_imports(&copies)?;
+            let lx = self.k.sync();
+            lx.copies_after_gathers(&copies);
+            lx.ex.copy_imports(&copies)?;
             if between {
                 self.hold_late_imports(&copies);
             }
             if label_overlay() && !self.pending_labels.is_empty() {
-                let done = GUEST_V_DONE.load(Ordering::Acquire);
+                let done = GUEST_M_DONE.load(Ordering::Acquire);
                 let mut again: Vec<(u64, u32)> = Vec::new();
                 for &(_, _, a, n) in &copies {
                     again.extend(self.pending_labels.range(a..a + n).filter(|(_, e)| e.0 > done).map(|(&x, e)| (x, e.1)));
@@ -14555,7 +14455,7 @@ impl Run {
                 tcounts[1] = self.k.sync().ex.mirror.pages.saturating_sub(b0);
                 self.stats.take_zero_pages += zeros.iter().map(|r| r.1 / PAGE).sum::<u64>();
                 if label_overlay() && !self.pending_labels.is_empty() {
-                    let done = GUEST_V_DONE.load(Ordering::Acquire);
+                    let done = GUEST_M_DONE.load(Ordering::Acquire);
                     let mut again: Vec<(u64, u32)> = Vec::new();
                     for &(a, n) in &zeros {
                         again.extend(self.pending_labels.range(a..a + n).filter(|(_, e)| e.0 > done).map(|(&x, e)| (x, e.1)));
@@ -14606,7 +14506,7 @@ impl Run {
             }
             self.stats.take_cpu_pages += taken;
             let overlay = label_overlay() && !self.pending_labels.is_empty();
-            let done = if overlay { GUEST_V_DONE.load(Ordering::Acquire) } else { 0 };
+            let done = if overlay { GUEST_M_DONE.load(Ordering::Acquire) } else { 0 };
             let labels = &self.pending_labels;
             let mut overlays = 0u64;
             let mut patch = |g: u64, b: &mut [u8]| {
@@ -15613,7 +15513,10 @@ impl Run {
     /// The gathers the guest thread has done since the last look: their pages stamped as landed
     /// (`stamp_landed`) and out of the pending union (`mirror_split`, `loads_clean_counted`).
     fn settle_gathers(&mut self) {
-        let done = GUEST_V_DONE.load(Ordering::Acquire);
+        let done = GUEST_M_DONE.load(Ordering::Acquire);
+        if RANGES_FB_ANY.swap(false, Ordering::AcqRel) {
+            self.ranges_pending.extend(std::mem::take(&mut *RANGES_FB.lock()));
+        }
         // (`landed_exact`: the range write-backs' pages and the pages the gathers' records wrote
         // stamped once the guest thread passed their value, instead of the written ranges' pages.)
         while self.ranges_pending.front().is_some_and(|&(v, _)| v <= done) {
@@ -15907,18 +15810,20 @@ impl Run {
     fn drain_guest(&mut self) {
         let t = Instant::now();
         let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
+        // (Done once the guest thread has passed the point the lister makes of it: its mark, the
+        // last, `GUEST_M_DONE`. The lister flushes the work so far and sends it even when empty.)
         let _ = self.guest_point(empty, None, true);
-        let _ = self.k.sync().ex.flush();
+        let want_m = self.mk;
+        // (When the GPU passed the point's value, and the guest thread's time over effects
+        // meanwhile: which of the two a long drain waits for.)
+        let (dev, sem, _) = self.k.sync().ex.timeline_info();
         let want = LAST_SENT_V.load(Ordering::Acquire);
         let done0 = GUEST_V_DONE.load(Ordering::Acquire);
-        // (When the GPU passed the last value, and the guest thread's time over effects meanwhile:
-        // which of the two a long drain waits for.)
-        let (dev, sem, _) = self.k.sync().ex.timeline_info();
         let gpu_now = || unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
         let a0 = GUEST_APPLY_NS.load(Ordering::Relaxed);
         let mut gpu_at: Option<Duration> = None;
         let tw = Instant::now();
-        while GUEST_V_DONE.load(Ordering::Acquire) < want && t.elapsed() < Duration::from_secs(2) && !crate::gpu::shutting_down() {
+        while GUEST_M_DONE.load(Ordering::Acquire) < want_m && t.elapsed() < Duration::from_secs(2) && !crate::gpu::shutting_down() {
             if gpu_at.is_none() && gpu_now() >= want {
                 gpu_at = Some(tw.elapsed());
             }
@@ -15943,7 +15848,7 @@ impl Run {
                 crate::info!("native exec: alone mode: a drain of {:.1} ms at flip {} ({:.1} ms waiting for {} timeline values to be done; the GPU passed the last {gpu}, the guest thread's effects took {:.1} ms meanwhile): {site}, {} pages, {} GPU-written since the last drain ({} of them with GPU results not yet in guest memory), {} DMA-written; the first GPU-written one's allocator {}", t.elapsed().as_secs_f64() * 1e3, self.flips, tw.elapsed().as_secs_f64() * 1e3, want.saturating_sub(done0), (GUEST_APPLY_NS.load(Ordering::Relaxed) - a0) as f64 / 1e6, n[1], n[2], n[3], n[4], n[5]);
             }
         }
-        if GUEST_V_DONE.load(Ordering::Acquire) < want {
+        if GUEST_M_DONE.load(Ordering::Acquire) < want_m {
             self.stats.sync_late += 1;
         }
         let (g, d) = (std::mem::take(&mut self.gpu_dirty), std::mem::take(&mut self.dma_dirty));
@@ -16050,7 +15955,15 @@ impl Run {
             self.k.want.breaks += 1;
         }
         let tk = Tick::now();
-        let before = (self.lsnap.pipes + self.lsnap.gfx_pipes, self.k.sync().img.stats.now_fills + self.k.sync().img.stats.refills, self.k.sync().ex.stats.binds, self.k.sync().ex.stats.wait_ns, self.stats.t_frame_wait);
+        // (The lister's counts before it for the log of a long op: where it runs inline only, the
+        // op's work then in the op, `link::Link::mode`.)
+        let inline = self.k.mode() == 0;
+        let before = if inline {
+            let lx = self.k.sync();
+            (self.lsnap.pipes + self.lsnap.gfx_pipes, lx.img.stats.now_fills + lx.img.stats.refills, lx.ex.stats.binds, lx.ex.stats.wait_ns, self.stats.t_frame_wait)
+        } else {
+            (self.lsnap.pipes + self.lsnap.gfx_pipes, 0, 0, 0, self.stats.t_frame_wait)
+        };
         // (An upload or a take: its ranges and bytes, and the counts it moves, for the log of a
         // long one, `up_counts`: 186 ms of uploads in one hitch frame, one take of 116 ms, run
         // -055551, with no wait for the GPU in it.)
@@ -16065,7 +15978,7 @@ impl Run {
             Op::Take(ranges, at) => self.take_op(ranges, at),
             Op::Upload(mut v) => {
                 // (Lanes: these pages written into the mirror on this lane now, `win_copy`.)
-                if self.k.sync().ex.lanes_active() {
+                if lanes_on() && self.k.sync().ex.lanes_active() {
                     let lx = self.k.sync();
                     let (l, nv) = (lx.ex.cur_lane() as u8, lx.ex.lane_next_value(lx.ex.cur_lane()));
                     for (a, b) in &v {
@@ -16077,7 +15990,7 @@ impl Run {
                 // (`native coherent` with imports: what imported guest memory holds is copied by the
                 // GPU in its order, after a gather where GPU work wrote its pages since the last one;
                 // no drain, no read of it here. The rest as before, its windows asked for.)
-                let mut gpu_r = Ok(());
+                let gpu_r = Ok(());
                 if alone() && COHERENT.load(Ordering::Relaxed) && self.imports.is_some() {
                     let mut copies: Vec<(ash::vk::Buffer, u64, u64, u64)> = Vec::new();
                     let mut rest: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -16107,9 +16020,15 @@ impl Run {
                         for &(_, _, a, n) in &copies {
                             mark_import_use(a, a + n, self.flips);
                         }
-                        self.copies_after_gathers(&copies);
-                        gpu_r = self.k.sync().ex.copy_imports(&copies);
-                        if between && gpu_r.is_ok() {
+                        // (Recorded by the lister in its place, with the lanes after the other lane's
+                        // gathers of their pages, `copies_after_gathers`.)
+                        let cs = copies.clone();
+                        self.k.go(move |l| {
+                            l.copies_after_gathers(&cs);
+                            let r = l.ex.copy_imports(&cs);
+                            l.ok(r);
+                        });
+                        if between {
                             self.hold_late_imports(&copies);
                         }
                         QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -16141,10 +16060,13 @@ impl Run {
                     gpu_r
                 } else {
                     let bytes: u64 = v.iter().map(|i| i.1.len() as u64).sum();
-                    let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
-                    let r = self.k.sync().ex.upload_many(&items);
+                    self.k.go(move |l| {
+                        let items: Vec<(u64, &[u8])> = v.iter().map(|(a, b)| (*a, &b[..])).collect();
+                        let r = l.ex.upload_many(&items);
+                        l.ok(r);
+                    });
                     QUEUED_BYTES.fetch_sub(bytes.min(QUEUED_BYTES.load(Ordering::Relaxed)), Ordering::Relaxed);
-                    gpu_r.and(r)
+                    gpu_r
                 }
             }
             Op::Dispatch(d) => {
@@ -16162,9 +16084,13 @@ impl Run {
                 // writes noted: both before the lister runs it, NATIVE-DESIGN.md 10.)
                 let unl = if d.prog.layout.handles.is_empty() { Vec::new() } else { self.unlanded_tsharps(&d.rec, d.snap) };
                 self.note_written(q, &d.wb, d.prog.hash, false);
+                if alone() && !d.wb.is_empty() {
+                    self.wb_maybe = true;
+                }
                 let m0 = ITEM_RUNS_X[1].load(Ordering::Relaxed);
                 let r = if d.gpu.is_empty() {
-                    self.k.sync().dispatch(*d, &unl)
+                    self.k.send(link::Item::Dispatch(d, unl));
+                    Ok(())
                 } else {
                     let mut d = d;
                     let gpu = std::mem::take(&mut d.gpu);
@@ -16177,27 +16103,21 @@ impl Run {
                 r
             }
             Op::Write { addr, data, wd } => {
-                self.k.sync().ex.gsync(0, addr);
                 let lw = label_watch();
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
                 }
-                // (RELEASE_MEM and WRITE_DATA write after the work before them: as buffer markers,
-                // `label_markers`, or after a full barrier.)
-                let lm = label_markers();
-                let mark = lm >= 1 && self.k.sync().ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.k.sync().ex.full_pending()));
-                if !mark {
-                    self.k.sync().ex.order_why(0);
-                }
-                let due = self.k.sync().ex.submitted() + 1;
+                // (Its labels' due by its mark: delivered once the guest thread has passed a point
+                // after it, `GUEST_M_DONE`, NATIVE-DESIGN.md 10.)
+                let m = self.next_mark();
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
                     self.fresh.insert(addr + 4 * k as u64);
                     if alone() {
-                        self.label_due.insert(addr + 4 * k as u64, due);
+                        self.label_due.insert(addr + 4 * k as u64, m);
                     }
                     if wb_turn_on() && super::shadow::reset_seen(addr + 4 * k as u64) {
-                        flag_write_note(addr + 4 * k as u64, self.flips, q, *v, due);
+                        flag_write_note(addr + 4 * k as u64, self.flips, q, *v, m);
                     }
                 }
                 // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)
@@ -16207,12 +16127,13 @@ impl Run {
                     if wb_bytes_kept() {
                         self.wb_bytes.add(addr, addr + 4 * data.len() as u64);
                     }
-                    if self.k.sync().ex.lanes_active() {
-                        self.dirty_by_lane[self.k.sync().ex.cur_lane()].add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
+                    if lanes_on() && self.k.sync().ex.lanes_active() {
+                        let ln = self.k.sync().ex.cur_lane();
+                        self.dirty_by_lane[ln].add(addr >> 12, (addr + 4 * data.len() as u64 + PAGE - 1) >> 12);
                     }
                 }
                 // (Lanes: the label's release by this lane and its next value, `label_rel`.)
-                if self.k.sync().ex.lanes_active() && !data.is_empty() {
+                if lanes_on() && !data.is_empty() && self.k.sync().ex.lanes_active() {
                     let lx = self.k.sync();
                     let (l, v) = (lx.ex.cur_lane(), lx.ex.lane_next_value(lx.ex.cur_lane()));
                     for k in 0..data.len() as u64 {
@@ -16223,48 +16144,58 @@ impl Run {
                 // take's copy of their page puts them back, `pending_labels`.)
                 if label_overlay() && alone() && !data.is_empty() {
                     if self.pending_labels.len() > 4096 {
-                        let done = GUEST_V_DONE.load(Ordering::Acquire);
+                        let done = GUEST_M_DONE.load(Ordering::Acquire);
                         self.pending_labels.retain(|_, e| e.0 > done);
                     }
                     for (k, v) in data.iter().enumerate() {
-                        self.pending_labels.insert(addr + 4 * k as u64, (due, *v));
+                        self.pending_labels.insert(addr + 4 * k as u64, (m, *v));
                     }
                 }
-                if in_span(addr, 4 * data.len() as u64) {
-                    if mark {
-                        self.k.sync().ex.write_marker(addr, &data)
-                    } else {
-                        self.k.sync().ex.write(addr, &data)
-                    }
-                } else {
-                    Ok(())
-                }
+                let span = in_span(addr, 4 * data.len() as u64);
+                self.k.go(move |l| l.cp_write(addr, data, wd, m, span));
+                Ok(())
             }
             Op::Fill { addr, bytes, value } => {
-                self.k.sync().ex.order_why(1);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                 }
-                self.k.sync().ex.fill(addr, bytes, value)
+                self.k.go(move |l| {
+                    l.ex.order_why(1);
+                    let r = l.ex.fill(addr, bytes, value);
+                    l.ok(r);
+                });
+                Ok(())
             }
             Op::Copy { src, dst, bytes } => {
-                self.k.sync().ex.order_why(2);
-                if alone() && alone_wb_on() {
-                    self.k.sync().wb_pending.push((dst, bytes));
+                let wb = alone() && alone_wb_on();
+                if wb {
+                    self.wb_maybe = true;
                 }
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
                     self.gpu_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                 }
-                self.k.sync().ex.copy(src, dst, bytes)
+                self.k.go(move |l| {
+                    l.ex.order_why(2);
+                    if wb {
+                        l.wb_pending.push((dst, bytes));
+                    }
+                    let r = l.ex.copy(src, dst, bytes);
+                    l.ok(r);
+                });
+                Ok(())
             }
             // (A passed wait: what follows comes after its producer's work.)
             Op::Wait { addr, wide, func, reference, mask, walk, .. } => {
-                self.k.sync().ex.gsync(1, addr);
+                // (What follows after its producer's work, recorded by the lister in its place.)
+                self.k.go(move |l| {
+                    l.ex.gsync(1, addr);
+                    l.ex.order_why(3);
+                });
                 // (Lanes: a label the other lane released last: this lane's work from here after
                 // that release, NATIVE-DESIGN.md 7m step d.)
-                if self.k.sync().ex.lanes_active() {
+                if lanes_on() && self.k.sync().ex.lanes_active() {
                     if let Some(&(l, v)) = self.label_rel.get(&addr) {
                         if l as usize != self.k.sync().ex.cur_lane() {
                             if let Err(e) = self.k.sync().ex.lane_wait(l as usize, v) {
@@ -16277,7 +16208,7 @@ impl Run {
                 if alone() && self.label_due.contains_key(&addr) {
                     let ok = |v: u64| compare(func, v & mask, reference & mask);
                     let own = self.wait_value(addr, wide).filter(|_| self.is_fresh(addr, wide));
-                    let done = GUEST_V_DONE.load(Ordering::Acquire);
+                    let done = GUEST_M_DONE.load(Ordering::Acquire);
                     let delivered = self.label_due.get(&addr).is_some_and(|&d| done >= d);
                     let (walk_ok, guest_ok) = (walk.is_some_and(ok), guest_value(addr, wide).is_some_and(ok));
                     let own_ok = own.is_some_and(ok) && !delivered;
@@ -16299,15 +16230,16 @@ impl Run {
                 }
                 if order_watch().is_some() {
                     let ok = |v: u64| compare(func, v & mask, reference & mask);
-                    let done = GUEST_V_DONE.load(Ordering::Acquire);
+                    let done = GUEST_M_DONE.load(Ordering::Acquire);
                     let due = self.label_due.get(&addr).copied();
-                    let w = format!("{addr:#x} (function {func}, reference {reference:#x}): the walk's {walk:x?} {}, own {:x?} fresh {} due {due:?} done {done}, guest memory's {:x?} {}", walk.is_some_and(ok), self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide), guest_value(addr, wide).is_some_and(ok));
-                    self.k.sync().stats.last_wait_why.insert(q, w);
+                    let w = format!("{addr:#x} (function {func}, reference {reference:#x}): the walk's {walk:x?} {}, own {:x?} fresh {} due at mark {due:?} marks done {done}, guest memory's {:x?} {}", walk.is_some_and(ok), self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide), guest_value(addr, wide).is_some_and(ok));
+                    self.k.go(move |l| {
+                        l.stats.last_wait_why.insert(q, w);
+                    });
                 }
                 if addr == label_watch() && label_line() {
                     crate::info!("native exec: label {addr:#x} at flip {}: queue {q:#x} passes its wait (function {func}, reference {reference:#x}, mask {mask:#x}): the walk's value {walk:x?}, the executor's own {:x?} (fresh {}), guest memory's {:x?}", self.flips, self.wait_value(addr, wide), self.is_fresh(addr, wide), guest_value(addr, wide));
                 }
-                self.k.sync().ex.order_why(3);
                 // (The takes' floor raised only for a wait the CPU may have released after the walk:
                 // one met by its label's value at the walk, or by the executor's own write of it,
                 // brings no CPU writes the commands after it could read beyond those before their
@@ -16327,7 +16259,7 @@ impl Run {
                 Ok(())
             }
             Op::Barrier => {
-                self.k.sync().ex.order_why(4);
+                self.k.go(|l| l.ex.order_why(4));
                 Ok(())
             }
             Op::Draw(d) => {
@@ -16344,8 +16276,12 @@ impl Run {
                     d.ps.as_ref().filter(|ps| !ps.0.layout.handles.is_empty()).map_or_else(Vec::new, |ps| self.unlanded_tsharps(&ps.2, d.snap)),
                 ];
                 self.note_written(q, &d.wb, d.vs.0.hash, true);
+                if alone() && !d.wb.is_empty() {
+                    self.wb_maybe = true;
+                }
                 if d.gpu.is_empty() {
-                    self.k.sync().draw(d, &unl)
+                    self.k.send(link::Item::Draw(d, unl));
+                    Ok(())
                 } else {
                     let mut d = d;
                     let gpu = std::mem::take(&mut d.gpu);
@@ -16358,15 +16294,23 @@ impl Run {
             Op::FastClear(c) => {
                 self.cur_queue = q;
                 (self.k.want.seq, self.k.want.q) = (self.seq, q);
-                self.k.sync().fast_clear(*c)
+                self.k.go(move |l| {
+                    let r = l.fast_clear(*c);
+                    l.ok(r);
+                });
+                Ok(())
             }
             Op::ImageFill { base, len, value, writer, color } => {
                 self.cur_queue = q;
                 (self.k.want.seq, self.k.want.q) = (self.seq, q);
-                match color {
-                    Some(c) => self.k.sync().image_fill_color(base, len, c, writer),
-                    None => self.k.sync().image_fill(base, len, value, writer),
-                }
+                self.k.go(move |l| {
+                    let r = match color {
+                        Some(c) => l.image_fill_color(base, len, c, writer),
+                        None => l.image_fill(base, len, value, writer),
+                    };
+                    l.ok(r);
+                });
+                Ok(())
             }
             // (Held frames: made an Upload at the release. Every frame drawn: applied before the
             // match, `snap_apply`.)
@@ -16388,7 +16332,6 @@ impl Run {
                         !busy
                     })
                     .collect();
-                let n = self.k.sync().ex.mirror_release(&gs);
                 let base = MARKS_BASE >> 12;
                 for &g in &gs {
                     let p0 = (SPAN_BASE >> 12) + g * per;
@@ -16399,7 +16342,10 @@ impl Run {
                         }
                     }
                 }
-                self.stats.mirror_unbound += n;
+                self.k.go(move |l| {
+                    let n = l.ex.mirror_release(&gs);
+                    MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
+                });
                 Ok(())
             }
             Op::Flip(buffer, tag) => {
@@ -17169,7 +17115,7 @@ impl Run {
                 Ok(())
             }
             Op::Views(v, smp) => {
-                self.k.sync().img.register(v, smp);
+                self.k.go(move |l| l.img.register(v, smp));
                 Ok(())
             }
             Op::End => {
@@ -17189,7 +17135,11 @@ impl Run {
                     };
                     let _ = self.guest_with(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, Some(GuestDone::SubEnd(q, n)));
                 }
-                self.k.sync().ex.flush()
+                self.k.go(|l| {
+                    let r = l.ex.flush();
+                    l.ok(r);
+                });
+                Ok(())
             }
             Op::Guest(g) => self.guest(*g),
         };
@@ -17219,7 +17169,13 @@ impl Run {
             }
         }
         // (Every frame drawn: an op that held its thread 30 ms or more, logged: a stutter's cause.)
-        if continuous() && took >= Duration::from_millis(30) {
+        if continuous() && took >= Duration::from_millis(30) && !inline {
+            self.stats.long_ops += 1;
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                crate::info!("native exec: a long op at flip {} (queue {q:#x}): {} took {:.1} ms on the order side ({:.1} ms of it for the frames in flight; its listing on the lister's thread)", self.flips, OP_KINDS[ok], took.as_secs_f64() * 1e3, (self.stats.t_frame_wait - before.4).as_secs_f64() * 1e3);
+            }
+        } else if continuous() && took >= Duration::from_millis(30) {
             self.stats.long_ops += 1;
             let due = self.stats.long_ops <= 40 || self.stats.last_long_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
             if due {
@@ -17996,6 +17952,269 @@ impl Lister {
             self.op_error(self.cur_queue, e);
         }
     }
+
+    /// After each batch on its own thread: its GPU's busy time and its waits for it, for the order
+    /// side's live sample (`Run::publish`) without a wait for the thread.
+    fn after_batch(&mut self) {
+        LX_GPU_NS.store(self.ex.stats.gpu_busy_ns, Ordering::Relaxed);
+        LX_WAIT_NS.store(self.ex.stats.wait_ns, Ordering::Relaxed);
+    }
+
+    /// A CP write (RELEASE_MEM, WRITE_DATA, `Op::Write`) after the work before it: as a buffer
+    /// marker (`label_markers`) or after a full barrier, recorded where it is in the guest's span.
+    /// `m` its mark (`Run::next_mark`): its labels due by it on the order side.
+    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool, m: u64, span: bool) {
+        self.m_seen = self.m_seen.max(m);
+        self.ex.gsync(0, addr);
+        let lm = label_markers();
+        let mark = lm >= 1 && self.ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.ex.full_pending()));
+        if !mark {
+            self.ex.order_why(0);
+        }
+        if span {
+            let r = if mark { self.ex.write_marker(addr, &data) } else { self.ex.write(addr, &data) };
+            self.ok(r);
+        }
+    }
+
+    /// The effect function's part on the lister (`Run::guest_point`): the effect's acts, the
+    /// write-backs of the ranges written since the last, the effect held to the next point where
+    /// it is no point and nothing is written back, else the gathers the order side asked for since
+    /// the last (`gather_want`), the work submitted and the acts sent to the guest thread with the
+    /// last mark seen.
+    fn guest_point(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool, point_kind: u64, m: u64, plan: GatherPlan) {
+        self.m_seen = self.m_seen.max(m);
+        if plan.gathered {
+            self.gather_want = true;
+            self.gather_tag = plan.tag;
+            if let Some(by) = plan.by_lane {
+                let mine = self.gather_by.get_or_insert_with(Default::default);
+                for (i, p) in by.iter().enumerate() {
+                    for (&a, &b) in &p.0 {
+                        mine[i].add(a, b);
+                    }
+                }
+            }
+            self.gather_written.extend(plan.written);
+        }
+        let r = self.guest_point_in(g, extra, force, point_kind);
+        self.ok(r);
+    }
+
+    fn guest_point_in(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool, point_kind: u64) -> Result<(), String> {
+        let point = g.flip.is_some() || extra.is_some() || force;
+        let mut acts = Vec::new();
+        if let Some((handle, index, arg, tag, hand)) = g.flip {
+            use crate::hle::libs::videoout;
+            let mut r = videoout::reserve_flip(handle, index, arg, tag);
+            if r == Err(videoout::ERR_FLIP_QUEUE_FULL) {
+                self.ex.flush()?;
+                let tq = Instant::now();
+                while r == Err(videoout::ERR_FLIP_QUEUE_FULL) && !crate::gpu::shutting_down() && !GUEST_SAW_LOST.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_micros(500));
+                    r = videoout::reserve_flip(handle, index, arg, tag);
+                }
+                let d = tq.elapsed();
+                if d > Duration::from_millis(100) {
+                    static N: AtomicU64 = AtomicU64::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                        crate::info!("native exec: alone mode: the flip of buffer {index} waited {:.0} ms for room in the flip queue at the executor's flip {}; {} of the title's reads of GPU results waiting", d.as_secs_f64() * 1e3, self.flips, READS_WAITING.load(Ordering::Relaxed));
+                    }
+                }
+            }
+            static FLIP_LOG: AtomicU64 = AtomicU64::new(0);
+            if FLIP_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
+                crate::info!("native exec: alone mode: flip of buffer {index} reserved at the executor's flip {} ({:?})", self.flips, r);
+            }
+            match r {
+                Ok(t) => acts.push(GuestDone::Commit(t, [hand[0], hand[1], hand[2], hand[3], super::shadow::hand_clock_ns()])),
+                Err(e) => crate::warn!("native exec: alone mode: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})"),
+            }
+            crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+        if !g.data.is_empty() {
+            acts.push(GuestDone::Write(g.addr, g.data));
+        }
+        if g.timestamp {
+            acts.push(GuestDone::Clock(g.addr));
+        }
+        if let Some(c) = g.interrupt {
+            acts.push(GuestDone::Eop(c));
+        }
+        if let Some((src, n)) = g.copy {
+            acts.push(GuestDone::Copy(src, g.addr, n));
+        }
+        if let Some((buf, size, flags)) = g.lod {
+            if buf != 0 && size >= crate::gpu::lodstats::BUFFER_BYTES {
+                let reset = (flags >> 19) & 1 != 0;
+                // (Measured by the native modules, `compile::lod_stats_on`: the statistics copied
+                // after the work so far, read once the GPU passed it.)
+                let measured = if ::native::compile::lod_stats_on() {
+                    let slot = crate::gpu::lodstats::take_slot();
+                    match self.ex.lod_stats_copy(slot as u64, reset) {
+                        Ok(()) => Some((slot, self.ex.lod_stats_slot(slot as u64))),
+                        Err(e) => {
+                            crate::gpu::lodstats::release_slot(slot);
+                            crate::warn!("native exec: alone mode: the LOD statistics not copied: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                acts.push(GuestDone::Lod(buf, reset, measured));
+            }
+        }
+        // (The small ranges the dispatches since the last effect wrote, copied after their work and
+        // written to guest memory before the effect: the CPU's counters and flags.)
+        let mut wbs: Vec<(u64, u64, u64)> = Vec::new();
+        let mut wb_pages = Pages::default();
+        if !self.wb_pending.is_empty() {
+            let mut r = std::mem::take(&mut self.wb_pending);
+            r.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::new();
+            for (a, n) in r {
+                match merged.last_mut() {
+                    Some(l) if a <= l.0 + l.1 => l.1 = l.1.max(a + n - l.0),
+                    _ => merged.push((a, n)),
+                }
+            }
+            if landed_exact() {
+                let (lo, hi) = (MARKS_BASE, MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES);
+                for &(a, n) in &merged {
+                    let (a0, a1) = (a.max(lo), (a + n).min(hi));
+                    if a1 > a0 {
+                        wb_pages.add(a0 >> 12, (a1 + PAGE - 1) >> 12);
+                    }
+                }
+            }
+            wbs = self.ex.wb_copy_many(&merged)?;
+        }
+        if let Some(e) = extra {
+            acts.push(e);
+        }
+        if exact_wb() && !point && wbs.is_empty() {
+            self.held.append(&mut acts);
+            HELD_ACTS.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if exact_wb() && !self.held.is_empty() {
+            let mut h = std::mem::take(&mut self.held);
+            h.append(&mut acts);
+            acts = h;
+        }
+        // (`landed_exact`: the guest thread's own writes, labels, timestamps, COPY_DATA and LOD
+        // statistics, stamped as they land with the range write-backs: the gathers' pages do not
+        // hold them, and the stamps by block had covered them only where GPU work wrote their
+        // block. 2-4 load words a boot had changed with no stamp at the level start, runs -020441
+        // and -023506.)
+        if landed_exact() {
+            let (lo, hi) = (MARKS_BASE, MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES);
+            for a in &acts {
+                let (d, n) = match a {
+                    GuestDone::Write(d, v) => (*d, 4 * v.len() as u64),
+                    GuestDone::Clock(d) => (*d, 8),
+                    GuestDone::Copy(_, d, n) => (*d, *n),
+                    GuestDone::Lod(d, _, _) => (*d, crate::gpu::lodstats::BUFFER_BYTES),
+                    _ => continue,
+                };
+                let (a0, a1) = (d.max(lo), (d + n).min(hi));
+                if a1 > a0 {
+                    wb_pages.add(a0 >> 12, (a1 + PAGE - 1) >> 12);
+                }
+            }
+        }
+        let gathered = exact_wb() && std::mem::take(&mut self.gather_want);
+        let written: Vec<(u64, u64)> = if gathered { std::mem::take(&mut self.gather_written) } else { Vec::new() };
+        let gath_by_lane: Option<[Pages; 2]> = if gathered { self.gather_by.take() } else { None };
+        if gathered {
+            self.ex.wbc_tag = self.gather_tag;
+        }
+        if point_kind == 1 {
+            PROBE_ARMED.store(true, Ordering::Relaxed);
+        } else if gathered && probe_spin() > 0 && PROBE_ARMED.swap(false, Ordering::Relaxed) {
+            self.ex.spin(probe_spin())?;
+        }
+        let gathers = if gathered { self.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
+        // (A forced point is made with nothing in it too: the work so far submitted and its mark sent,
+        // for the order side's drains and idle waits, `Run::drain_guest`.)
+        if acts.is_empty() && wbs.is_empty() && !gathered && !force {
+            return Ok(());
+        }
+        self.ex.flush()?;
+        let (dev, sem, v) = self.ex.timeline_info();
+        if let Some(by) = gath_by_lane.filter(|b| !b[0].is_empty() || !b[1].is_empty()) {
+            let lv = [self.ex.lane_submitted(0), self.ex.lane_submitted(1)];
+            self.gath_lanes.push_back((v, by, lv));
+        }
+        // (The write-backs' and the effects' pages, stamped landed by the order side once the guest
+        // thread has passed this point, `Run::settle_gathers`.)
+        if !wb_pages.is_empty() {
+            RANGES_FB.lock().push((self.m_seen, wb_pages));
+            RANGES_FB_ANY.store(true, Ordering::Release);
+        }
+        if !gathers.is_empty() {
+            let n = gathers.len();
+            for (i, (ring, heads, k)) in gathers.into_iter().enumerate() {
+                acts.insert(i, GuestDone::Gather(ring, heads, k));
+            }
+            if !written.is_empty() {
+                acts.insert(n, GuestDone::Written(written));
+            }
+        }
+        if !wbs.is_empty() {
+            self.ex.wb_assign(v);
+            static WB_REP: parking_lot::Mutex<Option<(Instant, u64, u64, u64, u64, u64)>> = parking_lot::Mutex::new(None);
+            let st = self.ex.stats;
+            let mut rep = WB_REP.lock();
+            let (t, c0, b0, w0, n0, s0) = *rep.get_or_insert((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
+            if t.elapsed() >= Duration::from_secs(10) {
+
+                crate::info!("native exec: alone mode: write-backs in the last {:.1} s: {} ranges, {:.1} MiB; {} waits for older ones ({:.1} ms), {} left out at a wait's limit; snapshot pages left as the walk read them by the write watch's word so far {}; the title's reads of GPU results that waited so far {} ({} ms, {} at the limit)", t.elapsed().as_secs_f64(), st.wb_copies - c0, (st.wb_bytes - b0) as f64 / 1048576.0, st.wb_waits - w0, (st.wb_wait_ns - n0) as f64 / 1e6, st.wb_stuck - s0, SNAP_PAGES_WW.load(Ordering::Relaxed), ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
+                *rep = Some((Instant::now(), st.wb_copies, st.wb_bytes, st.wb_waits, st.wb_wait_ns, st.wb_stuck));
+            }
+            drop(rep);
+            let (base, rel) = self.ex.wb_info();
+            static WB_LOGGED: AtomicU64 = AtomicU64::new(0);
+            if WB_LOGGED.fetch_add(1, Ordering::Relaxed) < 10 {
+                crate::info!("native exec: alone mode: {} ranges ({} bytes) written back after timeline value {v}", wbs.len(), wbs.iter().map(|e| e.2).sum::<u64>());
+            }
+            acts.insert(0, GuestDone::WriteBacks(base, wbs, rel, v));
+        }
+        if GUEST_SENT.fetch_add(1, Ordering::Relaxed) < 30 {
+            crate::info!("native exec: alone mode: {} guest effects after timeline value {v} (flip {})", acts.len(), self.flips);
+        }
+        LAST_SENT_V.fetch_max(v, Ordering::Release);
+        guest_send(dev, sem, v, acts, self.m_seen);
+        Ok(())
+    }
+
+    /// Lanes: copies from imported guest memory into the mirror (`copies`: buffer, offset, address,
+    /// bytes), recorded on this lane, after the other lane's gathers of their pages still in flight
+    /// (`gath_lanes`; this lane's own are before them in its queue's order).
+    fn copies_after_gathers(&mut self, copies: &[(ash::vk::Buffer, u64, u64, u64)]) {
+        if self.gath_lanes.is_empty() {
+            return;
+        }
+        let done = GUEST_V_DONE.load(Ordering::Acquire);
+        while self.gath_lanes.front().is_some_and(|e| e.0 <= done) {
+            self.gath_lanes.pop_front();
+        }
+        let other = 1 - self.ex.cur_lane();
+        let mut need = 0u64;
+        for (_, by, lv) in &self.gath_lanes {
+            if lv[other] > need && copies.iter().any(|&(_, _, a, n)| by[other].overlaps(a >> 12, (a + n + PAGE - 1) >> 12)) {
+                need = lv[other];
+            }
+        }
+        if need > 0 {
+            LANE_GATH_WAITS.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = self.ex.lane_wait(other, need) {
+                crate::warn!("native exec: lanes: a copy's wait for the other lane's gather: {e}");
+            }
+        }
+    }
+
 
     /// An op of draws joined with user words of their own (`Front::join_items`): one multi-draw
     /// of the batched pipeline (`Exec::draw_items`), or on a device without `DrawIndex` each draw
@@ -20679,7 +20898,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new() }) };
+    let mut r = Run { list_rep: [0; 6], alone_ends: HashMap::new(), gather_due: false, mk: 0, wb_maybe: false, maybe_held: false, gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), dma_dirty: Pages::default(), wb_bytes: Bytes::default(), wb_bytes_pending: VecDeque::new(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), pend: Pend::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO, 0), chunk_t: None, seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), op_n: 0, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), wbc_on: false, lsnap: LStats::default(), drain_note: None, cur_snap: HashMap::new(), holds: 0, last_rep: None, items_rep: [0; 5], frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, disarm_q: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), hold_ranges: HashMap::default(), hold_was: false, hold_tried: false, clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false, k: link::Link::new(Lister { stats: LStats::default(), breaks: 0, flips: 0, cur_queue: 0, op_n: 0, seq: 0, timed_out: false, wb_pending: Vec::new(), miss_scanned: BTreeMap::new(), batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, code_progs: HashMap::new(), cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], ex, pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), member_tpl: None, grave: Vec::new(), grave_tx: None, cls_bufs: Default::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), held: Vec::new(), gath_lanes: VecDeque::new(), gather_want: false, gather_tag: 0, gather_by: None, gather_written: Vec::new(), m_seen: 0 }) };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

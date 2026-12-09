@@ -91,6 +91,10 @@ fn sampler() {
             if t != 0 {
                 threads.push((t, "native-records".to_string()));
             }
+            let t = crate::native_rt::exec::LIST_TID.load(std::sync::atomic::Ordering::Relaxed);
+            if t != 0 {
+                threads.push((t, "native-list".to_string()));
+            }
             let t = crate::native_rt::exec::LOOK_TID.load(std::sync::atomic::Ordering::Relaxed);
             if t != 0 {
                 threads.push((t, "native-look".to_string()));

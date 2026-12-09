@@ -8,6 +8,7 @@
 //! the lister (the borrow of the link).
 
 use super::{Disp, DrawOp, Lister};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
@@ -91,6 +92,9 @@ pub(super) struct Link {
     /// The context the next item stands in, and the last the lister was given.
     pub want: Ctx,
     last: Ctx,
+    /// With the lister's thread: the order side's waits for it by the line that asked (`sync`),
+    /// their count and time, for the executor's report.
+    pub sites: HashMap<u32, (u64, u64)>,
 }
 
 struct SendPtr(*mut Lister);
@@ -102,7 +106,7 @@ impl Link {
     pub(super) fn new(l: Lister) -> Link {
         let mode = mode();
         let p = Box::into_raw(Box::new(l));
-        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default() };
+        let mut k = Link { mode, l: p, tx: None, back: None, shared: None, sent: 0, batch: Vec::with_capacity(BATCH), want: Ctx::default(), last: Ctx::default(), sites: HashMap::new() };
         if mode == 1 {
             let (tx, rx) = sync_channel::<Vec<Item>>(IN_FLIGHT);
             let (btx, brx) = sync_channel::<Vec<Item>>(IN_FLIGHT + 2);
@@ -184,6 +188,7 @@ impl Link {
 
     /// The lister itself, once it has run every item sent before (the order side waiting for its
     /// thread, which is idle after), in the context of what comes next.
+    #[track_caller]
     pub(super) fn sync(&mut self) -> &mut Lister {
         self.hand();
         if let Some(sh) = self.shared.as_ref() {
@@ -205,8 +210,12 @@ impl Link {
                     std::thread::park_timeout(Duration::from_millis(2));
                     sh.waiting.store(false, Ordering::Relaxed);
                 }
+                let ns = t.elapsed().as_nanos() as u64;
                 SYNCS.fetch_add(1, Ordering::Relaxed);
-                SYNC_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                SYNC_NS.fetch_add(ns, Ordering::Relaxed);
+                let e = self.sites.entry(std::panic::Location::caller().line()).or_insert((0, 0));
+                e.0 += 1;
+                e.1 += ns;
             }
         }
         // SAFETY: the lister's thread has run every batch and waits for the next, which nothing
@@ -250,6 +259,7 @@ fn lister_thread(l: *mut Lister, rx: Receiver<Vec<Item>>, back: SyncSender<Vec<I
             for it in b.drain(..) {
                 run_item(l, it);
             }
+            l.after_batch();
         }
         LIST_BUSY_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         LIST_ITEMS.fetch_add(n, Ordering::Relaxed);

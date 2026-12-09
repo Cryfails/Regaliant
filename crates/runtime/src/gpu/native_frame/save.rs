@@ -2218,9 +2218,9 @@ mod tests {
         host.reset(0).unwrap();
         let records = super::super::trace::parse(&std::fs::read(save.trace_path(0)).unwrap()).unwrap();
         let host = Arc::new(host);
-        // (An NFSAVE2 save: the registers come from the file.)
-        assert_eq!(save.meta.format, "NFSAVE2");
-        let seeds = save.regs(0).unwrap().expect("an NFSAVE2 frame has its registers");
+        // (An NFSAVE3 save: the registers come from the file.)
+        assert_eq!(save.meta.format, "NFSAVE3");
+        let seeds = save.regs(0).unwrap().expect("an NFSAVE3 frame has its registers");
         let rep = super::super::trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), &seeds);
         let q = rep.queue("gfx").unwrap().counts;
         assert_eq!((q.draws, q.dispatches, q.flips), (a.draws, a.dispatches, 1));
@@ -2840,7 +2840,7 @@ mod tests {
         assert_eq!(run.holes, 0, "{}", run.text);
         assert!(!run.text.contains("regs_not_saved"), "{}", run.text);
         // The same save as NFSAVE1: no registers, and the replay says so once.
-        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap().replace("format=NFSAVE2", "format=NFSAVE1");
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap().replace("format=NFSAVE3", "format=NFSAVE1");
         std::fs::write(dir.join("meta.txt"), meta).unwrap();
         std::fs::remove_file(dir.join("regs-0.bin")).unwrap();
         let v1 = Arc::new(Save::open(&dir).unwrap());

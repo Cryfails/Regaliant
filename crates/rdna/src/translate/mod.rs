@@ -866,6 +866,16 @@ pub struct Spec {
     /// as one row of the group's threads, and the pipeline must give 32-lane full subgroups. A group that is not a whole
     /// number of 32-lane subgroups keeps the old numbering and any cross-lane operation in it is a warning (a refusal).
     pub lane_identity: bool,
+    /// Vertex stage: the device's `maxVertexInputAttributes`, for a stage that has vertex attributes past it. The stage declares input
+    /// variables (`Input`) only at Locations below the limit and reads each attribute of a Location at or past it as a raw buffer by device
+    /// address (`mem::native_formatted`, the raw route of `raw_access`): Vulkan, "Shader Input and Output Locations": "Each effective Location
+    /// must have a value less than the number of Location slots available for the given interface" and for the vertex input "The number of
+    /// available vertex input Location slots is given by the maxVertexInputAttributes member of the VkPhysicalDeviceLimits structure". One
+    /// translation per device limit, for the stages that have such an attribute (the runtime sets it from the format plan and the device,
+    /// `stagedecode::limit_vertex_inputs`); a stage whose attributes all fit has `None` and its translation is as it was. Needs `bindless` and
+    /// `addresses` (else the stage is refused by name, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`). Part of the spec's words and hash only
+    /// when set.
+    pub vertex_input_limit: Option<u32>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1039,6 +1049,10 @@ impl std::hash::Hash for Spec {
         }
         if self.lane_identity {
             0x4C41_4944u32.hash(state);
+        }
+        if let Some(n) = self.vertex_input_limit {
+            0x5649_4C4Du32.hash(state);
+            n.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1591,6 +1605,100 @@ pub mod ring {
     pub const PUSH_QUEUE: u32 = 12;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
+
+    /// The claim table: after the ring's entries (at `HEADER_BYTES + cap * ENTRY_BYTES`), `CLAIM_SLOTS` slots of `CLAIM_SLOT_BYTES`, zeroed with the
+    /// header at each frame start. A lane that is about to name a refusal first claims the refusal's tuple here; a lane that finds the same
+    /// tuple claimed already names nothing (the reader keeps one hole for each (command, code, entry) too: `ring.rs`
+    /// `holes_from_bytes_with`), so the ring holds one entry for each distinct refusal, not one for each lane that hit it.
+    ///
+    /// A slot holds the whole tuple, never a shortened key: word 0 the tag, words 1 to 3 the command's sequence number, its queue and the
+    /// refusal's detail, each a full 32 bits (`claim_detail`). The tag is the claim itself, taken with one compare-exchange from 0: bits 25 to 30
+    /// the code (1 to `CLAIM_CODE_MAX`), bits 0 to 24 bits of the tuple's hash, bit 31 (`CLAIM_READY`) clear. The lane that took the slot writes words 1
+    /// to 3, then sets `CLAIM_READY` after a memory barrier; a lane that finds its tag with the bit set compares the three words and skips only
+    /// when all are equal (a tag shared by two tuples goes on to the next slot, so no refusal is taken for another); a lane that finds its tag
+    /// without the bit (another invocation took the slot in the same moment and has not published it) names the refusal: a name too many
+    /// is read as one by the reader, a name too few would lose a refusal. A lane tries `CLAIM_PROBES` slots from the hash's first one;
+    /// a tuple whose slots all hold other tuples is named by every lane that hits it (the ring is then the one that overflows, and says so:
+    /// `ring_overflow` with the count of the lanes that asked and the first command that found the ring full).
+    pub const CLAIM_SLOTS: u32 = 16384;
+    /// Bytes of a claim slot.
+    pub const CLAIM_SLOT_BYTES: u32 = 16;
+    /// Bytes of the claim table.
+    pub const CLAIM_BYTES: u32 = CLAIM_SLOTS * CLAIM_SLOT_BYTES;
+    /// Slots a tuple may take, linear from its first one.
+    pub const CLAIM_PROBES: u32 = 32;
+    /// Set in a slot's tag once its words 1 to 3 are written.
+    pub const CLAIM_READY: u32 = 1 << 31;
+    /// The tag's code field: bits 25 to 30.
+    pub const CLAIM_CODE_SHIFT: u32 = 25;
+    /// The largest code a tag holds; a shader never names a refusal with a larger code (the translation refuses one that is).
+    pub const CLAIM_CODE_MAX: u32 = 63;
+    /// The multipliers of the hash (the first is Knuth's 2^32 / golden ratio, the others murmur3's finalizer).
+    pub const CLAIM_MUL: u32 = 0x9E37_79B1;
+    pub const CLAIM_MUL2: u32 = 0x85EB_CA6B;
+    pub const CLAIM_MUL3: u32 = 0xC2B2_AE35;
+    /// The graphics queue's number in the ring entry's `detail`.
+    pub const QUEUE_GFX: u32 = u32::MAX;
+
+    /// The detail a refusal's claim holds: for the out-of-range image table index (`addr` is the index; the reader keeps one hole for each
+    /// distinct index) the index; for every other code (the reader keeps one hole for each entry or resource, `extra`) the `extra`. The first
+    /// claimant's `addr` is the one the entry keeps for a code whose tuple leaves it out. Every 32-bit value is a detail.
+    pub fn claim_detail(code: u32, addr: u32, extra: u32) -> u32 {
+        if code == CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE { addr } else { extra }
+    }
+
+    /// The hash of a tuple (the shader's own sequence: `mem::ring_claim_function`).
+    pub fn claim_hash(seq: u32, queue: u32, code: u32, detail: u32) -> u32 {
+        let mut a = seq.wrapping_mul(CLAIM_MUL);
+        a ^= queue;
+        a = a.wrapping_mul(CLAIM_MUL2);
+        a ^= detail;
+        a = a.wrapping_mul(CLAIM_MUL3);
+        a ^= code;
+        a ^= a >> 15;
+        a = a.wrapping_mul(CLAIM_MUL);
+        a ^ (a >> 13)
+    }
+
+    /// The tag of a tuple whose hash is `hash` (never 0 and never with `CLAIM_READY`: a code is at least 1), or None for a code that does
+    /// not fit its field.
+    pub fn claim_tag(code: u32, hash: u32) -> Option<u32> {
+        (1..=CLAIM_CODE_MAX).contains(&code).then(|| code << CLAIM_CODE_SHIFT | (hash >> 7) & ((1 << CLAIM_CODE_SHIFT) - 1))
+    }
+
+    /// The slot of the `probe`th try of a hash.
+    pub fn claim_slot(hash: u32, probe: u32) -> u32 {
+        hash.wrapping_add(probe) & (CLAIM_SLOTS - 1)
+    }
+
+    /// What a lane that is about to name a refusal does (the shader's own sequence, as plain code for the tests): true when the refusal
+    /// is named already (its tuple is in the table, published) and the lane names nothing. `table` is the claim table's words
+    /// (`CLAIM_BYTES / 4` of them).
+    pub fn claim(table: &mut [u32], seq: u32, queue: u32, code: u32, detail: u32) -> bool {
+        let hash = claim_hash(seq, queue, code, detail);
+        let Some(tag) = claim_tag(code, hash) else { return false };
+        for p in 0..CLAIM_PROBES {
+            let at = claim_slot(hash, p) as usize * 4;
+            let cur = table[at];
+            if cur == 0 {
+                // One compare-exchange takes the slot; the words, then the ready bit.
+                table[at] = tag;
+                table[at + 1..at + 4].copy_from_slice(&[seq, queue, detail]);
+                table[at] |= CLAIM_READY;
+                return false;
+            }
+            if cur & !CLAIM_READY == tag {
+                if cur & CLAIM_READY == 0 {
+                    return false;
+                }
+                if table[at + 1..at + 4] == [seq, queue, detail] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
 }
 
 /// A buffer V# the program's own code does not show to check the byte offset: its word 3 is not a constant whose OOB_SELECT (bits 29:28)
@@ -1606,7 +1714,28 @@ pub fn maybe_unchecked_buffer(r: &crate::analysis::Resource) -> bool {
 
 /// Whether the translation of `plan` under `spec` carries the refusal ring for buffers that may not check their offset.
 pub fn buffer_ring(plan: &crate::analysis::Plan, spec: &Spec) -> bool {
-    spec.bindless && spec.addresses && !spec.batched && plan.resources.iter().any(maybe_unchecked_buffer)
+    buffer_ring_of_form(plan, spec, spec.bindless)
+}
+
+/// `buffer_ring` for the translation of the same stage in the fixed (bindless) layout when `bindless` says it is of that form, whatever
+/// `spec.bindless` of the decode says (see `store_form_bindless`).
+pub fn buffer_ring_of_form(plan: &crate::analysis::Plan, spec: &Spec, bindless: bool) -> bool {
+    bindless && spec.addresses && !spec.batched && plan.resources.iter().any(maybe_unchecked_buffer)
+}
+
+/// Whether a stage translated in the fixed layout takes the extent ring for its global pointers (`mem.rs`, `CODE_GLOBAL_OUT_OF_EXTENT`: a lane past the
+/// extent the CPU binds appends `CODE_GLOBAL_OUT_OF_EXTENT`): it reads and writes by address and has a global pointer the analysis could not
+/// bound (`unproven_global`). `bindless` is whether the translation is of the fixed layout (`store_form_bindless`).
+pub fn global_ring_of_form(plan: &crate::analysis::Plan, spec: &Spec, bindless: bool) -> bool {
+    bindless && spec.addresses && plan.resources.iter().any(unproven_global)
+}
+
+/// Whether the translation a store keeps for a stage decoded under `spec` is of the fixed (bindless) layout, which alone has the refusal
+/// ring (`slice_ring`): the decode spec says so, or the store holds bindless programs only (`records`: every canonical record is made of
+/// that form, `Spec::bindless` set), and the stage is not batched (a batched translation is never of that layout). The decode of a stage
+/// never sets `Spec::bindless` itself, so the rings a draw takes the extent for are decided from this, not from the decode's own flag.
+pub fn store_form_bindless(spec: &Spec, records: bool) -> bool {
+    !spec.batched && (spec.bindless || records)
 }
 
 /// A global pointer whose accesses the analysis could not bound (`Resource::proven_extent`).
@@ -1877,6 +2006,9 @@ pub(crate) struct T<'a> {
     /// The module's one function that converts a raw formatted element (`mem::raw_load_function`), made before the program's own function
     /// when the program has formatted buffers and the raw side (bindless, addresses).
     pub raw_fn: Option<Word>,
+    /// The module's one function that claims a refusal in the ring's claim table (`mem::ring_claim_function`), made before the program's own function
+    /// when the translation carries the refusal ring.
+    pub claim_fn: Option<Word>,
     pub attr_vars: HashMap<u32, (Word, Word)>,
     /// A vertex attribute of `NumClass::Any`: its sint and uint inputs (`attr_vars` holds the float one).
     pub attr_alts: HashMap<u32, [(Word, Word); 2]>,
@@ -1893,9 +2025,11 @@ pub(crate) struct T<'a> {
     /// The swizzled layout of the buffer instruction being translated (`mem::buffer_addr_swz`, `mem::raw_swizzle`): where dword `j` of the
     /// instruction's offset space lies in the resource's bound range. None: the linear layout (the access is as it was).
     pub swz: Option<Swz>,
-    /// The instruction is being translated for the lanes whose V# is swizzled or adds the thread id (`mem::swz_branch`): `buffer_addr` makes
-    /// the virtual offset and sets `swz`, and no access is made as a vector (its dwords are not adjacent).
+    /// The instruction is an access of an address-mode resource, one body for every layout (`mem::swz_unified`): `buffer_addr` makes the
+    /// virtual offset and sets `swz`, and the vector access is made by the lanes whose dwords are adjacent (`SwzUni::plain`) only.
     pub swz_side: bool,
+    /// `mem::vec_access` is asking `addr_ref` for the pointer of a vector access: a lane that makes none (`SwzUni::plain` false) names no hole for it.
+    pub vec_probe: bool,
     /// Each address-mode resource's address entry kind word, loaded once in the entry block.
     pub addr_kinds: HashMap<usize, Word>,
     /// Wave-mask mode: pcs of the mask writes that produce complete masks.
@@ -1961,6 +2095,20 @@ pub struct Swz {
     pub p0: Word,
     pub mult: Word,
     pub ok: Word,
+    /// Set by the buffer accesses of address-mode resources (`mem::buffer_addr_swz`), whose one body serves every layout.
+    pub uni: Option<SwzUni>,
+}
+
+/// What the one body of a buffer access needs beyond `Swz`, for the lanes of every layout (`mem::buffer_addr_swz`): the byte of virtual
+/// offset `off` is `p0 + (off >> vsh) * mult64`, with `vsh` 2 and `mult64` the dword step for a lane that is swizzled or adds the thread id,
+/// and `vsh` 0 and `mult64` 1 (the byte as given) for every other lane. `range64`: the bound range as u64. `plain`: neither swizzled nor
+/// ADD_TID (the lane that may make a vector access: its dwords are adjacent).
+#[derive(Clone, Copy)]
+pub struct SwzUni {
+    pub vsh: Word,
+    pub mult64: Word,
+    pub range64: Word,
+    pub plain: Word,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.
@@ -3746,6 +3894,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         fmt_table: None,
         fmt_plan: None,
         raw_fn: None,
+        claim_fn: None,
         attr_vars: HashMap::default(),
         attr_alts: HashMap::default(),
         texel: HashMap::default(),
@@ -3754,6 +3903,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         buf_index_ok: None,
         swz: None,
         swz_side: false,
+        vec_probe: false,
         addr_kinds: HashMap::default(),
         vote: None,
         vote_ctr: None,
@@ -4130,6 +4280,9 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if tr.spec.addresses && tr.spec.bindless && tr.spec.resources.iter().any(|r| matches!(r, ResSpec::Buffer { format: FORMAT_NATIVE, .. })) {
         tr.raw_fn = Some(mem::raw_load_function(&mut tr)?);
     }
+    if ring_writes {
+        tr.claim_fn = Some(mem::ring_claim_function(&mut tr)?);
+    }
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4212,6 +4365,14 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         // Each vertex attribute is an input of the class the code uses its value as (Vulkan: the variable's numeric type must
         // match the attribute format's).
         for a in &fp.attrs {
+            // An attribute past the device's vertex input Locations (`Spec::vertex_input_limit`) has no input variable: its load reads the
+            // element by device address only (`mem::native_formatted`), so the stage needs the address block and the bind block.
+            if tr.spec.vertex_input_limit.is_some_and(|limit| a.past(limit)) {
+                if !(tr.spec.bindless && tr.spec.addresses) {
+                    return Err(fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT.to_string());
+                }
+                continue;
+            }
             let ty_of = |class: NumClass, tr: &T| match class {
                 NumClass::Float | NumClass::Any => tr.t.v4f,
                 NumClass::Sint => tr.t.v4i,
@@ -5831,6 +5992,7 @@ impl Spec {
             clip_planes,
             out_semantics,
             lane_identity,
+            vertex_input_limit,
         } = self;
         let flags = [
             *wave64,
@@ -5937,6 +6099,9 @@ impl Spec {
         });
         if !out_semantics.is_empty() {
             w.push(format!("o{}", out_semantics.iter().map(|(p, s)| format!("{p}.{s}")).collect::<Vec<_>>().join(",")));
+        }
+        if let Some(n) = vertex_input_limit {
+            w.push(format!("a{n}"));
         }
         w.join(" ")
     }
@@ -6090,6 +6255,11 @@ impl Spec {
                 .collect::<Option<Vec<(u8, u8)>>>()?;
             rest = t.next();
         }
+        let mut vertex_input_limit = None;
+        if let Some(n) = rest.and_then(|w| w.strip_prefix('a')) {
+            vertex_input_limit = Some(n.parse::<u32>().ok()?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6150,6 +6320,7 @@ impl Spec {
             clip_planes: f(34),
             out_semantics,
             lane_identity: f(35),
+            vertex_input_limit,
         })
     }
 }
@@ -6286,8 +6457,15 @@ mod tests {
         s.pkrtz_rtz = true;
         s.lane_identity = b();
         s.bindless = true;
+        s.out_semantics = vec![(1, 4), (2, 9)];
+        s.vertex_input_limit = Some(32);
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
+        // The device's vertex input limit is a word of its own only when set (a stage whose attributes all fit has the words it always had).
+        let mut unlimited = s.clone();
+        unlimited.vertex_input_limit = None;
+        assert!(w.ends_with(" a32") && !unlimited.to_words().contains(" a32"));
+        assert_eq!(Spec::from_words(&unlimited.to_words()).as_ref(), Some(&unlimited));
         // The flag is part of the words and the hash, and a spec without it is the words it always had.
         let mut off = s.clone();
         off.bindless = false;
@@ -6601,6 +6779,7 @@ mod tests {
             clip_planes: false,
             out_semantics: Vec::new(),
             lane_identity: false,
+            vertex_input_limit: None,
         }
     }
 
@@ -6753,6 +6932,155 @@ mod tests {
         // The plain layout (not the fixed one) has no ring to write.
         let plain = make(base | 1 << 28, false);
         assert_eq!((plain.0, plain.1), (true, false));
+    }
+
+    /// The claim holds the whole tuple: every value of the sequence number, the queue, the detail and every code a shader names is a tuple of
+    /// its own (no value is left out of it, no refusal is named by every lane for want of a key that fits), and the detail is what the reader
+    /// tells refusals apart by (`claim_detail`).
+    #[test]
+    fn a_refusals_claim_holds_every_value_of_what_the_reader_tells_refusals_apart_by() {
+        use super::ring as rg;
+        let codes = [rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, rg::CODE_IMAGE_TABLE_ENTRY, rg::CODE_GLOBAL_OUT_OF_EXTENT, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE, rg::CODE_DESC_GPU_DST_SEL_ONE];
+        let words = || vec![0u32; (rg::CLAIM_BYTES / 4) as usize];
+        // Each code is its own claim, at any value of the other fields (the widest ones too).
+        for edge in [0u32, 1, 255, 256, 1 << 17, u32::MAX - 1, u32::MAX] {
+            let mut t = words();
+            for &code in &codes {
+                assert!(!rg::claim(&mut t, edge, edge, code, edge), "code {code} at {edge:#x}: the first lane names it");
+            }
+            for &code in &codes {
+                assert!(rg::claim(&mut t, edge, edge, code, edge), "code {code} at {edge:#x}: the second lane does not");
+            }
+        }
+        // Values that differ in one field only: the sequence number past 2^17, the queue (every value, the graphics queue's among them), the
+        // detail of 256 and more are each their own claim; none is taken for another.
+        let mut t = words();
+        let tuples: Vec<(u32, u32, u32, u32)> = vec![
+            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9 + (1 << 17), u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9 + (1 << 31), u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9, 0, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9, 6, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9, 7, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9, 0x50, rg::CODE_IMAGE_TABLE_ENTRY, 5),
+            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 6),
+            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5 + 256),
+            (9, u32::MAX, rg::CODE_IMAGE_TABLE_ENTRY, 5 + (1 << 20)),
+            (9, u32::MAX, rg::CODE_GLOBAL_OUT_OF_EXTENT, 5),
+        ];
+        for &(s, q, c, d) in &tuples {
+            assert!(!rg::claim(&mut t, s, q, c, d), "{s:#x} {q:#x} {c} {d:#x}");
+        }
+        for &(s, q, c, d) in &tuples {
+            assert!(rg::claim(&mut t, s, q, c, d), "{s:#x} {q:#x} {c} {d:#x}");
+        }
+        // The entry (`extra`) tells two entries of one table apart; `addr` does not (the first claimant's is the one kept).
+        assert_eq!(rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 123, 5), rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 0, 5));
+        assert_ne!(rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 0, 5), rg::claim_detail(rg::CODE_IMAGE_TABLE_ENTRY, 0, 6));
+        // An out-of-range index is the detail (`addr`): 63, 64, 70, 255 and a 32-bit one are each their own; `extra` is not.
+        let ix = |i: u32| rg::claim_detail(rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, i, 0);
+        let all: std::collections::BTreeSet<u32> = [63, 64, 70, 255, 0xFFFF_FFF0].into_iter().map(ix).collect();
+        assert_eq!(all.len(), 5);
+        assert_eq!(rg::claim_detail(rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 7), rg::claim_detail(rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE, 70, 0));
+        // The tag: a code in 1 to 63 fits, no other does (a shader never names one: the translation refuses it).
+        assert!(rg::claim_tag(0, 1).is_none() && rg::claim_tag(64, 1).is_none());
+        assert!(rg::claim_tag(63, u32::MAX).is_some_and(|t| t & rg::CLAIM_READY == 0 && t != 0));
+        assert!(rg::claim_tag(1, 0).is_some_and(|t| t != 0));
+        // Every code of the ring's table that a shader names fits.
+        assert!(codes.iter().all(|&c| rg::claim_tag(c, 0).is_some()));
+    }
+
+    /// One refusal named by 100000 lanes is one name; distinct ones each their own (none lost), with a second lane of each silent; a tag two
+    /// tuples share is not one claim; a slot a lane has not published names the refusal (a name too many, never one too few); a tuple whose
+    /// every probe is taken by other tuples is named by every lane.
+    #[test]
+    fn a_refusal_is_named_once_however_many_lanes_hit_it() {
+        use super::ring as rg;
+        let words = || vec![0u32; (rg::CLAIM_BYTES / 4) as usize];
+        let mut table = words();
+        let named = (0..100_000).filter(|_| !rg::claim(&mut table, 50006, rg::QUEUE_GFX, rg::CODE_IMAGE_TABLE_ENTRY, 3)).count();
+        assert_eq!(named, 1);
+        // Distinct refusals: each names itself once, none is lost, and a second lane of each is silent.
+        let mut table = words();
+        let tuples: Vec<(u32, u32)> = (0..1000u32).map(|i| (i * 977 + (i << 20), i % 64)).collect();
+        let first = tuples.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, rg::QUEUE_GFX, rg::CODE_IMAGE_TABLE_ENTRY, d)).count();
+        let second = tuples.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, rg::QUEUE_GFX, rg::CODE_IMAGE_TABLE_ENTRY, d)).count();
+        assert_eq!((first, second), (1000, 0));
+        // A table of 4096 distinct refusals (the ring's whole capacity) names each once too, the second time none.
+        let mut table = words();
+        let many: Vec<(u32, u32)> = (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761), i.wrapping_mul(40_503))).collect();
+        assert_eq!(many.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, 3, rg::CODE_GLOBAL_OUT_OF_EXTENT, d)).count(), 4096);
+        assert_eq!(many.iter().filter(|&&(s, d)| !rg::claim(&mut table, s, 3, rg::CODE_GLOBAL_OUT_OF_EXTENT, d)).count(), 0);
+        // A code no tag holds is named every time (the shader never asks: its translation refuses the code).
+        assert!((0..5).all(|_| !rg::claim(&mut table, 1, 1, 0, 1)));
+        // A tuple that finds every slot of its probes taken by other tuples is named every time, and never taken for one of them.
+        let (s, q, c, d) = (7u32, 2u32, rg::CODE_IMAGE_TABLE_ENTRY, 1u32);
+        let h = rg::claim_hash(s, q, c, d);
+        let mut full = words();
+        for p in 0..rg::CLAIM_PROBES {
+            let at = rg::claim_slot(h, p) as usize * 4;
+            full[at..at + 4].copy_from_slice(&[0x7000_0000 | 1, 0, 0, 0]);
+            full[at] |= rg::CLAIM_READY;
+        }
+        assert!(!rg::claim(&mut full, s, q, c, d) && !rg::claim(&mut full, s, q, c, d));
+        // The tuple finds its own slot after other tuples on the first ones.
+        let mut t = words();
+        t[rg::claim_slot(h, 0) as usize * 4] = 1 << rg::CLAIM_CODE_SHIFT | rg::CLAIM_READY;
+        assert!(!rg::claim(&mut t, s, q, c, d));
+        let at = rg::claim_slot(h, 1) as usize * 4;
+        assert_eq!(t[at + 1..at + 4], [s, q, d]);
+        assert!(t[at] & rg::CLAIM_READY != 0);
+        assert!(rg::claim(&mut t, s, q, c, d));
+        // Two tuples with one tag: the second finds the slot of the first with other words, goes on, and takes the next slot.
+        let mut t = words();
+        let tag = rg::claim_tag(c, h).unwrap();
+        let at = rg::claim_slot(h, 0) as usize * 4;
+        t[at] = tag | rg::CLAIM_READY;
+        t[at + 1..at + 4].copy_from_slice(&[s ^ 1, q, d]);
+        assert!(!rg::claim(&mut t, s, q, c, d), "the first lane of this tuple names it");
+        assert!(rg::claim(&mut t, s, q, c, d), "the second does not");
+        assert_eq!(t[rg::claim_slot(h, 1) as usize * 4 + 1..][..3], [s, q, d]);
+        // A slot another invocation took and has not published (no ready bit): the lane names the refusal, every time.
+        let mut t = words();
+        t[at] = tag;
+        t[at + 1..at + 4].copy_from_slice(&[s, q, d]);
+        assert!(!rg::claim(&mut t, s, q, c, d) && !rg::claim(&mut t, s, q, c, d));
+    }
+
+    /// A bindless translation with the refusal ring (a V# that checks no offset) carries the claim: one `OpAtomicCompareExchange` for the
+    /// claim of each probe and one for the overflow word, more than the append of the plain ring has (which had none); the plain layout has no ring.
+    #[test]
+    fn the_refusal_ring_shader_claims_before_it_names() {
+        let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let make = |bindless: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.bindless = bindless;
+            spec.addresses = true;
+            spec.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+            translate(&code, &plan, &spec).unwrap().spirv
+        };
+        // OpAtomicCompareExchange is opcode 230, OpFunctionCall 57, OpMemoryBarrier 225 (SPIR-V 3.52.20, 3.52.9, 3.52.20).
+        let count = |w: &[u32], opcode: u32| {
+            let mut n = 0;
+            let mut i = 5;
+            while i < w.len() {
+                let (len, op) = ((w[i] >> 16) as usize, w[i] & 0xFFFF);
+                n += usize::from(op == opcode);
+                i += len.max(1);
+            }
+            n
+        };
+        assert_eq!(count(&make(false), 230), 0);
+        assert_eq!(count(&make(false), 57), 0);
+        // The claim is one function of the module (its one compare-exchange for the slot, two barriers on the paths that read it, one that
+        // publishes), called once for each place the program names a refusal; each such place also has the overflow word's compare-exchange.
+        let ring = make(true);
+        let (calls, cmpx, barriers) = (count(&ring, 57), count(&ring, 230), count(&ring, 225));
+        assert!(calls > 0, "{calls}");
+        assert_eq!(cmpx, 1 + calls, "one compare-exchange in the claim function and the overflow word's at each site");
+        assert_eq!(barriers, 3, "the claim function's own, none at the sites");
     }
 
     /// `Spec::write_marks`: a program with buffer stores gets the marks

@@ -51,6 +51,48 @@ pub struct CpuPages {
     subs: HashMap<(u32, u64), u32>,
 }
 
+/// The event types of an EVENT_WRITE that count or dump the samples that pass the depth and stencil tests (occlusion) or the pixel pipe's
+/// statistics, which the replay does not model: a GPU occlusion query (`VK_QUERY_TYPE_OCCLUSION`) copied into the game's layout is what a
+/// native engine does for them, and it is not built. PAL `VGT_EVENT_TYPE` (`gfx9_plus_merged_enum.h`): `ZPASS_DONE__GFX10` 0x15 (this
+/// console's GPU is gfx10), `PIXEL_PIPE_STAT_CONTROL` 0x38, `PIXEL_PIPE_STAT_DUMP` 0x39, `PIXEL_PIPE_STAT_RESET` 0x3a.
+pub(crate) fn occlusion_event(event_type: u32) -> bool {
+    matches!(event_type, 0x15 | 0x38 | 0x39 | 0x3a)
+}
+
+/// PAL `VGT_EVENT_TYPE` `SAMPLE_PIPELINESTAT` (0x1e): it writes the pipeline statistics counters (the input assembler's vertex and
+/// primitive counts, the invocation counts) to memory; they are not modelled, so the event is named, not counted silently.
+const EVENT_SAMPLE_PIPELINESTAT: u32 = 0x1e;
+
+/// The details of `predication_field_unmodelled`: the SET_PREDICATION field whose value has no rule.
+const PRED_FIELD_CONTROL_BITS: u32 = 1;
+const PRED_FIELD_OPERATION: u32 = 2;
+const PRED_FIELD_NO_ADDRESS: u32 = 3;
+const PRED_FIELD_ADDRESS_ALIGNMENT: u32 = 4;
+
+/// An occlusion dump (ZPASS_DONE 0x15, PIXEL_PIPE_STAT_DUMP 0x39) with event index 1 (PAL `PM4_ME_EVENT_WRITE` ordinal2 `event_index`,
+/// bits 11:8: 1 for the pixel pipe stat control or dump events and ZPASS_DONE) whose packet has fewer than 3 payload dwords: the
+/// packet's address words (`address_lo`, `address_hi`: ordinal3 and ordinal4) are missing, so there is no place to write the count.
+fn dump_without_address(event: u32, first: u32, payload_dwords: u64) -> bool {
+    matches!(event, 0x15 | 0x39) && (first >> 8) & 0xF == 1 && payload_dwords < 3
+}
+
+/// The packets whose predicate bit the reader tests (`draw`, `dispatch`).
+fn draw_or_dispatch(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        op::DRAW_INDEX_2
+            | op::DRAW_INDEX_AUTO
+            | op::DRAW_INDEX_OFFSET_2
+            | op::DRAW_INDIRECT
+            | op::DRAW_INDEX_INDIRECT
+            | op::DRAW_INDIRECT_MULTI
+            | op::DRAW_INDEX_INDIRECT_MULTI
+            | op::DRAW_INDEX_MULTI_AUTO
+            | op::DISPATCH_DIRECT
+            | op::DISPATCH_INDIRECT
+    )
+}
+
 impl CpuPages {
     /// The pages of `vers` the gate lets through, with the submission numbering of the frame's trace. None when no page does.
     pub fn new(vers: Arc<Vec<CpuVer>>, holes: &[(String, u64)], subs: HashMap<(u32, u64), u32>) -> Option<CpuPages> {
@@ -93,11 +135,8 @@ pub enum Flow {
     Stop,
 }
 
-/// SET_PREDICATION state (as Agc encodes it).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Pred {
-    pub op: u32,
-}
+/// SET_PREDICATION state in force: every field of the packet (see `PredSeed`).
+pub(super) type Pred = super::savefmt::PredSeed;
 
 /// A draw or dispatch the walk reached, with the state it runs under (the save tool's collector reads it).
 pub struct CommandCtx<'a> {
@@ -302,10 +341,10 @@ impl Reader {
         self.num_instances = s.num_instances;
         self.draw_indirect_base = s.draw_indirect_base;
         self.dispatch_indirect_base = s.dispatch_indirect_base;
-        self.pred = s.pred.map(|p| Pred { op: p.op });
+        self.pred = s.pred;
     }
 
-    /// The queue's state as `seed` takes it (the predicate keeps only its operation here).
+    /// The queue's state as `seed` takes it.
     pub fn state(&self) -> RegSeed {
         RegSeed {
             ctx: self.regs.ctx.clone(),
@@ -317,7 +356,7 @@ impl Reader {
             num_instances: self.num_instances,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
-            pred: self.pred.map(|p| super::savefmt::PredSeed { op: p.op, ..Default::default() }),
+            pred: self.pred,
         }
     }
 
@@ -544,6 +583,12 @@ impl Reader {
     // -----------------------------------------------------------------------------------------
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        // One compare per packet (the header's predicate bit); the rest only for a predicated packet. The reader tests the predicate for
+        // draws and dispatches alone (`draw`, `dispatch`: `predication_not_applied`, then `draw_predicated` in the consumers): every
+        // other packet is applied as if it had no predicate bit, so one that carries it under a SET_PREDICATION is named, with its opcode.
+        if h & 1 != 0 && self.pred.is_some() && !draw_or_dispatch(opcode) {
+            self.skips.note_detail(name::PREDICATED_PACKET_UNMODELLED, opcode);
+        }
         match opcode {
             op::NOP => {
                 if n >= 2 && p(0) == DS_MAGIC {
@@ -562,7 +607,20 @@ impl Reader {
             op::CLEAR_STATE => self.regs.clear_context(),
             op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
             // Partial flushes, cache actions and acquires order GPU work; none runs here.
-            op::EVENT_WRITE | op::ACQUIRE_MEM => self.counts.events += 1,
+            op::ACQUIRE_MEM => self.counts.events += 1,
+            op::EVENT_WRITE => {
+                self.counts.events += 1;
+                // Bits 5:0 of the first payload dword are the event type (PAL `PM4_ME_EVENT_WRITE`, ordinal2 `event_type : 6`).
+                let event = p(0) & 0x3F;
+                if occlusion_event(event) {
+                    self.skips.note_detail(name::OCCLUSION_EVENT_UNMODELLED, event);
+                    if dump_without_address(event, p(0), n) {
+                        self.skips.note_detail(name::OCCLUSION_EVENT_NO_ADDRESS, event);
+                    }
+                } else if event == EVENT_SAMPLE_PIPELINESTAT {
+                    self.skips.note(name::PIPELINE_STAT_EVENT_UNMODELLED);
+                }
+            }
             op::INDEX_TYPE => {
                 self.regs.set(Space::Uc, REG_VGT_INDEX_TYPE, p(0));
             }
@@ -596,10 +654,7 @@ impl Reader {
                     self.bases_unknown = 3;
                 }
             }
-            op::SET_PREDICATION => {
-                let pop = (p(0) >> 16) & 7;
-                self.pred = (pop != 0).then_some(Pred { op: pop });
-            }
+            op::SET_PREDICATION => self.set_predication(n, p),
             op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
                 self.draw(opcode, h);
@@ -655,6 +710,45 @@ impl Reader {
             _ => self.skips.note_detail(name::UNKNOWN_OP_PREFIX, opcode),
         }
         Flow::Next
+    }
+
+    /// SET_PREDICATION: the whole packet is kept, so a later route (conditional rendering) needs no new decode. PAL
+    /// `PM4_PFP_SET_PREDICATION`: ordinal2 holds `pred_bool` (bit 8: 1 draws when the predicate is true, 0 when false), `hint`
+    /// (bit 12: wait or no-wait for the result), `pred_op` (bits 18:16) and `continue_bit` (bit 31); ordinal3 and ordinal4 are the
+    /// 16-byte-aligned address (`start_addr_lo` bits 31:4, `start_addr_hi`); this title's command library writes a fourth payload
+    /// dword (the dwords the predicate covers) that PAL does not define, kept as `count`. `pred_op` 0 clears, 1 is ZPASS (occlusion
+    /// counts), 2 PRIMCOUNT (streamout), 3 BOOL32 and 4 BOOL64 (a memory value). A value with no rule (an operation of 5 to 7, a
+    /// control bit outside the four fields, an address with its low four bits set, an address missing) is named
+    /// `predication_field_unmodelled` with the field (the packet's state is still kept as written). A draw or dispatch under it still
+    /// refuses as `draw_predicated`.
+    fn set_predication(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+        let ctl = p(0);
+        let pop = (ctl >> 16) & 7;
+        const FIELDS: u32 = 7 << 16 | 1 << 12 | 1 << 8 | 1 << 31;
+        if ctl & !FIELDS != 0 {
+            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_CONTROL_BITS);
+        }
+        if pop > 4 {
+            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_OPERATION);
+        }
+        if pop == 0 {
+            self.pred = None;
+            return;
+        }
+        if n < 3 {
+            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_NO_ADDRESS);
+        } else if p(1) & 0xF != 0 {
+            self.skips.note_detail(name::PREDICATION_FIELD_UNMODELLED, PRED_FIELD_ADDRESS_ALIGNMENT);
+        }
+        self.pred = Some(Pred {
+            op: pop,
+            cond: (ctl >> 8) & 1,
+            hint: (ctl >> 12) & 1,
+            cont: ctl >> 31,
+            addr: if n >= 3 { addr64(p(1), p(2)) } else { 0 },
+            count: if n >= 4 { p(3) } else { 0 },
+            has_count: n >= 4,
+        });
     }
 
     /// A draw packet: counted by form. The indirect forms' argument records are not read (the GPU

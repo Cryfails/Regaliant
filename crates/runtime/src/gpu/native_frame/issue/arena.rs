@@ -1279,7 +1279,7 @@ impl Drop for GpuArena {
     fn drop(&mut self) {
         // The texel buffer views of the arena's buffers (`bindless::Table::texel`) go with them.
         if let Some(mut t) = super::super::bindless::existing() {
-            unsafe { ctx().device.device_wait_idle().ok() };
+            unsafe { ctx().wait_idle() };
             t.drop_texel_views();
         }
         free_runs(&self.runs);
@@ -1296,7 +1296,7 @@ impl Drop for GpuArena {
 fn free_runs(runs: &[Run]) {
     let c = ctx();
     unsafe {
-        c.device.device_wait_idle().ok();
+        c.wait_idle();
         for r in runs {
             c.device.destroy_buffer(r.buffer, None);
             c.device.free_memory(r.memory, None);

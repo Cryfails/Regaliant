@@ -2615,8 +2615,13 @@ impl super::shaders::RegRead for ScanRegs<'_> {
 struct Pred {
     op: u32,
     cond: u32,
+    /// Bit 12 (`hint`) and bit 31 (`continue_bit`) of the control dword; whether the fourth payload dword was there. Kept for the
+    /// save tool's seed only; nothing in the old core reads them.
+    hint: u32,
+    cont: u32,
     addr: u64,
     count: u32,
+    has_count: bool,
 }
 
 unsafe fn rd32(a: u64) -> u32 {
@@ -4289,7 +4294,7 @@ impl Cp {
             num_instances: self.num_instances,
             draw_indirect_base: self.draw_indirect_base,
             dispatch_indirect_base: self.dispatch_indirect_base,
-            pred: self.pred.map(|p| PredSeed { op: p.op, cond: p.cond, addr: p.addr, count: p.count }),
+            pred: self.pred.map(|p| PredSeed { op: p.op, cond: p.cond, hint: p.hint, cont: p.cont, addr: p.addr, count: p.count, has_count: p.has_count }),
         }
     }
 
@@ -11035,7 +11040,7 @@ impl Cp {
                 let ctl = p(0);
                 let pop = (ctl >> 16) & 7;
                 let addr = addr64(p(1), p(2));
-                self.pred = (pop != 0).then_some(Pred { op: pop, cond: (ctl >> 8) & 1, addr, count: if n >= 4 { p(3) } else { 0 } });
+                self.pred = (pop != 0).then_some(Pred { op: pop, cond: (ctl >> 8) & 1, hint: (ctl >> 12) & 1, cont: ctl >> 31, addr, count: if n >= 4 { p(3) } else { 0 }, has_count: n >= 4 });
                 obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::UNSUPPORTED);
                 self.note("SET_PREDICATION recorded but not applied");
                 if super::capture::capturing() {
@@ -15037,7 +15042,7 @@ mod tests {
         // One pushed context file kept short (the old core may keep it trimmed): the words above are zero.
         cp.ctx_stack.push(ContextState { words: vec![9; 100], valid: Vec::new() });
         cp.ctx_stack.push(ContextState { words: vec![8; CTX_DWORDS], valid: Vec::new() });
-        cp.pred = Some(Pred { op: 2, cond: 1, addr: 0x4_0060_0000, count: 4 });
+        cp.pred = Some(Pred { op: 2, cond: 1, hint: 1, cont: 0, addr: 0x4_0060_0000, count: 4, has_count: true });
         let seed = cp.reg_seed();
         assert_eq!((seed.ctx.len(), seed.sh.len(), seed.uc.len()), (CTX_DWORDS, SH_DWORDS, UC_DWORDS), "the full arrays, not a high-water trim");
         assert_eq!(seed.stack.len(), 2);

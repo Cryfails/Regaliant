@@ -271,6 +271,13 @@ impl ComputeRegs {
         (self.rsrc2 >> RSRC2_USER_SGPRS.0) & RSRC2_USER_SGPRS.1
     }
 
+    /// The thread ids the launch initialises, for the analysis (`rdna::analysis::Seeds::of_launch`): the same seeds the dispatch
+    /// takes from its own registers (`native_frame::compute::tid_seeds`), so the translation and the run agree on which global
+    /// pointers have a proven extent (`rdna::translate::unproven_global`).
+    pub(crate) fn seeds(&self) -> rdna::analysis::Seeds {
+        rdna::analysis::Seeds::of_launch(self.num_thread, self.rsrc2)
+    }
+
     pub(crate) fn lds_dwords(&self) -> u32 {
         ((self.rsrc2 >> RSRC2_LDS.0) & RSRC2_LDS.1) * 128
     }
@@ -337,6 +344,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         clip_planes: false,
         out_semantics: Vec::new(),
         lane_identity: true,
+        vertex_input_limit: None,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -457,7 +465,7 @@ fn table_spec(entries: &[Option<crate::gpu::desc::Tsharp>]) -> Result<ResSpec, &
 pub(crate) fn resource_specs(capture: &ComputeCapture, resolved: &[Resolved]) -> Result<Vec<ResSpec>, Refusal> {
     let regs = ComputeRegs::read(&capture.header)?;
     let insts = rdna::decode_program(&capture.code).map_err(|e| Refusal::with(refusal::CODE_UNDECODABLE, e.0))?;
-    let plan = rdna::analysis::analyze_opts(&insts, regs.user_sgprs() as u16, 0, false);
+    let plan = rdna::analysis::analyze_seeded(&insts, regs.user_sgprs() as u16, 0, false, &regs.seeds());
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }
@@ -526,7 +534,7 @@ pub(crate) fn lower_with(capture: &ComputeCapture, wave64: bool, resources: Opti
     }
     // The resource list: the plan's order, each from the dispatch's spec or its default.
     let user_sgprs = regs.user_sgprs() as u16;
-    let plan = rdna::analysis::analyze_opts(&insts, user_sgprs, 0, false);
+    let plan = rdna::analysis::analyze_seeded(&insts, user_sgprs, 0, false, &regs.seeds());
     if !plan.errors.is_empty() {
         return Err(Refusal::with(refusal::TRANSLATE_REFUSED, format!("analysis: {}", normalized(&plan.errors.join("; ")))));
     }

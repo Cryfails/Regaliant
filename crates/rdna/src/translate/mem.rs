@@ -286,16 +286,28 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
     };
     // A swizzled instruction's offset is virtual (`Swz`): the byte it names is `p0 + dword * mult` of the range, 64-bit so no sum wraps, and it is
     // inside when its whole access is below the range's end and the lane's own checks held. `off` below is then that byte's low 32 bits.
+    let mut quiet = None;
     let (o, inr, off) = if let Some(sw) = tr.swz.filter(|x| x.r == r) {
-        let two = tr.u(2);
-        let vdw = e(tr.b.shift_right_logical(u, None, off, two))?;
+        // (`SwzUni`: the one body of a buffer access; the shift and the step are the lane's own, 2 and the dword step, or 0 and 1 for a lane
+        // whose offset is the byte itself, so a plain lane's pointer is the byte `off` as it was.)
+        let (vdw, mult64, range64) = match sw.uni {
+            Some(un) => {
+                if tr.vec_probe {
+                    quiet = Some(un.plain);
+                }
+                (e(tr.b.shift_right_logical(u, None, off, un.vsh))?, un.mult64, un.range64)
+            }
+            None => {
+                let two = tr.u(2);
+                let vdw = e(tr.b.shift_right_logical(u, None, off, two))?;
+                (vdw, e(tr.b.u_convert(u64t, None, sw.mult))?, e(tr.b.u_convert(u64t, None, range))?)
+            }
+        };
         let vdw64 = e(tr.b.u_convert(u64t, None, vdw))?;
-        let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
         let step = e(tr.b.i_mul(u64t, None, vdw64, mult64))?;
         let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
         let nb64 = tr.u64c(u64::from(bytes));
         let end = e(tr.b.i_add(u64t, None, ph, nb64))?;
-        let range64 = e(tr.b.u_convert(u64t, None, range))?;
         let fit = e(tr.b.u_less_than_equal(b, None, end, range64))?;
         let inr = e(tr.b.logical_and(b, None, fit, sw.ok))?;
         let off32 = e(tr.b.u_convert(u, None, ph))?;
@@ -328,6 +340,10 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let act = tr.active()?;
         let out = e(tr.b.logical_not(b, None, inr))?;
         let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = match quiet {
+            Some(q) => e(tr.b.logical_and(b, None, out, q))?,
+            None => out,
+        };
         let rc = tr.u(r as u32);
         tr.guarded(out, &mut |tr| ring_hole(tr, super::ring::CODE_GLOBAL_OUT_OF_EXTENT, off, rc))?;
     }
@@ -344,6 +360,10 @@ fn addr_ref(tr: &mut T, r: usize, off: Word, ty: Word, bytes: u32) -> R<(Word, W
         let act = tr.active()?;
         let out = e(tr.b.logical_not(b, None, inr))?;
         let out = e(tr.b.logical_and(b, None, out, act))?;
+        let out = match quiet {
+            Some(q) => e(tr.b.logical_and(b, None, out, q))?,
+            None => out,
+        };
         let out = match tr.buf_index_ok {
             Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
             None => out,
@@ -706,13 +726,22 @@ enum VecAccess {
 }
 
 fn vec_access(tr: &mut T, var: Word, addr: Word, n: u32) -> R<Option<VecAccess>> {
-    // (The dwords of a swizzled instruction are not adjacent: no vector access.)
-    if (n != 2 && n != 4) || tr.swz_side {
+    if n != 2 && n != 4 {
         return Ok(None);
     }
     if let Some(r) = addressed(tr, var) {
         let vt = if n == 2 { tr.t.v2u } else { tr.t.v4u };
-        let (p, inr) = addr_ref(tr, r, addr, vt, 4 * n)?;
+        // (The dwords of a swizzled instruction, or of one that adds the thread id, are not adjacent: only a plain lane makes the vector
+        // access, and a lane that does not names no hole for its pointer.)
+        let plain = tr.swz.filter(|x| x.r == r).and_then(|x| x.uni).map(|un| un.plain);
+        tr.vec_probe = plain.is_some();
+        let got = addr_ref(tr, r, addr, vt, 4 * n);
+        tr.vec_probe = false;
+        let (p, inr) = got?;
+        let inr = match plain {
+            Some(pl) => e(tr.b.logical_and(tr.t.bool_, None, inr, pl))?,
+            None => inr,
+        };
         return Ok(Some(VecAccess::Addr(p, inr)));
     }
     Ok(tr.vec_view(var, n).map(VecAccess::View))
@@ -1779,6 +1808,9 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let sw = test(tr, super::ADDR_SWIZZLED)?;
     let tid = test(tr, super::ADDR_ADD_TID)?;
     let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
+    // The lane's layout is one of the kind word's: swizzled or ADD_TID (the layouts below), or neither (the plain linear address as it was).
+    let any = test(tr, super::ADDR_SWIZZLED | super::ADDR_ADD_TID)?;
+    let plain = e(tr.b.logical_not(b, None, any))?;
     let mut vreg = ins.buf_vaddr() as u32;
     let idx_v = if ins.buf_idxen() {
         let i = tr.vreg(vreg)?;
@@ -1804,7 +1836,14 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let not_oc = e(tr.b.logical_not(b, None, oc))?;
     let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
     let checks = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
-    tr.buf_index_ok = Some(checks);
+    // A plain lane's only check is the structured access's index (`buffer_addr`), none for an access without an index.
+    let ord_ok = if ins.buf_idxen() { Some(idx_ok) } else { None };
+    let tru = tr.bool_c(true);
+    let lane_ok = match ord_ok {
+        Some(ok) => e(tr.b.select(b, None, any, checks, ok))?,
+        None => e(tr.b.select(b, None, any, checks, tru))?,
+    };
+    tr.buf_index_ok = Some(lane_ok);
     // The swizzled layout (64-bit: the sum is not wrapped).
     let k2 = tr.u(2);
     let k3 = tr.u(3);
@@ -1831,6 +1870,16 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let lin = e(tr.b.i_add(u, None, off, m))?;
     let lin = e(tr.b.i_add(u, None, lin, soff))?;
     let lin = e(tr.b.i_add(u, None, lin, bias))?;
+    // A plain lane's structured access past the index limit is beyond every bound range (`buffer_addr`).
+    let lin = match ord_ok {
+        Some(ok) => {
+            let bad = e(tr.b.logical_not(b, None, ok))?;
+            let past = e(tr.b.logical_and(b, None, plain, bad))?;
+            let out = tr.u(0xFFFF_FFF0);
+            e(tr.b.select(u, None, past, out, lin))?
+        }
+        None => lin,
+    };
     let virt = e(tr.b.select(u, None, sw, off, lin))?;
     let z64 = tr.u64c(0);
     let p0 = e(tr.b.select(u64t, None, sw, p_sw, z64))?;
@@ -1843,37 +1892,37 @@ fn buffer_addr_swz(tr: &mut T, ins: &Inst, r: usize) -> R<Word> {
     let not_sw = e(tr.b.logical_not(b, None, sw))?;
     let aligned_ = e(tr.b.logical_or(b, None, not_sw, aligned_))?;
     let ok_ = e(tr.b.logical_and(b, None, checks, aligned_))?;
-    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    let ok_ = e(tr.b.select(b, None, any, ok_, tru))?;
+    // The step of one virtual dword in bytes and its shift: the lane's own, or the byte as given for a plain lane.
+    let one64 = tr.u64c(1);
+    let mult64 = e(tr.b.u_convert(u64t, None, mult))?;
+    let mult64 = e(tr.b.select(u64t, None, any, mult64, one64))?;
+    let vsh = e(tr.b.select(u, None, any, k2, z))?;
+    let (_, range) = *tr.addr_vals.get(&r).ok_or("a swizzled access of a resource without its address")?;
+    let range64 = e(tr.b.u_convert(u64t, None, range))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: Some(super::SwzUni { vsh, mult64, range64, plain }) });
     Ok(virt)
 }
 
-/// Emits `body` twice for the instruction of address-mode resource `r`: for the lanes whose V# is swizzled or adds the thread id (the address
-/// entry's kind word has `ADDR_SWIZZLED` or `ADDR_ADD_TID`: the resource's V# is known when the command runs) with `buffer_addr_swz`'s
-/// layout, and for every other lane as it was. One uniform branch on a word loaded once in the entry block; the V# is one value of the
-/// command, so the branch is uniform. A resource not read by address has no word and no second side.
+/// Emits `body` once for the instruction of address-mode resource `r`, with the address of whatever layout the resource's V# has when
+/// the command runs (the address entry's kind word: `ADDR_SWIZZLED`, `ADDR_ADD_TID`, or neither): `buffer_addr_swz` selects the layout
+/// by the word, as the raw formatted route does (`raw_texel_position`), so there is no second copy of the access body for the swizzled
+/// lanes (round 9 had one: about 47,000 sites of 149 words in the vertex stages). A resource not read by address has no word and is
+/// translated as it was. A vector access is made only by the lanes that are plain (`SwzUni::plain`).
+///
+/// Cost per access, for every lane: the kind word's tests and about 40 integer instructions of the two layouts' addresses (one word,
+/// uniform across the command) and, per dword, a shift by the lane's own amount and a 64-bit multiply-add; the plain lane reads where it
+/// read before.
 fn swz_branch(tr: &mut T, r: usize, body: &mut dyn FnMut(&mut T) -> R<()>) -> R<()> {
-    let Some(&kind) = tr.addr_kinds.get(&r) else { return body(tr) };
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let mask = tr.u(super::ADDR_SWIZZLED | super::ADDR_ADD_TID);
-    let x = e(tr.b.bitwise_and(u, None, kind, mask))?;
-    let z = tr.u(0);
-    let any = e(tr.b.i_not_equal(b, None, x, z))?;
-    let (merge, b_sw, b_lin) = (tr.b.id(), tr.b.id(), tr.b.id());
-    ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
-    ok(tr.b.branch_conditional(any, b_sw, b_lin, []))?;
-    e(tr.b.begin_block(Some(b_sw)))?;
+    if !tr.addr_kinds.contains_key(&r) {
+        return body(tr);
+    }
     tr.swz_side = true;
     let res = body(tr);
     tr.swz_side = false;
     tr.swz = None;
     tr.buf_index_ok = None;
-    res?;
-    ok(tr.b.branch(merge))?;
-    e(tr.b.begin_block(Some(b_lin)))?;
-    body(tr)?;
-    ok(tr.b.branch(merge))?;
-    e(tr.b.begin_block(Some(merge)))?;
-    Ok(())
+    res
 }
 
 pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
@@ -1980,7 +2029,9 @@ fn native_unpacked(tr: &mut T, ins: &Inst, r: usize, var: Word, u: super::fmtpla
 ///   format load does for the components its format lacks).
 fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
     // (A V# can have vertex attribute loads and texel buffer accesses: each access is one or the other, by its own plan row.)
-    if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc)) {
+    // An attribute past the device's vertex input Locations has no input variable (`Spec::vertex_input_limit`): only the raw side reads it.
+    let past_limit = tr.spec.vertex_input_limit.is_some_and(|limit| tr.fmt_plan.as_ref().is_some_and(|p| p.attrs.iter().any(|a| a.pc == ins.pc && a.past(limit))));
+    if let Some(ir) = tr.texel.get(&r).copied().filter(|_| !tr.attr_vars.contains_key(&ins.pc) && !past_limit) {
         // A format the card offers no texel buffer for, for the use (the draw or dispatch found it: `fmtbuf::texel_view`), is read and
         // written as a raw buffer by device address, with the format's own unpack and pack (`raw_texel_access`): the bind block's
         // `FMT_RAW` bit says so. One uniform branch per access; the other side is the access as it was (a view of the table).
@@ -2005,10 +2056,17 @@ fn native_formatted(tr: &mut T, ins: &Inst, r: usize) -> R<()> {
         }
         return native_texel(tr, ins, r, ir);
     }
-    if !tr.attr_vars.contains_key(&ins.pc) {
+    if !tr.attr_vars.contains_key(&ins.pc) && !past_limit {
         return Err(format!("{:#x}: formatted access of resource {r} has no vertex attribute", ins.pc));
     }
     let acc = tr.fmt_plan.as_ref().and_then(|p| p.attrs.iter().find(|a| a.pc == ins.pc)).copied().ok_or("an attribute without its plan")?;
+    if past_limit {
+        // No input variable: the element is read by device address, the one side (the draw gives the resource `FMT_RAW`: `vtxin::of_stage`
+        // takes every resource with such an attribute raw, or refuses the draw by name). No branch on the bind word.
+        let at = super::bind_info_offset(tr.plan) + super::BIND_INFO_DWORDS * r as u32 + 1;
+        let word = tr.sgpr_data(at)?;
+        return raw_access(tr, ins, r, word, &RawAcc { store: false, comps: acc.comps, idxen: true, offset: acc.offset, dynamic: false, own_format: acc.own_format });
+    }
     // A vertex fetch the card's vertex input unit cannot serve (a limit of Vulkan's vertex input, a format with no vertex buffer feature, a
     // class the code does not use the value as, an id that reaches before the V#'s range: `vtxin`) is pulled by device address, as a native
     // engine pulls vertices: the bind block's `FMT_RAW` bit says so, chosen per resource by the draw, as a texel buffer's is. The element is
@@ -3209,7 +3267,7 @@ fn raw_texel_position(tr: &mut T, ins: &Inst, r: usize, acc: &RawAcc) -> R<(Word
     let mult = e(tr.b.select(u, None, sw, mult_sw, four))?;
     let tru = tr.bool_c(true);
     let ok_ = e(tr.b.select(b, None, sw, aligned_, tru))?;
-    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_ });
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: None });
     let inr = e(tr.b.select(b, None, sw, inr_sw, inr))?;
     let below = e(tr.b.select(b, None, sw, below_sw, below_lin))?;
     let at = e(tr.b.select(u, None, sw, off_v, at))?;
@@ -3471,6 +3529,19 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
     // range wrote nothing and marks nothing).
     if let Some(sw) = tr.swz.filter(|x| x.r == r) {
         let (u, u64t) = (tr.t.u32, tr.t.u64);
+        // (One body for every layout, `SwzUni`: a plain lane marks as the linear access does, the others each at their own dword.)
+        let mut ok_lane = sw.ok;
+        if let Some(un) = sw.uni {
+            tr.guarded(un.plain, &mut |tr| {
+                mark_dwords_once(tr, r, d0, n)?;
+                if tr.spec.mark_twice {
+                    mark_dwords_once(tr, r, d0, n)?;
+                }
+                Ok(())
+            })?;
+            let other = e(tr.b.logical_not(tr.t.bool_, None, un.plain))?;
+            ok_lane = e(tr.b.logical_and(tr.t.bool_, None, sw.ok, other))?;
+        }
         let d064 = e(tr.b.u_convert(u64t, None, d0))?;
         let mult64 = e(tr.b.u_convert(u64t, None, sw.mult))?;
         let two = tr.u(2);
@@ -3481,7 +3552,7 @@ fn mark_dwords(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
             let ph = e(tr.b.i_add(u64t, None, sw.p0, step))?;
             let ph32 = e(tr.b.u_convert(u, None, ph))?;
             let dw = e(tr.b.shift_right_logical(u, None, ph32, two))?;
-            tr.guarded(sw.ok, &mut |tr| {
+            tr.guarded(ok_lane, &mut |tr| {
                 mark_dwords_once(tr, r, dw, 1)?;
                 if tr.spec.mark_twice {
                     mark_dwords_once(tr, r, dw, 1)?;
@@ -4874,11 +4945,186 @@ fn table_slot_class(tr: &mut T, ins: &Inst, pc: u32, r: usize) -> R<(Word, Word)
     Ok((slot, class))
 }
 
+/// Whether this lane's refusal is named already in the ring (the claim table after the ring's entries: `super::ring::CLAIM_SLOTS`): the call
+/// of the module's one claim function (`ring_claim_function`) with the refusal's whole tuple, the command's sequence number and queue, the code
+/// and the code's detail, each a full 32 bits (`super::ring::claim_detail`). Nothing of the tuple is left out, so no refusal is named by every
+/// lane for want of a key that fits.
+fn ring_claim(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word) -> R<Word> {
+    use super::ring as rg;
+    if code == 0 || code > rg::CLAIM_CODE_MAX {
+        return Err(format!("refusal code {code} does not fit the claim table's tag"));
+    }
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let f = tr.claim_fn.ok_or("a refusal's claim without the module's claim function")?;
+    let detail = if code == rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE { addr } else { extra };
+    let zero = tr.u(0);
+    let queue = queue.unwrap_or(zero);
+    let code = tr.u(code);
+    let skip = e(tr.b.function_call(u, None, f, [ring, seq, queue, code, detail]))?;
+    e(tr.b.i_not_equal(bt, None, skip, zero))
+}
+
+/// The module's one function that claims a refusal (`super::ring::claim` is the same sequence as plain code): the ring's address, the command's
+/// sequence number, its queue, the code and the detail, to 1 when the refusal is named already (the lane names nothing) and 0 when the lane
+/// names it. Defined once before the program's own function and called by every site that names a refusal, so a program with many such
+/// sites does not carry the probing loop once for each. The slots are read and written with atomics only (`OpAtomicLoad`, `OpAtomicStore`,
+/// `OpAtomicCompareExchange`, `OpAtomicOr`, all relaxed) and the words of a slot are published by `OpMemoryBarrier` (acquire and release, the
+/// storage buffer class): the lane that takes a slot (the compare-exchange of its tag from 0) writes the tuple, barriers and sets the ready
+/// bit; a lane that finds its tag barriers and reads the ready bit, then the tuple; no lane waits for another, a lane that finds its tag not
+/// yet ready names the refusal (a name too many, never one too few). Cost: nothing to a lane that names no refusal; to one that does,
+/// one atomic load and, the first time for a tuple, one compare-exchange, four stores and two barriers (a lane that finds the tuple
+/// named: two atomic loads, two barriers and three atomic loads), and one more of the same for each slot of another tuple in its way.
+pub fn ring_claim_function(tr: &mut T) -> R<Word> {
+    use super::ring as rg;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
+    let fn_ty = tr.b.type_function(u, [u64t, u, u, u, u]);
+    let f = e(tr.b.begin_function(u, None, spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let ring = e(tr.b.function_parameter(u64t))?;
+    let seq = e(tr.b.function_parameter(u))?;
+    let queue = e(tr.b.function_parameter(u))?;
+    let code = e(tr.b.function_parameter(u))?;
+    let detail = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
+    let zero = tr.u(0);
+    let one = tr.u(1);
+    let probe_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
+    let done_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
+    let skip_v = tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero));
+    // The hash (`rg::claim_hash`) and the tag (`rg::claim_tag`).
+    let (m1, m2, m3) = (tr.u(rg::CLAIM_MUL), tr.u(rg::CLAIM_MUL2), tr.u(rg::CLAIM_MUL3));
+    let (k15, k13, k7) = (tr.u(15), tr.u(13), tr.u(7));
+    let a = e(tr.b.i_mul(u, None, seq, m1))?;
+    let a = e(tr.b.bitwise_xor(u, None, a, queue))?;
+    let a = e(tr.b.i_mul(u, None, a, m2))?;
+    let a = e(tr.b.bitwise_xor(u, None, a, detail))?;
+    let a = e(tr.b.i_mul(u, None, a, m3))?;
+    let a = e(tr.b.bitwise_xor(u, None, a, code))?;
+    let sh = e(tr.b.shift_right_logical(u, None, a, k15))?;
+    let a = e(tr.b.bitwise_xor(u, None, a, sh))?;
+    let a = e(tr.b.i_mul(u, None, a, m1))?;
+    let sh = e(tr.b.shift_right_logical(u, None, a, k13))?;
+    let hash = e(tr.b.bitwise_xor(u, None, a, sh))?;
+    let hbits = tr.u((1 << rg::CLAIM_CODE_SHIFT) - 1);
+    let hpart = e(tr.b.shift_right_logical(u, None, hash, k7))?;
+    let hpart = e(tr.b.bitwise_and(u, None, hpart, hbits))?;
+    let cshift = tr.u(rg::CLAIM_CODE_SHIFT);
+    let cpart = e(tr.b.shift_left_logical(u, None, code, cshift))?;
+    let tag = e(tr.b.bitwise_or(u, None, cpart, hpart))?;
+    // The table: after the header and the `cap` entries (`cap` is the header's word 1).
+    let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
+    let kcap = tr.u64c(4);
+    let at = e(tr.b.i_add(u64t, None, ring, kcap))?;
+    let cap_p = e(tr.b.convert_u_to_ptr(p32, None, at))?;
+    let (ma, ops) = aligned(4);
+    let cap = e(tr.b.load(u, None, cap_p, ma, ops))?;
+    let cap64 = e(tr.b.u_convert(u64t, None, cap))?;
+    let esz = tr.u64c(u64::from(rg::ENTRY_BYTES));
+    let span = e(tr.b.i_mul(u64t, None, cap64, esz))?;
+    let head = tr.u64c(u64::from(rg::HEADER_BYTES));
+    let span = e(tr.b.i_add(u64t, None, span, head))?;
+    let table = e(tr.b.i_add(u64t, None, ring, span))?;
+    let scope = tr.u(spirv::Scope::Device as u32);
+    let relaxed = tr.u(0);
+    let fence = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::UNIFORM_MEMORY).bits());
+    let ready = tr.u(rg::CLAIM_READY);
+    let not_ready = tr.u(!rg::CLAIM_READY);
+    let slot_mask = tr.u(rg::CLAIM_SLOTS - 1);
+    let probes = tr.u(rg::CLAIM_PROBES);
+    // The loop over the probes.
+    let (head_b, check, body, cont, merge) = (tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id(), tr.b.id());
+    ok(tr.b.branch(head_b))?;
+    e(tr.b.begin_block(Some(head_b)))?;
+    ok(tr.b.loop_merge(merge, cont, spirv::LoopControl::NONE, []))?;
+    ok(tr.b.branch(check))?;
+    e(tr.b.begin_block(Some(check)))?;
+    let p = e(tr.b.load(u, None, probe_v, None, []))?;
+    let d = e(tr.b.load(u, None, done_v, None, []))?;
+    let more = e(tr.b.u_less_than(bt, None, p, probes))?;
+    let open = e(tr.b.i_equal(bt, None, d, zero))?;
+    let go = e(tr.b.logical_and(bt, None, more, open))?;
+    ok(tr.b.branch_conditional(go, body, merge, []))?;
+    e(tr.b.begin_block(Some(body)))?;
+    let p = e(tr.b.load(u, None, probe_v, None, []))?;
+    let idx = e(tr.b.i_add(u, None, hash, p))?;
+    let idx = e(tr.b.bitwise_and(u, None, idx, slot_mask))?;
+    let idx64 = e(tr.b.u_convert(u64t, None, idx))?;
+    let ssz = tr.u64c(u64::from(rg::CLAIM_SLOT_BYTES));
+    let off = e(tr.b.i_mul(u64t, None, idx64, ssz))?;
+    let slot = e(tr.b.i_add(u64t, None, table, off))?;
+    let mut word = |tr: &mut T, k: u64| -> R<Word> {
+        let kk = tr.u64c(4 * k);
+        let at = e(tr.b.i_add(u64t, None, slot, kk))?;
+        e(tr.b.convert_u_to_ptr(p32, None, at))
+    };
+    let (w0, w1, w2, w3) = (word(tr, 0)?, word(tr, 1)?, word(tr, 2)?, word(tr, 3)?);
+    let cur = e(tr.b.atomic_load(u, None, w0, scope, relaxed))?;
+    let empty = e(tr.b.i_equal(bt, None, cur, zero))?;
+    // An empty slot is taken with one compare-exchange; the lane that swaps writes the tuple and publishes it.
+    tr.guarded(empty, &mut |tr| {
+        let old = e(tr.b.atomic_compare_exchange(u, None, w0, scope, relaxed, relaxed, tag, zero))?;
+        let won = e(tr.b.i_equal(bt, None, old, zero))?;
+        tr.guarded(won, &mut |tr| {
+            ok(tr.b.atomic_store(w1, scope, relaxed, seq))?;
+            ok(tr.b.atomic_store(w2, scope, relaxed, queue))?;
+            ok(tr.b.atomic_store(w3, scope, relaxed, detail))?;
+            ok(tr.b.memory_barrier(scope, fence))?;
+            e(tr.b.atomic_or(u, None, w0, scope, relaxed, ready))?;
+            ok(tr.b.store(done_v, one, None, []))?;
+            Ok(())
+        })
+    })?;
+    // Every lane that did not take the slot reads it again, after the lane that did has published (in the same wave the taker's block
+    // above ran first).
+    let d = e(tr.b.load(u, None, done_v, None, []))?;
+    let pending = e(tr.b.i_equal(bt, None, d, zero))?;
+    tr.guarded(pending, &mut |tr| {
+        ok(tr.b.memory_barrier(scope, fence))?;
+        let cur = e(tr.b.atomic_load(u, None, w0, scope, relaxed))?;
+        let body_tag = e(tr.b.bitwise_and(u, None, cur, not_ready))?;
+        let same = e(tr.b.i_equal(bt, None, body_tag, tag))?;
+        let rd = e(tr.b.bitwise_and(u, None, cur, ready))?;
+        let published = e(tr.b.i_not_equal(bt, None, rd, zero))?;
+        let named = e(tr.b.logical_and(bt, None, same, published))?;
+        let unpublished = e(tr.b.logical_not(bt, None, published))?;
+        let unsure = e(tr.b.logical_and(bt, None, same, unpublished))?;
+        tr.guarded(named, &mut |tr| {
+            ok(tr.b.memory_barrier(scope, fence))?;
+            let s = e(tr.b.atomic_load(u, None, w1, scope, relaxed))?;
+            let q = e(tr.b.atomic_load(u, None, w2, scope, relaxed))?;
+            let dt = e(tr.b.atomic_load(u, None, w3, scope, relaxed))?;
+            let e1 = e(tr.b.i_equal(bt, None, s, seq))?;
+            let e2 = e(tr.b.i_equal(bt, None, q, queue))?;
+            let e3 = e(tr.b.i_equal(bt, None, dt, detail))?;
+            let e12 = e(tr.b.logical_and(bt, None, e1, e2))?;
+            let all = e(tr.b.logical_and(bt, None, e12, e3))?;
+            // The same tuple: named already. A tag two tuples share goes on to the next slot.
+            tr.guarded(all, &mut |tr| {
+                ok(tr.b.store(skip_v, one, None, []))?;
+                ok(tr.b.store(done_v, one, None, []))
+            })
+        })?;
+        // The slot is taken for the same tuple by a lane that has not published it: this lane names the refusal.
+        tr.guarded(unsure, &mut |tr| ok(tr.b.store(done_v, one, None, [])))
+    })?;
+    ok(tr.b.branch(cont))?;
+    e(tr.b.begin_block(Some(cont)))?;
+    let p = e(tr.b.load(u, None, probe_v, None, []))?;
+    let p1 = e(tr.b.i_add(u, None, p, one))?;
+    ok(tr.b.store(probe_v, p1, None, []))?;
+    ok(tr.b.branch(head_b))?;
+    e(tr.b.begin_block(Some(merge)))?;
+    let skip = e(tr.b.load(u, None, skip_v, None, []))?;
+    ok(tr.b.ret_value(skip))?;
+    ok(tr.b.end_function())?;
+    Ok(f)
+}
+
 /// Appends a HOLE entry to the GPU refusal ring (`super::ring`): one atomic add on the header's count takes a slot; a
 /// slot at or past the header's cap sets its overflow word instead (the ring's contract C1). The entry is `{seq, code,
-/// addr, detail 0, kind HOLE, extra}`. The ring's address and the sequence number come from the push constants.
+/// addr, detail 0, kind HOLE, extra}`. The ring's address and the sequence number come from the push constants. A refusal
+/// the ring names already (`ring_claim`) is not named again: the ring holds one entry for each distinct refusal, not one
+/// for each lane that hit it, so a draw whose every lane selects an empty table entry takes one slot, not a slot a lane.
 fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
-    use super::ring as rg;
     let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let (var, m_seq, m_addr) = tr.ring_push.ok_or("the refusal ring's push constants were not declared")?;
     let pu = tr.b.type_pointer(None, StorageClass::PushConstant, u);
@@ -4897,6 +5143,16 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
     };
     let pa = e(tr.b.access_chain(pq, None, var, [i2]))?;
     let ring = e(tr.b.load(u64t, None, pa, None, []))?;
+    let skip = ring_claim(tr, ring, seq, queue, code, addr, extra)?;
+    let go = e(tr.b.logical_not(bt, None, skip))?;
+    tr.guarded(go, &mut |tr| ring_append(tr, ring, seq, queue, code, addr, extra))
+}
+
+/// The append of `ring_hole`: the slot, the overflow word (the first sequence number that found the ring full, plus one: the reader
+/// names it) and the entry.
+fn ring_append(tr: &mut T, ring: Word, seq: Word, queue: Option<Word>, code: u32, addr: Word, extra: Word) -> R<()> {
+    use super::ring as rg;
+    let (u, u64t, bt) = (tr.t.u32, tr.t.u64, tr.t.bool_);
     let p32 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u);
     let p64 = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u64t);
     let word = |tr: &mut T, ptr_ty: Word, at: u64| -> R<Word> {
@@ -4915,10 +5171,13 @@ fn ring_hole(tr: &mut T, code: u32, addr: Word, extra: Word) -> R<()> {
     let room = e(tr.b.u_less_than(bt, None, slot, cap))?;
     let full = e(tr.b.logical_not(bt, None, room))?;
     tr.guarded(full, &mut |tr| {
+        // The first lane to find the ring full leaves its command's sequence number plus one (the word is 0 until then).
         let o = word(tr, p32, 8)?;
-        let (ma, ops) = aligned(4);
+        let (scope, sem, zero) = (tr.u(spirv::Scope::Device as u32), tr.u(0), tr.u(0));
         let one = tr.u(1);
-        ok(tr.b.store(o, one, ma, ops))
+        let first = e(tr.b.i_add(tr.t.u32, None, seq, one))?;
+        e(tr.b.atomic_compare_exchange(tr.t.u32, None, o, scope, sem, sem, first, zero))?;
+        Ok(())
     })?;
     tr.guarded(room, &mut |tr| {
         let slot64 = e(tr.b.u_convert(u64t, None, slot))?;

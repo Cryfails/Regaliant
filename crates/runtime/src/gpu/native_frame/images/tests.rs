@@ -1291,15 +1291,15 @@ fn a_surface_wholly_outside_the_save_takes_the_saved_record_of_its_spec() {
     // The same for a colour target the save has no DCC name for, and for any plan kind.
     let color = Plan { made: Made::Color, ..plan_of(&s) };
     assert_eq!(take(&fits, &color).0, Vec::<String>::new());
-    // Where it must change nothing: no record keeps the named hole, and so does a record of another spec (no extra name: the
-    // record was not the save's name for the surface).
+    // A base with no save hole takes the save's record when it is this spec (one gimg list per frame). A record of another spec
+    // is not taken and is named gpu_image_saved_spec_differs beside arena_gap. No record keeps the named hole alone.
     let none = WithTexels { run: run(Vec::new()), texels: Vec::new() };
     assert_eq!(take(&none, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string()]);
     let mut other = saved_rgba(base, vk::Format::R8G8B8A8_UNORM.as_raw());
     other.width = 128;
     let differs = WithTexels { run: run(Vec::new()), texels: vec![other] };
     let (names, done, _, regions, _) = take(&differs, &plan_of(&s));
-    assert_eq!((names, done, regions), (vec![hole::ARENA_GAP.to_string()], 0, 0));
+    assert_eq!((names, done, regions), (vec![hole::ARENA_GAP.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()], 0, 0));
     // A surface with a hole of the save's own (`texture_unmapped`) or with a start hole of its own (DCC) is not this rule's.
     let held = WithTexels { run: run(vec![(GuestRange { base, len: 3 * layout.slice_size }, "texture_unmapped".to_string())]), texels: fits.texels.clone() };
     assert_eq!(take(&held, &plan_of(&s)).0, vec!["texture_unmapped".to_string()]);
@@ -1316,7 +1316,7 @@ fn a_surface_wholly_outside_the_save_takes_the_saved_record_of_its_spec() {
     short.levels = 5;
     short.data.truncate(short.data.len() / 2);
     let short = WithTexels { run: run(Vec::new()), texels: vec![short] };
-    assert_eq!(take(&short, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string()]);
+    assert_eq!(take(&short, &plan_of(&s)).0, vec![hole::ARENA_GAP.to_string(), name::GPU_IMAGE_SAVED_SPEC_DIFFERS.to_string()]);
 }
 
 #[test]

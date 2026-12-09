@@ -27,7 +27,7 @@ impl DrawLane {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn survey_into(&mut self, _at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: Option<&StagePair>, prepare_err: Option<&'static str>, out: &mut Vec<Reason>) {
+    fn survey_into(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: Option<&StagePair>, prepare_err: Option<&'static str>, out: &mut Vec<Reason>) {
         let regs = c.regs;
         let replay = cx.unrun.is_replay();
         let direct = matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
@@ -168,6 +168,12 @@ impl DrawLane {
                 return;
             }
         }
+        if let Some((tgt, _)) = &decoded {
+            // The render area of a draw with no attachment against the device's limits (the draw's own check, `draw_checked`).
+            if tgt.attachless.is_some_and(|(w, h)| w > self.dev.max_framebuffer().0 || h > self.dev.max_framebuffer().1) {
+                out.push(Reason::own(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
+            }
+        }
 
         // The stage's items.
         let v_items = pair.vertex.items();
@@ -205,8 +211,12 @@ impl DrawLane {
                             out.push(Reason::own(refusal::PS_EARLY_TESTS_DEPTH_EXPORT));
                         }
                         let dctl = targets::ctx(regs, 0x28800);
-                        let may_reject = dctl & 1 != 0 || dctl & (1 << 3) != 0 || (dctl & 2 != 0 && (dctl >> 4) & 7 != 7);
-                        if !early && may_reject {
+                        // (Over the planes the draw binds; a draw whose targets did not decode is judged as if both planes were bound.)
+                        let may_reject = match &decoded {
+                            Some((tgt, _)) => targets::tests_can_reject(dctl, tgt),
+                            None => targets::tests_can_reject_of(dctl, true, true),
+                        };
+                        if !early && may_reject.any() {
                             out.push(Reason::own(refusal::PS_STORE_TEST_ORDER));
                         }
                     }
@@ -337,7 +347,7 @@ impl DrawLane {
             match (&v_items, &p_items) {
                 (Ok(v), Ok(p)) => {
                     let dummy = Issue::Auto(0);
-                    let (findings, _) = unrun_findings(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), true);
+                    let (findings, _) = unrun_findings(cx, pair, [v, p], issue.as_ref().unwrap_or(&dummy), cx.io.arena.submission(at.queue, at.submit), true);
                     for f in findings {
                         out.push(Reason::with(f.kind, f.cascade, f.roots));
                     }

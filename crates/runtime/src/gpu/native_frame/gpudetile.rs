@@ -506,4 +506,42 @@ mod tests {
         }
         assert!(compared > 500_000, "compared {compared}");
     }
+    /// Needs a device: `cargo test ... recorders_made_and_dropped -- --ignored`. Threads that each make a recorder, run one submission and
+    /// drop it (what every device test does) beside each other: nothing is lost and every thread reads what its own work wrote. A drop
+    /// that waits for the whole device while another thread submits breaks Vulkan's rule that a queue is used by one thread at a time
+    /// (`vkDeviceWaitIdle`: "host access to all VkQueue objects created from device must be externally synchronized"): the device is
+    /// lost (a graphics exception in the driver's log), or another thread's work comes back wrong or never ends.
+    #[test]
+    #[ignore]
+    fn recorders_made_and_dropped_beside_each_other_keep_the_device() {
+        use super::super::issue::seam::Recorder;
+        crate::gpu::vk::init().unwrap();
+        let threads: Vec<_> = (0..6u32)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let c = ctx();
+                    let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER;
+                    for i in 0..40u32 {
+                        let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+                        let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+                        let (buf, mem, p) = c.host_buffer(4096, usage).unwrap();
+                        let v = t * 1000 + i + 1;
+                        let cb = rec.cmd();
+                        unsafe { c.device.cmd_fill_buffer(cb, buf, 0, 4096, v) };
+                        rec.submit_wait().unwrap_or_else(|e| panic!("thread {t} round {i}: {e}"));
+                        let got = unsafe { std::slice::from_raw_parts(p as *const u32, 1024) };
+                        assert!(got.iter().all(|&w| w == v), "thread {t} round {i}: the buffer holds {:#x} not {v:#x}", got.iter().copied().find(|&w| w != v).unwrap_or(0));
+                        drop(rec);
+                        unsafe {
+                            c.device.destroy_buffer(buf, None);
+                            c.device.free_memory(mem, None);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
 }

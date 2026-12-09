@@ -31,6 +31,8 @@ struct FakeDev {
     count_feature: Rc<Cell<bool>>,
     /// Whether a resolve would join the open batch (record no dispatch, so it may be inside a rendering instance).
     joins: Rc<Cell<bool>>,
+    /// The device's maxFramebufferWidth and maxFramebufferHeight.
+    max_fb: Rc<Cell<u32>>,
 }
 
 impl DrawDevice for FakeDev {
@@ -54,11 +56,17 @@ impl DrawDevice for FakeDev {
     fn buffer_address(&self, buffer: vk::Buffer) -> u64 {
         0x1000_0000 * (buffer.as_raw() + 1)
     }
+    fn zero_page(&mut self) -> Result<u64, &'static str> {
+        Ok(0x0F00_0000)
+    }
     fn draw_indexed_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indexed_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
     }
     fn draw_indirect_count(&mut self, cb: vk::CommandBuffer, buffer: vk::Buffer, offset: u64, count_buffer: vk::Buffer, count_offset: u64, max: u32, stride: u32) {
         self.log.borrow_mut().push(format!("draw_indirect_count cb{} {} {offset:#x} {} {count_offset:#x} {max} {stride}", cb.as_raw(), buffer.as_raw(), count_buffer.as_raw()));
+    }
+    fn max_framebuffer(&self) -> (u32, u32) {
+        (self.max_fb.get(), self.max_fb.get())
     }
     fn caps(&self) -> Capabilities {
         Capabilities { depth_clamp: true, depth_clip: true, depth_bounds: true, depth_bias_clamp: true, max_indirect_count: self.indirect.get().0, draw_indirect_first_instance: self.indirect.get().1, ..Default::default() }
@@ -223,6 +231,8 @@ struct Spy {
     /// The content stamp, and the (address, stamp) of each rewrite after it was first taken.
     stamp: Cell<u64>,
     rewrites: RefCell<Vec<(u64, u64)>>,
+    /// The save's versions of CPU-rewritten pages; with some, the frame's submissions are numbered by their `At::submit`.
+    vers: Vec<super::super::savefmt::CpuVer>,
 }
 
 impl seam::Arena for Spy {
@@ -242,6 +252,18 @@ impl seam::Arena for Spy {
     }
     fn save_hole(&self, r: GuestRange) -> Option<&str> {
         self.inner.save_hole(r)
+    }
+    fn save_hole_besides(&self, r: GuestRange, kind: &str) -> Option<&str> {
+        self.inner.save_holes.iter().find(|(h, n)| n != kind && h.base < r.base + r.len && r.base < h.base + h.len).map(|(_, n)| n.as_str())
+    }
+    fn submission(&self, _queue: u32, submit: u64) -> Option<u32> {
+        (!self.vers.is_empty()).then_some(submit as u32)
+    }
+    fn cpu_word(&self, sub: u32, addr: u64) -> Option<u32> {
+        super::super::issue::arena::cpu_word_of(&self.vers, sub, addr)
+    }
+    fn cpu_page(&self, sub: u32, page: u64) -> Option<(u32, &[u8])> {
+        super::super::issue::arena::cpu_page_of(&self.vers, sub, page)
     }
     fn device_runs(&self) -> Option<super::super::issue::arena::DeviceRuns> {
         use super::super::issue::arena::{DevRun, DeviceRuns};
@@ -273,6 +295,9 @@ struct Imgs {
     unproven: Vec<(u64, &'static str)>,
 }
 
+/// The image handle of a pre-draw copy is this plus the T#'s word 0.
+const COPY_IMAGE: u64 = 0xC0DE_0000_0000;
+
 fn surface(base: u64, format: vk::Format, aspect: vk::ImageAspectFlags) -> Surface {
     Surface {
         base,
@@ -300,6 +325,14 @@ impl seam::ImageStore for Imgs {
             return Ok(s);
         }
         Ok(surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR))
+    }
+    /// The image of a pre-draw copy: its own image, named by the T#'s word 0, a plain colour image (the copy of the 8-bit stencil plane).
+    fn texture_pre_draw_copy(&mut self, _io: &mut Io<'_>, t: &[u32; 8], _uses: seam::ImageUses) -> Result<Surface, &'static str> {
+        self.log.borrow_mut().push(format!("pre_draw_copy {:#x}", t[0]));
+        let mut c = surface((t[0] as u64) << 8, vk::Format::R8_UINT, vk::ImageAspectFlags::COLOR);
+        c.image = vk::Image::from_raw(COPY_IMAGE + t[0] as u64);
+        c.view = vk::ImageView::from_raw(COPY_IMAGE + t[0] as u64);
+        Ok(c)
     }
     fn color_target(&mut self, _io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
         let base = ((targets::ctx(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((targets::ctx(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
@@ -429,6 +462,8 @@ struct Rig {
     count_feature: Rc<Cell<bool>>,
     /// What `DrawDevice::resolve_joins` answers.
     joins: Rc<Cell<bool>>,
+    /// What `DrawDevice::max_framebuffer` answers (both limits).
+    max_fb: Rc<Cell<u32>>,
     /// INDEX_BASE, INDEX_BUFFER_SIZE and the SET_BASE of draw arguments, as the reader holds them.
     index_base: u64,
     index_count: u32,
@@ -451,13 +486,14 @@ fn rig() -> Rig {
     let indirect = Rc::new(Cell::new((64u32, true)));
     let count_feature = Rc::new(Cell::new(true));
     let joins = Rc::new(Cell::new(false));
+    let max_fb = Rc::new(Cell::new(16384u32));
     Rig {
-        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
+        lane: DrawLane::new(Box::new(FakeDev { log: log.clone(), uploads: uploads.clone(), storage_align: 256, indirect: indirect.clone(), args_at: 0, count_feature: count_feature.clone(), joins: joins.clone(), max_fb: max_fb.clone() }), Box::new(FakeStages(script.clone(), instance.clone()))),
         log: log.clone(),
         uploads,
         script,
         cb: cb.clone(),
-        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default() },
+        arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, log: log.clone(), barrier: barrier.clone(), readback: None },
         holes: HoleList::default(),
         imgs: Imgs { log, fail_texture: None, depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), start: Vec::new(), unproven: Vec::new() },
@@ -469,6 +505,7 @@ fn rig() -> Rig {
         indirect,
         count_feature,
         joins,
+        max_fb,
         index_base: 0,
         index_count: 0,
         draw_indirect_base: 0,
@@ -553,7 +590,7 @@ fn vsharp(base: u64, bytes: u32) -> Resolved {
 }
 
 fn tsharp(word0: u32) -> Resolved {
-    Resolved::Image(Tsharp::decode(&[word0, 0, 0, 9 << 28, 0, 0, 0, 0]))
+    Resolved::Image(Tsharp::decode(&[word0, 0, 0, 9 << 28 | 0x924, 0, 0, 0, 0]))
 }
 
 fn bind(binding: u32, kind: BindingKind) -> tr::Binding {
@@ -582,15 +619,18 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         batched: false,
         sample_uses: Vec::new(),
         image_uses: Vec::new(),
+        fetch: Default::default(),
         compare_pairs: Vec::new(),
         pairs: Vec::new(),
         unbounded_store: None,
         ring_global: false,
         ring_buffer: false,
         unchecked_runs: Vec::new(),
+        ring_bound: false,
         reach: Vec::new(),
         swz_use: Vec::new(),
         wave64: false,
+        input_limit: None,
         class_agnostic: std::sync::Arc::from([]),
         clip_info: None,
         fixed_end: 0,
@@ -1250,13 +1290,20 @@ fn a_store_to_an_image_without_the_early_tests_needs_tests_that_cannot_reject() 
         set(&mut regs, 0x28800, dctl);
         assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}");
     }
-    // A stencil test, a depth test that is not ALWAYS, depth bounds: refused by name, and the image is named refused.
+    // A stencil test, a depth test that is not ALWAYS, depth bounds, over the planes they test: refused by name, and the image is named
+    // refused. (With no plane bound they test nothing: `a_draw_with_no_attachment_...`.)
+    for (dctl, stencil) in [(1u32, true), (2 | (3 << 4), false), (8, false)] {
+        let mut r = storing_rig(false);
+        let regs = regs_with_depth(0x10d0980000, dctl, stencil);
+        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_STORE_TEST_ORDER), "dctl {dctl:#x}");
+        assert!(r.imgs.writes.contains(&("refused", 0x1234 << 8)), "{:?}", r.imgs.writes);
+    }
+    // Must change nothing for a colour draw with no plane bound: the tests that cannot reject nothing now.
     for dctl in [1u32, 2 | (3 << 4), 8] {
         let mut r = storing_rig(false);
         let mut regs = regs_with(0x10d0980000);
         set(&mut regs, 0x28800, dctl);
-        assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_STORE_TEST_ORDER), "dctl {dctl:#x}");
-        assert!(r.imgs.writes.contains(&("refused", 0x1234 << 8)), "{:?}", r.imgs.writes);
+        assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}, no plane bound");
     }
     // The draw's own DEPTH_BEFORE_SHADER must be what the stored stage was built with, either way.
     let mut r = storing_rig(false);
@@ -1342,6 +1389,58 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
 }
 
+/// A global pointer with no proven extent, in a stage whose stored translation has the extent ring (`StageIo::ring_global`), is bound as far as
+/// the arena run behind its base: the draw is done, with no stand-in taint and no hole, and the extent is the run (empty with no arena behind
+/// the base: every lane names itself). It keeps `buffer_unbounded:global_extent_unknown` where the stage has no ring or the walk has no ring
+/// address, and a program that is not of the fixed layout (a second form) refuses by `stage_ring_not_in_program`: no shader of it checks the run.
+#[test]
+fn a_global_with_no_proven_extent_is_bound_by_its_arena_run_when_the_stored_translation_checks_it() {
+    let regs = regs_with(0x10d0980000);
+    let global = |base: u64, ring_global: bool| {
+        // The stage reads by address (`Addressing`), as the fixed layout's translation does.
+        let mut vs = io(0xaa, vec![bind(1, BindingKind::Address(0))], vec![Resolved::Global(base, None)]);
+        vs.addressing = Addressing { on: true, addr_info: 16, specs: vec![rdna::translate::ResSpec::Global], formatted: vec![false] };
+        vs.ring_global = ring_global;
+        (vs, Some(io(0xbb, vec![], vec![])))
+    };
+    // (the stage's global, its ring, the walk's ring address, the stored program is of the fixed layout) -> the verdict.
+    let run = |base: u64, ring_global: bool, walk_ring: u64, bindless: bool| {
+        let mut r = rig();
+        r.ring = walk_ring;
+        *r.script.borrow_mut() = Some(Ok(global(base, ring_global)));
+        let mut p = if bindless { bindless_program(Vec::new(), Vec::new(), Vec::new()) } else { program(Vec::new(), true) };
+        Arc::get_mut(&mut p).expect("one owner").addressed = vec![(GfxStage::Vertex, 0)];
+        r.store = Store(Ok(p));
+        let v = r.auto(&regs);
+        (v, r.holes.0.is_empty(), r.unrun.unknown, r.take())
+    };
+    // The run behind 0x10_0100 is the rig's arena to its end (0x10_4000): bound, done, nothing noted.
+    let (v, no_holes, unknown, log) = run(0x10_0100, true, 1, true);
+    assert_eq!((v, no_holes, unknown), (Verdict::Done, true, 0), "{log:#?}");
+    // No memory behind the base: still bound (the null descriptor, every lane named by the shader), never the stand-in's refusal.
+    let (v, _, _, log) = run(0x20_0000, true, 1, true);
+    assert_eq!(v, Verdict::Done, "{log:#?}");
+    // No ring in the stage, or no ring address in the walk: the old refusal.
+    assert_eq!(run(0x10_0100, false, 1, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    assert_eq!(run(0x10_0100, true, 0, true).0, Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
+    // The ring is in the stage but not in the program the draw runs: refused by name, the run never a guess nothing checks.
+    assert_eq!(run(0x10_0100, true, 1, false).0, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM));
+    // A stage that needs no run (its V# checks the offset) is the same draw in a program of either form.
+    for bindless in [false, true] {
+        let mut r = rig();
+        r.ring = 1;
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+        vs.ring_buffer = true;
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(if bindless { bindless_program(named, Vec::new(), vec![(GfxStage::Vertex, 0, 1)]) } else { program(named, true) }));
+        let v = r.auto(&regs);
+        assert_ne!(v, Verdict::Skip(refusal::STAGE_RING_NOT_IN_PROGRAM), "bindless {bindless}");
+        if !bindless {
+            assert_eq!(v, Verdict::Done);
+        }
+    }
+}
+
 #[test]
 fn a_buffer_v_sharp_of_no_records_binds_the_null_descriptor_and_a_size_of_zero() {
     let mut r = rig();
@@ -1411,18 +1510,23 @@ fn a_texture_that_is_the_draws_read_only_depth_target_draws_with_one_depth_read_
 #[test]
 fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
     assert_eq!(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN, "texture_is_target:depth_written");
-    // z_write.
+    // z_write: the depth plane has no bit the draw's write leaves alone.
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     assert!(!r.lane.is_open());
     // s_write of the plane sampled: the stencil plane sampled while the stencil is written (the stencil bound, tested, with a write
-    // mask and an operation).
+    // mask and an operation). The stage's fetched bits are not proved (`StageIo::fetch` has no proof): the name says so.
     let mut r = rig();
     r.imgs.stencil_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Skip(refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN));
+    assert!(r.take().iter().all(|l| !l.starts_with("pre_draw_copy")));
+    // Every refusal is a finer name of the one the census counts.
+    for n in [refusal::DEPTH_WRITTEN_DEPTH_PLANE, refusal::DEPTH_WRITTEN_READ_BITS, refusal::DEPTH_WRITTEN_PIXEL_READS_UNPROVEN] {
+        assert!(n.starts_with(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN), "{n}");
+    }
     // Where it must change nothing: the same stencil bound and tested but not written (a zero write mask) draws.
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
@@ -1435,6 +1539,184 @@ fn the_same_draw_with_depth_or_stencil_written_is_refused_by_the_finer_name() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Done);
+}
+
+/// The pixel stage's proof for the one texture of `script_textured`: the bits of the fetched value its behaviour depends on.
+fn fetch_proof(r: &mut Rig, bits: Result<u32, &'static str>) {
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        // The proof of the one resource: every component of the stage's fetch has `bits` (the T# of `script_textured` selects X in every channel).
+        ps.fetch = FetchProof::settled(vec![bits.map(|b| rdna::analysis::FetchedBits { bits: [b; 4], sampled: false, gathered: false })]);
+    }
+}
+
+/// `regs_with_depth` with the stencil bound and tested, depth not written, and the write masks of both faces `mask`.
+fn regs_stencil_mask(mask: u32) -> Regs {
+    let mut regs = regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true);
+    set(&mut regs, 0x28430, (mask << 16) | 0xFF);
+    set(&mut regs, 0x28434, (mask << 16) | 0xFF);
+    regs
+}
+
+#[test]
+fn a_stencil_plane_the_draw_writes_is_sampled_from_a_copy_when_the_stage_reads_other_bits() {
+    // The stage depends on bit 2 of the stencil byte; the draw writes bit 7 (the 1-1 frame's colourless pass has these two numbers).
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0x04));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    // One copy, taken before the group begins, of the plane the draw samples; the draw reads it as an ordinary sampled image.
+    let copy_at = log.iter().position(|l| l.starts_with("pre_draw_copy")).expect("a copy");
+    let begin_at = log.iter().position(|l| l.starts_with("begin")).expect("a rendering instance");
+    assert_eq!(count(&log, "pre_draw_copy"), 1, "{log:#?}");
+    assert!(copy_at < begin_at, "{log:#?}");
+    assert!(log.iter().any(|l| l == &format!("use image {} Read", COPY_IMAGE + u64::from(DEPTH_WORD))), "{log:#?}");
+    // The depth target is a plain writable attachment (nothing of it is sampled), and the descriptor is the copy's image.
+    assert!(log.iter().any(|l| l == &format!("use image {DEPTH_IMAGE} Depth {{ write: true }}")), "{log:#?}");
+    assert_eq!(count(&log, "begin"), 1, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin") && l.contains("read_only")).count(), 0, "{log:#?}");
+    let descs: Vec<&String> = log.iter().filter(|l| l.starts_with("desc ")).collect();
+    assert_eq!((descs.len(), descs[0].matches("DepthRead").count()), (1, 0), "{descs:?}");
+}
+
+#[test]
+fn a_stencil_plane_the_draw_writes_stays_refused_when_a_proof_fails() {
+    // The stage depends on a bit the draw writes (bit 7), or on all of them, or on bits no analysis proved: the name says which.
+    for (bits, mask, want) in [
+        (Ok(0x84), 0x80, refusal::DEPTH_WRITTEN_READ_BITS),
+        (Ok(0xFF), 0x80, refusal::DEPTH_WRITTEN_READ_BITS),
+        // The write masks of both faces count: a front mask of 0x04 and a back mask of 0x80.
+        (Ok(0x04), 0x84, refusal::DEPTH_WRITTEN_READ_BITS),
+        (Err("texture_is_target:depth_written:stage_not_analysed"), 0x80, "texture_is_target:depth_written:stage_not_analysed"),
+    ] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_proof(&mut r, bits);
+        assert_eq!(r.auto(&regs_stencil_mask(mask)), Verdict::Skip(want), "{bits:?} {mask:#x}");
+        assert_eq!(count(&r.take(), "pre_draw_copy"), 0);
+    }
+    // The depth plane sampled while depth is written has no bit left alone, whatever the stage reads. (A clear of a plane is a substitute
+    // draw refused before the textures: `depth_clear_unsupported`; the clear's bits are `stencil_written_bits_of_a_clear_are_every_bit`.)
+    let mut r = rig();
+    r.imgs.depth_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
+    // Where it must change nothing: a plane the draw does not write is read through the descriptor as before, proof or none (a zero write
+    // mask), and a texture of another image is no target.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    assert_eq!(r.auto(&regs_stencil_mask(0)), Verdict::Done);
+    assert_eq!(count(&r.take(), "pre_draw_copy"), 0);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+}
+
+#[test]
+fn stencil_written_bits_of_a_clear_are_every_bit() {
+    let mut f = DsFacts { has_z: true, has_s: true, z_test: false, z_write: false, s_test: true, s_write: true, clear_z: false, clear_s: false, refm: 0, refm_bf: 0 };
+    f.refm = 0x0010_0000;
+    f.refm_bf = 0x0020_0000;
+    assert_eq!(stencil_written_bits(&f), 0x30, "both faces' write masks");
+    f.clear_s = true;
+    assert_eq!(stencil_written_bits(&f), 0xFF);
+    // The decision itself, for a clear: the bit the stage depends on is written.
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0x04)), Err(refusal::DEPTH_WRITTEN_READ_BITS));
+    f.clear_s = false;
+    f.refm = 0x0080_0000;
+    f.refm_bf = 0;
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0x04)), Ok(()));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::STENCIL, || Ok(0)), Ok(()));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::DEPTH, || Ok(0)), Err(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
+    assert_eq!(own_plane(&f, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, || Ok(0)), Err(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+}
+
+#[test]
+fn the_group_of_a_copy_is_not_joined_by_a_draw_that_reads_the_same_plane() {
+    // Two draws, each depending on bit 2 of the stencil and writing bit 7: the second must read the plane as the first left it, so it takes
+    // a copy of its own in a group of its own.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0x04));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "pre_draw_copy"), count(&log, "begin"), count(&log, "draw")), (2, 2, 2), "{log:#?}");
+    // A draw of the group that reads another texture joins it (the group is not broken for the draws that need no copy).
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_proof(&mut r, Ok(0x04));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "pre_draw_copy"), count(&log, "draw")), (1, 2), "{log:#?}");
+}
+
+/// The stage's one fetched resource: what its code fetches (`FetchedBits`), the T#'s DST_SEL (word 3 bits 11:0; 0x924 is X in every channel,
+/// RDNA2 ISA T# table: 0 is 0, 1 is 1, 4 to 7 are R, G, B, A) and, for a sample, the S# words and the instruction that samples it.
+fn fetch_case(r: &mut Rig, f: rdna::analysis::FetchedBits, dst_sel: u32, sampler: Option<[u32; 4]>) {
+    if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
+        ps.fetch = FetchProof::settled(vec![Ok(f)]);
+        ps.resources[0] = Resolved::Image(Tsharp::decode(&[DEPTH_WORD, 0, 0, 9 << 28 | dst_sel, 0, 0, 0, 0]));
+        if let Some(s) = sampler {
+            ps.resources[1] = Resolved::Sampler(s);
+            ps.sample_uses = vec![(0, 1, true, 1)];
+        }
+    }
+}
+
+#[test]
+fn a_fetched_component_the_t_sharp_makes_a_constant_carries_no_bit_of_the_plane() {
+    // The stage fetches every bit of component 0 and bit 2 of component 1; the draw writes bit 7. DST_SEL X, 0, 0, 0 (0x004: X for channel
+    // x, constant 0 elsewhere): component 0 carries the plane, so every bit is read and the copy is refused; DST_SEL 0, X, 0, 0
+    // (0x020): component 0 is the constant 0, only component 1's bit 2 is read, and the copy is taken.
+    for (sel, ok) in [(0x004u32, false), (0x020, true)] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0xFF, 0x04, 0, 0], sampled: false, gathered: false }, sel, None);
+        let want = if ok { Verdict::Done } else { Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS) };
+        assert_eq!(r.auto(&regs_stencil_mask(0x80)), want, "dst_sel {sel:#x}");
+    }
+    // A gather returns four texels of one channel: no DST_SEL says which register is which, so all four count.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0, 0, 0, 0x80], sampled: false, gathered: true }, 0x004, None);
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Skip(refusal::DEPTH_WRITTEN_READ_BITS));
+}
+
+#[test]
+fn a_sampled_stencil_plane_is_copied_only_for_a_nearest_sampler() {
+    let sampled = rdna::analysis::FetchedBits { bits: [0x04, 0, 0, 0], sampled: true, gathered: false };
+    // S# word 2 bits 21:20 are the magnification filter and 23:22 the minification filter (`rres_sampler::decode`): bit 0 of each is linear.
+    for (s, want) in [
+        ([2u32, 0, 0, 0], Verdict::Done),
+        ([2, 0, 1 << 20, 0], Verdict::Skip(refusal::DEPTH_WRITTEN_FILTERED_READ)),
+        ([2, 0, 1 << 22, 0], Verdict::Skip(refusal::DEPTH_WRITTEN_FILTERED_READ)),
+    ] {
+        let mut r = rig();
+        r.imgs.stencil_words.push(DEPTH_WORD);
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        fetch_case(&mut r, sampled, 0x924, Some(s));
+        assert_eq!(r.auto(&regs_stencil_mask(0x80)), want, "{s:?}");
+    }
+    // Must change nothing: a fetch that is not a sample needs no sampler at all.
+    let mut r = rig();
+    r.imgs.stencil_words.push(DEPTH_WORD);
+    script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+    fetch_case(&mut r, rdna::analysis::FetchedBits { bits: [0x04, 0, 0, 0], sampled: false, gathered: false }, 0x924, Some([2, 0, 1 << 20, 0]));
+    assert_eq!(r.auto(&regs_stencil_mask(0x80)), Verdict::Done);
 }
 
 #[test]
@@ -1456,7 +1738,7 @@ fn a_depth_read_group_is_joined_only_by_draws_that_write_no_depth() {
     r.imgs.depth_words.push(DEPTH_WORD);
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | (3 << 4), false)), Verdict::Done);
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     // A draw of another texture that writes depth opens its own, writable group.
     let mut r = rig();
     r.imgs.depth_words.push(DEPTH_WORD);
@@ -1491,7 +1773,7 @@ fn a_sampled_depth_plane_with_stencil_written_is_the_split_layout_and_the_other_
     script_textured(&mut r, DEPTH_WORD, 0x10_0100);
     assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | (3 << 4), true)), Verdict::Done);
     // The depth plane sampled and depth written is the feedback loop that stays named.
-    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | 4 | (3 << 4), true)), Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+    assert_eq!(r.auto(&regs_with_depth(0x10d0980000, 1 | 2 | 4 | (3 << 4), true)), Verdict::Skip(refusal::DEPTH_WRITTEN_DEPTH_PLANE));
     // The stencil plane sampled, stencil not written (a zero write mask), depth written: the other split layout.
     let mut r = rig();
     r.imgs.stencil_words.push(DEPTH_WORD);
@@ -3512,16 +3794,68 @@ mod vertex_pulling {
         assert_eq!(i.bindings.len(), 2);
     }
 
-    /// The attributes count (`maxVertexInputAttributes`) is not lowered by the raw route in this build: a raw resource's Locations are still
-    /// described (a shader input with no attribute is undefined, Vulkan "Vertex Input Description"), so the refusal stays by name.
+    /// A stage translated for no device limit (`StageIo::input_limit` None, or one above the device's) that has an attribute past the device's
+    /// vertex input Locations is refused by name: its shader declares an input there, which Vulkan does not allow (Location below
+    /// `maxVertexInputAttributes`).
     #[test]
-    fn more_attributes_than_the_device_takes_stay_refused_by_name() {
+    fn a_stage_translated_for_no_limit_with_more_attributes_than_the_device_takes_is_refused_by_name() {
         let mut l = limits();
         l.max_attributes = 2;
-        let s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
-        for raw_ok in [false, true] {
-            assert_eq!(run(&s, &l, Some(0), 256, raw_ok).map(|_| ()), Err("vertex_input_over_limit"), "raw_ok {raw_ok}");
+        let mut s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect());
+        for limit in [None, Some(3)] {
+            s.input_limit = limit;
+            for raw_ok in [false, true] {
+                assert_eq!(run(&s, &l, Some(0), 256, raw_ok).map(|_| ()), Err("vertex_input_over_limit"), "limit {limit:?} raw_ok {raw_ok}");
+            }
         }
+    }
+
+    /// A stage translated for the device's limit (`Spec::vertex_input_limit`) has no input variable past it: the resources with such an
+    /// attribute are raw buffers (the whole resource), the ones whose attributes all fit keep the unit, and no Location at or past the limit
+    /// is described.
+    #[test]
+    fn attributes_past_the_device_locations_are_pulled_by_device_address() {
+        let mut l = limits();
+        l.max_attributes = 3;
+        // Resource 0 has Locations 0 and 1 (both under the limit), resource 1 has Locations 2 and 3 (the second is past it), resource 2 has
+        // Location 4 (past it).
+        let attrs = vec![attr(0, 0, NumClass::Float, 0), attr(0, 1, NumClass::Float, 4), attr(1, 2, NumClass::Float, 0), attr(1, 3, NumClass::Float, 4), attr(2, 4, NumClass::Float, 0)];
+        let mut s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), attrs);
+        s.input_limit = Some(3);
+        assert_eq!(run(&s, &l, Some(0), 256, false).map(|_| ()), Err("vertex_input_over_limit"));
+        let i = run(&s, &l, Some(0), 256, true).unwrap();
+        assert_eq!(i.raw.iter().map(|r| r.res).collect::<Vec<_>>(), vec![1, 2]);
+        // The unit keeps resource 0 (Locations 0 and 1); the raw resource 1's Location 2 is described by a one-byte attribute on the shared
+        // binding of no bytes; Locations 3 and 4 are no input of the shader and so no description.
+        assert_eq!(i.attrs.iter().map(|a| a.location).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert!(i.attrs.iter().all(|a| a.location < 3));
+        assert_eq!(i.bindings.len(), 2);
+        assert_eq!(i.attrs[2].format, vk::Format::R8_UNORM);
+        // A stage whose attributes are all past the limit describes nothing for them and binds nothing extra.
+        let s2 = {
+            let mut s = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 3, NumClass::Float, 0)]);
+            s.input_limit = Some(3);
+            s
+        };
+        let i = run(&s2, &l, Some(0), 256, true).unwrap();
+        assert_eq!((i.raw.len(), i.attrs.len(), i.bindings.len()), (1, 0, 0));
+        // A class of no one kind takes three Locations; one of them past the limit takes the whole access out of the inputs.
+        let mut s3 = stage(vec![v(0x1000, 16, 8, FLOAT4_8)], vec![attr(0, 1, NumClass::Any, 0)]);
+        s3.input_limit = Some(3);
+        let i = run(&s3, &l, Some(0), 256, true).unwrap();
+        assert_eq!((i.raw.len(), i.attrs.len()), (1, 0));
+    }
+
+    /// The same stage on a device with room for all of its attributes is the unit's, exactly as before (must change nothing).
+    #[test]
+    fn a_stage_whose_attributes_all_fit_is_unchanged_by_the_limit() {
+        let attrs: Vec<_> = (0..3).map(|k| attr(k as usize, k, NumClass::Float, 0)).collect();
+        let mut s = stage((0..3).map(|k| v(0x1000 + 0x1000 * k, 16, 8, FLOAT4_8)).collect(), attrs);
+        let none = run(&s, &limits(), Some(0), 256, true).unwrap();
+        s.input_limit = Some(limits().max_attributes);
+        assert_eq!(run(&s, &limits(), Some(0), 256, true).unwrap(), none);
+        assert!(none.raw.is_empty());
+        assert_eq!(none.attrs.len(), 3);
     }
 
     #[test]
@@ -3724,6 +4058,154 @@ fn each_dual_source_refusal_names_its_cause_and_asks_for_no_form() {
     set(&mut regs, 0x28780, DUAL_BLEND);
     assert_eq!(r.auto(&regs), Verdict::Skip("blend_dual_source_other_target_written"));
     assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+}
+
+/// `--run-all`: the words a stage was prepared from (its descriptors, pointers and constants) in a page the CPU rewrote
+/// between reads are the version the draw's submission sees, as `Guest::word` reads them (strict too), so they taint
+/// nothing; a page with no version for the submission, another hole kind, or both kinds over one word keep their names.
+#[test]
+fn run_all_reads_of_a_rewritten_page_with_the_submissions_version_taint_nothing() {
+    use super::super::savefmt::CpuVer;
+    const PAGE: u64 = 0x10_2000;
+    const REWROTE: &str = "cpu_rewrote_between_reads";
+    // The stage's reads: its descriptor words (16 bytes) and a constant, all inside the page.
+    let go = |holes: Vec<(GuestRange, String)>, vers: Vec<CpuVer>, run_all: bool| {
+        let mut r = indexed_rig();
+        let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+        vs.reads = vec![(PAGE + 0x200, 16), (PAGE + 0x300, 4)];
+        *r.script.borrow_mut() = Some(Ok((vs, ps)));
+        r.store = Store(Ok(program(named, true)));
+        r.arena.inner.save_holes = holes;
+        r.arena.vers = vers;
+        r.unrun.run_all = run_all;
+        let v = r.auto(&regs_with(0x10d0980000));
+        let kinds: Vec<String> = r.unrun.taint.cmds.get(&3).map(|t| t.iter().map(|t| t.kind.clone()).collect()).unwrap_or_default();
+        (v, kinds)
+    };
+    let hole = |kind: &str| (GuestRange { base: PAGE, len: 0x1000 }, kind.to_string());
+    // The draw is in submission 1 (`At::submit`): a version for submissions 0 to 2 is the one it sees.
+    let seen = CpuVer { page: PAGE, first_sub: 0, last_sub: 2, bytes: vec![0; 4096] };
+    let other = CpuVer { page: PAGE, first_sub: 5, last_sub: 6, bytes: vec![0; 4096] };
+    // The version: the reads are not named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![seen.clone()], true), (Verdict::Done, vec![]));
+    // The page has no version for this submission: the hole is named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![other], true), (Verdict::Done, vec![REWROTE.to_string()]));
+    // The save holds no versions at all (no submission numbering): named.
+    assert_eq!(go(vec![hole(REWROTE)], vec![], true), (Verdict::Done, vec![REWROTE.to_string()]));
+    // Another hole kind: named, a version or not.
+    assert_eq!(go(vec![hole("cpu_write_during_frame")], vec![seen.clone()], true), (Verdict::Done, vec!["cpu_write_during_frame".to_string()]));
+    // Another kind beside the rewritten one: over no word of the reads it lifts nothing and names nothing; over a word of them the version is not lifted.
+    let beside = (GuestRange { base: PAGE + 0x304, len: 4 }, "cp_write_not_undone".to_string());
+    assert_eq!(go(vec![hole(REWROTE), beside], vec![seen.clone()], true), (Verdict::Done, vec![]), "the hole beside the reads is not theirs");
+    let on_a_word = (GuestRange { base: PAGE + 0x208, len: 4 }, "cp_write_not_undone".to_string());
+    assert_eq!(go(vec![hole(REWROTE), on_a_word], vec![seen.clone()], true), (Verdict::Done, vec![REWROTE.to_string()]), "named by the first hole, as `Guest::word` names it");
+    // Where it must change nothing: without run-all the draw is not tainted either way (the reads were the stage's, read by the walk).
+    assert_eq!(go(vec![hole(REWROTE)], vec![seen], false), (Verdict::Done, vec![]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A draw with no attachment
+// ---------------------------------------------------------------------------------------------
+
+/// The title's two attachless draws: a pixel stage that only stores to an image, no colour slot written, no plane bound, DB_DEPTH_CONTROL
+/// 0x007007f3, a 3840x2160 screen scissor.
+fn attachless_regs() -> Regs {
+    let mut r = regs_with(0x10d0980000);
+    set(&mut r, 0x28238, 0);
+    set(&mut r, 0x28800, 0x007007f3);
+    set(&mut r, 0x28030, 0);
+    set(&mut r, 0x28034, (2160 << 16) | 3840);
+    r
+}
+
+#[test]
+fn a_draw_with_no_attachment_records_one_rendering_instance_with_no_colour() {
+    let mut r = storing_rig(false);
+    assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
+    r.close();
+    let log = r.take();
+    let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin ")).collect();
+    assert_eq!(begins.len(), 1, "{log:?}");
+    assert!(begins[0].contains("3840x2160 colors[] depth None"), "{begins:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("end ")).count(), 1, "{log:?}");
+    assert!(r.holes.0.is_empty(), "{:?}", r.holes.0);
+}
+
+#[test]
+fn draws_with_one_attachless_area_share_one_instance_and_another_area_opens_another() {
+    let mut r = storing_rig(false);
+    for _ in 0..2 {
+        assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
+    }
+    let mut narrow = attachless_regs();
+    set(&mut narrow, 0x28034, (1080 << 16) | 1920);
+    assert_eq!(r.auto(&narrow), Verdict::Done);
+    r.close();
+    let log = r.take();
+    let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin ")).collect();
+    assert_eq!(begins.len(), 2, "{log:?}");
+    assert!(begins[0].contains("3840x2160") && begins[1].contains("1920x1080"), "{begins:?}");
+}
+
+#[test]
+fn an_attachless_draw_with_an_empty_scissor_records_nothing() {
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    // The window scissor and the generic scissor do not meet.
+    set(&mut regs, 0x28204, 0);
+    set(&mut regs, 0x28208, (10 << 16) | 10);
+    set(&mut regs, 0x28240, (20 << 16) | 20);
+    set(&mut regs, 0x28244, (30 << 16) | 30);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(!r.take().iter().any(|l| l.starts_with("begin ")));
+}
+
+#[test]
+fn an_attachless_area_over_the_device_limit_refuses_by_name() {
+    let mut r = storing_rig(false);
+    r.max_fb.set(2048);
+    assert_eq!(r.auto(&attachless_regs()), Verdict::Skip(targets::refusal::ATTACHLESS_AREA_OVER_DEVICE));
+    // At the limit it is drawn (a fresh frame: the refused draw's image is unrun in the first); an area with an attachment is not asked
+    // about the limit.
+    let mut r = storing_rig(false);
+    r.max_fb.set(3840);
+    assert_eq!(r.auto(&attachless_regs()), Verdict::Done);
+    let mut r = storing_rig(true);
+    r.max_fb.set(16);
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+}
+
+#[test]
+fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_refusals() {
+    // With no plane bound, no test can reject, whatever DB_DEPTH_CONTROL asks: every value of the word draws.
+    for dctl in [0u32, 1, 2, 8, 2 | (3 << 4), 0x007007f3, 0x007007fb, 0xFFFF_FFFF] {
+        let mut r = storing_rig(false);
+        let mut regs = attachless_regs();
+        set(&mut regs, 0x28800, dctl);
+        assert_eq!(r.auto(&regs), Verdict::Done, "dctl {dctl:#x}");
+    }
+    // The early-test bit the stored stage was not built with is still refused.
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    set(&mut regs, 0x2880C, 1 << 12);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::PS_EARLY_TESTS_DIFFER));
+    // Several samples are still refused by name, with or without an attachment.
+    let mut r = storing_rig(false);
+    let mut regs = attachless_regs();
+    set(&mut regs, 0x28BE0, 2);
+    assert_eq!(r.auto(&regs), Verdict::Skip(targets::refusal::MSAA_UNSUPPORTED));
+}
+
+#[test]
+fn the_reads_of_a_draw_with_no_attachment_are_empty() {
+    let regs = attachless_regs();
+    let sel = ColorSelect::of(&regs, 1);
+    let (t, facts) = targets::decode(&regs, sel).unwrap();
+    let state = state_of(&regs, &t, &facts, sel, false).unwrap();
+    assert!(!reads::reads_of(&state, &t, sel).any());
+    assert_eq!(state.color_count, 0);
 }
 
 #[test]

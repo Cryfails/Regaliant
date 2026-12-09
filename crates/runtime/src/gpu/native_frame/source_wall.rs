@@ -19,6 +19,11 @@ const FORBIDDEN: &[(&str, &str)] = &[
     ("scrub_keys", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
     ("scrub_at", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
     ("scrub_gen", "the old texture scrub sweep (a background thread hashing sampled pages of uploaded textures to find silent rewrites): native never hashes or reads guest memory on a timer or per frame to find rewrites; staleness comes from events"),
+    ("upscale_tex", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("upscale::Tex", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("upscale::Inputs", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("upscale::record", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
+    ("taa_upscale", "the old core's upscaler view of a T# (present-side machinery: an image, view and usage built for the frame an upscaler enhances); a native frame has no upscaler path and no game command or descriptor maps to it (L1-im3-0104)"),
 ];
 
 /// The old core's stage preparation (`shaders::prepare_ngg`, `prepare_ps`, `prepare_compute`, which read the process's memory and
@@ -240,4 +245,22 @@ let e = shaders::prepare_ps_native(&r);
 ";
     let code = code_of(text);
     assert_eq!(hits(&code), vec![("marks_wanted", 1), ("DS_WRITE_MARKS", 2), ("tune::mark_touch", 3)]);
+}
+
+#[test]
+fn the_wall_names_the_old_upscaler_view() {
+    // L1-im3-0104: the upscaler's view of a T# is the old core's present-side machinery; every identifier of it is a hit, a longer
+    // identifier and a comment are not, and the native replay's `upscale::HELPER` flag (no upscaler library) is not.
+    let text = "let a = im.upscale_tex(&t, false, frame);
+let b: crate::gpu::upscale::Tex = a;
+let c = upscale::Inputs { x: 1 };
+let d = super::upscale::record(cmd, &inp);
+let e = self.taa_upscale(&p, &bound);
+let f = my_upscale_tex(1);
+// im.upscale_tex(&t, true, frame)
+let g = crate::gpu::upscale::HELPER.store(true, o);
+let h = not_taa_upscale;
+";
+    let found = hits(&code_of(text));
+    assert_eq!(found, vec![("upscale_tex", 1), ("upscale::Tex", 2), ("upscale::Inputs", 3), ("upscale::record", 4), ("taa_upscale", 5)]);
 }

@@ -386,7 +386,7 @@ def do_sh(scan, area, item):
                     for v, w, d, c, s in lst:
                         if w:
                             n += w; sv_ |= s
-            return fmt_hit(n, sv_, " (writes by SET packets past the register file; loads are not counted as writes)") if n else "no"
+            return fmt_hit(n, sv_, " (writes by SET packets past the register file; a LOAD pair table with an entry past the register file is not credited at all, see sources.md)") if n else "no"
     if item.startswith("programs seen in any boot"):
         return "no input"
     if item.startswith("register write by byte address"):

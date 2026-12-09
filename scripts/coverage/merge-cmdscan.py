@@ -309,7 +309,7 @@ def main():
             probs[k] += len(vs)
     pt = collections.Counter()
     for (save, k), vs in xs.items():
-        if k.startswith("pair_tables_"):
+        if k.startswith("pair_tables_") or k.startswith("pair_entries_"):
             pt[k] += sum(int(v) for _, v in vs)
     lines += ["", "Pair tables over all runs: " + (", ".join("%s %d" % kv for kv in sorted(pt.items())) or "none (runs of an older tool)")]
     lines += ["", "Map problems (blocks the save could not give): " + (", ".join("%s x%d" % kv for kv in sorted(probs.items())) or "none"), ""]
@@ -317,7 +317,7 @@ def main():
     lines += ["Not read or not decided:",
               "- A register value of 0 in force counts only when a SET packet or a LOAD_*_REG pair table of the same save wrote that register to 0; the old core's frame-start register file is zero where nothing set a register, so a seeded zero proves nothing (%d command-register credits dropped for that)." % dropped_zero,
               "- Packet scan reads buffers as saved: a packet a COND_EXEC would skip, or one behind a REWIND, is counted as written; words after a chained indirect buffer are not read (counted above).",
-              "- Register values loaded by LOAD_*_REG pair tables (title layout: pairs in memory) are writes (PW lines): each table is read from the frame-start memory of the save's file host, as the state walk's reader reads it, and every pair is counted like a SET write (zero rule, written count). A table not mapped, or on a page the CPU rewrote in this frame, is not credited (counts under X pair_tables_*). Pair writes counted: %d (saves %s)." % (pairw[0], sv(pairw_saves)),
+              "- Register values loaded by LOAD_*_REG pair tables (title layout: pairs in memory) are writes (PW lines): each table is read from the frame-start memory of the save's file host, as the state walk's reader reads it, and every pair is counted like a SET write (zero rule, written count). A table not mapped, on a page the CPU rewrote in this frame, or with any entry past the register file of its space (the reader drops such an entry; the table may not be a register table at that address in the frame-start memory) is not credited, whole table (counts under X pair_tables_* and X pair_entries_*). Pair writes counted: %d (saves %s)." % (pairw[0], sv(pairw_saves)),
               "- A resolved descriptor whose words are all zero is listed under not_read as `*_all_zero_words`: the stage decode places an all-zero descriptor for one a shader of the frame wrote (gpu-written, not resolvable on CPU) and a real all-zero descriptor is the same words.",
               "- Descriptor reads are per draw or dispatch and per resource the program reads (the stage decode of the native replay); a stage that failed to prepare is listed under not_read by its refusal name.",
               "- SET_SH_REG_OFFSET (indirect SH write), the vs/gs/hs/ls programs' descriptors (not decoded by the stage decode here) are named, not read."]

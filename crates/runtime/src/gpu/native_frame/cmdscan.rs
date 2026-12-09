@@ -37,7 +37,7 @@ use super::census::{self, MirrorHost, STAGE_MEM, UNSET, clean_copy, map_frame, r
 use super::effects::{Host, LabelBook};
 use super::file_host::{FileHost, Save};
 use super::reader::{CommandCtx, CommandHook, Reader};
-use super::regs::{CTX_BASE, SH_BASE, UC_BASE};
+use super::regs::{CTX_BASE, CTX_DWORDS, SH_BASE, SH_DWORDS, UC_BASE, UC_DWORDS};
 use super::stagedecode::{self, NativeStages};
 use super::trace;
 use crate::gpu::desc::Resolved;
@@ -288,6 +288,9 @@ pub(super) struct PacketScan {
     pair_tables: u64,
     pair_unmapped: u64,
     pair_stale: u64,
+    /// Tables with an entry outside the register file of their space (`Regs::set` drops such an entry): not credited at all, whole table.
+    pair_outside: u64,
+    pair_outside_entries: u64,
     host: Option<Arc<dyn Host>>,
     by_addr: BTreeMap<(&'static str, u8, u32), u64>,
     bad_class: BTreeMap<&'static str, u64>,
@@ -331,13 +334,22 @@ impl PacketScan {
         }
     }
 
-    /// `n` {register dword offset, value} pairs read by `rd` (byte offset from the table start) as `Reader::load_pairs` reads them:
-    /// the offset is its low 16 bits, the register is the dword of the space.
+    /// The {register dword offset, value} pairs of a table, as `Reader::load_pairs` reads them: the offset is its low 16 bits and the
+    /// register is that dword of the space. A table with an entry outside the register file of its space (the reader drops such an entry)
+    /// is not a table this scan can tell from other memory, so none of its entries is credited; it is counted apart.
     fn record_pairs(&mut self, space: u8, n: u32, rd: &dyn Fn(u64) -> u32) {
         let base = space_base(space);
-        for i in 0..u64::from(n) {
-            let (o, v) = (rd(8 * i), rd(8 * i + 4));
-            let st = self.pairs.entry((space, base + 4 * (o & 0xFFFF))).or_default();
+        let file = [CTX_DWORDS, SH_DWORDS, UC_DWORDS][space as usize] as u32;
+        let pairs: Vec<(u32, u32)> = (0..u64::from(n)).map(|i| (rd(8 * i) & 0xFFFF, rd(8 * i + 4))).collect();
+        let outside = pairs.iter().filter(|(o, _)| *o >= file).count() as u64;
+        if outside > 0 {
+            self.pair_outside += 1;
+            self.pair_outside_entries += outside;
+            return;
+        }
+        self.pair_tables += 1;
+        for (o, v) in pairs {
+            let st = self.pairs.entry((space, base + 4 * o)).or_default();
             if let Some(c) = st.values.get_mut(&v) {
                 *c += 1;
             } else if st.values.len() as u32 >= DISTINCT_CAP {
@@ -365,7 +377,6 @@ impl PacketScan {
             self.pair_stale += 1;
             return;
         }
-        self.pair_tables += 1;
         self.record_pairs(space, n, &|o| host.rd32(a + o));
     }
 
@@ -1012,6 +1023,8 @@ pub(super) fn packets_text(ps: &PacketScan, out: &mut String) {
     let _ = writeln!(out, "X\tpair_tables_read\t{}", ps.pair_tables);
     let _ = writeln!(out, "X\tpair_tables_not_mapped\t{}", ps.pair_unmapped);
     let _ = writeln!(out, "X\tpair_tables_on_cpu_rewritten_pages\t{}", ps.pair_stale);
+    let _ = writeln!(out, "X\tpair_tables_with_entries_outside_the_file\t{}", ps.pair_outside);
+    let _ = writeln!(out, "X\tpair_entries_outside_the_file\t{}", ps.pair_outside_entries);
     for ((k, s, a), n) in &ps.by_addr {
         let _ = writeln!(out, "A\t{k}\t{s}\t{a:#x}\t{n}");
     }
@@ -1167,9 +1180,16 @@ mod tests {
         assert_eq!(ps.pairs[&(2, UC_BASE + 4 * 0x24A)].values[&0], 2);
         assert_eq!(ps.pairs[&(2, UC_BASE + 4 * 0x10)].values.len(), 2, "bits above 15 of the offset are dropped, as the reader does");
         assert!(ps.regs.is_empty(), "SET writes are a separate table");
+        // A table with an entry past the register file of its space (SH has 0x400 dwords) is credited in none of its entries.
+        let bad: Vec<u32> = vec![0x10, 0, 0x400, 7];
+        let mut qs = PacketScan::default();
+        qs.record_pairs(1, 2, &|o| bad[(o / 4) as usize]);
+        assert!(qs.pairs.is_empty());
+        assert_eq!((qs.pair_tables, qs.pair_outside, qs.pair_outside_entries), (0, 1, 1));
         // Without a host a LOAD packet counts nothing.
+        let before = ps.pair_tables + ps.pair_unmapped + ps.pair_stale + ps.pair_outside;
         ps.scan_buffer(&[hdr(op::LOAD_UCONFIG_REG, 3), 0x1000, 0, 4]);
-        assert_eq!(ps.pair_tables + ps.pair_unmapped + ps.pair_stale, 0);
+        assert_eq!(ps.pair_tables + ps.pair_unmapped + ps.pair_stale + ps.pair_outside, before);
     }
 
     #[test]

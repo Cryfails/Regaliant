@@ -235,12 +235,11 @@ impl State {
         }
         // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
         // holes between attachments are the default slot and are not attachments.
-        if offer.is_some_and(|o| !o.report.features.independent_blend) {
+        if let Some(o) = offer {
             let mut real = self.colors.iter().take(self.color_count.into()).filter(|c| **c != BlendSlot::default());
-            if let Some(first) = real.next() {
-                if real.any(|c| c != first) {
-                    return Err("independent_blend_not_offered");
-                }
+            let differ = real.next().is_some_and(|first| real.any(|c| c != first));
+            if let Some(name) = o.blend_state_refusal(differ) {
+                return Err(name);
             }
         }
         if (!caps.depth_bounds && self.depth_bounds_test)

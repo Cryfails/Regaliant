@@ -1129,6 +1129,7 @@ fn init_inner() -> Result<(), String> {
         // Gathers with offsets declare ImageGatherExtended (the validation
         // layer reported every such module without it).
         SAMPLER_ANISOTROPY.store(core.sampler_anisotropy != 0, std::sync::atomic::Ordering::Relaxed);
+        let optional = offer.optional_features();
         let mut features = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_array_dynamic_indexing(storage_dyn)
             .shader_image_gather_extended(core.shader_image_gather_extended != 0)
@@ -1149,10 +1150,10 @@ fn init_inner() -> Result<(), String> {
             // Z clip planes; the direct device records depth bounds, alpha to one and line widths other than 1 when a draw asks,
             // `direct::device::Capabilities`); a draw or module that needs one the device does not offer is refused by name
             // (`state_feature_disabled`, `Offer::module_missing`).
-            .shader_clip_distance(offer.report.features.shader_clip_distance)
-            .depth_bounds(offer.report.features.depth_bounds)
-            .alpha_to_one(offer.report.features.alpha_to_one)
-            .wide_lines(offer.report.features.wide_lines)
+            .shader_clip_distance(optional.shader_clip_distance)
+            .depth_bounds(optional.depth_bounds)
+            .alpha_to_one(optional.alpha_to_one)
+            .wide_lines(optional.wide_lines)
             .shader_storage_image_write_without_format(core.shader_storage_image_write_without_format != 0)
             .shader_storage_image_read_without_format(core.shader_storage_image_read_without_format != 0)
             .vertex_pipeline_stores_and_atomics(core.vertex_pipeline_stores_and_atomics != 0)
@@ -1221,7 +1222,7 @@ fn init_inner() -> Result<(), String> {
             .timeline_semaphore(true)
             .scalar_block_layout(true)
             // (No translated module or kernel declares Float16: enabled where offered, never required; the upscalers ask for it by name.)
-            .shader_float16(offer.report.features.shader_float16)
+            .shader_float16(optional.shader_float16)
             .storage_buffer8_bit_access(true)
             .uniform_and_storage_buffer8_bit_access(true)
             .shader_int8(true);

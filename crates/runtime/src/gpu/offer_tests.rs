@@ -403,3 +403,29 @@ fn format_features_decide_usage_and_blending() {
     assert!(Offer::blend_offered(colour));
     assert!(!Offer::blend_offered(F::COLOR_ATTACHMENT | F::SAMPLED_IMAGE));
 }
+
+/// dev-0063: the state features are enabled where offered; dev-0058 and dev-0066: independent blend and stage stores.
+#[test]
+fn optional_features_blend_and_stage_stores_follow_the_report() {
+    let all = OptionalFeatures { shader_clip_distance: true, depth_bounds: true, alpha_to_one: true, wide_lines: true, shader_float16: true };
+    assert_eq!(offer(device_a()).optional_features(), all);
+    // The second device does not offer alphaToOne: not enabled there, the rest are.
+    assert_eq!(offer(device_b()).optional_features(), OptionalFeatures { alpha_to_one: false, ..all });
+    assert_eq!(
+        offer(Report::nothing()).optional_features(),
+        OptionalFeatures { shader_clip_distance: false, depth_bounds: false, alpha_to_one: false, wide_lines: false, shader_float16: false }
+    );
+    // Blend state: attachments that differ need independentBlend.
+    assert_eq!(offer(device_a()).blend_state_refusal(true), None);
+    assert_eq!(offer(Report::nothing()).blend_state_refusal(true), Some("independent_blend_not_offered"));
+    assert_eq!(offer(Report::nothing()).blend_state_refusal(false), None);
+    // Stores in the vertex and pixel stages.
+    let mut r = device_a();
+    r.features.vertex_pipeline_stores_and_atomics = false;
+    let o = offer(r);
+    assert_eq!(o.stage_stores_refusal(true, false, true), Some("stage_stores_not_offered"));
+    assert_eq!(o.stage_stores_refusal(true, false, false), None);
+    assert_eq!(o.stage_stores_refusal(false, true, true), None);
+    assert_eq!(offer(Report::nothing()).stage_stores_refusal(false, true, true), Some("stage_stores_not_offered"));
+    assert_eq!(offer(Report::nothing()).stage_stores_refusal(false, false, true), None);
+}

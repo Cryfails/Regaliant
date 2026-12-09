@@ -468,6 +468,16 @@ pub struct Offer {
     pub report: Report,
 }
 
+/// The optional core features the device is created with where it offers them ([`Offer::optional_features`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionalFeatures {
+    pub shader_clip_distance: bool,
+    pub depth_bounds: bool,
+    pub alpha_to_one: bool,
+    pub wide_lines: bool,
+    pub shader_float16: bool,
+}
+
 /// The compute limits a program is held to: the engine's own (`ceiling`) or the device's, whichever is smaller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputeLimits {
@@ -701,6 +711,20 @@ impl Offer {
             }
         }
         None
+    }
+
+    /// The core features the device is created with beyond the required ones, each only where the device offers it
+    /// (`VkPhysicalDeviceFeatures`: `shaderClipDistance` for the vertex stage's two Z clip planes, `depthBounds`, `alphaToOne`,
+    /// `wideLines` for the states the native device records, `shaderFloat16` for what the upscalers ask for).
+    pub fn optional_features(&self) -> OptionalFeatures {
+        let f = &self.report.features;
+        OptionalFeatures { shader_clip_distance: f.shader_clip_distance, depth_bounds: f.depth_bounds, alpha_to_one: f.alpha_to_one, wide_lines: f.wide_lines, shader_float16: f.shader_float16 }
+    }
+
+    /// Without `independentBlend` every colour attachment's blend state is the same (Vulkan, valid usage of the colour blend state):
+    /// the refusal when the attachments' states differ (`differ`) and the device does not offer it.
+    pub fn blend_state_refusal(&self, differ: bool) -> Option<&'static str> {
+        (differ && !self.report.features.independent_blend).then_some("independent_blend_not_offered")
     }
 
     /// A vertex or pixel stage that writes a buffer or an image needs `vertexPipelineStoresAndAtomics` or `fragmentStoresAndAtomics`

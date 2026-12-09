@@ -1136,6 +1136,38 @@ mod tests {
         }
     }
 
+    /// desc-0088: ANISO ratio 5, 6 and 7 (Table 46 lists 0..4) refuse by their own field name, whatever the filters; desc-0101
+    /// FILTER_MODE 1, 2 and 3 and desc-0106 PERF_Z every nonzero value and desc-0121 every nonzero border pointer and reserved
+    /// bit refuse by name; desc-0116 MIP_FILTER 3 refuses.
+    #[test]
+    fn rres_sampler_every_undefined_or_unmapped_value_of_a_field_refuses_by_its_name() {
+        for ratio in 5..8u32 {
+            for s2 in [0, (3 << 22) | (3 << 20), (1 << 22) | (1 << 20)] {
+                assert_eq!(refusal(decode([ratio << 9, 0, s2, 0], false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"), "ratio {ratio}");
+            }
+        }
+        for mode in 1..4u32 {
+            assert_eq!(refusal(decode(with(plain(), 0, plain()[0] | (mode << 29)), false, CAPS)), (BITS_UNMAPPED, "filter_mode"), "mode {mode}");
+        }
+        for v in 1..16u32 {
+            assert_eq!(refusal(decode(with(plain(), 1, plain()[1] | (v << 28)), false, CAPS)), (BITS_UNMAPPED, "perf_z"), "perf_z {v}");
+        }
+        for bit in 0..12 {
+            assert_eq!(refusal(decode(with(plain(), 3, 1 << bit), false, CAPS)), (BITS_UNMAPPED, "border_color_ptr"), "bit {bit}");
+        }
+        for bit in 12..30 {
+            assert_eq!(refusal(decode(with(plain(), 3, 1 << bit), false, CAPS)), (BITS_UNMAPPED, "s3_reserved"), "bit {bit}");
+        }
+        assert_eq!(refusal(decode(with(plain(), 2, (3 << 26) | (1 << 22) | (1 << 20)), false, CAPS)), (BITS_UNMAPPED, "mip_filter"));
+        // The lod bias bound is the device's: a bias at the limit maps, one step past it refuses, on both signs (desc-0108).
+        let limit = SamplerCaps { max_lod_bias: 2.0, ..CAPS };
+        for bias in [512i32, -512] {
+            assert!(decode(with(plain(), 2, plain()[2] | (bias as u32 & 0x3fff)), false, limit).is_ok(), "{bias}");
+            let past = bias + bias.signum();
+            assert_eq!(refusal(decode(with(plain(), 2, plain()[2] | (past as u32 & 0x3fff)), false, limit)), (BITS_UNMAPPED, "lod_bias"), "{past}");
+        }
+    }
+
     /// The hole name carries the refused field. Every field `decode` can refuse under `BITS_UNMAPPED` has a name, the
     /// full name is exactly `BITS_UNMAPPED:<field>`, other refusals keep their own names, and the real refused S#
     /// words of the title, 4-2 and 1-1 saves (4:1 aniso-linear, trunc_coord set) now decode.

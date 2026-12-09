@@ -12,7 +12,7 @@
 //! `recipe_unsupported_mode:<clause>`, ...), else `store_miss`. Compute programs come from the store's `compute` folder (lane F2: records and driver binaries,
 //! loaded with no compile); a program not in it is `store_miss`, one the build refused is not in it.
 
-use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchSpecs, LaxProgram};
+use super::compute::{BindKind, ComputeId, ComputeSlotSource, ComputeSlots, ComputeStore, CsBinding, CsProgram, DispatchHeader, DispatchSpecs, LaxProgram};
 use super::issue::seam::{GfxStage, GraphicsKey, GraphicsProgram, ShaderStore};
 use crate::gpu::native_pass::direct::store::compute::ComputeIndex;
 use crate::gpu::native_pass::direct::store::startup::{self, BindingClass, GraphicsEntry, NativeStore, StoredBinding};
@@ -177,6 +177,16 @@ pub(super) fn read_refusals_for_test(input: &Path) -> BTreeMap<u64, &'static str
     read_refusals(input)
 }
 
+/// Whether the shared store `name` is the whole-game set (`store::wholetool::SET_NAME`), which holds its typed buffers at run time and is
+/// keyed by the game file's origin: its draws are also keyed so (`stagedecode::set_whole_rt`), turned on here and off for a per-save
+/// list (asked as before). Every opener of a shared root (`open_shared`, and a live opener of the same set) calls this once, before its
+/// first draw: the form of each draw's key is one memoised lookup per stage (`stagedecode::rt_stage`), so a draw costs one probe more.
+pub fn note_whole_set(name: &str) -> bool {
+    let whole = name == crate::gpu::native_pass::direct::store::wholetool::SET_NAME;
+    super::stagedecode::set_whole_rt(whole);
+    whole
+}
+
 impl SavedStore {
     /// Loads the store at `store` made from the capture folder `input`. Vulkan is up (`enable_tool` before it).
     pub fn open(store: &Path, input: &Path) -> Result<SavedStore, String> {
@@ -192,15 +202,20 @@ impl SavedStore {
     /// Loads the shared store's programs for the keys of save `name` (`shared/saves/<name>.keys`), graphics and
     /// compute, with no compile. Vulkan is up. The draws must carry their keys (`DrawLane::live_shared`).
     pub fn open_shared(root: &Path, name: &str) -> Result<SavedStore, String> {
-        // The whole-game set (`store::wholetool`) holds its typed buffers at run time and is keyed by the game file's origin:
-        // its draws are also keyed so (`stagedecode::set_whole_rt`). A per-save list is asked as before.
-        super::stagedecode::set_whole_rt(name == crate::gpu::native_pass::direct::store::wholetool::SET_NAME);
+        let whole = note_whole_set(name);
         let c = crate::gpu::vk::ctx();
+        // The whole-game set is loaded only on its completion record for this card and driver (`wholetool::trusted_record`): its
+        // programs were lowered, made and read back by the build, so the load does not lower them again; no record, or a stale or
+        // invalid one, is refused by name (the start builds the set then; nothing compiles in play).
+        if whole {
+            let record = startup::whole_set_record(c, root).map_err(|why| format!("the whole-game set is not loaded: {why}"))?;
+            println!("whole-game set {:016x}: keys={} entries={} refused={} (completion record valid for this card and driver)", record.set, record.keys, record.entries, record.refused);
+        }
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
         let (store, keys) = NativeStore::load_shared(c, root, name)?;
-        let (compute, report) = startup::load_shared_compute(c, root, &keys)?;
-        println!("shared store {name}: {} graphics keys, {} compute programs loaded, {} failed to load", keys.graphics.len(), report.loaded, report.failed.len());
+        let (compute, report) = startup::load_shared_compute(c, root, &keys, whole)?;
+        println!("shared store {name}: {} graphics keys, {} compute programs loaded ({} with no lowering again), {} failed to load", keys.graphics.len(), report.loaded, report.trusted, report.failed.len());
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let refusals = keys.dispatch.iter().map(|(p, n)| (*p, intern(n))).collect();
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
@@ -240,6 +255,10 @@ impl ComputeStore for SavedStore {
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         self.compute.compute_for(id, specs, addresses).map_err(|n| self.named_miss(id, n))
     }
+
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        self.compute.compute_by_header(id, header).map_err(|n| self.named_miss(id, n))
+    }
 }
 
 impl ComputeSlotSource for SavedStore {
@@ -249,6 +268,10 @@ impl ComputeSlotSource for SavedStore {
 
     fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
         self.compute.slots_for(id, specs, addresses)
+    }
+
+    fn slots_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<ComputeSlots, &'static str> {
+        self.compute.slots_by_header(id, header)
     }
 }
 
@@ -260,6 +283,10 @@ impl ComputeSlotSource for Arc<SavedStore> {
     fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
         (**self).slots_for(id, specs, addresses)
     }
+
+    fn slots_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<ComputeSlots, &'static str> {
+        (**self).slots_by_header(id, header)
+    }
 }
 
 impl ComputeStore for Arc<SavedStore> {
@@ -269,6 +296,10 @@ impl ComputeStore for Arc<SavedStore> {
 
     fn compute_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<CsProgram, &'static str> {
         (**self).compute_for(id, specs, addresses)
+    }
+
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        (**self).compute_by_header(id, header)
     }
 }
 
@@ -349,5 +380,14 @@ mod tests {
         assert_eq!(named_miss(&refused, &id(5, false), refusal::STORE_MISS), refusal::STORE_MISS);
         assert_eq!(named_miss(&refused, &id(6, true), refusal::STORE_MISS), refusal::STORE_MISS);
         assert_eq!(named_miss(&refused, &id(5, true), refusal::STORE_SPEC_AMBIGUOUS), refusal::STORE_SPEC_AMBIGUOUS);
+    }
+
+    /// Opening the whole-game set turns on the whole form of the draws' keys, and any per-save list turns it off.
+    #[test]
+    fn opening_the_whole_set_turns_the_whole_form_of_keys_on_and_a_per_save_list_off() {
+        assert!(note_whole_set("whole"));
+        assert!(crate::gpu::native_frame::stagedecode::whole_rt());
+        assert!(!note_whole_set("title-97268901"));
+        assert!(!crate::gpu::native_frame::stagedecode::whole_rt());
     }
 }

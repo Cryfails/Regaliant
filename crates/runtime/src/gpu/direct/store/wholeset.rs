@@ -278,8 +278,25 @@ pub(super) struct GameSet {
     pub pixel_unpaired: BTreeSet<usize>,
     /// Bundles by the folder under the game's root that names their kind.
     pub by_folder: BTreeMap<String, (u32, u32)>,
-    /// The hash of every bundle's bytes, in the scan's (sorted) order: what the set id is made from.
+    /// The hash of every bundle's bytes, in the scan's (sorted) order, then the executable's built-in programs (`add_eboot`): what the
+    /// set id is made from.
     pub files_hash: u64,
+    /// The stages that came from the executable's built-in vertex and pixel objects (`add_eboot`) and are not a file's. They are also in
+    /// `vertex_only` and `pixel_unpaired`, joined only where the translator's Location matching accepts the pair (`all_pairs`).
+    pub eboot: BTreeSet<usize>,
+    /// Executable stages whose content is a file stage's (the file's stands for it).
+    pub eboot_in_files: u32,
+    /// Pairs of header-adjacent vertex and pixel objects of the executable's table (in `pairs`).
+    pub eboot_adjacent: u32,
+}
+
+/// Whether the translator's Location matching accepts a vertex stage's outputs joined with a pixel stage's inputs
+/// (`rdna::translate::semantic`): what a pair of two stages needs of the interface. Read from the two objects' own semantic words.
+pub(super) fn interface_accepts(v: &Stage, p: &Stage) -> bool {
+    use rdna::translate::semantic as sem;
+    use super::super::store_id::recorded_semantics;
+    let (Some(outputs), Some(inputs)) = (recorded_semantics(&v.view.header), recorded_semantics(&p.view.header)) else { return false };
+    sem::check(&outputs, &inputs).and_then(|()| sem::ps_inputs(&inputs)).is_ok()
 }
 
 impl GameSet {
@@ -287,16 +304,91 @@ impl GameSet {
     /// bundle joined with each pixel stage that stands alone in its bundle (the game's programs take their two stages from
     /// separate bundles; a pair of the two the files do not name together is still one the game can form, and the draw
     /// side asks the store for it by the stages' code). A pair the translator cannot build is refused by name at the build.
+    ///
+    /// The executable's built-in stages are in the same two sets, but the game's data names no partner for them (the built-in table lists
+    /// the objects only), so a pair with one of them is listed only where the Location matching accepts it (`interface_accepts`): the
+    /// others are not built, and `eboot_join_refused` counts them.
     pub(super) fn all_pairs(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = self.pairs.iter().copied().collect();
         for &v in &self.vertex_only {
             for &p in &self.pixel_unpaired {
-                if !self.pairs.contains(&(v, p)) {
+                if !self.pairs.contains(&(v, p)) && self.joinable(v, p) {
                     out.push((v, p));
                 }
             }
         }
         out
+    }
+
+    /// A join pair: two stages of the files always; a pair with a stage of the executable only where the interface is accepted.
+    fn joinable(&self, v: usize, p: usize) -> bool {
+        (!self.eboot.contains(&v) && !self.eboot.contains(&p)) || interface_accepts(&self.stages[v], &self.stages[p])
+    }
+
+    /// The join pairs with a stage of the executable the Location matching refuses (named `eboot_join_interface_refused`, not built).
+    pub(super) fn eboot_join_refused(&self) -> usize {
+        let mut n = 0;
+        for &v in &self.vertex_only {
+            for &p in &self.pixel_unpaired {
+                n += usize::from(!self.pairs.contains(&(v, p)) && !self.joinable(v, p));
+            }
+        }
+        n
+    }
+
+    /// The vertex and pixel stages of the files (the executable's are not counted).
+    pub(super) fn file_stages(&self, kind: u32) -> usize {
+        self.stages.iter().enumerate().filter(|(i, s)| s.kind == kind && !self.eboot.contains(i)).count()
+    }
+
+    /// The executable's built-in vertex and pixel objects (`ebootset`), placed by the game's own data, as stages: each distinct one is a
+    /// stage (one the files hold with the same content is the file's), a vertex object followed at once in memory by a pixel object is
+    /// a pair as in a bundle, and every one of them is a vertex-only or an unpaired-pixel stage, joined where the interface fits
+    /// (`all_pairs`). A stage that does not read is counted by name. The objects and codes go into the set id.
+    pub(super) fn add_eboot(&mut self, e: &super::ebootset::EbootSet) {
+        let mut hash = super::Fnv::new();
+        hash.u64(self.files_hash);
+        for g in e.programs.iter().chain(&e.graphics) {
+            hash.u64(g.object_at);
+            hash.u64(g.raw.object.len() as u64);
+            hash.bytes(&g.raw.object);
+            hash.u64(g.raw.code.len() as u64);
+            hash.bytes(&g.raw.code);
+        }
+        self.files_hash = hash.finish();
+        let mut made: Vec<Option<usize>> = Vec::with_capacity(e.graphics.len());
+        for g in &e.graphics {
+            let before = self.stages.len();
+            match self.add_stage(&g.raw) {
+                Ok(i) if i >= before || self.eboot.contains(&i) => {
+                    self.eboot.insert(i);
+                    made.push(Some(i));
+                }
+                Ok(_) => {
+                    self.eboot_in_files += 1;
+                    made.push(None);
+                }
+                Err(name) => {
+                    self.note(name);
+                    made.push(None);
+                }
+            }
+        }
+        for (k, g) in e.graphics.iter().enumerate() {
+            let Some(i) = made[k] else { continue };
+            if g.raw.kind == BUNDLE_VERTEX {
+                self.vertex_only.insert(i);
+                // The next object in memory, a pixel object: the pair a bundle's neighbours are.
+                if let (Some(next), Some(Some(p))) = (e.graphics.get(k + 1), made.get(k + 1)) {
+                    if next.raw.kind == BUNDLE_PIXEL && next.object_at == g.object_at + g.raw.object.len() as u64 {
+                        self.pairs.insert((i, *p));
+                        self.eboot_adjacent += 1;
+                    }
+                }
+            } else {
+                self.pixel_unpaired.insert(i);
+            }
+        }
     }
 
     fn add_stage(&mut self, raw: &RawStage) -> Result<usize, &'static str> {

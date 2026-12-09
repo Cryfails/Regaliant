@@ -73,11 +73,18 @@ pub(in crate::gpu) fn load_saved_compute(c: &runtime_vk::Ctx) -> Result<(super::
 
 /// The shared store's compute programs for the keys of a save (`shared`): their records and driver binaries, loaded with no compile.
 pub(in crate::gpu) fn load_shared_compute(
-    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList,
+    c: &runtime_vk::Ctx, shared_root: &Path, keys: &super::shared::KeyList, trusted: bool,
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let root = super::shared::SharedRoot::open(shared_root, &Identity::query(c), false)?;
-    super::computevk::load_shared(c, d, &root, &keys.compute)
+    super::computevk::load_shared(c, d, &root, &keys.compute, trusted)
+}
+
+/// The whole-game set's completion record under `shared_root` for this card and driver (`wholetool::trusted_record`): the build
+/// writes it only after every record and binary of the set was lowered, made and read back, so a valid one means the load does not
+/// lower again.
+pub(in crate::gpu) fn whole_set_record(c: &runtime_vk::Ctx, shared_root: &Path) -> Result<super::wholetool::SetRecord, &'static str> {
+    super::wholetool::trusted_record(shared_root, &Identity::query(c))
 }
 
 /// The lax store's compute programs for the keys of a save, and the forms each entry records (`lax.txt`; test side only,
@@ -87,7 +94,7 @@ pub(in crate::gpu) fn load_lax_compute(
 ) -> Result<(super::compute::ComputeIndex, super::computevk::LoadReport, std::collections::BTreeMap<u64, Vec<&'static str>>), String> {
     let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
     let root = super::shared::SharedRoot::open(lax_root, &Identity::query(c), false)?;
-    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute)?;
+    let (index, report) = super::computevk::load_shared(c, d, &root, &keys.compute, false)?;
     let mut forms = std::collections::BTreeMap::new();
     for &k in &keys.compute {
         if root.has_entry(k) {
@@ -714,7 +721,11 @@ impl NativeStore {
         // single-threaded load would make.
         let threads = load_threads();
         let ordered: Vec<u64> = keys.graphics.iter().copied().collect();
+        let (total, mut staged) = (ordered.len(), 0usize);
         for batch in ordered.chunks(LOAD_BATCH) {
+            // A progress line a screen can show (RPERF-G006): about one per batch.
+            staged += batch.len();
+            crate::info!("STORE LOAD graphics done={staged} total={total}");
             let outs = super::wholetool::parallel(batch, threads, |&key| stage_shared_key(c, d, &root, &store.conflicts, key));
             for (&key, out) in batch.iter().zip(outs) {
                 incompatible += out.incompatible;
@@ -933,7 +944,7 @@ fn stage_record<'a>(
 const LOAD_BATCH: usize = 256;
 
 /// The threads a shared load stages keys on: `DS_LOAD_THREADS`, else the machine's, at most 16.
-fn load_threads() -> usize {
+pub(super) fn load_threads() -> usize {
     std::env::var("DS_LOAD_THREADS").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(16))
 }

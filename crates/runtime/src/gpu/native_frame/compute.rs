@@ -84,6 +84,11 @@ pub mod refusal {
     /// The id has stored programs but the dispatch's own resource specs match none of them: the store holds no
     /// translation for those specs.
     pub const STORE_SPEC_UNMATCHED: &str = "store_resource_spec_unmatched";
+    /// More than one stored header (RSRC2, thread counts) for one id: the dispatch's own registers choose
+    /// (`ComputeStore::compute_by_header`).
+    pub const STORE_HEADER_AMBIGUOUS: &str = "store_header_ambiguous";
+    /// The id has stored programs but none has the dispatch's own RSRC2 and thread counts.
+    pub const STORE_HEADER_UNMATCHED: &str = "store_header_unmatched";
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
@@ -767,6 +772,36 @@ pub trait ComputeStore: Send + Sync {
         self.compute(id)
     }
 
+    /// `compute` for an id the store holds under more than one header (`STORE_HEADER_AMBIGUOUS`): the stored program whose RSRC2
+    /// and thread counts are the dispatch's own (`DispatchHeader`). One compare per stored program of the id, only for an id that
+    /// is ambiguous; no stored header equal is `STORE_HEADER_UNMATCHED`. The default ignores the header.
+    fn compute_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<CsProgram, &'static str> {
+        let _ = header;
+        self.compute(id)
+    }
+}
+
+/// The registers a dispatch carries that the registered object also holds: COMPUTE_PGM_RSRC2 and COMPUTE_NUM_THREAD_X/Y/Z (low 16
+/// bits each). The consumer reads them from its own register file (`regs.get`), no memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchHeader {
+    pub rsrc2: u32,
+    pub local: [u32; 3],
+}
+
+impl DispatchHeader {
+    /// The header of a dispatch's registers, or `PARTIAL_GROUP` when a thread count has bits above 16 (a partial group).
+    pub fn read(regs: &Regs) -> Result<Self, &'static str> {
+        let mut local = [0u32; 3];
+        for (k, l) in local.iter_mut().enumerate() {
+            let w = regs.get(Space::Sh, REG_NUM_THREAD_X + k as u32);
+            if w >> 16 != 0 {
+                return Err(refusal::PARTIAL_GROUP);
+            }
+            *l = w & 0xFFFF;
+        }
+        Ok(Self { rsrc2: regs.get(Space::Sh, REG_RSRC2), local })
+    }
 }
 
 /// The resource specs a dispatch's own descriptors give, by the plan's resource index: `Some` for a buffer and an
@@ -899,7 +934,15 @@ impl ComputeConsumer {
         let cs = NonZeroU64::new(program).ok_or(Verdict::Skip(refusal::PGM_EMPTY))?;
         let wave64 = d.initiator & INITIATOR_W32 == 0;
         let id = ComputeId { cs, spec: ComputeSpec { wave64 } };
-        let prog = self.store.compute(&id).map_err(Verdict::Skip)?;
+        let prog = match self.store.compute(&id) {
+            Ok(p) => p,
+            // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose.
+            Err(refusal::STORE_HEADER_AMBIGUOUS) => {
+                let header = DispatchHeader::read(regs).map_err(Verdict::Skip)?;
+                self.store.compute_by_header(&id, &header).map_err(Verdict::Skip)?
+            }
+            Err(n) => return Err(Verdict::Skip(n)),
+        };
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, unknown));
@@ -1094,6 +1137,12 @@ pub trait ComputeSlotSource: Send + Sync {
     /// `slots` of the program `ComputeStore::compute_for` returned for `id` and `specs`. The default ignores them.
     fn slots_for(&self, id: &ComputeId, specs: &DispatchSpecs, addresses: bool) -> Result<ComputeSlots, &'static str> {
         let _ = (specs, addresses);
+        self.slots(id)
+    }
+
+    /// `slots` of the program `ComputeStore::compute_by_header` returned for `id` and `header`. The default ignores the header.
+    fn slots_by_header(&self, id: &ComputeId, header: &DispatchHeader) -> Result<ComputeSlots, &'static str> {
+        let _ = header;
         self.slots(id)
     }
 }
@@ -1386,15 +1435,54 @@ pub(super) fn read_table(guest: &Guest<'_>, res: &rdna::analysis::Resource, user
 
 /// Whether an image of spec `have` (the T#'s own, `image_spec`) is one the stored translation's spec `want` takes: the same spec, or a
 /// spec of no one class (`NumClass::Any`) of the same dimension (the shader picks the variable of the view's class).
-pub(super) fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
+pub fn spec_fits(want: ResSpec, have: ResSpec) -> bool {
     // A cube T# is read through the cube array the one form names (the view of a cube is a cube array view: one layer of six faces).
     let have = match (want, have) {
         (ResSpec::Image { dim: ImageDim::CubeArray, .. }, ResSpec::Image { dim: ImageDim::Cube, class, depth }) => ResSpec::Image { dim: ImageDim::CubeArray, class, depth },
         _ => have,
     };
+    // The depth flag is the code's: a program that samples the image with a depth comparison has it set (`wholeset::image_choices`),
+    // and a T#'s own spec (`image_spec`) never does, since no field of a T# says how the code samples it. A dispatch whose program
+    // compares through a sampler is the named refusal of its slot (`compare_sampler`, `refusal::BINDING_UNSUPPORTED`) before it gets here,
+    // and the image store reads the image as a depth format for the use (`ImageUses::compared`).
+    let depth_ok = |want: bool, have: bool| want == have || (want && !have);
     match (want, have) {
-        (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth == dp,
+        (ResSpec::Image { dim, class: NumClass::Any, depth }, ResSpec::Image { dim: d, depth: dp, .. }) => dim == d && depth_ok(depth, dp),
+        (ResSpec::Image { dim, class, depth }, ResSpec::Image { dim: d, class: c, depth: dp }) => dim == d && class == c && depth_ok(depth, dp),
         _ => want == have,
+    }
+}
+
+/// How a plain image resource's T# fits the spec the stored program has for it (`plain_image_fit`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlainFit {
+    /// The T#'s own spec is the stored one, or one it fits (`spec_fits`).
+    Fits,
+    /// A 2D T# read by a stored 2D-array form: the one-layer 2D-array view of its layer (`ImageUses::array_form`).
+    ArrayOf2D,
+    /// A 2D T# the stored form reads as a 2D array where a slice of the code is neither proven 0 nor checked: `image_type_not_dim`.
+    Unguarded,
+    No,
+}
+
+/// Whether the T# of a plain image resource (`have`, `image_spec`) is one the stored program's spec `slot` takes. The same rule as an
+/// image table's entries (`spec_fits`: the same spec, a spec of no one class of the same dimension, a cube read as the cube array),
+/// and a 2D T# the stored program reads as a 2D array is the one-layer 2D-array view of its layer only where every slice of the code is
+/// proven 0 or checked at run time (`rdna::translate::array_view_of_2d`; `ring` is whether the stored translation has the refusal ring the
+/// check writes to, the bindless form). Any other pair is a different spec. Cost: a compare per image; the code's facts only for a
+/// 2D T# on a 2D-array spec.
+pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>, ring: bool) -> PlainFit {
+    if spec_fits(slot, have) {
+        return PlainFit::Fits;
+    }
+    match (slot, have) {
+        (ResSpec::Image { dim: ImageDim::D2Array, .. }, ResSpec::Image { dim: ImageDim::D2, class, depth }) if spec_fits(slot, ResSpec::Image { dim: ImageDim::D2Array, class, depth }) => {
+            match facts {
+                Some(f) if rdna::translate::array_view_of_2d(ImageDim::D2, f, ring) => PlainFit::ArrayOf2D,
+                _ => PlainFit::Unguarded,
+            }
+        }
+        _ => PlainFit::No,
     }
 }
 
@@ -1593,6 +1681,11 @@ pub struct Analysed {
     pub store_levels: Vec<Result<Vec<u32>, &'static str>>,
     /// How the program's formatted buffers reach the card's own units (`rdna::translate::fmtplan`), or the name of why they cannot.
     pub fmt: Result<rdna::translate::fmtplan::FormatPlan, &'static str>,
+    /// What the program's image instructions say of each image resource (`rdna::translate::mimg_facts`): the dimensions they name and
+    /// whether a slice of a 2D-array instruction is checked or proven (`plain_image_fit`).
+    pub mimg: std::collections::BTreeMap<usize, rdna::translate::MimgFacts>,
+    /// The plain image resources that take the class of their bound T# (`rdna::translate::class_agnostic_images`), ascending.
+    pub class_agnostic: Vec<usize>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -1706,7 +1799,9 @@ impl SeamCompute {
                 if r.kind == ResKind::Image && r.written { super::mipproof::written_levels(&insts, &plan, i) } else { Ok(Vec::new()) }
             }).collect();
             let fmt = rdna::translate::fmtplan::format_plan(&insts, &plan, false);
-            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt }));
+            let mimg = rdna::translate::mimg_facts(&insts, &plan);
+            let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
+            return Ok(Arc::new(Analysed { plan, image_uses, order_matters, fill, copy, unbounded_store, store_levels, fmt, mimg, class_agnostic }));
         }
         Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
     }
@@ -1841,9 +1936,29 @@ impl SeamCompute {
         let mut stand_in: Option<(LaxProgram, &'static str)> = None;
         // One program of an id serves every dispatch of it (no variants): `compute` answers it; only the resource facts the program
         // could not name alone (an image's dimension and class) choose among several, by the dispatch's own specs.
+        let mut by_header: Option<DispatchHeader> = None;
         let (prog, specs) = {
             match cx.shaders.compute(&id) {
                 Ok(p) => (p, None),
+                // One id under several stored headers: the dispatch's own RSRC2 and thread counts choose (one compare per stored
+                // program of the id, only for such an id).
+                Err(refusal::STORE_HEADER_AMBIGUOUS) => {
+                    let header = DispatchHeader::read(regs).map_err(Why::new)?;
+                    match cx.shaders.compute_by_header(&id, &header) {
+                        Ok(p) => {
+                            by_header = Some(header);
+                            (p, None)
+                        }
+                        Err(n) => match run_all.then(|| cx.shaders.lax_compute(&id, None)).flatten() {
+                            Some(l) => {
+                                let covers = missed(cx, n).hole;
+                                stand_in = Some((l.clone(), intern_name(&covers)));
+                                (l.program, None)
+                            }
+                            None => return Err(missed(cx, n)),
+                        },
+                    }
+                }
                 Err(refusal::STORE_SPEC_AMBIGUOUS) => {
                     // A descriptor a shader of the frame wrote has no spec here (`None`): it is checked on the device against the stored one.
                     let (specs, addresses) = self.dispatch_specs(cx.io.arena, cx.unrun.book(), at, regs, program)?;
@@ -1986,7 +2101,10 @@ impl SeamCompute {
         let slots = match (&stand_in, &specs) {
             (Some((l, _)), _) => Ok(l.slots.clone()),
             (None, Some((s, addresses))) => self.slots.slots_for(&id, s, *addresses),
-            (None, None) => self.slots.slots(&id),
+            (None, None) => match &by_header {
+                Some(h) => self.slots.slots_by_header(&id, h),
+                None => self.slots.slots(&id),
+            },
         }.map_err(Why::new)?;
         let addressed = prog.object.addresses;
         // A bindless program's block also has the bind block (the bindless index of each image and sampler) and the table
@@ -2341,10 +2459,19 @@ impl SeamCompute {
                     let t = Tsharp::decode(&w);
                     // The store builds its image specs by this rule (`image_spec`): the T#'s own type and format.
                     let want = image_spec(&t).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))?;
-                    if want != slot.spec {
-                        return Err(Why::at(refusal::SPEC_DIFFERS, t.base));
+                    let mut uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    match plain_image_fit(slot.spec, want, analysed.mimg.get(&i), bindless) {
+                        PlainFit::Fits => {}
+                        PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        PlainFit::ArrayOf2D => uses.array_form = true,
+                        PlainFit::Unguarded => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        PlainFit::No => return Err(Why::at(refusal::SPEC_DIFFERS, t.base)),
                     }
-                    let uses = analysed.image_uses.get(i).copied().unwrap_or_default();
+                    // A program of no one class for this image (`NumClass::Any`) reads the class of the bound T# from the resource's info block
+                    // (`tr::IMAGE_CLASS_INFO`, as a draw writes it, `draw::put_image_class`): one dword per such image.
+                    if matches!(slot.spec, ResSpec::Image { class: NumClass::Any, .. }) && analysed.class_agnostic.binary_search(&i).is_ok() {
+                        block[ri + tr::RES_INFO_DWORDS as usize * i + tr::IMAGE_CLASS_INFO as usize] = num_class(t.format).code();
+                    }
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's

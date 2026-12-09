@@ -13,6 +13,7 @@ use rdna::translate::{Spec, Stage};
 
 pub(crate) mod compute;
 pub(crate) mod computevk;
+mod ebootset;
 pub(crate) mod fromsave;
 pub(in crate::gpu::native_pass) mod kinds;
 mod lanes;
@@ -23,6 +24,7 @@ pub(crate) mod census;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
 pub(crate) mod shared;
+pub(crate) mod wholecover;
 pub(crate) mod wholeset;
 pub(crate) mod wholetool;
 mod sharedtool;
@@ -385,6 +387,25 @@ impl Program {
             return Err("pair ID differs".into());
         }
         Ok(program)
+    }
+
+    /// The registered code hashes of a stored pair (vertex, pixel), read for a report and nothing else (the cover verb): the sealed
+    /// file's two stage records with no check of the translator that made it. Never a store lookup: the loader reads `decode`.
+    pub(super) fn peek_code_hashes(bytes: &[u8]) -> Result<(u64, Option<u64>), String> {
+        let magic = [PROGRAM_MAGIC, PROGRAM_MAGIC_V3, PROGRAM_MAGIC_V2, PROGRAM_MAGIC_V1].into_iter()
+            .find(|m| bytes.starts_with(&m[..])).ok_or("no program magic")?;
+        let mut input = Bytes::checked(bytes, magic)?;
+        input.bytes(128)?;
+        input.u64()?;
+        let has_ps = input.boolean()?;
+        input.boolean()?;
+        input.boolean()?;
+        input.u32()?;
+        let count = input.len(MAX_BINDINGS)?;
+        input.take(count * 16)?;
+        let vs = StageRecord::decode(&mut input)?;
+        let ps = has_ps.then(|| StageRecord::decode(&mut input)).transpose()?;
+        Ok((vs.code_hash, ps.map(|p| p.code_hash)))
     }
 
     pub(super) fn read(input: &Path, id: u64) -> Result<Self, String> {

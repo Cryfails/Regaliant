@@ -2,7 +2,7 @@
 //! (no device). What the spine's `Timeline` does (flush, host wait) is its own tests' ground; here a timeline whose counters a test moves.
 
 use super::super::stagingretire::*;
-use ash::vk::{self, Handle};
+use ash::vk;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

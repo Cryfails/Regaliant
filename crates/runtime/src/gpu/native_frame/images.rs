@@ -35,6 +35,7 @@ mod alias;
 mod cover;
 mod create;
 mod envelope;
+mod fresh;
 mod guestsync;
 mod ledger;
 mod planes;
@@ -529,6 +530,8 @@ pub struct NativeImages {
     life: Option<Arc<super::imagelife::ImageLife>>,
     /// Retired surfaces are freed (a live engine) instead of kept until the store goes.
     live_retire: bool,
+    /// This store's place in the held-copy table's event log (`streamnote`): the events that rewrote memory under a surface it holds.
+    fresh: super::streamnote::Cursor,
     /// How many times `reap_retired` has run (a live engine's flips).
     reaps: u64,
     /// The guest base of each depth image's stencil plane, to the depth image's base.
@@ -876,7 +879,7 @@ pub fn first_touch(f: &TouchFacts<'_>) -> Touch {
 
 impl NativeImages {
     pub fn new() -> NativeImages {
-        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
+        NativeImages { lax_unread: false, store_only_maker: false, last_sampler_field: "", surfaces: HashMap::new(), parked: HashMap::new(), grown: 0, ledger: WriteLedger::default(), samplers: HashMap::new(), sampler_states: HashMap::new(), compare_formats: HashMap::new(), prt_zero_filled: BTreeSet::new(), staging: Vec::new(), staging_bytes: 0, scratch: None, frame_no: 0, graveyard: Vec::new(), doomed: Vec::new(), flight: None, life: None, live_retire: false, fresh: super::streamnote::Cursor::global(), reaps: 0, stencil_of: HashMap::new(), touches: [0; 3], touches_native: [0; 3], session_written: BTreeSet::new(), session_written_ranges: RangeSet::default(), voided: RangeSet::default(), fills: Vec::new(), fill_lines: Vec::new(), target_lines: Vec::new(), meta: metaclear::Pending::default(), overlap: HashMap::new(), alias_last: (0, None), stand: standin::State::default(), cube_limits: HashMap::new(), surf_epoch: 0, homes: parking_lot::Mutex::new(guestsync::Homes::default()), counts: { let mut c = guestsync::Counts::default(); c.new_frame(); c }, rl_uses: Default::default(), rl_cmds: Default::default(), readers: std::cell::RefCell::new(Vec::new()), float_left: BTreeSet::new(), syncs: [0; 3], transfer_caps: None }
     }
 
 
@@ -925,12 +928,25 @@ impl NativeImages {
     /// longer the surface's, so each is retired (`bury`). A native engine's resource goes with the memory it was made over. One
     /// binary search per held surface per flip that had a decommit; nothing otherwise.
     fn retire_gone(&mut self, gone: &[(u64, u64)]) {
+        let n = self.retire_meeting(gone);
+        DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Retires every surface and parked image that meets `gone` (sorted, joined); how many.
+    fn retire_meeting(&mut self, gone: &[(u64, u64)]) -> u64 {
         let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
         let bases: Vec<u64> = self.surfaces.iter().filter(|(_, e)| meets(e.range) || meets(e.stencil)).map(|(b, _)| *b).collect();
-        let mut n = bases.len() as u64;
+        let n = bases.len() as u64;
         for b in bases {
             self.retire(b);
         }
+        n + self.retire_parked_meeting(gone)
+    }
+
+    /// Retires every parked image that meets `gone` (sorted, joined); how many.
+    fn retire_parked_meeting(&mut self, gone: &[(u64, u64)]) -> u64 {
+        let meets = |r: Option<(u64, u64)>| r.is_some_and(|(b, l)| meets_sorted(gone, b, b.saturating_add(l)));
+        let mut n = 0;
         let parked_bases: Vec<u64> = self.parked.iter().filter(|(_, v)| v.iter().any(|p| meets(p.e.range) || meets(p.e.stencil))).map(|(b, _)| *b).collect();
         for b in parked_bases {
             let Some(list) = self.parked.remove(&b) else { continue };
@@ -943,7 +959,7 @@ impl NativeImages {
                 self.bury(p.e);
             }
         }
-        DECOMMIT_RETIRED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
     }
 
     /// Frees the retired images the device is finished with. One pass over the retired list, which is short (images retired and
@@ -1656,6 +1672,8 @@ impl ImageStore for NativeImages {
     }
 
     fn reap(&mut self, gate: &dyn super::issue::seam::RetireGate) {
+        // Surfaces over memory an event rewrote (`streamnote`) are retired first; the gate frees them once every queue is done with them.
+        self.fresh_flip();
         self.reap_retired(gate);
     }
 

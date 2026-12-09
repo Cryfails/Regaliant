@@ -1,0 +1,294 @@
+//! Held live images and the events that rewrite their memory (plan U7 follow-up of `copyfresh`; rows L1-ex3-0077, -0081,
+//! L1-ex1-0141, L1-im2-0057).
+//!
+//! In live the GPU reads the game's memory in place, but an image the engine made from a texture's bytes (a detiled copy) holds
+//! the bytes it read when it was made. Two sources say that memory under such an image was rewritten, both feed the held-copy
+//! table of `copyfresh` as events (nothing is watched per frame or per page):
+//! * the port's own writes into the guest (the kernel read path and the archive read, `wwprobe::note_port_write`),
+//! * the game's own streaming code finishing a texture chunk ([`chunk_done`]: `CTexture::SetCurrentStreamingChunk`, the site
+//!   eboot+0x901330 whose copy ends at +0x901465; r14 the texture, ebx the chunk; the completed interval is the chunk's base +
+//!   offset and size, `engine::tex_chunk_hook`). A native PC engine takes a texture upload as an explicit event from the game's
+//!   streaming code, and this is that event.
+//!
+//! What the store does with an event ([`Cursor`], `images/fresh.rs`): the event's range is read from the table's log once, joined
+//! with the others, and every surface whose memory meets it is retired through the same path a decommit takes
+//! (`ImageStore::retire_ranges`): its views leave the table, the image is freed only after every queue's last use of it is
+//! finished (`RetireGate`: `imagelife`, each queue's last batch against its done value), and the next use of the base makes the
+//! image again from the guest's current bytes (the normal creation path). Nothing is patched in place.
+//!
+//! * At a use of a held surface (the texture path): a surface that is a pure copy of bytes (a texture no recorded command wrote and
+//!   native did not make) keeps the stamp the event counter had when it was made (taken before the read of the bytes, the order
+//!   the stage memo keeps); an event over its memory numbered above the stamp (`Freshness::changed_since`) retires it before the
+//!   use, so a draw never samples a copy an event already named stale. One atomic load when nothing happened since the stamp.
+//! * At a flip (`ImageStore::reap`): pure copies are judged the same way; every other surface and parked image whose memory meets
+//!   an event since the last flip is retired (an event over a render target's memory is not applied under a command that is
+//!   recording into it, only at the flip).
+//!
+//! Strict: when the table dropped its events (an overflow or `invalidate_all`, the floor of `copyfresh`) every pure copy older than
+//! the drop is retired (the safe side: each is made again once); surfaces that hold GPU-made contents are not guessed at (counted:
+//! [`LOST`]). A rewrite that raised NO event (the game's
+//! own code rewriting bytes in place, BOOT-RESULT-2) stays the named hole `live_copy_freshness_unproven`: the held copies the
+//! store keeps at a flip that no event covers are counted under that name ([`FRESH_UNPROVEN`]); a shipped write watch is not
+//! added here (owner D173: a per-flip watch is not native by default).
+//!
+//! Cost: per chunk or port write one interval insert and one log append in the table; per texture use one atomic load when no
+//! event came since the surface's stamp, else one lock and one range lookup (`O(log n)`); per flip with news one read of the new
+//! events, one sort and join of them and one binary search per held surface; one retire plus one creation per stale image; per flip
+//! one pass over the held surfaces for the count. No guest memory read, nothing per draw or per page.
+
+use super::copyfresh::{self, Event, Freshness, Since};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// The name of the hole: a held copy no event covers (the joined piece's refusal, `copyfresh::UNPROVEN`).
+pub const UNPROVEN: &str = copyfresh::UNPROVEN;
+
+/// Chunks the title's streaming code reported complete (`chunk_done` calls).
+pub static CHUNKS: AtomicU64 = AtomicU64::new(0);
+/// Surfaces retired at a flip because an event named their memory.
+pub static RETIRED_FLIP: AtomicU64 = AtomicU64::new(0);
+/// Surfaces retired at a use because an event named their memory.
+pub static RETIRED_USE: AtomicU64 = AtomicU64::new(0);
+/// Times the log lost events a store had not read yet (every pure copy was retired).
+pub static LOST: AtomicU64 = AtomicU64::new(0);
+/// Held pure copies at the last flip that no event covers (the hole [`UNPROVEN`]; a count, never a default).
+pub static FRESH_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+
+/// The title finished a streamed texture chunk: guest `[base, base + len)` holds its final data. One event into the table.
+pub fn chunk_done(base: u64, len: u64) {
+    chunk_done_into(copyfresh::global(), base, len);
+}
+
+/// [`chunk_done`] into a given table (the unit tests' own).
+pub fn chunk_done_into(table: &Freshness, base: u64, len: u64) {
+    CHUNKS.fetch_add(1, Relaxed);
+    table.invalidate(base, len, Event::StreamChunk);
+}
+
+/// The `NFRAME LIVE` fields of this module.
+pub fn row() -> String {
+    let g = |a: &AtomicU64| a.load(Relaxed);
+    format!(
+        "stream_chunks={} fresh_retired_flip={} fresh_retired_use={} fresh_events_lost={} {UNPROVEN}={}",
+        g(&CHUNKS),
+        g(&RETIRED_FLIP),
+        g(&RETIRED_USE),
+        g(&LOST),
+        g(&FRESH_UNPROVEN)
+    )
+}
+
+/// One image store's position in a table's event log, and the ranges it has read and not yet retired.
+pub struct Cursor {
+    table: &'static Freshness,
+    /// The newest event this store has read.
+    seen: u64,
+    /// `[start, end)` guest ranges read and not yet retired at a flip: sorted and joined.
+    pending: Vec<(u64, u64)>,
+    /// Events were lost since the last flip (the surfaces that hold GPU-made contents cannot be judged).
+    lost: bool,
+    /// The stamp of each pure copy held at a base: the event number before its bytes were read (`stamp`).
+    born: std::collections::HashMap<u64, u64>,
+    /// Reads of the log (a pull that found news).
+    pub pulls: u64,
+}
+
+impl Cursor {
+    /// A cursor over the engine's table, at its present end: events from now on.
+    pub fn global() -> Cursor {
+        Cursor::over(copyfresh::global())
+    }
+
+    /// A cursor over `table` at its present end.
+    pub fn over(table: &'static Freshness) -> Cursor {
+        Cursor { table, seen: table.latest(), pending: Vec::new(), lost: false, born: Default::default(), pulls: 0 }
+    }
+
+    /// Whether the table has an event this cursor has not read: one atomic load.
+    pub fn has_news(&self) -> bool {
+        self.table.latest() != self.seen
+    }
+
+    /// Reads the events since the last read into `pending` (joined with what was there). Nothing if there is no news.
+    pub fn pull(&mut self) {
+        if !self.has_news() {
+            return;
+        }
+        self.pulls += 1;
+        match self.table.events_since(self.seen) {
+            Since::Ranges(new, upto) => {
+                self.seen = upto;
+                if self.pending.is_empty() {
+                    self.pending = joined(new);
+                } else {
+                    let mut all = std::mem::take(&mut self.pending);
+                    all.extend(new);
+                    self.pending = joined(all);
+                }
+            }
+            Since::Lost(upto) => {
+                self.seen = upto;
+                self.lost = true;
+                self.pending.clear();
+            }
+        }
+    }
+
+    /// The event number now: a copy's stamp, taken BEFORE its first read of guest memory.
+    pub fn stamp(&self) -> u64 {
+        self.table.latest()
+    }
+
+    /// Whether an event numbered above `stamp` named anything of `ranges` (`(start, len)`), or the table dropped events after it.
+    /// One atomic load when no event came since `stamp`.
+    pub fn changed_since(&self, ranges: &[(u64, u64)], stamp: u64) -> bool {
+        self.table.latest() != stamp && self.table.changed_since(ranges, stamp)
+    }
+
+    /// A surface is about to be made at `base`: its stamp is the event number now, before its bytes are read.
+    pub fn born_now(&mut self, base: u64) {
+        let st = self.table.latest();
+        self.born.insert(base, st);
+    }
+
+    /// The stamp of the copy held at `base`; 0 (older than every event) for a copy no use of the store saw being made.
+    pub fn born_of(&self, base: u64) -> u64 {
+        self.born.get(&base).copied().unwrap_or(0)
+    }
+
+    /// Forgets the stamps of bases no surface is held at (`held` says which are).
+    pub fn prune(&mut self, held: &dyn Fn(u64) -> bool) {
+        self.born.retain(|b, _| held(*b));
+    }
+
+    /// Whether the events read and not yet taken meet `[start, end)`.
+    pub fn meets(&self, start: u64, end: u64) -> bool {
+        let i = self.pending.partition_point(|r| r.1 <= start);
+        self.pending.get(i).is_some_and(|r| r.0 < end)
+    }
+
+    /// Whether anything was read and not retired yet.
+    pub fn has_pending(&self) -> bool {
+        self.lost || !self.pending.is_empty()
+    }
+
+    /// The joined ranges to retire at the flip, and whether events were lost; clears both.
+    pub fn take(&mut self) -> (Vec<(u64, u64)>, bool) {
+        (std::mem::take(&mut self.pending), std::mem::replace(&mut self.lost, false))
+    }
+}
+
+/// `ranges` sorted by start with overlapping and touching ranges joined (what `ImageStore::retire_ranges` is given).
+fn joined(ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    super::live::merged(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> &'static Freshness {
+        Box::leak(Box::new(Freshness::new()))
+    }
+
+    #[test]
+    fn a_cursor_starts_at_the_end_of_the_log_and_sees_only_later_events() {
+        let t = table();
+        t.invalidate(0x1000, 0x100, Event::PortWrite);
+        let mut c = Cursor::over(t);
+        assert!(!c.has_news(), "events before the cursor are not its news");
+        c.pull();
+        assert!(!c.has_pending() && c.pulls == 0, "no news, no pull");
+        chunk_done_into(t, 0x2000, 0x100);
+        assert!(c.has_news());
+        c.pull();
+        assert_eq!(c.pulls, 1);
+        assert!(c.meets(0x2000, 0x2000 + 1) && !c.meets(0x1000, 0x1000 + 0x100));
+        assert!(!c.has_news(), "read: no news until the next event");
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_events_are_one_range_and_a_single_byte_at_an_edge_counts() {
+        let t = table();
+        let mut c = Cursor::over(t);
+        chunk_done_into(t, 0x1000, 0x1000);
+        chunk_done_into(t, 0x2000, 0x1000);
+        t.invalidate(0x2800, 0x2000, Event::PortWrite);
+        c.pull();
+        assert_eq!(c.take(), (vec![(0x1000, 0x4800)], false));
+        assert!(!c.has_pending());
+        // The edges of one event: the first byte and the last byte name a range; the byte before and the byte after do not.
+        chunk_done_into(t, 0x10_0000, 0x1000);
+        c.pull();
+        assert!(c.meets(0x10_0000, 0x10_0000 + 1));
+        assert!(c.meets(0x10_0fff, 0x10_0fff + 1));
+        assert!(c.meets(0xf_ffff, 0xf_ffff + 2), "a range that reaches the first byte");
+        assert!(!c.meets(0xf_ffff, 0xf_ffff + 1));
+        assert!(!c.meets(0x10_1000, 0x10_1000 + 1));
+    }
+
+    #[test]
+    fn four_thousand_ninety_six_events_are_read_in_one_pull_and_joined_in_one_pass() {
+        let t = table();
+        let mut c = Cursor::over(t);
+        for i in 0..4096u64 {
+            // Every second page: nothing touches, so nothing joins.
+            chunk_done_into(t, 0x4000_0000 + i * 0x2000, 0x1000);
+        }
+        c.pull();
+        assert_eq!(c.pulls, 1, "one read of the log for all of them");
+        let (r, lost) = c.take();
+        assert!(!lost);
+        assert_eq!(r.len(), 4096);
+        assert!(r.windows(2).all(|w| w[0].1 < w[1].0), "sorted and disjoint");
+        // The same events laid back to back are one range.
+        let mut d = Cursor::over(t);
+        for i in 0..4096u64 {
+            chunk_done_into(t, 0x8000_0000 + i * 0x1000, 0x1000);
+        }
+        d.pull();
+        assert_eq!(d.pulls, 1);
+        assert_eq!(d.take().0, vec![(0x8000_0000, 0x8000_0000 + 4096 * 0x1000)]);
+    }
+
+    #[test]
+    fn a_log_that_overflowed_is_lost_for_a_cursor_behind_it_and_not_for_one_that_kept_up() {
+        let t: &'static Freshness = Box::leak(Box::new(Freshness::with_limit(4)));
+        let mut slow = Cursor::over(t);
+        let mut quick = Cursor::over(t);
+        for i in 0..10u64 {
+            chunk_done_into(t, 0x1000 * (i + 1), 0x10);
+            quick.pull();
+        }
+        slow.pull();
+        assert!(slow.lost, "events it never read were dropped");
+        assert!(slow.changed_since(&[(0xdead_0000, 1)], 0), "a copy older than the drop is stale wherever it lies");
+        assert!(!quick.lost, "it read each event before the log dropped it");
+        assert!(quick.meets(0x1000, 0x1000 + 1) && quick.meets(0xa000, 0xa000 + 1) && !quick.meets(0xb000, 0xb000 + 1));
+        let (_, l) = slow.take();
+        assert!(l && !slow.has_pending(), "taking clears the loss");
+    }
+
+    #[test]
+    fn invalidate_all_is_lost_for_every_cursor_behind_it() {
+        let t = table();
+        let mut c = Cursor::over(t);
+        t.invalidate(0x1000, 0x10, Event::PortWrite);
+        t.invalidate_all();
+        c.pull();
+        assert!(c.lost);
+        let mut d = Cursor::over(t);
+        t.invalidate(0x1000, 0x10, Event::PortWrite);
+        d.pull();
+        assert!(!d.lost && d.meets(0x1000, 0x1000 + 1));
+    }
+
+    #[test]
+    fn the_chunk_event_is_counted_under_its_own_name() {
+        let t = table();
+        chunk_done_into(t, 0x1000, 0x10);
+        t.invalidate(0x2000, 0x10, Event::PortWrite);
+        let line = t.row();
+        assert!(line.contains("copy_fresh_stream_chunks=1") && line.contains("copy_fresh_port_writes=1") && line.contains("copy_fresh_events=2"), "{line}");
+        assert!(row().contains(UNPROVEN));
+    }
+}

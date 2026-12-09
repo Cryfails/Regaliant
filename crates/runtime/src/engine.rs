@@ -438,6 +438,8 @@ pub extern "sysv64" fn tex_chunk_hook(regs: *const u64, _arg: u32) {
         observe_tex_chunk(chunk);
     }
     if let Ok(chunk) = chunk {
+        // The native engine takes the completed interval as an event (held live images over it are retired, `streamnote`).
+        crate::gpu::native_frame::streamnote::chunk_done(chunk.base + chunk.offset, chunk.size);
         crate::gpu::images::stream_chunk_done(chunk.base + chunk.offset, chunk.size);
     }
 }

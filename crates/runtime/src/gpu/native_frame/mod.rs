@@ -36,6 +36,7 @@ pub mod compute;
 pub mod effects;
 pub mod file_host;
 pub mod copyfresh;
+pub mod streamnote;
 pub mod copyproof;
 pub mod fillproof;
 mod guest;

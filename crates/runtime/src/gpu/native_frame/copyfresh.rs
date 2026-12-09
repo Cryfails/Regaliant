@@ -35,7 +35,8 @@
 //!
 //! Ranges are `(start, length)` in bytes (the shape `Arena::unchanged_since` takes); a zero length is nothing.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The named refusal: the copy's ranges have no event source that proves a rewrite would be seen.
@@ -84,6 +85,19 @@ pub fn sources_of(basis: Basis) -> Option<&'static [Source]> {
 pub enum Event {
     PortWrite,
     ProtectionChange,
+    /// The game's own streaming code finished a texture chunk: its range holds the chunk's final data now
+    /// (`streamnote::chunk_done`, the title's `CTexture::SetCurrentStreamingChunk` site). It invalidates; it proves nothing
+    /// about a rewrite that raised no event.
+    StreamChunk,
+}
+
+/// What the event log says of the events after a cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Since {
+    /// Every event after the cursor, as `[start, end)` guest ranges in event order, and the newest event number they reach.
+    Ranges(Vec<(u64, u64)>, u64),
+    /// Events after the cursor were dropped (the log overflowed or `invalidate_all`): nothing says which ranges they named.
+    Lost(u64),
 }
 
 /// Why a copy must be rebuilt.
@@ -138,6 +152,7 @@ struct Counts {
     events: u64,
     port_writes: u64,
     protection_changes: u64,
+    stream_chunks: u64,
     inserts: u64,
     lookups: u64,
     fresh: u64,
@@ -159,6 +174,10 @@ struct Inner {
     /// Disjoint intervals: start -> (end, the number of the newest event over it).
     map: BTreeMap<u64, (u64, u64)>,
     limit: usize,
+    /// The newest events in order (`seq`, start, end), at most `limit`: what a consumer with a cursor reads.
+    log: VecDeque<(u64, u64, u64)>,
+    /// Events numbered up to here are not in the log: a cursor below it is [`Since::Lost`].
+    log_floor: u64,
     copies: HashMap<u64, Copy>,
     next_id: u64,
     n: Counts,
@@ -167,6 +186,8 @@ struct Inner {
 /// The table of copies and the events that invalidate them.
 pub struct Freshness {
     inner: Mutex<Inner>,
+    /// The newest event number, readable without the lock (a consumer's one-load test for news).
+    latest: AtomicU64,
 }
 
 fn end_of(start: u64, len: u64) -> u64 {
@@ -243,7 +264,7 @@ impl Freshness {
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        Freshness { inner: Mutex::new(Inner { wired: 0, seq: 0, floor: 0, map: BTreeMap::new(), limit: limit.max(1), copies: HashMap::new(), next_id: 1, n: Counts::default() }) }
+        Freshness { inner: Mutex::new(Inner { wired: 0, seq: 0, floor: 0, map: BTreeMap::new(), limit: limit.max(1), log: VecDeque::new(), log_floor: 0, copies: HashMap::new(), next_id: 1, n: Counts::default() }), latest: AtomicU64::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -277,8 +298,34 @@ impl Freshness {
         match event {
             Event::PortWrite => g.n.port_writes += 1,
             Event::ProtectionChange => g.n.protection_changes += 1,
+            Event::StreamChunk => g.n.stream_chunks += 1,
         }
-        g.insert(base, end_of(base, len), seq);
+        let end = end_of(base, len);
+        g.insert(base, end, seq);
+        g.log.push_back((seq, base, end));
+        if g.log.len() > g.limit {
+            if let Some((q, _, _)) = g.log.pop_front() {
+                g.log_floor = q;
+            }
+        }
+        self.latest.store(seq, Ordering::Release);
+    }
+
+    /// The newest event number, without the lock: a consumer whose cursor equals it has no news.
+    pub fn latest(&self) -> u64 {
+        self.latest.load(Ordering::Acquire)
+    }
+
+    /// The events after `cursor` (an event number a consumer saw before), in order, for a consumer that retires what they name
+    /// (`streamnote::Cursor`). `O(log n + k)` for `k` events; the log is bounded, a cursor older than its oldest entry is
+    /// [`Since::Lost`].
+    pub fn events_since(&self, cursor: u64) -> Since {
+        let g = self.lock();
+        if cursor < g.log_floor {
+            return Since::Lost(g.seq);
+        }
+        let from = g.log.partition_point(|e| e.0 <= cursor);
+        Since::Ranges(g.log.iter().skip(from).map(|&(_, a, b)| (a, b)).collect(), g.seq)
     }
 
     /// Every held copy is stale (the whole memory map changed): the floor rises, the map is dropped.
@@ -287,8 +334,11 @@ impl Freshness {
         g.seq += 1;
         g.floor = g.seq;
         g.map.clear();
+        g.log.clear();
+        g.log_floor = g.seq;
         g.n.events += 1;
         g.n.drops += 1;
+        self.latest.store(g.seq, Ordering::Release);
     }
 
     /// Whether an event rewrote any of `ranges` after `stamp`, with no regard to what proves what (the raw event query).
@@ -338,10 +388,11 @@ impl Freshness {
         let g = self.lock();
         let n = &g.n;
         format!(
-            "copy_fresh_events={} copy_fresh_port_writes={} copy_fresh_protection_changes={} copy_fresh_inserts={} copy_fresh_lookups={} copy_fresh_reused={} copy_fresh_rebuilt_event={} copy_fresh_rebuilt_dropped={} copy_fresh_rebuilt_protection={} {UNPROVEN}={} copy_fresh_drops={} copy_fresh_copies_made={} copy_fresh_copies_held={} copy_fresh_intervals={}",
+            "copy_fresh_events={} copy_fresh_port_writes={} copy_fresh_protection_changes={} copy_fresh_stream_chunks={} copy_fresh_inserts={} copy_fresh_lookups={} copy_fresh_reused={} copy_fresh_rebuilt_event={} copy_fresh_rebuilt_dropped={} copy_fresh_rebuilt_protection={} {UNPROVEN}={} copy_fresh_drops={} copy_fresh_copies_made={} copy_fresh_copies_held={} copy_fresh_intervals={}",
             n.events,
             n.port_writes,
             n.protection_changes,
+            n.stream_chunks,
             n.inserts,
             n.lookups,
             n.fresh,

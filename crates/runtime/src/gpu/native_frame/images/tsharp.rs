@@ -778,6 +778,8 @@ impl NativeImages {
         {
             self.retire(t.base);
         }
+        // A held copy of bytes an event rewrote since is not used again (`streamnote`): it is retired and made again below.
+        self.fresh_use(t.base);
         // A T# of another format or size over memory an image of this base holds: see `reshape_of`.
         let family = family_of_spec(&s);
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));

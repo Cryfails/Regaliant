@@ -1804,7 +1804,17 @@ fn probe_support(lib: &SlLib) {
     let ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts);
     let Ok(instance) = (unsafe { entry.create_instance(&ici, None) }) else { return };
     for pdev in unsafe { instance.enumerate_physical_devices() }.unwrap_or_default() {
-        if unsafe { instance.get_physical_device_properties(pdev) }.vendor_id != 0x10DE {
+        // A device DLSS's runtime can ask about: one that offers every device extension the runtime says it needs
+        // (`slGetFeatureRequirements`, `reqs.device_ext`, with the same buffer device address mapping as `dlss_device_needs`), as the
+        // device reports them; not one by its vendor. A device without them is not asked: DLSS is not offered on it (its own check,
+        // `dlss_device_needs`, says "the device lacks ..."), and the engine's own upscaler path stays.
+        let avail = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
+        let device_has = |n: &CStr| avail.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == n);
+        let offered = lib.reqs.device_ext.iter().all(|e| {
+            let e = if e.as_c_str() == ash::ext::buffer_device_address::NAME { ash::khr::buffer_device_address::NAME } else { e.as_c_str() };
+            device_has(e)
+        });
+        if !offered {
             continue;
         }
         let info = SlAdapterInfo { base: SlBase::new(SL_ADAPTER_INFO, 1), luid: std::ptr::null(), luid_size: 0, vk_physical_device: pdev };

@@ -1388,6 +1388,189 @@ pub enum FirstLane {
     Own,
 }
 
+impl Output {
+    /// Whether the module has a subgroup operation that runs after its invocations may have diverged ([`after_divergence`] over its
+    /// SPIR-V). A device that does not offer maximal reconvergence refuses such a module by name (`reconvergence_not_offered`).
+    pub fn after_divergence(&self) -> bool {
+        after_divergence(&self.spirv)
+    }
+}
+
+/// Whether a SPIR-V module has a subgroup operation (`OpGroupNonUniform*`, `OpSubgroup*KHR`, `OpGroupNonUniformPartitionNV`) that runs
+/// where the subgroup's invocations may have diverged and come back together. Vulkan ("Shader Execution": invocations converge at a
+/// structured merge only in a module that declares `MaximallyReconvergesKHR`, SPV_KHR_maximal_reconvergence) promises that only to a
+/// module that declares it; so a module with such an operation needs the declaration, and the others do not.
+///
+/// The rule reads only the module's structured control flow, and over-approximates (never misses): an operation in the entry point
+/// function counts when it is after the merge block of any `OpSelectionMerge` or `OpLoopMerge` in block order (a lane-guarded region,
+/// a divergent branch and a uniform one are all selections: the module does not say which), or inside any loop (a later iteration
+/// follows the earlier one's divergence; the loop header's own operations count too), and every operation in another function
+/// counts (it may be called from anywhere). An operation before any branch, or inside the first selection construct before its merge,
+/// does not. Words that are not a module read as false. Cost: one pass over the words, once per translation or shader object.
+pub fn after_divergence(spirv: &[u32]) -> bool {
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_FUNCTION: u32 = 54;
+    const OP_LOOP_MERGE: u32 = 246;
+    const OP_SELECTION_MERGE: u32 = 247;
+    const OP_LABEL: u32 = 248;
+    // OpGroupNonUniformElect .. OpGroupNonUniformQuadSwap; OpSubgroupBallotKHR .. OpSubgroupReadInvocationKHR; OpGroupNonUniformPartitionNV.
+    let is_group = |op: u32| (333..=366).contains(&op) || (4421..=4432).contains(&op) || op == 5296;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut entry = None;
+    let mut in_entry = false;
+    let mut merged = false;
+    let mut group_in_block = false;
+    let mut selection_merges: Vec<u32> = Vec::new();
+    let mut loop_merges: Vec<u32> = Vec::new();
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 || i + wc > spirv.len() {
+            return false;
+        }
+        match op {
+            OP_ENTRY_POINT if wc >= 3 => entry = Some(spirv[i + 2]),
+            OP_FUNCTION if wc >= 3 => {
+                in_entry = entry == Some(spirv[i + 2]);
+                merged = false;
+                group_in_block = false;
+                selection_merges.clear();
+                loop_merges.clear();
+            }
+            OP_LABEL => group_in_block = false,
+            OP_LOOP_MERGE if wc >= 2 => {
+                // (The header's own operations before this instruction run again on every iteration.)
+                if group_in_block {
+                    return true;
+                }
+                loop_merges.push(spirv[i + 1]);
+            }
+            OP_SELECTION_MERGE if wc >= 2 => selection_merges.push(spirv[i + 1]),
+            _ => {}
+        }
+        if op == OP_LABEL && wc >= 2 {
+            let id = spirv[i + 1];
+            if selection_merges.contains(&id) {
+                merged = true;
+            }
+            if let Some(at) = loop_merges.iter().position(|&m| m == id) {
+                loop_merges.truncate(at);
+                merged = true;
+            }
+        }
+        if is_group(op) {
+            if !in_entry || merged || !loop_merges.is_empty() {
+                return true;
+            }
+            group_in_block = true;
+        }
+        i += wc;
+    }
+    false
+}
+
+#[cfg(test)]
+mod after_divergence_tests {
+    use super::after_divergence;
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{self, Capability};
+
+    /// Which shape the test module has: where its one subgroup ballot is.
+    #[derive(Clone, Copy)]
+    enum At {
+        None,
+        BeforeAnyBranch,
+        InsideThen,
+        AfterMerge,
+        InLoopBody,
+        InLoopHeader,
+        InOtherFunction,
+    }
+
+    fn module(at: At, selection: bool) -> Vec<u32> {
+        let mut b = Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.capability(Capability::GroupNonUniform);
+        b.capability(Capability::GroupNonUniformBallot);
+        b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+        let void = b.type_void();
+        let bool_ = b.type_bool();
+        let u32t = b.type_int(32, 0);
+        let v4u = b.type_vector(u32t, 4);
+        let fnty = b.type_function(void, []);
+        let t = b.constant_true(bool_);
+        let sg = b.constant_bit32(u32t, spirv::Scope::Subgroup as u32);
+        // A helper function with the ballot, called from the entry point.
+        let helper = b.begin_function(void, None, spirv::FunctionControl::NONE, fnty).unwrap();
+        b.begin_block(None).unwrap();
+        if matches!(at, At::InOtherFunction) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        let f = b.begin_function(void, None, spirv::FunctionControl::NONE, fnty).unwrap();
+        b.entry_point(spirv::ExecutionModel::GLCompute, f, "main", []);
+        b.execution_mode(f, spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+        b.begin_block(None).unwrap();
+        b.function_call(void, None, helper, []).unwrap();
+        if matches!(at, At::BeforeAnyBranch) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        let (header, body, cont, merge) = (b.id(), b.id(), b.id(), b.id());
+        if selection {
+            let (then_b, sel_merge) = (b.id(), b.id());
+            b.selection_merge(sel_merge, spirv::SelectionControl::NONE).unwrap();
+            b.branch_conditional(t, then_b, sel_merge, []).unwrap();
+            b.begin_block(Some(then_b)).unwrap();
+            if matches!(at, At::InsideThen) {
+                b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+            }
+            b.branch(sel_merge).unwrap();
+            b.begin_block(Some(sel_merge)).unwrap();
+            if matches!(at, At::AfterMerge) {
+                b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+            }
+        }
+        b.branch(header).unwrap();
+        b.begin_block(Some(header)).unwrap();
+        if matches!(at, At::InLoopHeader) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        b.loop_merge(merge, cont, spirv::LoopControl::NONE, []).unwrap();
+        b.branch_conditional(t, body, merge, []).unwrap();
+        b.begin_block(Some(body)).unwrap();
+        if matches!(at, At::InLoopBody) {
+            b.group_non_uniform_ballot(v4u, None, sg, t).unwrap();
+        }
+        b.branch(cont).unwrap();
+        b.begin_block(Some(cont)).unwrap();
+        b.branch(header).unwrap();
+        b.begin_block(Some(merge)).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.module().assemble()
+    }
+
+    #[test]
+    fn a_subgroup_operation_counts_only_where_the_invocations_may_have_diverged() {
+        assert!(!after_divergence(&module(At::None, true)), "no subgroup operation");
+        assert!(!after_divergence(&module(At::BeforeAnyBranch, true)), "before any branch");
+        assert!(!after_divergence(&module(At::InsideThen, true)), "inside the first selection, before its merge");
+        assert!(after_divergence(&module(At::AfterMerge, true)), "after a selection's merge");
+        // (No selection before the loop: the loop alone makes the later operations count.)
+        assert!(after_divergence(&module(At::InLoopBody, false)), "in a loop body");
+        assert!(after_divergence(&module(At::InLoopHeader, false)), "in a loop header");
+        assert!(!after_divergence(&module(At::None, false)), "a loop without an operation");
+        assert!(after_divergence(&module(At::InOtherFunction, false)), "in a function the entry point may call after anything");
+        assert!(!after_divergence(&[]), "not a module");
+        assert!(!after_divergence(&[1, 2, 3, 4, 5, 6]), "not a module");
+    }
+}
+
 /// Dwords of user data at the start of the SGPR data buffer.
 pub const SGPR_DATA_USER: u32 = 32;
 /// Dwords per resource info block: [byte bias of the resource base within

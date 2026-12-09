@@ -1064,8 +1064,7 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         let c = runtime_vk::ctx();
         let d = c.direct.as_ref().ok_or("VK_EXT_shader_object is unavailable")?;
         let id = Identity::query(c);
-        println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
-            id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
+        println!("A7 DRIVER uuid={} version={} modes={:016x}", id.uuid_hex(), id.binary_version, id.modes);
         if let Some(name) = &request.shared {
             return if request.lax { super::sharedtool::run_lax(c, d, &id, &input, &store, name) } else { super::sharedtool::run(c, d, &id, &input, &store, name) };
         }
@@ -2135,9 +2134,7 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
-            driver_version: 4, driver_id: 5, driver_info: "fake".into(),
-            pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0, float_controls: 0,
+            device_uuid: [0x2b; 16], uuid: [0x1a; 16], binary_version: 11, pipeline_cache_uuid: [0; 16], modes: 0,
         }
     }
 
@@ -2200,7 +2197,8 @@ mod tests {
         let root = Temp::new();
         let old_driver = identity();
         let mut new_driver = identity();
-        new_driver.driver_version += 1;
+        // (Another pipeline cache id: the driver's own validity id for what it made, not a version number read by the store.)
+        new_driver.pipeline_cache_uuid[0] ^= 1;
         let old = Folder::new(&root.0, &old_driver).unwrap();
         let new = Folder::new(&root.0, &new_driver).unwrap();
         assert_eq!(old.dir, new.dir);

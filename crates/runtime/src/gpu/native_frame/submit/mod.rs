@@ -29,6 +29,8 @@ pub mod rows;
 pub mod waits;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wide_wait_tests;
 
 use super::effects::{Host, compare};
 use parking_lot::{Condvar, Mutex, MutexGuard};

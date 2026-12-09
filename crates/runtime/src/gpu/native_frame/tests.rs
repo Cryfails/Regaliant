@@ -2083,3 +2083,7 @@ fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent(
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 0, "no flip was queued");
     assert_eq!(rig.counts().draws, 1, "the walk goes on");
 }
+
+// Rule tests of the command processor packet forms and waits (owner G350 a): the cases are in tests/cp_forms.rs and tests/cp_rules.rs.
+mod cp_forms;
+mod cp_rules;

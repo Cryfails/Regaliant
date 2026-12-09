@@ -906,3 +906,7 @@ mod compute_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod live_host_tests;
+#[cfg(test)]
+mod args_zero_record_tests;

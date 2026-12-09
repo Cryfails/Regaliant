@@ -960,8 +960,8 @@ pub trait DrawDevice {
     }
     /// A bindless program's fixed push range (`bindless::PUSH_RANGE`): the two stages' SGPR bases, the draw's sequence number
     /// and the GPU refusal ring's address. The default is `push_sgpr_bases`.
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
-        let _ = (seq, queue, ring, sgpr);
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, gate: u64, sgpr: [u64; 2]) {
+        let _ = (seq, queue, ring, gate, sgpr);
         self.push_sgpr_bases(cb, layout, bases);
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
@@ -1329,7 +1329,7 @@ impl DrawDevice for VkDraw {
         push_set(cb, layout, tr::PUSH_SET, writes);
     }
 
-    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, sgpr: [u64; 2]) {
+    fn push_bindless_constants(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2], seq: u32, queue: u32, ring: u64, gate: u64, sgpr: [u64; 2]) {
         let mut bytes = [0u8; super::bindless::PUSH_BYTES as usize];
         bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
         bytes[4..8].copy_from_slice(&bases[1].to_le_bytes());
@@ -1338,6 +1338,7 @@ impl DrawDevice for VkDraw {
         bytes[16..24].copy_from_slice(&ring.to_le_bytes());
         bytes[24..32].copy_from_slice(&sgpr[0].to_le_bytes());
         bytes[32..40].copy_from_slice(&sgpr[1].to_le_bytes());
+        bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
         unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
     }
@@ -4428,7 +4429,9 @@ impl DrawLane {
             if !writes.is_empty() {
                 return Err(refusal::BINDING_MISMATCH);
             }
-            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, sgpr_addrs);
+            // The draw's gate blocks (`ring::Gates`): the vertex stage's, and the pixel stage's right after it.
+            let gate = if cx.ring != 0 { cx.gates.take(2) } else { 0 };
+            self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, gate, sgpr_addrs);
         } else {
             // A plain program with more descriptors than a push set holds (an image table is no part of this form) has an
             // ordinary set layout: its set is allocated for the draw, written and bound.

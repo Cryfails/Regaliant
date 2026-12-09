@@ -39,7 +39,8 @@ pub struct Job {
     pub insts: &'static [rdna::Inst],
     pub plan: &'static rdna::analysis::Plan,
     pub spec: rdna::translate::Spec,
-    pub layout: &'static rdna::translate::native::Layout,
+    /// The layout of `spec` (the check's own: no loads or buffers resolved on the GPU).
+    pub layout: rdna::translate::native::Layout,
     pub inputs: LiveInputs,
 }
 
@@ -98,7 +99,7 @@ fn run(rx: Receiver<Job>) {
         let pipe = pipes.entry(key).or_insert_with(|| ::native::check::live_pipeline(&gpu, job.insts, job.plan, &job.spec));
         let res = match pipe {
             Ok(p) => {
-                let w = ::native::record::Writer::new(job.plan, &job.spec, job.layout);
+                let w = ::native::record::Writer::new(job.plan, &job.spec, &job.layout);
                 ::native::check::live_check(&gpu, p, job.insts, &w, &job.inputs)
             }
             Err(e) => Err(format!("pipeline: {e}")),

@@ -3706,6 +3706,14 @@ impl Reg {
         if !traced(writer) || !trace_now(self.title_flip) || std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() != Some("1") {
             return;
         }
+        // (`DS_NATIVE_EXEC_TRACE_DUMP=1`: the storage images' texels as the traced program left them,
+        // into the run's folder, 16 dumps a run, the reads ending with them: beside the translated
+        // renderer's capture of the same pass.)
+        static DUMPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dump = std::env::var("DS_NATIVE_EXEC_TRACE_DUMP").ok().as_deref() == Some("1");
+        if dump && DUMPS.load(std::sync::atomic::Ordering::Relaxed) >= 16 {
+            return;
+        }
         let mut v: Vec<String> = Vec::new();
         for h in &layout.handles {
             if !matches!(h.kind, HandleKind::Storage { .. } | HandleKind::StorageMips { .. }) {
@@ -3746,6 +3754,11 @@ impl Reg {
                     _ => String::new(),
                 };
                 v.push(format!("storage {i} {:#x} {}x{} {:?}: {nz} of {} bytes non-zero{bad}", rk.base, rk.width, rk.height, rk.format, b.len()));
+                if dump && DUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    if let Some(d) = crate::run_dir() {
+                        let _ = std::fs::write(d.join(format!("trace-{writer:016x}-{:x}-{:?}-{}x{}x{count}-f{}.bin", rk.base, rk.format, rk.width, rk.height, self.title_flip)), &b);
+                    }
+                }
             }
         }
         crate::info!("native exec: trace {writer:016x} after it ran: {}", v.join("; "));

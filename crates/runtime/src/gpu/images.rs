@@ -3953,7 +3953,9 @@ impl Images {
             let bc1 = matches!(k.format, vk::Format::BC1_RGBA_SRGB_BLOCK | vk::Format::BC1_RGBA_UNORM_BLOCK);
             let unorm8 = matches!(k.format, vk::Format::R8_UNORM | vk::Format::R8G8_UNORM | vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM);
             let unorm16 = matches!(k.format, vk::Format::R16_UNORM | vk::Format::R16G16_UNORM | vk::Format::R16G16B16A16_UNORM);
-            if bpp == 0 || !(half || full || bc1 || unorm8 || unorm16) {
+            let dump = std::env::var("DS_IMGSTAT_DUMP").ok().as_deref() == Some("1");
+            let stats = half || full || bc1 || unorm8 || unorm16;
+            if bpp == 0 || !(stats || dump) {
                 out.push(format!("{base:#x} {}x{}x{} {:?}: not a float format", k.width, k.height, k.layers, k.format));
                 continue;
             }
@@ -3968,18 +3970,32 @@ impl Images {
             self.one_shot(|cmd| unsafe {
                 let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
                 c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[mb], &[], &[]);
+                // (A depth image's depth plane, 4 bytes a texel: dumps of shadow maps.)
+                let aspect = if is_depth(k.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
                 let region = vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: layers })
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: layers })
                     .image_extent(vk::Extent3D { width: k.width, height: k.height, depth });
                 c.device.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::GENERAL, buf, &[region]);
                 let hb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ);
                 c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[hb], &[], &[]);
             });
             let raw = unsafe { std::slice::from_raw_parts(ptr, size as usize).to_vec() };
+            if dump {
+                // The texels as read (layers or slices in order), for comparison with the
+                // native renderer's dumps of the same image.
+                if let Some(d) = crate::run_dir() {
+                    let flip = super::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(d.join(format!("imgstat-{base:x}-{:?}-{}x{}x{}-f{flip}.bin", k.format, k.width, k.height, k.layers)), &raw);
+                }
+            }
             unsafe {
                 c.device.destroy_buffer(buf, None);
                 c.device.unmap_memory(mem);
                 c.device.free_memory(mem, None);
+            }
+            if !stats {
+                out.push(format!("{base:#x} {}x{}x{} {:?}: dumped", k.width, k.height, k.layers, k.format));
+                continue;
             }
             if bc1 {
                 let rgb = |c: u16| [((c >> 11) & 31) as f32 / 31.0, ((c >> 5) & 63) as f32 / 63.0, (c & 31) as f32 / 31.0];
@@ -4205,6 +4221,15 @@ impl Images {
 
     /// Zero-fills every cached image at guest address `base` (diagnosis:
     /// `clearimg` control command); returns how many.
+    /// The guest addresses of the cached images of these dimensions (`clearimg` and `imgstat`
+    /// by `<w>x<h>x<layers>`: an image whose address changes from run to run).
+    pub fn bases_with_dims(&self, w: u32, h: u32, layers: u32) -> Vec<u64> {
+        let mut v: Vec<u64> = self.map.values().filter(|i| i.key.width == w && i.key.height == h && i.key.layers == layers).map(|i| i.key.base).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     pub fn clear_at(&mut self, base: u64) -> usize {
         let images: Vec<(vk::Image, vk::Format)> = self.map.values().filter(|i| i.key.base == base).map(|i| (i.image, i.key.format)).collect();
         for &(image, format) in &images {

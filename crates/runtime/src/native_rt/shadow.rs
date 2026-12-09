@@ -2144,7 +2144,33 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
         st.live_skipped += 1;
         return;
     }
-    let ranges = w.buffer_ranges(user, addr, &mut Guest);
+    let rsrc2 = regs.get(Space::Sh, 0x213);
+    let local = [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1));
+    // (The spec the executor makes for the dispatch's general form, `exec::cs_spec`: the lean
+    // loads, the scalar loads in groups and the wave as one subgroup as it runs them; without the
+    // store marks and counts, which bind what the checker's harness has not. Without the loads
+    // and buffers the runtime resolves on the GPU too: those read guest memory through the
+    // executor's page table and mirror, which the checker has not (lc2, 2026-12-08: the typed
+    // stores' formats read as zeros, the stores dropped). The check's record, ranges and pages
+    // come from its own layout.)
+    let mut spec = super::exec::cs_spec(prog, prog.spec.wave64, local, rsrc2, &[], false, false);
+    spec.write_marks = false;
+    spec.marks_held = false;
+    spec.touch_test = false;
+    spec.marks_part = false;
+    spec.mark_twice = false;
+    spec.marks_call = false;
+    spec.exec_counts = false;
+    spec.gpu_loads = 0;
+    spec.gpu_res = 0;
+    spec.pt_linear = false;
+    let _ = (w, record);
+    let Ok(layout) = rdna::translate::native::layout(&prog.insts, &prog.plan, &spec) else {
+        st.live_skipped += 1;
+        return;
+    };
+    let cw = Writer::new(&prog.plan, &spec, &layout);
+    let ranges = cw.buffer_ranges(user, addr, &mut Guest);
     // (The chosen programs' ranges up to `RANGE_MAX_CHOSEN`.)
     let max = if chosen { super::livecheck::RANGE_MAX_CHOSEN } else { super::livecheck::RANGE_MAX };
     if ranges.iter().any(|r| r.2 > max) {
@@ -2154,10 +2180,29 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
         st.live_skipped += 1;
         return;
     }
-    // What the record read, through a logging view (the same words again).
+    // (Every buffer the program addresses bound to a copy, or no check: an address left in the
+    // record would be a guest address on the checker's device.)
+    {
+        use rdna::analysis::ResKind;
+        if prog.plan.resources.iter().enumerate().any(|(i, r)| matches!(r.kind, ResKind::Buffer | ResKind::Global) && !ranges.iter().any(|&(x, _, _)| x == i)) {
+            if chosen {
+                crate::info!("native livecheck: program {:016x} left out: a buffer without a range", prog.hash);
+            }
+            st.live_skipped += 1;
+            return;
+        }
+    }
+    // The check's record, and what it read, through a logging view into a throwaway registry.
     let mut reads = Vec::new();
-    let mut scratch = vec![0u32; w.dwords()];
-    let _ = w.write(user, addr, &mut Logged(&mut reads), &mut *reg(), &mut scratch);
+    let mut rec = vec![0u32; cw.dwords()];
+    let mut ids = IdRegistry::default();
+    match cw.write(user, addr, &mut Logged(&mut reads), &mut ids, &mut rec) {
+        Ok(o) if o.unresolved == 0 => {}
+        _ => {
+            st.live_skipped += 1;
+            return;
+        }
+    }
     let mut pages = HashMap::new();
     for &(a, n) in reads.iter() {
         super::livecheck::copy_pages(&mut pages, a, n);
@@ -2165,22 +2210,9 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
     for &(_, a, n) in &ranges {
         super::livecheck::copy_pages(&mut pages, a, n);
     }
-    let rsrc2 = regs.get(Space::Sh, 0x213);
-    let local = [0x207, 0x208, 0x209].map(|r| (regs.get(Space::Sh, r) & 0xFFFF).max(1));
-    // (The spec the executor makes for the dispatch's general form, `exec::cs_spec`: the lean
-    // loads, the scalar loads in groups and the wave as one subgroup as it runs them; without the
-    // store marks and counts, which bind what the checker's harness has not.)
-    let mut spec = super::exec::cs_spec(prog, prog.spec.wave64, local, rsrc2, &[], false, false);
-    spec.write_marks = false;
-    spec.marks_held = false;
-    spec.touch_test = false;
-    spec.marks_part = false;
-    spec.mark_twice = false;
-    spec.marks_call = false;
-    spec.exec_counts = false;
     let inputs = ::native::check::LiveInputs {
         user: user.to_vec(),
-        record: record.to_vec(),
+        record: rec,
         pages,
         ranges,
         code_base: addr,
@@ -2190,7 +2222,7 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
         lds_bytes: ((rsrc2 >> 15) & 0x1FF) * 512,
         wave64: spec.wave64,
     };
-    let job = super::livecheck::Job { addr, hash: prog.hash, flip: st.flips, insts: &prog.insts, plan: &prog.plan, spec, layout: &prog.layout, inputs };
+    let job = super::livecheck::Job { addr, hash: prog.hash, flip: st.flips, insts: &prog.insts, plan: &prog.plan, spec, layout, inputs };
     if super::livecheck::submit(job) {
         st.live.insert(key, taken + 1);
         if let Some(e) = st.live_seen.get_mut(&prog.hash) {

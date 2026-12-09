@@ -131,6 +131,12 @@ pub fn paths() -> &'static dsconfig::paths::Paths {
 }
 
 /// This run's output directory (logs, captures).
+/// `<w>x<h>x<layers>` (control commands naming an image by its dimensions).
+fn dims_arg(a: &str) -> Option<(u32, u32, u32)> {
+    let v: Vec<u32> = a.split('x').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    (v.len() == 3).then(|| (v[0], v[1], v[2]))
+}
+
 pub fn run_dir() -> Option<&'static Path> {
     RUN_DIR.get().map(|p| p.as_path())
 }
@@ -1633,15 +1639,25 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "imgstat" => {
-                // Diagnosis: `imgstat <hex address>` logs value statistics of
-                // the cached images at that guest address.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        let lines = gpu::images::with(|im| im.stats_at(a));
-                        info!("control: imgstat {a:#x}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
+                // Diagnosis: `imgstat <hex address>|<w>x<h>x<layers>` logs value statistics of
+                // the cached images at that guest address or of those dimensions
+                // (DS_IMGSTAT_DUMP=1: their texels into the run's folder as well).
+                let arg = parts.next().unwrap_or("");
+                let bases = match dims_arg(arg) {
+                    Some((w, h, l)) => gpu::images::with(|im| im.bases_with_dims(w, h, l)),
+                    None => u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok().into_iter().collect(),
+                };
+                match (!bases.is_empty()).then_some(bases) {
+                    Some(bases) => {
+                        for a in bases {
+                            let lines = gpu::images::with(|im| im.stats_at(a));
+                            info!("control: imgstat {a:#x}: {} image(s)
+    {}", lines.len(), lines.join("
+    "));
+                        }
                         Ok(())
                     }
-                    None => Err("usage: imgstat <hex address>".into()),
+                    None => Err("usage: imgstat <hex address>|<w>x<h>x<layers> (no image)".into()),
                 }
             }
             "tune" => {
@@ -1693,15 +1709,23 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 Ok(())
             }
             "clearimg" => {
-                // Diagnosis: `clearimg <hex address>` zero-fills the cached
-                // images at that guest address.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        let n = gpu::images::with(|im| im.clear_at(a));
-                        info!("control: cleared {n} image(s) at {a:#x}");
-                        Ok(())
+                // Diagnosis: `clearimg <hex address>|<w>x<h>x<layers>` zero-fills the cached
+                // images at that guest address or of those dimensions.
+                let arg = parts.next().unwrap_or("");
+                if let Some((w, h, l)) = dims_arg(arg) {
+                    let bases = gpu::images::with(|im| im.bases_with_dims(w, h, l));
+                    let n: usize = bases.iter().map(|&a| gpu::images::with(|im| im.clear_at(a))).sum();
+                    info!("control: cleared {n} image(s) of {w}x{h}x{l} at {bases:x?}");
+                    Ok(())
+                } else {
+                    match u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok() {
+                        Some(a) => {
+                            let n = gpu::images::with(|im| im.clear_at(a));
+                            info!("control: cleared {n} image(s) at {a:#x}");
+                            Ok(())
+                        }
+                        None => Err("usage: clearimg <hex address>|<w>x<h>x<layers>".into()),
                     }
-                    None => Err("usage: clearimg <hex address>".into()),
                 }
             }
             "vmas" => {

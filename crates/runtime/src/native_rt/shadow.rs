@@ -1095,6 +1095,15 @@ fn rec_thread(worker: usize) {
         if flip {
             stamp_flips(&mut chunk, 1);
         }
+        if !ps.cost.is_empty() {
+            let mut g = REC_COST.lock();
+            let m = g.get_or_insert_with(HashMap::new);
+            for (k, c) in ps.cost.drain() {
+                for (e, x) in m.entry(k).or_default().iter_mut().zip(c) {
+                    *e += x;
+                }
+            }
+        }
         REC_THREAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let _ = pre_chunks().0.lock().send((n, s, chunk, last));
     }
@@ -1218,10 +1227,69 @@ fn rec_fill(ps: &mut PreState, s: &mut PreStage) {
     }
     let PreStage::Todo { kind, prog, w, addr, nuser, user } = std::mem::replace(s, PreStage::Missing { kind: 0, addr: 0 }) else { unreachable!() };
     super::exec::slow_spin(&super::exec::AB_SLOW_REC, 1);
-    *s = match pre_record_rec(ps, prog, w, kind, addr, user) {
+    let cost = rec_cost_on();
+    let t0 = super::exec::Tick::now();
+    let prev = if cost { ps.last[(kind as usize).min(3)].clone() } else { None };
+    let r = pre_record_rec(ps, prog, w, kind, addr, user);
+    if cost {
+        let ns = t0.elapsed().as_nanos() as u64;
+        let c = match &r {
+            Ok(p) if prev.as_ref().is_some_and(|q| std::sync::Arc::ptr_eq(p, q)) => 0,
+            Ok(p) if p.member.is_some() => 1,
+            Ok(_) => 2,
+            Err(_) => 3,
+        };
+        let e = ps.cost.entry((prog.hash, kind)).or_default();
+        e[2 * c] += 1;
+        e[2 * c + 1] += ns;
+    }
+    *s = match r {
         Ok(rec) => PreStage::Done { kind, prog, w, addr, rec },
         Err(user) => PreStage::Raw { kind, addr, nuser, user },
     };
+}
+
+/// `DS_NATIVE_REC_COST=1` (diagnosis): the records' workers' time by program and stage kind
+/// (`rec_fill`), each record reused as the last of its kind, a run's member, whole or refused;
+/// reported with the item runs (`exec::item_runs_report`'s caller).
+pub(super) fn rec_cost_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_REC_COST").ok().as_deref() == Some("1"))
+}
+
+/// `rec_cost_on`'s counts by (program, stage kind): each class's records and nanoseconds; the
+/// workers' chunk time at the last report.
+static REC_COST: parking_lot::Mutex<Option<HashMap<(u64, u8), [u64; 8]>>> = parking_lot::Mutex::new(None);
+static REC_COST_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `rec_cost_on`'s report: a flip's records and time by stage kind, then the costliest programs.
+pub(super) fn rec_cost_report(fl: f64) {
+    use std::sync::atomic::Ordering;
+    if !rec_cost_on() {
+        return;
+    }
+    let Some(m) = REC_COST.lock().take() else { return };
+    let busy = REC_THREAD_NS.load(Ordering::Relaxed);
+    let busy = busy.saturating_sub(REC_COST_BUSY.swap(busy, Ordering::Relaxed)) as f64 / 1e6 / fl.max(1.0);
+    let mut v: Vec<((u64, u8), [u64; 8])> = m.into_iter().collect();
+    let mut by_kind = [[0u64; 8]; 4];
+    for (k, c) in &v {
+        for (b, x) in by_kind[(k.1 as usize).min(3)].iter_mut().zip(c) {
+            *b += x;
+        }
+    }
+    let ns = |c: &[u64; 8]| c[1] + c[3] + c[5] + c[7];
+    v.sort_by_key(|e| std::cmp::Reverse(ns(&e.1)));
+    let cls = |c: &[u64; 8]| -> String {
+        let f = |i: usize| if c[2 * i] == 0 { String::new() } else { format!(", {} {:.0} at {:.2} us", ["reused", "members", "whole", "refused"][i], c[2 * i] as f64 / fl, c[2 * i + 1] as f64 / 1e3 / c[2 * i] as f64) };
+        format!("{:.2} ms{}{}{}{}", ns(c) as f64 / 1e6 / fl, f(0), f(1), f(2), f(3))
+    };
+    let all: u64 = by_kind.iter().map(ns).sum();
+    let kinds = ["dispatches", "pixel stages", "vertex stages", "other stages"];
+    let tot: Vec<String> = (0..4).filter(|&i| ns(&by_kind[i]) > 0).map(|i| format!("{} {}", kinds[i], cls(&by_kind[i]))).collect();
+    crate::info!("native shadow: the records' workers, a flip in the last {fl:.0} flips: busy {busy:.2} ms, their records {:.2} ms: {} (DS_NATIVE_REC_COST)", all as f64 / 1e6 / fl, tot.join("; "));
+    let top: Vec<String> = v.iter().take(16).map(|((h, k), c)| format!("{h:016x} {} {}", ["cs", "ps", "vs", "k3"][(*k as usize).min(3)], cls(c))).collect();
+    crate::info!("native shadow: the records' workers by program, the costliest: {}", top.join("; "));
 }
 
 /// A record: its program's address, user words, words, sources, outcome and image owners. The
@@ -3095,6 +3163,8 @@ struct PreState {
     /// made, and found unlike one made again (`check`).
     plan_memo: Option<(PlanKey, Result<std::sync::Arc<super::draws::PlanState>, &'static str>)>,
     plan_stats: [u64; 3],
+    /// `rec_cost_on`'s counts since this worker's last chunk.
+    cost: HashMap<(u64, u8), [u64; 8]>,
 }
 
 /// What a draw's state is made from (`plan_keep`): the register file and its context's version,

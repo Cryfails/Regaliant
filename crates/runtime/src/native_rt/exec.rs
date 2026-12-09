@@ -1759,6 +1759,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "slowwalk" => &AB_SLOW_WALK,
         "leanwalk" => &AB_LEAN_WALK,
         "takeruns" => &AB_TAKE_RUNS,
+        "wwtax" => &AB_WW_TAX,
         "skipprogs" => &AB_SKIP_PROGS,
         "slowgpu" => &::native::exec::AB_SLOW_GPU,
         "skiploads" => &AB_SKIP_LOADS,
@@ -1767,7 +1768,7 @@ pub fn set_switch(name: &str, on: bool) -> Result<(), String> {
         "depthcmp" => &AB_DEPTHCMP,
         "hold" => &AB_HOLD,
         "recpar" => &AB_REC_PAR,
-        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
+        _ => return Err(format!("no switch {name} (hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar)")),
     };
     v.store(on as u8, Ordering::Relaxed);
     SWITCH_GEN.fetch_add(1, Ordering::Relaxed);
@@ -3263,6 +3264,11 @@ fn look_census_on() -> bool {
 }
 static LOOK_BY_OWNER: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
 static LOOK_BY_OWNER_PREV: [[AtomicU64; 2]; 256] = [const { [const { AtomicU64::new(0) }; 2] }; 256];
+/// `look_census_on`, the look thread's windows by their last flip found written (`Looks::quiet`,
+/// with the armed windows on): found written in this flip already (windows, pages found), in the
+/// flip before (windows, pages), earlier or never (windows, pages); and at the last line.
+static LOOK_HEAT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static LOOK_HEAT_PREV: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// `look_census_on`'s line: the owners whose windows the look thread looked at most since the
 /// line before, a flip over `fl` flips.
@@ -3279,7 +3285,18 @@ fn look_census_line(fl: f64) -> String {
     v.sort_by_key(|x| std::cmp::Reverse(x.1));
     let all: u64 = v.iter().map(|x| x.1).sum();
     let parts: Vec<String> = v.iter().take(10).map(|&(o, w, p)| format!("{} {:.0} ({:.0} pages found)", names.get(&(o as u8)).cloned().unwrap_or_else(|| format!("owner {o}")), w as f64 / fl, p as f64 / fl)).collect();
-    format!("{:.0} windows a flip: {}", all as f64 / fl, parts.join(", "))
+    let h: Vec<f64> = (0..6)
+        .map(|i| {
+            let v = LOOK_HEAT[i].load(Ordering::Relaxed);
+            v.saturating_sub(LOOK_HEAT_PREV[i].swap(v, Ordering::Relaxed)) as f64 / fl
+        })
+        .collect();
+    format!(
+        "{:.0} windows a flip: {}; by their last flip found written: this flip already {:.0} ({:.0} pages found), the flip before {:.0} ({:.0}), earlier or never {:.0} ({:.0})",
+        all as f64 / fl,
+        parts.join(", "),
+        h[0], h[1], h[2], h[3], h[4], h[5]
+    )
 }
 
 /// How long the executor waits for a window's look under way on the look thread before it takes
@@ -3390,6 +3407,13 @@ fn look_run_ahead(l: &Looks, run: &[(u64, u64)], found: &mut Vec<u64>) {
                 let k = found.partition_point(|&p| p < q0);
                 let hit = k < found.len() && found[k] < q1;
                 let q = &l.quiet[(win - bw) as usize];
+                if look_census_on() {
+                    let prev = q.load(Ordering::Relaxed);
+                    let c = if prev != 0 && prev >= now { 0 } else if prev != 0 && prev + 1 >= now { 1 } else { 2 };
+                    let n = found.partition_point(|&p| p < q1) - k;
+                    LOOK_HEAT[2 * c].fetch_add(1, Ordering::Relaxed);
+                    LOOK_HEAT[2 * c + 1].fetch_add(n as u64, Ordering::Relaxed);
+                }
                 if hit || q.load(Ordering::Relaxed) == 0 {
                     q.store(now, Ordering::Relaxed);
                 }
@@ -3452,6 +3476,69 @@ pub(super) fn lean_walk() -> bool {
 /// instead of each range (~13 a command at window 2's spot, ~147,500 a flip, lw1 -182910).
 /// `DS_NATIVE_TAKE_RUNS=0` off.
 pub static AB_TAKE_RUNS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `native set wwtax 0|1` (diagnosis; `DS_NATIVE_WW_TAX=1` starts it): what the write watch's
+/// resets cost the process's other threads. A thread of its own writes `DS_NATIVE_WW_TAX_PAGES`
+/// (300) pages a ms of a 256 MiB region of its own under the write watch, and another asks about
+/// it 4 MiB at a time `DS_NATIVE_WW_TAX_RATE` (66,000) times a second, as the look thread asks
+/// about the title's memory: resetting what it finds while the switch is on, only asking while it
+/// is off (the same threads and calls, the resets alone apart). Outside the game six threads
+/// chasing pointers lost ~14% to such resets and ~3% to the asking alone (2026-12-09).
+pub static AB_WW_TAX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+fn ww_tax_start() {
+    use windows_sys::Win32::System::Memory::{GetWriteWatch, VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    if std::env::var("DS_NATIVE_WW_TAX").ok().as_deref() != Some("1") {
+        return;
+    }
+    let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+    let (per_ms, rate) = (v("DS_NATIVE_WW_TAX_PAGES", 300), v("DS_NATIVE_WW_TAX_RATE", 66_000).max(1));
+    const SIZE: usize = 256 << 20;
+    const WIN: usize = 4 << 20;
+    // (MEM_WRITE_WATCH, as `mem.rs` names it.)
+    let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE | 0x0020_0000, PAGE_READWRITE) } as usize;
+    if base == 0 {
+        crate::warn!("native exec: the write watch's tax: no region");
+        return;
+    }
+    let _ = std::thread::Builder::new().name("native-wwtax-w".into()).spawn(move || {
+        crate::thread::pin_native();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let pages = (SIZE / 4096) as u64;
+        loop {
+            let t = Instant::now();
+            for _ in 0..per_ms {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                unsafe { *((base + (x % pages) as usize * 4096) as *mut u8) = x as u8 };
+            }
+            while t.elapsed() < Duration::from_millis(1) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    });
+    let _ = std::thread::Builder::new().name("native-wwtax-l".into()).spawn(move || {
+        crate::thread::pin_native();
+        let mut addrs = vec![std::ptr::null_mut::<std::ffi::c_void>(); WIN / 4096];
+        let t0 = Instant::now();
+        let (mut done, mut win) = (0u64, 0usize);
+        loop {
+            let due = (t0.elapsed().as_secs_f64() * rate as f64) as u64;
+            if done >= due {
+                std::hint::spin_loop();
+                continue;
+            }
+            let flag = (AB_WW_TAX.load(Ordering::Relaxed) == 1) as u32;
+            let mut count = addrs.len();
+            let mut gran = 0u32;
+            unsafe { GetWriteWatch(flag, (base + win * WIN) as _, WIN, addrs.as_mut_ptr(), &mut count, &mut gran) };
+            done += 1;
+            win = (win + 1) % (SIZE / WIN);
+        }
+    });
+    crate::info!("native exec: the write watch's tax: {per_ms} pages a ms written, {rate} looks a second (DS_NATIVE_WW_TAX; `native set wwtax 0` asks without resetting)");
+}
 
 #[inline]
 pub(super) fn take_runs_on() -> bool {
@@ -3661,7 +3748,21 @@ pub(super) fn slow_spin(s: &std::sync::atomic::AtomicU8, k: usize) {
         let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         [v("DS_NATIVE_SLOW_EXEC_NS", 250), v("DS_NATIVE_SLOW_REC_NS", 300), v("DS_NATIVE_SLOW_WALK_NS", 300)]
     })[k.min(2)];
+    // (`DS_NATIVE_SLOW_BUSY=1`: the time spent in a chain of multiplies instead of the pause
+    // instruction, which leaves an SMT sibling the core: added work, not only added latency.)
+    static BUSY: OnceLock<bool> = OnceLock::new();
+    let busy = *BUSY.get_or_init(|| std::env::var("DS_NATIVE_SLOW_BUSY").ok().as_deref() == Some("1"));
     let t = Instant::now();
+    if busy {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        while (t.elapsed().as_nanos() as u64) < ns {
+            for _ in 0..16 {
+                x = x.wrapping_mul(0x2545_F491_4F6C_DD1D).rotate_left(7);
+            }
+            std::hint::black_box(x);
+        }
+        return;
+    }
     while (t.elapsed().as_nanos() as u64) < ns {
         std::hint::spin_loop();
     }
@@ -13973,6 +14074,7 @@ impl Run {
             if super::shadow::item_runs() > 0 {
                 item_runs_report(fl);
             }
+            super::shadow::rec_cost_report(fl);
             if loads_by_prog_on() && !self.stats.loads_by_prog.is_empty() {
                 let mut v: Vec<(u64, [u64; 6])> = self.stats.loads_by_prog.drain().collect();
                 let all: u64 = v.iter().map(|e| e.1[5]).sum();
@@ -21319,6 +21421,7 @@ fn native_log(s: &str) {
 
 fn run(rx: Receiver<Msg>) {
     let _ = ::native::gpu::LOG.set(native_log);
+    ww_tax_start();
     // The native device only after the translated renderer's (livecheck.rs); on its own there is
     // none (NATIVE-DESIGN.md 7o).
     let t0 = Instant::now();

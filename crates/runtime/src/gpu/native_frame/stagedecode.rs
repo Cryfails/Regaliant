@@ -1633,6 +1633,10 @@ impl NativeStages {
             match res.kind {
                 ResKind::Buffer => {
                     let v = Vsharp::decode(&w);
+                    // A V# whose TYPE is not 0 (RDNA2 ISA 8.1.8, Table 37 "Value == 0 for buffer") or that has a bit set no source lists (word 3 bits 20:19
+                    // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
+                    // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
+                    super::fmtbuf::v_sharp_fields(&v).map_err(failed)?;
                     specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                     resources.push(Resolved::Buffer(v));
                 }
@@ -2578,6 +2582,61 @@ mod tests {
         // The reader loads through the pointer in user words 0 and 1 (s8, s9 of the NGG stage): the CPU needs them, not word 5.
         assert!(plain.uses_user_word(0) && plain.uses_user_word(1) && !plain.uses_user_word(5));
         assert!(lane.pixel_stage(&regs, &mem).unwrap().is_none());
+    }
+
+    /// Rows desc-0155 and desc-0157 (RDNA2 ISA 8.1.8, Table 37): a V# with TYPE (word 3 bits 31:30) other than 0, or a bit among word 3 bits 20:19 and 25
+    /// that no source lists, is refused by name for every buffer the stage reads (this one is read by an untyped `buffer_load_dword`), in a draw and
+    /// in a dispatch; the listed fields that change nothing (RESOURCE_LEVEL bit 24, LLC_NOALLOC bits 27:26, CACHE_SWIZZLE word 1 bit 30) decode as before.
+    #[test]
+    fn a_v_sharp_with_a_type_or_an_unlisted_bit_is_refused_for_every_buffer_a_stage_reads() {
+        const COMPUTE: [u32; 9] = [0xf4080100, 0xfa000000, 0xf4000080, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040202, END_PGM];
+        let registry = Arc::new(registered());
+        let draw = draw_regs(TABLE);
+        let mut dispatch = Regs::new();
+        dispatch.sh[compute::REG_PGM_LO as usize] = (PROGRAM >> 8) as u32;
+        dispatch.sh[compute::REG_RSRC2 as usize] = 2 << 1;
+        dispatch.sh[compute::REG_USER_DATA as usize] = TABLE as u32;
+        dispatch.sh[compute::REG_USER_DATA as usize + 1] = (TABLE >> 32) as u32;
+        let cases: [(u32, Option<&str>); 12] = [
+            (0, None),
+            (1 << 30, Some("buffer_type_not_buffer")),
+            (2 << 30, Some("buffer_type_not_buffer")),
+            (3 << 30, Some("buffer_type_not_buffer")),
+            (1 << 19, Some("buffer_words_unmapped")),
+            (1 << 20, Some("buffer_words_unmapped")),
+            (1 << 25, Some("buffer_words_unmapped")),
+            (3 << 30 | 1 << 25, Some("buffer_type_not_buffer")),
+            (1 << 24, None),
+            (3 << 26, None),
+            (1 << 24 | 3 << 26, None),
+            (0, None),
+        ];
+        for (extra, want) in cases {
+            let mem = Mem::new(false);
+            let mut w = vsharp(BUFFER, 64);
+            w[3] |= extra;
+            mem.put(TABLE, &w);
+            // The draw (the vertex stage of the reader).
+            assert_eq!(decode(&mut lane(&registry), &mem, &draw).err(), want, "draw, word 3 | {extra:#x}");
+            if want.is_none() {
+                let s = decode(&mut lane(&registry), &mem, &draw).unwrap();
+                assert!(matches!(s.resources.as_slice(), [Resolved::Buffer(v)] if v.base == BUFFER && v.num_records == 64 && v.raw[3] == w[3]), "word 3 | {extra:#x}");
+            }
+            // The dispatch (the same table through the compute stage's user data).
+            mem.put(PROGRAM, &COMPUTE);
+            let sm = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
+            let got = lane(&registry).dispatch_stage(&dispatch, &sm);
+            assert_eq!(got.as_ref().err().map(|e| e.detail), want, "dispatch, word 3 | {extra:#x}");
+            if want.is_none() {
+                assert!(matches!(got.unwrap().resources.as_slice(), [Resolved::Buffer(v)] if v.base == BUFFER && v.raw[3] == w[3]), "word 3 | {extra:#x}");
+            }
+        }
+        // CACHE_SWIZZLE (word 1 bit 30) alone is read and ignored too.
+        let mem = Mem::new(false);
+        let mut w = vsharp(BUFFER, 64);
+        w[1] |= 1 << 30;
+        mem.put(TABLE, &w);
+        assert!(decode(&mut lane(&registry), &mem, &draw).is_ok());
     }
 
     /// A dispatch's program and descriptors are decoded natively too (no translation, no device): the same table the draw reads,

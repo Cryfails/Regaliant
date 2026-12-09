@@ -113,7 +113,8 @@ impl Vsharp {
     /// table (RDNA2 ISA 8.1.8, Table 37, PDF p.73): TYPE nonzero (bits 127:126, "Value == 0 for buffer") is not a buffer; and bits
     /// 116:115 and 121 (word 3 bits 20:19 and 25) are listed by neither Table 37 (it has rows at 114:108, 118:117, 119, 120 and 125:124)
     /// nor Mesa `gfx10-rsrc.json` (`SQ_BUF_RSRC_WORD3` and `_gfx103`: 11:0, 18:12, 22:21, 23, 24, 26:27 gfx10.3, 28:29, 30:31), so a bit
-    /// there has no meaning to read. Cost: two mask tests per V# a typed access reads (`fmtbuf::v_sharp_fields`).
+    /// there has no meaning to read. Cost: two mask tests per V# a stage reads, once at its preparation (`stagedecode` `resolve`, through
+    /// `fmtbuf::v_sharp_fields`), and the same two in the resolver kernel for a V# a shader wrote.
     pub fn unmapped_field(&self) -> Option<&'static str> {
         if self.descriptor_type() != 0 {
             Some(V_TYPE_NOT_BUFFER)

@@ -1767,7 +1767,7 @@ fn r12_dma_data_selectors_and_hints() {
     let rig = run(0, 16 | 1 << 26);
     assert_eq!(rig.host.get(dst), 0, "{:?}", named_skips(&rig));
     let mut rig = Rig::new();
-    rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xF00 / 4 * 0 + 0xC1, 9]), pkt(op::DMA_DATA, &[0, 0x30F04, 0, lo(dst), hi(dst), 4 | 1 << 26])]));
+    rig.run(&cat(&[pkt(op::SET_UCONFIG_REG, &[0xC1, 9]), pkt(op::DMA_DATA, &[0, 0x30F04, 0, lo(dst), hi(dst), 4 | 1 << 26])]));
     assert_eq!(rig.host.get(dst), 0);
     assert_eq!(rig.skip(name::OCCLUSION_COUNTER_NOT_MEASURED), 1);
 }
@@ -1986,4 +1986,47 @@ fn r12_the_index_fields_of_the_register_packets() {
             assert_eq!(rig.skip(name::REG_INDEX_UNMODELLED), 1);
         }
     }
+}
+
+/// Rows fix-8, fix-9, fix-10, fix-34 (the walk's reads of the CPU's memory): a REWIND whose valid bit never comes ends the walk by name when the wait
+/// budget is spent (here zero), one already valid goes on; a COND_EXEC, a private BRANCH and a WAIT_REG_MEM on an address that is not mapped are named
+/// and the walk goes on without skipping or jumping; with the address mapped the same packets name nothing.
+#[test]
+fn r12_the_walks_reads_of_unmapped_memory_and_a_rewind_that_never_turns_valid_are_named() {
+    let mut rig = Rig::new();
+    rig.run(&cat(&[pkt(op::REWIND, &[0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(rig.reader.stops, vec![name::STOP_REWIND_NEVER_VALID]);
+    assert_eq!(rig.counts().draws, 0, "the walk ends at the rewind");
+    let mut ok = Rig::new();
+    ok.run(&cat(&[pkt(op::REWIND, &[1 << 31]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert!(ok.reader.stops.is_empty() && ok.reader.skips.is_empty());
+    assert_eq!(ok.counts().draws, 1);
+
+    let nowhere = BASE + 0x40_0000;
+    let mut rig = Rig::new();
+    rig.host.set_limits(u64::MAX, nowhere);
+    rig.run(&cat(&[
+        pkt(op::COND_EXEC, &[lo(nowhere), hi(nowhere), 0, 3]),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        private(pop::BRANCH, &[0, lo(nowhere), hi(nowhere), !0, !0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        wait_eq(nowhere, 1),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+    ]));
+    assert_eq!(rig.counts().draws, 2, "nothing is skipped after the unreadable COND_EXEC");
+    assert_eq!(rig.skip(name::COND_EXEC_UNREADABLE), 1);
+    assert_eq!(rig.skip(name::BRANCH_CONDITION_UNREADABLE), 1);
+    assert_eq!(rig.skip(name::WAIT_LABEL_UNREADABLE), 1);
+    assert!(rig.reader.stops.is_empty(), "{:?}", rig.reader.stops);
+
+    let word = BASE + 0x8_0000;
+    let mut rig = Rig::new();
+    rig.host.put(word, &[1, 0]);
+    rig.run(&cat(&[
+        pkt(op::COND_EXEC, &[lo(word), hi(word), 0, 3]),
+        pkt(op::DRAW_INDEX_AUTO, &[3, 0]),
+        private(pop::BRANCH, &[0, lo(word), hi(word), !0, !0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        wait_eq(word, 1),
+    ]));
+    assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
+    assert_eq!(rig.counts().draws, 1);
 }

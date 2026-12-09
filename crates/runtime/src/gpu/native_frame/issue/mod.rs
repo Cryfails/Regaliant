@@ -307,9 +307,9 @@ impl Session {
             w.rec.submit_wait().map_err(|e| format!("final submit: {e}"))?;
             w.holes_after_fence();
         }
-        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at) = {
+        let (holes, also, draws, dispatches, submits, barriers, carry, unrun, fills, tainted_at, refused_at, noted) = {
             let w = sh.world();
-            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone())
+            (w.holes.0.clone(), w.holes.1.clone(), w.draws.clone(), w.dispatches.clone(), w.rec.submits, w.rec.buffer_barriers(), w.images.carry_note(), w.unrun.clone(), w.images.fill_notes(), w.tainted_at.clone(), w.refused_at.clone(), w.images.census_names())
         };
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         // The frame's work is complete on the card (the final submit waited on its fence): the replay's image dump.
@@ -404,7 +404,10 @@ impl Session {
         let holes_png = display.map(|d| crate::gpu::png::encode(d.width, d.height, &offscreen::holes_picture(d.width, d.height, d.address, &areas)));
         let native_png = display.zip(picture).map(|(d, rgba)| crate::gpu::png::encode(d.width, d.height, &rgba));
         crate::info!("NFRAME SUBMITS_PER_FRAME frame={frame} vk_submits={} submits_per_frame={}", submits - submits_before, submits - submits_before);
-        let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), counts.iter().map(|(n, c)| format!("{n} {c}")).collect::<Vec<_>>().join(", "), draws.total(), dispatches.total());
+        // Counts by name that are not holes (the images store's `census_names`, only when the census tool asked): after the holes in the same list,
+        // so the cycle's census table carries them by name; `holes.len()` does not include them.
+        let named: Vec<String> = counts.iter().map(|(n, c)| format!("{n} {c}")).chain(noted.iter().map(|(n, c)| format!("{n} {c}"))).collect();
+        let summary = format!("native issue: {} holes ({}), {} draws and {} dispatches", holes.len(), named.join(", "), draws.total(), dispatches.total());
         // The display pixels that depend on tainted or refused work: a buffer no recorded command wrote is all of them.
         let taint_map = display.map(|d| if display_written { unrun.taint.map(d.address, d.width, d.height) } else { vec![1u8; d.width as usize * d.height as usize] });
         Ok(IssueRun { holes, holes_txt: txt, native_png, holes_png, summary, draws, dispatches, taint_map, display_written, dumped })

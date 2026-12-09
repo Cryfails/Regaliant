@@ -87,6 +87,11 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Tests that read or clear the global counts take this for writing, tests that only look things up for reading, so a
+/// count a test asserts is not moved by another test running beside it.
+#[cfg(test)]
+pub(crate) static TEST_COUNTERS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
 /// Clears the counts (`profile reset`).
 pub fn reset_stats() {
     for c in [&MISSES, &WAITS, &WAIT_NS] {

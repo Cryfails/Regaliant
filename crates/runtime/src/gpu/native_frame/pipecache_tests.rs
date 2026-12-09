@@ -30,6 +30,7 @@ fn same(a: &Answer<u64>, b: &Answer<u64>) -> bool {
 
 #[test]
 fn a_hit_returns_the_same_arc_without_taking_the_map_lock() {
+    let _g = TEST_COUNTERS.read();
     let map = Arc::new(Map::new());
     let (to_main, from_thread) = mpsc::channel();
     let (to_thread, from_main) = mpsc::channel::<()>();
@@ -57,6 +58,7 @@ fn a_hit_returns_the_same_arc_without_taking_the_map_lock() {
 
 #[test]
 fn a_miss_fills_the_slot_and_the_store_is_asked_once() {
+    let _g = TEST_COUNTERS.read();
     let map = Map::new();
     let tl = local();
     let k = key(12);
@@ -88,6 +90,7 @@ fn colliding_pair() -> (PipeKey, PipeKey) {
 
 #[test]
 fn two_keys_of_one_slot_give_the_right_program_each_time() {
+    let _g = TEST_COUNTERS.read();
     let (a, b) = colliding_pair();
     assert_eq!(a.slot(), b.slot());
     let map = Map::new();
@@ -115,6 +118,7 @@ fn two_keys_of_one_slot_give_the_right_program_each_time() {
 
 #[test]
 fn a_refusal_is_cached_and_returns_its_name_with_no_second_ask() {
+    let _g = TEST_COUNTERS.read();
     let map = Map::new();
     let tl = local();
     for name in ["store_miss", "pixel_input_control", "recipe_unsupported_mode:clause"] {
@@ -135,6 +139,7 @@ fn a_refusal_is_cached_and_returns_its_name_with_no_second_ask() {
 
 #[test]
 fn a_generation_bump_drops_every_slot_and_the_map() {
+    let _g = TEST_COUNTERS.read();
     let map = Map::new();
     let tl = local();
     let keys: Vec<PipeKey> = (100..160).map(key).collect();
@@ -162,6 +167,7 @@ fn a_generation_bump_drops_every_slot_and_the_map() {
 
 #[test]
 fn a_bump_while_the_answer_is_made_leaves_no_entry_behind() {
+    let _g = TEST_COUNTERS.read();
     let map = Map::new();
     let tl = local();
     let k = key(33);
@@ -176,6 +182,7 @@ fn a_bump_while_the_answer_is_made_leaves_no_entry_behind() {
 
 #[test]
 fn another_store_never_answers_from_this_stores_slots() {
+    let _g = TEST_COUNTERS.read();
     let (a, b) = (Map::new(), Map::new());
     assert_ne!(a.generation(), b.generation());
     let tl = local();
@@ -188,6 +195,7 @@ fn another_store_never_answers_from_this_stores_slots() {
 
 #[test]
 fn a_miss_that_waits_for_the_lock_is_counted_and_a_hit_is_not() {
+    let _g = TEST_COUNTERS.write();
     let map = Arc::new(Map::new());
     let tl = local();
     let k = key(21);
@@ -217,6 +225,7 @@ fn a_miss_that_waits_for_the_lock_is_counted_and_a_hit_is_not() {
 /// Every value of each field of the key makes a key of its own: a pair that differs in one field only never shares an answer.
 #[test]
 fn keys_differing_in_one_field_never_share_an_answer() {
+    let _g = TEST_COUNTERS.read();
     let base = PipeKey { vertex: 1, pixel: Some(2), instance_slot: Some(3), key: Some(4), rt: Some(Ok(5)) };
     let variants = [
         PipeKey { vertex: 2, ..base },
@@ -254,6 +263,7 @@ fn keys_differing_in_one_field_never_share_an_answer() {
 
 #[test]
 fn the_slot_is_in_range_and_the_same_for_the_same_key() {
+    let _g = TEST_COUNTERS.read();
     for v in 0..2000u64 {
         let k = key(v);
         assert!(k.slot() < SLOTS);
@@ -268,6 +278,7 @@ fn the_slot_is_in_range_and_the_same_for_the_same_key() {
 /// (and the uncached store's), refusals included, and the store is asked at most once a key in all.
 #[test]
 fn ten_thousand_keys_over_four_threads_give_the_answers_of_the_map() {
+    let _g = TEST_COUNTERS.read();
     let map = Arc::new(Map::new());
     let asked = Arc::new(AtomicUsize::new(0));
     let keys: Arc<Vec<PipeKey>> = Arc::new(
@@ -328,6 +339,7 @@ fn ten_thousand_keys_over_four_threads_give_the_answers_of_the_map() {
 
 #[test]
 fn the_graphics_key_converts_field_for_field() {
+    let _g = TEST_COUNTERS.read();
     let g = GraphicsKey { vertex: 9, pixel: Some(8), instance_slot: Some(7), key: Some(6), rt: Some(Err("store_miss")) };
     let k = PipeKey::from(&g);
     assert_eq!((k.vertex, k.pixel, k.instance_slot, k.key, k.rt), (9, Some(8), Some(7), Some(6), Some(Err("store_miss"))));

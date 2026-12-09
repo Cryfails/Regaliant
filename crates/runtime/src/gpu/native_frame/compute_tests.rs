@@ -680,6 +680,9 @@ mod seam_consumer {
     use ash::vk::{self, Handle};
     use rdna::translate::{ImageDim, NumClass, ResSpec};
 
+    // The zero page of the address-mode reads: its place in the recorded stream (lane ex1fixedbufte).
+    mod fixedbuf_order;
+
     const MEM: u64 = 0x4_0000_0000;
     /// Reader: s_load_dwordx4 s[4:7], s[0:1], 0; s_load_dword s8, s[0:1], 0x10; buffer_load_dword v1, v0, s[4:7].
     const READER: [u32; 9] = [0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040208, 0xbf810000];

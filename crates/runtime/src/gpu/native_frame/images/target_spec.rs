@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "depthproof.rs"]
+pub(in crate::gpu::native_frame::images) mod depthproof;
+pub use depthproof::{DEPTH_BASE_UNPROVEN, DEPTH_RANGES_OVERLAP};
+
 pub(super) fn ctx_reg(regs: &Regs, addr: u32) -> u32 {
     regs.ctx.get(((addr - 0x28000) / 4) as usize).copied().unwrap_or(0)
 }
@@ -141,7 +145,7 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
     if slice_max < slice || mip != 0 || levels != 1 {
         return Err(name::TARGET_VIEW);
     }
-    Ok(TargetSpec {
+    let spec = TargetSpec {
         base,
         format,
         width: (size & 0x3FFF) + 1,
@@ -158,7 +162,12 @@ pub fn depth_target_spec(regs: &Regs) -> Result<TargetSpec, &'static str> {
         stencil_tiled: zinfo & (1 << 29) != 0 && sinfo & (1 << 29) == 0,
         // DB_STENCIL_INFO bits 8:4: the stencil plane's own swizzle mode (Mesa gfx103.json DB_STENCIL_INFO.SW_MODE).
         stencil_sw_mode: if sinfo & 1 != 0 { (sinfo >> 4) & 0x1F } else { 0 },
-    })
+    };
+    // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
+    // disjoint memory (`depthproof.rs`).
+    depthproof::bases_proven(&spec)?;
+    depthproof::planes_disjoint(&spec, htile_base(regs), ctx_reg(regs, 0x28ABC) & (1 << 18) != 0)?;
+    Ok(spec)
 }
 
 /// What the registers of a target say about its metadata (DCC or HTILE): where it is, how big it is, and what a clear of

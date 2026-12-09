@@ -17,6 +17,8 @@ use crate::gpu::native_pass::direct::part::{scissor_of, stencil_consumed, DsFact
 use crate::gpu::native_pass::tables;
 use ash::vk;
 
+mod reserved_bits;
+
 pub const MAX_COLOR: usize = 8;
 
 /// Refusal names of the target decode (stable: holes-<i>.txt is matched by them).
@@ -774,6 +776,7 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
     let colors = colors_of(regs, sel)?;
     let (depth, facts) = depth_of(regs)?;
     draw_fields(regs, &colors, &facts)?;
+    reserved_bits::check(regs, &colors, depth.as_ref())?;
     let mut t = Targets { colors, depth, attachless: None };
     match t.area() {
         Some((w, h)) => {
@@ -1998,11 +2001,11 @@ mod tests {
         set(&mut r, 0x28040, 0);
         set(&mut r, 0x28044, 0);
         assert!(decode(&r, all_sel(&r)).is_ok());
-        // View slices (row ctx-1000): bits 31:30 of CB_COLORn_VIEW are no field and change nothing; bit 24 is SLICE_MAX 2048 and refuses.
+        // View slices (row ctx-1000): bits 31:30 of CB_COLORn_VIEW are no field, so they are reserved bits (row L1-im1-0298: refused by the
+        // register's name, `reserved_bits.rs`); bit 24 is SLICE_MAX 2048 and refuses.
         let mut r = all_targets();
-        let want = decode(&r, all_sel(&r)).unwrap();
         set(&mut r, 0x28C6C, 3 << 30);
-        assert_eq!(decode(&r, all_sel(&r)), Ok(want));
+        assert_eq!(decode(&r, all_sel(&r)), Err("reserved_bits:CB_COLORn_VIEW"));
         set(&mut r, 0x28C6C, 1 << 24);
         assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_VIEW_SLICE_MAX_WIDE));
         // A SLICE_MAX bit above bit 23 is a slice of the colour view (13 bits), not the depth view's read-only flag.

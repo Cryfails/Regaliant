@@ -819,6 +819,9 @@ pub struct CsProgram {
     pub bindings: Vec<CsBinding>,
     /// COMPUTE_PGM_RSRC2 of the header (its user-SGPR count is bits 1 to 5).
     pub rsrc2: u32,
+    /// The module leaves its f32 denormals to the device (`spirv_code::denorm32_left`): the dispatch tells the image store the module it ran
+    /// by its handle, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
+    pub denorm32_left: bool,
 }
 
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
@@ -2092,6 +2095,9 @@ impl SeamCompute {
         };
         #[cfg(feature = "live5-timing")]
         super::live5time::mark(super::live5time::Part::DPlan);
+        if prog.denorm32_left {
+            cx.images.note_float_module(ash::vk::Handle::as_raw(prog.object.shader));
+        }
         let unknown = d.initiator & !INITIATOR_KNOWN;
         if unknown != 0 {
             return Err(Why { detail: Some(unknown), ..Why::new(refusal::INITIATOR_BITS_UNKNOWN) });

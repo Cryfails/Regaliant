@@ -24,6 +24,8 @@ pub(crate) mod detile;
 pub(crate) mod dccextent;
 pub mod bindless;
 pub mod census;
+#[cfg(test)]
+mod cmdscan;
 pub mod draw;
 pub mod fmtbuf;
 pub mod vtxin;

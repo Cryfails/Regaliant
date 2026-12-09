@@ -964,6 +964,9 @@ pub(crate) struct Facts {
     pub spirv_hash: u64,
     /// The dyn_buffers form (`Spec::addresses`): the program reads its buffers by device address.
     pub addresses: bool,
+    /// The module's f32 denormals are the device's (`spirv_code::denorm32_left` of the program's own float mode against what the device
+    /// reports it offers; the store's key holds those offers).
+    pub denorm32_left: bool,
 }
 
 impl Facts {
@@ -1035,6 +1038,7 @@ impl ComputeIndex {
             spec: program.cs.spec.clone(),
             spirv_hash: program.cs.spirv_hash,
             addresses: spec.addresses,
+            denorm32_left: spec.float_mode.is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &crate::gpu::vk::float_facts())),
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -1134,7 +1138,7 @@ impl ComputeIndex {
 impl ComputeIndex {
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2 })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, denorm32_left: facts.denorm32_left })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {

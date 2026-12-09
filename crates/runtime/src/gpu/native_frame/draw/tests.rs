@@ -458,6 +458,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         storage_images: Vec::new(),
         compare_samplers: Vec::new(),
         ps_early_tests: false,
+        denorm32_left: [false; 2],
         push: true,
         mrt: [None; 8],
         objects: None,
@@ -1604,6 +1605,11 @@ fn regs_with_depth(color: u64, dctl: u32, stencil: bool) -> Regs {
     set(&mut r, 0x28068, (DEPTH_BASE >> 40) as u32);
     set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
     set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+    // The write bases are the read bases (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE and their HI words; `targets::decode`).
+    set(&mut r, 0x28050, (DEPTH_BASE >> 8) as u32);
+    set(&mut r, 0x28070, (DEPTH_BASE >> 40) as u32);
+    set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
+    set(&mut r, 0x28074, (0x1102790000u64 >> 40) as u32);
     set(&mut r, 0x28430, 0x00FF_00FF);
     set(&mut r, 0x28434, 0x00FF_00FF);
     set(&mut r, 0x2842C, 0x11);
@@ -1928,6 +1934,8 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x2801C, (511 << 16) | 1023);
     set(&mut regs, 0x28048, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
+    set(&mut regs, 0x28050, (0x1102590000u64 >> 8) as u32);
+    set(&mut regs, 0x28070, (0x1102590000u64 >> 40) as u32);
     set(&mut regs, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
@@ -3255,6 +3263,8 @@ fn depth_regs(base: u64, stencil: bool) -> Regs {
     set(&mut r, 0x2801C, ((2160 - 1) << 16) | (3840 - 1));
     set(&mut r, 0x28048, (base >> 8) as u32);
     set(&mut r, 0x28068, (base >> 40) as u32);
+    set(&mut r, 0x28050, (base >> 8) as u32);
+    set(&mut r, 0x28070, (base >> 40) as u32);
     r
 }
 

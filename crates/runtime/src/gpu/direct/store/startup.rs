@@ -395,6 +395,10 @@ pub(in crate::gpu) struct GraphicsEntry {
     /// The pixel stage was built with the early depth and stencil tests (`Spec::early_tests`, from the game's own
     /// DEPTH_BEFORE_SHADER bit); false without a pixel stage.
     pub ps_early_tests: bool,
+    /// Whether each stage's module (vertex, pixel) leaves its f32 denormals to the device: the stage's own float mode against what the
+    /// device reports it offers (`spirv_code::denorm32_left`; the device's offers are in the store's key, so the answer is the one the
+    /// store was made for). False for a stage with no float mode and for a missing pixel stage.
+    pub denorm32_left: [bool; 2],
     pub vertex: Vec<StoredBinding>,
     pub pixel: Vec<StoredBinding>,
     /// The class of each slot the pixel stage exports (None: not exported), checked against the draw's targets.
@@ -709,6 +713,11 @@ impl NativeStore {
         GraphicsEntry {
             objects: ready.prepared,
             ps_early_tests: ready.ps_spec.as_ref().is_some_and(|spec| spec.early_tests),
+            denorm32_left: {
+                let d = crate::gpu::vk::float_facts();
+                let left = |spec: Option<&Spec>| spec.and_then(|s| s.float_mode).is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &d));
+                [left(Some(&ready.vs_spec)), left(ready.ps_spec.as_ref())]
+            },
             vertex: stage(ready.vs_recipe.rows(&self.recipes), &ready.vs_write_bits),
             pixel: ready.ps_recipe.map(|r| stage(r.rows(&self.recipes), &ready.ps_write_bits)).unwrap_or_default(),
             mrt: self.mrt_classes[usize::from(ready.handle)],

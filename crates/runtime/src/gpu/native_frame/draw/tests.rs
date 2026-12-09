@@ -3110,6 +3110,46 @@ fn an_earlier_overwrite_of_a_smaller_scissor_does_not_cover() {
 }
 
 #[test]
+fn only_a_proved_draw_adds_to_what_was_overwritten_and_an_indexed_one_adds_nothing() {
+    let base = 0x10d0980000;
+    // An indexed draw has no proof (a three index draw is not three vertices in order): nothing is recorded, so a later blend over
+    // the very rectangle it drew is a read of what nothing overwrote.
+    let mut r = indexed_rig();
+    r.imgs.start = vec![(base, "read_before_write")];
+    assert_eq!(r.offset2(&regs_with(base), 64, 0, 3), Verdict::Done);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.offset2(&regs, 64, 0, 3), Verdict::Skip(refusal::TARGET_READ));
+    assert_eq!(start_names(&r, base), ["read_before_write"]);
+    // A draw whose vertex stage the proof could not evaluate is the same.
+    let mut r = rig();
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    vs.cover = StageCover::Vertex(Err(coverproof::name::VS_LOAD));
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    r.imgs.start = vec![(base, "read_before_write")];
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    let mut regs = regs_with(base);
+    blend_on(&mut regs);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+    // A proved fullscreen draw covers the later blend, and a pixel stage that can kill does not.
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    r.imgs.start = vec![(base, "read_before_write")];
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.holes.0.is_empty());
+    let mut r = rig();
+    let (vs, mut ps, named) = textured(0x1000, 0x10_0100);
+    ps.as_mut().unwrap().cover = StageCover::Pixel(Err(coverproof::name::PS_EXEC));
+    *r.script.borrow_mut() = Some(Ok((vs, ps)));
+    r.store = Store(Ok(program(named, true)));
+    r.imgs.start = vec![(base, "read_before_write")];
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::TARGET_READ));
+}
+
+#[test]
 fn the_frame_start_clears_what_was_overwritten_and_named() {
     let base = 0x10d0980000;
     let mut r = rig();

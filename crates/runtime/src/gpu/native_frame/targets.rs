@@ -6,7 +6,7 @@
 //! themselves come from the seam's `ImageStore` (lane D); nothing here creates an image.
 //!
 //! Register addresses are the old core's, read from its draw path (`exec/draw.rs` `color_surface`, `depth_surface`,
-//! `gfx_key_ahead`): CB_COLORn_BASE 0x28C60 + 0x3C n, _INFO +0x10, _VIEW +0xC (SLICE_START bits 10:0 and 12:11, SLICE_MAX bits 23:13 and 31:30), _BASE_EXT 0x28E40 + 4 n, _ATTRIB2 0x28EC0 + 4 n
+//! `gfx_key_ahead`): CB_COLORn_BASE 0x28C60 + 0x3C n, _INFO +0x10, _VIEW +0xC (Mesa `gfx103.json` CB_COLOR0_VIEW: SLICE_START bits 12:0, SLICE_MAX bits 25:13), _BASE_EXT 0x28E40 + 4 n, _ATTRIB2 0x28EC0 + 4 n
 //! (width and height), _ATTRIB3 0x28EE0 + 4 n (swizzle mode); DB_Z_INFO 0x28040, DB_STENCIL_INFO 0x28044,
 //! DB_DEPTH_SIZE_XY 0x2801C, DB_Z_READ_BASE 0x28048 (+ HI 0x28068), DB_STENCIL_READ_BASE 0x2804C (+ HI 0x2806C).
 
@@ -44,6 +44,77 @@ pub mod refusal {
     pub const STENCIL_EXPORT_UNSUPPORTED: &str = "stencil_export_unsupported";
     /// A render target larger than 16384 or of no size.
     pub const TARGET_SIZE: &str = "target_size";
+    /// DB_RENDER_CONTROL (0x28000) has a bit outside 4 to 6 and 12 set on a draw that has an attachment (a copy, COPY_CENTROID,
+    /// COPY_SAMPLE, PS_INVOKE_DISABLE, or a clear with no depth or stencil plane bound): `ATTACHLESS_DB_RENDER_CONTROL`'s rule for a
+    /// draw that has one.
+    pub const DB_RENDER_CONTROL_UNSUPPORTED: &str = "db_render_control_unsupported";
+    /// DB_DEPTH_CONTROL ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) or DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) with a colour
+    /// slot written and a depth or stencil test that can fail: Vulkan writes colour only for a fragment that passed every test.
+    pub const DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED: &str = "depth_result_color_write_unsupported";
+    /// CB_COLOR_CONTROL.DEGAMMA_ENABLE (bit 3) with a colour slot written.
+    pub const CB_DEGAMMA_UNSUPPORTED: &str = "cb_degamma_unsupported";
+    /// A written depth or stencil plane whose write base (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE, with their HI words) is not its
+    /// read base: Vulkan has one image address for the read and the write of an attachment.
+    pub const DEPTH_WRITE_BASE_DIFFERS: &str = "depth_write_base_differs";
+    /// A bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12, DB_STENCIL_INFO bit 12).
+    pub const TARGET_PARTIALLY_RESIDENT: &str = "target_partially_resident";
+    /// A written slot whose CB_COLORn_INFO FAST_CLEAR (bit 13) or COMPRESSION (bit 14) is set, or whose CMASK or FMASK base is not
+    /// zero: surface contents that live partly in colour-clear and fragment-mask metadata the native image does not carry.
+    pub const TARGET_CMASK_FMASK_UNMODELED: &str = "target_cmask_fmask_unmodeled";
+    /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set.
+    pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
+    /// A written slot whose CB_COLORn_ATTRIB FORCE_DST_ALPHA_1 (bit 17) is set.
+    pub const TARGET_FORCE_DST_ALPHA_UNSUPPORTED: &str = "target_force_dst_alpha_unsupported";
+    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
+    pub const TARGET_RESOURCE_TYPE_UNMODELED: &str = "target_resource_type_unmodeled";
+    /// A written slot whose CB_COLORn_VIEW SLICE_MAX (bits 25:13, Mesa gfx103.json) names a layer of 2048 or more, or has a bit set
+    /// in 31:30 that the image rule's view-slice reader takes as a high bit of its own.
+    pub const TARGET_VIEW_SLICE_MAX_WIDE: &str = "target_view_slice_max_wide";
+    /// Variable rate shading state set: CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE, DB_HTILE_SURFACE.VRS_HTILE_ENCODING, or
+    /// DB_VRS_OVERRIDE_CNTL's combiner mode not PASSTHRU.
+    pub const VRS_UNSUPPORTED: &str = "vrs_unsupported";
+    /// CB_COVERAGE_OUT_CONTROL.COVERAGE_OUT_ENABLE with a colour slot written.
+    pub const COVERAGE_OUT_UNSUPPORTED: &str = "coverage_out_unsupported";
+    /// SX_PS_DOWNCONVERT names an export conversion (a value other than 0, NO_CONVERSION) for a written slot.
+    pub const SX_DOWNCONVERT_UNSUPPORTED: &str = "sx_downconvert_unsupported";
+    /// DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16).
+    pub const POPS_UNSUPPORTED: &str = "pops_unsupported";
+    /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23).
+    pub const POST_DEPTH_COVERAGE_UNSUPPORTED: &str = "post_depth_coverage_unsupported";
+    /// CB_COLORn_INFO.SIMPLE_FLOAT (bit 17) on a written slot: a colour-block mode the register database names and no text defines, no Vulkan form.
+    pub const TARGET_SIMPLE_FLOAT_UNMODELED: &str = "target_simple_float_unmodeled";
+    /// CB_COLORn_INFO.BLEND_OPT_DONT_RD_DST (22:20) or BLEND_OPT_DISCARD_PIXEL (25:23) with a value of 2 to 7 on a written slot: the
+    /// `BlendOpt` enum (`FORCE_OPT_ENABLE_IF_SRC_A_0` ...) forces the destination read or the pixel to be skipped for a source value; 0
+    /// (AUTO) and 1 (FORCE_OPT_DISABLE, the plain path) are the admitted values.
+    pub const TARGET_BLEND_OPT_FORCED: &str = "target_blend_opt_forced";
+    /// CB_COLORn_INFO.NBC_TILING (bit 31) on a written slot: a tiling variant of the surface, the layout the image rule reads from the swizzle mode.
+    pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
+    /// CB_COLORn_INFO.DCC_ENABLE with CB_COLORn_DCC_CONTROL.LOSSY_RGB_PRECISION or LOSSY_ALPHA_PRECISION not zero: lossy colour compression
+    /// changes the stored colours.
+    pub const TARGET_DCC_LOSSY_UNMODELED: &str = "target_dcc_lossy_unmodeled";
+    /// CB_COLORn_PITCH.TILE_MAX or CB_COLORn_SLICE.TILE_MAX not zero on a written slot: a pitch or slice the native image (width and height from
+    /// CB_COLORn_ATTRIB2, layout from the swizzle mode) does not take.
+    pub const TARGET_PITCH_SLICE_UNMODELED: &str = "target_pitch_slice_unmodeled";
+    /// SX_MRTn_BLEND_OPT not zero, or SX_BLEND_OPT_EPSILON's field for the slot not zero, on a written slot: the export unit is told which
+    /// components the blend may ignore, or treats values within an epsilon of 0 or 1 as exact.
+    pub const SX_BLEND_OPT_UNMODELED: &str = "sx_blend_opt_unmodeled";
+    /// CB_COLORn_INFO.BLEND_BYPASS (bit 16) on a written slot whose blend is enabled (CB_BLENDn_CONTROL.ENABLE, bit 30).
+    pub const TARGET_BLEND_BYPASS_WITH_BLEND: &str = "target_blend_bypass_with_blend";
+    /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) or DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written.
+    pub const TARGET_COLOR_KILL_UNMODELED: &str = "target_color_kill_unmodeled";
+    /// DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL (bit 9) or EXEC_IF_OVERLAPPED (bit 17), or DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER (bit 6): the
+    /// depth block is told to run the pixel stage for fragments it would skip, or to order the test against the shader.
+    pub const DB_SHADER_ORDER_UNMODELED: &str = "db_shader_order_unmodeled";
+    /// DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT value 3, EXPORT_RESERVED (0, 1 and 2 are the promises `ConservativeZExport` names).
+    pub const CONSERVATIVE_Z_EXPORT_RESERVED: &str = "conservative_z_export_reserved";
+    /// DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11) with DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0) set: alpha to mask is enabled and
+    /// disabled for the shader at once; the native alpha to coverage reads the enable alone.
+    pub const ALPHA_TO_MASK_DISABLE_WITH_ENABLE: &str = "alpha_to_mask_disable_with_enable";
+    /// DB_EQAA (0x28804) with a named field not zero: the sample configuration of an EQAA surface (anchor samples, iterated samples,
+    /// over-rasterization, coverage-to-mask sample counts).
+    pub const TARGET_EQAA_UNMODELED: &str = "target_eqaa_unmodeled";
+    /// DB_SRESULTS_COMPARE_STATE0 or 1 with ENABLE (bit 24) set while a depth or stencil plane is bound: a stencil-results compare.
+    pub const DB_SRESULTS_COMPARE_UNMODELED: &str = "db_sresults_compare_unmodeled";
 }
 
 /// Context register by byte address (0x28000..).
@@ -166,6 +237,165 @@ pub(in crate::gpu) fn ds_regs(regs: &Regs, depth_aspect: bool, stencil_aspect: b
     }
 }
 
+/// The fields of a written colour slot's registers that no native image can express, each refused by name (the rows of coverage
+/// round R6; `FIELDS` lists them with the others). One read of each of the slot's six registers; no allocation. The values are
+/// the register database's (Mesa `gfx103.json`, AMD's `gc_10_3_0_sh_mask.h` names), the consequence is Vulkan's: the native image is a
+/// plain single-sample image of `sw_mode`'s layout with no colour-clear or fragment-mask metadata (the DCC metadata is the image
+/// rule's, `images::target_spec`).
+fn slot_fields(regs: &Regs, n: u32) -> Result<(), &'static str> {
+    let info = ctx(regs, 0x28C70 + 0x3C * n);
+    if info & (1 << 7) != 0 {
+        return Err(refusal::TARGET_LINEAR_GENERAL_UNMODELED);
+    }
+    let attrib = ctx(regs, 0x28C74 + 0x3C * n);
+    // CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15): a sample or fragment count above one is MSAA or EQAA.
+    if attrib & ((7 << 12) | (3 << 15)) != 0 {
+        return Err(refusal::MSAA_UNSUPPORTED);
+    }
+    if attrib & (1 << 17) != 0 {
+        return Err(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED);
+    }
+    if info & (3 << 13) != 0
+        || ctx(regs, 0x28C7C + 0x3C * n) != 0
+        || ctx(regs, 0x28C84 + 0x3C * n) != 0
+        || ctx(regs, 0x28E60 + 4 * n) & 0xFF != 0
+        || ctx(regs, 0x28E80 + 4 * n) & 0xFF != 0
+    {
+        return Err(refusal::TARGET_CMASK_FMASK_UNMODELED);
+    }
+    let a3 = ctx(regs, 0x28EE0 + 4 * n);
+    if (a3 >> 24) & 3 == 3 {
+        return Err(refusal::TARGET_RESOURCE_TYPE_UNMODELED);
+    }
+    if a3 >> 31 != 0 {
+        return Err(refusal::VRS_UNSUPPORTED);
+    }
+    // CB_COLORn_VIEW (Mesa `gfx103.json`): SLICE_START bits 12:0, SLICE_MAX bits 25:13, MIP_LEVEL bits 29:26; bits 31:30 are no field and
+    // `images::color_view_slices` reads nothing from them. Vulkan, Image Creation Limits: "VkImageFormatProperties::maxArrayLayers is
+    // VkPhysicalDeviceLimits::maxImageArrayLayers", a device limit; a SLICE_MAX of 2048 or more (bits 25:24) is not a layer the native
+    // image is sized for (`images::color_target_spec` takes the slices the slots name), so it is refused by name.
+    if ctx(regs, 0x28C6C + 0x3C * n) & (3 << 24) != 0 {
+        return Err(refusal::TARGET_VIEW_SLICE_MAX_WIDE);
+    }
+    // The fields below name no Vulkan state and no source defines them on a written slot (rows of round R6b, `FIELDS`). Per written slot
+    // a dozen word reads and compares, all at state decode.
+    // CB_COLORn_INFO (Mesa `gfx103.json`): SIMPLE_FLOAT bit 17, BLEND_OPT_DONT_RD_DST 22:20 and BLEND_OPT_DISCARD_PIXEL 25:23 (enum BlendOpt:
+    // 0 FORCE_OPT_AUTO, 1 FORCE_OPT_DISABLE, 2 to 7 FORCE_OPT_ENABLE_IF_SRC_*), DCC_ENABLE 28, NBC_TILING 31.
+    if info & (1 << 17) != 0 {
+        return Err(refusal::TARGET_SIMPLE_FLOAT_UNMODELED);
+    }
+    if (info >> 20) & 7 >= 2 || (info >> 23) & 7 >= 2 {
+        return Err(refusal::TARGET_BLEND_OPT_FORCED);
+    }
+    if info >> 31 != 0 {
+        return Err(refusal::TARGET_NBC_TILING_UNMODELED);
+    }
+    // DCC_ENABLE with a lossy precision: CB_COLORn_DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10, LOSSY_ALPHA_PRECISION bits 17:14.
+    if info & (1 << 28) != 0 && ctx(regs, 0x28C78 + 0x3C * n) & (0xFF << 10) != 0 {
+        return Err(refusal::TARGET_DCC_LOSSY_UNMODELED);
+    }
+    // BLEND_BYPASS (bit 16) beside an enabled blend (CB_BLENDn_CONTROL.ENABLE, bit 30): with the blend off the bypass of the blender
+    // is the state the slot is already in.
+    if info & (1 << 16) != 0 && ctx(regs, 0x28780 + 4 * n) & (1 << 30) != 0 {
+        return Err(refusal::TARGET_BLEND_BYPASS_WITH_BLEND);
+    }
+    // CB_COLORn_PITCH.TILE_MAX bits 10:0 and CB_COLORn_SLICE.TILE_MAX bits 21:0.
+    if ctx(regs, 0x28C64 + 0x3C * n) & 0x7FF != 0 || ctx(regs, 0x28C68 + 0x3C * n) & 0x3F_FFFF != 0 {
+        return Err(refusal::TARGET_PITCH_SLICE_UNMODELED);
+    }
+    // SX_MRTn_BLEND_OPT: the six named option fields (bits 2:0, 6:4, 10:8, 18:16, 22:20, 26:24); SX_BLEND_OPT_EPSILON: slot n's nibble.
+    if ctx(regs, 0x28760 + 4 * n) & 0x0777_0777 != 0 || (ctx(regs, 0x28758) >> (4 * n)) & 0xF != 0 {
+        return Err(refusal::SX_BLEND_OPT_UNMODELED);
+    }
+    Ok(())
+}
+
+/// The state fields of a draw (not of one surface) that no native draw can express, refused by name once per draw: one read each of
+/// CB_COLOR_CONTROL, SX_PS_DOWNCONVERT, CB_COVERAGE_OUT_CONTROL, DB_DEPTH_CONTROL, DB_SHADER_CONTROL, DB_VRS_OVERRIDE_CNTL and, with a
+/// plane bound, DB_Z_INFO, DB_STENCIL_INFO and DB_HTILE_SURFACE. `colors` are the written slots, `facts` the depth decision.
+fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts) -> Result<(), &'static str> {
+    let any_color = colors.iter().any(Option::is_some);
+    if any_color {
+        if ctx(regs, 0x28808) & (1 << 3) != 0 {
+            return Err(refusal::CB_DEGAMMA_UNSUPPORTED);
+        }
+        if ctx(regs, 0x28428) & 1 != 0 {
+            return Err(refusal::COVERAGE_OUT_UNSUPPORTED);
+        }
+        let down = ctx(regs, 0x28754);
+        if down != 0 && colors.iter().flatten().any(|c| (down >> (4 * c.slot as u32)) & 0xF != 0) {
+            return Err(refusal::SX_DOWNCONVERT_UNSUPPORTED);
+        }
+        // A colour write that depends on the depth or stencil result. Vulkan, Fragment Operations: "If a fragment operation results in
+        // all bits of the coverage mask being 0, the fragment is discarded, and no further operations are performed", so a fragment
+        // that fails a test writes no colour and ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) has no form; the same holds for
+        // DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) turning a passed fragment's colour write off. Field names and bits: Mesa
+        // `gfx103.json` type DB_DEPTH_CONTROL.
+        if (facts.z_test || facts.s_test) && ctx(regs, 0x28800) >> 30 != 0 {
+            return Err(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED);
+        }
+    }
+    let shader = ctx(regs, 0x2880C);
+    if shader & (1 << 16) != 0 {
+        return Err(refusal::POPS_UNSUPPORTED);
+    }
+    if shader & (1 << 23) != 0 {
+        return Err(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED);
+    }
+    // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`): EXEC_ON_HIER_FAIL bit 9, EXEC_IF_OVERLAPPED bit 17, CONSERVATIVE_Z_EXPORT
+    // bits 14:13 (enum ConservativeZExport: 0 EXPORT_ANY_Z, 1 EXPORT_LESS_THAN_Z, 2 EXPORT_GREATER_THAN_Z, 3 EXPORT_RESERVED), ALPHA_TO_MASK_DISABLE
+    // bit 11; DB_RENDER_OVERRIDE bits 6 (FORCE_SHADER_Z_ORDER) and 10 (FORCE_COLOR_KILL), DB_RENDER_OVERRIDE2 bit 7 (DISABLE_COLOR_ON_VALIDATION).
+    // Values 1 and 2 of CONSERVATIVE_Z_EXPORT are a promise about the exported depth, as Vulkan's DepthLess and DepthGreater are: Vulkan,
+    // Fragment Operations: with those modes "the implementation may perform depth bounds test before fragment shading and perform an
+    // additional depth test immediately after that using the interpolated depth value", an extra test that leaves the result alone.
+    let (over, over2) = (ctx(regs, 0x2800C), ctx(regs, 0x28010));
+    if shader & ((1 << 9) | (1 << 17)) != 0 || over & (1 << 6) != 0 {
+        return Err(refusal::DB_SHADER_ORDER_UNMODELED);
+    }
+    if (shader >> 13) & 3 == 3 {
+        return Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED);
+    }
+    // Alpha to mask enabled (DB_ALPHA_TO_MASK bit 0) and disabled for the shader: the native alpha to coverage reads the enable alone.
+    // With the enable clear the disable bit has nothing to switch off.
+    if shader & (1 << 11) != 0 && ctx(regs, 0x28B70) & 1 != 0 {
+        return Err(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE);
+    }
+    if any_color && (over & (1 << 10) != 0 || over2 & (1 << 7) != 0) {
+        return Err(refusal::TARGET_COLOR_KILL_UNMODELED);
+    }
+    // DB_EQAA (0x28804): every named field (bits 2:0, 6:4, 10:8, 14:12, 16 to 21, 26:24, 27).
+    if (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) && ctx(regs, 0x28804) & 0x0F3F_7777 != 0 {
+        return Err(refusal::TARGET_EQAA_UNMODELED);
+    }
+    if ctx(regs, 0x28064) & 7 != 0 {
+        return Err(refusal::VRS_UNSUPPORTED);
+    }
+    let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
+    let (z_bound, s_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
+    if z_bound || s_bound {
+        // DB_Z_INFO NUM_SAMPLES (bits 3:2).
+        if z_bound && zinfo & (3 << 2) != 0 {
+            return Err(refusal::MSAA_UNSUPPORTED);
+        }
+        if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
+            return Err(refusal::TARGET_PARTIALLY_RESIDENT);
+        }
+        if ctx(regs, 0x28ABC) & (3 << 19) != 0 {
+            return Err(refusal::VRS_UNSUPPORTED);
+        }
+        // DB_SRESULTS_COMPARE_STATE0 and 1, ENABLE bit 24.
+        if (ctx(regs, 0x28AC0) | ctx(regs, 0x28AC4)) & (1 << 24) != 0 {
+            return Err(refusal::DB_SRESULTS_COMPARE_UNMODELED);
+        }
+        // A written plane is read at DB_*_READ_BASE and written at DB_*_WRITE_BASE; the native attachment has one address.
+        let word = |lo: u32, hi: u32| (ctx(regs, lo), ctx(regs, hi) & 0xFF);
+        if (facts.z_write && word(0x28050, 0x28070) != word(0x28048, 0x28068)) || (facts.s_write && word(0x28054, 0x28074) != word(0x2804C, 0x2806C)) {
+            return Err(refusal::DEPTH_WRITE_BASE_DIFFERS);
+        }
+    }
+    Ok(())
+}
+
 /// The colour slots a draw writes. `Ok(all None)`: colour is disabled (CB_COLOR_CONTROL.MODE 0) or no slot is
 /// written.
 fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_COLOR], &'static str> {
@@ -188,6 +418,7 @@ fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_
             continue;
         }
         let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+        slot_fields(regs, n)?;
         let a2 = ctx(regs, 0x28EC0 + 4 * n);
         let a3 = ctx(regs, 0x28EE0 + 4 * n);
         let (width, height) = (((a2 >> 14) & 0x3FFF) + 1, (a2 & 0x3FFF) + 1);
@@ -198,7 +429,7 @@ fn colors_of(regs: &Regs, sel: ColorSelect) -> Result<[Option<ColorTarget>; MAX_
             height,
             format,
             sw_mode: (a3 >> 14) & 0x1F,
-            slices: super::images::view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
+            slices: super::images::color_view_slices(ctx(regs, 0x28C6C + 0x3C * n)),
         });
     }
     // Two written slots on one surface and the same layers: the hole `color_slots_alias`. Slots on one base whose slice
@@ -338,11 +569,20 @@ pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, 
     }
     let colors = colors_of(regs, sel)?;
     let (depth, facts) = depth_of(regs)?;
+    draw_fields(regs, &colors, &facts)?;
     let mut t = Targets { colors, depth, attachless: None };
     match t.area() {
         Some((w, h)) => {
             if w == 0 || h == 0 || w > 16384 || h > 16384 {
                 return Err(refusal::TARGET_SIZE);
+            }
+            // DB_RENDER_CONTROL on a draw that has an attachment: bits 4 to 6 (see below) and DECOMPRESS_ENABLE (bit 12) pass; a clear
+            // of a bound plane was refused by name above (`DEPTH_CLEAR_UNSUPPORTED`). DECOMPRESS_ENABLE is an in-place decompress of the
+            // depth surface's HTILE (radeonsi `si_blit_decompress_zs_planes_in_place`, RADV `radv_expand_depth_stencil`, cited at
+            // `draw::inert`): a native depth image has no HTILE, so on a draw that has an attachment it has nothing to apply and the
+            // word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13) have no such source and refuse.
+            if ctx(regs, 0x28000) & !0x1070 != 0 {
+                return Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED);
             }
         }
         // (One sample: the MSAA refusal above is the only sample count a draw has, so the instance's is one.)
@@ -437,6 +677,409 @@ pub fn attachment(view: Option<vk::ImageView>, layout: vk::ImageLayout) -> vk::R
         None => vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::null()),
     }
 }
+
+/// One row of coverage round R6: a field of a colour or depth target register, with what the decode does with its value.
+/// `count` instances `stride` bytes apart (CB_COLORn_*); the field is bits `lo..=hi`; `name` is the register database's name for it
+/// (Mesa `gfx103.json`, the register type of `reg`).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct Field { pub id: &'static str, pub reg: &'static str, pub name: &'static str, pub addr: u32, pub count: u32, pub stride: u32, pub lo: u8, pub hi: u8, pub disp: Disp }
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) enum Disp {
+    /// A decode reads the field and the value reaches a Vulkan word (the reader is named).
+    Applied(&'static str),
+    /// A value outside what the decode applies is refused by this name (a stopping refusal in `decode`).
+    Refused(&'static str),
+    /// The field is a hardware-only knob no Vulkan state has a form for, with the group's reason and source (`Why`); no decode reads it
+    /// and the draw does not depend on its value.
+    Inert(Why),
+    /// Named, not applied and not stopping, for the owner: the saves write a value that no primary source in the repository defines the
+    /// effect of on a drawn result. The key names the owner question (`owner_question`); a stopping refusal would fall draws the saves make.
+    Unsourced(&'static str),
+}
+
+/// Why a field is inert: the group of hardware-only knobs it belongs to. `reason` is what the knob does, `source` the text it rests on.
+/// A field's own reason is its Mesa name with its group's (`Field::why`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum Why {
+    CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, MetaAbsent, PrtGated, VrsGated, CoverageGated,
+    DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, MsaaGated, ResourceLevel, Legacy, FetchSize,
+}
+
+impl Why {
+    pub(in crate::gpu) fn reason(self) -> &'static str {
+        match self {
+            Why::CacheControl => "an L2 or GL2 cache policy (write policy, read policy, no-alloc, big page, L3 bypass): where the card keeps the data, never what the data is; Vulkan has no cache-policy state",
+            Why::Reserved => "a field the register database names RESERVED or FIELD_n: it defines no meaning, so no draw asks for anything with it",
+            Why::Occlusion => "which samples the occlusion (ZPASS) counters count: it reaches the counters the occlusion events write (rows sh-0699 to sh-0707, round R12), never a colour or depth value",
+            Why::DepthAccel => "forces or disables a depth-block accelerator or its tile state (HiZ, HiStencil, fast Z or stencil, tile summaries, z range, compression state, quad launch): the depth and stencil tests give the same fragments with an accelerator on or off, and Vulkan states no accelerator",
+            Why::HtileEncoding => "a parameter of the depth plane's HTILE or compression state (z range precision, express clear, iteration, decompress count, read size, cache use): native keeps no HTILE (its contents are the image rule's `target_htile` hole)",
+            Why::DccMetadata => "a parameter of how the card encodes DCC metadata (block sizes, constant encoding, overwrite combiner, transform): native keeps no DCC (a DCC target's frame-start contents are the image rule's `target_dcc` hole), and the lossy precisions that change stored colours are refused by name",
+            Why::MetaAbsent => "describes a CMASK or FMASK surface: a written slot's CMASK and FMASK bases, FAST_CLEAR and COMPRESSION are refused unless zero (`target_cmask_fmask_unmodeled`), so no such surface exists for the field to describe",
+            Why::PrtGated => "what a partially resident plane returns for a missing page: a plane marked PARTIALLY_RESIDENT is refused (`target_partially_resident`), so no page is missing",
+            Why::VrsGated => "a shading rate used only when the override combiner is not PASSTHRU: that is refused (`vrs_unsupported`)",
+            Why::CoverageGated => "a parameter of coverage output, used only with COVERAGE_OUT_ENABLE, which is refused with a colour slot written (`coverage_out_unsupported`)",
+            Why::DownconvertGated => "switches the export format mapping of a slot that has an export conversion: every conversion but 0 (NO_CONVERSION) is refused (`sx_downconvert_unsupported`)",
+            Why::SxOptDisable => "turns an export-unit blend optimization off: the optimization only removes work, and its non-zero settings are refused (`sx_blend_opt_unmodeled`)",
+            Why::Dfsm => "the deferred-shading punch-out mode and its overflow and drain behaviour (AUTO, FORCE_ON, FORCE_OFF): a culling accelerator of the depth block, and POPS shaders, the only use of the drain bit, are refused (`pops_unsupported`)",
+            Why::DualQuad => "whether the pixel stage launches a pair of quads: a scheduling choice, not a value",
+            Why::SResults => "a parameter of the stencil-results compare, active only with its ENABLE bit, which is refused (`db_sresults_compare_unmodeled`)",
+            Why::Preload => "the region the depth block preloads into its cache: a cache preload hint, not a value",
+            Why::PopsGated => "the sample count of primitive-ordered pixel shaders: those are refused (`pops_unsupported`)",
+            Why::MsaaGated => "the one-fragment pixel-stage invoke of a multi-fragment surface: a surface with more than one sample or fragment is refused (`msaa_unsupported`)",
+            Why::ResourceLevel => "the descriptor's RESOURCE_LEVEL, written 1 by every driver builder and absent from Vulkan: the same rule as the T# bit (`images/tsharp.rs`: ISA Table 45 \"Set to 1\", PAL and Mesa write 1, Vulkan has no such field)",
+            Why::Legacy => "the index into the gfx6 to gfx8 tile-mode table; the swizzle mode (CB_COLORn_ATTRIB3.COLOR_SW_MODE) gives the layout on this chip family",
+            Why::FetchSize => "limits the colour fetch size of the card's memory access (a granularity hint), not a value",
+        }
+    }
+
+    pub(in crate::gpu) fn source(self) -> &'static str {
+        match self {
+            Why::CacheControl => "Mesa gfx103.json types DB_RMI_L2_CACHE_CONTROL and CB_RMI_GL2_CACHE_CONTROL (enums WritePolicy, ReadPolicy; fields *_WR_POLICY, *_RD_POLICY, *_NOALLOC, *_BIG_PAGE, *_L3_BYPASS)",
+            Why::Reserved => "Mesa gfx103.json field names RESERVED_FIELD_n, FIELD_n of DB_RESERVED_REG_1 to 3 and the *_RESERVED fields",
+            Why::Occlusion => "Mesa gfx103.json type DB_COUNT_CONTROL (ZPASS_INCREMENT_DISABLE, PERFECT_ZPASS_COUNTS, SAMPLE_RATE, ZPASS/ZFAIL/SFAIL/DBFAIL_ENABLE, SLICE_EVEN/ODD_ENABLE)",
+            Why::DepthAccel => "Mesa gfx103.json types DB_RENDER_OVERRIDE and DB_RENDER_OVERRIDE2 (enums ForceControl FORCE_OFF/FORCE_ENABLE/FORCE_DISABLE, ZLimitSumm, DbPSLControl; FORCE_*, DISABLE_*, PRESERVE_*); Vulkan, Fragment Operations (fragops.txt): the operations \"adhere to rasterization order\"",
+            Why::HtileEncoding => "Mesa gfx103.json types DB_Z_INFO, DB_STENCIL_INFO, DB_HTILE_SURFACE (TILE_SURFACE_ENABLE, ZRANGE_PRECISION, ALLOW_EXPCLEAR, ITERATE_*, DECOMPRESS_ON_N_ZPLANES, READ_SIZE, FULL_CACHE, DST_OUTSIDE_ZERO_TO_ONE); the image rule's target_htile hole (images.rs)",
+            Why::DccMetadata => "Mesa gfx103.json types CB_DCC_CONTROL and CB_COLOR0_DCC_CONTROL (enums CB_COLOR_DCC_CONTROL__MAX_UNCOMPRESSED_BLOCK_SIZE, __MIN_COMPRESSED_BLOCK_SIZE); the image rule's target_dcc hole (images.rs)",
+            Why::MetaAbsent => "Mesa gfx103.json types CB_COLOR0_INFO, CB_COLOR0_ATTRIB, CB_COLOR0_ATTRIB3, CB_COLOR0_PITCH, CB_COLOR0_CMASK_SLICE (CMASK_*, FMASK_* names); slot_fields' TARGET_CMASK_FMASK_UNMODELED gate",
+            Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS) with PARTIALLY_RESIDENT; draw_fields' TARGET_PARTIALLY_RESIDENT gate",
+            Why::VrsGated => "Mesa gfx103.json type DB_VRS_OVERRIDE_CNTL (VRS_OVERRIDE_RATE_X, _Y beside the combiner modes); draw_fields' VRS_UNSUPPORTED gate",
+            Why::CoverageGated => "Mesa gfx103.json type CB_COVERAGE_OUT_CONTROL (COVERAGE_OUT_ENABLE, _MRT, _CHANNEL, _SAMPLES); draw_fields' COVERAGE_OUT_UNSUPPORTED gate",
+            Why::DownconvertGated => "Mesa gfx103.json types SX_PS_DOWNCONVERT_CONTROL (MRTn_FMT_MAPPING_DISABLE) and SX_PS_DOWNCONVERT; draw_fields' SX_DOWNCONVERT_UNSUPPORTED gate",
+            Why::SxOptDisable => "Mesa gfx103.json type SX_BLEND_OPT_CONTROL (MRTn_COLOR_OPT_DISABLE, MRTn_ALPHA_OPT_DISABLE, PIXEN_ZERO_OPT_DISABLE); slot_fields' SX_BLEND_OPT_UNMODELED gate",
+            Why::Dfsm => "Mesa gfx103.json type DB_DFSM_CONTROL (enum DB_DFSM_CONTROL__PUNCHOUT_MODE AUTO/FORCE_ON/FORCE_OFF, POPS_DRAIN_PS_ON_OVERLAP, DISALLOW_OVERFLOW); draw_fields' POPS_UNSUPPORTED gate",
+            Why::DualQuad => "Mesa gfx103.json CB_COLOR_CONTROL.DISABLE_DUAL_QUAD and DB_SHADER_CONTROL.DUAL_QUAD_DISABLE",
+            Why::SResults => "Mesa gfx103.json types DB_SRESULTS_COMPARE_STATE0 and 1 (COMPAREFUNCn enum CompareFrag, COMPAREVALUEn, COMPAREMASKn, ENABLEn)",
+            Why::Preload => "Mesa gfx103.json type DB_PRELOAD_CONTROL (START_X, START_Y, MAX_X, MAX_Y)",
+            Why::PopsGated => "Mesa gfx103.json DB_SHADER_CONTROL.POPS_OVERLAP_NUM_SAMPLES beside PRIMITIVE_ORDERED_PIXEL_SHADER; draw_fields' POPS_UNSUPPORTED gate",
+            Why::MsaaGated => "Mesa gfx103.json CB_COLOR_CONTROL.ENABLE_1FRAG_PS_INVOKE; slot_fields' MSAA_UNSUPPORTED gate (CB_COLORn_ATTRIB NUM_SAMPLES, NUM_FRAGMENTS)",
+            Why::ResourceLevel => "RDNA2 ISA Table 45 (bit \"Resource level, Set to 1\"), PAL gfx9Device.cpp and Mesa ac_gpu_info.c as cited in images/tsharp.rs; Mesa gfx103.json CB_COLOR0_ATTRIB3.RESOURCE_LEVEL; the saves write 1 on every written slot of every draw",
+            Why::Legacy => "Mesa gfx103.json CB_COLOR0_ATTRIB.TILE_MODE_INDEX beside CB_COLOR0_ATTRIB3.COLOR_SW_MODE",
+            Why::FetchSize => "Mesa gfx103.json CB_COLOR0_ATTRIB.LIMIT_COLOR_FETCH_TO_256B_MAX",
+        }
+    }
+}
+
+impl Field {
+    /// The row's own reason for its disposition: the group's reason for an inert field, led by the field's Mesa name.
+    pub(in crate::gpu) fn why(&self) -> String {
+        match self.disp {
+            Disp::Inert(w) => format!("{}.{} (bits {}:{}): {}; source: {}", self.reg, self.name, self.hi, self.lo, w.reason(), w.source()),
+            Disp::Refused(n) => format!("{}.{} (bits {}:{}): a value outside what is applied refuses as {}", self.reg, self.name, self.hi, self.lo, n),
+            Disp::Applied(r) => format!("{}.{} (bits {}:{}): applied by {}", self.reg, self.name, self.hi, self.lo, r),
+            Disp::Unsourced(k) => format!("{}.{} (bits {}:{}): owner question {}: {}", self.reg, self.name, self.hi, self.lo, k, owner_question(k)),
+        }
+    }
+}
+
+/// The owner questions of the `Disp::Unsourced` rows: what the saves write and what no primary source in the repository defines. The draws
+/// per save are the round's measurement (draw issues of the saved frame 3, title | 1-1 | 4-2; slot-draws count each written slot).
+pub(in crate::gpu) fn owner_question(key: &str) -> &'static str {
+    match key {
+        "z_order" => "DB_SHADER_CONTROL.Z_ORDER is 1 (EARLY_Z_THEN_LATE_Z) on every draw (25 | 11733 | 2362). Does the source hardware skip a pixel stage with memory writes for a fragment the early depth test rejects, when DEPTH_BEFORE_SHADER is clear? Vulkan runs it (no EarlyFragmentTests) unless the translator declares them",
+        "exec_on_noop" => "DB_SHADER_CONTROL.EXEC_ON_NOOP is 1 on 1 | 1086 | 5 draws and 0 on the rest. What does the pixel stage do for a fragment the depth block finds a no-op when it is 0 (skipped?), and does a pixel stage with memory writes then lose those writes? Vulkan always runs it",
+        "blend_clamp" => "CB_COLORn_INFO.BLEND_CLAMP is 1 on 1 | 8 | 19 slot-draws (UNORM format, blend on for 0 | 7 | 18 of them) and 0 on UNORM with blend on for 0 | 1 | 1 slot-draws. Does 0 skip the clamp to the format range before the blend, as Vulkan's fixed-point blend always clamps?",
+        "round_mode" => "CB_COLORn_INFO.ROUND_MODE is 1 on 24 | 20528 | 2377 slot-draws (float and unsigned-integer formats) and 0 on UNORM. What rounding does 1 select for the float or integer write conversion, and does Vulkan's per-format conversion (implementation-defined for float to half) equal it?",
+        _ => "",
+    }
+}
+
+/// Every ctx field of coverage round R6, by row id (COVERAGE.tsv `ctx-NNNN`).
+pub(in crate::gpu) const FIELDS: &[Field] = &[
+    Field { id: "ctx-0002", reg: "DB_RENDER_CONTROL", name: "DEPTH_CLEAR_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
+    Field { id: "ctx-0003", reg: "DB_RENDER_CONTROL", name: "STENCIL_CLEAR_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
+    Field { id: "ctx-0004", reg: "DB_RENDER_CONTROL", name: "DEPTH_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0005", reg: "DB_RENDER_CONTROL", name: "STENCIL_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", name: "DECOMPRESS_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::ATTACHLESS_DB_RENDER_CONTROL) },
+    Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
+    Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", name: "ZPASS_INCREMENT_DISABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0014", reg: "DB_COUNT_CONTROL", name: "PERFECT_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0015", reg: "DB_COUNT_CONTROL", name: "DISABLE_CONSERVATIVE_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0016", reg: "DB_COUNT_CONTROL", name: "ENHANCED_CONSERVATIVE_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0017", reg: "DB_COUNT_CONTROL", name: "SAMPLE_RATE", addr: 0x28004, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0018", reg: "DB_COUNT_CONTROL", name: "ZPASS_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0019", reg: "DB_COUNT_CONTROL", name: "ZFAIL_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 12, hi: 15, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0020", reg: "DB_COUNT_CONTROL", name: "SFAIL_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 16, hi: 19, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0021", reg: "DB_COUNT_CONTROL", name: "DBFAIL_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0022", reg: "DB_COUNT_CONTROL", name: "SLICE_EVEN_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0023", reg: "DB_COUNT_CONTROL", name: "SLICE_ODD_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Inert(Why::Occlusion) },
+    Field { id: "ctx-0031", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIZ_ENABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0032", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE0", addr: 0x2800C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0033", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE1", addr: 0x2800C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0034", reg: "DB_RENDER_OVERRIDE", name: "FORCE_SHADER_Z_ORDER", addr: 0x2800C, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
+    Field { id: "ctx-0035", reg: "DB_RENDER_OVERRIDE", name: "FAST_Z_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0036", reg: "DB_RENDER_OVERRIDE", name: "FAST_STENCIL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0037", reg: "DB_RENDER_OVERRIDE", name: "NOOP_CULL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0038", reg: "DB_RENDER_OVERRIDE", name: "FORCE_COLOR_KILL", addr: 0x2800C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Refused(refusal::TARGET_COLOR_KILL_UNMODELED) },
+    Field { id: "ctx-0039", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_READ", addr: 0x2800C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0040", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_READ", addr: 0x2800C, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0041", reg: "DB_RENDER_OVERRIDE", name: "FORCE_FULL_Z_RANGE", addr: 0x2800C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0042", reg: "DB_RENDER_OVERRIDE", name: "FORCE_QC_SMASK_CONFLICT", addr: 0x2800C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0044", reg: "DB_RENDER_OVERRIDE", name: "IGNORE_SC_ZRANGE", addr: 0x2800C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0045", reg: "DB_RENDER_OVERRIDE", name: "DISABLE_FULLY_COVERED", addr: 0x2800C, count: 1, stride: 0x0, lo: 18, hi: 18, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0046", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_LIMIT_SUMM", addr: 0x2800C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0047", reg: "DB_RENDER_OVERRIDE", name: "MAX_TILES_IN_DTT", addr: 0x2800C, count: 1, stride: 0x0, lo: 21, hi: 25, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0048", reg: "DB_RENDER_OVERRIDE", name: "DISABLE_TILE_RATE_TILES", addr: 0x2800C, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0049", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_DIRTY", addr: 0x2800C, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0050", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_DIRTY", addr: 0x2800C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0051", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_VALID", addr: 0x2800C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0052", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_VALID", addr: 0x2800C, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0053", reg: "DB_RENDER_OVERRIDE", name: "PRESERVE_COMPRESSION", addr: 0x2800C, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0054", reg: "DB_RENDER_OVERRIDE2", name: "PARTIAL_SQUAD_LAUNCH_CONTROL", addr: 0x28010, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0055", reg: "DB_RENDER_OVERRIDE2", name: "PARTIAL_SQUAD_LAUNCH_COUNTDOWN", addr: 0x28010, count: 1, stride: 0x0, lo: 2, hi: 4, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0056", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_ZMASK_EXPCLEAR_OPTIMIZATION", addr: 0x28010, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0057", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_SMEM_EXPCLEAR_OPTIMIZATION", addr: 0x28010, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0058", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_COLOR_ON_VALIDATION", addr: 0x28010, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::TARGET_COLOR_KILL_UNMODELED) },
+    Field { id: "ctx-0059", reg: "DB_RENDER_OVERRIDE2", name: "DECOMPRESS_Z_ON_FLUSH", addr: 0x28010, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0060", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_REG_SNOOP", addr: 0x28010, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0061", reg: "DB_RENDER_OVERRIDE2", name: "DEPTH_BOUNDS_HIER_DEPTH_DISABLE", addr: 0x28010, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0062", reg: "DB_RENDER_OVERRIDE2", name: "SEPARATE_HIZS_FUNC_ENABLE", addr: 0x28010, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0063", reg: "DB_RENDER_OVERRIDE2", name: "HIZ_ZFUNC", addr: 0x28010, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0064", reg: "DB_RENDER_OVERRIDE2", name: "HIS_SFUNC_FF", addr: 0x28010, count: 1, stride: 0x0, lo: 15, hi: 17, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0065", reg: "DB_RENDER_OVERRIDE2", name: "HIS_SFUNC_BF", addr: 0x28010, count: 1, stride: 0x0, lo: 18, hi: 20, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0066", reg: "DB_RENDER_OVERRIDE2", name: "PRESERVE_ZRANGE", addr: 0x28010, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0067", reg: "DB_RENDER_OVERRIDE2", name: "PRESERVE_SRESULTS", addr: 0x28010, count: 1, stride: 0x0, lo: 22, hi: 22, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0068", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_FAST_PASS", addr: 0x28010, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0069", reg: "DB_RENDER_OVERRIDE2", name: "ALLOW_PARTIAL_RES_HIER_KILL", addr: 0x28010, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0070", reg: "DB_RENDER_OVERRIDE2", name: "FORCE_VRS_RATE_FINE", addr: 0x28010, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0071", reg: "DB_RENDER_OVERRIDE2", name: "CENTROID_COMPUTATION_MODE", addr: 0x28010, count: 1, stride: 0x0, lo: 27, hi: 28, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0083", reg: "DB_DFSM_CONTROL", name: "PUNCHOUT_MODE", addr: 0x28038, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::Dfsm) },
+    Field { id: "ctx-0084", reg: "DB_DFSM_CONTROL", name: "POPS_DRAIN_PS_ON_OVERLAP", addr: 0x28038, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Dfsm) },
+    Field { id: "ctx-0085", reg: "DB_DFSM_CONTROL", name: "DISALLOW_OVERFLOW", addr: 0x28038, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Inert(Why::Dfsm) },
+    Field { id: "ctx-0086", reg: "DB_RESERVED_REG_2", name: "FIELD_1", addr: 0x2803C, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0087", reg: "DB_RESERVED_REG_2", name: "FIELD_2", addr: 0x2803C, count: 1, stride: 0x0, lo: 4, hi: 7, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0088", reg: "DB_RESERVED_REG_2", name: "FIELD_3", addr: 0x2803C, count: 1, stride: 0x0, lo: 8, hi: 12, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0089", reg: "DB_RESERVED_REG_2", name: "FIELD_4", addr: 0x2803C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0090", reg: "DB_RESERVED_REG_2", name: "FIELD_5", addr: 0x2803C, count: 1, stride: 0x0, lo: 15, hi: 16, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0091", reg: "DB_RESERVED_REG_2", name: "FIELD_6", addr: 0x2803C, count: 1, stride: 0x0, lo: 17, hi: 18, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0092", reg: "DB_RESERVED_REG_2", name: "FIELD_7", addr: 0x2803C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0093", reg: "DB_RESERVED_REG_2", name: "RESOURCE_LEVEL", addr: 0x2803C, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0094", reg: "DB_Z_INFO", name: "FORMAT", addr: 0x28040, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Refused(refusal::DEPTH_FORMAT_UNMAPPED) },
+    Field { id: "ctx-0095", reg: "DB_Z_INFO", name: "NUM_SAMPLES", addr: 0x28040, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Inert(Why::PrtGated) },
+    Field { id: "ctx-0098", reg: "DB_Z_INFO", name: "ITERATE_FLUSH", addr: 0x28040, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0099", reg: "DB_Z_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28040, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
+    Field { id: "ctx-0100", reg: "DB_Z_INFO", name: "RESERVED_FIELD_1", addr: 0x28040, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0102", reg: "DB_Z_INFO", name: "ITERATE_256", addr: 0x28040, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0103", reg: "DB_Z_INFO", name: "DECOMPRESS_ON_N_ZPLANES", addr: 0x28040, count: 1, stride: 0x0, lo: 23, hi: 26, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0104", reg: "DB_Z_INFO", name: "ALLOW_EXPCLEAR", addr: 0x28040, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0105", reg: "DB_Z_INFO", name: "READ_SIZE", addr: 0x28040, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0107", reg: "DB_Z_INFO", name: "ZRANGE_PRECISION", addr: 0x28040, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", name: "FAULT_BEHAVIOR", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Inert(Why::PrtGated) },
+    Field { id: "ctx-0111", reg: "DB_STENCIL_INFO", name: "ITERATE_FLUSH", addr: 0x28044, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0112", reg: "DB_STENCIL_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28044, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
+    Field { id: "ctx-0113", reg: "DB_STENCIL_INFO", name: "RESERVED_FIELD_1", addr: 0x28044, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0114", reg: "DB_STENCIL_INFO", name: "ITERATE_256", addr: 0x28044, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0115", reg: "DB_STENCIL_INFO", name: "ALLOW_EXPCLEAR", addr: 0x28044, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0119", reg: "DB_Z_WRITE_BASE", name: "BASE_ADDR", addr: 0x28050, count: 1, stride: 0x0, lo: 0, hi: 31, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0120", reg: "DB_STENCIL_WRITE_BASE", name: "BASE_ADDR", addr: 0x28054, count: 1, stride: 0x0, lo: 0, hi: 31, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0121", reg: "DB_RESERVED_REG_1", name: "FIELD_1", addr: 0x28058, count: 1, stride: 0x0, lo: 0, hi: 10, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0122", reg: "DB_RESERVED_REG_1", name: "FIELD_2", addr: 0x28058, count: 1, stride: 0x0, lo: 11, hi: 21, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0123", reg: "DB_RESERVED_REG_3", name: "FIELD_1", addr: 0x2805C, count: 1, stride: 0x0, lo: 0, hi: 21, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0124", reg: "DB_VRS_OVERRIDE_CNTL", name: "VRS_OVERRIDE_RATE_COMBINER_MODE", addr: 0x28064, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+    Field { id: "ctx-0125", reg: "DB_VRS_OVERRIDE_CNTL", name: "VRS_OVERRIDE_RATE_X", addr: 0x28064, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::VrsGated) },
+    Field { id: "ctx-0126", reg: "DB_VRS_OVERRIDE_CNTL", name: "VRS_OVERRIDE_RATE_Y", addr: 0x28064, count: 1, stride: 0x0, lo: 6, hi: 7, disp: Disp::Inert(Why::VrsGated) },
+    Field { id: "ctx-0129", reg: "DB_Z_WRITE_BASE_HI", name: "BASE_ADDR_HI", addr: 0x28070, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0130", reg: "DB_STENCIL_WRITE_BASE_HI", name: "BASE_ADDR_HI", addr: 0x28074, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
+    Field { id: "ctx-0132", reg: "DB_RMI_L2_CACHE_CONTROL", name: "Z_WR_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0133", reg: "DB_RMI_L2_CACHE_CONTROL", name: "S_WR_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0134", reg: "DB_RMI_L2_CACHE_CONTROL", name: "HTILE_WR_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0135", reg: "DB_RMI_L2_CACHE_CONTROL", name: "ZPCPSD_WR_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 6, hi: 7, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0136", reg: "DB_RMI_L2_CACHE_CONTROL", name: "Z_RD_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 16, hi: 17, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0137", reg: "DB_RMI_L2_CACHE_CONTROL", name: "S_RD_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 18, hi: 19, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0138", reg: "DB_RMI_L2_CACHE_CONTROL", name: "HTILE_RD_POLICY", addr: 0x2807C, count: 1, stride: 0x0, lo: 20, hi: 21, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0139", reg: "DB_RMI_L2_CACHE_CONTROL", name: "Z_BIG_PAGE", addr: 0x2807C, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0140", reg: "DB_RMI_L2_CACHE_CONTROL", name: "S_BIG_PAGE", addr: 0x2807C, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0141", reg: "DB_RMI_L2_CACHE_CONTROL", name: "Z_NOALLOC", addr: 0x2807C, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0142", reg: "DB_RMI_L2_CACHE_CONTROL", name: "S_NOALLOC", addr: 0x2807C, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0143", reg: "DB_RMI_L2_CACHE_CONTROL", name: "HTILE_NOALLOC", addr: 0x2807C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0144", reg: "DB_RMI_L2_CACHE_CONTROL", name: "ZPCPSD_NOALLOC", addr: 0x2807C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0239", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "CMASK_WR_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0240", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "FMASK_WR_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0241", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "DCC_WR_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0242", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "COLOR_WR_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 6, hi: 7, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0243", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "CMASK_RD_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 16, hi: 17, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0244", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "FMASK_RD_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 18, hi: 19, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0245", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "DCC_RD_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 20, hi: 21, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0246", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "COLOR_RD_POLICY", addr: 0x28410, count: 1, stride: 0x0, lo: 22, hi: 23, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0247", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "CMASK_L3_BYPASS", addr: 0x28410, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0248", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "FMASK_L3_BYPASS", addr: 0x28410, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0249", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "DCC_L3_BYPASS", addr: 0x28410, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0250", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "COLOR_L3_BYPASS", addr: 0x28410, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0251", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "FMASK_BIG_PAGE", addr: 0x28410, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0252", reg: "CB_RMI_GL2_CACHE_CONTROL", name: "COLOR_BIG_PAGE", addr: 0x28410, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::CacheControl) },
+    Field { id: "ctx-0257", reg: "CB_DCC_CONTROL", name: "OVERWRITE_COMBINER_DISABLE", addr: 0x28424, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0258", reg: "CB_DCC_CONTROL", name: "OVERWRITE_COMBINER_WATERMARK", addr: 0x28424, count: 1, stride: 0x0, lo: 2, hi: 6, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0259", reg: "CB_DCC_CONTROL", name: "DISABLE_CONSTANT_ENCODE_AC01", addr: 0x28424, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0260", reg: "CB_DCC_CONTROL", name: "DISABLE_CONSTANT_ENCODE_SINGLE", addr: 0x28424, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0261", reg: "CB_DCC_CONTROL", name: "DISABLE_CONSTANT_ENCODE_REG", addr: 0x28424, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0262", reg: "CB_DCC_CONTROL", name: "DISABLE_ELIMFC_SKIP_OF_AC01", addr: 0x28424, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0263", reg: "CB_DCC_CONTROL", name: "DISABLE_ELIMFC_SKIP_OF_SINGLE", addr: 0x28424, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0264", reg: "CB_DCC_CONTROL", name: "ENABLE_ELIMFC_SKIP_OF_REG", addr: 0x28424, count: 1, stride: 0x0, lo: 14, hi: 14, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-0265", reg: "CB_COVERAGE_OUT_CONTROL", name: "COVERAGE_OUT_ENABLE", addr: 0x28428, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Refused(refusal::COVERAGE_OUT_UNSUPPORTED) },
+    Field { id: "ctx-0266", reg: "CB_COVERAGE_OUT_CONTROL", name: "COVERAGE_OUT_MRT", addr: 0x28428, count: 1, stride: 0x0, lo: 1, hi: 3, disp: Disp::Inert(Why::CoverageGated) },
+    Field { id: "ctx-0267", reg: "CB_COVERAGE_OUT_CONTROL", name: "COVERAGE_OUT_CHANNEL", addr: 0x28428, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::CoverageGated) },
+    Field { id: "ctx-0268", reg: "CB_COVERAGE_OUT_CONTROL", name: "COVERAGE_OUT_SAMPLES", addr: 0x28428, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Inert(Why::CoverageGated) },
+    Field { id: "ctx-0279", reg: "DB_STENCILREFMASK_BF", name: "STENCILTESTVAL_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
+    Field { id: "ctx-0280", reg: "DB_STENCILREFMASK_BF", name: "STENCILMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 8, hi: 15, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
+    Field { id: "ctx-0281", reg: "DB_STENCILREFMASK_BF", name: "STENCILWRITEMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 16, hi: 23, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
+    Field { id: "ctx-0282", reg: "DB_STENCILREFMASK_BF", name: "STENCILOPVAL_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Applied("targets.rs decode (stencil_consumed gate; the op value is read only through the exported op, refused)") },
+    Field { id: "ctx-0396", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT0_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0397", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT1_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0398", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT2_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0399", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT3_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0400", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT4_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 4, hi: 4, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0401", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT5_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0402", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT6_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0403", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT7_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::DownconvertGated) },
+    Field { id: "ctx-0404", reg: "SX_PS_DOWNCONVERT", name: "MRT0", addr: 0x28754, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0405", reg: "SX_PS_DOWNCONVERT", name: "MRT1", addr: 0x28754, count: 1, stride: 0x0, lo: 4, hi: 7, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0406", reg: "SX_PS_DOWNCONVERT", name: "MRT2", addr: 0x28754, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0407", reg: "SX_PS_DOWNCONVERT", name: "MRT3", addr: 0x28754, count: 1, stride: 0x0, lo: 12, hi: 15, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0408", reg: "SX_PS_DOWNCONVERT", name: "MRT4", addr: 0x28754, count: 1, stride: 0x0, lo: 16, hi: 19, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0409", reg: "SX_PS_DOWNCONVERT", name: "MRT5", addr: 0x28754, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0410", reg: "SX_PS_DOWNCONVERT", name: "MRT6", addr: 0x28754, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0411", reg: "SX_PS_DOWNCONVERT", name: "MRT7", addr: 0x28754, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Refused(refusal::SX_DOWNCONVERT_UNSUPPORTED) },
+    Field { id: "ctx-0412", reg: "SX_BLEND_OPT_EPSILON", name: "MRT0_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0413", reg: "SX_BLEND_OPT_EPSILON", name: "MRT1_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 4, hi: 7, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0414", reg: "SX_BLEND_OPT_EPSILON", name: "MRT2_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0415", reg: "SX_BLEND_OPT_EPSILON", name: "MRT3_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 12, hi: 15, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0416", reg: "SX_BLEND_OPT_EPSILON", name: "MRT4_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 16, hi: 19, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0417", reg: "SX_BLEND_OPT_EPSILON", name: "MRT5_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0418", reg: "SX_BLEND_OPT_EPSILON", name: "MRT6_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0419", reg: "SX_BLEND_OPT_EPSILON", name: "MRT7_EPSILON", addr: 0x28758, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0420", reg: "SX_BLEND_OPT_CONTROL", name: "MRT0_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0421", reg: "SX_BLEND_OPT_CONTROL", name: "MRT0_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0422", reg: "SX_BLEND_OPT_CONTROL", name: "MRT1_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 4, hi: 4, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0423", reg: "SX_BLEND_OPT_CONTROL", name: "MRT1_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0424", reg: "SX_BLEND_OPT_CONTROL", name: "MRT2_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0425", reg: "SX_BLEND_OPT_CONTROL", name: "MRT2_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0426", reg: "SX_BLEND_OPT_CONTROL", name: "MRT3_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0427", reg: "SX_BLEND_OPT_CONTROL", name: "MRT3_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0428", reg: "SX_BLEND_OPT_CONTROL", name: "MRT4_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0429", reg: "SX_BLEND_OPT_CONTROL", name: "MRT4_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0430", reg: "SX_BLEND_OPT_CONTROL", name: "MRT5_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0431", reg: "SX_BLEND_OPT_CONTROL", name: "MRT5_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0432", reg: "SX_BLEND_OPT_CONTROL", name: "MRT6_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0433", reg: "SX_BLEND_OPT_CONTROL", name: "MRT6_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0434", reg: "SX_BLEND_OPT_CONTROL", name: "MRT7_COLOR_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0435", reg: "SX_BLEND_OPT_CONTROL", name: "MRT7_ALPHA_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0436", reg: "SX_BLEND_OPT_CONTROL", name: "PIXEN_ZERO_OPT_DISABLE", addr: 0x2875C, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::SxOptDisable) },
+    Field { id: "ctx-0437", reg: "SX_MRTn_BLEND_OPT", name: "COLOR_SRC_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 0, hi: 2, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0438", reg: "SX_MRTn_BLEND_OPT", name: "COLOR_DST_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 4, hi: 6, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0439", reg: "SX_MRTn_BLEND_OPT", name: "COLOR_COMB_FCN", addr: 0x28760, count: 8, stride: 0x4, lo: 8, hi: 10, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0440", reg: "SX_MRTn_BLEND_OPT", name: "ALPHA_SRC_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 16, hi: 18, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0441", reg: "SX_MRTn_BLEND_OPT", name: "ALPHA_DST_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 20, hi: 22, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0442", reg: "SX_MRTn_BLEND_OPT", name: "ALPHA_COMB_FCN", addr: 0x28760, count: 8, stride: 0x4, lo: 24, hi: 26, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
+    Field { id: "ctx-0477", reg: "DB_DEPTH_CONTROL", name: "ENABLE_COLOR_WRITES_ON_DEPTH_FAIL", addr: 0x28800, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Refused(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED) },
+    Field { id: "ctx-0478", reg: "DB_DEPTH_CONTROL", name: "DISABLE_COLOR_WRITES_ON_DEPTH_PASS", addr: 0x28800, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Refused(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED) },
+    Field { id: "ctx-0479", reg: "DB_EQAA", name: "MAX_ANCHOR_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0480", reg: "DB_EQAA", name: "PS_ITER_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0481", reg: "DB_EQAA", name: "MASK_EXPORT_NUM_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 8, hi: 10, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0482", reg: "DB_EQAA", name: "ALPHA_TO_MASK_NUM_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0483", reg: "DB_EQAA", name: "HIGH_QUALITY_INTERSECTIONS", addr: 0x28804, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0484", reg: "DB_EQAA", name: "INCOHERENT_EQAA_READS", addr: 0x28804, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0485", reg: "DB_EQAA", name: "INTERPOLATE_COMP_Z", addr: 0x28804, count: 1, stride: 0x0, lo: 18, hi: 18, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0486", reg: "DB_EQAA", name: "INTERPOLATE_SRC_Z", addr: 0x28804, count: 1, stride: 0x0, lo: 19, hi: 19, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0487", reg: "DB_EQAA", name: "STATIC_ANCHOR_ASSOCIATIONS", addr: 0x28804, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0488", reg: "DB_EQAA", name: "ALPHA_TO_MASK_EQAA_DISABLE", addr: 0x28804, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0489", reg: "DB_EQAA", name: "OVERRASTERIZATION_AMOUNT", addr: 0x28804, count: 1, stride: 0x0, lo: 24, hi: 26, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0490", reg: "DB_EQAA", name: "ENABLE_POSTZ_OVERRASTERIZATION", addr: 0x28804, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
+    Field { id: "ctx-0491", reg: "CB_COLOR_CONTROL", name: "DISABLE_DUAL_QUAD", addr: 0x28808, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::DualQuad) },
+    Field { id: "ctx-0492", reg: "CB_COLOR_CONTROL", name: "ENABLE_1FRAG_PS_INVOKE", addr: 0x28808, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::MsaaGated) },
+    Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", name: "DEGAMMA_ENABLE", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::CB_DEGAMMA_UNSUPPORTED) },
+    Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", name: "MODE", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
+    Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
+    Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
+    Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Unsourced("z_order") },
+    Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_HIER_FAIL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
+    Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Unsourced("exec_on_noop") },
+    Field { id: "ctx-0505", reg: "DB_SHADER_CONTROL", name: "ALPHA_TO_MASK_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Refused(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE) },
+    Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", name: "CONSERVATIVE_Z_EXPORT", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) },
+    Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", name: "DUAL_QUAD_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DualQuad) },
+    Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", name: "PRIMITIVE_ORDERED_PIXEL_SHADER", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Refused(refusal::POPS_UNSUPPORTED) },
+    Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
+    Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Inert(Why::PopsGated) },
+    Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", name: "PRE_SHADER_DEPTH_COVERAGE_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
+    Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0777", reg: "DB_HTILE_SURFACE", name: "FULL_CACHE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0778", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_2", addr: 0x28ABC, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0779", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_3", addr: 0x28ABC, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0780", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_4", addr: 0x28ABC, count: 1, stride: 0x0, lo: 4, hi: 9, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0781", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_5", addr: 0x28ABC, count: 1, stride: 0x0, lo: 10, hi: 15, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0782", reg: "DB_HTILE_SURFACE", name: "DST_OUTSIDE_ZERO_TO_ONE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Inert(Why::HtileEncoding) },
+    Field { id: "ctx-0783", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_6", addr: 0x28ABC, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0785", reg: "DB_HTILE_SURFACE", name: "VRS_HTILE_ENCODING", addr: 0x28ABC, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+    Field { id: "ctx-0786", reg: "DB_SRESULTS_COMPARE_STATE0", name: "COMPAREFUNC0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Inert(Why::SResults) },
+    Field { id: "ctx-0787", reg: "DB_SRESULTS_COMPARE_STATE0", name: "COMPAREVALUE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 4, hi: 11, disp: Disp::Inert(Why::SResults) },
+    Field { id: "ctx-0788", reg: "DB_SRESULTS_COMPARE_STATE0", name: "COMPAREMASK0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 12, hi: 19, disp: Disp::Inert(Why::SResults) },
+    Field { id: "ctx-0789", reg: "DB_SRESULTS_COMPARE_STATE0", name: "ENABLE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Refused(refusal::DB_SRESULTS_COMPARE_UNMODELED) },
+    Field { id: "ctx-0790", reg: "DB_SRESULTS_COMPARE_STATE1", name: "COMPAREFUNC1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Inert(Why::SResults) },
+    Field { id: "ctx-0791", reg: "DB_SRESULTS_COMPARE_STATE1", name: "COMPAREVALUE1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 4, hi: 11, disp: Disp::Inert(Why::SResults) },
+    Field { id: "ctx-0792", reg: "DB_SRESULTS_COMPARE_STATE1", name: "COMPAREMASK1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 12, hi: 19, disp: Disp::Inert(Why::SResults) },
+    Field { id: "ctx-0793", reg: "DB_SRESULTS_COMPARE_STATE1", name: "ENABLE1", addr: 0x28AC4, count: 1, stride: 0x0, lo: 24, hi: 24, disp: Disp::Refused(refusal::DB_SRESULTS_COMPARE_UNMODELED) },
+    Field { id: "ctx-0794", reg: "DB_PRELOAD_CONTROL", name: "START_X", addr: 0x28AC8, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Inert(Why::Preload) },
+    Field { id: "ctx-0795", reg: "DB_PRELOAD_CONTROL", name: "START_Y", addr: 0x28AC8, count: 1, stride: 0x0, lo: 8, hi: 15, disp: Disp::Inert(Why::Preload) },
+    Field { id: "ctx-0796", reg: "DB_PRELOAD_CONTROL", name: "MAX_X", addr: 0x28AC8, count: 1, stride: 0x0, lo: 16, hi: 23, disp: Disp::Inert(Why::Preload) },
+    Field { id: "ctx-0797", reg: "DB_PRELOAD_CONTROL", name: "MAX_Y", addr: 0x28AC8, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Inert(Why::Preload) },
+    Field { id: "ctx-0902", reg: "PA_SC_AA_CONFIG", name: "MSAA_NUM_SAMPLES", addr: 0x28BE0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-0996", reg: "CB_COLORn_PITCH", name: "TILE_MAX", addr: 0x28C64, count: 8, stride: 0x3C, lo: 0, hi: 10, disp: Disp::Refused(refusal::TARGET_PITCH_SLICE_UNMODELED) },
+    Field { id: "ctx-0997", reg: "CB_COLORn_PITCH", name: "FMASK_TILE_MAX", addr: 0x28C64, count: 8, stride: 0x3C, lo: 20, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-0998", reg: "CB_COLORn_SLICE", name: "TILE_MAX", addr: 0x28C68, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Refused(refusal::TARGET_PITCH_SLICE_UNMODELED) },
+    Field { id: "ctx-1000", reg: "CB_COLORn_VIEW", name: "SLICE_MAX", addr: 0x28C6C, count: 8, stride: 0x3C, lo: 13, hi: 25, disp: Disp::Refused(refusal::TARGET_VIEW_SLICE_MAX_WIDE) },
+    Field { id: "ctx-1003", reg: "CB_COLORn_INFO", name: "FORMAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 2, hi: 6, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
+    Field { id: "ctx-1004", reg: "CB_COLORn_INFO", name: "LINEAR_GENERAL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 7, hi: 7, disp: Disp::Refused(refusal::TARGET_LINEAR_GENERAL_UNMODELED) },
+    Field { id: "ctx-1005", reg: "CB_COLORn_INFO", name: "NUMBER_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 8, hi: 10, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
+    Field { id: "ctx-1006", reg: "CB_COLORn_INFO", name: "COMP_SWAP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 11, hi: 12, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
+    Field { id: "ctx-1007", reg: "CB_COLORn_INFO", name: "FAST_CLEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1008", reg: "CB_COLORn_INFO", name: "COMPRESSION", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Unsourced("blend_clamp") },
+    Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Refused(refusal::TARGET_BLEND_BYPASS_WITH_BLEND) },
+    Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_SIMPLE_FLOAT_UNMODELED) },
+    Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Unsourced("round_mode") },
+    Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
+    Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
+    Field { id: "ctx-1016", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESSION_DISABLE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1017", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESS_1FRAG_ONLY", addr: 0x28C70, count: 8, stride: 0x3C, lo: 27, hi: 27, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1019", reg: "CB_COLORn_INFO", name: "CMASK_ADDR_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1020", reg: "CB_COLORn_INFO", name: "NBC_TILING", addr: 0x28C70, count: 8, stride: 0x3C, lo: 31, hi: 31, disp: Disp::Refused(refusal::TARGET_NBC_TILING_UNMODELED) },
+    Field { id: "ctx-1021", reg: "CB_COLORn_ATTRIB", name: "TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 0, hi: 4, disp: Disp::Inert(Why::Legacy) },
+    Field { id: "ctx-1022", reg: "CB_COLORn_ATTRIB", name: "FMASK_TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 5, hi: 9, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1023", reg: "CB_COLORn_ATTRIB", name: "FMASK_BANK_HEIGHT", addr: 0x28C74, count: 8, stride: 0x3C, lo: 10, hi: 11, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1024", reg: "CB_COLORn_ATTRIB", name: "NUM_SAMPLES", addr: 0x28C74, count: 8, stride: 0x3C, lo: 12, hi: 14, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-1025", reg: "CB_COLORn_ATTRIB", name: "NUM_FRAGMENTS", addr: 0x28C74, count: 8, stride: 0x3C, lo: 15, hi: 16, disp: Disp::Refused(refusal::MSAA_UNSUPPORTED) },
+    Field { id: "ctx-1026", reg: "CB_COLORn_ATTRIB", name: "FORCE_DST_ALPHA_1", addr: 0x28C74, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED) },
+    Field { id: "ctx-1027", reg: "CB_COLORn_ATTRIB", name: "DISABLE_FMASK_NOFETCH_OPT", addr: 0x28C74, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1028", reg: "CB_COLORn_ATTRIB", name: "LIMIT_COLOR_FETCH_TO_256B_MAX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::FetchSize) },
+    Field { id: "ctx-1029", reg: "CB_COLORn_DCC_CONTROL", name: "OVERWRITE_COMBINER_DISABLE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 0, hi: 0, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1030", reg: "CB_COLORn_DCC_CONTROL", name: "KEY_CLEAR_ENABLE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 1, hi: 1, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1031", reg: "CB_COLORn_DCC_CONTROL", name: "MAX_UNCOMPRESSED_BLOCK_SIZE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 2, hi: 3, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1032", reg: "CB_COLORn_DCC_CONTROL", name: "MIN_COMPRESSED_BLOCK_SIZE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 4, hi: 4, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1033", reg: "CB_COLORn_DCC_CONTROL", name: "MAX_COMPRESSED_BLOCK_SIZE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 5, hi: 6, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1034", reg: "CB_COLORn_DCC_CONTROL", name: "COLOR_TRANSFORM", addr: 0x28C78, count: 8, stride: 0x3C, lo: 7, hi: 8, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1035", reg: "CB_COLORn_DCC_CONTROL", name: "INDEPENDENT_64B_BLOCKS", addr: 0x28C78, count: 8, stride: 0x3C, lo: 9, hi: 9, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1036", reg: "CB_COLORn_DCC_CONTROL", name: "LOSSY_RGB_PRECISION", addr: 0x28C78, count: 8, stride: 0x3C, lo: 10, hi: 13, disp: Disp::Refused(refusal::TARGET_DCC_LOSSY_UNMODELED) },
+    Field { id: "ctx-1037", reg: "CB_COLORn_DCC_CONTROL", name: "LOSSY_ALPHA_PRECISION", addr: 0x28C78, count: 8, stride: 0x3C, lo: 14, hi: 17, disp: Disp::Refused(refusal::TARGET_DCC_LOSSY_UNMODELED) },
+    Field { id: "ctx-1038", reg: "CB_COLORn_DCC_CONTROL", name: "DISABLE_CONSTANT_ENCODE_REG", addr: 0x28C78, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1039", reg: "CB_COLORn_DCC_CONTROL", name: "ENABLE_CONSTANT_ENCODE_REG_WRITE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1040", reg: "CB_COLORn_DCC_CONTROL", name: "INDEPENDENT_128B_BLOCKS", addr: 0x28C78, count: 8, stride: 0x3C, lo: 20, hi: 20, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1041", reg: "CB_COLORn_DCC_CONTROL", name: "SKIP_LOW_COMP_RATIO", addr: 0x28C78, count: 8, stride: 0x3C, lo: 21, hi: 21, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1042", reg: "CB_COLORn_DCC_CONTROL", name: "DCC_COMPRESS_DISABLE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 22, hi: 22, disp: Disp::Inert(Why::DccMetadata) },
+    Field { id: "ctx-1043", reg: "CB_COLORn_CMASK", name: "CMASK_BASE", addr: 0x28C7C, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1044", reg: "CB_COLORn_CMASK_SLICE", name: "TILE_MAX", addr: 0x28C80, count: 8, stride: 0x3C, lo: 0, hi: 13, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1045", reg: "CB_COLORn_FMASK", name: "FMASK_BASE", addr: 0x28C84, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1046", reg: "CB_COLORn_FMASK_SLICE", name: "TILE_MAX", addr: 0x28C88, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1051", reg: "CB_COLORn_CMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E60, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1052", reg: "CB_COLORn_FMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E80, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1060", reg: "CB_COLORn_ATTRIB3", name: "FMASK_SW_MODE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 19, hi: 23, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1061", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_TYPE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 24, hi: 25, disp: Disp::Refused(refusal::TARGET_RESOURCE_TYPE_UNMODELED) },
+    Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", name: "CMASK_PIPE_ALIGNED", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1063", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_LEVEL", addr: 0x28EE0, count: 8, stride: 0x4, lo: 27, hi: 29, disp: Disp::Inert(Why::ResourceLevel) },
+    Field { id: "ctx-1065", reg: "CB_COLORn_ATTRIB3", name: "VRS_RATE_HINT_ENABLE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 31, hi: 31, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
+];
 
 #[cfg(test)]
 mod tests {
@@ -739,8 +1382,10 @@ mod tests {
         set(&mut r, 0x28044, 1);
         set(&mut r, 0x2801C, (511 << 16) | 1023);
         set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x28050, (0x1102590000u64 >> 8) as u32);
         set(&mut r, 0x28068, (0x1102590000u64 >> 40) as u32);
         set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
         set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
         set(&mut r, 0x28800, 2 | 4 | (1 << 4));
         let (t, facts) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
@@ -767,7 +1412,9 @@ mod tests {
         set(&mut r, 0x28044, 1);
         set(&mut r, 0x2801C, (511 << 16) | 1023);
         set(&mut r, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut r, 0x28050, (0x1102590000u64 >> 8) as u32);
         set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
         // Depth test and write, stencil enabled with a REPLACE operation (ZPASS) and a write mask: both planes are written.
         set(&mut r, 0x28800, 2 | 4 | 1);
         set(&mut r, 0x2842C, 3 << 4);
@@ -798,7 +1445,9 @@ mod tests {
         set(&mut r, 0x28044, 0x2000_0181);
         set(&mut r, 0x2801C, (2159 << 16) | 3839);
         set(&mut r, 0x28048, 0x10c7_8800);
+        set(&mut r, 0x28050, 0x10c7_8800);
         set(&mut r, 0x2804C, 0x10c9_8600);
+        set(&mut r, 0x28054, 0x10c9_8600);
         set(&mut r, 0x28800, 0x0060_07B3);
         set(&mut r, 0x2842C, 0x0011_1000);
         set(&mut r, 0x28430, 0x0180_C343);
@@ -868,5 +1517,368 @@ mod tests {
         let a = attachment(Some(v), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         assert_eq!((a.load_op, a.store_op, a.image_layout), (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL));
         assert_eq!(attachment(None, vk::ImageLayout::GENERAL).image_view, vk::ImageView::null());
+    }
+
+    // ---- coverage round R6: the field table and its gates ----
+
+    /// One colour slot `n` written: its own surface base, 256x128, RG16F (mode 27), the draw's masks and export format naming it.
+    fn color_n(r: &mut Regs, n: u32) {
+        set(r, 0x28808, 0x00CC0010);
+        let (m, f) = (ctx(r, 0x28238) | (0xF << (4 * n)), ctx(r, 0x28714) | (4 << (4 * n)));
+        set(r, 0x28238, m);
+        set(r, 0x2823C, m);
+        set(r, 0x28714, f);
+        let base = 0x10d0_0000_0000u64 + 0x100_0000 * n as u64;
+        set(r, 0x28C60 + 0x3C * n, (base >> 8) as u32);
+        set(r, 0x28E40 + 4 * n, (base >> 40) as u32);
+        set(r, 0x28C70 + 0x3C * n, (5 << 2) | (7 << 8));
+        set(r, 0x28EC0 + 4 * n, (255 << 14) | 127);
+        set(r, 0x28EE0 + 4 * n, 27 << 14);
+    }
+
+    /// The base state of the field tests: all eight colour slots written, a D32 plane with an S8 plane tested and written (depth
+    /// LESS, stencil REPLACE with a write mask), read and write bases equal, no clear. It decodes.
+    fn all_targets() -> Regs {
+        let mut r = Regs::new();
+        for n in 0..8 {
+            color_n(&mut r, n);
+        }
+        set(&mut r, 0x28040, 3);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (127 << 16) | 255);
+        for (read, write, hi_read, hi_write, base) in [(0x28048, 0x28050, 0x28068, 0x28070, 0x1102_5900u32), (0x2804C, 0x28054, 0x2806C, 0x28074, 0x1102_7900)] {
+            set(&mut r, read, base);
+            set(&mut r, write, base);
+            set(&mut r, hi_read, 0);
+            set(&mut r, hi_write, 0);
+        }
+        set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4));
+        set(&mut r, 0x2842C, 3 << 4);
+        set(&mut r, 0x28430, 0xFF << 16);
+        r
+    }
+
+    /// `bits` set in the register at `a`, the rest kept.
+    fn or_bits(r: &mut Regs, a: u32, bits: u32) {
+        let w = ctx(r, a) | bits;
+        set(r, a, w);
+    }
+
+    fn all_sel(r: &Regs) -> ColorSelect {
+        ColorSelect::of(r, 0xFF)
+    }
+
+    /// The field value `v` written into bits `lo..=hi` of the register of instance `k`.
+    fn put_field(r: &mut Regs, f: &Field, k: u32, v: u32) {
+        let a = f.addr + k * f.stride;
+        let mask = if f.hi - f.lo == 31 { u32::MAX } else { ((1u32 << (f.hi - f.lo + 1)) - 1) << f.lo };
+        let w = (ctx(r, a) & !mask) | ((v << f.lo) & mask);
+        set(r, a, w);
+    }
+
+    #[test]
+    fn the_field_table_is_one_row_per_id_and_every_field_fits_its_register() {
+        let mut seen = std::collections::HashSet::new();
+        for f in FIELDS {
+            assert!(seen.insert(f.id), "{} twice", f.id);
+            assert!(f.lo <= f.hi && f.hi < 32 && f.addr >= 0x28000 && f.addr % 4 == 0 && f.count >= 1, "{}", f.id);
+            assert!(f.count == 1 || f.stride >= 4, "{}", f.id);
+        }
+        assert_eq!(FIELDS.len(), 293);
+        let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
+        assert_eq!(
+            (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_))), count(|d| matches!(d, Disp::Unsourced(_)))),
+            (4, 96, 189, 4)
+        );
+        // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
+        for f in FIELDS {
+            assert!(!f.name.is_empty() && f.name != "?", "{} has no name", f.id);
+            assert!(f.why().len() > 40, "{}", f.id);
+            match f.disp {
+                Disp::Inert(w) => assert!(w.reason().len() > 20 && w.source().contains("Mesa") || w.source().contains("RDNA2"), "{}", f.id),
+                Disp::Unsourced(k) => assert!(owner_question(k).len() > 40, "{}", f.id),
+                _ => {}
+            }
+        }
+        assert!(decode(&all_targets(), all_sel(&all_targets())).is_ok());
+    }
+
+    /// Every row that names a refusal: with the field set to its smallest value outside what the decode applies, on every instance
+    /// of the register the draw writes, the decode refuses by that name. The rows whose trigger is not one field value (a format
+    /// pair, a stencil export that needs a consumed stencil test) are checked by name in the tests after this one.
+    #[test]
+    fn every_refused_field_refuses_by_its_name_on_every_written_instance() {
+        let special = ["ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
+        let mut exercised = 0;
+        for f in FIELDS {
+            let Disp::Refused(name) = f.disp else { continue };
+            if special.contains(&f.id) {
+                continue;
+            }
+            // The smallest value outside what is applied: 1, except where the field is a width of a count (SLICE_MAX 2048 and up, a
+            // RESOURCE_TYPE of 3, whose 0..2 the image rule reads).
+            let v = match f.id {
+                "ctx-1000" => 1 << 11,
+                "ctx-1061" => 3,
+                // BLEND_OPT_*: 1 is FORCE_OPT_DISABLE, the plain path; CONSERVATIVE_Z_EXPORT 1 and 2 are promises, 3 is reserved.
+                "ctx-1014" | "ctx-1015" => 2,
+                "ctx-0507" => 3,
+                _ => 1,
+            };
+            for k in 0..f.count {
+                let mut r = all_targets();
+                // The rows that act only beside another bit: lossy DCC with DCC_ENABLE, BLEND_BYPASS with the slot's blend on, the disable bit
+                // with the alpha to mask enable, the SRESULTS enables with a plane bound (all_targets has one).
+                match f.id {
+                    "ctx-1036" | "ctx-1037" => or_bits(&mut r, 0x28C70 + 0x3C * k, (1 << 28)),
+                    "ctx-1010" => set(&mut r, 0x28780 + 4 * k, 1 << 30),
+                    "ctx-0505" => set(&mut r, 0x28B70, 1),
+                    _ => {}
+                }
+                put_field(&mut r, f, k, v);
+                let got = decode(&r, all_sel(&r)).err();
+                // A clear of a bound plane is named for the plane (`depth_clear_unsupported`); the rest by the row's own name.
+                assert_eq!(got, Some(name), "{} instance {} value {}", f.id, k, v);
+                exercised += 1;
+            }
+        }
+        // 45 rows by one value each, the instanced ones on all eight slots.
+        assert!(exercised >= 190, "{exercised}");
+    }
+
+    #[test]
+    fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
+        // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with one.
+        let mut r = all_targets();
+        set(&mut r, 0x28000, 1 << 12);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        let mut r = Regs::new();
+        set(&mut r, 0x28034, (64 << 16) | 64);
+        set(&mut r, 0x28000, 1 << 12);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL));
+        // ctx-0094 DB_Z_INFO.FORMAT Z_24 (2): not admitted. Z_INVALID (0) with no stencil: no depth plane. Z_16 and Z_32_FLOAT: admitted.
+        let mut r = all_targets();
+        for (z, ok) in [(0u32, true), (1, true), (2, false), (3, true)] {
+            set(&mut r, 0x28040, z);
+            set(&mut r, 0x28044, if z == 1 { 0 } else { 1 });
+            let d = decode(&r, all_sel(&r));
+            assert_eq!(d.is_ok(), ok, "format {z}");
+            if !ok {
+                assert_eq!(d, Err(refusal::DEPTH_FORMAT_UNMAPPED));
+            }
+        }
+        // ctx-0494 CB_COLOR_CONTROL.MODE 2..7 refuse; 0 and 1 are the two applied modes.
+        let mut r = all_targets();
+        for mode in 0..8u32 {
+            set(&mut r, 0x28808, 0x00CC0000 | (mode << 4));
+            assert_eq!(decode(&r, all_sel(&r)).is_ok(), mode < 2, "mode {mode}");
+            if mode > 1 {
+                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::CB_MODE_UNSUPPORTED));
+            }
+        }
+        // ctx-0497 and ctx-0498: the exported stencil test or op value with a consumed stencil test.
+        for bit in [1u32, 2] {
+            let mut r = all_targets();
+            set(&mut r, 0x2880C, 1 << bit);
+            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::STENCIL_EXPORT_UNSUPPORTED), "bit {bit}");
+            // Not consumed (both faces ALWAYS, every operation KEEP): admitted.
+            set(&mut r, 0x2842C, 0);
+            set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4) | (7 << 8) | (7 << 20) | (1 << 7));
+            assert!(decode(&r, all_sel(&r)).is_ok(), "bit {bit} not consumed");
+        }
+        // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
+        // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), false), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), false)] {
+            let mut r = all_targets();
+            set(&mut r, 0x28C70, info);
+            let d = decode(&r, all_sel(&r));
+            assert_eq!(d.is_ok(), ok, "info {info:#x}");
+            if !ok {
+                assert_eq!(d, Err(refusal::COLOR_FORMAT_UNMAPPED));
+            }
+        }
+    }
+
+    /// The bits the gates leave alone: every inert field and every row left to the owner, set to all ones on each instance one field at a
+    /// time, changes nothing in the decode (the must-change-nothing test of the round R6b), and so do the admitted values of the rows
+    /// that refuse only some values.
+    #[test]
+    fn an_inert_or_listed_field_changes_nothing_in_the_decode() {
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        let mut n = 0;
+        for f in FIELDS {
+            if !matches!(f.disp, Disp::Inert(_) | Disp::Unsourced(_)) {
+                continue;
+            }
+            for k in 0..f.count {
+                let mut r = all_targets();
+                let ones = if f.hi - f.lo == 31 { u32::MAX } else { (1u32 << (f.hi - f.lo + 1)) - 1 };
+                put_field(&mut r, f, k, ones);
+                assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{} instance {}", f.id, k);
+                n += 1;
+            }
+        }
+        assert!(n >= 193, "{n}");
+        // The DCC fields beside DCC_ENABLE, every slot: the encoding fields still change nothing; only the lossy precisions refuse.
+        let mut with_dcc = all_targets();
+        for k in 0..8 {
+            or_bits(&mut with_dcc, 0x28C70 + 0x3C * k, (1 << 28));
+        }
+        let want_dcc = decode(&with_dcc, all_sel(&with_dcc)).unwrap();
+        for f in FIELDS.iter().filter(|f| matches!(f.disp, Disp::Inert(Why::DccMetadata)) && f.addr == 0x28C78) {
+            for k in 0..f.count {
+                let mut r = with_dcc.clone();
+                put_field(&mut r, f, k, (1u32 << (f.hi - f.lo + 1)) - 1);
+                assert_eq!(decode(&r, all_sel(&r)), Ok(want_dcc), "{} instance {}", f.id, k);
+            }
+        }
+        // The admitted values of the partly refused rows: BLEND_OPT 0 and 1, CONSERVATIVE_Z_EXPORT 0 to 2.
+        for (a, lo, v) in [(0x28C70u32, 20u32, 0u32), (0x28C70, 20, 1), (0x28C70, 23, 0), (0x28C70, 23, 1), (0x2880C, 13, 0), (0x2880C, 13, 1), (0x2880C, 13, 2)] {
+            let mut r = all_targets();
+            or_bits(&mut r, a, (v << lo));
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{a:#x} bit {lo} value {v}");
+        }
+    }
+
+    /// The rows that refuse only beside another bit, and the slot or plane they look at.
+    #[test]
+    fn the_r6b_gates_act_beside_their_condition_and_only_on_what_the_draw_uses() {
+        // BLEND_BYPASS (INFO bit 16) with the blend off is the state the slot is in: admitted. With CB_BLENDn_CONTROL.ENABLE it refuses.
+        let mut r = all_targets();
+        or_bits(&mut r, 0x28C70, (1 << 16));
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        set(&mut r, 0x28780, 1 << 30);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_BLEND_BYPASS_WITH_BLEND));
+        // A slot the draw does not write is not read.
+        assert!(decode(&r, ColorSelect::of(&r, 0xFE)).is_ok());
+        // ALPHA_TO_MASK_DISABLE (DB_SHADER_CONTROL bit 11) with the alpha to mask enable clear: admitted; with it set: refused.
+        let mut r = all_targets();
+        set(&mut r, 0x2880C, 1 << 11);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        set(&mut r, 0x28B70, 1);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE));
+        // The enable alone is the alpha to coverage rule's.
+        set(&mut r, 0x2880C, 0);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        // Lossy DCC: the precision words with DCC_ENABLE refuse, without it they are not read; a slot not written is not read.
+        let mut r = all_targets();
+        set(&mut r, 0x28C78 + 0x3C * 2, 0xF << 14);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        or_bits(&mut r, 0x28C70 + 0x3C * 2, (1 << 28));
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_DCC_LOSSY_UNMODELED));
+        assert!(decode(&r, ColorSelect::of(&r, 0xFB)).is_ok());
+        // SX_BLEND_OPT_EPSILON: slot n's nibble, nothing for another slot's.
+        let mut r = all_targets();
+        set(&mut r, 0x28758, 0xF << 12);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::SX_BLEND_OPT_UNMODELED));
+        assert!(decode(&r, ColorSelect::of(&r, 0xF7)).is_ok());
+        // The colour-kill overrides need a colour slot; the shader order bits and EQAA need nothing but a draw.
+        let mut r = all_targets();
+        set(&mut r, 0x2800C, 1 << 10);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_COLOR_KILL_UNMODELED));
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        let mut r = Regs::new();
+        set(&mut r, 0x28034, (64 << 16) | 64);
+        set(&mut r, 0x2880C, 1 << 9);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
+        // DB_EQAA with no colour slot and no plane: no surface it describes.
+        let mut r = Regs::new();
+        set(&mut r, 0x28034, (64 << 16) | 64);
+        set(&mut r, 0x28804, 0x7);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        // The SRESULTS enables need a bound plane: refused with one, read with none as nothing.
+        let mut r = all_targets();
+        set(&mut r, 0x28AC4, 1 << 24);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DB_SRESULTS_COMPARE_UNMODELED));
+        set(&mut r, 0x28040, 0);
+        set(&mut r, 0x28044, 0);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        // View slices (row ctx-1000): bits 31:30 of CB_COLORn_VIEW are no field and change nothing; bit 24 is SLICE_MAX 2048 and refuses.
+        let mut r = all_targets();
+        let want = decode(&r, all_sel(&r)).unwrap();
+        set(&mut r, 0x28C6C, 3 << 30);
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want));
+        set(&mut r, 0x28C6C, 1 << 24);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_VIEW_SLICE_MAX_WIDE));
+        // A SLICE_MAX bit above bit 23 is a slice of the colour view (13 bits), not the depth view's read-only flag.
+        set(&mut r, 0x28C6C, 5 << 13);
+        assert_eq!(decode(&r, all_sel(&r)).unwrap().0.colors[0].unwrap().slices, (0, 5));
+    }
+
+    /// The conditions the gates have: a field acts only on the surface or slot the draw uses.
+    #[test]
+    fn the_gates_look_only_at_what_the_draw_uses() {
+        // A slot the draw does not write: its field changes nothing.
+        let mut r = all_targets();
+        set(&mut r, 0x28808, 0x00CC0010);
+        let ok = decode(&r, ColorSelect::of(&r, 0x01)).unwrap();
+        set(&mut r, 0x28C70 + 0x3C * 3, ((5 << 2) | (7 << 8)) | (1 << 13));
+        set(&mut r, 0x28C74 + 0x3C * 3, 1 << 12);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0x01)), Ok(ok));
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::MSAA_UNSUPPORTED));
+        // No colour slot: DEGAMMA, coverage out and the depth-result colour writes have no colour write to act on.
+        let mut r = all_targets();
+        set(&mut r, 0x28808, 0x00CC0018);
+        set(&mut r, 0x28428, 1);
+        let dctl = ctx(&r, 0x28800) | (3 << 30);
+        set(&mut r, 0x28800, dctl);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::CB_DEGAMMA_UNSUPPORTED));
+        // A write base other than the read base is no matter for a plane the draw does not write (depth read-only: DB_DEPTH_VIEW bit 24).
+        let mut r = all_targets();
+        set(&mut r, 0x28050, 0x1234);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DEPTH_WRITE_BASE_DIFFERS));
+        set(&mut r, 0x28008, 1 << 24);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+        // The depth-result colour bits only when a test can fail: depth and stencil tests off.
+        let mut r = all_targets();
+        set(&mut r, 0x28800, 3 << 30);
+        assert!(decode(&r, all_sel(&r)).is_ok());
+    }
+
+    /// DB_STENCILREFMASK_BF (0x28434) as the back face's Vulkan words: reference bits 7:0, compare mask 15:8, write mask 23:16; the
+    /// op value (31:24) is read only through the exported stencil op, which a consumed stencil test refuses, so it changes no word.
+    #[test]
+    fn the_back_face_stencil_fields_reach_the_vulkan_words() {
+        use crate::gpu::native_pass::direct::part::RasterRegs;
+        let words = |bf: u32, back: bool| {
+            let dctl = 1 | (if back { 1 << 7 } else { 0 }) | (7 << 8) | (7 << 20);
+            RasterRegs {
+                mode: 0, rect: false, prim: 0, indexed: false, restart_word: 0, dctl, sctl: 0, z_test: false, z_write: false,
+                refm: 0x0011_2233, refm_bf: bf, poly: [0; 5], depth_clear: 0, eq_bias: None,
+            }
+            .facts()
+            .stencil
+        };
+        let s = words(0x7A_5C_3E_91, true);
+        assert_eq!((s[1].reference, s[1].compare_mask, s[1].write_mask), (0x91, 0x3E, 0x5C));
+        // The front face keeps its own register.
+        assert_eq!((s[0].reference, s[0].compare_mask, s[0].write_mask), (0x33, 0x22, 0x11));
+        // The op value does not reach a word.
+        assert_eq!(words(0x7A_5C_3E_91, true), words(0xFF_5C_3E_91, true));
+        // With BACKFACE_ENABLE clear the back face takes the front words and the BF register is not read.
+        assert_eq!(words(0x7A_5C_3E_91, false)[1], words(0, false)[1]);
+    }
+
+    /// The three fmt rows of the downconvert values: 0 (NO_CONVERSION) is applied (nothing converts), every other value of the 4-bit
+    /// field, 1..11 named by Mesa and 12..15 unnamed, refuses on a written slot.
+    #[test]
+    fn sx_ps_downconvert_values_refuse_except_no_conversion() {
+        for slot in 0..8u32 {
+            for v in 0..16u32 {
+                let mut r = all_targets();
+                set(&mut r, 0x28754, v << (4 * slot));
+                let d = decode(&r, all_sel(&r));
+                assert_eq!(d.is_ok(), v == 0, "slot {slot} value {v}");
+                if v != 0 {
+                    assert_eq!(d, Err(refusal::SX_DOWNCONVERT_UNSUPPORTED));
+                }
+            }
+        }
+        // A slot the draw does not write: not read.
+        let mut r = all_targets();
+        set(&mut r, 0x28754, 0xFFFF_FFF0);
+        assert!(decode(&r, ColorSelect::of(&r, 0x01)).is_ok());
     }
 }

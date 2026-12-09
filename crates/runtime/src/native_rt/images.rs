@@ -3070,6 +3070,18 @@ impl Reg {
         i != 0 && self.made.is_ok(i, 0) && self.idx_owner[0].get(i as usize).copied().flatten().is_some_and(|k| crate::gpu::images::is_depth(k.format))
     }
 
+    /// The image sampled heap index `i`'s view was made of, and whether that view is made and
+    /// current (diagnosis: `DS_NATIVE_CMP_LOG`, the images compares read).
+    pub fn view_owner(&self, i: u32) -> (Option<ImageKey>, bool) {
+        (self.idx_owner[0].get(i as usize).copied().flatten(), i != 0 && self.made.is_ok(i, 0))
+    }
+
+    /// When the GPU last wrote image `k` (the executor's flip, `note_written`) and the program
+    /// that last stored to it, if any (diagnosis, `DS_NATIVE_CMP_LOG`).
+    pub fn gpu_writes(&self, k: &ImageKey) -> (Option<u64>, Option<u64>) {
+        (self.written_at.get(k).copied(), self.written.get(k).copied())
+    }
+
     /// The class of the view registered at heap index `i` (`exec::Run::image_classes`).
     pub fn view_class(&self, i: u32, storage: bool) -> Option<NumClass> {
         if i == 0 {

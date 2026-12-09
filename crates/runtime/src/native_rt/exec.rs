@@ -6704,6 +6704,8 @@ pub static AB_DEPTHCMP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU
 /// The dispatches and draws made through such variants (or their general forms meanwhile).
 static DEPTHCMP_COMMANDS: AtomicU64 = AtomicU64::new(0);
 
+static CMP_LOG: OnceLock<u64> = OnceLock::new();
+
 fn depthcmp_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     match AB_DEPTHCMP.load(Ordering::Relaxed) {
@@ -17794,9 +17796,27 @@ impl Run {
             if matches!(h.kind, H::Sampled { dim: D::D1 | D::D1Array | D::D2 | D::D2Array, depth: false, .. }) && h.resource < 64 && prog.cmp_images >> h.resource & 1 != 0 && rec.get(h.at as usize).is_some_and(|&i| self.img.view_is_depth(i)) {
                 classes.push((DEPTH_TAG | h.resource, rdna::translate::NumClass::Float));
                 any = true;
+            } else if prog.cmp_images >> h.resource.min(63) & 1 != 0 && crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) >= *CMP_LOG.get_or_init(|| std::env::var("DS_NATIVE_CMP_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(u64::MAX)) {
+                self.cmp_log(prog, h, rec);
             }
         }
         any
+    }
+
+    /// The image a compared handle's view holds when no depth variant takes it, once a program
+    /// and resource from title flip `DS_NATIVE_CMP_LOG` on: its key, whether made, and the
+    /// images at its base.
+    #[cold]
+    fn cmp_log(&self, prog: &Prog, h: &rdna::translate::native::Handle, rec: &[u32]) {
+        static SEEN: std::sync::Mutex<Option<HashSet<(u64, usize)>>> = std::sync::Mutex::new(None);
+        if !SEEN.lock().map(|mut g| g.get_or_insert_with(HashSet::default).insert((prog.hash, h.resource))).unwrap_or(false) {
+            return;
+        }
+        let i = rec.get(h.at as usize).copied().unwrap_or(0);
+        let (k, made) = self.img.view_owner(i);
+        let here = k.map(|k| self.img.at_base(k.base)).unwrap_or_default();
+        let (at, by) = k.map(|k| self.img.gpu_writes(&k)).unwrap_or_default();
+        crate::info!("native exec: compare of {:016x} resource {} ({:?}) at view {i} without a depth variant at flip {}: its image {:?} (made {made}; the GPU's last write at executor flip {at:?} of {}, by {by:016x?}); at its base: {here}", prog.hash, h.resource, h.kind, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed), k, self.flips);
     }
 
     /// The watched address's three dwords in the executor's memory after an

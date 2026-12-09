@@ -1743,3 +1743,17 @@ fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
     assert_eq!(rig.host.rd64(A), 0);
     assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::RELEASE_MEM_SYSTEM_CLOCK), 1);
 }
+
+#[test]
+fn submit_device_lost_reports_to_hostlife() {
+    // A lost device is reported (the host ends the run once: `hostlife`); the other counts of reports in a test build only grow.
+    let before = crate::gpu::native_frame::hostlife::test_reports();
+    let r = Rig::new();
+    let g = r.gfx();
+    r.spine.release(g, vec![label(A, 1)]).unwrap();
+    r.spine.end_submission(g, 1, true).unwrap();
+    r.fake.lost.store(true, Ordering::SeqCst);
+    r.step();
+    assert_eq!(r.spine.fatal(), Some(name::STOP_DEVICE_LOST));
+    assert!(crate::gpu::native_frame::hostlife::test_reports() > before, "the device loss reached hostlife");
+}

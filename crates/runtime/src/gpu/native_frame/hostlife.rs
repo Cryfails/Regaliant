@@ -1,0 +1,161 @@
+//! Host lifecycle rules of the native engine (lane ex1hostlife): which engine a start selects, what a lost device
+//! and a failed Vulkan start-up do, and the one process-wide lost flag every free path reads.
+//!
+//! * Gate (`gate_by`): GPU work is executed when `DS_GPU=1`, or when `DS_GPU` is unset on a player install; any
+//!   other value turns it off (diagnosis: the work is only decoded). `gpu::exec::wanted_on` is this function.
+//! * Engine (`native_wanted`): the native reader is the default engine of a player install; `DS_NATIVE_FRAME=0` selects
+//!   the old core while it exists; a development checkout selects native only with `DS_NATIVE_FRAME=1` (as before).
+//!   The default flip of a player install waits for the owner's cutover word: `CUTOVER_DONE` is false until then, so
+//!   `native_frame::selected` changes nothing today.
+//! * Lost device (`report_device_lost`): Vulkan spec, `VK_ERROR_DEVICE_LOST`: "the logical device ... has been lost";
+//!   after a device loss the application destroys the device and treats its objects as invalid, nothing more can be
+//!   drawn. A PC engine therefore ends the run: the first report sets the process flag, keeps the run directory
+//!   (`crate::keep_run`), logs once, then ends the game with `EXIT_DEVICE_LOST` and the player message after the
+//!   device's own reports are logged (`DEVICE_LOST_DELAY`, the old core's wait, `gpu::exec::lose_device`). Later
+//!   reports do nothing. The old core's own flag and rule (`exec::lose_device`) are unchanged.
+//! * Failed start-up (`vk_init_failed`): a failed `vk::init` ends the game at once with `EXIT_NO_GPU` and the player
+//!   message, through the same sink (the old rule of `exec::enabled`, `crate::no_gpu_exit`).
+//! * Free paths (`is_lost`, `free_allowed`): after the flag no free path frees a Vulkan object (spec above: the
+//!   objects are invalid, and the game ends within seconds).
+//!
+//! The exit and the message go through an injected `Sink` so the rules are tested without a process exit.
+//! Cost: nothing per frame or per command (one atomic load in a free path, a set-once swap in a failure path).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// The owner's cutover word (G231/G232) has been given: a player install selects the native reader by default.
+/// Until then `native_frame::selected` is as before (only `DS_NATIVE_FRAME=1`).
+pub const CUTOVER_DONE: bool = false;
+
+/// The time between the first device-lost report and the end of the game: the device's fault and checkpoint
+/// reports are logged meanwhile (the old core's 3 s, `gpu::exec::lose_device`).
+pub const DEVICE_LOST_DELAY: Duration = Duration::from_secs(3);
+
+/// `v == 1` on, any other value off, unset the default.
+fn on_by(value: Option<&str>, default: bool) -> bool {
+    match value {
+        Some(v) => v == "1",
+        None => default,
+    }
+}
+
+/// The one decision whether GPU work is executed: `DS_GPU=1` on, any other value off, unset: on for a player install.
+pub fn gate_by(env_ds_gpu: Option<&str>, player_install: bool) -> bool {
+    on_by(env_ds_gpu, player_install)
+}
+
+/// The one decision which engine runs: `DS_NATIVE_FRAME=1` native, any other value the old core, unset: native on a
+/// player install (`player_install` is already `default_native(...)`: false until `CUTOVER_DONE`).
+pub fn native_wanted(env_ds_native_frame: Option<&str>, player_install: bool) -> bool {
+    on_by(env_ds_native_frame, player_install)
+}
+
+/// Whether an unset `DS_NATIVE_FRAME` means native: a player install, once the owner has given the cutover word.
+pub fn default_native(player_install: bool) -> bool {
+    player_install && CUTOVER_DONE
+}
+
+/// What the host does for the rules: the exit (after `after`), the log line, the kept run directory.
+pub trait Sink {
+    /// Keep this run's directory from pruning, naming why.
+    fn keep_run(&self, reason: &str);
+    /// One error line in the log.
+    fn log(&self, line: &str);
+    /// End the game with `code` and the player message for it, `reason` named in it, after `after` (zero: now).
+    fn end(&self, code: u32, reason: &str, after: Duration);
+}
+
+/// The first device-lost report on `lost`: sets the flag, keeps the run directory, logs once, ends the game with
+/// `EXIT_DEVICE_LOST` after `DEVICE_LOST_DELAY`. True for the first report, false (nothing done) for later ones.
+pub fn report_device_lost(lost: &AtomicBool, sink: &dyn Sink, what: &str) -> bool {
+    if lost.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    sink.keep_run("the GPU device was lost");
+    sink.log(&format!("hostlife: the GPU device was lost ({what}): the game ends in {} s", DEVICE_LOST_DELAY.as_secs()));
+    sink.end(crate::EXIT_DEVICE_LOST, "the GPU device was lost", DEVICE_LOST_DELAY);
+    true
+}
+
+/// A failed `vk::init`: the game ends at once with `EXIT_NO_GPU` and the player message.
+pub fn vk_init_failed(sink: &dyn Sink, error: &str) {
+    sink.end(crate::EXIT_NO_GPU, &format!("Vulkan: {error}"), Duration::ZERO);
+}
+
+/// Whether a free path may free a Vulkan object: not after the lost flag `lost`.
+pub fn free_allowed_by(lost: &AtomicBool) -> bool {
+    !lost.load(Ordering::Acquire)
+}
+
+/// The process-wide lost flag: set by the first `device_lost` report.
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the device was lost (the process flag).
+#[allow(dead_code)] // read by the free paths (imagelife retire, window frees) as they land
+pub fn is_lost() -> bool {
+    LOST.load(Ordering::Acquire)
+}
+
+/// Whether a free path may free a Vulkan object now (the process flag).
+#[allow(dead_code)] // read by the free paths (imagelife retire, window frees) as they land
+pub fn free_allowed() -> bool {
+    free_allowed_by(&LOST)
+}
+
+/// The host's sink: the real log, run directory, message box and exit.
+pub struct HostSink;
+
+impl Sink for HostSink {
+    fn keep_run(&self, reason: &str) {
+        crate::keep_run(reason);
+    }
+
+    fn log(&self, line: &str) {
+        crate::error!("{line}");
+    }
+
+    fn end(&self, code: u32, reason: &str, after: Duration) {
+        let reason = reason.to_string();
+        if after.is_zero() {
+            end_now(code, &reason);
+        }
+        // (The reporting thread is a game or completion thread that goes on meanwhile: the exit is its own thread.)
+        let _ = std::thread::Builder::new().name("device-lost".into()).spawn(move || {
+            std::thread::sleep(after);
+            end_now(code, &reason);
+        });
+    }
+}
+
+/// `EXIT_NO_GPU` ends as `crate::no_gpu_exit` (its thread summary needs the Vulkan context that is missing), others by `fatal_exit`.
+fn end_now(code: u32, reason: &str) -> ! {
+    if code == crate::EXIT_NO_GPU {
+        crate::no_gpu_exit(reason)
+    }
+    crate::fatal_exit(code, reason)
+}
+
+/// The native submit saw `BackendError::DeviceLost` (`submit::Spine::fail`): the first report ends the run. In a test
+/// build nothing is set or ended; the reports are counted (`test_reports`).
+pub fn device_lost(what: &str) -> bool {
+    #[cfg(not(test))]
+    {
+        report_device_lost(&LOST, &HostSink, what)
+    }
+    #[cfg(test)]
+    {
+        let _ = what;
+        TEST_REPORTS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+}
+
+#[cfg(test)]
+static TEST_REPORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test builds: the number of `device_lost` calls so far (other tests only add to it).
+#[cfg(test)]
+pub fn test_reports() -> u64 {
+    TEST_REPORTS.load(Ordering::SeqCst)
+}

@@ -25,10 +25,13 @@
 //! * the completion thread publishes a batch's CPU effects after the writers it waits on have published theirs.
 
 pub mod device;
+pub mod pending;
 pub mod rows;
 pub mod waits;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pending_tests;
 
 use super::effects::{Host, compare};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -381,6 +384,8 @@ pub struct Spine {
     waited_a: [[AtomicU64; MAX_QUEUES]; MAX_QUEUES],
     wake: (Mutex<u64>, Condvar),
     hist: Mutex<HashMap<u64, Hist>>,
+    /// The pending CPU effects of every queue, for the GPU readers' check (`pending.rs`).
+    pend: pending::Pend,
     /// Record order: stamped on every booking of an effect and on every note a live engine makes on its book, so that "after" means
     /// recorded after, across queues. (`wseq` is publish order.)
     rseq: AtomicU64,
@@ -428,6 +433,7 @@ impl Spine {
             waited_a: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             wake: (Mutex::new(0), Condvar::new()),
             hist: Mutex::new(HashMap::new()),
+            pend: pending::Pend::default(),
             rseq: AtomicU64::new(0),
             waiting_mask: AtomicU8::new(0),
             fatal: OnceLock::new(),
@@ -830,18 +836,20 @@ impl Spine {
         q.pending += 1;
         let open_empty = !q.open.has_work() && q.open.waits == [0; MAX_QUEUES];
         let rseq = self.next_rseq();
-        let value = if open_empty && !q.closed.is_empty() {
+        let ranges = pending::cpu_ranges(&e);
+        let (value, at) = if open_empty && !q.closed.is_empty() {
             let b = q.closed.back_mut().unwrap();
             b.push_effect(e, rseq);
-            b.value
+            (b.value, b.effects.len())
         } else if open_empty && !q.inflight.is_empty() {
             let b = q.inflight.back_mut().unwrap();
             b.push_effect(e, rseq);
-            b.value
+            (b.value, b.effects.len())
         } else {
             q.open.push_effect(e, rseq);
-            q.last_value + 1
+            (q.last_value + 1, q.open.effects.len())
         };
+        self.pend.note(slot, value, at, &ranges);
         let own = BatchPoint { slot, value };
         if !q.cpu_waits.contains(&own) {
             q.cpu_waits.push(own);
@@ -862,12 +870,18 @@ impl Spine {
         }
         q.pending += 1;
         let rseq = self.next_rseq();
+        let ranges = pending::cpu_ranges(&e);
         if open_empty && !q.closed.is_empty() {
-            q.closed.back_mut().unwrap().push_effect(e, rseq);
+            let b = q.closed.back_mut().unwrap();
+            b.push_effect(e, rseq);
+            self.pend.note(slot, b.value, b.effects.len(), &ranges);
         } else if open_empty && !q.inflight.is_empty() {
-            q.inflight.back_mut().unwrap().push_effect(e, rseq);
+            let b = q.inflight.back_mut().unwrap();
+            b.push_effect(e, rseq);
+            self.pend.note(slot, b.value, b.effects.len(), &ranges);
         } else {
             q.open.push_effect(e, rseq);
+            self.pend.note(slot, q.last_value + 1, q.open.effects.len(), &ranges);
             if open_empty {
                 // Only a batch that is being published holds the work: the effect rides a batch of its own after it.
                 self.close_open(slot, &mut q);
@@ -885,7 +899,9 @@ impl Spine {
         q.pending += effects.len() as u64;
         let rseq = self.next_rseq();
         for e in effects {
+            let ranges = pending::cpu_ranges(&e);
             q.open.push_effect(e, rseq);
+            self.pend.note(slot, q.last_value + 1, q.open.effects.len(), &ranges);
         }
         Ok(self.close_open(slot, &mut q))
     }
@@ -930,6 +946,7 @@ impl Spine {
         let mut g = self.hist.lock();
         if !g.contains_key(&addr) && g.len() >= HISTORY_CAP {
             acc.history_full += 1;
+            self.pend_hist_full(slot);
             return;
         }
         let h = g.entry(addr).or_default();
@@ -1193,6 +1210,7 @@ impl Spine {
             self.done_a[slot].fetch_max(q.done, Ordering::AcqRel);
             q.publishing = None;
             q.pending = q.pending.saturating_sub(effects);
+            self.pend.retire(slot, last);
             q.stats.add(&acc);
             self.advance_ct(slot, &mut q);
             self.wake_all();
@@ -1362,6 +1380,7 @@ impl Spine {
                 self.backend.wait_barrier(cmd);
                 q = self.q(slot);
                 q.waited_effect = effect;
+                self.pend_waited_effect(slot, effect);
             } else {
                 // Effects already recorded must signal before they can be depended on. Only later work waits.
                 if q.open.has_work() {

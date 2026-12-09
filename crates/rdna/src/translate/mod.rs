@@ -66,6 +66,7 @@
 mod active;
 mod alu;
 pub mod export_class;
+pub mod floatmode;
 pub mod fmtplan;
 pub mod gs;
 mod mem;
@@ -878,6 +879,10 @@ pub struct Spec {
     /// `addresses` (else the stage is refused by name, `fmtplan::refusal::VERTEX_INPUT_OVER_LIMIT`). Part of the spec's words and hash only
     /// when set.
     pub vertex_input_limit: Option<u32>,
+    /// The program's own float mode, from its stage's RSRC1 (`floatmode::FloatMode`): the module declares its own Vulkan float controls
+    /// and the OMOD, CLAMP and MODE rules follow it. None: no mode (the old core's translations, tests): the module declares none. Part of
+    /// the spec's words and hash only when set.
+    pub float_mode: Option<floatmode::FloatMode>,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -1055,6 +1060,10 @@ impl std::hash::Hash for Spec {
         if let Some(n) = self.vertex_input_limit {
             0x5649_4C4Du32.hash(state);
             n.hash(state);
+        }
+        if let Some(fm) = self.float_mode {
+            0x464C_4D44u32.hash(state);
+            fm.hash(state);
         }
         if let Some((t, tag)) = self.outlier {
             0x4F55_544Cu32.hash(state);
@@ -1860,6 +1869,8 @@ pub(crate) struct ImageRes {
 
 pub(crate) struct T<'a> {
     pub b: Builder,
+    /// The float mode's f16 types (`floatmode`).
+    pub fm: floatmode::FmState,
     pub t: Types,
     pub glsl: Word,
     pub spec: &'a Spec,
@@ -4001,6 +4012,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
+        fm: Default::default(),
         params: 0,
         mrt_mask: 0,
         pc_var: 0,
@@ -4344,6 +4356,8 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     if ring_writes {
         tr.ring_fn = Some(mem::ring_name_function(&mut tr)?);
     }
+    // The program's float mode: the refusals its value and code give (`floatmode`).
+    floatmode::check_program(&mut tr, code);
     // Function.
     let fn_ty = tr.b.type_function(void, []);
     let func = e(tr.b.begin_function(void, None, spirv::FunctionControl::NONE, fn_ty))?;
@@ -4797,6 +4811,7 @@ pub fn translate(code: &[Inst], plan: &Plan, spec: &Spec) -> R<Output> {
     };
     let iface = tr.interface.clone();
     tr.b.entry_point(model, func, "main", iface);
+    floatmode::declare(&mut tr, func);
     // Hardware rounds every float multiply and add (v_mad_f32 / v_mac_f32
     // are not fused): keep the driver from contracting them into FMAs, which
     // changes results in the last bit (texture coordinates on texel
@@ -6079,6 +6094,7 @@ impl Spec {
             out_semantics,
             lane_identity,
             vertex_input_limit,
+            float_mode,
         } = self;
         let flags = [
             *wave64,
@@ -6188,6 +6204,9 @@ impl Spec {
         }
         if let Some(n) = vertex_input_limit {
             w.push(format!("a{n}"));
+        }
+        if let Some(fm) = float_mode {
+            w.push(format!("m{:x}", fm.word()));
         }
         w.join(" ")
     }
@@ -6346,6 +6365,11 @@ impl Spec {
             vertex_input_limit = Some(n.parse::<u32>().ok()?);
             rest = t.next();
         }
+        let mut float_mode = None;
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('m')) {
+            float_mode = Some(floatmode::FloatMode::from_word(u32::from_str_radix(w, 16).ok()?)?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -6407,6 +6431,7 @@ impl Spec {
             out_semantics,
             lane_identity: f(35),
             vertex_input_limit,
+            float_mode,
         })
     }
 }
@@ -7041,6 +7066,7 @@ mod tests {
             out_semantics: Vec::new(),
             lane_identity: false,
             vertex_input_limit: None,
+            float_mode: None,
         }
     }
 

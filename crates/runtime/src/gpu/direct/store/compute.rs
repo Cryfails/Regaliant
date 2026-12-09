@@ -41,6 +41,8 @@ const MAX_PROGRAM_BYTES: usize = 8 * (MAX_CODE_WORDS + MAX_HEADER_BYTES) + 16 * 
 pub(crate) const REG_PGM_LO: u32 = 0x20C;
 pub(crate) const REG_NUM_THREAD_X: u32 = 0x207;
 pub(crate) const REG_RSRC2: u32 = 0x213;
+/// COMPUTE_PGM_RSRC1 (Mesa gfx103 byte offset 0xB848, the register before COMPUTE_PGM_RSRC2 0xB84C): the program's float mode.
+pub(crate) const REG_RSRC1: u32 = 0x212;
 /// RSRC2 bits: USER_SGPR count 1..5, TGID_X/Y/Z_EN 7..9, TG_SIZE_EN 10, TIDIG_COMP_CNT 11..12, LDS_SIZE 15..23.
 const RSRC2_USER_SGPRS: (u32, u32) = (1, 0x1F);
 const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
@@ -150,12 +152,12 @@ impl ComputeCapture {
 
     /// The capture of a program with no shader object, from the registers its dispatches ran with: the
     /// 0x1e fixed bytes all zero (no stage facts), then the SH pairs the lowering reads (the program
-    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC2). The caller proves
+    /// address pair zeroed as `normalize_header` leaves it, the thread counts, RSRC1, RSRC2). The caller proves
     /// the dispatches agree; the modifier is absent.
-    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
+    pub(crate) fn from_dispatch_registers(code: &[u32], rsrc1: u32, rsrc2: u32, num_thread: [u32; 3]) -> Result<Self, Refusal> {
         let mut header = vec![0u8; 0x1e];
         let pairs = [(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, num_thread[0]), (REG_NUM_THREAD_X + 1, num_thread[1]),
-            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC2, rsrc2)];
+            (REG_NUM_THREAD_X + 2, num_thread[2]), (REG_RSRC1, rsrc1), (REG_RSRC2, rsrc2)];
         header[0x1c] = pairs.len() as u8;
         for (reg, value) in pairs {
             header.extend_from_slice(&reg.to_le_bytes());
@@ -229,6 +231,7 @@ impl ComputeCapture {
 /// `unwrap_or(1)` read them leniently: `hle/libs/agc.rs`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ComputeRegs {
+    pub rsrc1: u32,
     pub rsrc2: u32,
     pub num_thread: [u32; 3],
 }
@@ -264,7 +267,17 @@ impl ComputeRegs {
             Ok(value)
         };
         let num_thread = [one(REG_NUM_THREAD_X)?, one(REG_NUM_THREAD_X + 1)?, one(REG_NUM_THREAD_X + 2)?];
-        Ok(Self { rsrc2: one(REG_RSRC2)?, num_thread })
+        // COMPUTE_PGM_RSRC1 holds the program's float mode: a header without it refuses by name (`float_mode_header_missing`).
+        let rsrc1 = match one(REG_RSRC1) {
+            Err(r) if r.name == refusal::HEADER_REG_MISSING => return Err(Refusal::with(rdna::translate::floatmode::refusal::HEADER_MISSING, format!("{REG_RSRC1:#x}"))),
+            other => other?,
+        };
+        Ok(Self { rsrc1, rsrc2: one(REG_RSRC2)?, num_thread })
+    }
+
+    /// The program's float mode (RSRC1's FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL).
+    pub(crate) fn float_mode(&self) -> rdna::translate::floatmode::FloatMode {
+        rdna::translate::floatmode::FloatMode::from_rsrc1(Stage::Compute, self.rsrc1)
     }
 
     pub(crate) fn user_sgprs(&self) -> u32 {
@@ -345,6 +358,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         out_semantics: Vec::new(),
         lane_identity: true,
         vertex_input_limit: None,
+        float_mode: Some(regs.float_mode()),
         mark_twice: false,
         touch_twice: false,
         part_twice: false,
@@ -1346,7 +1360,7 @@ mod tests {
 
     pub(super) fn regs(rsrc2: u32, local: [u32; 3]) -> Vec<(u32, u32)> {
         vec![(REG_PGM_LO, 0), (REG_PGM_LO + 1, 0), (REG_NUM_THREAD_X, local[0]), (REG_NUM_THREAD_X + 1, local[1]),
-            (REG_NUM_THREAD_X + 2, local[2]), (REG_RSRC2, rsrc2)]
+            (REG_NUM_THREAD_X + 2, local[2]), (REG_RSRC1, 0x402c_0000), (REG_RSRC2, rsrc2)]
     }
 
     /// RSRC2 for `users` user SGPRs, TGID x enabled, `lds` 128-dword units.
@@ -1371,7 +1385,9 @@ mod tests {
             let mut pairs = full.clone();
             pairs.remove(i);
             let err = ComputeCapture::new(header(&pairs), &[END], 0).err().unwrap();
-            assert_eq!((err.name.as_str(), err.detail.as_str()), (refusal::HEADER_REG_MISSING, format!("{reg:#x}").as_str()));
+            // (RSRC1 is the program's float mode: its absence has its own name.)
+            let name = if *reg == REG_RSRC1 { rdna::translate::floatmode::refusal::HEADER_MISSING } else { refusal::HEADER_REG_MISSING };
+            assert_eq!((err.name.as_str(), err.detail.as_str()), (name, format!("{reg:#x}").as_str()));
         }
         let mut twice = full.clone();
         twice.push((REG_RSRC2, 0));
@@ -1773,7 +1789,7 @@ mod tests {
 
     #[test]
     fn a_program_without_a_shader_object_is_built_from_its_dispatch_registers_and_says_so() {
-        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x90, [64, 1, 1]).unwrap();
+        let cap = ComputeCapture::from_dispatch_registers(&EBOOT_CODE, 0x402c_0000, 0x90, [64, 1, 1]).unwrap();
         assert!(cap.from_registers);
         assert_eq!(cap.modifier, 0);
         assert_eq!(cap.code_hash, hash_words(&EBOOT_CODE));

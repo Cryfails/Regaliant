@@ -43,7 +43,7 @@
 //! are compared raw (the row names both formats).
 //!
 //! Cost (test tool only): per saved image one record read from `gimg-<N>`, one from `gimg-<N+1>` (seek by offset, never a whole
-//! file), one copy and one submit, the staging buffer of the largest, and two passes over its texels (native against the
+//! file; a record that names an earlier frame (`from=<j>`) is read from `gimg-<j>.bin`, each file opened once), one copy and one submit, the staging buffer of the largest, and two passes over its texels (native against the
 //! reference, `gimg-<N>` against `gimg-<N+1>`; a byte-equal pair is one memory compare). The CPU page list is read once.
 
 use super::dump::{half, ufloat};
@@ -405,15 +405,38 @@ fn next_record<'a>(next: Option<&'a super::savefmt::GimgMeta>, frame: usize, r: 
     if same { Ok(n) } else { Err(format!("gimg-{} holds it as {:?} {}x{} l{} a{}", frame + 1, vk::Format::from_raw(n.vkformat), n.width, n.height, n.levels, n.layers)) }
 }
 
-/// One saved record's bytes, read by offset and checked against the meta line's fnv.
-fn read_saved(file: &mut std::fs::File, path: &std::path::Path, k: usize, r: &super::savefmt::GimgRec) -> Result<Vec<u8>, String> {
-    let mut b = vec![0u8; r.bytes as usize];
-    file.seek(SeekFrom::Start(r.offset)).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.read_exact(&mut b).map_err(|e| format!("{}: image {k}: {e}", path.display()))?;
-    if fnv1a64(&b) != r.fnv {
-        return Err(format!("{}: image {k} ({:x}) does not match its fnv", path.display(), r.base));
+/// The `gimg-<j>.bin` files of a save, opened once each, on first use. A record of frame `own` with `from=<j>` is held by the file
+/// of frame `j` (the save writer stores an image only when its bytes changed, `savefmt::GimgRec::from`); a record without `from` is in
+/// `gimg-<own>.bin`. `offset` is the place in that file either way.
+struct GimgFiles<'a> {
+    dir: &'a std::path::Path,
+    files: BTreeMap<u32, std::fs::File>,
+}
+
+impl<'a> GimgFiles<'a> {
+    fn new(dir: &'a std::path::Path) -> Self {
+        GimgFiles { dir, files: BTreeMap::new() }
     }
-    Ok(b)
+
+    /// One saved record's bytes (record `k` of frame `own`), read by offset from the file the record names and checked against the
+    /// meta line's fnv. A file that cannot be opened, a record past the end of its file or bytes that do not match the fnv is a
+    /// named error, never other bytes.
+    fn read(&mut self, own: usize, k: usize, r: &super::savefmt::GimgRec) -> Result<Vec<u8>, String> {
+        let src = r.from.unwrap_or(own as u32);
+        let path = self.dir.join(format!("gimg-{src}.bin"));
+        if !self.files.contains_key(&src) {
+            let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.files.insert(src, f);
+        }
+        let file = self.files.get_mut(&src).unwrap();
+        let mut b = vec![0u8; r.bytes as usize];
+        file.seek(SeekFrom::Start(r.offset)).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.read_exact(&mut b).map_err(|e| format!("{}: image {k} of frame {own}: {e}", path.display()))?;
+        if fnv1a64(&b) != r.fnv {
+            return Err(format!("{}: image {k} of frame {own} ({:x}) does not match its fnv", path.display(), r.base));
+        }
+        Ok(b)
+    }
 }
 
 /// The old core's own change of an image between two saved frames (same shape): `equal`, or the share of differing texels.
@@ -452,13 +475,7 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
         return Ok((path, "no gimg for the frame".to_string()));
     };
     let next = save.meta.gimg.get(frame + 1).and_then(|m| m.as_ref());
-    let gpath = save.dir.join(format!("gimg-{frame}.bin"));
-    let mut file = std::fs::File::open(&gpath).map_err(|e| format!("{}: {e}", gpath.display()))?;
-    let npath = save.dir.join(format!("gimg-{}.bin", frame + 1));
-    let mut nfile = match next {
-        Some(_) => Some(std::fs::File::open(&npath).map_err(|e| format!("{}: {e}", npath.display()))?),
-        None => None,
-    };
+    let mut files = GimgFiles::new(&save.dir);
     // The CPU's writes from the hold of frame N to the take after it: read once, only when there is a next frame to pair with.
     let cpuw = next.map(|_| cpuw_of(save, frame));
     let mut rows: Vec<Row> = Vec::new();
@@ -479,9 +496,9 @@ pub fn run(plan: &ComparePlan, frame: usize, save: &Save, images: &dyn ImageStor
         row.holes = hs.into_iter().collect();
         // The pairing: the next frame's record of a written image; the frame's own start otherwise (and for a written image with no next record, as a hint).
         let pair = next_record(next, frame, r);
-        let this = read_saved(&mut file, &gpath, k, r)?;
-        let next_bytes = match (&pair, nfile.as_mut()) {
-            (Ok(n), Some(f)) => Some(read_saved(f, &npath, k, n)?),
+        let this = files.read(frame, k, r)?;
+        let next_bytes = match (&pair, next) {
+            (Ok(n), Some(_)) => Some(files.read(frame + 1, k, n)?),
             _ => None,
         };
         let reference: &[u8] = match (&next_bytes, written) {
@@ -879,6 +896,33 @@ mod tests {
         assert!(next_record(Some(&m), 3, &rec(0x3000, 37, 4)).unwrap_err().contains("no record of this base"));
         assert!(next_record(Some(&m), 3, &rec(0x1000, 38, 4)).unwrap_err().contains("holds it as"));
         assert!(next_record(None, 3, &r).unwrap_err().contains("no gimg for frame 4"));
+    }
+
+    #[test]
+    fn saved_records_are_read_from_the_file_they_name() {
+        use super::super::savefmt::GimgRec;
+        let dir = std::env::temp_dir().join(format!("gimgcmp-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a: Vec<u8> = (0..64u8).collect();
+        let b: Vec<u8> = (100..164u8).collect();
+        let c: Vec<u8> = (200..232u8).collect();
+        // Frame 0 stored `a` then `b`; frame 1 stored only `c` and refers to `b` in frame 0 (the writer's `from=0`).
+        std::fs::write(dir.join("gimg-0.bin"), [a.clone(), b.clone()].concat()).unwrap();
+        std::fs::write(dir.join("gimg-1.bin"), &c).unwrap();
+        let rec = |offset, bytes: &[u8], from| GimgRec { base: 0x1000, vkformat: 37, width: 4, height: 4, layers: 1, depth: 1, levels: 1, srcs: None, offset, bytes: bytes.len() as u64, fnv: fnv1a64(bytes), from };
+        let mut files = GimgFiles::new(&dir);
+        // A record with no `from` is in the file of its own frame (the old set's lines), at its offset.
+        assert_eq!(files.read(0, 0, &rec(0, &a, None)).unwrap(), a);
+        assert_eq!(files.read(0, 1, &rec(64, &b, None)).unwrap(), b);
+        assert_eq!(files.read(1, 0, &rec(0, &c, None)).unwrap(), c);
+        // A record with `from=0` in frame 1 is in `gimg-0.bin`, not in `gimg-1.bin` (the newer saves' lines).
+        assert_eq!(files.read(1, 1, &rec(64, &b, Some(0))).unwrap(), b);
+        // What cannot be placed is a named error: a file that is not there, a record past the end of its file, bytes that do not match.
+        assert!(files.read(1, 2, &rec(0, &b, Some(7))).unwrap_err().contains("gimg-7.bin"));
+        assert!(files.read(1, 2, &rec(100, &b, Some(0))).unwrap_err().contains("gimg-0.bin"));
+        assert!(files.read(1, 2, &rec(0, &b, Some(0))).unwrap_err().contains("does not match its fnv"));
+        assert!(files.read(1, 2, &rec(0, &b, None)).unwrap_err().contains("gimg-1.bin"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

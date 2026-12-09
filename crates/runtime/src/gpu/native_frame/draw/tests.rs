@@ -613,8 +613,8 @@ fn set(r: &mut Regs, a: u32, v: u32) {
 fn regs_with(base: u64) -> Regs {
     let mut r = Regs::new();
     r.set(Space::Uc, 0x242, 4);
-    // PA_CL_VTE_CNTL: the viewport transform on.
-    set(&mut r, 0x28818, 0x3F);
+    // PA_CL_VTE_CNTL: the viewport transform on (bits 0-5) and VTX_W0_FMT (bit 10), which the raster state table holds at 1.
+    set(&mut r, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 1920.0f32), (0x28440, 1920.0), (0x28444, 1080.0), (0x28448, 1080.0), (0x2844C, 1.0), (0x28450, 0.0)] {
         set(&mut r, a, v.to_bits());
     }
@@ -637,6 +637,12 @@ fn regs_with(base: u64) -> Regs {
     // stage) and VGT_GS_OUT_PRIM_TYPE TRISTRIP for the triangle list: the form `vgt::gate` draws.
     set(&mut r, 0x28B54, 0x0200_2000);
     set(&mut r, 0x28A6C, 2);
+    // The raster state table (`drawstate::raster_registers`): PA_SU_VTX_CNTL.PIX_CENTER (bit 0) held at 1 and the four guard band
+    // factors at 1.0 (the factors that keep the viewport's whole extent).
+    set(&mut r, 0x28BE4, 1);
+    for a in [0x28BE8, 0x28BEC, 0x28BF0, 0x28BF4] {
+        set(&mut r, a, 1f32.to_bits());
+    }
     r
 }
 
@@ -1922,7 +1928,7 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     set(&mut regs, 0x2801C, (511 << 16) | 1023);
     set(&mut regs, 0x28048, (0x1102590000u64 >> 8) as u32);
     set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
-    set(&mut regs, 0x28818, 0x3F);
+    set(&mut regs, 0x28818, 0x43F);
     for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
         set(&mut regs, a, v.to_bits());
     }

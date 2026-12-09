@@ -15,7 +15,7 @@
 //! Cost. A write whose surface has partners and whose (surface, extent) differs from the last one reported: one span per layer
 //! written, then per partner one test per (level, layer) of the partner inside the written spans' reach (a binary search each;
 //! one test for a target). A repeat of the same write, and any write of a surface with no partner, costs a comparison and a
-//! hash lookup. A read pays one set lookup per (level, layer) asked, and only while the image has subresource marks. GPU: none.
+//! hash lookup. A recorded row an alias write takes from a partner is kept as one `WriteLedger::dropped` entry (one set insert per row dropped, none per draw; taken and put back with the rows of its base) so that a creation still knows where the writer reached. A read pays one set lookup per (level, layer) asked, and only while the image has subresource marks. GPU: none.
 
 use super::*;
 
@@ -255,14 +255,15 @@ impl NativeImages {
     }
 
     /// What the writers of the surface at `b` have reached so far, from its ledger rows: the spans of every (level, layer) a
-    /// writer recorded or was refused. Unknown when an earlier frame wrote it, an earlier shape wrote its bytes, a writer
+    /// writer recorded or was refused, or recorded before an alias write took the row away. Unknown when an earlier frame wrote it, an earlier shape wrote its bytes, a writer
     /// is known only by its attempt (no level, no layer) or there are no rows.
     fn reached_by_rows(&self, b: u64, e: &Entry) -> Reach {
         if e.native_made || e.prior_shape_wrote {
             return Reach::Unknown;
         }
         let key = |k: &(u64, u32, u32)| (k.1, k.2);
-        let cells: BTreeSet<(u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).chain(self.ledger.refused.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).map(key).collect();
+        // The rows an alias write took away (`WriteLedger::dropped`) still say where the writer reached.
+        let cells: BTreeSet<(u32, u32)> = self.ledger.recorded.range((b, 0, 0)..=(b, u32::MAX, u32::MAX)).chain(self.ledger.refused.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).chain(self.ledger.dropped.range((b, 0, 0)..=(b, u32::MAX, u32::MAX))).map(key).collect();
         let attempted_only = self.ledger.attempted.range((b, 0)..=(b, u32::MAX)).any(|(_, l)| !cells.iter().any(|c| c.0 == *l));
         if cells.is_empty() || attempted_only {
             return Reach::Unknown;
@@ -631,6 +632,28 @@ mod tests {
         let (read, rows_ok) = l1_scenario(true);
         assert!(rows_ok, "P's write took W's row of (0, 0) only");
         assert_eq!(read, Some((hole::IMAGE_CONTENTS_UNPROVEN, 3)));
+    }
+
+    #[test]
+    fn m18_the_rows_an_alias_write_dropped_go_with_the_rows_of_their_base() {
+        let ss = chain().slice_size;
+        let b = A + ss;
+        let mut s = NativeImages::new();
+        s.surf_insert(A, entry(A, chain(), 4, 3, Made::Texture));
+        s.surf_insert(b, entry(b, chain(), 4, 2, Made::Texture));
+        s.link_overlaps(A);
+        s.link_overlaps(b);
+        s.ledger.record_levels(b, 0, 0, (0, 2));
+        s.mark_written_levels(A, 0, 0, (1, 1));
+        let dropped: Vec<_> = s.ledger.dropped.iter().copied().collect();
+        let rows = s.ledger.take_rows(b);
+        let after_take: Vec<_> = s.ledger.dropped.iter().copied().collect();
+        s.ledger.put_rows(b, rows);
+        let after_put: Vec<_> = s.ledger.dropped.iter().copied().collect();
+        done(s);
+        assert_eq!(dropped, vec![(b, 0, 0)], "only the row the write met was dropped");
+        assert!(after_take.is_empty(), "taken with the rows of its base");
+        assert_eq!(after_put, dropped, "put back with them");
     }
 
     /// A store-only view owns none of the holes of the old bytes it makes the image over: every one is deferred, but the refusal of

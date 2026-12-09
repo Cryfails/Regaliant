@@ -1734,6 +1734,7 @@ fn r12_a_clock_stamp_is_written_at_completion_and_never_goes_backwards() {
     rig.finish_all();
     let (a, b) = (rig.host.rd64(A), rig.host.rd64(B));
     assert!(a != 0 && b >= a, "{a} {b}");
+    assert_eq!(w.reader.skips.count(crate::gpu::native_frame::name::GPU_CLOCK_UNIT_UNPROVEN), 2, "each stamp names that its unit is unproven");
     // The system clock counter (data_sel 4) writes nothing and is named.
     let rig = Rig::new();
     let mut w = RRig::on(&rig, "gpu-gfx", GFX);

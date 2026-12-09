@@ -460,6 +460,9 @@ pub mod name {
     pub const CONTEXT_CONTROL_BITS_UNMODELLED: &str = "context_control_bits_unmodelled";
     /// A RELEASE_MEM data_sel 4 (send_system_clock_counter): no source separates its value or unit from the GPU clock counter; nothing is written.
     pub const RELEASE_MEM_SYSTEM_CLOCK: &str = "release_mem_system_clock_unproven";
+    /// A RELEASE_MEM data_sel 3 (send_gpu_clock_counter) or COPY_DATA src_sel 9 (gpu_clock_count): the word written is the host's one monotonic counter taken when the
+    /// batch is done (`Host::clock`, 10 ns steps); no source defines the unit of the console's GPU clock, so the value is a stand-in in time order only.
+    pub const GPU_CLOCK_UNIT_UNPROVEN: &str = "gpu_clock_unit_unproven";
     /// A RELEASE_MEM dst_sel of 2 or 3 (GFX11 queue write pointer forms, undefined on this console's GPU): nothing is written. The detail is dst_sel.
     pub const RELEASE_MEM_DST_SEL_UNMODELLED: &str = "release_mem_dst_sel_unmodelled";
     /// A WAIT_REG_MEM function of 7 (PAL defines 0 to 6): the packet is not carried out, no wait is spent.

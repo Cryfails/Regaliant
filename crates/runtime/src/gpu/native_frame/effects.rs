@@ -788,6 +788,9 @@ impl Reader {
                 return;
             }
         }
+        if src == 9 {
+            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
+        }
         let value = match src {
             0 => self.regs.by_addr(src_v as u32) as u64,
             1 | 2 => {
@@ -983,6 +986,9 @@ impl Reader {
         // memory_controller and 1 tc_l2 write the memory; 2 and 3 are GFX11 queue write pointer forms.
         if data_sel == 4 {
             self.skips.note(name::RELEASE_MEM_SYSTEM_CLOCK);
+        } else if data_sel == 3 {
+            // The stamp is written (at the completion of the batch), the unit of the count is not defined by any source: named once per stamp.
+            self.skips.note(name::GPU_CLOCK_UNIT_UNPROVEN);
         }
         let int_sel_ok = !matches!(int_sel, 5..=7);
         if !int_sel_ok {

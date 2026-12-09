@@ -219,8 +219,8 @@ fn native_frame_every_opcode_class_is_counted() {
     assert_eq!(c.flips, 1);
     assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(c.packets, stream_packets(&stream));
-    // The one thing refused is the private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`).
-    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1)]);
+    // The private multi-instanced draw, which no consumer draws (`draw_multi_instanced_unmodelled`), and the one GPU clock stamp (`gpu_clock_unit_unproven`).
+    assert_eq!(named_skips(&rig), vec![("draw_multi_instanced_unmodelled".to_string(), 1), ("gpu_clock_unit_unproven".to_string(), 1)]);
     // Effects: the registers, the labels, the copy and the fill.
     assert_eq!(rig.reader.reg(Space::Ctx, 0x10), 0xAAAA);
     assert_eq!(rig.reader.reg(Space::Ctx, 0x11), 0xBBBB);
@@ -1677,7 +1677,8 @@ fn r12_copy_data_selectors_and_hints() {
             assert_eq!(named_skips(&rig), vec![("reg_beyond_file:3".to_string(), 1)]);
             assert_eq!(rig.host.get(dst), 0);
         } else if ok {
-            assert!(rig.reader.skips.is_empty(), "src {s}");
+            // Source 9 (the GPU clock count) is written and named for its unit; the others name nothing.
+            assert_eq!(named_skips(&rig), if s == 9 { vec![("gpu_clock_unit_unproven".to_string(), 1)] } else { vec![] }, "src {s}");
             assert_ne!(rig.host.get(dst), 0, "src {s}");
         } else {
             assert_eq!(named_skips(&rig), vec![(format!("copy_data_src_{s}"), 1)], "src {s}");
@@ -1786,6 +1787,7 @@ fn r12_release_mem_selectors() {
         let wrote = rig.host.rd64(at) != 0;
         assert_eq!(wrote, matches!(data_sel, 1..=3), "data_sel {data_sel}");
         match data_sel {
+            3 => assert_eq!(named_skips(&rig), vec![("gpu_clock_unit_unproven".to_string(), 1)]),
             4 => assert_eq!(named_skips(&rig), vec![("release_mem_system_clock_unproven".to_string(), 1)]),
             5..=7 => assert_eq!(named_skips(&rig), vec![("release_mem_gds_data".to_string(), 1)], "data_sel {data_sel}"),
             _ => assert!(rig.reader.skips.is_empty()),
@@ -2067,4 +2069,17 @@ fn r12_the_load_packets_load_the_library_form_and_name_every_other_layout() {
             assert_eq!(named_skips(&rig), vec![(format!("load_packet_index_unmodelled:{index}"), 1)]);
         }
     }
+}
+
+/// Row fix-40 (the flip queue stays full): once the wait budget is spent the flip is dropped and named, nothing is shown, the walk goes on; a queue that
+/// drains inside the budget names nothing (`native_frame_a_full_flip_queue_waits_then_refuses_by_name`).
+#[test]
+fn r12_a_flip_queue_that_stays_full_is_refused_by_name_when_the_budget_is_spent() {
+    let mut rig = Rig::new();
+    rig.host.set_wait_budget(std::time::Duration::from_millis(20));
+    rig.host.fail_flips(&vec![super::effects::ERR_FLIP_QUEUE_FULL; 500_000]);
+    rig.run(&cat(&[private(pop::FLIP, &[1, 0, 0, 0, 0]), pkt(op::DRAW_INDEX_AUTO, &[3, 0])]));
+    assert_eq!(named_skips(&rig), vec![("flip_queue_full_timeout".to_string(), 1)]);
+    assert_eq!(rig.host.flips.load(std::sync::atomic::Ordering::Relaxed), 0, "no flip was queued");
+    assert_eq!(rig.counts().draws, 1, "the walk goes on");
 }

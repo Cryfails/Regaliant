@@ -654,9 +654,13 @@ impl Reader {
             },
             op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
             op::SET_SH_REG_OFFSET => self.skips.note(name::SET_SH_REG_OFFSET),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
+            // The three LOAD packets of the title's library (`sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`): [address low, address high, pair count] and a table
+            // of {offset, value} pairs. PAL's layout of the same opcodes has four payload dwords (`PM4_PFP_LOAD_*_INDEX` ordinal2 index 1:0 and address, ordinal3
+            // address high, ordinal4 reg_offset and data_format, ordinal5 num_dwords): a packet of another payload length is named and not loaded, and so is an
+            // address word whose PAL `index` bits are not 0 (direct_addr). Cost: two compares per LOAD packet.
+            op::LOAD_CONTEXT_REG_INDEX => self.load_packet(Space::Ctx, n, p),
+            op::LOAD_SH_REG_INDEX => self.load_packet(Space::Sh, n, p),
+            op::LOAD_UCONFIG_REG => self.load_packet(Space::Uc, n, p),
             // PAL `PFP_CLEAR_STATE_cmd_enum`: 0 clear_state, 1 push_state, 2 pop_state, 3 push_clear_state (the same four operations as the
             // private CONTEXT_STATE packet); the field is bits 3:0 of the one payload dword. Another value is named, nothing is done.
             op::CLEAR_STATE => self.context_state(p(0) & 0xF, name::CLEAR_STATE_CMD_UNKNOWN),
@@ -1019,6 +1023,16 @@ impl Reader {
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
+    fn load_packet(&mut self, space: Space, payload: u64, p: &dyn Fn(u64) -> u32) {
+        if payload != 3 {
+            self.skips.note_detail(name::LOAD_PACKET_LAYOUT_UNMODELLED, payload as u32);
+        } else if p(0) & 3 != 0 {
+            self.skips.note_detail(name::LOAD_PACKET_INDEX_UNMODELLED, p(0) & 3);
+        } else {
+            self.load_pairs(space, addr64(p(0), p(1)), p(2));
+        }
+    }
+
     fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
         if n == 0 {
             return;

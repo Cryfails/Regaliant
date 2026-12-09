@@ -347,6 +347,8 @@ fn render_name(n: &str, detail: u32) -> String {
             || n == name::RELEASE_MEM_DST_SEL_UNMODELLED
             || n == name::RELEASE_MEM_EVENT_INDEX_UNMODELLED
             || n == name::REG_INDEX_UNMODELLED
+            || n == name::LOAD_PACKET_LAYOUT_UNMODELLED
+            || n == name::LOAD_PACKET_INDEX_UNMODELLED
             || n == name::REG_BEYOND_FILE => format!("{n}:{d}"),
         d => format!("{n}{d}"),
     }
@@ -386,6 +388,13 @@ pub mod name {
     pub const PREDICATION_NOT_APPLIED: &str = "predication_not_applied";
     pub const COND_EXEC_UNREADABLE: &str = "cond_exec_unreadable";
     pub const LOAD_PAIRS_UNREADABLE: &str = "load_pairs_unreadable";
+    /// A LOAD_CONTEXT_REG_INDEX, LOAD_SH_REG_INDEX or LOAD_UCONFIG_REG whose payload is not the three dwords the title's library emits (address low, address
+    /// high, pair count; `agc_cmd.rs set_regs_indirect`): PAL's layout of these packets has four payload dwords (index, address, reg_offset and data_format,
+    /// num_dwords) and is not decoded, nothing is loaded. The detail is the payload dword count.
+    pub const LOAD_PACKET_LAYOUT_UNMODELLED: &str = "load_packet_layout_unmodelled";
+    /// A LOAD packet whose address word has a nonzero PAL `index` (bits 1:0 of dword 1: 1 offset, 2 indirect_addr): the address is not a direct one, nothing is
+    /// loaded. The detail is the index.
+    pub const LOAD_PACKET_INDEX_UNMODELLED: &str = "load_packet_index_unmodelled";
     pub const WRITE_DATA_OUTSIDE_MEMORY: &str = "write_data_outside_memory";
     pub const WRITE_DATA_DST_UNSUPPORTED: &str = "write_data_dst_";
     pub const COPY_DATA_SRC_UNREADABLE: &str = "copy_data_src_unreadable";

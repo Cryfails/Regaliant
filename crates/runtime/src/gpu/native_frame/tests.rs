@@ -2030,3 +2030,41 @@ fn r12_the_walks_reads_of_unmapped_memory_and_a_rewind_that_never_turns_valid_ar
     assert!(rig.reader.skips.is_empty(), "{:?}", rig.reader.skips);
     assert_eq!(rig.counts().draws, 1);
 }
+
+/// Rows pm4-375 and pm4-376 (the three LOAD packets: layout, index and data_format): the library form (three payload dwords, direct address) loads its
+/// pairs into the space of its opcode; PAL's four-dword layout (any data_format) and an address word with a nonzero index are named by their payload
+/// length or index and load nothing; the must-change-nothing case is the same three packets in the library form with the same words as before.
+#[test]
+fn r12_the_load_packets_load_the_library_form_and_name_every_other_layout() {
+    let table = BASE + 0xA_0000;
+    for (opcode, space) in [(op::LOAD_CONTEXT_REG_INDEX, Space::Ctx), (op::LOAD_SH_REG_INDEX, Space::Sh), (op::LOAD_UCONFIG_REG, Space::Uc)] {
+        let load = |words: &[u32]| {
+            let mut rig = Rig::new();
+            rig.host.put(table, &[5, 0x111, 6, 0x222]);
+            rig.run(&pkt(opcode, words));
+            rig
+        };
+        let ok = load(&[lo(table), hi(table), 2]);
+        assert_eq!((ok.reader.reg(space, 5), ok.reader.reg(space, 6)), (0x111, 0x222));
+        assert!(ok.reader.skips.is_empty(), "{:?}", ok.reader.skips);
+        // PAL's layout: four payload dwords with data_format 0 (offset_and_size) and 1 (offset_and_data) in dword 3 bit 31.
+        for format in [0u32, 1] {
+            let rig = load(&[lo(table), hi(table), (format << 31) | 5, 2]);
+            assert_eq!(rig.reader.reg(space, 5), 0);
+            assert_eq!(named_skips(&rig), vec![("load_packet_layout_unmodelled:4".to_string(), 1)]);
+        }
+        for payload in [1usize, 2, 5] {
+            let mut words = vec![lo(table), hi(table), 2, 0, 0];
+            words.truncate(payload);
+            let rig = load(&words);
+            assert_eq!(rig.reader.reg(space, 5), 0, "payload {payload}");
+            assert_eq!(named_skips(&rig), vec![(format!("load_packet_layout_unmodelled:{payload}"), 1)]);
+        }
+        // The PAL index bits (1:0 of dword 1): 1 offset, 2 indirect_addr, 3 undefined: named, nothing loaded.
+        for index in 1u32..4 {
+            let rig = load(&[lo(table) | index, hi(table), 2]);
+            assert_eq!(rig.reader.reg(space, 5), 0, "index {index}");
+            assert_eq!(named_skips(&rig), vec![(format!("load_packet_index_unmodelled:{index}"), 1)]);
+        }
+    }
+}

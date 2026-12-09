@@ -4,10 +4,11 @@
 //! generating the primitives (`PRIMGEN_PASSTHRU_EN`), then the pixel stage. Vulkan has no counterpart of the registers that
 //! choose and size the hardware stages in front of the rasterizer: AMD's own Vulkan driver (PAL, `gfx9GraphicsPipeline.cpp`,
 //! `gfx9Device.cpp`) takes `VGT_SHADER_STAGES_EN`, `VGT_GS_MODE`, `VGT_GS_ONCHIP_CNTL`, `VGT_TF_PARAM`, `VGT_LS_HS_CONFIG`,
-//! `VGT_GS_*ITEMSIZE`, `VGT_REUSE_OFF`, `VGT_DRAW_PAYLOAD_CNTL`, `VGT_STRMOUT_BUFFER_CONFIG`, `GE_STEREO_CNTL`, `GE_PC_ALLOC`,
-//! `IA_MULTI_VGT_PARAM` from the compiled pipeline's own register list (`registers.HasEntry(...)`, `AbiRegisters::...`) and never
-//! from the API's draw state. A native engine therefore decides, for each field of them, one of three things, and this file is
-//! that decision for every row of round R9:
+//! `VGT_GS_*ITEMSIZE`, `VGT_REUSE_OFF`, `VGT_DRAW_PAYLOAD_CNTL`, `VGT_STRMOUT_BUFFER_CONFIG`, `IA_MULTI_VGT_PARAM` from the
+//! compiled pipeline's own register list (`registers.HasEntry(...)`, `AbiRegisters::...`), sets `GE_STEREO_CNTL` to 0 (mono) and
+//! computes `GE_PC_ALLOC` from its own settings and the shader-engine count, and never takes any of them from the API's draw state.
+//! A native engine therefore decides, for each field of them, one of three things, and this file is that decision for every row
+//! of round R9:
 //!
 //! * **Acts**: the field changes what is drawn and the engine has the form for exactly the values listed (the stage fields of
 //!   `VGT_SHADER_STAGES_EN`, the primitive class of `VGT_GS_OUT_PRIM_TYPE`): any other value refuses by name.

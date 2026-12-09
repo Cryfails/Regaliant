@@ -2030,16 +2030,19 @@ mod tests {
         let spec = l.program.cs.key_spec().unwrap();
         assert!(spec.bindless);
         recipe::validate(&l.recipe, &spec, &l.program.cs, &l.program.recipe_bindings()).unwrap();
-        // The module appends to the ring (OpAtomicIAdd) and holds the push constants of the ring (OpTypePointer PushConstant).
-        let (mut atomic, mut push) = (0, 0);
+        // The module appends to the ring (OpAtomicIAdd, once, in the module's one refusal function), each refusal's site calls that function
+        // (OpFunctionCall), and it holds the push constants of the ring (OpTypePointer PushConstant).
+        let (mut atomic, mut calls, mut push) = (0, 0, 0);
         let mut at = 5;
         while at < l.spirv.len() {
             let (op, len) = (l.spirv[at] & 0xFFFF, (l.spirv[at] >> 16) as usize);
             atomic += usize::from(op == 234);
+            calls += usize::from(op == 57);
             push += usize::from(op == 32 && l.spirv[at + 2] == 9);
             at += len.max(1);
         }
-        assert!(atomic >= 2, "the table's two refusals each append once");
+        assert!(atomic >= 1, "the refusal function appends");
+        assert!(calls >= 2, "the table's two refusals each call it");
         assert!(push >= 1);
         // Lowered again from its record, it is the same program.
         let again = lower_in(&cap, true, Some(&spec.resources), true).ok().unwrap();
